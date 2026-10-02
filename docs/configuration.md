@@ -1,0 +1,64 @@
+# Configuration
+
+Wayline reads one TOML file, `wayline.toml`, plus optional overrides. Every key is optional: anything you leave out uses a built-in default. A fully commented example lives in [`examples/wayline.toml`](examples/wayline.toml).
+
+## Validate before you deploy
+```sh
+wayline config check wayline.toml               # "config OK" or a list of errors
+wayline config check wayline.toml node.toml     # later files override earlier ones
+wayline config check wayline.toml --print       # show the effective config (defaults + files + env)
+wayline config check wayline.toml --no-env      # ignore WAYLINE_* variables
+```
+Every problem is reported with the exact key path, and all problems are reported at once:
+```
+error: cache.bogus: unknown field `bogus`, expected one of `max_bytes`, `max_entries`, ...
+error: upstream[1].url: unsupported scheme `ftp://` (expected one of: udp, tcp, tls, https, ...)
+error: upstream_group[0].members[1]: unknown upstream `ghost`
+```
+Unknown keys are always errors, so typos never get silently ignored. Values containing control characters (newlines, tabs, ...) are rejected.
+
+## Editor completion
+```sh
+wayline config schema > wayline.schema.json
+```
+Point your editor's TOML language server at the schema (e.g. with Taplo/Even Better TOML: `#:schema ./wayline.schema.json` as the first line of the file).
+
+## Precedence
+From lowest to highest:
+1. Built-in defaults
+2. Config files, in the order given (tables merge key by key; **arrays such as `[[listen]]` replace** the earlier value entirely)
+3. Environment variables `WAYLINE_<SECTION>_<KEY>`
+4. Command-line flags
+
+## Environment variables
+Any scalar key can be set from the environment. Upper-case the path and join it with `_`:
+
+| Variable | Sets |
+|---|---|
+| `WAYLINE_ROLE=resolver` | `node.role` (keys in `[node]` may skip the `NODE_` part) |
+| `WAYLINE_CLUSTER_SITE=home-pi` | `cluster.site` |
+| `WAYLINE_CACHE_MAX_TTL=3600` | `cache.max_ttl` |
+| `WAYLINE_CACHE_MAX_BYTES=64MiB` | `cache.max_bytes` |
+| `WAYLINE_TELEMETRY_MODE=ship` | `telemetry.mode` |
+| `WAYLINE_TELEMETRY_QLOG_RETENTION_DAYS=7` | `telemetry.qlog.retention_days` |
+
+- Values are converted to the key's type. Booleans accept `true/false/1/0/yes/no/on/off`. Lists accept a TOML array (`["a","b"]`) or comma-separated text (`a,b`).
+- Arrays of tables (`[[listen]]`, `[[upstream]]`, ...) can't be set from the environment. Use a file.
+- An invalid value is an error that names the variable: `cache.max_ttl (from WAYLINE_CACHE_MAX_TTL): expected an integer, got "soon"`.
+- Unknown `WAYLINE_*` variables are logged as warnings and ignored. This is deliberate: Kubernetes injects `WAYLINE_PORT`, `WAYLINE_SERVICE_HOST`, and similar variables for any Service named `wayline`.
+- `WAYLINE_CONFIG`, `WAYLINE_NODE_CONFIG`, `WAYLINE_LOG`, and `WAYLINE_LOG_FORMAT` are reserved for the binary itself.
+
+## Sizes
+Byte sizes accept an integer number of bytes or a string with a unit: `"32MiB"`, `"2 GiB"`, `"500MB"`. Binary units (KiB, MiB, GiB, TiB) are powers of 1024; decimal units (KB, MB, GB, TB) are powers of 1000.
+
+## Sections
+| Section | Purpose | Reference |
+|---|---|---|
+| `[node]` | role (`all`/`resolver`/`controller`), name, worker threads, data directory | `spec/02` |
+| `[cluster]` | cluster name, site label, primary eligibility | `spec/12` |
+| `[[listen]]` | `udp`, `tcp`, `dot`, `doh`, `doh3`, `doq` listeners. Default: UDP + TCP on port 53, IPv4 and IPv6 | `spec/03` §1 |
+| `[[upstream]]` | upstream resolvers; the URL scheme picks the protocol | `spec/04` |
+| `[[upstream_group]]` | named sets of upstreams with a strategy (`failover`, `round_robin`, `weighted`, `fastest`, `parallel`). Queries that match no route use the group named `default` | `spec/04` §4 |
+| `[[route]]` | conditional forwarding by domain suffix, client group, or query type | `spec/04` §1 |
+| `[cache]` | memory budget, TTL clamps, serve-stale, prefetch | `spec/03` §4 |
+| `[telemetry]` | telemetry mode, query-log retention and privacy, Prometheus endpoint | `spec/06` |
