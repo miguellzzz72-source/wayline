@@ -1,0 +1,60 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+default-members = ["crates/wayline"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+license = "Apache-2.0 OR MIT"
+repository = "https://github.com/OWNER/wayline-dns"
+publish = false
+
+[workspace.lints.rust]
+# REQ: NFR-003 — unsafe is forbidden everywhere except wayline-net (which defines its own lint table).
+unsafe_code = "forbid"
+missing_debug_implementations = "warn"
+unreachable_pub = "warn"
+
+[workspace.lints.clippy]
+# AGENTS.md rule 7: no unwrap()/expect() on runtime paths (tests are allowed via clippy.toml).
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "warn"
+todo = "warn"
+dbg_macro = "deny"
+print_stdout = "warn"
+pedantic = { level = "warn", priority = -1 }
+module_name_repetitions = "allow"
+must_use_candidate = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+
+[workspace.dependencies]
+wayline-proto = { path = "crates/wayline-proto" }
+wayline-net = { path = "crates/wayline-net" }
+wayline-cache = { path = "crates/wayline-cache" }
+wayline-filter = { path = "crates/wayline-filter" }
+wayline-policy = { path = "crates/wayline-policy" }
+wayline-upstream = { path = "crates/wayline-upstream" }
+wayline-recursor = { path = "crates/wayline-recursor" }
+wayline-telemetry = { path = "crates/wayline-telemetry" }
+wayline-store = { path = "crates/wayline-store" }
+wayline-cluster = { path = "crates/wayline-cluster" }
+wayline-api = { path = "crates/wayline-api" }
+wayline-config = { path = "crates/wayline-config" }
+
+# REQ: OPS-001 / 08 §2 — release profile for the static image binary.
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
+
+# Fast local benchmarking builds without fat LTO.
+[profile.bench-fast]
+inherits = "release"
+lto = "thin"
+codegen-units = 16
