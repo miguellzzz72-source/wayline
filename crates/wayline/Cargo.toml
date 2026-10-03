@@ -28,6 +28,7 @@ serde_json = "1.0.151"
 wayline-cache = { version = "0.1.0", path = "../wayline-cache" }
 wayline-config.workspace = true
 wayline-filter = { version = "0.1.0", path = "../wayline-filter" }
+wayline-store = { version = "0.1.0", path = "../wayline-store" }
 wayline-net = { version = "0.1.0", path = "../wayline-net" }
 wayline-policy = { version = "0.1.0", path = "../wayline-policy" }
 wayline-proto = { version = "0.1.0", path = "../wayline-proto" }
