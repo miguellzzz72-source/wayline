@@ -12,3 +12,5 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+wayline-config = { version = "0.1.0", path = "../wayline-config" }
+wayline-proto = { version = "0.1.0", path = "../wayline-proto" }
