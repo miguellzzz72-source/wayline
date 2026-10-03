@@ -33,17 +33,6 @@ missing_errors_doc = "allow"
 missing_panics_doc = "allow"
 
 [workspace.dependencies]
-wayline-proto = { path = "crates/wayline-proto" }
-wayline-net = { path = "crates/wayline-net" }
-wayline-cache = { path = "crates/wayline-cache" }
-wayline-filter = { path = "crates/wayline-filter" }
-wayline-policy = { path = "crates/wayline-policy" }
-wayline-upstream = { path = "crates/wayline-upstream" }
-wayline-recursor = { path = "crates/wayline-recursor" }
-wayline-telemetry = { path = "crates/wayline-telemetry" }
-wayline-store = { path = "crates/wayline-store" }
-wayline-cluster = { path = "crates/wayline-cluster" }
-wayline-api = { path = "crates/wayline-api" }
 wayline-config = { path = "crates/wayline-config" }
 
 # REQ: OPS-001 / 08 §2 — release profile for the static image binary.
