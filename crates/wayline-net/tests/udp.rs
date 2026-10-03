@@ -1,25 +1,35 @@
-//! DNS-001: UDP workers answer queries, spread load across `SO_REUSEPORT` sockets, and stop.
+//! DNS-001: UDP workers answer queries (now or deferred), spread load across `SO_REUSEPORT`
+//! sockets, reply from the right source address, and stop.
 
 #![allow(
     clippy::unwrap_used,
     clippy::cast_possible_truncation,
-    clippy::unnecessary_wraps
+    clippy::needless_pass_by_value
 )]
 
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use wayline_net::{Datagram, UdpConfig, UdpListener};
+use wayline_net::{RequestMeta, Response, UdpConfig, UdpListener};
 
 /// Echo handler: replies with the request bytes and the QR bit set.
-fn echo(d: &Datagram<'_>, out: &mut [u8]) -> Option<usize> {
-    let n = d.data.len().min(out.len());
-    out[..n].copy_from_slice(&d.data[..n]);
+fn echo(req: &[u8], _: &RequestMeta, out: &mut [u8]) -> Response {
+    let n = req.len().min(out.len());
+    out[..n].copy_from_slice(&req[..n]);
     if n > 2 {
         out[2] |= 0x80;
     }
-    Some(n)
+    Response::Ready(n)
+}
+
+fn rt() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap()
 }
 
 fn client() -> UdpSocket {
@@ -30,8 +40,10 @@ fn client() -> UdpSocket {
 
 #[test]
 fn dns_001_udp_workers_answer_and_shut_down() {
+    let rt = rt();
     let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
-    let listener = UdpListener::spawn(&UdpConfig::new(addr, 4), &Arc::new(echo)).unwrap();
+    let listener =
+        UdpListener::spawn(&UdpConfig::new(addr, 4), &Arc::new(echo), rt.handle()).unwrap();
     let server = listener.local_addr();
     assert_ne!(server.port(), 0);
 
@@ -50,13 +62,13 @@ fn dns_001_udp_workers_answer_and_shut_down() {
     let total: u64 = listener
         .stats()
         .iter()
-        .map(|s| s.replied.load(std::sync::atomic::Ordering::Relaxed))
+        .map(|s| s.replied.load(Ordering::Relaxed))
         .sum();
     assert_eq!(total, 64);
     let busy = listener
         .stats()
         .iter()
-        .filter(|s| s.received.load(std::sync::atomic::Ordering::Relaxed) > 0)
+        .filter(|s| s.received.load(Ordering::Relaxed) > 0)
         .count();
     assert!(
         busy >= 2,
@@ -66,11 +78,51 @@ fn dns_001_udp_workers_answer_and_shut_down() {
 }
 
 #[test]
+fn dns_001_deferred_answers_reply_from_the_runtime() {
+    let rt = rt();
+    let deferred = |req: &[u8], _: &RequestMeta, _: &mut [u8]| -> Response {
+        let mut owned = req.to_vec();
+        Response::Deferred(Box::pin(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            owned[2] |= 0x80;
+            Some(owned)
+        }))
+    };
+    let listener = UdpListener::spawn(
+        &UdpConfig::new("0.0.0.0:0".parse().unwrap(), 1),
+        &Arc::new(deferred),
+        rt.handle(),
+    )
+    .unwrap();
+    let target: SocketAddr = format!("127.0.0.1:{}", listener.local_addr().port())
+        .parse()
+        .unwrap();
+    let c = client();
+    c.send_to(&[0, 9, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0], target)
+        .unwrap();
+    let mut buf = [0u8; 64];
+    let (n, from) = c.recv_from(&mut buf).unwrap();
+    assert_eq!(
+        (n, from),
+        (12, target),
+        "deferred reply also uses the PKTINFO source"
+    );
+    assert_eq!(buf[2] & 0x80, 0x80);
+    assert_eq!(
+        listener.stats()[0].deferred_replied.load(Ordering::Relaxed),
+        1
+    );
+    listener.shutdown();
+}
+
+#[test]
 fn dns_001_wildcard_bind_replies_from_destination_address() {
     // Bound to 0.0.0.0: PKTINFO must make the reply come from 127.0.0.1, not some other IP.
+    let rt = rt();
     let listener = UdpListener::spawn(
         &UdpConfig::new("0.0.0.0:0".parse().unwrap(), 1),
         &Arc::new(echo),
+        rt.handle(),
     )
     .unwrap();
     let port = listener.local_addr().port();
@@ -86,10 +138,12 @@ fn dns_001_wildcard_bind_replies_from_destination_address() {
 
 #[test]
 fn dns_001_handler_can_drop() {
-    let drop_all = |_: &Datagram<'_>, _: &mut [u8]| -> Option<usize> { None };
+    let rt = rt();
+    let drop_all = |_: &[u8], _: &RequestMeta, _: &mut [u8]| Response::Drop;
     let listener = UdpListener::spawn(
         &UdpConfig::new("127.0.0.1:0".parse().unwrap(), 1),
         &Arc::new(drop_all),
+        rt.handle(),
     )
     .unwrap();
     let c = client();

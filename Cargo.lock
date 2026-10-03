@@ -1232,10 +1232,13 @@ name = "wayline"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "rand 0.10.3",
  "serde_json",
+ "wayline-cache",
  "wayline-config",
  "wayline-net",
  "wayline-proto",
+ "wayline-upstream",
  "tokio",
  "toml",
  "tracing",
@@ -1316,6 +1319,14 @@ version = "0.1.0"
 [[package]]
 name = "wayline-upstream"
 version = "0.1.0"
+dependencies = [
+ "parking_lot",
+ "rand 0.10.3",
+ "wayline-config",
+ "wayline-proto",
+ "thiserror",
+ "tokio",
+]
 
 [[package]]
 name = "tempfile"
