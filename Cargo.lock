@@ -1562,6 +1562,7 @@ dependencies = [
 name = "wayline-policy"
 version = "0.1.0"
 dependencies = [
+ "parking_lot",
  "wayline-config",
  "wayline-proto",
 ]
