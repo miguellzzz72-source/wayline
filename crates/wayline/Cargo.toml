@@ -17,10 +17,13 @@ workspace = true
 
 [dependencies]
 clap = { version = "4.6.7", features = ["derive"] }
+rand = "0.10.3"
 serde_json = "1.0.151"
+wayline-cache = { version = "0.1.0", path = "../wayline-cache" }
 wayline-config.workspace = true
 wayline-net = { version = "0.1.0", path = "../wayline-net" }
 wayline-proto = { version = "0.1.0", path = "../wayline-proto" }
+wayline-upstream = { version = "0.1.0", path = "../wayline-upstream" }
 tokio = { version = "1.53.1", features = ["rt-multi-thread", "net", "signal", "macros", "time"] }
 toml = "1.1.6"
 tracing = "0.1.44"
