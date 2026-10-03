@@ -1595,11 +1595,13 @@ dependencies = [
  "rand 0.10.3",
  "rcgen",
  "rustls",
+ "serde",
  "wayline-config",
  "wayline-proto",
  "thiserror",
  "tokio",
  "tokio-rustls",
+ "toml",
  "webpki-roots",
 ]
 
