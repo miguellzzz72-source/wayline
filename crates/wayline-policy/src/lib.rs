@@ -5,6 +5,7 @@
 // REQ: NFR-003 — no unsafe outside wayline-net.
 #![forbid(unsafe_code)]
 
+pub mod clients;
 pub mod local;
 pub mod ratelimit;
 pub mod special;
@@ -13,6 +14,7 @@ use std::net::IpAddr;
 
 use wayline_config::Cidr;
 
+pub use clients::{Client, ClientTable, Group, IdSource, Identity, Neighbors};
 pub use local::{LoadReport, LocalData, reverse_name};
 pub use ratelimit::RateLimiter;
 pub use special::{Special, classify};
