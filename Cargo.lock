@@ -1505,6 +1505,7 @@ dependencies = [
  "wayline-cache",
  "wayline-config",
  "wayline-net",
+ "wayline-policy",
  "wayline-proto",
  "wayline-upstream",
  "tokio",
@@ -1560,6 +1561,10 @@ dependencies = [
 [[package]]
 name = "wayline-policy"
 version = "0.1.0"
+dependencies = [
+ "wayline-config",
+ "wayline-proto",
+]
 
 [[package]]
 name = "wayline-proto"
