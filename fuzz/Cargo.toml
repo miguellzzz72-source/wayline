@@ -15,6 +15,9 @@ members = ["."]
 libfuzzer-sys = "0.4"
 wayline-proto = { path = "../crates/wayline-proto" }
 hickory-proto = { version = "0.26", default-features = false, features = ["std"] }
+wayline-config = { path = "../crates/wayline-config" }
+wayline-filter = { path = "../crates/wayline-filter" }
+regex-syntax = "0.8"
 
 [[bin]]
 name = "parse_query"
@@ -33,6 +36,13 @@ bench = false
 [[bin]]
 name = "differential"
 path = "fuzz_targets/differential.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "parse_list"
+path = "fuzz_targets/parse_list.rs"
 test = false
 doc = false
 bench = false

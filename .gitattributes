@@ -1,0 +1,2 @@
+# List fixtures are byte-exact test inputs (CRLF, BOM, trailing spaces).
+crates/wayline-filter/tests/fixtures/** -text
