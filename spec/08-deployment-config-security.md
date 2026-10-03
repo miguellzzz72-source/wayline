@@ -63,7 +63,7 @@ service:
 # Pi: compose.yaml
 services:
   wayline:
-    image: ghcr.io/OWNER/wayline:1
+    image: ghcr.io/miguellzzz72-source/wayline:1
     network_mode: host                 # real client IPs + MACs, no NAT
     restart: unless-stopped
     cap_add: [NET_BIND_SERVICE]
