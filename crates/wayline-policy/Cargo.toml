@@ -12,5 +12,6 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+parking_lot = "0.12.5"
 wayline-config = { version = "0.1.0", path = "../wayline-config" }
 wayline-proto = { version = "0.1.0", path = "../wayline-proto" }
