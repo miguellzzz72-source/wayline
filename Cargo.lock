@@ -1813,6 +1813,7 @@ dependencies = [
  "wayline-net",
  "wayline-policy",
  "wayline-proto",
+ "wayline-store",
  "wayline-telemetry",
  "wayline-upstream",
  "tempfile",
@@ -1924,6 +1925,16 @@ version = "0.1.0"
 [[package]]
 name = "wayline-store"
 version = "0.1.0"
+dependencies = [
+ "blake3",
+ "memchr",
+ "rand 0.10.3",
+ "regex-automata",
+ "wayline-telemetry",
+ "tempfile",
+ "xxhash-rust",
+ "zstd",
+]
 
 [[package]]
 name = "wayline-telemetry"
