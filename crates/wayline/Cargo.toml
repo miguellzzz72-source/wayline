@@ -32,6 +32,7 @@ serde = { version = "1.0.229", features = ["derive"] }
 serde_json = { version = "1.0.151", features = ["float_roundtrip"] }
 wayline-api = { version = "0.1.0", path = "../wayline-api" }
 wayline-cache = { version = "0.1.0", path = "../wayline-cache" }
+wayline-cluster = { version = "0.1.0", path = "../wayline-cluster" }
 wayline-config.workspace = true
 wayline-filter = { version = "0.1.0", path = "../wayline-filter" }
 wayline-store = { version = "0.1.0", path = "../wayline-store" }
