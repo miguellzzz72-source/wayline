@@ -46,7 +46,7 @@ Any scalar key can be set from the environment. Upper-case the path and join it 
 - Arrays of tables (`[[listen]]`, `[[upstream]]`, ...) can't be set from the environment. Use a file.
 - An invalid value is an error that names the variable: `cache.max_ttl (from WAYLINE_CACHE_MAX_TTL): expected an integer, got "soon"`.
 - Unknown `WAYLINE_*` variables are logged as warnings and ignored. This is deliberate: Kubernetes injects `WAYLINE_PORT`, `WAYLINE_SERVICE_HOST`, and similar variables for any Service named `wayline`.
-- `WAYLINE_CONFIG`, `WAYLINE_NODE_CONFIG`, `WAYLINE_LOG`, and `WAYLINE_LOG_FORMAT` are reserved for the binary itself.
+- `WAYLINE_CONFIG`, `WAYLINE_NODE_CONFIG`, `WAYLINE_LOG`, and `WAYLINE_LOG_FORMAT` are reserved for the binary itself, as are `WAYLINE_BOOTSTRAP_ADMIN_USER`, `WAYLINE_BOOTSTRAP_ADMIN_PASSWORD`, and `WAYLINE_BOOTSTRAP_ADMIN_PASSWORD_HASH` (the first admin from a secret; see `docs/running.md`).
 
 ## Sizes
 Byte sizes accept an integer number of bytes or a string with a unit: `"32MiB"`, `"2 GiB"`, `"500MB"`. Binary units (KiB, MiB, GiB, TiB) are powers of 1024; decimal units (KB, MB, GB, TB) are powers of 1000.
@@ -73,3 +73,4 @@ Byte sizes accept an integer number of bytes or a string with a unit: `"32MiB"`,
 | `[cache]` | memory budget, TTL clamps, serve-stale, prefetch | `spec/03` §4 |
 | `[telemetry]` | telemetry mode, query-log retention and privacy, Prometheus endpoint | `spec/06` |
 | `[api]` | REST API listener (also serves `/metrics` and health probes) | `spec/07`, ADR-028 |
+| `[auth]` | session lifetimes, HTTP Basic over plain HTTP, roles that must use two-factor sign-in | `docs/running.md`, ADR-029 |
