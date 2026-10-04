@@ -12,10 +12,16 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+argon2 = "0.6.0"
 axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio", "json", "query"] }
+base64 = "0.23.1"
+blake3 = "1.8.7"
+rand = "0.10.3"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.151"
+wayline-store = { version = "0.1.0", path = "../wayline-store" }
 tokio = { version = "1.53.2", features = ["rt"] }
+totp-rs = { version = "6.0.0", default-features = false, features = ["std"] }
 utoipa = { version = "6.0.0", features = ["macros"] }
 
 [dev-dependencies]
