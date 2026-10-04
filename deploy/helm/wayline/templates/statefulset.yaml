@@ -89,6 +89,16 @@ spec:
             - name: dns-tcp
               containerPort: {{ include "wayline.dnsPort" . }}
               protocol: TCP
+            {{- if .Values.encrypted.dot.enabled }}
+            - name: dns-dot
+              containerPort: {{ include "wayline.dotPort" . }}
+              protocol: TCP
+            {{- end }}
+            {{- if .Values.encrypted.doh.enabled }}
+            - name: dns-doh
+              containerPort: {{ include "wayline.dohPort" . }}
+              protocol: TCP
+            {{- end }}
             - name: api
               containerPort: {{ .Values.service.api.port }}
               protocol: TCP
@@ -115,6 +125,12 @@ spec:
               readOnly: true
             - name: data
               mountPath: /var/lib/wayline
+            {{- if include "wayline.encrypted" . }}
+            # REQ: DNS-002/003 — renewed in place by cert-manager; re-read every 10 s.
+            - name: dns-tls
+              mountPath: /etc/wayline-tls
+              readOnly: true
+            {{- end }}
             {{- range .Values.secretMounts }}
             - name: secret-{{ .name }}
               mountPath: /etc/wayline-secrets/{{ .name }}
@@ -124,6 +140,11 @@ spec:
         - name: config
           configMap:
             name: {{ include "wayline.fullname" . }}
+        {{- if include "wayline.encrypted" . }}
+        - name: dns-tls
+          secret:
+            secretName: {{ required "encrypted: set tls.secretName or tls.certManager" (include "wayline.tlsSecret" .) }}
+        {{- end }}
         {{- range .Values.secretMounts }}
         - name: secret-{{ .name }}
           secret:

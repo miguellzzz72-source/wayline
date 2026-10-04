@@ -208,6 +208,6 @@ jobs:
             'RUN mkdir -p /var/lib/wayline /etc/wayline && chown 65532:65532 /var/lib/wayline' \
             'ENTRYPOINT ["/usr/local/bin/wayline"]' 'CMD ["run"]' > ctx/Dockerfile
           docker build -q -t wayline:ci ctx
-          deploy/compose/e2e.sh wayline:ci
+          bash deploy/compose/e2e.sh wayline:ci
       - name: install.sh + systemd unit
-        run: sudo deploy/systemd/e2e.sh target/bench-fast/wayline
+        run: sudo bash deploy/systemd/e2e.sh target/bench-fast/wayline
