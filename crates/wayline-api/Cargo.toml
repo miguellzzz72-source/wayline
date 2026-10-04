@@ -24,6 +24,7 @@ serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.151"
 wayline-store = { version = "0.1.0", path = "../wayline-store" }
 tokio = { version = "1.53.2", features = ["rt", "sync"] }
+tracing = "0.1"
 totp-rs = { version = "6.0.0", default-features = false, features = ["std"] }
 utoipa = { version = "6.0.0", features = ["macros"] }
 
