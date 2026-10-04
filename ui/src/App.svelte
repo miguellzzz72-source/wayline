@@ -1,0 +1,227 @@
+<script lang="ts">
+  // REQ: API-005 — the embedded web UI: sign-in/setup gate, navigation, pages.
+  import type { Component } from 'svelte';
+  import { api, type S } from './lib/api';
+  import { session, refreshSession, signOut } from './lib/session.svelte';
+  import { route, href } from './lib/router.svelte';
+  import Logo from './lib/components/Logo.svelte';
+  import Login from './pages/Login.svelte';
+  import Setup from './pages/Setup.svelte';
+  import Dashboard from './pages/Dashboard.svelte';
+  import Queries from './pages/Queries.svelte';
+  import Explain from './pages/Explain.svelte';
+  import Clients from './pages/Clients.svelte';
+  import Groups from './pages/Groups.svelte';
+  import Lists from './pages/Lists.svelte';
+  import Upstreams from './pages/Upstreams.svelte';
+  import LocalDns from './pages/LocalDns.svelte';
+  import Settings from './pages/Settings.svelte';
+
+  const pages: { path: string; label: string; page: Component }[] = [
+    { path: '/', label: 'Dashboard', page: Dashboard },
+    { path: '/queries', label: 'Query log', page: Queries },
+    { path: '/explain', label: 'Explain', page: Explain },
+    { path: '/clients', label: 'Clients', page: Clients },
+    { path: '/groups', label: 'Groups', page: Groups },
+    { path: '/lists', label: 'Lists', page: Lists },
+    { path: '/upstreams', label: 'Upstreams', page: Upstreams },
+    { path: '/local-dns', label: 'Local DNS', page: LocalDns },
+    { path: '/settings', label: 'Settings', page: Settings },
+  ];
+  const current = $derived(pages.find((p) => p.path === route.path) ?? pages[0]);
+
+  let menuOpen = $state(false);
+  let info = $state<S['SystemInfo'] | null>(null);
+
+  // Theme: follows the system unless chosen; the choice is kept in this browser.
+  function stored(): string | null {
+    try {
+      return localStorage.getItem('theme');
+    } catch {
+      return null;
+    }
+  }
+  let theme = $state(stored() ?? 'auto');
+  $effect(() => {
+    if (theme === 'auto') delete document.documentElement.dataset.theme;
+    else document.documentElement.dataset.theme = theme;
+    try {
+      if (theme === 'auto') localStorage.removeItem('theme');
+      else localStorage.setItem('theme', theme);
+    } catch {
+      // Private mode: the choice lasts for this page only.
+    }
+  });
+  const nextTheme = $derived(theme === 'auto' ? 'dark' : theme === 'dark' ? 'light' : 'auto');
+
+  void refreshSession();
+
+  $effect(() => {
+    if (session.user) {
+      api.info().then((i) => (info = i)).catch(() => {});
+    }
+  });
+
+  $effect(() => {
+    void route.path;
+    menuOpen = false;
+  });
+</script>
+
+{#if !session.loaded}
+  <p class="empty">Loading…</p>
+{:else if session.error && !session.user}
+  <main class="center">
+    <div class="notice bad">Can't reach Wayline: {session.error}</div>
+    <button onclick={refreshSession}>Retry</button>
+  </main>
+{:else if session.setupRequired}
+  <Setup />
+{:else if !session.user}
+  <Login />
+{:else}
+  <div class="layout" class:open={menuOpen}>
+    <header class="top">
+      <button class="menu" aria-label="Menu" aria-expanded={menuOpen} onclick={() => (menuOpen = !menuOpen)}>☰</button>
+      <a class="brand" href="#/"><Logo /> <span>Wayline</span></a>
+      {#if info}<span class="node muted small">{info.node}</span>{/if}
+      <span class="spacer"></span>
+      <button class="link small" onclick={() => (theme = nextTheme)} title="Theme">Theme: {theme}</button>
+      <span class="who small">{session.user.username} <span class="badge">{session.user.role}</span></span>
+      <button class="small" onclick={signOut}>Sign out</button>
+    </header>
+    <nav class="side" aria-label="Main">
+      {#each pages as p (p.path)}
+        <a href={href(p.path)} aria-current={current.path === p.path ? 'page' : undefined}>{p.label}</a>
+      {/each}
+    </nav>
+    <main class="content">
+      {#if info && !info.queryLog}
+        <div class="notice warn banner">The query log is off on this node: the query log and "Why?" from history are unavailable.</div>
+      {/if}
+      {#key current.path}
+        <current.page />
+      {/key}
+    </main>
+  </div>
+{/if}
+
+<style>
+  .layout {
+    display: grid;
+    grid-template-columns: 200px minmax(0, 1fr);
+    grid-template-rows: auto 1fr;
+    grid-template-areas: 'top top' 'side content';
+    min-height: 100vh;
+  }
+  .top {
+    grid-area: top;
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 8px 16px;
+    background: var(--brand);
+    color: #e8eef6;
+    position: sticky;
+    top: 0;
+    z-index: 10;
+  }
+  .top .link,
+  .top .muted {
+    color: #b9c7d4;
+  }
+  .top button.small {
+    min-height: 30px;
+    background: transparent;
+    color: #e8eef6;
+    border-color: #3a5263;
+  }
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    color: #e8eef6;
+    font-weight: 700;
+  }
+  .brand:hover {
+    text-decoration: none;
+  }
+  .who .badge {
+    background: #22394a;
+    color: #b9c7d4;
+  }
+  .menu {
+    display: none;
+    background: transparent;
+    color: #e8eef6;
+    border-color: #3a5263;
+  }
+  .side {
+    grid-area: side;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    padding: 12px 8px;
+    border-right: 1px solid var(--border);
+    background: var(--surface);
+  }
+  .side a {
+    padding: 8px 12px;
+    border-radius: 8px;
+    color: var(--text);
+  }
+  .side a:hover {
+    background: var(--surface-2);
+    text-decoration: none;
+  }
+  .side a[aria-current='page'] {
+    background: var(--surface-2);
+    font-weight: 600;
+    box-shadow: inset 3px 0 0 var(--accent);
+  }
+  .content {
+    grid-area: content;
+    padding: 20px;
+    min-width: 0;
+  }
+  .banner {
+    margin-bottom: 16px;
+  }
+  .center {
+    min-height: 100vh;
+    display: grid;
+    place-content: center;
+    gap: 12px;
+    padding: 16px;
+  }
+
+  @media (max-width: 760px) {
+    .layout {
+      grid-template-columns: minmax(0, 1fr);
+      grid-template-areas: 'top' 'content';
+    }
+    .menu {
+      display: inline-block;
+    }
+    .node,
+    .who {
+      display: none;
+    }
+    .side {
+      display: none;
+      position: fixed;
+      top: 50px;
+      left: 0;
+      bottom: 0;
+      width: min(260px, 80vw);
+      z-index: 15;
+      box-shadow: var(--shadow);
+    }
+    .layout.open .side {
+      display: flex;
+    }
+    .content {
+      padding: 12px;
+    }
+  }
+</style>
