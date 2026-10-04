@@ -1,0 +1,16 @@
+apiVersion: v2
+name: wayline
+description: >-
+  Wayline: a filtering, encrypted, observable DNS resolver with a built-in web UI and API.
+type: application
+# REQ: OPS-002 — chart version; appVersion is the image tag used when image.tag is empty.
+version: 0.1.0
+appVersion: "edge"
+kubeVersion: ">=1.26.0-0"
+home: https://miguellzzz72-source.github.io/wayline/
+sources:
+  - https://github.com/miguellzzz72-source/wayline
+keywords: [dns, resolver, adblock, dot, doh, prometheus]
+maintainers:
+  - name: Wayline
+    url: https://github.com/miguellzzz72-source/wayline
