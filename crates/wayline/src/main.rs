@@ -3,6 +3,7 @@
 // REQ: NFR-003 — no unsafe outside wayline-net.
 #![forbid(unsafe_code)]
 
+mod api_backend;
 mod explain;
 mod http;
 mod lists;

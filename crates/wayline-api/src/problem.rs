@@ -1,0 +1,130 @@
+//! RFC 9457 problem details (`application/problem+json`) with a stable `code` and an
+//! actionable `hint` (`spec/07` §1, AGT-001).
+
+use axum::http::{StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use serde::Serialize;
+use utoipa::ToSchema;
+
+/// Stable error codes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Code {
+    /// A parameter is missing, malformed, or out of range.
+    InvalidParameter,
+    /// No such route or object.
+    NotFound,
+    /// The `scope` needs clustering.
+    UnsupportedScope,
+    /// The feature is off or not ready (for example, the query log).
+    Unavailable,
+    /// A server-side failure; retrying may help.
+    Internal,
+}
+
+impl Code {
+    const fn uri(self) -> &'static str {
+        match self {
+            Self::InvalidParameter => "https://wayline.dev/problems/invalid_parameter",
+            Self::NotFound => "https://wayline.dev/problems/not_found",
+            Self::UnsupportedScope => "https://wayline.dev/problems/unsupported_scope",
+            Self::Unavailable => "https://wayline.dev/problems/unavailable",
+            Self::Internal => "https://wayline.dev/problems/internal",
+        }
+    }
+
+    const fn title(self) -> &'static str {
+        match self {
+            Self::InvalidParameter => "Invalid parameter",
+            Self::NotFound => "Not found",
+            Self::UnsupportedScope => "Unsupported scope",
+            Self::Unavailable => "Temporarily unavailable",
+            Self::Internal => "Internal error",
+        }
+    }
+
+    const fn status(self) -> StatusCode {
+        match self {
+            Self::InvalidParameter | Self::UnsupportedScope => StatusCode::BAD_REQUEST,
+            Self::NotFound => StatusCode::NOT_FOUND,
+            Self::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
+            Self::Internal => StatusCode::INTERNAL_SERVER_ERROR,
+        }
+    }
+}
+
+/// An API error.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+#[schema(example = json!({
+    "type": "https://wayline.dev/problems/invalid_parameter",
+    "title": "Invalid parameter",
+    "status": 400,
+    "code": "invalid_parameter",
+    "detail": "`from`: `yesterday`: expected RFC 3339 time (2026-10-03T12:00:00Z) or a relative offset (-24h)",
+    "hint": "Use a relative offset such as -24h, or RFC 3339 such as 2026-10-03T00:00:00Z."
+}))]
+pub struct Problem {
+    /// URI identifying the problem type.
+    #[serde(rename = "type")]
+    pub kind: &'static str,
+    /// Short, human-readable summary of the problem type.
+    pub title: &'static str,
+    /// HTTP status code.
+    pub status: u16,
+    /// Stable machine-readable code.
+    pub code: Code,
+    /// What went wrong in this request.
+    pub detail: String,
+    /// What to do about it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
+}
+
+impl Problem {
+    pub fn new(code: Code, detail: impl Into<String>) -> Self {
+        Self {
+            kind: code.uri(),
+            title: code.title(),
+            status: code.status().as_u16(),
+            code,
+            detail: detail.into(),
+            hint: None,
+        }
+    }
+
+    #[must_use]
+    pub fn hint(mut self, hint: impl Into<String>) -> Self {
+        self.hint = Some(hint.into());
+        self
+    }
+
+    pub fn invalid(detail: impl Into<String>) -> Self {
+        Self::new(Code::InvalidParameter, detail)
+    }
+
+    pub fn not_found(detail: impl Into<String>) -> Self {
+        Self::new(Code::NotFound, detail)
+    }
+
+    pub fn unavailable(detail: impl Into<String>) -> Self {
+        Self::new(Code::Unavailable, detail)
+    }
+
+    pub fn internal(detail: impl Into<String>) -> Self {
+        Self::new(Code::Internal, detail)
+    }
+}
+
+impl IntoResponse for Problem {
+    fn into_response(self) -> Response {
+        let status = self.code.status();
+        let body = serde_json::to_vec(&self).unwrap_or_default();
+        (
+            status,
+            [(header::CONTENT_TYPE, "application/problem+json")],
+            body,
+        )
+            .into_response()
+    }
+}
