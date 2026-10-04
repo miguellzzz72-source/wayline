@@ -117,8 +117,8 @@ sudo -u wayline wayline auth setup-token -c /etc/wayline/wayline.toml</code></pr
       <text x="777" y="148" text-anchor="middle" fill="#e8eef6" font-size="12">ServiceMonitor · alerts</text>
     </svg>
   </figure>
-<pre><code>git clone https://github.com/miguellzzz72-source/wayline
-helm install wayline wayline/deploy/helm/wayline -n wayline --create-namespace \
+<pre><code>helm install wayline oci://ghcr.io/miguellzzz72-source/charts/wayline --version &lt;version&gt; \
+  -n wayline --create-namespace \
   --set service.dns.annotations."metallb\.universe\.tf/loadBalancerIPs"=192.168.1.53
 kubectl -n wayline get svc wayline-dns     # EXTERNAL-IP: your DNS server address
 kubectl -n wayline exec wayline-0 -- /usr/local/bin/wayline auth setup-token \

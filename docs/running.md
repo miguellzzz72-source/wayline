@@ -86,9 +86,12 @@ Re-running it upgrades the binary in place. `sudo wayline self-update --restart`
 Then point your router's DHCP DNS server setting at the Pi's address so every device uses it.
 
 ## Kubernetes (Helm)
-The chart is in `deploy/helm/wayline` (k8s 1.26+, amd64 and arm64):
+The chart is published with every release as an OCI artifact (k8s 1.26+, amd64 and arm64).
+Use a release version, or `0.1.0-edge.<n>` builds that follow `main`. Its source is in
+`deploy/helm/wayline`, and `helm install wayline deploy/helm/wayline` from a checkout works too:
 ```sh
-helm install wayline deploy/helm/wayline -n wayline --create-namespace \
+helm install wayline oci://ghcr.io/miguellzzz72-source/charts/wayline --version <version> \
+  -n wayline --create-namespace \
   --set service.dns.annotations."metallb\.universe\.tf/loadBalancerIPs"=192.168.1.53
 kubectl -n wayline get svc wayline-dns          # EXTERNAL-IP: point clients (DHCP) here
 ```
