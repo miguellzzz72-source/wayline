@@ -149,9 +149,9 @@ kubectl -n wayline exec wayline-0 -- /usr/local/bin/wayline auth setup-token \
       <text x="450" y="90" text-anchor="middle" class="svg-sub">mTLS · signed config</text>
       <text x="450" y="118" text-anchor="middle" class="svg-sub">one management plane</text>
     </svg>
-    <figcaption>Until shared configuration lands, run both and give DHCP two DNS servers: each answers independently, with its own configuration.</figcaption>
+    <figcaption>Give DHCP both DNS servers: each answers on its own, from the same replicated configuration.</figcaption>
   </figure>
-  <p>Nodes can already form a cluster and keep an mTLS link: <code>wayline cluster init --name home --advertise https://192.168.3.2:8443</code> on the first node, <code>wayline cluster token create</code> there, then <code>wayline cluster join tt_join_…</code> on the other. Only the first node's port 8443 must be reachable; the others connect out. Shared configuration, failover, and one management plane follow in the next steps.</p>
+  <p>Nodes can already form a cluster and keep an mTLS link: <code>wayline cluster init --name home --advertise https://192.168.3.2:8443</code> on the first node, <code>wayline cluster token create</code> there, then <code>wayline cluster join tt_join_…</code> on the other. Only the first node's port 8443 must be reachable; the others connect out. The first node's configuration and blocklists then reach every node within seconds (signed, and only what changed), and each node keeps answering from its last copy if the link drops. Failover and one management plane follow in the next steps.</p>
 </section>
 
 <section id="router">
