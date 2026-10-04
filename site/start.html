@@ -77,9 +77,11 @@ cargo build --release
 <pre><code># planned (roadmap M4): same image, Docker Compose
 docker compose up -d</code></pre>
         </div>
-        <div class="panel"><h3>Kubernetes (coming soon)</h3>
-<pre><code># planned (roadmap M4)
-helm install wayline oci://ghcr.io/miguellzzz72-source/charts/wayline</code></pre>
+        <div class="panel"><h3>Kubernetes (Helm, one replica)</h3>
+<pre><code>git clone https://github.com/miguellzzz72-source/wayline
+helm install wayline wayline/deploy/helm/wayline -n wayline --create-namespace
+kubectl -n wayline get svc wayline-dns   # EXTERNAL-IP: hand this out in DHCP</code></pre>
+        <p class="muted">One LoadBalancer for UDP and TCP 53 with <code>externalTrafficPolicy: Local</code>, so every device shows up with its own address. If something hides them anyway (a node, a Docker bridge, a router forwarding DNS), the UI says "client IPs appear masked" and links to the fix.</p>
         </div>
       </div>
     </div>
