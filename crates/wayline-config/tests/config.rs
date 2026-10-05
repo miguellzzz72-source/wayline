@@ -133,6 +133,10 @@ fn ops_005_unknown_env_vars_warn_not_fail() {
             ("WAYLINE_SERVICE_HOST", "10.0.0.1"),
             ("WAYLINE_PORT", "udp://10.0.0.1:53"),
             ("WAYLINE_CONFIG", "/etc/wayline/wayline.toml"),
+            // T6.14 — the Helm charts' downward-API variables are the binary's own.
+            ("WAYLINE_KUBE_NODE", "k3s-1"),
+            ("WAYLINE_POD", "wayline-resolver-7d9f"),
+            ("WAYLINE_NODE_IPS", "192.168.5.2"),
         ])
         .load()
         .unwrap();
@@ -142,7 +146,11 @@ fn ops_005_unknown_env_vars_warn_not_fail() {
         .iter()
         .filter(|w| w.contains("unknown environment variable"))
         .collect();
-    assert_eq!(unknown.len(), 2, "WAYLINE_CONFIG is reserved: {unknown:?}");
+    assert_eq!(
+        unknown.len(),
+        2,
+        "WAYLINE_CONFIG, _KUBE_NODE, _POD, _NODE_IPS are reserved: {unknown:?}"
+    );
 }
 
 #[test]
