@@ -103,7 +103,11 @@ pub(crate) fn api_router(src: Arc<Sources>, auth: Arc<wayline_api::auth::Auth>) 
     // REQ: CLU-002 — in a cluster, reads cover every node, and this node answers its peers'.
     let backend: wayline_api::Shared = match &src.cluster {
         Some(c) => {
-            c.set_rpc_handler(crate::federated::rpc_handler(Arc::clone(&local)));
+            c.set_rpc_handler(crate::federated::rpc_handler(
+                Arc::clone(&src),
+                Arc::clone(&local),
+                Arc::clone(c),
+            ));
             Arc::new(crate::federated::Federated::new(local, Arc::clone(c)))
         }
         None => local,
