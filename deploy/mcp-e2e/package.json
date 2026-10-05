@@ -1,0 +1,9 @@
+{
+  "name": "wayline-mcp-e2e",
+  "private": true,
+  "type": "module",
+  "description": "REQ: AGT-006 — Wayline's MCP server against the official MCP TypeScript SDK client.",
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.17.0"
+  }
+}
