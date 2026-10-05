@@ -135,6 +135,7 @@ pub async fn authenticate(
     let https = is_https(&headers);
     let ip = remote(&auth, req.extensions(), &headers);
     let (session, bearer, basic) = presented(&headers);
+    let auth2 = Arc::clone(&auth);
     let result = blocking(move || {
         let p = Presented {
             session: session.as_deref(),
@@ -143,7 +144,7 @@ pub async fn authenticate(
             https,
             remote: Some(ip),
         };
-        auth.authenticate(&p, now())
+        auth2.authenticate(&p, now())
     })
     .await;
     let principal = match result {
@@ -170,8 +171,66 @@ pub async fn authenticate(
                 .into_response();
         }
     }
+    // REQ: AGT-004, AGT-005, AGT-009 — agent tokens: scopes, group, rate, reason, kill switch.
+    let mut principal = principal;
+    if let (Some(grant), Via::Token { id }) = (principal.agent.as_mut(), &principal.via) {
+        grant.client = headers
+            .get("x-wayline-client")
+            .and_then(|v| v.to_str().ok())
+            .map(|c| {
+                c.chars()
+                    .filter(|ch| !ch.is_control())
+                    .take(100)
+                    .collect::<String>()
+            })
+            .filter(|c| !c.trim().is_empty());
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+        let why = reason(&headers);
+        if let Err(p) = super::agent::check(
+            auth.agents(),
+            grant,
+            id,
+            req.method(),
+            req.uri().path(),
+            why.as_deref(),
+            now_ms,
+        ) {
+            return p.into_response();
+        }
+        // REQ: AGT-004 — a group-restricted agent's reads are narrowed to its group,
+        // whatever `group` it asked for.
+        if let Some(g) = &grant.group
+            && matches!(req.uri().path(), "/api/v1/queries" | "/api/v1/stats/top")
+            && let Some(uri) = with_group(req.uri(), g)
+        {
+            *req.uri_mut() = uri;
+        }
+    }
     req.extensions_mut().insert(principal);
     next.run(req).await
+}
+
+/// `uri` with its `group` query parameter replaced by `group`.
+fn with_group(uri: &axum::http::Uri, group: &str) -> Option<axum::http::Uri> {
+    let mut parts: Vec<String> = uri
+        .query()
+        .unwrap_or_default()
+        .split('&')
+        .filter(|kv| !kv.is_empty() && kv.split('=').next() != Some("group"))
+        .map(str::to_owned)
+        .collect();
+    let mut enc = String::new();
+    for b in group.bytes() {
+        if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
+            enc.push(char::from(b));
+        } else {
+            let _ = std::fmt::Write::write_fmt(&mut enc, format_args!("%{b:02X}"));
+        }
+    }
+    parts.push(format!("group={enc}"));
+    format!("{}?{}", uri.path(), parts.join("&")).parse().ok()
 }
 
 async fn require(min: Role, req: axum::extract::Request, next: Next) -> Response {
@@ -277,10 +336,13 @@ pub struct OidcStart {
 #[derive(Debug, Clone, Default, Deserialize, utoipa::IntoParams)]
 #[into_params(parameter_in = Query)]
 pub struct OidcCallback {
+    /// The authorization code from the provider.
     pub code: Option<String>,
+    /// The value Wayline sent at the start, checked against the sign-in cookie.
     pub state: Option<String>,
     /// Set instead of `code` when the user cancelled or the provider refused.
     pub error: Option<String>,
+    /// The provider's explanation of `error`.
     pub error_description: Option<String>,
 }
 
@@ -363,7 +425,19 @@ pub struct RecoveryCodes {
 pub struct TokenInfo {
     pub id: String,
     pub name: String,
+    /// `user` (acts with `scope`) or `agent` (acts with `scopes`; AGT-004).
+    pub kind: TokenKind,
+    /// For user tokens. Agent tokens show the closest equivalent.
     pub scope: Scope,
+    /// For agent tokens: what it may do (e.g. `analytics:read`, `config:write:clients`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub scopes: Vec<String>,
+    /// For agent tokens: restricted to this client group.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+    /// For agent tokens: requests per minute (default: `[agents] rate_per_minute`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rate_per_minute: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub expires_unix_seconds: Option<u64>,
     pub created_unix_seconds: u64,
@@ -374,12 +448,36 @@ pub struct TokenInfo {
 #[derive(Debug, Clone, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct CreateToken {
-    /// What it's for (`grafana`, `homepage-widget`).
+    /// What it's for (`grafana`, `homepage-widget`, `claude-assistant`).
     pub name: String,
-    /// Default: `read`.
+    /// `user` (default) or `agent`: an AI agent or automation, limited to `scopes`, rate
+    /// limited, attributed as `agent:<name>` in the audit log, and switched off with
+    /// `[agents] enabled = false`.
+    pub kind: Option<TokenKind>,
+    /// User tokens. Default: `read`.
     pub scope: Option<Scope>,
+    /// Agent tokens: any of `analytics:read`, `querylog:read`, `config:read`,
+    /// `config:write:clients`, `config:write:records`, `config:write:forwards`
+    /// (`config:write:*` for all three), `ops:pause`, `ops:cache`, `cluster:admin`.
+    /// Default: `analytics:read` and `config:read` (read-only, no query log). Each needs a
+    /// role you have.
+    #[serde(default)]
+    pub scopes: Vec<String>,
+    /// Agent tokens: only this client group's devices and queries.
+    pub group: Option<String>,
+    /// Agent tokens: requests per minute (default: `[agents] rate_per_minute`, 120).
+    pub rate_per_minute: Option<u32>,
     /// Default: never expires.
     pub expires_in_days: Option<u32>,
+}
+
+/// Whether a token is for a person's scripts or for an agent (AGT-004).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum TokenKind {
+    #[default]
+    User,
+    Agent,
 }
 
 #[derive(Debug, Clone, Serialize, ToSchema)]
@@ -470,7 +568,19 @@ fn token_info(t: &wayline_store::state::Token) -> TokenInfo {
     TokenInfo {
         id: t.id.clone(),
         name: t.name.clone(),
+        kind: if t.agent_scopes.is_some() {
+            TokenKind::Agent
+        } else {
+            TokenKind::User
+        },
         scope: Scope::parse(&t.scope).unwrap_or(Scope::Read),
+        scopes: t
+            .agent_scopes
+            .as_deref()
+            .map(|s| s.split_whitespace().map(str::to_owned).collect())
+            .unwrap_or_default(),
+        group: t.agent_group.clone(),
+        rate_per_minute: t.agent_rate_per_minute,
         expires_unix_seconds: t.expires,
         created_unix_seconds: t.created,
         last_used_unix_seconds: t.last_used,
@@ -611,7 +721,7 @@ fn audit_info(e: wayline_store::state::AuditEntry) -> AuditInfo {
 /// its owner for API tokens), from where, why (`X-Wayline-Reason`), and what changed. Append-only and
 /// hash-chained; check it with GET /audit/verify.
 #[utoipa::path(get, path = "/api/v1/audit", tag = "auth", params(AuditParams),
-    responses((status = 200, body = AuditPage), (status = 400, body = Problem), (status = 403, body = Problem)))]
+    responses((status = 200, body = AuditPage, description = "The result."), (status = 400, body = Problem, description = "Invalid request: problem+json says which parameter and how to fix it."), (status = 403, body = Problem, description = "Signed in, but not allowed to do this (role, token scope, or agent restriction).")))]
 pub(crate) async fn audit_log(
     State(auth): State<AuthState>,
     axum::extract::Query(q): axum::extract::Query<AuditParams>,
@@ -650,7 +760,7 @@ pub(crate) async fn audit_log(
 /// edited at or before that entry outside Wayline. Compare `headHash` with a value you
 /// saved earlier to detect removed entries at the end.
 #[utoipa::path(get, path = "/api/v1/audit/verify", tag = "auth",
-    responses((status = 200, body = AuditVerify), (status = 403, body = Problem)))]
+    responses((status = 200, body = AuditVerify, description = "The result."), (status = 403, body = Problem, description = "Signed in, but not allowed to do this (role, token scope, or agent restriction).")))]
 pub(crate) async fn audit_verify(
     State(auth): State<AuthState>,
 ) -> Result<Json<AuditVerify>, Problem> {
@@ -673,7 +783,7 @@ pub(crate) async fn audit_verify(
 /// Whether first-run setup is needed, and who the request is signed in as (if anyone),
 /// with the session's CSRF token. Public; the UI calls it on load.
 #[utoipa::path(get, path = "/api/v1/auth/status", tag = "auth",
-    responses((status = 200, body = AuthStatus)))]
+    responses((status = 200, body = AuthStatus, description = "The result.")))]
 pub(crate) async fn status(
     State(auth): State<AuthState>,
     headers: HeaderMap,
@@ -726,7 +836,7 @@ pub(crate) async fn status(
 /// Only while no user exists. `setupToken` is printed in the server log at startup and saved
 /// in `<data_dir>/setup-token`. Signs the new admin in (sets the session cookie).
 #[utoipa::path(post, path = "/api/v1/auth/setup", tag = "auth", request_body = SetupRequest,
-    responses((status = 201, body = LoginResponse), (status = 401, body = Problem),
+    responses((status = 201, body = LoginResponse, description = "Created."), (status = 401, body = Problem, description = "Not signed in, or the credentials are wrong."),
         (status = 409, body = Problem, description = "Setup is already done.")))]
 pub(crate) async fn setup(
     State(auth): State<AuthState>,
@@ -765,8 +875,8 @@ pub(crate) async fn setup(
 /// cookie and returns the CSRF token to send as `X-CSRF-Token` on changes. Repeated failures
 /// lock the username and the address out for a while (429).
 #[utoipa::path(post, path = "/api/v1/auth/login", tag = "auth", request_body = LoginRequest,
-    responses((status = 200, body = LoginResponse), (status = 401, body = Problem),
-        (status = 429, body = Problem)))]
+    responses((status = 200, body = LoginResponse, description = "The result."), (status = 401, body = Problem, description = "Not signed in, or the credentials are wrong."),
+        (status = 429, body = Problem, description = "Too many requests: wait for Retry-After seconds.")))]
 pub(crate) async fn login(
     State(auth): State<AuthState>,
     headers: HeaderMap,
@@ -887,7 +997,7 @@ fn login_error(message: &str) -> Response {
 #[utoipa::path(get, path = "/api/v1/auth/oidc/{id}/start", tag = "auth",
     params(("id" = String, Path, description = "Provider ID"), OidcStart),
     responses((status = 302, description = "To the provider's sign-in page."),
-        (status = 404, body = Problem), (status = 503, body = Problem)))]
+        (status = 404, body = Problem, description = "Not found."), (status = 503, body = Problem, description = "Not available on this node right now.")))]
 pub(crate) async fn oidc_start(
     State(auth): State<AuthState>,
     headers: HeaderMap,
@@ -971,7 +1081,7 @@ pub(crate) async fn oidc_callback(
 ///
 /// The signed-in user: role (capped by a token's scope), two-factor state, unused recovery
 /// codes, and how this request authenticated.
-#[utoipa::path(get, path = "/api/v1/auth/me", tag = "auth", responses((status = 200, body = Me)))]
+#[utoipa::path(get, path = "/api/v1/auth/me", tag = "auth", responses((status = 200, body = Me, description = "The result.")))]
 pub(crate) async fn get_me(
     State(auth): State<AuthState>,
     req_ext: axum::http::Extensions,
@@ -988,7 +1098,7 @@ pub(crate) async fn get_me(
 ///
 /// Needs the current password. Ends every other session of this user.
 #[utoipa::path(post, path = "/api/v1/auth/password", tag = "auth", request_body = PasswordChange,
-    responses((status = 204, description = "Changed."), (status = 401, body = Problem)))]
+    responses((status = 204, description = "Changed."), (status = 401, body = Problem, description = "Not signed in, or the credentials are wrong.")))]
 pub(crate) async fn change_password(
     State(auth): State<AuthState>,
     headers: HeaderMap,
@@ -1031,7 +1141,7 @@ pub(crate) async fn change_password(
 /// Returns a new TOTP secret (base32 and an `otpauth://` URL for a QR code). Nothing is
 /// enforced until POST /auth/totp/enable confirms a code from the app.
 #[utoipa::path(post, path = "/api/v1/auth/totp/setup", tag = "auth",
-    responses((status = 200, body = TotpSetup), (status = 409, body = Problem)))]
+    responses((status = 200, body = TotpSetup, description = "The result."), (status = 409, body = Problem, description = "Conflicts with the current state: problem+json says what to change.")))]
 pub(crate) async fn totp_setup(
     State(auth): State<AuthState>,
     req_ext: axum::http::Extensions,
@@ -1062,7 +1172,7 @@ pub(crate) async fn totp_setup(
 /// Confirms a current code from the app enrolled with POST /auth/totp/setup, turns
 /// enforcement on, and returns ten single-use recovery codes (shown only now).
 #[utoipa::path(post, path = "/api/v1/auth/totp/enable", tag = "auth", request_body = TotpCode,
-    responses((status = 200, body = RecoveryCodes), (status = 401, body = Problem)))]
+    responses((status = 200, body = RecoveryCodes, description = "The result."), (status = 401, body = Problem, description = "Not signed in, or the credentials are wrong.")))]
 pub(crate) async fn totp_enable(
     State(auth): State<AuthState>,
     headers: HeaderMap,
@@ -1104,7 +1214,7 @@ pub(crate) async fn totp_enable(
 ///
 /// Needs the current password. Removes the TOTP secret and the unused recovery codes.
 #[utoipa::path(post, path = "/api/v1/auth/totp/disable", tag = "auth", request_body = PasswordConfirm,
-    responses((status = 204, description = "Off."), (status = 401, body = Problem)))]
+    responses((status = 204, description = "Off."), (status = 401, body = Problem, description = "Not signed in, or the credentials are wrong.")))]
 pub(crate) async fn totp_disable(
     State(auth): State<AuthState>,
     headers: HeaderMap,
@@ -1136,7 +1246,7 @@ pub(crate) async fn totp_disable(
 ///
 /// Name, scope, expiry, and last use. The secrets themselves are never shown again.
 #[utoipa::path(get, path = "/api/v1/tokens", tag = "auth",
-    responses((status = 200, body = Listed<TokenInfo>)))]
+    responses((status = 200, body = Listed<TokenInfo>, description = "The result.")))]
 pub(crate) async fn list_tokens(
     State(auth): State<AuthState>,
     req_ext: axum::http::Extensions,
@@ -1157,7 +1267,7 @@ pub(crate) async fn list_tokens(
 /// `read` acts as viewer, `write` as operator, `admin` as admin, never above the owner's role.
 /// The token is shown only in this response.
 #[utoipa::path(post, path = "/api/v1/tokens", tag = "auth", request_body = CreateToken,
-    responses((status = 201, body = NewToken), (status = 403, body = Problem)))]
+    responses((status = 201, body = NewToken, description = "Created."), (status = 403, body = Problem, description = "Signed in, but not allowed to do this (role, token scope, or agent restriction).")))]
 pub(crate) async fn create_token(
     State(auth): State<AuthState>,
     headers: HeaderMap,
@@ -1172,7 +1282,17 @@ pub(crate) async fn create_token(
         if name.is_empty() || name.len() > 64 {
             return Err(Problem::invalid("`name`: 1-64 characters"));
         }
-        let scope = r.scope.unwrap_or(Scope::Read);
+        if p.agent.is_some() {
+            return Err(Problem::new(Code::Forbidden, "agents can't create tokens"));
+        }
+        let kind = r.kind.unwrap_or_default();
+        let agent = agent_scopes(&r, kind, p.role)?;
+        let scope = match &agent {
+            Some((_, Role::Admin)) => Scope::Admin,
+            Some((_, Role::Operator)) => Scope::Write,
+            Some(_) => Scope::Read,
+            None => r.scope.unwrap_or(Scope::Read),
+        };
         if scope.role() > p.role {
             return Err(Problem::new(
                 Code::Forbidden,
@@ -1197,6 +1317,12 @@ pub(crate) async fn create_token(
                 now,
             )
             .map_err(db)?;
+        if let Some((scopes, _)) = &agent {
+            let list: Vec<&str> = scopes.iter().map(String::as_str).collect();
+            auth.state()
+                .set_token_agent(&id, &list.join(" "), r.group.as_deref(), r.rate_per_minute)
+                .map_err(db)?;
+        }
         let t = auth
             .state()
             .token(&id)
@@ -1206,7 +1332,11 @@ pub(crate) async fn create_token(
             &auth.actor(&p, ip, why),
             "token.create",
             &id,
-            &serde_json::json!({ "name": name, "scope": scope.as_str(), "owner": p.username, "expiresUnixSeconds": expires }),
+            &serde_json::json!({
+                "name": name, "kind": if agent.is_some() { "agent" } else { "user" },
+                "scope": scope.as_str(), "scopes": agent.as_ref().map(|(s, _)| s),
+                "group": r.group, "owner": p.username, "expiresUnixSeconds": expires
+            }),
         );
         Ok((
             StatusCode::CREATED,
@@ -1219,12 +1349,59 @@ pub(crate) async fn create_token(
     .await
 }
 
+/// REQ: AGT-004 — an agent token's scopes (read-only by default) and the role they need,
+/// checked against the creator's role; `None` for user tokens.
+fn agent_scopes(
+    r: &CreateToken,
+    kind: TokenKind,
+    creator: Role,
+) -> Result<Option<(std::collections::BTreeSet<String>, Role)>, Problem> {
+    if kind != TokenKind::Agent {
+        if !r.scopes.is_empty() || r.group.is_some() || r.rate_per_minute.is_some() {
+            return Err(Problem::invalid(
+                "`scopes`, `group`, and `ratePerMinute` are for agent tokens",
+            )
+            .hint("Send \"kind\": \"agent\"."));
+        }
+        return Ok(None);
+    }
+    let wanted: Vec<String> = if r.scopes.is_empty() {
+        super::agent::DEFAULT_SCOPES
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect()
+    } else {
+        r.scopes.clone()
+    };
+    let scopes = super::agent::parse_scopes(&wanted)?;
+    let needs = super::agent::implied_role(&scopes);
+    if needs > creator {
+        return Err(Problem::new(
+            Code::Forbidden,
+            format!(
+                "these scopes need the {} role; you have {}",
+                needs.as_str(),
+                creator.as_str()
+            ),
+        ));
+    }
+    if let Some(g) = &r.group
+        && (g.trim().is_empty() || g.len() > 64)
+    {
+        return Err(Problem::invalid("`group`: 1-64 characters"));
+    }
+    if r.rate_per_minute == Some(0) {
+        return Err(Problem::invalid("`ratePerMinute`: at least 1"));
+    }
+    Ok(Some((scopes, needs)))
+}
+
 /// Revoke one of my API tokens.
 ///
 /// By the `id` from GET /tokens. Takes effect immediately; other tokens are unaffected.
 #[utoipa::path(delete, path = "/api/v1/tokens/{id}", tag = "auth",
     params(("id" = String, Path, description = "Token ID")),
-    responses((status = 204, description = "Revoked."), (status = 404, body = Problem)))]
+    responses((status = 204, description = "Revoked."), (status = 404, body = Problem, description = "Not found.")))]
 pub(crate) async fn delete_token(
     State(auth): State<AuthState>,
     headers: HeaderMap,
@@ -1255,7 +1432,7 @@ pub(crate) async fn delete_token(
 ///
 /// Every user with role, status, and two-factor state.
 #[utoipa::path(get, path = "/api/v1/users", tag = "auth",
-    responses((status = 200, body = Listed<UserInfo>), (status = 403, body = Problem)))]
+    responses((status = 200, body = Listed<UserInfo>, description = "The result."), (status = 403, body = Problem, description = "Signed in, but not allowed to do this (role, token scope, or agent restriction).")))]
 pub(crate) async fn list_users(
     State(auth): State<AuthState>,
 ) -> Result<Json<Listed<UserInfo>>, Problem> {
@@ -1277,7 +1454,7 @@ pub(crate) async fn list_users(
 ///
 /// `role` is `viewer`, `operator`, or `admin`. The password needs at least 10 characters.
 #[utoipa::path(post, path = "/api/v1/users", tag = "auth", request_body = CreateUser,
-    responses((status = 201, body = UserInfo), (status = 409, body = Problem)))]
+    responses((status = 201, body = UserInfo, description = "Created."), (status = 409, body = Problem, description = "Conflicts with the current state: problem+json says what to change.")))]
 pub(crate) async fn create_user(
     State(auth): State<AuthState>,
     headers: HeaderMap,
@@ -1312,7 +1489,7 @@ pub(crate) async fn create_user(
 /// The last enabled admin can't be demoted or disabled.
 #[utoipa::path(patch, path = "/api/v1/users/{id}", tag = "auth", request_body = UpdateUser,
     params(("id" = i64, Path, description = "User ID")),
-    responses((status = 200, body = UserInfo), (status = 404, body = Problem), (status = 409, body = Problem)))]
+    responses((status = 200, body = UserInfo, description = "The result."), (status = 404, body = Problem, description = "Not found."), (status = 409, body = Problem, description = "Conflicts with the current state: problem+json says what to change.")))]
 pub(crate) async fn update_user(
     State(auth): State<AuthState>,
     headers: HeaderMap,
@@ -1394,7 +1571,7 @@ pub(crate) async fn update_user(
 /// Also deletes their sessions and tokens. The last enabled admin can't be deleted.
 #[utoipa::path(delete, path = "/api/v1/users/{id}", tag = "auth",
     params(("id" = i64, Path, description = "User ID")),
-    responses((status = 204, description = "Deleted."), (status = 404, body = Problem), (status = 409, body = Problem)))]
+    responses((status = 204, description = "Deleted."), (status = 404, body = Problem, description = "Not found."), (status = 409, body = Problem, description = "Conflicts with the current state: problem+json says what to change.")))]
 pub(crate) async fn delete_user(
     State(auth): State<AuthState>,
     headers: HeaderMap,
@@ -1424,4 +1601,20 @@ pub(crate) async fn delete_user(
         Ok(StatusCode::NO_CONTENT)
     })
     .await
+}
+
+#[cfg(test)]
+mod group_tests {
+    // REQ: AGT-004 — the restricted group replaces whatever `group` was asked for.
+    #[test]
+    fn agt_004_group_is_forced_into_the_query() {
+        let u: axum::http::Uri = "/api/v1/queries?group=adults&limit=5".parse().unwrap();
+        let out = super::with_group(&u, "kids room").unwrap();
+        assert_eq!(out.to_string(), "/api/v1/queries?limit=5&group=kids%20room");
+        let bare: axum::http::Uri = "/api/v1/stats/top".parse().unwrap();
+        assert_eq!(
+            super::with_group(&bare, "kids").unwrap().to_string(),
+            "/api/v1/stats/top?group=kids"
+        );
+    }
 }
