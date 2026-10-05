@@ -247,6 +247,10 @@ jobs:
             https://github.com/miguellzzz72-source/wayline/releases/download/edge/wayline-x86_64-linux
           chmod +x "$RUNNER_TEMP/wayline-old"
           bash deploy/cluster/upgrade-e2e.sh "$RUNNER_TEMP/wayline-old" target/bench-fast/wayline
+      # REQ: API-007 (T6.3) — Pi-hole import from real Teleporter exports of the official v6
+      # and v5 images (Docker), then the imported configuration's answers.
+      - name: Pi-hole import (v6 and v5 Teleporter)
+        run: bash deploy/pihole-import-e2e.sh target/bench-fast/wayline
       # REQ: DNS-011 (T6.1) — DNSSEC validation against the real DNS tree (needs internet).
       - name: DNSSEC validation (live)
         run: bash deploy/dnssec-e2e.sh target/bench-fast/wayline
