@@ -5,6 +5,7 @@
 // REQ: NFR-003 — no unsafe outside wayline-net.
 #![forbid(unsafe_code)]
 
+pub mod election;
 pub mod net;
 pub mod node;
 pub mod pki;
