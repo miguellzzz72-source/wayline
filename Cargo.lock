@@ -3227,6 +3227,7 @@ dependencies = [
  "parking_lot",
  "wayline-config",
  "wayline-proto",
+ "xxhash-rust",
 ]
 
 [[package]]
