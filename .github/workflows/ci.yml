@@ -247,6 +247,11 @@ jobs:
             https://github.com/miguellzzz72-source/wayline/releases/download/edge/wayline-x86_64-linux
           chmod +x "$RUNNER_TEMP/wayline-old"
           bash deploy/cluster/upgrade-e2e.sh "$RUNNER_TEMP/wayline-old" target/bench-fast/wayline
+      # REQ: CLU-003 (T5.12 AC) — the cluster's configuration from a Git repository (served by
+      # git upload-pack over HTTP): same commit everywhere, invalid and force-pushed commits
+      # refused, outages harmless, a promoted node keeps following.
+      - name: Cluster configuration from Git
+        run: bash deploy/cluster/git-e2e.sh target/bench-fast/wayline
       # REQ: CLU-009 (T5.10 AC) — Helm mode: scaled on kind with this build: resolver pods join
       # and sync, answer DNS; a node outside Kubernetes joins; a deleted pod expires.
       - name: Install kind
