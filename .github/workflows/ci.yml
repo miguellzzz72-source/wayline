@@ -239,6 +239,14 @@ jobs:
       # within 30 s of the primary's death with 100% of DNS answered; the old primary follows.
       - name: Cluster automatic failover (primary, replica, witness)
         run: bash deploy/cluster/failover-e2e.sh target/bench-fast/wayline
+      # REQ: CLU-010 (T5.11 AC) — rolling upgrade: the published edge build (N-1) and this
+      # build (N) in one cluster, both ways round, with a two-server client never failing.
+      - name: Cluster rolling upgrade (edge build and this build)
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/wayline-old" \
+            https://github.com/miguellzzz72-source/wayline/releases/download/edge/wayline-x86_64-linux
+          chmod +x "$RUNNER_TEMP/wayline-old"
+          bash deploy/cluster/upgrade-e2e.sh "$RUNNER_TEMP/wayline-old" target/bench-fast/wayline
       # REQ: CLU-009 (T5.10 AC) — Helm mode: scaled on kind with this build: resolver pods join
       # and sync, answer DNS; a node outside Kubernetes joins; a deleted pod expires.
       - name: Install kind
