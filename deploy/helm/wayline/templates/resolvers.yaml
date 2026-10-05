@@ -56,6 +56,13 @@ spec:
             - name: WAYLINE_NODE_IPS
               valueFrom:
                 fieldRef: { fieldPath: status.hostIP }
+            # REQ: CLU-008 (T6.14) — the Cluster page groups pods by Kubernetes node.
+            - name: WAYLINE_KUBE_NODE
+              valueFrom:
+                fieldRef: { fieldPath: spec.nodeName }
+            - name: WAYLINE_POD
+              valueFrom:
+                fieldRef: { fieldPath: metadata.name }
             {{- with .Values.extraEnv }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
