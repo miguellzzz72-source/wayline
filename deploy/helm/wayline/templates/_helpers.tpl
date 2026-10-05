@@ -44,3 +44,24 @@ app.kubernetes.io/component: all
 {{- define "wayline.dohPort" -}}
 {{- if .Values.hostNetwork }}{{ .Values.encrypted.doh.port }}{{ else }}8443{{ end }}
 {{- end }}
+
+{{/* REQ: CLU-009 — mode: scaled. */}}
+{{- define "wayline.scaled" -}}
+{{- if eq .Values.mode "scaled" }}true{{ end }}
+{{- end }}
+{{/* Every Wayline pod of this release (DNS goes to all of them in scaled mode). */}}
+{{- define "wayline.podLabels" -}}
+app.kubernetes.io/name: {{ include "wayline.name" . }}
+app.kubernetes.io/instance: {{ .Release.Name }}
+{{- end }}
+{{- define "wayline.resolverLabels" -}}
+{{ include "wayline.podLabels" . }}
+app.kubernetes.io/component: resolver
+{{- end }}
+{{- define "wayline.clusterSecret" -}}
+{{- .Values.cluster.bootstrapSecret.existingSecret | default (printf "%s-cluster" (include "wayline.fullname" .)) }}
+{{- end }}
+{{/* The controller's in-cluster cluster URL (what resolver pods join). */}}
+{{- define "wayline.clusterURL" -}}
+https://{{ include "wayline.fullname" . }}-cluster.{{ .Release.Namespace }}.svc:{{ .Values.cluster.port }}
+{{- end }}
