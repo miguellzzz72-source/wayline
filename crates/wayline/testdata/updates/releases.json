@@ -1,0 +1,21 @@
+{
+  "channel": "edge",
+  "version": "0.1.0-edge.60",
+  "commit": "abc1234",
+  "date": "2026-10-05T12:00:00Z",
+  "notes": "https://github.com/miguellzzz72-source/wayline/releases/tag/edge",
+  "assets": {
+    "x86_64-unknown-linux-musl": {
+      "name": "wayline-x86_64-linux",
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+    },
+    "aarch64-unknown-linux-musl": {
+      "name": "wayline-aarch64-linux",
+      "sha256": "1111111111111111111111111111111111111111111111111111111111111111"
+    },
+    "armv7-unknown-linux-musleabihf": {
+      "name": "wayline-armv7-linux",
+      "sha256": "2222222222222222222222222222222222222222222222222222222222222222"
+    }
+  }
+}

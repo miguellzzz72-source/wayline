@@ -50,6 +50,9 @@ spec:
           env:
             - name: WAYLINE_LOG
               value: info
+            # REQ: OPS-004 (ADR-046) — how this node updates (shown with the update status).
+            - name: WAYLINE_INSTALL
+              value: helm
             - name: WAYLINE_NODE_IPS
               valueFrom:
                 fieldRef: { fieldPath: status.hostIP }
