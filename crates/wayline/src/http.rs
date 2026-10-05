@@ -49,6 +49,8 @@ pub(crate) struct Sources {
     pub(crate) config: ArcSwap<wayline_config::Config>,
     /// The config files alone (what the API's entries are merged onto; ADR-040).
     pub(crate) file_config: ArcSwap<wayline_config::Config>,
+    /// The config files' paths, for backups (ADR-063).
+    pub(crate) config_files: Vec<std::path::PathBuf>,
     /// Minute/hour/day rollups on disk (spec/06 §3), when they could be opened.
     pub(crate) rollups: Option<Arc<wayline_store::rollup::Rollups>>,
     /// The live tail (OBS-008), unless the privacy level forbids it.
@@ -1100,6 +1102,7 @@ mod tests {
             qlog: None,
             config: ArcSwap::from_pointee(wayline_config::Config::default()),
             file_config: ArcSwap::from_pointee(wayline_config::Config::default()),
+            config_files: Vec::new(),
             rollups: None,
             tail: None,
             anomalies: None,
