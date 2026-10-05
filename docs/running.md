@@ -272,7 +272,8 @@ kubectl -n wayline get svc wayline-dns          # EXTERNAL-IP: point clients (DH
   `ClusterIP` (it still serves the ingress). The install notes warn when an `api` or cluster
   Service is a LoadBalancer in scaled mode.
 - **Rollouts without lost lookups.** On shutdown a pod reports not ready, then keeps answering
-  for `drainDelaySeconds` (default 5; `[node] drain_delay_secs`) while the Service stops
+  for `drainDelaySeconds` (default 5; passed as `WAYLINE_DRAIN_DELAY_SECS`, which is
+  `[node] drain_delay_secs`) while the Service stops
   sending it queries, and only then stops. Outside Kubernetes the default is 0.
 - **Metrics** (on the controller): `wayline_cluster_peer_info{kube_node, pod}`,
   `wayline_cluster_peer_queries_per_second`, `wayline_cluster_peer_cache_hit_ratio`, and
