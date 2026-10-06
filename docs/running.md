@@ -1515,6 +1515,7 @@ Main metrics:
 | `wayline_telemetry_dropped_total`, `wayline_qlog_*`, `wayline_ratelimited_total` | analytics that fell behind (answers never wait), query-log writes, rate limiting |
 | `wayline_udp_*`, `wayline_tcp_*` | listener counters |
 | `wayline_resident_memory_bytes`, `wayline_uptime_seconds`, `wayline_build_info` | process |
+| `wayline_process_starts_total`, `wayline_process_unclean_starts_total` | starts on this data directory, and those after a run that didn't stop cleanly (a crash, an OOM kill, a power cut); kept in `<data_dir>/runs.json`, so they count across restarts (a new pod with an empty volume starts from 1). Settings → System shows them too. |
 | `wayline_host_*`, `wayline_cgroup_*`, `wayline_data_*`, `wayline_open_fds` | the machine it runs on: see [Host resources](#host-resources) |
 
 Counters are kept per thread and summed on scrape, so recording never slows a query or allocates memory. The per-upstream, per-list, and per-client series are built by the analytics thread from query events, off the query path.
