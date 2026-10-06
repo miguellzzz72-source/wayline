@@ -281,7 +281,10 @@ kubectl -n wayline get svc wayline-dns          # EXTERNAL-IP: point clients (DH
   for `drainDelaySeconds` (default 5; passed as `WAYLINE_DRAIN_DELAY_SECS`, which is
   `[node] drain_delay_secs`) while the Service stops
   sending it queries, and only then stops. Outside Kubernetes the default is 0.
-- **Metrics** (on the controller): `wayline_cluster_peer_info{kube_node, pod}`,
+- **Metrics.** With `serviceMonitor.enabled`, Prometheus scrapes the controller and every
+  resolver pod (a headless `<release>-resolver-metrics` Service), so query, SERVFAIL, and
+  latency metrics cover all the traffic. On the controller, per member:
+  `wayline_cluster_peer_info{kube_node, pod}`,
   `wayline_cluster_peer_queries_per_second`, `wayline_cluster_peer_cache_hit_ratio`, and
   `wayline_cluster_peer_restarts`, per member.
 
