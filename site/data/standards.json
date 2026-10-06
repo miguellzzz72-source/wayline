@@ -235,6 +235,16 @@
       ],
       "summary": "localhost answers with loopback, .invalid and the Firefox canary get NXDOMAIN, CHAOS queries are refused, and reverse lookups for private addresses (RFC 6303) stay local unless a route covers them.",
       "diagram": "rfc6761"
+    },
+    {
+      "rfc": "6762",
+      "title": "Multicast DNS (listening for device names)",
+      "status": "supported",
+      "reqs": [
+        "API-010"
+      ],
+      "summary": "Opt-in and listen-only: the <name>.local a device announces names it in the query log and the UI when you haven't named it. Wayline never sends mDNS and doesn't answer .local queries.",
+      "diagram": "rfc6762"
     }
   ]
 }
