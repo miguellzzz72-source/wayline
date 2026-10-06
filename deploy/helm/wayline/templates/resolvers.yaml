@@ -87,6 +87,11 @@ spec:
               containerPort: {{ include "wayline.dohPort" . }}
               protocol: TCP
             {{- end }}
+            {{- if .Values.encrypted.doq.enabled }}
+            - name: dns-doq
+              containerPort: {{ include "wayline.doqPort" . }}
+              protocol: UDP
+            {{- end }}
             - name: metrics
               containerPort: {{ .Values.service.metrics.port }}
               protocol: TCP
