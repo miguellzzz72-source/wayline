@@ -113,6 +113,11 @@ spec:
               containerPort: {{ include "wayline.dohPort" . }}
               protocol: TCP
             {{- end }}
+            {{- if and .Values.encrypted.doh.enabled .Values.encrypted.doh.http3 }}
+            - name: dns-doh3
+              containerPort: {{ include "wayline.dohPort" . }}
+              protocol: UDP
+            {{- end }}
             {{- if .Values.encrypted.doq.enabled }}
             - name: dns-doq
               containerPort: {{ include "wayline.doqPort" . }}
