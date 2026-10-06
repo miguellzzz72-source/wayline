@@ -3395,6 +3395,14 @@ dependencies = [
 [[package]]
 name = "wayline-recursor"
 version = "0.1.0"
+dependencies = [
+ "parking_lot",
+ "rand 0.10.3",
+ "wayline-proto",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+]
 
 [[package]]
 name = "wayline-store"
@@ -3443,6 +3451,7 @@ dependencies = [
  "wayline-config",
  "wayline-net",
  "wayline-proto",
+ "wayline-recursor",
  "thiserror 2.0.21",
  "tokio",
  "tokio-rustls",
