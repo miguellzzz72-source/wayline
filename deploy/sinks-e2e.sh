@@ -1,0 +1,167 @@
+#!/usr/bin/env bash
+# REQ: OBS-010 — T7.12/T7.13 acceptance: a running node copies its query events to a
+# JSON-lines file, a syslog collector (UDP), and a batched webhook, and sends an alert (and
+# nothing on the DNS path waits for any of them). Needs python3, dig, curl.
+# Usage: deploy/sinks-e2e.sh [path/to/wayline]   (default: target/debug/wayline)
+set -euo pipefail
+cd "$(dirname "$0")/.."
+B=${1:-target/debug/wayline}
+B=$(cd "$(dirname "$B")" && pwd)/$(basename "$B")
+E=$(mktemp -d)
+P=
+H=
+S=
+cleanup() {
+  local rc=$?
+  for p in $P $H $S; do kill "$p" 2>/dev/null || true; done
+  wait 2>/dev/null || true
+  rm -rf "$E"
+  exit "$rc"
+}
+trap cleanup EXIT
+fail() {
+  echo "FAIL: $*"
+  [ -n "${GITHUB_ACTIONS:-}" ] && echo "::error title=$(basename "$0")::FAIL: $*"
+  [ -f "$E/node.log" ] && tail -15 "$E/node.log"
+  exit 1
+}
+trap 'fail "line $LINENO: \`$BASH_COMMAND\` failed"' ERR
+
+# A webhook collector (every POST body to posts/<n>, with its path) and a syslog collector.
+cat > "$E/collect.py" <<'EOF'
+import http.server, os, socket, sys, threading
+out = sys.argv[1]
+os.makedirs(out + "/posts", exist_ok=True)
+n = [0]
+class H(http.server.BaseHTTPRequestHandler):
+    def do_POST(self):
+        body = self.rfile.read(int(self.headers.get("content-length", 0)))
+        n[0] += 1
+        with open(f"{out}/posts/{n[0]:04d}", "wb") as f:
+            f.write(self.path.encode() + b"\n" + self.headers.get("content-type", "").encode() + b"\n" + body)
+        self.send_response(204)
+        self.end_headers()
+    def log_message(self, *a):
+        pass
+def syslog():
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.bind(("127.0.0.1", 25515))
+    with open(out + "/syslog", "ab", buffering=0) as f:
+        while True:
+            f.write(s.recv(65535) + b"\n")
+threading.Thread(target=syslog, daemon=True).start()
+http.server.ThreadingHTTPServer(("127.0.0.1", 25580), H).serve_forever()
+EOF
+python3 "$E/collect.py" "$E" & H=$!
+
+cat > "$E/wayline.toml" <<EOF
+[node]
+data_dir = "$E/data"
+[[listen]]
+proto = "udp"
+addr = "127.0.0.1:25994"
+[api]
+listen = "127.0.0.1:26994"
+[telemetry.metrics]
+listen = "127.0.0.1:27994"
+[[record]]
+name = "nas.sinks.test"
+type = "A"
+value = "10.0.0.9"
+[[list]]
+name = "ads"
+rules = ["ads.sinks.test"]
+# A list that can't be downloaded: the alert rule below reports it.
+[[list]]
+name = "unreachable"
+url = "http://127.0.0.1:25599/list.txt"
+[[client]]
+name = "kitchen-tablet"
+match = ["127.0.0.1"]
+
+[[telemetry.sink]]
+name = "file"
+type = "file"
+path = "$E/events.jsonl"
+[[telemetry.sink]]
+name = "syslog"
+type = "syslog"
+address = "udp://127.0.0.1:25515"
+statuses = ["blocked"]
+[[telemetry.sink]]
+name = "collector"
+type = "webhook"
+url = "http://127.0.0.1:25580/ingest"
+flush_secs = 1
+
+[alerts]
+interval_secs = 5
+[[alerts.destination]]
+name = "hook"
+type = "webhook"
+url = "http://127.0.0.1:25580/alert"
+[[alerts.rule]]
+name = "Lists failing"
+when = "list_failing"
+for_secs = 0
+to = ["hook"]
+EOF
+"$B" run -c "$E/wayline.toml" > "$E/node.log" 2>&1 & P=$!
+for _ in $(seq 100); do curl -s -o /dev/null "http://127.0.0.1:26994/api/v1/auth/status" && break; sleep 0.1; done
+# The first snapshot waits for the unreachable list's fetch to give up (about 10 s).
+for _ in $(seq 60); do [[ $(dig +time=1 -p 25994 @127.0.0.1 ads.sinks.test) == *'EDE: 15'* ]] && break; sleep 0.5; done
+for _ in $(seq 5); do dig +short +time=1 -p 25994 @127.0.0.1 nas.sinks.test >/dev/null || true; done
+
+# File: one JSON object per event, the API's query-row fields.
+for _ in $(seq 50); do [ "$(grep -c 'nas.sinks.test' "$E/events.jsonl" 2>/dev/null)" -ge 5 ] 2>/dev/null && break; sleep 0.2; done
+python3 - "$E/events.jsonl" <<'EOF' || fail "file sink"
+import json, sys
+rows = [json.loads(l) for l in open(sys.argv[1])]
+nas = [r for r in rows if r["name"] == "nas.sinks.test"]
+ads = [r for r in rows if r["name"] == "ads.sinks.test"]
+assert len(nas) >= 5, sorted({(r["name"], r["status"]) for r in rows})
+assert nas[0]["status"] == "local" and nas[0]["clientName"] == "kitchen-tablet", nas[0]
+assert ads and ads[-1]["status"] == "blocked" and ads[-1]["list"] == "ads", [(r["status"], r.get("list")) for r in ads][-3:]
+print(f"file sink: {len(rows)} events")
+EOF
+
+# Syslog: RFC 5424, blocked events only (statuses filter), severity notice (local0 → 133).
+for _ in $(seq 50); do grep -q 'ads.sinks.test' "$E/syslog" 2>/dev/null && break; sleep 0.2; done
+grep -q '^<133>1 .* wayline - query - {.*"name":"ads.sinks.test"' "$E/syslog" || fail "syslog: $(head -c 300 "$E/syslog")"
+! grep -q 'nas.sinks.test' "$E/syslog" || fail "syslog got an event its statuses filter excludes"
+echo "syslog sink: ok"
+
+# Webhook: newline-delimited JSON batches.
+for _ in $(seq 50); do grep -lq 'ads.sinks.test' "$E"/posts/* 2>/dev/null && break; sleep 0.2; done
+python3 - "$E/posts" <<'EOF' || fail "webhook sink"
+import json, os, sys
+d = sys.argv[1]
+events = 0
+for f in sorted(os.listdir(d)):
+    path, ct, body = open(os.path.join(d, f)).read().split("\n", 2)
+    if path == "/ingest":
+        assert ct == "application/x-ndjson", ct
+        events += len([json.loads(l) for l in body.splitlines() if l])
+assert events >= 6, events
+print(f"webhook sink: {events} events")
+EOF
+
+# Alert: the failing list, as JSON to the alert webhook.
+for _ in $(seq 60); do grep -lq '^/alert' "$E"/posts/* 2>/dev/null && break; sleep 0.5; done
+python3 - "$E/posts" <<'EOF' || fail "alert"
+import json, os, sys
+d = sys.argv[1]
+alerts = []
+for f in sorted(os.listdir(d)):
+    path, ct, body = open(os.path.join(d, f)).read().split("\n", 2)
+    if path == "/alert":
+        alerts.append(json.loads(body))
+assert alerts, "no alert"
+a = alerts[0]
+assert a["rule"] == "Lists failing" and a["status"] == "firing" and a["subject"] == "unreachable", a
+print("alert:", a["summary"])
+EOF
+
+# DNS never waited: still answering.
+[[ $(dig +short +time=1 -p 25994 @127.0.0.1 nas.sinks.test) == *10.0.0.9* ]] || fail "DNS stopped answering"
+echo "sinks-e2e: ok"
