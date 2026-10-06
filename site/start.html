@@ -56,6 +56,7 @@
         <div role="tablist" aria-label="Install method">
           <button role="tab" type="button">From source</button>
           <button role="tab" type="button">Docker</button>
+          <button role="tab" type="button">Linux</button>
           <button role="tab" type="button">Raspberry Pi</button>
           <button role="tab" type="button">Kubernetes</button>
         </div>
@@ -72,6 +73,16 @@ cargo build --release
   -v wayline-data:/var/lib/wayline \
   ghcr.io/miguellzzz72-source/wayline:edge</code></pre>
         <p class="muted">amd64, arm64 and arm/v7; about 9 MiB compressed, web UI included; runs as a non-root user.</p>
+        </div>
+        <div class="panel"><h3>Linux (native, systemd)</h3>
+<pre><code># read the script first: it runs as root
+curl -fsSLO https://raw.githubusercontent.com/miguellzzz72-source/wayline/main/deploy/systemd/install.sh
+less install.sh
+sudo sh install.sh --edge          # --edge: builds from main (pre-1.0)
+
+# then: the first admin, and the web UI at http://&lt;this machine&gt;:8053/
+sudo -u wayline /usr/local/bin/wayline auth setup-token -c /etc/wayline/wayline.toml</code></pre>
+        <p class="muted">Any systemd distribution on x86-64, arm64, or 32-bit ARM: one static binary, a sandboxed service, a <code>wayline</code> user, and a starter <code>/etc/wayline/wayline.toml</code> (kept if it exists). It checks the release signature and checksum before installing. On Ubuntu, systemd-resolved holds port 53: the installer offers to free it (<code>--disable-resolved-stub</code> does it without asking). Updates: <code>sudo wayline self-update --channel edge --restart</code>.</p>
         </div>
         <div class="panel"><h3>Raspberry Pi (Docker Compose or native)</h3>
 <pre><code># Docker Compose: host network, so every device shows up as itself
