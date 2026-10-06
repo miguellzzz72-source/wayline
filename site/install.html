@@ -124,6 +124,7 @@ kubectl -n wayline get svc wayline-dns     # EXTERNAL-IP: your DNS server addres
 kubectl -n wayline exec wayline-0 -- /usr/local/bin/wayline auth setup-token \
   -c /etc/wayline/00-chart.toml -c /etc/wayline/10-values.toml</code></pre>
   <ul>
+    <li><b>Every option:</b> <code>helm show values oci://ghcr.io/miguellzzz72-source/charts/wayline --devel &gt; values.yaml</code> prints the chart's commented values file; the <a href="helm-values.html">Helm values reference</a> lists each key with its default and meaning. Keep what you change in your own file and pass it with <code>-f</code>.</li>
     <li><b>Chart versions:</b> every build from main publishes <code>0.1.0-edge.N</code>, which is what <code>--devel</code> picks; pin one with <code>--version</code> instead.</li>
     <li><b>Keep <code>externalTrafficPolicy: Local</code></b> (the default): with <code>Cluster</code>, every query looks like it came from a node, and Wayline shows a "client IPs appear masked" banner.</li>
     <li>Your settings go in <code>config:</code> (TOML, the same keys as the <a href="config.html">configuration reference</a>); secrets come from existing Secrets.</li>

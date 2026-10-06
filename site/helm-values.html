@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Helm values — Wayline</title>
+<meta name="description" content="Every value of the Wayline Helm chart with its default and meaning, generated from the chart's values.yaml.">
+<link rel="icon" href="assets/logo.svg" type="image/svg+xml">
+<link rel="stylesheet" href="assets/site.css">
+</head>
+<body data-page="helm-values">
+<!-- @header -->
+<main id="main">
+<div class="wrap">
+
+<section>
+  <p class="eyebrow">Reference</p>
+  <h1>Helm values</h1>
+  <p class="lede">Every option of the Kubernetes chart, generated from the chart's own <code>values.yaml</code> and its comments, so it can't drift from the chart.</p>
+  <ul>
+    <li>The whole file, with its comments, for the version you install:
+<pre><code>helm show values oci://ghcr.io/miguellzzz72-source/charts/wayline --devel > values.yaml
+# or one version: --version 0.1.0-edge.N</code></pre></li>
+    <li>The file on GitHub: <a href="https://github.com/miguellzzz72-source/wayline/blob/main/deploy/helm/wayline/values.yaml"><code>deploy/helm/wayline/values.yaml</code></a>.</li>
+    <li>Keep only what you change in your own file and install with <code>-f my-values.yaml</code>. The chart checks values against its schema, so a mistyped value fails the install with the key's path.</li>
+    <li>Wayline's own settings go in <code>config:</code> as TOML; every key is in the <a href="config.html">configuration reference</a>.</li>
+  </ul>
+  <p class="filter" hidden><label for="values-filter">Filter</label> <input id="values-filter" type="search" placeholder="e.g. loadBalancer, tls, resources" data-filter=".reference tbody tr"></p>
+  <p class="muted">Sections: <!-- @values-toc --></p>
+</section>
+
+<section class="reference">
+<!-- @values-reference -->
+</section>
+
+</div>
+</main>
+<!-- @footer -->
+</body>
+</html>
