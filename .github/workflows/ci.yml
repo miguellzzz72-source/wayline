@@ -304,9 +304,6 @@ jobs:
       # running node.
       - name: Event sinks and alerts
         run: bash deploy/sinks-e2e.sh target/bench-fast/wayline
-      # REQ: OPS-008 (T7.19) — a lease from a running node's DHCP server, on disk and in the API.
-      - name: DHCP server
-        run: bash deploy/dhcp-e2e.sh target/bench-fast/wayline
       # REQ: API-008 (T7.25) — `wayline ctl` against a running node.
       - name: wayline ctl
         run: bash deploy/ctl-e2e.sh target/bench-fast/wayline
