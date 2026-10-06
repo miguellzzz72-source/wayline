@@ -1686,6 +1686,26 @@ curl -s -H "Authorization: Bearer $TOKEN" 'http://dns.lan:8053/api/v1/stats/top?
 curl -s -H "Authorization: Bearer $TOKEN" 'http://dns.lan:8053/api/v1/queries?client=192.168.1.20&limit=20'
 ```
 
+### From the shell: `wayline ctl`
+The same API from a terminal, with an API token (Settings → API tokens, or `POST /api/v1/tokens`):
+```sh
+export WAYLINE_TOKEN=tt_...                 # or --token-file /path/to/token
+wayline ctl status                          # version, uptime, the last day's numbers
+wayline ctl queries --status blocked --from -1h
+wayline ctl top blocked --limit 20
+wayline ctl block tiktok.com --group kids --for 120 --note "homework time"
+wayline ctl allow cdn.example.com --device living-room-tv
+wayline ctl rules                           # quick rules; `ctl unrule <id>` removes one
+wayline ctl pause --minutes 10              # `ctl resume` to undo
+wayline ctl flush --name example.com --subtree
+wayline ctl lists                           # with unique names and hits
+wayline ctl plans                           # agents' pending changes; `ctl approve <id>` / `ctl reject <id>`
+wayline ctl get stats/latency by=upstream   # any endpoint (raw JSON)
+wayline ctl put groups/kids --data '{"lists": ["oisd-small"]}'
+```
+- It talks to the node in `[api] listen` from your config (or `--url http://dns.lan:8053`), prints tables, and `--json` prints the API's own JSON for scripts. Errors show the API's explanation and hint; the exit status is non-zero.
+- `block` and `allow` take `--dry-run` to see what would change. Rule IDs come from the domain (`block-tiktok-com`).
+
 ## AI agents and automation
 Give an AI assistant (or any automation) an **agent token** instead of your own account. Create one in **Settings → API tokens → for an AI agent**, or with `POST /api/v1/tokens`:
 ```json
