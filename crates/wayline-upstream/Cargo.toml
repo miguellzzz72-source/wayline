@@ -30,10 +30,12 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 serde = { version = "1.0.229", features = ["derive"] }
 wayline-config = { version = "0.1.0", path = "../wayline-config" }
 wayline-proto = { version = "0.1.0", path = "../wayline-proto" }
+# REQ: UPS-011 (T7.16) — SHA-256 for SPKI pins (already in the tree via rustls).
+ring = "0.17.14"
 # REQ: UPS-012 (T7.15) — `recursive://` upstreams.
 wayline-recursor = { version = "0.1.0", path = "../wayline-recursor" }
 thiserror = "2.0.21"
-tokio = { version = "1.53.1", features = ["net", "time", "rt", "macros", "io-util", "sync"] }
+tokio = { version = "1.53.1", features = ["net", "time", "rt", "macros", "io-util", "sync", "process"] }
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12", "logging"] }
 toml = "1.1.6"
 webpki-roots = "1.0.9"
