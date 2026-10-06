@@ -138,6 +138,18 @@
       "default": 1,
       "minimum": 0
     },
+    "dhcp": {
+      "description": "REQ: OPS-008 (T7.19) — an optional DHCPv4 server (Linux and Pi installs).",
+      "$ref": "#/$defs/DhcpConfig",
+      "default": {
+        "bind": "0.0.0.0",
+        "client_port": 68,
+        "enabled": false,
+        "lease_secs": 86400,
+        "port": 67,
+        "subnet_mask": "255.255.255.0"
+      }
+    },
     "dnssec": {
       "description": "DNSSEC validation of forwarded answers (DNS-011).",
       "$ref": "#/$defs/DnssecConfig",
@@ -1024,6 +1036,159 @@
       "additionalProperties": false,
       "required": [
         "advertise"
+      ]
+    },
+    "DhcpConfig": {
+      "description": "REQ: OPS-008 (T7.19, `spec/08` §7) — the DHCPv4 server. Off by default; in a cluster,\nenable it on one node only.",
+      "type": "object",
+      "properties": {
+        "bind": {
+          "description": "Address and ports to listen and reply on (67 and 68; others only for tests).",
+          "type": "string",
+          "format": "ipv4",
+          "default": "0.0.0.0"
+        },
+        "client_port": {
+          "type": "integer",
+          "format": "uint16",
+          "default": 68,
+          "maximum": 65535,
+          "minimum": 0
+        },
+        "dns": {
+          "description": "Option 6: DNS servers (default: `server_ip`). List both nodes of a pair for failover.",
+          "type": "array",
+          "items": {
+            "type": "string",
+            "format": "ipv4"
+          }
+        },
+        "domain": {
+          "description": "Option 15: the domain name (`lan`).",
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[^\\u0000-\\u001F\\u007F-\\u009F]*$"
+        },
+        "enabled": {
+          "type": "boolean",
+          "default": false
+        },
+        "interface": {
+          "description": "Only on this interface (`eth0`; needs `CAP_NET_RAW`).",
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[^\\u0000-\\u001F\\u007F-\\u009F]*$"
+        },
+        "lease_secs": {
+          "description": "Lease length in seconds.",
+          "type": "integer",
+          "format": "uint32",
+          "default": 86400,
+          "minimum": 0
+        },
+        "ntp": {
+          "description": "Option 42: NTP servers.",
+          "type": "array",
+          "items": {
+            "type": "string",
+            "format": "ipv4"
+          }
+        },
+        "port": {
+          "type": "integer",
+          "format": "uint16",
+          "default": 67,
+          "maximum": 65535,
+          "minimum": 0
+        },
+        "range_end": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "format": "ipv4"
+        },
+        "range_start": {
+          "description": "The pool.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "format": "ipv4"
+        },
+        "reply_to_source": {
+          "description": "Tests only: reply to the sender instead of broadcasting.",
+          "type": "boolean"
+        },
+        "reservation": {
+          "description": "Fixed addresses for known devices.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/DhcpReservation"
+          }
+        },
+        "router": {
+          "description": "Option 3: the default gateway.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "format": "ipv4"
+        },
+        "search": {
+          "description": "Option 119: the domain search list.",
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[^\\u0000-\\u001F\\u007F-\\u009F]*$"
+          }
+        },
+        "server_ip": {
+          "description": "This server's address on the network it serves (the server identifier; also the DNS\nserver handed out unless `dns` is set).",
+          "type": [
+            "string",
+            "null"
+          ],
+          "format": "ipv4"
+        },
+        "subnet_mask": {
+          "type": "string",
+          "format": "ipv4",
+          "default": "255.255.255.0"
+        }
+      },
+      "additionalProperties": false
+    },
+    "DhcpReservation": {
+      "description": "A fixed address for one device.",
+      "type": "object",
+      "properties": {
+        "hostname": {
+          "description": "The name it gets (and shows under in Wayline).",
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[^\\u0000-\\u001F\\u007F-\\u009F]*$"
+        },
+        "ip": {
+          "type": "string",
+          "format": "ipv4"
+        },
+        "mac": {
+          "description": "`aa:bb:cc:dd:ee:ff`.",
+          "type": "string",
+          "pattern": "^[^\\u0000-\\u001F\\u007F-\\u009F]*$"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "mac",
+        "ip"
       ]
     },
     "DnssecConfig": {
