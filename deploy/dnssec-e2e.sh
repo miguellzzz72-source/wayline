@@ -83,6 +83,20 @@ echo "== signed denials"
 [[ "$(flags nonexistent-zz9-wayline.cloudflare.com A +dnssec)" == *ad* ]] || fail "a signed denial didn't validate"
 [[ "$(flags cloudflare.com SRV +dnssec)" == *ad* ]] || fail "a signed NODATA didn't validate"
 echo ok
+echo "== aggressive NSEC (RFC 8198)"
+# One made-up TLD teaches the root's NSEC ranges; the next one in the same range is answered
+# from them: NXDOMAIN with AD, the NSEC records for DO clients, and counted as synthesized.
+synth() { curl -s 127.0.0.1:29951/metrics | sed -n 's/^wayline_dnssec_synthesized_total \([0-9]*\)/\1/p'; }
+[ "$(status zz-wayline-a1 A)" = NXDOMAIN ] || fail "a made-up TLD wasn't NXDOMAIN"
+before=$(synth)
+out=$(d zz-wayline-b2 A +dnssec)
+echo "$out" | grep -q "status: NXDOMAIN" || fail "the second made-up TLD wasn't NXDOMAIN"
+echo "$out" | grep -qE "flags: [a-z ]* ad" || fail "the synthesized NXDOMAIN has no AD"
+echo "$out" | grep -qE "IN[[:space:]]+NSEC" || fail "no NSEC records for a DO client: $(echo "$out" | head -30)"
+after=$(synth)
+[ "${after:-0}" -gt "${before:-0}" ] || fail "not answered from the NSEC cache ($before -> $after)"
+[ "$(status zz-wayline-c3 AAAA +nodnssec)" = NXDOMAIN ] || fail "a non-DO client didn't get NXDOMAIN"
+echo ok
 echo "== counted"
 m=$(curl -s 127.0.0.1:29951/metrics | grep '^wayline_dnssec_validation_total')
 echo "$m" | grep -q 'result="secure"} [1-9]' || fail "no secure verdicts counted: $m"
