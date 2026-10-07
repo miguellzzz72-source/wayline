@@ -9,7 +9,7 @@
 name: wayline
 services:
   wayline:
-    image: ghcr.io/miguellzzz72-source/wayline:${WAYLINE_TAG:-edge}
+    image: ghcr.io/miguellzzz72-source/wayline:${WAYLINE_TAG:-latest}
     command: ["run", "-c", "/etc/wayline/wayline.toml"]
     network_mode: host
     restart: unless-stopped
