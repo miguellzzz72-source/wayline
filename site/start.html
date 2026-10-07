@@ -117,6 +117,7 @@ sudo -u wayline wayline auth setup-token -c /etc/wayline/wayline.toml</code></pr
         <li>If systemd-resolved holds port 53 (Ubuntu, some Debian setups), it offers to turn the stub listener off (<code>--disable-resolved-stub</code> does it without asking).</li>
         <li>Updates: <code>sudo wayline self-update --restart</code> (add <code>--channel edge</code> if you installed with <code>--edge</code>). The previous binary is kept as <code>wayline.old</code>.</li>
         <li>Logs: <code>journalctl -u wayline -f</code>. Reload after editing the config: <code>sudo systemctl reload wayline</code>.</li>
+        <li>Uninstall: <code>sudo sh install.sh --uninstall</code>. It removes the service and binary, offers to give the machine its own resolver back (systemd-resolved, as it was before), and keeps your config and data unless you ask it to delete them (<code>--purge</code>).</li>
       </ul>
     </div>
 
