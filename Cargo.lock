@@ -3291,7 +3291,7 @@ dependencies = [
 
 [[package]]
 name = "wayline"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "arc-swap",
  "axum",
@@ -3334,7 +3334,7 @@ dependencies = [
 
 [[package]]
 name = "wayline-api"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "argon2",
  "axum",
@@ -3357,7 +3357,7 @@ dependencies = [
 
 [[package]]
 name = "wayline-cache"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "allocation-counter",
  "criterion",
@@ -3368,7 +3368,7 @@ dependencies = [
 
 [[package]]
 name = "wayline-cluster"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "blake3",
  "bytes",
@@ -3394,7 +3394,7 @@ dependencies = [
 
 [[package]]
 name = "wayline-config"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "jiff",
  "schemars 1.2.2",
@@ -3407,7 +3407,7 @@ dependencies = [
 
 [[package]]
 name = "wayline-filter"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "allocation-counter",
  "blake3",
@@ -3441,7 +3441,7 @@ dependencies = [
 
 [[package]]
 name = "wayline-git"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
  "miniz_oxide",
@@ -3452,7 +3452,7 @@ dependencies = [
 
 [[package]]
 name = "wayline-net"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bytes",
  "h3",
@@ -3475,7 +3475,7 @@ dependencies = [
 
 [[package]]
 name = "wayline-policy"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "arc-swap",
  "parking_lot",
@@ -3486,7 +3486,7 @@ dependencies = [
 
 [[package]]
 name = "wayline-proto"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "criterion",
  "hickory-proto",
@@ -3497,7 +3497,7 @@ dependencies = [
 
 [[package]]
 name = "wayline-recursor"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "parking_lot",
  "rand 0.10.3",
@@ -3509,7 +3509,7 @@ dependencies = [
 
 [[package]]
 name = "wayline-store"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "blake3",
  "memchr",
@@ -3526,7 +3526,7 @@ dependencies = [
 
 [[package]]
 name = "wayline-telemetry"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "allocation-counter",
  "hdrhistogram",
@@ -3537,7 +3537,7 @@ dependencies = [
 
 [[package]]
 name = "wayline-upstream"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bytes",
  "crypto_box",

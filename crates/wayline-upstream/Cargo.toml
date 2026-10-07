@@ -28,8 +28,8 @@ parking_lot = "0.12.5"
 rand = "0.10.3"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 serde = { version = "1.0.229", features = ["derive"] }
-wayline-config = { version = "0.1.0", path = "../wayline-config" }
-wayline-proto = { version = "0.1.0", path = "../wayline-proto" }
+wayline-config = { version = "0.2.0", path = "../wayline-config" }
+wayline-proto = { version = "0.2.0", path = "../wayline-proto" }
 # REQ: UPS-003 (T7.24) — DNSCrypt: libsodium's crypto_box (X25519 with XSalsa20- or
 # XChaCha20-Poly1305) and Ed25519 certificates; ed25519-dalek is already in the tree.
 crypto_box = { version = "0.9.1", features = ["chacha20"] }
@@ -37,7 +37,7 @@ ed25519-dalek = "2.2.0"
 # REQ: UPS-011 (T7.16) — SHA-256 for SPKI pins (already in the tree via rustls).
 ring = "0.17.14"
 # REQ: UPS-012 (T7.15) — `recursive://` upstreams.
-wayline-recursor = { version = "0.1.0", path = "../wayline-recursor" }
+wayline-recursor = { version = "0.2.0", path = "../wayline-recursor" }
 thiserror = "2.0.21"
 tokio = { version = "1.53.1", features = ["net", "time", "rt", "macros", "io-util", "sync", "process"] }
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12", "logging"] }
@@ -46,7 +46,7 @@ webpki-roots = "1.0.9"
 
 [dev-dependencies]
 # T7.8: the HTTP/3 upstream is tested against the real DoH3 listener.
-wayline-net = { version = "0.1.0", path = "../wayline-net" }
+wayline-net = { version = "0.2.0", path = "../wayline-net" }
 rcgen = "0.14.10"
 # T9.24: the offline signed-zone DNSSEC test (RRSIG inception) and its anchors file.
 time = "0.3.55"
