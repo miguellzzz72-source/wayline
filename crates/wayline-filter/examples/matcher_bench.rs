@@ -24,7 +24,7 @@ use std::time::Instant;
 
 use wayline_filter::compile::{CompileOptions, ListData, ListInput, compile};
 use wayline_filter::fetch::content_hash;
-use wayline_filter::matcher::{ClientCtx, Decision, ListMask, Lookup, Matcher, Overlay, Scratch};
+use wayline_filter::matcher::{ClientCtx, Decision, ListMask, Lookup, Matcher, Scratch};
 use wayline_filter::parse::{ListOptions, Pattern, parse_list};
 use wayline_filter::snapshot::Snapshot;
 use wayline_proto::{NameBuf, rtype};
@@ -102,12 +102,7 @@ fn main() {
     } else {
         Lookup::Indexed
     };
-    let m = Matcher::with_lookup(
-        Some(Arc::new(Snapshot::open(&out).unwrap())),
-        Overlay::default(),
-        lookup,
-    )
-    .unwrap();
+    let m = Matcher::with_lookup(Some(Arc::new(Snapshot::open(&out).unwrap())), lookup).unwrap();
     println!(
         "load + index + regex build: {:.2?}, index {:.1} MiB",
         t.elapsed(),
