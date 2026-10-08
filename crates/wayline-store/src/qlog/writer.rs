@@ -9,7 +9,6 @@
 //! dictionary entries that only the dropped block introduced.
 
 use std::collections::HashMap;
-use std::fmt::Write as _;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -297,20 +296,7 @@ impl wayline_telemetry::ring::Sink for Builder {
     }
 }
 
-/// Privacy level 1+: the name is replaced by a one-label hash, so the same name still groups
-/// together but can't be read (`spec/06` §4 privacy levels).
-pub fn hidden_name(name: &[u8]) -> Box<[u8]> {
-    let h = blake3::hash(name);
-    let mut label = String::from("h");
-    for b in &h.as_bytes()[..8] {
-        let _ = write!(label, "{b:02x}");
-    }
-    let mut wire = Vec::with_capacity(label.len() + 2);
-    wire.push(u8::try_from(label.len()).unwrap_or(0));
-    wire.extend_from_slice(label.as_bytes());
-    wire.push(0);
-    wire.into()
-}
+pub use wayline_telemetry::event::hidden_name;
 
 /// The open segment file on the writer thread.
 struct Open {
