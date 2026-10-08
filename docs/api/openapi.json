@@ -2794,6 +2794,110 @@
         }
       }
     },
+    "/api/v1/ratelimit/default": {
+      "put": {
+        "tags": [
+          "config"
+        ],
+        "summary": "Set the per-client rate limit (DNS-014).",
+        "description": "The body has the same fields as `[ratelimit]` in `wayline.toml`: `enabled`, `queries` (allowed\nper window, per client; bursts up to this), `window_secs`, `action` (`refused` or `drop`),\n`exempt` (CIDRs never limited), `ipv4_prefix`, and `ipv6_prefix` (how clients are grouped: 32\nis one address, 64 groups a device's rotating IPv6 addresses). It replaces the whole section\n(fields left out take the defaults, not the config file's values) until it's deleted again.\nA router or proxy that forwards for a whole network shows up as one client: add it to\n`exempt`, or raise `queries`. Applies on the next query, with no restart; every client's count\nstarts over.",
+        "operationId": "put_ratelimit",
+        "parameters": [
+          {
+            "name": "dryRun",
+            "in": "query",
+            "description": "Validate and report the change without applying it.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Applied (or, with dryRun, what would change).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConfigChange"
+                }
+              }
+            }
+          },
+          "412": {
+            "description": "The configuration changed since the If-Match version: re-read it and retry.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "A field is wrong (a prefix, a CIDR, zero queries while enabled), or the configuration wouldn't be valid.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "config"
+        ],
+        "summary": "Go back to the config file's rate limit (DNS-014).",
+        "description": "Removes what the API or UI stored, so `[ratelimit]` in the config files (or the defaults)\napplies again. 404 when nothing was stored.",
+        "operationId": "delete_ratelimit",
+        "parameters": [
+          {
+            "name": "dryRun",
+            "in": "query",
+            "description": "Validate and report the change without applying it.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The result.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConfigChange"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Nothing was changed through the API: the file's rate limit is in effect already.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/records": {
       "get": {
         "tags": [
