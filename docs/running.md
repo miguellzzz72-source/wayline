@@ -1620,7 +1620,7 @@ Main metrics:
 | `wayline_upstream_failures_total{upstream,kind}` | the failures by kind: `timeout`, `network` (connection, TLS, socket), `bad_response` (mismatched or malformed), `unresolved` (the upstream's hostname), `servfail`, `refused`, `other_rcode` |
 | `wayline_upstream_duration_seconds{upstream,protocol}` | exchange-time histogram per upstream (p50/p95/p99 in Grafana) |
 | `wayline_upstream_breaker_state`, `wayline_upstream_latency_ewma_seconds` | circuit breaker (0 closed, 1 half-open, 2 open); smoothed latency |
-| `wayline_blocked_total{group,list}` | blocks by the client's group and the deciding list |
+| `wayline_blocked_total{group,list}` | blocks by the client's group and the deciding list (`list` is `quick`, `schedule`, or `answer_ip` when a quick rule, a schedule, or rebinding protection decided instead) |
 | `wayline_client_queries_total{client}` | queries per client: off by default; turn on with `[telemetry.metrics] per_client = true` (at most `per_client_cap` clients, default 100; the rest are `client="other"`) |
 | `wayline_list_entries{list}`, `wayline_list_regex_skipped{list}`, `wayline_filter_*` | list sizes, regex rules a list ships that the snapshot leaves out (over `max_regexes`), snapshot version, rule count, compile time, and `wayline_filter_lookup_mode{mode="indexed"|"walk"}` (1 for the lookup in use; `walk` is the slower fallback when a snapshot has more distinct list combinations than the index holds, 65,536, which is also logged as a warning) |
 | `wayline_telemetry_dropped_total`, `wayline_qlog_*`, `wayline_ratelimited_total` | analytics that fell behind (answers never wait), query-log writes, rate limiting |
