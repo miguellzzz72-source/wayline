@@ -24,7 +24,7 @@ openidconnect = { version = "4.0.1", default-features = false }
 rust-embed = { version = "8.12.0", default-features = false }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.151"
-wayline-store = { version = "0.3.0", path = "../wayline-store" }
+wayline-store = { version = "0.4.0", path = "../wayline-store" }
 tokio = { version = "1.53.2", features = ["rt", "sync"] }
 tracing = "0.1"
 totp-rs = { version = "6.0.0", default-features = false, features = ["std"] }
