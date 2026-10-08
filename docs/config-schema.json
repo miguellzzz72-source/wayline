@@ -141,6 +141,13 @@
       "default": 1,
       "minimum": 0
     },
+    "dns": {
+      "description": "REQ: DNS-005 — settings of the DNS answers themselves.",
+      "$ref": "#/$defs/DnsConfig",
+      "default": {
+        "edns_payload": 1232
+      }
+    },
     "dnssec": {
       "description": "DNSSEC validation of forwarded answers (DNS-011).",
       "$ref": "#/$defs/DnssecConfig",
@@ -159,7 +166,10 @@
         "fetch_concurrency": 4,
         "fetch_retries": 3,
         "fetch_timeout_secs": 120,
+        "fsync": true,
+        "max_invalid_percent": 50,
         "max_list_bytes": "64MiB",
+        "max_regexes": 1000,
         "refresh_secs": 86400
       }
     },
@@ -1135,6 +1145,21 @@
         "advertise"
       ]
     },
+    "DnsConfig": {
+      "description": "REQ: DNS-005 (review 01-12) — what Wayline advertises in its answers.",
+      "type": "object",
+      "properties": {
+        "edns_payload": {
+          "description": "The UDP payload size advertised in EDNS(0) (RFC 6891), and the largest UDP answer sent\nto a client that advertises at least as much; 512 to 4096 (the UDP workers' send buffer).\n1232 (the DNS Flag Day 2020 value) avoids IP fragmentation on almost every path; raise\nit on a network known to carry larger datagrams. Needs a restart.",
+          "type": "integer",
+          "format": "uint16",
+          "default": 1232,
+          "maximum": 65535,
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false
+    },
     "DnssecConfig": {
       "description": "`[dnssec]`.",
       "type": "object",
@@ -1295,6 +1320,19 @@
           "default": 120,
           "minimum": 0
         },
+        "fsync": {
+          "description": "Sync a compiled snapshot's files and directory to disk before it counts as published, so\na power cut can't leave a snapshot whose files are short. Costs a few hundred\nmilliseconds per large compile on an SD card, off the query path.",
+          "type": "boolean",
+          "default": true
+        },
+        "max_invalid_percent": {
+          "description": "A download is refused, and the previous copy kept, when more than this percentage of its\nrule-bearing lines is invalid (a JSON error page, a compressed body, or a mirror that\nchanged format parses mostly to invalid lines). Cosmetic and unsupported rules don't\ncount as invalid. 50 = refuse when invalid lines outnumber rules; 0 = refuse any list\nwith an invalid line; 100 = accept anything that isn't empty or HTML.",
+          "type": "integer",
+          "format": "uint8",
+          "default": 50,
+          "maximum": 255,
+          "minimum": 0
+        },
         "max_list_bytes": {
           "description": "Downloads larger than this fail and the previous copy is kept.",
           "default": "64MiB",
@@ -1308,6 +1346,13 @@
               "pattern": "^\\s*[0-9]+\\s*(B|K|k|KiB|M|MiB|G|GiB|T|TiB|KB|kB|MB|GB|TB)?\\s*$"
             }
           ]
+        },
+        "max_regexes": {
+          "description": "Most regex rules a compiled snapshot keeps (default 1,000; 0 = no limit). Every query\nthat no exact or suffix rule settles is tried against all of them, about a microsecond\nper thousand, and a few thousand that share a prefix can overwhelm the matcher's\nautomaton: in a synthetic test of patterns sharing a prefix, 1,500 cost 1.6 µs per query\nand 41 MiB, while 2,000 grew past 5 GiB in a minute. The rules past the limit, in list\norder, are left out and reported on the Lists page (and by `wayline lists compile`).",
+          "type": "integer",
+          "format": "uint32",
+          "default": 1000,
+          "minimum": 0
         },
         "refresh_secs": {
           "description": "How often URL and file lists are refreshed (default 24 h, minimum 15 min).",
@@ -1700,6 +1745,24 @@
         "addr": {
           "description": "Address and port to bind.",
           "type": "string"
+        },
+        "max_connections": {
+          "description": "Connections open at once on this listener (default 1,024); more are refused. Not for\n`udp`.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
+        },
+        "max_connections_per_address": {
+          "description": "Connections open at once from one client address, an IPv6 /64 counting as one (default\n32; 0 = no limit), so one host can't take every slot. The address is the client's:\nfrom the PROXY header when `proxy_protocol` is on. Behind a load balancer that hides\nclient addresses (no PROXY protocol, source NAT), raise it or set 0. Not for `udp`.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
         },
         "path": {
           "description": "URL path for DoH (default `/dns-query`; `/dns-query/{client-id}` also matches).",

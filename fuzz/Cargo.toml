@@ -15,6 +15,7 @@ members = ["."]
 libfuzzer-sys = "0.4"
 wayline-proto = { path = "../crates/wayline-proto" }
 hickory-proto = { version = "0.26", default-features = false, features = ["std"] }
+wayline-cache = { path = "../crates/wayline-cache" }
 wayline-config = { path = "../crates/wayline-config" }
 wayline-filter = { path = "../crates/wayline-filter" }
 regex-syntax = "0.8"
@@ -31,6 +32,13 @@ bench = false
 [[bin]]
 name = "parse_response"
 path = "fuzz_targets/parse_response.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "cache_response"
+path = "fuzz_targets/cache_response.rs"
 test = false
 doc = false
 bench = false
