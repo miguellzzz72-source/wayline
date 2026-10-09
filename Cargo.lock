@@ -3423,6 +3423,7 @@ dependencies = [
  "serde",
  "serde_json",
  "wayline-store",
+ "wayline-telemetry",
  "tokio",
  "totp-rs",
  "tower",
