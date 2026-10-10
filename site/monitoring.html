@@ -79,6 +79,7 @@
           <tr><th scope="row"><code>plan_pending</code></th><td>an AI agent's change waits for your approval</td></tr>
           <tr><th scope="row"><code>update_available</code></th><td>a newer Wayline build is out</td></tr>
           <tr><th scope="row"><code>maintenance</code></th><td>a node goes into maintenance, and when it's back</td></tr>
+          <tr><th scope="row"><code>rollout_failed</code>, <code>cluster_pinned</code></th><td>a staged rollout failed on its canary nodes and the cluster went back to the version before; the cluster stays pinned to an older version</td></tr>
         </tbody>
       </table></div>
       <p class="muted">A node in maintenance (planned work: a Pi's SD card, a move, an upgrade) is left out of the other rules and the health icon until its window ends, so a planned stop never pages you. It keeps answering whatever still reaches it.</p>
