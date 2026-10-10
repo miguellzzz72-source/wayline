@@ -186,7 +186,7 @@
         </tbody>
       </table></div>
       <h3>Act at once (low risk, audited)</h3>
-      <p class="muted"><code>pause_blocking</code> (1 to 60 minutes), <code>resume_blocking</code>, <code>flush_cache</code>, <code>acknowledge_anomalies</code> (marks findings as seen on every node, or takes it back). And two checks that change nothing: <code>check_upstream</code> and <code>check_list</code> try a server or a list from the node before a plan adds it.</p>
+      <p class="muted"><code>pause_blocking</code> (1 to 60 minutes), <code>resume_blocking</code>, <code>flush_cache</code>, <code>acknowledge_anomalies</code> (marks findings as seen on every node, or takes it back), <code>start_maintenance</code> (up to 2 hours: a node steps out of the load balancer, keeps answering, and its alerts pause) and <code>end_maintenance</code>. And two checks that change nothing: <code>check_upstream</code> and <code>check_list</code> try a server or a list from the node before a plan adds it.</p>
       <h3>Resources and prompts</h3>
       <p class="muted">Resources an assistant can attach: <code>wayline://cluster/status</code>, <code>wayline://config</code> (no secrets), <code>wayline://reports/daily</code>. Ready-made prompts: <code>investigate_device</code>, <code>weekly_network_report</code>, <code>tune_blocklists</code>, <code>upstream_health_review</code>.</p>
     </div>
@@ -211,7 +211,7 @@ from -180d | where status = blocked | bucket 1d | stats count</code></pre>
   <p class="eyebrow">Safe by design</p>
   <h2>Guardrails that are always on</h2>
   <div class="grid">
-    <div class="card"><h3>Least privilege</h3><p>Each token has scopes: <code>analytics:read</code>, <code>querylog:read</code>, <code>config:read</code>, one <code>config:write:…</code> per area, <code>ops:pause</code>, <code>ops:cache</code>, <code>ops:anomalies</code>. A token can also be limited to one group of devices.</p></div>
+    <div class="card"><h3>Least privilege</h3><p>Each token has scopes: <code>analytics:read</code>, <code>querylog:read</code>, <code>config:read</code>, one <code>config:write:…</code> per area, <code>ops:pause</code>, <code>ops:cache</code>, <code>ops:anomalies</code>, <code>ops:maintenance</code>. A token can also be limited to one group of devices.</p></div>
     <div class="card"><h3>Preview before change</h3><p>Every change is a plan with before and after, how many recent questions it would affect, and warnings. A plan made against an older configuration goes stale instead of overwriting newer work.</p></div>
     <div class="card"><h3>A person in the loop</h3><p>Turn on <code>[agents] require_approval</code>, and plans wait in the UI's <b>Agent changes</b> inbox. Agents can't approve anything, their own plans included.</p></div>
     <div class="card"><h3>Full audit</h3><p>Changes are recorded as <code>agent:&lt;token&gt; (owner: &lt;you&gt;)</code>, with the MCP client and the reason the agent gave. Every write needs a reason.</p></div>
