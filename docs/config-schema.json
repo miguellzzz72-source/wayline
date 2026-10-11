@@ -868,7 +868,7 @@
       "additionalProperties": false
     },
     "AuthConfig": {
-      "description": "Sign-in settings (API-003, `spec/08` §6). Users, sessions, and tokens live in\n`<data_dir>/state.db`. The first admin comes from the one-time setup token (in the log\nand `<data_dir>/setup-token`) or from `WAYLINE_BOOTSTRAP_ADMIN_USER` with\n`WAYLINE_BOOTSTRAP_ADMIN_PASSWORD` or `WAYLINE_BOOTSTRAP_ADMIN_PASSWORD_HASH`.",
+      "description": "Sign-in settings (API-003, `spec/08` §6). Users, sessions, and tokens live in\n`<data_dir>/state.db`. The first admin comes from the one-time setup token (in\n`<data_dir>/setup-token`; the log names the file) or from `WAYLINE_BOOTSTRAP_ADMIN_USER` with\n`WAYLINE_BOOTSTRAP_ADMIN_PASSWORD` or `WAYLINE_BOOTSTRAP_ADMIN_PASSWORD_HASH`.",
       "type": "object",
       "properties": {
         "allow_insecure_basic": {
