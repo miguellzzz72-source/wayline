@@ -14,7 +14,7 @@ workspace = true
 [dependencies]
 arc-swap = "1.9.2"
 parking_lot = "0.12.5"
-wayline-config = { version = "0.4.0", path = "../wayline-config" }
-wayline-proto = { version = "0.4.0", path = "../wayline-proto" }
+wayline-config = { version = "0.5.0", path = "../wayline-config" }
+wayline-proto = { version = "0.5.0", path = "../wayline-proto" }
 # T6.12: hashes quick-rule domains (already in the binary via wayline-proto and -filter).
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
