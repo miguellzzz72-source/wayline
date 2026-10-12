@@ -13,7 +13,7 @@ workspace = true
 
 [dependencies]
 parking_lot = "0.12.5"
-wayline-proto = { version = "0.4.0", path = "../wayline-proto" }
+wayline-proto = { version = "0.5.0", path = "../wayline-proto" }
 tokio = { version = "1.53.1", features = ["sync"] }
 
 [dev-dependencies]

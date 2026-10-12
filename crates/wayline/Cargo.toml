@@ -20,7 +20,7 @@ workspace = true
 socket2 = { version = "0.6.5", features = ["all"] }
 http = "1.5.0"
 base64 = "0.22.1"
-wayline-git = { version = "0.4.0", path = "../wayline-git" }
+wayline-git = { version = "0.5.0", path = "../wayline-git" }
 blake3 = "1.8.7"
 arc-swap = "1.9.2"
 axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio", "tower-log"] }
@@ -49,17 +49,17 @@ webpki-roots = "1.0.9"
 # float_roundtrip: saved anomaly baselines reload bit-exact (OBS-013 determinism).
 serde_json = { version = "1.0.151", features = ["float_roundtrip"] }
 bytes = "1.12.1"
-wayline-api = { version = "0.4.0", path = "../wayline-api" }
-wayline-cache = { version = "0.4.0", path = "../wayline-cache" }
-wayline-cluster = { version = "0.4.0", path = "../wayline-cluster" }
+wayline-api = { version = "0.5.0", path = "../wayline-api" }
+wayline-cache = { version = "0.5.0", path = "../wayline-cache" }
+wayline-cluster = { version = "0.5.0", path = "../wayline-cluster" }
 wayline-config.workspace = true
-wayline-filter = { version = "0.4.0", path = "../wayline-filter" }
-wayline-store = { version = "0.4.0", path = "../wayline-store" }
-wayline-net = { version = "0.4.0", path = "../wayline-net" }
-wayline-policy = { version = "0.4.0", path = "../wayline-policy" }
-wayline-proto = { version = "0.4.0", path = "../wayline-proto" }
-wayline-telemetry = { version = "0.4.0", path = "../wayline-telemetry" }
-wayline-upstream = { version = "0.4.0", path = "../wayline-upstream" }
+wayline-filter = { version = "0.5.0", path = "../wayline-filter" }
+wayline-store = { version = "0.5.0", path = "../wayline-store" }
+wayline-net = { version = "0.5.0", path = "../wayline-net" }
+wayline-policy = { version = "0.5.0", path = "../wayline-policy" }
+wayline-proto = { version = "0.5.0", path = "../wayline-proto" }
+wayline-telemetry = { version = "0.5.0", path = "../wayline-telemetry" }
+wayline-upstream = { version = "0.5.0", path = "../wayline-upstream" }
 # io-std/io-util: `wayline mcp --stdio` (AGT-006).
 tokio = { version = "1.53.1", features = ["rt-multi-thread", "net", "signal", "macros", "time", "io-std", "io-util"] }
 toml = "1.1.6"
