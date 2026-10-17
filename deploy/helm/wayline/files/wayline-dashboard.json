@@ -2418,7 +2418,7 @@
     },
     {
       "type": "row",
-      "title": "Wayline",
+      "title": "Nodes",
       "id": 41,
       "collapsed": false,
       "gridPos": {
@@ -2430,9 +2430,285 @@
       "panels": []
     },
     {
+      "type": "timeseries",
+      "title": "SERVFAIL share by node",
+      "id": 42,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "description": "Each node's SERVFAIL share. A node with little traffic swings more: check its answered count in the table before blaming it.",
+      "gridPos": {
+        "h": 7,
+        "w": 12,
+        "x": 0,
+        "y": 100
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum by (instance) (rate(wayline_responses_total{job=~\"$job\", instance=~\"$instance\", rcode=\"SERVFAIL\"}[$__rate_interval])) / sum by (instance) (rate(wayline_responses_total{job=~\"$job\", instance=~\"$instance\"}[$__rate_interval]))",
+          "legendFormat": "{{instance}}",
+          "refId": "A"
+        }
+      ],
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "right",
+          "calcs": [
+            "mean",
+            "max",
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "custom": {
+            "fillOpacity": 0,
+            "lineWidth": 1,
+            "showPoints": "never",
+            "stacking": {
+              "mode": "none",
+              "group": "A"
+            }
+          }
+        },
+        "overrides": []
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Slow share by node",
+      "id": 43,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "description": "Each node's share of answers slower than the latency objective's threshold.",
+      "gridPos": {
+        "h": 7,
+        "w": 12,
+        "x": 12,
+        "y": 100
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "1 - sum by (instance) (rate(wayline_query_duration_seconds_bucket{job=~\"$job\", instance=~\"$instance\", le=\"$slo_le\"}[$__rate_interval])) / sum by (instance) (rate(wayline_query_duration_seconds_count{job=~\"$job\", instance=~\"$instance\"}[$__rate_interval]))",
+          "legendFormat": "{{instance}}",
+          "refId": "A"
+        }
+      ],
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "right",
+          "calcs": [
+            "mean",
+            "max",
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "custom": {
+            "fillOpacity": 0,
+            "lineWidth": 1,
+            "showPoints": "never",
+            "stacking": {
+              "mode": "none",
+              "group": "A"
+            }
+          }
+        },
+        "overrides": []
+      }
+    },
+    {
+      "type": "table",
+      "title": "Nodes over the range",
+      "id": 44,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "description": "Answers, SERVFAIL share, and slow share per node over the time range. The answered count is highlighted when a node has under a third of the busiest one's: its shares rest on a small base.",
+      "gridPos": {
+        "h": 6,
+        "w": 24,
+        "x": 0,
+        "y": 107
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum by (instance) (increase(wayline_responses_total{job=~\"$job\", instance=~\"$instance\"}[$__range]))",
+          "legendFormat": "",
+          "refId": "A",
+          "instant": true,
+          "range": false,
+          "format": "table"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum by (instance) (increase(wayline_responses_total{job=~\"$job\", instance=~\"$instance\", rcode=\"SERVFAIL\"}[$__range])) / sum by (instance) (increase(wayline_responses_total{job=~\"$job\", instance=~\"$instance\"}[$__range]))",
+          "legendFormat": "",
+          "refId": "B",
+          "instant": true,
+          "range": false,
+          "format": "table"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "1 - sum by (instance) (increase(wayline_query_duration_seconds_bucket{job=~\"$job\", instance=~\"$instance\", le=\"$slo_le\"}[$__range])) / sum by (instance) (increase(wayline_query_duration_seconds_count{job=~\"$job\", instance=~\"$instance\"}[$__range]))",
+          "legendFormat": "",
+          "refId": "C",
+          "instant": true,
+          "range": false,
+          "format": "table"
+        }
+      ],
+      "transformations": [
+        {
+          "id": "merge",
+          "options": {}
+        },
+        {
+          "id": "organize",
+          "options": {
+            "excludeByName": {
+              "Time": true
+            },
+            "renameByName": {
+              "instance": "Node",
+              "Value #A": "Answered",
+              "Value #B": "SERVFAIL",
+              "Value #C": "Slow"
+            }
+          }
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {},
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Answered"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "short"
+              },
+              {
+                "id": "decimals",
+                "value": 0
+              },
+              {
+                "id": "custom.cellOptions",
+                "value": {
+                  "type": "color-text"
+                }
+              },
+              {
+                "id": "thresholds",
+                "value": {
+                  "mode": "percentage",
+                  "steps": [
+                    {
+                      "color": "orange",
+                      "value": null
+                    },
+                    {
+                      "color": "text",
+                      "value": 33
+                    }
+                  ]
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "SERVFAIL"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "percentunit"
+              },
+              {
+                "id": "decimals",
+                "value": 3
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Slow"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "percentunit"
+              },
+              {
+                "id": "decimals",
+                "value": 3
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "type": "row",
+      "title": "Wayline",
+      "id": 45,
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 113
+      },
+      "panels": []
+    },
+    {
       "type": "stat",
       "title": "Uptime",
-      "id": 42,
+      "id": 46,
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -2442,7 +2718,7 @@
         "h": 4,
         "w": 6,
         "x": 0,
-        "y": 100
+        "y": 114
       },
       "targets": [
         {
@@ -2491,7 +2767,7 @@
     {
       "type": "stat",
       "title": "Restarts",
-      "id": 43,
+      "id": 47,
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -2501,7 +2777,7 @@
         "h": 4,
         "w": 6,
         "x": 6,
-        "y": 100
+        "y": 114
       },
       "targets": [
         {
@@ -2555,7 +2831,7 @@
     {
       "type": "stat",
       "title": "After a crash or a kill",
-      "id": 44,
+      "id": 48,
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -2565,7 +2841,7 @@
         "h": 4,
         "w": 6,
         "x": 12,
-        "y": 100
+        "y": 114
       },
       "targets": [
         {
@@ -2619,7 +2895,7 @@
     {
       "type": "stat",
       "title": "OOM kills",
-      "id": 45,
+      "id": 49,
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -2629,7 +2905,7 @@
         "h": 4,
         "w": 6,
         "x": 18,
-        "y": 100
+        "y": 114
       },
       "targets": [
         {
@@ -2683,7 +2959,7 @@
     {
       "type": "timeseries",
       "title": "Telemetry and query log",
-      "id": 46,
+      "id": 50,
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -2693,7 +2969,7 @@
         "h": 7,
         "w": 12,
         "x": 0,
-        "y": 104
+        "y": 118
       },
       "targets": [
         {
@@ -2767,7 +3043,7 @@
     {
       "type": "timeseries",
       "title": "Memory",
-      "id": 47,
+      "id": 51,
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -2777,7 +3053,7 @@
         "h": 7,
         "w": 12,
         "x": 12,
-        "y": 104
+        "y": 118
       },
       "targets": [
         {
@@ -2833,7 +3109,7 @@
     {
       "type": "timeseries",
       "title": "Machine",
-      "id": 48,
+      "id": 52,
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -2843,7 +3119,7 @@
         "h": 7,
         "w": 12,
         "x": 0,
-        "y": 111
+        "y": 125
       },
       "targets": [
         {
@@ -2890,7 +3166,7 @@
     {
       "type": "timeseries",
       "title": "Temperature and disk",
-      "id": 49,
+      "id": 53,
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -2900,7 +3176,7 @@
         "h": 7,
         "w": 12,
         "x": 12,
-        "y": 111
+        "y": 125
       },
       "targets": [
         {
@@ -2956,7 +3232,7 @@
     {
       "type": "state-timeline",
       "title": "Maintenance",
-      "id": 50,
+      "id": 54,
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -2966,7 +3242,7 @@
         "h": 4,
         "w": 24,
         "x": 0,
-        "y": 118
+        "y": 132
       },
       "targets": [
         {
