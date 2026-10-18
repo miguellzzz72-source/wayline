@@ -37,140 +37,142 @@ spec:
       rules:
         {{- /* REQ: OPS-010 (ADR-118) — a node in maintenance (its last reported window still
         open, so a node stopped during it stays quiet) is left out of the node rules. */}}
-        {{- $maint := printf "unless on(instance) (last_over_time(wayline_node_maintenance_until_seconds{job=\"%s-metrics\"}[1d]) > time())" (include "wayline.fullname" .) }}
+        {{- /* REQ: OBS-005, CLU-009 — every node's metrics: the controller's job and, in scaled mode,
+        the resolver pods' (`<release>-resolver-metrics`), which answer most of the queries. */}}
+        {{- $maint := printf "unless on(instance) (last_over_time(wayline_node_maintenance_until_seconds{job=~\"%s(-resolver)?-metrics\"}[1d]) > time())" (include "wayline.fullname" .) }}
         - alert: WaylineDown
-          expr: up{job="{{ include "wayline.fullname" . }}-metrics"} == 0 {{ $maint }}
+          expr: up{job=~"{{ include "wayline.fullname" . }}(-resolver)?-metrics"} == 0 {{ $maint }}
           for: 2m
           labels: { severity: critical }
           annotations:
             summary: Wayline {{ "{{" }} $labels.instance {{ "}}" }} is not being scraped (down or unreachable).
         - alert: WaylineAllUpstreamsDown
-          expr: min by (instance) (wayline_upstream_breaker_state{job="{{ include "wayline.fullname" . }}-metrics"}) == 2
+          expr: min by (instance) (wayline_upstream_breaker_state{job=~"{{ include "wayline.fullname" . }}(-resolver)?-metrics"}) == 2
           for: 2m
           labels: { severity: critical }
           annotations:
             summary: Every upstream's circuit breaker is open on {{ "{{" }} $labels.instance {{ "}}" }}; only cached and local answers work.
         - alert: WaylineHighServfail
           expr: |
-            sum by (instance) (rate(wayline_responses_total{job="{{ include "wayline.fullname" . }}-metrics", rcode="SERVFAIL"}[5m]))
-              / sum by (instance) (rate(wayline_responses_total{job="{{ include "wayline.fullname" . }}-metrics"}[5m])) > 0.05
+            sum by (instance) (rate(wayline_responses_total{job=~"{{ include "wayline.fullname" . }}(-resolver)?-metrics", rcode="SERVFAIL"}[5m]))
+              / sum by (instance) (rate(wayline_responses_total{job=~"{{ include "wayline.fullname" . }}(-resolver)?-metrics"}[5m])) > 0.05
               {{ $maint }}
           for: 10m
           labels: { severity: warning }
           annotations:
             summary: More than 5% of answers are SERVFAIL on {{ "{{" }} $labels.instance {{ "}}" }}.
         - alert: WaylineListStale
-          expr: time() - wayline_list_last_success_timestamp_seconds{job="{{ include "wayline.fullname" . }}-metrics"} > 172800
+          expr: time() - wayline_list_last_success_timestamp_seconds{job=~"{{ include "wayline.fullname" . }}(-resolver)?-metrics"} > 172800
           for: 30m
           labels: { severity: warning }
           annotations:
             summary: Filter list {{ "{{" }} $labels.list {{ "}}" }} hasn't refreshed in over 48 hours.
         - alert: WaylineTelemetryDropping
-          expr: sum by (instance) (rate(wayline_telemetry_dropped_total{job="{{ include "wayline.fullname" . }}-metrics"}[10m])) > 0
+          expr: sum by (instance) (rate(wayline_telemetry_dropped_total{job=~"{{ include "wayline.fullname" . }}(-resolver)?-metrics"}[10m])) > 0
           for: 30m
           labels: { severity: info }
           annotations:
             summary: Analytics are dropping events on {{ "{{" }} $labels.instance {{ "}}" }} (answers are unaffected); raise [telemetry] ring_slots.
         - alert: WaylineClientIPsMasked
-          expr: wayline_client_ips_masked{job="{{ include "wayline.fullname" . }}-metrics"} == 1
+          expr: wayline_client_ips_masked{job=~"{{ include "wayline.fullname" . }}(-resolver)?-metrics"} == 1
           for: 30m
           labels: { severity: warning }
           annotations:
             summary: "Most queries on {{ "{{" }} $labels.instance {{ "}}" }} come from infrastructure addresses, so per-device analytics and rules can't tell devices apart (see docs: Seeing real client IPs)."
         - alert: WaylineDeviceAnomaly
-          expr: sum by (instance, kind) (increase(wayline_anomalies_total{job="{{ include "wayline.fullname" . }}-metrics"}[1h])) > 0
+          expr: sum by (instance, kind) (increase(wayline_anomalies_total{job=~"{{ include "wayline.fullname" . }}(-resolver)?-metrics"}[1h])) > 0
           labels: { severity: info }
           annotations:
             summary: A device on {{ "{{" }} $labels.instance {{ "}}" }} behaves unusually ({{ "{{" }} $labels.kind {{ "}}" }}); see Anomalies in the web UI for the evidence.
         # REQ: CLU-008 — cluster health (only emitted by clustered nodes).
         - alert: WaylineClusterPeerDown
-          expr: wayline_cluster_peer_up{job="{{ include "wayline.fullname" . }}-metrics"} == 0 unless on(node) (max by (node) (last_over_time(wayline_cluster_peer_maintenance_until_seconds{job="{{ include "wayline.fullname" . }}-metrics"}[1d])) > time())
+          expr: wayline_cluster_peer_up{job=~"{{ include "wayline.fullname" . }}(-resolver)?-metrics"} == 0 unless on(node) (max by (node) (last_over_time(wayline_cluster_peer_maintenance_until_seconds{job=~"{{ include "wayline.fullname" . }}(-resolver)?-metrics"}[1d])) > time())
           for: 1m
           labels: { severity: warning }
           annotations:
             summary: Cluster node {{ "{{" }} $labels.node {{ "}}" }} ({{ "{{" }} $labels.site {{ "}}" }}) hasn't been heard from for over a minute; DNS on every node keeps working. See Cluster in the web UI.
         - alert: WaylineClusterConfigBehind
-          expr: wayline_cluster_behind_seconds{job="{{ include "wayline.fullname" . }}-metrics"} > 30 {{ $maint }}
+          expr: wayline_cluster_behind_seconds{job=~"{{ include "wayline.fullname" . }}(-resolver)?-metrics"} > 30 {{ $maint }}
           for: 1m
           labels: { severity: warning }
           annotations:
             summary: "{{ "{{" }} $labels.instance {{ "}}" }} is serving an older configuration than the primary (behind {{ "{{" }} $value {{ "}}" }} s); see Cluster → events."
         - alert: WaylineClusterSyncFailing
-          expr: wayline_cluster_sync_error{job="{{ include "wayline.fullname" . }}-metrics"} == 1 {{ $maint }}
+          expr: wayline_cluster_sync_error{job=~"{{ include "wayline.fullname" . }}(-resolver)?-metrics"} == 1 {{ $maint }}
           for: 5m
           labels: { severity: warning }
           annotations:
             summary: Replication keeps failing on {{ "{{" }} $labels.instance {{ "}}" }} (it serves its last version meanwhile); the Cluster page shows the error.
         # REQ: CLU-013 (T13.2) — staged rollouts and pins (the primary reports them).
         - alert: WaylineRolloutFailed
-          expr: increase(wayline_cluster_rollouts_total{job="{{ include "wayline.fullname" . }}-metrics",outcome="failed"}[15m]) > 0
+          expr: increase(wayline_cluster_rollouts_total{job=~"{{ include "wayline.fullname" . }}(-resolver)?-metrics",outcome="failed"}[15m]) > 0
           labels: { severity: warning }
           annotations:
             summary: "A staged rollout failed its guard ({{ "{{" }} $labels.instance {{ "}}" }}): the cluster is pinned to the version before it. The Cluster page shows the reason; unpin once the change is fixed."
         - alert: WaylineClusterPinned
-          expr: wayline_cluster_pinned{job="{{ include "wayline.fullname" . }}-metrics"} == 1
+          expr: wayline_cluster_pinned{job=~"{{ include "wayline.fullname" . }}(-resolver)?-metrics"} == 1
           for: 1h
           labels: { severity: warning }
           annotations:
             summary: "The cluster has been pinned to an older version for over an hour, so configuration changes wait. The Cluster page says why and what the pin holds back."
         - alert: WaylineClusterCertExpiring
-          expr: wayline_cluster_cert_expiry_timestamp_seconds{job="{{ include "wayline.fullname" . }}-metrics"} - time() < 14 * 86400
+          expr: wayline_cluster_cert_expiry_timestamp_seconds{job=~"{{ include "wayline.fullname" . }}(-resolver)?-metrics"} - time() < 14 * 86400
           for: 1h
           labels: { severity: warning }
           annotations:
             summary: The cluster certificate on {{ "{{" }} $labels.instance {{ "}}" }} expires in under 14 days.
         # REQ: OBS-020 (ADR-107) — the nodes' probes of their own listeners.
         - alert: WaylineListenerNotAnswering
-          expr: wayline_probe_success{job="{{ include "wayline.fullname" . }}-metrics"} == 0 {{ $maint }}
+          expr: wayline_probe_success{job=~"{{ include "wayline.fullname" . }}(-resolver)?-metrics"} == 0 {{ $maint }}
           for: 2m
           labels: { severity: critical }
           annotations:
             summary: "{{ "{{" }} $labels.instance {{ "}}" }} can't get an answer from {{ "{{" }} $labels.target {{ "}}" }} ({{ "{{" }} $labels.proto {{ "}}" }}) through its own probe; see Settings → System → Listener checks."
         - alert: WaylineListenerCertExpiring
-          expr: wayline_listener_cert_expiry_timestamp_seconds{job="{{ include "wayline.fullname" . }}-metrics"} - time() < 14 * 86400 {{ $maint }}
+          expr: wayline_listener_cert_expiry_timestamp_seconds{job=~"{{ include "wayline.fullname" . }}(-resolver)?-metrics"} - time() < 14 * 86400 {{ $maint }}
           for: 1h
           labels: { severity: warning }
           annotations:
             summary: "The certificate of {{ "{{" }} $labels.target {{ "}}" }} on {{ "{{" }} $labels.instance {{ "}}" }} expires in under 14 days; DoT/DoH/DoQ clients stop connecting when it does."
         # REQ: CLU-003 (ADR-049) — the Git configuration source.
         - alert: WaylineGitCommitRefused
-          expr: wayline_cluster_git_refused{job="{{ include "wayline.fullname" . }}-metrics"} == 1
+          expr: wayline_cluster_git_refused{job=~"{{ include "wayline.fullname" . }}(-resolver)?-metrics"} == 1
           for: 1m
           labels: { severity: warning }
           annotations:
             summary: "The newest Git commit was refused (invalid, unsigned, or rewound); the cluster stays on the last good commit. The Cluster page shows why."
         - alert: WaylineGitSourceFailing
-          expr: wayline_cluster_git_failing{job="{{ include "wayline.fullname" . }}-metrics"} == 1
+          expr: wayline_cluster_git_failing{job=~"{{ include "wayline.fullname" . }}(-resolver)?-metrics"} == 1
           for: 15m
           labels: { severity: warning }
           annotations:
             summary: "The Git configuration source has been unreachable for 15 minutes; every node keeps serving the last commit."
         # REQ: CLU-008 (T6.11) — the machine a node runs on. Same thresholds as the Cluster page.
         - alert: WaylineDataDiskLow
-          expr: wayline_data_filesystem_bytes{job="{{ include "wayline.fullname" . }}-metrics",kind="free"} / ignoring(kind) wayline_data_filesystem_bytes{job="{{ include "wayline.fullname" . }}-metrics",kind="total"} < 0.10 {{ $maint }}
+          expr: wayline_data_filesystem_bytes{job=~"{{ include "wayline.fullname" . }}(-resolver)?-metrics",kind="free"} / ignoring(kind) wayline_data_filesystem_bytes{job=~"{{ include "wayline.fullname" . }}(-resolver)?-metrics",kind="total"} < 0.10 {{ $maint }}
           for: 10m
           labels: { severity: warning }
           annotations:
             summary: "Under 10% free on {{ "{{" }} $labels.instance {{ "}}" }}'s data disk; when it fills, the query log stops recording (DNS keeps answering). Shorten [telemetry.qlog] retention or add space."
         - alert: WaylineMemoryPressure
-          expr: wayline_cgroup_memory_bytes{job="{{ include "wayline.fullname" . }}-metrics",kind="current"} / ignoring(kind) wayline_cgroup_memory_bytes{job="{{ include "wayline.fullname" . }}-metrics",kind="limit"} > 0.90
+          expr: wayline_cgroup_memory_bytes{job=~"{{ include "wayline.fullname" . }}(-resolver)?-metrics",kind="current"} / ignoring(kind) wayline_cgroup_memory_bytes{job=~"{{ include "wayline.fullname" . }}(-resolver)?-metrics",kind="limit"} > 0.90
           for: 10m
           labels: { severity: warning }
           annotations:
             summary: "{{ "{{" }} $labels.instance {{ "}}" }} uses over 90% of its memory limit; a list compile could get it killed. Raise resources.limits.memory or use fewer lists."
         - alert: WaylineOutOfMemoryKill
-          expr: increase(wayline_cgroup_oom_kills_total{job="{{ include "wayline.fullname" . }}-metrics"}[1h]) > 0
+          expr: increase(wayline_cgroup_oom_kills_total{job=~"{{ include "wayline.fullname" . }}(-resolver)?-metrics"}[1h]) > 0
           labels: { severity: warning }
           annotations:
             summary: "The kernel killed a process in {{ "{{" }} $labels.instance {{ "}}" }}'s container for lack of memory in the last hour."
         - alert: WaylineCpuThrottled
-          expr: wayline_cgroup_throttled_ratio{job="{{ include "wayline.fullname" . }}-metrics"} > 0.25
+          expr: wayline_cgroup_throttled_ratio{job=~"{{ include "wayline.fullname" . }}(-resolver)?-metrics"} > 0.25
           for: 15m
           labels: { severity: info }
           annotations:
             summary: "{{ "{{" }} $labels.instance {{ "}}" }} is throttled by its CPU limit in over 25% of periods; answers may slow down. Raise resources.limits.cpu."
         - alert: WaylineRunningHot
-          expr: wayline_host_temperature_celsius{job="{{ include "wayline.fullname" . }}-metrics"} >= 80
+          expr: wayline_host_temperature_celsius{job=~"{{ include "wayline.fullname" . }}(-resolver)?-metrics"} >= 80
           for: 10m
           labels: { severity: warning }
           annotations:
@@ -183,7 +185,7 @@ spec:
     # spend it all). Dropped queries got no answer and count for neither objective.
     - name: wayline-slo
       rules:
-        {{- $sel := printf "job=\"%s-metrics\"" (include "wayline.fullname" $) }}
+        {{- $sel := printf "job=~\"%s(-resolver)?-metrics\"" (include "wayline.fullname" $) }}
         {{- $le := divf .latencyMs 1000 }}
         {{- range $w := list "5m" "30m" "1h" "6h" "3d" }}
         - record: wayline:slo_availability_errors:ratio_rate{{ $w }}
