@@ -1127,6 +1127,7 @@ impl Backend for ApiBackend {
             TopKind::Blocked => wayline_telemetry::agg::TopKind::Blocked,
             TopKind::Nxdomain => wayline_telemetry::agg::TopKind::Nxdomain,
             TopKind::Clients => wayline_telemetry::agg::TopKind::Clients,
+            TopKind::Internal => wayline_telemetry::agg::TopKind::Internal,
         };
         let tops =
             self.src
@@ -1159,6 +1160,7 @@ impl Backend for ApiBackend {
                     TopKind::Blocked => wayline_telemetry::agg::TopKind::Blocked,
                     TopKind::Nxdomain => wayline_telemetry::agg::TopKind::Nxdomain,
                     TopKind::Clients => wayline_telemetry::agg::TopKind::Clients,
+                    TopKind::Internal => wayline_telemetry::agg::TopKind::Internal,
                 };
                 agg.top_names(k, hour(h), limit)
             }
