@@ -3559,7 +3559,9 @@ dependencies = [
 name = "wayline-policy"
 version = "0.6.0"
 dependencies = [
+ "allocation-counter",
  "arc-swap",
+ "criterion",
  "parking_lot",
  "wayline-config",
  "wayline-proto",
