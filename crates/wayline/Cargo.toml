@@ -41,7 +41,7 @@ minisign-verify = "0.2"
 rand = "0.10.3"
 # REQ: API-007 (T6.3) — Pi-hole keeps groups in SQLite (gravity.db) and Teleporter archives
 # are zip / tar.gz. Both crates are already in the tree (wayline-store, wayline-git).
-rusqlite = { version = "0.40.2", features = ["bundled"] }
+rusqlite = { version = "0.41", features = ["bundled"] }
 miniz_oxide = "0.8"
 # REQ: API-007 (T6.7) — backups are zstd-compressed tar; zstd is already in the tree
 # (wayline-store, wayline-filter).
