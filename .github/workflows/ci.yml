@@ -272,6 +272,11 @@ jobs:
       # node returns it asks for the handover and is elected, with DNS answered throughout.
       - name: Cluster GitOps takeover (emergency primary, automatic failover)
         run: bash deploy/cluster/gitops-failover-e2e.sh target/bench-fast/wayline
+      # REQ: CLU-001 (ADR-155, GitHub issue #5) — removing a node: one that is up needs force and
+      # doesn't come back, the removed list reaches the other replica, a stale record goes
+      # through a replica and is audited with the entry node.
+      - name: Cluster node removal
+        run: bash deploy/cluster/remove-e2e.sh target/bench-fast/wayline
       # REQ: CLU-001 (T5.4c AC) — rotate the cluster CA under DNS load, every phase gated on
       # every member; replication and reconnection afterwards.
       - name: Cluster CA rotation
