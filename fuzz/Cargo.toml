@@ -21,6 +21,7 @@ wayline-filter = { path = "../crates/wayline-filter" }
 regex-syntax = "0.8"
 wayline-store = { path = "../crates/wayline-store" }
 wayline-telemetry = { path = "../crates/wayline-telemetry" }
+wayline-support = { path = "../crates/wayline-support" }
 
 [[bin]]
 name = "parse_query"
@@ -60,6 +61,13 @@ bench = false
 [[bin]]
 name = "qlog_segment"
 path = "fuzz_targets/qlog_segment.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "support_redact"
+path = "fuzz_targets/support_redact.rs"
 test = false
 doc = false
 bench = false
