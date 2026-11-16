@@ -1291,6 +1291,16 @@ The engine can already express device-scoped rules (`$client` in the manual-rule
 - Nothing new is persisted, and a plan can't outlive the configuration it was checked against.
 - In a cluster, an operator approves on the node the agent used. Agents should use the node whose UI people use (normally the primary). If agents and people use different nodes, plans would need to move to the replicated `state.db`.
 
+## ADR-166 — UniFi: name offline clients from the console's client history and configured clients (Proposed)
+**Context:** T8.2, ADR-080 ("not done: UniFi's offline known clients"). `stat/sta` lists only connected clients, so a device that has since left (a phone off Wi-Fi, a laptop asleep) loses its name: its queries in the log and the top lists show a bare address, though UniFi still has its alias.
+**Decision (proposed):**
+- After `stat/sta`, each UniFi poll also reads the v2 client history (`/v2/api/site/{site}/clients/history?withinHours=0`, Network 7+, every client the console remembers with its `last_ip`; it answers to an API key) and the configured clients (`/api/s/{site}/rest/user`: aliases and fixed addresses), with the same API key or login cookie.
+- Both are best effort: a console that can't answer either (an older Network application has no v2 API) still gives its connected clients, and the failure is logged at debug only, so the router isn't marked as failing.
+- A known client is used only if it has a name (an unnamed one adds nothing a bare address doesn't). Merged by MAC: a connected client keeps its address and takes a known name only when it has none. An offline client gets its last address, else its fixed one (only while `use_fixedip` is on: UniFi keeps `fixed_ip` after a reservation is turned off), and only if no connected client holds it; between offline clients claiming one address, the most recently seen wins.
+**Consequences:**
+- Offline devices keep their UniFi names in the UI and the query log. Two more read-only requests per poll (every `interval_secs`, 300 by default); a site with thousands of remembered clients makes a larger answer, still within the 16 MiB cap.
+- A stale last address can name a device UniFi doesn't see now (a guest that left, its address since leased to something unnamed Wayline can't tell apart). Names configured in Wayline and its own DHCP leases still win.
+
 ## ADR-165 — The last healthy member may use the rest of the budget (Proposed)
 **Context:** GitHub issue #35 (0.7.0-edge). `spec/04` §4 caps each attempt at min(`timeout_ms` (400 ms by default), 3 × EWMA + 50 ms, 1 s). A forwarder's EWMA reflects its cached answers: about 6.5 ms for NextDNS over DoH on a home network, so the cap is about 70 ms. A name the forwarder has to resolve itself takes much longer: a carrier's Wi-Fi Calling gateway with TTL 0 took 900–1,200 ms at Cloudflare, Quad9 and NextDNS alike. In a group of one, that single attempt timed out at ~70 ms, `Group::resolve` had nothing left to try, and the client got SERVFAIL ("no upstream answered") after ~100 ms with 1.9 s of the budget unused. On two nodes in a day: 346 SERVFAILs (0.3 % of answers, enough to fire the availability SLO's ticket alert), 735 upstream timeouts, 2 upstream SERVFAILs; every lookup of the Wi-Fi Calling name failed. Larger groups do the same when every member is cut off. `timeout_ms` can't help: it only lowers the cap, and its 400 ms default is below these answers too.
 **Decision:**
@@ -2372,7 +2382,7 @@ Revisit if a profile on real hardware shows syscalls dominating at the owner's t
 - `[[router]]` entries are polled read-only (`interval_secs`, 300; 15 s after a failure). UniFi: `stat/sta` (connected clients) with an API key (`X-API-KEY`), or a local user's login (UniFi OS `/api/auth/login` and `/proxy/network/...`, falling back to the classic `/api/login`); the UniFi alias wins over the host name. OPNsense: the lease search of Dnsmasq, then Kea, then ISC, with the API key and secret (basic auth).
 - The result replaces that router's part of a lease view next to the DHCP server's; device names fall back to configured clients, then DHCP leases, then router leases. `GET /api/v1/dhcp/leases` lists both with a `source`.
 - Self-signed consoles: `tls_ca` (the console's certificate), or `tls_insecure_skip_verify` with a configuration warning. Secrets come from files.
-- Not done: OPNsense static mappings without a lease, UniFi's offline known clients (`rest/user`), pfSense, OpenWrt.
+- Not done: OPNsense static mappings without a lease, pfSense, OpenWrt. (UniFi's offline known clients: ADR-166.)
 
 **Consequences:**
 - Device names appear on networks where the router runs DHCP, with no change on the router beyond a read-only account or key.
