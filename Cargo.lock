@@ -3489,6 +3489,7 @@ dependencies = [
  "wayline-policy",
  "wayline-proto",
  "wayline-store",
+ "wayline-support",
  "wayline-telemetry",
  "wayline-upstream",
  "tempfile",
