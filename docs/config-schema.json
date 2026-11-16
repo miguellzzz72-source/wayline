@@ -400,6 +400,13 @@
         "refuse_chaos": true
       }
     },
+    "support": {
+      "description": "REQ: OPS-011 (ADR-156) — the support package's settings. Node-local: it names this node's\nown disk.",
+      "$ref": "#/$defs/SupportConfig",
+      "default": {
+        "persist_logs": true
+      }
+    },
     "telemetry": {
       "description": "Telemetry, query log, and metrics.",
       "$ref": "#/$defs/TelemetryConfig",
@@ -3757,6 +3764,18 @@
         "fastest",
         "parallel"
       ]
+    },
+    "SupportConfig": {
+      "description": "REQ: OPS-011 (ADR-156) — the support package (`wayline support-package`, System page). No\nplatform lets the process read its own stderr back, so it keeps a small log of its own: the\nlast 2,000 lines (INFO and up) in memory, and, unless turned off here, two rotating files of\nabout 1 MiB each under `<data_dir>/logs/`, so lines from before a restart reach the package.\nThe files are not redacted (they hold client addresses; mode 0640): the package redacts when\nit is made. Node-local.",
+      "type": "object",
+      "properties": {
+        "persist_logs": {
+          "description": "Keep the log files. Off: only the in-memory lines, which a restart loses. About 21 KB a\nday at INFO on a quiet node; nothing is written if the data directory is read-only.",
+          "type": "boolean",
+          "default": true
+        }
+      },
+      "additionalProperties": false
     },
     "TelemetryConfig": {
       "type": "object",
