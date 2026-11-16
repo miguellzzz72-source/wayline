@@ -1,0 +1,392 @@
+// REQ: moved out of `http.rs` so the test code is a file of its own (CodeQL ignores test paths).
+use std::time::Duration;
+
+use wayline_cache::CachePolicy;
+use wayline_telemetry::{Proto, Status};
+
+use super::*;
+
+pub(crate) fn sources() -> Sources {
+    let dir = std::env::temp_dir().join(format!(
+        "wayline-http-{}-{}",
+        std::process::id(),
+        crate::maintenance::now_ms()
+    ));
+    let mut s = sources_in(&dir);
+    // Most tests don't care where state goes; keep the default configuration they expect.
+    s.config = ArcSwap::from_pointee(wayline_config::Config::default());
+    s
+}
+
+/// REQ: CLU-014 — sources whose data directory (and configuration's) is `dir`: a second call
+/// with the same directory is the node after a restart.
+pub(crate) fn sources_in(dir: &std::path::Path) -> Sources {
+    let metrics = Arc::new(Metrics::new(2));
+    metrics.record(
+        Proto::Udp,
+        Status::Cached,
+        Some(0),
+        1,
+        Duration::from_micros(80),
+    );
+    let cache = Arc::new(Cache::new(CachePolicy::default()));
+    let readiness = Arc::new(crate::readiness::Readiness::ready_now());
+    let _ = std::fs::create_dir_all(dir);
+    let mut cfg = wayline_config::Config::default();
+    if let Some(d) = dir
+        .to_str()
+        .and_then(|d| wayline_config::SafeString::new(d).ok())
+    {
+        cfg.node.data_dir = d;
+    }
+    Sources {
+        identify: Arc::new(crate::identify::Identifier::open(dir)),
+        rollout: Arc::default(),
+        maintenance: Arc::new(crate::maintenance::Maintenance::open(
+            dir,
+            Arc::clone(&readiness),
+            None,
+            0,
+        )),
+        drills: Arc::default(),
+        readiness,
+        metrics,
+        cache: Arc::clone(&cache),
+        pipeline: crate::pipeline::Pipeline::new(
+            crate::pipeline::Settings::default(),
+            cache,
+            Arc::new(Router::default()),
+            crate::pipeline::Policy::default(),
+        ),
+        udp: ArcSwap::from_pointee(Vec::new()),
+        tcp: ArcSwap::from_pointee(Vec::new()),
+        doh: ArcSwap::from_pointee(Vec::new()),
+        doq: ArcSwap::from_pointee(Vec::new()),
+        started: Instant::now(),
+        lists: ArcSwapOption::empty(),
+        qlog: None,
+        config: ArcSwap::from_pointee(cfg),
+        file_config: ArcSwap::from_pointee(wayline_config::Config::default()),
+        config_files: Vec::new(),
+        update: Arc::new(std::sync::Mutex::new(crate::updates::initial(false))),
+        rollups: None,
+        tail: None,
+        anomalies: None,
+        host: Arc::default(),
+        cache_history: Arc::default(),
+        auth: std::sync::OnceLock::new(),
+        identities_applied: std::sync::Mutex::default(),
+        alerts: std::sync::Mutex::default(),
+        masking: crate::masking::Detector::default(),
+        cluster: None,
+        ship: Arc::default(),
+        git_poke: Arc::default(),
+        reload: tokio::sync::mpsc::channel(1).0,
+        config_writes: tokio::sync::Mutex::new(()),
+        allowed: Vec::new(),
+        probes: Arc::default(),
+        shadow: Arc::new(crate::shadow::Shadow::new(0, 0)),
+        traces: Arc::default(),
+    }
+}
+
+/// REQ: OPS-006 — the health endpoints through the router: `/healthz` and `/livez` answer as
+/// long as the process does; `/readyz` is 503 `starting` until every listener is bound and,
+/// for a resolver pod, the cluster's configuration is applied, then 200.
+#[tokio::test]
+async fn ops_006_health_endpoints() {
+    use tower::ServiceExt as _;
+    let mut src = sources();
+    src.readiness = Arc::new(crate::readiness::Readiness::new(true));
+    // The listener answers only `allowed_networks`; the test asks from loopback.
+    src.allowed = vec![wayline_config::Cidr::parse("127.0.0.0/8").unwrap()];
+    let src = Arc::new(src);
+    let get = |path: &'static str| {
+        let app = router(Arc::clone(&src));
+        async move {
+            let req = axum::http::Request::builder()
+                .uri(path)
+                .extension(axum::extract::ConnectInfo(std::net::SocketAddr::from((
+                    [127, 0, 0, 1],
+                    40000,
+                ))))
+                .body(axum::body::Body::empty())
+                .unwrap();
+            let r = app.oneshot(req).await.unwrap();
+            let status = r.status().as_u16();
+            let body = axum::body::to_bytes(r.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            (status, String::from_utf8(body.to_vec()).unwrap())
+        }
+    };
+    assert_eq!(get("/healthz").await, (200, "ok\n".into()));
+    assert_eq!(get("/livez").await, (200, "ok\n".into()));
+    let (status, body) = get("/readyz").await;
+    assert_eq!(status, 503, "nothing bound yet: {body}");
+    assert!(body.contains("\"ready\":false"), "{body}");
+    src.readiness.set_bound();
+    assert_eq!(
+        get("/readyz").await.0,
+        503,
+        "bound, still waiting for the configuration"
+    );
+    src.readiness.set_synced();
+    assert_eq!(get("/readyz").await, (200, "{\"ready\":true}\n".into()));
+    assert_eq!(get("/healthz").await.0, 200);
+}
+
+/// REQ: OPS-010, OPS-006 — `/readyz` is 503 with the reason during maintenance (and the
+/// startup view isn't), 200 again after; the maintenance gauges follow.
+#[tokio::test]
+async fn ops_010_readyz_reasons_and_metrics() {
+    let src = Arc::new(sources());
+    let ask = |src: &Arc<Sources>, startup: Option<&str>| {
+        let src = Arc::clone(src);
+        let q = ReadyQuery {
+            startup: startup.map(ToOwned::to_owned),
+        };
+        async move {
+            let r = readyz(State(src), axum::extract::Query(q)).await;
+            let status = r.status().as_u16();
+            let body = axum::body::to_bytes(r.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            (status, String::from_utf8(body.to_vec()).unwrap())
+        }
+    };
+    assert_eq!(ask(&src, None).await, (200, "{\"ready\":true}\n".into()));
+    let now = crate::maintenance::now_ms();
+    src.maintenance
+        .start(crate::maintenance::Window {
+            until_ms: now + 60_000,
+            since_ms: now,
+            reason: "SD card swap".into(),
+            by: "alice".into(),
+            handover: false,
+            drill: None,
+        })
+        .unwrap();
+    assert_eq!(
+        ask(&src, None).await,
+        (503, "{\"ready\":false,\"reason\":\"maintenance\"}\n".into())
+    );
+    assert_eq!(
+        ask(&src, Some("1")).await.0,
+        200,
+        "the startup probe passes"
+    );
+    let text = render(&src);
+    assert!(text.contains("wayline_node_maintenance 1"), "{text}");
+    assert!(text.contains("wayline_node_maintenance_total 1"));
+    src.maintenance.end().unwrap();
+    assert_eq!(ask(&src, None).await.0, 200);
+    assert!(render(&src).contains("wayline_node_maintenance 0"));
+    src.readiness.set_stopping();
+    assert_eq!(
+        ask(&src, Some("1")).await,
+        (
+            503,
+            "{\"ready\":false,\"reason\":\"shutting_down\"}\n".into()
+        )
+    );
+}
+
+/// REQ: OBS-017 (T11.6) — `/metrics` answers OpenMetrics (ending in `# EOF`) to a scraper
+/// that asks for it, the Prometheus text format otherwise or with `exemplars = false`.
+#[tokio::test]
+async fn obs_017_metrics_negotiates_openmetrics() {
+    let src = Arc::new(sources());
+    let ask = |src: &Arc<Sources>, accept: Option<&'static str>| {
+        let src = Arc::clone(src);
+        async move {
+            let mut h = header::HeaderMap::new();
+            if let Some(a) = accept {
+                h.insert(header::ACCEPT, header::HeaderValue::from_static(a));
+            }
+            let r = metrics(State(src), h).await;
+            let ct = r.headers()[header::CONTENT_TYPE]
+                .to_str()
+                .unwrap()
+                .to_owned();
+            let body = axum::body::to_bytes(r.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            (ct, String::from_utf8(body.to_vec()).unwrap())
+        }
+    };
+    let om = "application/openmetrics-text;version=1.0.0,text/plain;version=0.0.4;q=0.5";
+    let (ct, body) = ask(&src, Some(om)).await;
+    assert!(ct.starts_with("application/openmetrics-text"), "{ct}");
+    assert!(body.ends_with("# EOF\n"));
+    assert!(body.contains("# TYPE wayline_queries counter\n"));
+    let (ct, body) = ask(&src, None).await;
+    assert_eq!(ct, CONTENT_TYPE);
+    assert!(!body.contains("# EOF"));
+    let mut cfg = wayline_config::Config::default();
+    cfg.telemetry.metrics.exemplars = false;
+    src.config.store(Arc::new(cfg));
+    assert_eq!(ask(&src, Some(om)).await.0, CONTENT_TYPE);
+}
+
+#[test]
+fn obs_005_render_includes_core_families() {
+    let src = sources();
+    let text = render(&src);
+    for family in [
+        "wayline_build_info",
+        "wayline_queries_total",
+        "wayline_query_duration_seconds",
+        "wayline_cache_hits_total",
+        "wayline_upstream_requests_total",
+        "wayline_upstream_failures_total",
+        "wayline_udp_received_total",
+        "wayline_tcp_connections_total",
+        "wayline_tcp_stalled_closed_total",
+    ] {
+        assert!(
+            text.contains(&format!("# TYPE {family} ")),
+            "missing {family}"
+        );
+    }
+    assert!(text.contains("wayline_queries_total{proto=\"udp\",status=\"cached\"} 1"));
+    assert!(text.contains("wayline_local_records 0"));
+}
+
+/// REQ: FLT-003, OBS-011 (review 02-09) — the active filter's lookup mode is a gauge: none
+/// without a filter, `walk` for a matcher without the index (as before the index is built, or
+/// when the snapshot has too many list combinations for it).
+#[test]
+fn obs_011_lookup_mode_is_exported() {
+    let src = sources();
+    assert!(!render(&src).contains("wayline_filter_lookup_mode"));
+    let matcher = wayline_filter::matcher::Matcher::new(None).unwrap();
+    src.pipeline.set_filter(Some(Arc::new(matcher)));
+    let text = render(&src);
+    assert!(
+        text.contains("wayline_filter_lookup_mode{mode=\"walk\"} 1"),
+        "{text}"
+    );
+    assert!(text.contains("wayline_filter_lookup_mode{mode=\"indexed\"} 0"));
+}
+
+#[test]
+fn ops_003_masked_client_ips_reach_metrics_and_api() {
+    use wayline_telemetry::event::{Name, Record};
+    let src = sources();
+    assert!(render(&src).contains("wayline_client_ips_masked 0"));
+    let now_us = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_micros())
+        .try_into()
+        .unwrap_or(0);
+    let event = |last: u8| wayline_telemetry::QueryEvent {
+        ts_us: now_us,
+        client_ip: std::net::Ipv4Addr::new(127, 0, 0, last)
+            .to_ipv6_mapped()
+            .octets(),
+        client_ref: 0,
+        group: 0,
+        qtype: 1,
+        qclass: 1,
+        rcode: Some(0),
+        status: Status::Forwarded,
+        proto: Proto::Udp,
+        flags: 0x8180,
+        rule: None,
+        upstream: 1,
+        attempts: 1,
+        t_total_us: 100,
+        t_upstream_us: 90,
+        resp_size: 60,
+        answers: 1,
+    };
+    {
+        let mut agg = src.pipeline.telemetry.aggregates();
+        for _ in 0..140 {
+            agg.record(&Record::Query(event(1), Name::default()));
+        }
+        agg.record(&Record::Query(event(2), Name::default()));
+    }
+    assert!(render(&src).contains("wayline_client_ips_masked 1"));
+    let m = src.masked_clients().unwrap();
+    assert_eq!((m.share_percent, m.queries), (100, 141));
+    assert_eq!(m.sources, ["127.0.0.1", "127.0.0.2"]);
+}
+
+/// REQ: OBS-002, OBS-005 — rings of threads that share a name (Tokio's workers) are one
+/// series each, summed: a label set never repeats within a scrape (Prometheus would keep
+/// only the first sample).
+#[test]
+fn obs_005_ring_series_are_unique_per_thread_name() {
+    let hub = wayline_telemetry::Hub::new(1 << 16);
+    let ev = wayline_telemetry::QueryEvent {
+        ts_us: 1,
+        client_ip: [0; 16],
+        client_ref: 0,
+        group: 0,
+        qtype: 1,
+        qclass: 1,
+        rcode: Some(0),
+        status: Status::Cached,
+        proto: Proto::Udp,
+        flags: 0x8180,
+        rule: None,
+        upstream: 0,
+        attempts: 0,
+        t_total_us: 10,
+        t_upstream_us: 0,
+        resp_size: 60,
+        answers: 1,
+    };
+    let workers: Vec<_> = (0..3)
+        .map(|_| {
+            let hub = Arc::clone(&hub);
+            std::thread::Builder::new()
+                .name("twin".into())
+                .spawn(move || hub.emit_query(&ev, b"\x01a\x00"))
+                .unwrap()
+        })
+        .collect();
+    for w in workers {
+        w.join().unwrap();
+    }
+    let mut w = PromWriter::new();
+    render_telemetry(&mut w, &hub);
+    let text = w.finish();
+    assert!(
+        text.contains("wayline_telemetry_events_total{ring=\"twin\"} 3"),
+        "{text}"
+    );
+    assert!(
+        text.contains("wayline_telemetry_dropped_total{ring=\"twin\"} 0"),
+        "{text}"
+    );
+    assert_eq!(text.matches("ring=\"twin\"").count(), 2, "{text}");
+}
+
+// REQ: CLU-002 (ADR-125) — a node without the router (a resolver pod) names a device by
+// what the other nodes' routers know; this node's own sources still come first.
+#[test]
+fn clu_002_device_names_fall_back_to_the_peers() {
+    use crate::devices::{Lease, Names};
+    let src = sources();
+    let ip = std::net::Ipv4Addr::new(192, 168, 5, 2);
+    let lease = |name: &str| Lease {
+        mac: String::new(),
+        ip,
+        hostname: Some(name.into()),
+        expires: 0,
+    };
+    let name = || crate::api_backend::device_name(&src, ip.to_ipv6_mapped().octets());
+    assert_eq!(name(), None);
+    src.pipeline.peer_names.store(Arc::new(Names {
+        routers: [(ip, lease("k8s"))].into(),
+        mdns: std::collections::HashMap::new(),
+    }));
+    assert_eq!(name().as_deref(), Some("k8s"));
+    src.pipeline
+        .mdns_names
+        .store(Arc::new([(ip, lease("k8s-local"))].into()));
+    assert_eq!(name().as_deref(), Some("k8s-local"), "own sources first");
+}
