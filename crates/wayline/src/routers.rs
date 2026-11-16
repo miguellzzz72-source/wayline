@@ -2,8 +2,9 @@
 //! names and addresses read from the router's DHCP, so devices show up by name without
 //! Wayline running DHCP itself.
 //! - **UniFi** (UniFi OS consoles: UDM, UCG, Cloud Key Gen2+; and the classic Network
-//!   application): the active clients (`stat/sta`), named by their UniFi alias, else their
-//!   host name. An API key (`X-API-KEY`), or a local username and password.
+//!   application): the active clients (`stat/sta`), then the offline clients it still knows
+//!   (v2 `clients/history`, `rest/user`), named by their UniFi alias, else their host name.
+//!   An API key (`X-API-KEY`), or a local username and password.
 //! - **OPNsense**: the DHCP leases (Dnsmasq, Kea, or ISC, whichever the box runs), with an
 //!   API key and secret.
 //!
@@ -19,15 +20,18 @@ use std::time::Duration;
 use arc_swap::ArcSwap;
 use serde_json::Value;
 use wayline_config::{RouterConfig, RouterKind};
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use crate::devices::{Lease, Leases};
 
 /// Most bytes one answer may have.
 const MAX_ANSWER: u64 = 16 << 20;
 
-/// What a router reported: (MAC, IPv4 address, name).
-pub(crate) type Seen = Vec<(String, Ipv4Addr, Option<String>)>;
+/// What a router reported, one entry per device.
+pub(crate) type Seen = Vec<Device>;
+
+/// One device a router reported: (MAC, IPv4 address, name).
+pub(crate) type Device = (String, Ipv4Addr, Option<String>);
 
 fn secret(path: Option<&wayline_config::SafeString>) -> Result<Option<String>, String> {
     path.map(|p| {
@@ -88,30 +92,85 @@ fn cookies(h: &http::HeaderMap) -> String {
         .join("; ")
 }
 
+/// The client objects of a UniFi answer: `data` in the classic API, a bare array in v2.
+fn unifi_rows(v: &Value) -> &[Value] {
+    v.get("data")
+        .and_then(Value::as_array)
+        .or_else(|| v.as_array())
+        .map_or(&[], Vec::as_slice)
+}
+
+/// One UniFi client object: its MAC, IPv4 address (current, else last, else reserved), and
+/// name (the UniFi alias, else the host name).
+fn unifi_client(c: &Value) -> Option<Device> {
+    let mac = c.get("mac")?.as_str()?.to_ascii_lowercase();
+    // A `fixed_ip` counts only while the reservation is on (`use_fixedip`); UniFi keeps the
+    // field after it's turned off.
+    let fixed = c
+        .get("use_fixedip")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let ip: Ipv4Addr = ["ip", "last_ip", "fixed_ip"]
+        .iter()
+        .filter(|k| **k != "fixed_ip" || fixed)
+        .filter_map(|k| c.get(*k).and_then(Value::as_str))
+        .find_map(|s| s.parse().ok())?;
+    let name = ["name", "hostname"]
+        .iter()
+        .filter_map(|k| c.get(*k).and_then(Value::as_str))
+        .map(str::trim)
+        .find(|s| !s.is_empty())
+        .map(str::to_owned);
+    Some((mac, ip, name))
+}
+
 /// UniFi clients in a `stat/sta` (or `rest/user`) answer.
 pub(crate) fn unifi_clients(v: &Value) -> Seen {
-    let Some(data) = v.get("data").and_then(Value::as_array) else {
-        return Vec::new();
-    };
-    data.iter()
+    unifi_rows(v).iter().filter_map(unifi_client).collect()
+}
+
+/// UniFi's known clients that aren't connected now (v2 `clients/history`, `rest/user`): only
+/// those with a name, the most recently seen first.
+pub(crate) fn unifi_known(v: &Value) -> Seen {
+    let mut rows: Vec<(u64, Device)> = unifi_rows(v)
+        .iter()
         .filter_map(|c| {
-            let mac = c.get("mac")?.as_str()?.to_ascii_lowercase();
-            let ip: Ipv4Addr = c
-                .get("ip")
-                .or_else(|| c.get("last_ip"))
-                .or_else(|| c.get("fixed_ip"))?
-                .as_str()?
-                .parse()
-                .ok()?;
-            let name = ["name", "hostname"]
-                .iter()
-                .filter_map(|k| c.get(*k).and_then(Value::as_str))
-                .map(str::trim)
-                .find(|s| !s.is_empty())
-                .map(str::to_owned);
-            Some((mac, ip, name))
+            let seen = c.get("last_seen").and_then(Value::as_u64).unwrap_or(0);
+            let client = unifi_client(c)?;
+            client.2.is_some().then_some((seen, client))
         })
-        .collect()
+        .collect();
+    rows.sort_by_key(|r| std::cmp::Reverse(r.0));
+    rows.into_iter().map(|(_, c)| c).collect()
+}
+
+/// REQ: T8.2 — the connected clients, then the known ones UniFi has names for, so an offline
+/// device's queries still show its name. A connected client keeps its address; a known one
+/// only names it when it has none, and adds a device only for an address no one else holds
+/// (an offline device's last address may since have gone to another one).
+pub(crate) fn unifi_merge(mut active: Seen, known: Seen) -> Seen {
+    let mut macs: HashMap<String, usize> = active
+        .iter()
+        .enumerate()
+        .map(|(i, c)| (c.0.clone(), i))
+        .collect();
+    let mut ips: std::collections::HashSet<Ipv4Addr> = active.iter().map(|c| c.1).collect();
+    for (mac, ip, name) in known {
+        if let Some(&i) = macs.get(&mac) {
+            if let Some(c) = active.get_mut(i)
+                && c.2.is_none()
+            {
+                c.2 = name;
+            }
+            continue;
+        }
+        if !ips.insert(ip) {
+            continue;
+        }
+        macs.insert(mac.clone(), active.len());
+        active.push((mac, ip, name));
+    }
+    active
 }
 
 /// OPNsense leases in a search answer (Dnsmasq, Kea, or ISC field names).
@@ -138,6 +197,57 @@ pub(crate) fn opnsense_leases(v: &Value) -> Seen {
         .collect()
 }
 
+/// How to reach a UniFi Network API once signed in: the path prefix (`/proxy/network` on
+/// UniFi OS consoles) and the header that authenticates (`x-api-key`, or the login cookie).
+struct UnifiSession<'a> {
+    base: &'a str,
+    site: &'a str,
+    prefix: &'static str,
+    auth: (&'static str, String),
+}
+
+impl UnifiSession<'_> {
+    /// `GET` one path under the site; the JSON answer, or why not.
+    async fn get(
+        &self,
+        client: &wayline_filter::fetch::Client,
+        path: &str,
+    ) -> Result<Value, String> {
+        let url = format!("{}{}{path}", self.base, self.prefix).replace("{site}", self.site);
+        let req = http::Request::get(url.as_str())
+            .header(self.auth.0, self.auth.1.as_str())
+            .header("accept", "application/json")
+            .body(Vec::new())
+            .map_err(|e| e.to_string())?;
+        let (status, _, v) = call(client, req).await?;
+        if status.is_success() {
+            Ok(v)
+        } else {
+            Err(format!("{url}: HTTP {status}"))
+        }
+    }
+
+    /// The connected clients (`stat/sta`), then the known clients that are offline, so their
+    /// names still show. The known clients are best effort: a console that can't list them
+    /// (an older Network application has no v2 API) gives just the connected ones.
+    async fn clients(&self, client: &wayline_filter::fetch::Client) -> Result<Seen, String> {
+        let active = unifi_clients(&self.get(client, "/api/s/{site}/stat/sta").await?);
+        let mut known = Seen::new();
+        for path in [
+            // Every client the console remembers, with its last address (Network 7+).
+            "/v2/api/site/{site}/clients/history?onlyNonBlocked=true&includeUnifiDevices=false&withinHours=0",
+            // The configured clients: aliases and fixed addresses.
+            "/api/s/{site}/rest/user",
+        ] {
+            match self.get(client, path).await {
+                Ok(v) => known.extend(unifi_known(&v)),
+                Err(e) => debug!(error = %e, "router integration: UniFi known clients"),
+            }
+        }
+        Ok(unifi_merge(active, known))
+    }
+}
+
 /// One poll of a UniFi console or Network application.
 async fn poll_unifi(
     client: &wayline_filter::fetch::Client,
@@ -146,18 +256,13 @@ async fn poll_unifi(
     let base = c.url.trim_end_matches('/');
     let site = c.site.as_deref().unwrap_or("default");
     if let Some(key) = secret(c.api_key_file.as_ref())? {
-        let url = format!("{base}/proxy/network/api/s/{site}/stat/sta");
-        let req = http::Request::get(url.as_str())
-            .header("x-api-key", key)
-            .header("accept", "application/json")
-            .body(Vec::new())
-            .map_err(|e| e.to_string())?;
-        let (status, _, v) = call(client, req).await?;
-        return if status.is_success() {
-            Ok(unifi_clients(&v))
-        } else {
-            Err(format!("{url}: HTTP {status}"))
+        let s = UnifiSession {
+            base,
+            site,
+            prefix: "/proxy/network",
+            auth: ("x-api-key", key),
         };
+        return s.clients(client).await;
     }
     let user = c
         .username
@@ -182,19 +287,13 @@ async fn poll_unifi(
                 "{base}{login}: HTTP {status} (check the username and password)"
             ));
         }
-        let cookie = cookies(&headers);
-        let url = format!("{base}{prefix}/api/s/{site}/stat/sta");
-        let req = http::Request::get(url.as_str())
-            .header("cookie", cookie)
-            .header("accept", "application/json")
-            .body(Vec::new())
-            .map_err(|e| e.to_string())?;
-        let (status, _, v) = call(client, req).await?;
-        return if status.is_success() {
-            Ok(unifi_clients(&v))
-        } else {
-            Err(format!("{url}: HTTP {status}"))
+        let s = UnifiSession {
+            base,
+            site,
+            prefix,
+            auth: ("cookie", cookies(&headers)),
         };
+        return s.clients(client).await;
     }
     Err(format!(
         "{base}: neither a UniFi OS console nor a Network application"
@@ -376,6 +475,65 @@ mod tests {
                     "aa:bb:cc:00:00:04".into(),
                     Ipv4Addr::new(192, 168, 1, 22),
                     None
+                ),
+            ]
+        );
+    }
+
+    /// REQ: T8.2 — UniFi's offline known clients keep their names: v2 history (a bare array)
+    /// and `rest/user` give the named ones, most recently seen first; a connected client keeps
+    /// its address and only takes a name it lacks; an offline client never takes an address a
+    /// connected one holds.
+    #[test]
+    fn unifi_offline_clients_named() {
+        let active = unifi_clients(&serde_json::json!({"data": [
+            {"mac": "aa:bb:cc:00:00:01", "ip": "192.168.1.20", "name": "Kitchen tablet"},
+            {"mac": "aa:bb:cc:00:00:02", "ip": "192.168.1.21"}
+        ]}));
+        let history = serde_json::json!([
+            {"mac": "aa:bb:cc:00:00:10", "last_ip": "192.168.1.30", "hostname": "old-laptop", "last_seen": 100},
+            {"mac": "AA:BB:CC:00:00:11", "last_ip": "192.168.1.30", "name": "Work laptop", "last_seen": 200},
+            {"mac": "aa:bb:cc:00:00:12", "last_ip": "192.168.1.20", "name": "Old phone", "last_seen": 300},
+            {"mac": "aa:bb:cc:00:00:13", "last_ip": "192.168.1.31", "last_seen": 400},
+            {"mac": "aa:bb:cc:00:00:02", "last_ip": "192.168.1.21", "name": "Living room TV"},
+            {"hostname": "phone", "fixed_ip": "192.168.1.62", "use_fixedip": false, "last_ip": "192.168.1.63",
+             "mac": "aa:bb:cc:00:00:17", "display_name": "Spare phone", "name": "Spare phone",
+             "last_seen": 150, "status": "offline", "type": "WIRELESS", "fingerprint": {"has_override": false}}
+        ]);
+        let users = serde_json::json!({"meta": {"rc": "ok"}, "data": [
+            {"mac": "aa:bb:cc:00:00:14", "fixed_ip": "192.168.1.40", "use_fixedip": true, "name": "Printer"},
+            {"mac": "aa:bb:cc:00:00:15", "name": "No address"},
+            {"mac": "aa:bb:cc:00:00:16", "fixed_ip": "192.168.1.41", "use_fixedip": false, "name": "Reservation off"}
+        ]});
+        let mut known = unifi_known(&history);
+        known.extend(unifi_known(&users));
+        assert_eq!(
+            unifi_merge(active, known),
+            vec![
+                (
+                    "aa:bb:cc:00:00:01".into(),
+                    Ipv4Addr::new(192, 168, 1, 20),
+                    Some("Kitchen tablet".into())
+                ),
+                (
+                    "aa:bb:cc:00:00:02".into(),
+                    Ipv4Addr::new(192, 168, 1, 21),
+                    Some("Living room TV".into())
+                ),
+                (
+                    "aa:bb:cc:00:00:11".into(),
+                    Ipv4Addr::new(192, 168, 1, 30),
+                    Some("Work laptop".into())
+                ),
+                (
+                    "aa:bb:cc:00:00:17".into(),
+                    Ipv4Addr::new(192, 168, 1, 63),
+                    Some("Spare phone".into())
+                ),
+                (
+                    "aa:bb:cc:00:00:14".into(),
+                    Ipv4Addr::new(192, 168, 1, 40),
+                    Some("Printer".into())
                 ),
             ]
         );
