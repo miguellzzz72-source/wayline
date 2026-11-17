@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1.7
-# REQ: OPS-001 — multi-arch image: FROM scratch + one static musl binary + tzdata, running as
-# 65532:65532 (spec/08 §2). There is no CA bundle: every TLS client verifies against the Mozilla
+# REQ: OPS-001 — multi-arch image: FROM scratch + one static musl binary + a compact zoneinfo, running
+# as 65532:65532 (spec/08 §2). There is no CA bundle: every TLS client verifies against the Mozilla
 # roots compiled in with webpki-roots, and none reads the system store (NFR-001, ADR-168). The
 # build stage runs on the build host's platform and cross-compiles with cargo-zigbuild, so
 # arm64/armv7 images never compile under QEMU.
@@ -73,6 +73,26 @@ RUN case "${TARGETARCH}${TARGETVARIANT}" in \
  && rustup target add "$(cat /rust-target)" \
  && rustup component add llvm-tools
 
+# REQ: NFR-001 (ADR-169) — the image's zoneinfo is built from the package's own tzdata.zi: one copy
+# of the database, each name a hard link to one file, about 0.2 MiB smaller compressed than the
+# distribution's three trees (the main directory, `posix/`, and `right/`). It is `-b fat` on
+# purpose: `zic -b slim` is smaller still, but jiff (the reader) refuses one of its files
+# (America/Ojinaga, tzdata 2025b), and a schedule in that zone would fail. The build fails if any
+# zone name the distribution's directory has (apart from the host's own `localtime` and
+# `posixrules`, and the `posix/` and `right/` trees) is missing from it.
+# crates/wayline-config/tests/zoneinfo.rs builds the same way and checks that jiff reads every
+# file and agrees with the distribution's offsets.
+RUN set -eu; \
+    zic -b fat -d /zoneinfo /usr/share/zoneinfo/tzdata.zi; \
+    cd /usr/share/zoneinfo; \
+    for f in $(find . \( -path ./posix -o -path ./right \) -prune -o \( -type f -o -type l \) -print | sed 's|^\./||'); do \
+      case "$f" in localtime|posixrules|posix/*|right/*) continue ;; esac; \
+      if [ "$(head -c4 "$f" 2>/dev/null || true)" = TZif ] && [ ! -e "/zoneinfo/$f" ]; then \
+        echo "the built zoneinfo lacks $f" >&2; exit 1; \
+      fi; \
+    done; \
+    test "$(find /zoneinfo -type f | wc -l)" -gt 300
+
 WORKDIR /src
 # REQ: OPS-004 (ADR-046) — the build identity CI stamps into every architecture alike.
 ARG WAYLINE_BUILD_VERSION=dev
@@ -103,7 +123,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     "$oc" --only-keep-debug "target/$t/${PROFILE}/wayline" /debug/wayline.debug; \
     "$oc" --strip-all --keep-section=.dep-v0 --add-gnu-debuglink=/debug/wayline.debug \
       "target/$t/${PROFILE}/wayline" /out/usr/local/bin/wayline; \
-    cp -r /usr/share/zoneinfo /out/usr/share/zoneinfo; \
+    cp -a /zoneinfo /out/usr/share/zoneinfo; \
     printf 'root:x:0:0:root:/:/sbin/nologin\nwayline:x:65532:65532:wayline:/var/lib/wayline:/sbin/nologin\n' > /out/etc/passwd; \
     printf 'root:x:0:\nwayline:x:65532:\n' > /out/etc/group
 
