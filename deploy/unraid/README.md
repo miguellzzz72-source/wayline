@@ -31,7 +31,7 @@
 |---|---|
 | Network | `br0`: the container gets its own LAN address, so every device shows up as itself and port 53 doesn't clash with the Unraid host. Bridge works too (map port 53), but can hide client addresses; host networking needs port 53 free on the server (VMs' `dnsmasq` may hold it). |
 | `/mnt/user/appdata/wayline/config` → `/etc/wayline` (read-only) | `wayline.toml`. Reload after editing: `docker kill -s HUP Wayline`. |
-| `/mnt/user/appdata/wayline/data` → `/var/lib/wayline` | Lists, the query log, users: the only path written to. Back it up with your appdata. |
+| `/mnt/user/appdata/wayline/data` → `/var/lib/wayline` | Lists, the query log, users, and router keys pasted in the UI (`secrets/`): the only path written to. Back it up with your appdata. |
 | `/mnt/user/appdata/wayline/secrets` → `/run/secrets` (read-only, advanced) | Files for `*_file` settings, such as `password_file = "/run/secrets/smtp-password"`. |
 | Ports | 53 UDP/TCP (DNS), 8053 (web UI and API), 9153 (Prometheus metrics). |
 | Variables | `WAYLINE_LOG`; `WAYLINE_BOOTSTRAP_ADMIN_USER` with `..._PASSWORD` or `..._PASSWORD_HASH` for the first admin (read only while no user exists). |
@@ -39,19 +39,27 @@
 
 **Router integrations (UniFi, OPNsense)**
 
-The router's key files go next to `wayline.toml`, or in the secrets folder to keep them apart
-from the config. Both are mounted read-only, and the paths in `wayline.toml` are the
-container's paths, not Unraid's:
+- **Added in the web UI** (admins: **Clients → Discovered → Routers → Add router**): paste the
+  key and Wayline saves it under `secrets/` in the data folder, which on Unraid is
+  `/mnt/user/appdata/wayline/data/secrets/`. That's the writable mount, so the keys survive
+  updates and are backed up with appdata. To use a key file of your own for a router added in
+  the UI, put it in that same folder and name it there: the UI only accepts key files under
+  `secrets/`. Changing a router's address, type, or TLS settings asks for the key again.
+- **Set in `wayline.toml`**: key files can live anywhere the container can read. Put them next
+  to `wayline.toml`, or in the secrets folder to keep them apart from the config. Both are
+  mounted read-only, and `wayline.toml` uses the container's paths, not Unraid's:
 
-| Put the file in | Refer to it in `wayline.toml` as |
-|---|---|
-| `/mnt/user/appdata/wayline/config/unifi-key` | `api_key_file = "/etc/wayline/unifi-key"` |
-| `/mnt/user/appdata/wayline/config/udm.pem` | `tls_ca = "/etc/wayline/udm.pem"` |
-| `/mnt/user/appdata/wayline/secrets/opn-key` | `api_key_file = "/run/secrets/opn-key"` |
-| `/mnt/user/appdata/wayline/secrets/opn-secret` | `api_secret_file = "/run/secrets/opn-secret"` |
+  | Put the file in | Refer to it in `wayline.toml` as |
+  |---|---|
+  | `/mnt/user/appdata/wayline/config/unifi-key` | `api_key_file = "/etc/wayline/unifi-key"` |
+  | `/mnt/user/appdata/wayline/config/udm.pem` | `tls_ca = "/etc/wayline/udm.pem"` |
+  | `/mnt/user/appdata/wayline/secrets/opn-key` | `api_key_file = "/run/secrets/opn-key"` |
+  | `/mnt/user/appdata/wayline/secrets/opn-secret` | `api_secret_file = "/run/secrets/opn-secret"` |
 
-Keep them readable only by root (`chmod 600`); the container runs as root, so it can still read
-them. The `[[router]]` settings are in "Names from your router (UniFi, OPNsense)" in
+  Keep them readable only by root (`chmod 600`); the container runs as root, so it can still
+  read them.
+
+The `[[router]]` settings are in "Names from your router (UniFi, OPNsense)" in
 [docs/running.md](../../docs/running.md). On `br0` the container reaches the router like any
 other device on the LAN.
 
