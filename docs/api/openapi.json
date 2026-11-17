@@ -3342,7 +3342,7 @@
           "config"
         ],
         "summary": "Devices found on the network (API-010; T8.2, T8.3).",
-        "description": "The DHCP clients of the routers Wayline reads (`[[router]]`: UniFi, OPNsense), then the\nnames devices announce over mDNS (`[clients] mdns`), each with the name the device has in\nWayline. Wayline doesn't run a DHCP server itself (ADR-091); the path keeps its name\nbecause these are the router's DHCP leases.",
+        "description": "The DHCP clients of the routers Wayline reads (`[[router]]`: UniFi, OPNsense,\nMikroTik), then the names devices announce over mDNS (`[clients] mdns`), each with the name\nthe device has in Wayline. Wayline doesn't run a DHCP server itself (ADR-091); the path keeps its name\nbecause these are the router's DHCP leases.",
         "operationId": "dhcp_leases",
         "responses": {
           "200": {
@@ -5845,7 +5845,7 @@
           "config"
         ],
         "summary": "Add or change a router integration (T8.2, API-002).",
-        "description": "The body has the same fields as `[[router]]` (the name comes from the path), e.g. a UniFi\nconsole: `{\"type\": \"unifi\", \"url\": \"https://192.168.1.1\", \"api_key\": \"…\",\n\"tls_insecure_skip_verify\": true}`. The UniFi API key, the OPNsense key and secret, or a\nUniFi password are sent as `api_key`, `api_secret`, and `password`: Wayline writes\neach to a new file only it can read under `<data_dir>/secrets/` and stores that file's\npath; the value is never stored, logged, or returned (ADR-171). Credential files named\nhere (`api_key_file`, …) must be under `<data_dir>/secrets/` too. Leave a credential out to\nkeep the current one, unless the type, address, site, or TLS settings change: then it must\nbe entered again. Admins only (agents: `config:write:routers`, which `config:write:*`\ndoesn't include). The routers are read again within seconds; a router the config files\ndefine is overridden until this one is deleted.",
+        "description": "The body has the same fields as `[[router]]` (the name comes from the path), e.g. a UniFi\nconsole: `{\"type\": \"unifi\", \"url\": \"https://192.168.1.1\", \"api_key\": \"…\",\n\"tls_insecure_skip_verify\": true}`. The UniFi API key, the OPNsense key and secret, or a\nUniFi or MikroTik password are sent as `api_key`, `api_secret`, and `password`:\nWayline writes each to a new file only it can read under `<data_dir>/secrets/` and\nstores that file's path; the value is never stored, logged, or returned (ADR-171). Credential files named\nhere (`api_key_file`, …) must be under `<data_dir>/secrets/` too. Leave a credential out to\nkeep the current one, unless the type, address, site, or TLS settings change: then it must\nbe entered again. Admins only (agents: `config:write:routers`, which `config:write:*`\ndoesn't include). The routers are read again within seconds; a router the config files\ndefine is overridden until this one is deleted.",
         "operationId": "put_router",
         "parameters": [
           {
