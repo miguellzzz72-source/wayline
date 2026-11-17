@@ -129,6 +129,7 @@ sudo -u wayline wayline auth setup-token -c /etc/wayline/wayline.toml</code></pr
   ghcr.io/miguellzzz72-source/wayline:latest
 docker exec wayline wayline auth setup-token</code></pre>
       <p class="muted">amd64, arm64, and arm/v7; about 13 MiB compressed, web UI included; runs as a non-root user. Published ports can hide each device's own address behind Docker's (the UI warns if they do): on a home network, <code>--network host</code> (or the Pi Compose bundle) makes sure each device shows up as itself. A starter config is in <a href="#configure">step 2</a>.</p>
+      <p class="muted"><strong>Unraid:</strong> a Docker template with its own LAN address (<code>br0</code>), appdata folders for the config, data, and secrets, and the same locked-down settings is in <a href="https://github.com/miguellzzz72-source/wayline/tree/main/deploy/unraid"><code>deploy/unraid</code></a>, with install steps.</p>
     </div>
 
     <div class="panel" id="k8s"><h3>Kubernetes with Helm</h3>
