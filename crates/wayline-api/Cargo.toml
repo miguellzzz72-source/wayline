@@ -18,6 +18,9 @@ base64 = "0.23.1"
 # The live tail's SSE stream (already in the tree via axum).
 futures-util = { version = "0.3", default-features = false }
 blake3 = "1.8.7"
+# REQ: NFR-001 (ADR-168) — the embedded UI keeps only its `.gz` files; a client that doesn't accept
+# gzip gets them inflated. Already in the tree (wayline-git, wayline-support, wayline).
+miniz_oxide = "0.8"
 rand = "0.10.3"
 # REQ: API-004 — OIDC sign-in (02 §7). No bundled HTTP client: the binary supplies one.
 openidconnect = { version = "4.0.1", default-features = false }
