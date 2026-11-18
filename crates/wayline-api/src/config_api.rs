@@ -964,7 +964,7 @@ pub(crate) const ROUTER_SECRETS: [&str; 3] = ["api_key", "api_secret", "password
 /// "tls_insecure_skip_verify": true}`. The UniFi API key, the OPNsense key and secret, or a
 /// UniFi password are sent as `api_key`, `api_secret`, and `password`: Wayline writes
 /// each to a new file only it can read under `<data_dir>/secrets/` and stores that file's
-/// path; the value is never stored, logged, or returned (ADR-171). Credential files named
+/// path; the value is never stored, logged, or returned (ADR-173). Credential files named
 /// here (`api_key_file`, …) must be under `<data_dir>/secrets/` too. Leave a credential out to
 /// keep the current one, unless the type, address, site, or TLS settings change: then it must
 /// be entered again. Admins only (agents: `config:write:routers`, which `config:write:*`
@@ -990,7 +990,7 @@ pub(crate) async fn put_router(
         Ok(i) => i,
         Err(p) => return p.into_response(),
     };
-    // ADR-171 — the idempotency record keeps the request: a secret is kept as its hash.
+    // ADR-173 — the idempotency record keeps the request: a secret is kept as its hash.
     let mut shown = input.clone();
     if let Some(o) = shown.as_object_mut() {
         for k in ROUTER_SECRETS {
@@ -1376,7 +1376,7 @@ pub(crate) async fn delete_exclusions(
     .await
 }
 
-/// REQ: T8.2, API-002 (ADR-171) — routers, for admins (merged with `require_admin`): a
+/// REQ: T8.2, API-002 (ADR-173) — routers, for admins (merged with `require_admin`): a
 /// router holds credentials and is told where to send them.
 pub(crate) fn router_routes(backend: Arc<dyn Backend>, auth: Arc<Auth>) -> Router {
     Router::new()
