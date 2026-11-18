@@ -1,0 +1,110 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Add an API parameter — Wayline</title>
+<meta name="description" content="How to add a parameter to a Wayline API operation end to end: the model, validation, the cluster, the MCP tool, the command line, the web UI, and the generated files, with the query log's not filters as the worked example.">
+<link rel="icon" href="assets/logo.svg" type="image/svg+xml">
+<link rel="stylesheet" href="assets/site.css">
+</head>
+<body data-page="dev-api">
+<!-- @header -->
+<main id="main">
+<div class="wrap">
+
+<section>
+  <p class="eyebrow">Developers</p>
+  <h1>Add an API parameter</h1>
+  <p class="lede">A parameter is never only on the API. The same option usually has to reach the storage code, the other nodes of a cluster, an AI agent's tool, the command line, and the web page, and each has a way of going wrong silently. This page is the whole path, in order.</p>
+  <ul class="onpage">
+    <li><a href="#rules">The rules</a></li>
+    <li><a href="#recipe">The recipe</a></li>
+    <li><a href="#files">The files</a></li>
+    <li><a href="#checks">The checks</a></li>
+    <li><a href="#example">Worked example: "does not contain"</a></li>
+  </ul>
+</section>
+
+<section id="rules">
+  <h2>The rules</h2>
+  <ul>
+    <li><b>Typed, optional, and named for what it does.</b> A <code>bool</code> is a boolean (<code>nameNot=true</code>), a choice is an enum, a number is a number. Names are camelCase. A new parameter is optional, so an old client keeps working.</li>
+    <li><b>The doc comment is the documentation.</b> The comments on the model's fields become the OpenAPI descriptions, which an agent reads to decide how to call the operation. Write them for that reader, and say the constraints ("Needs <code>name</code>").</li>
+    <li><b>Refuse a mistake; never ignore it.</b> A parameter that makes no sense without another is a 400 whose message names the parameter and whose hint says how to fix it. A silent no-op looks like a bug in the result.</li>
+    <li><b>Every operation is agent-ready</b> (AGT-001 to AGT-005, linted by <code>.spectral.yaml</code>), and exposed as an MCP tool where it fits the catalogue in <a href="https://github.com/miguellzzz72-source/wayline/blob/main/spec/13-agent-api-and-mcp.md"><code>spec/13</code></a>.</li>
+    <li><b>An older node must not answer wrongly.</b> If the parameter reaches other nodes, one that doesn't know it will ignore it and answer as if it were absent. See <a href="dev-cluster.html">Extend the cluster protocol</a>.</li>
+    <li><b>Say what it costs.</b> If a parameter makes a search slower, the description and the docs say so and what keeps it fast (a time range).</li>
+  </ul>
+</section>
+
+<section id="recipe">
+  <h2>The recipe</h2>
+  <ol class="steps">
+    <li class="step"><b>Decide what it means, and write it down.</b> A requirement ID if it is new, an ADR (<i>Proposed</i>) if the choice is not obvious, and a roadmap task with acceptance criteria. Decide now whether an older node ignoring it would change the meaning of an answer.</li>
+    <li class="step"><b>Implement it where the data is</b>, with a test that compares the result with something independent. For a filter, a scan of every row: "what the search returns equals what a scan keeps".</li>
+    <li class="step"><b>Add it to the model.</b> The parameters struct in <code>crates/wayline-api/src/model.rs</code>: an optional field, a doc comment, and, if it must go to peers, the helper that says so.</li>
+    <li class="step"><b>Validate in the handler.</b> In <code>crates/wayline-api/src/lib.rs</code>, where the other checks are, with a <code>Problem::invalid(…).hint(…)</code> that names the parameter. Put the operation's description (its doc comment) in step with the new behaviour.</li>
+    <li class="step"><b>Wire the backend.</b> <code>crates/wayline/src/api_backend.rs</code> turns the parameters into the storage filter. Anything with its own copy of the filter (the live stream has one) needs the same change.</li>
+    <li class="step"><b>Decide the cluster behaviour</b> (see the cluster page): the read variant that older nodes do not know, if the meaning changes.</li>
+    <li class="step"><b>Add it to the MCP tool.</b> The tool's input schema is written by hand in <code>crates/wayline-api/src/mcp.rs</code>, with the list that maps its arguments to query parameters. A parameter missing from the schema is invisible to agents.</li>
+    <li class="step"><b>Add it to the command line</b> if the operation has one (<code>crates/wayline/src/main.rs</code> and its module), refusing the same mistakes.</li>
+    <li class="step"><b>Add it to the page.</b> The web UI's state, the address's keys, and the call. Keep the old addresses meaning what they meant.</li>
+    <li class="step"><b>Regenerate, then document.</b> OpenAPI, the MCP tool list, the UI types, then the trace (<a href="dev-gates.html#generated">the order matters</a>). Update <code>docs/running.md</code>, the spec section, and the ADR and roadmap entries with what you verified and what you did not.</li>
+  </ol>
+</section>
+
+<section id="files">
+  <h2>The files</h2>
+  <div class="table-wrap"><table class="std wrap">
+    <thead><tr><th>Layer</th><th>File</th></tr></thead>
+    <tbody>
+      <tr><td>Storage and its tests</td><td><code>crates/wayline-store/src/qlog/search.rs</code>, <code>qlog/tests.rs</code></td></tr>
+      <tr><td>API model, validation, the operation's description</td><td><code>crates/wayline-api/src/model.rs</code>, <code>crates/wayline-api/src/lib.rs</code></td></tr>
+      <tr><td>Backend and the live view</td><td><code>crates/wayline/src/api_backend.rs</code>, <code>crates/wayline/src/tail.rs</code></td></tr>
+      <tr><td>The cluster</td><td><code>crates/wayline/src/federated.rs</code></td></tr>
+      <tr><td>Agents</td><td><code>crates/wayline-api/src/mcp.rs</code>, <code>docs/api/mcp-tools.json</code> (generated)</td></tr>
+      <tr><td>Command line</td><td><code>crates/wayline/src/main.rs</code>, <code>crates/wayline/src/qlog_cli.rs</code></td></tr>
+      <tr><td>Web UI</td><td><code>ui/src/pages/Queries.svelte</code>, <code>ui/src/lib/api-types.ts</code> (generated)</td></tr>
+      <tr><td>Documents</td><td><code>docs/api/openapi.json</code> (generated), <code>docs/running.md</code>, <code>spec/</code></td></tr>
+    </tbody>
+  </table></div>
+</section>
+
+<section id="checks">
+  <h2>The checks</h2>
+  <div class="table-wrap"><table class="std wrap">
+    <thead><tr><th>What fails</th><th>What it means</th></tr></thead>
+    <tbody>
+      <tr><td><code>api_001_committed_openapi_matches_the_code</code></td><td>You changed the model or a description and did not regenerate the OpenAPI document.</td></tr>
+      <tr><td>The <code>ui</code> job's diff of <code>api-types.ts</code>, and the spectral lint</td><td>The UI types are stale, or the document is no longer agent-ready (a missing description or example).</td></tr>
+      <tr><td><code>agt_006_committed_tool_catalog_matches</code></td><td>You changed a tool's schema and did not regenerate <code>mcp-tools.json</code>.</td></tr>
+      <tr><td><code>spec/trace.py --check</code></td><td>A test name or the roadmap changed and the requirements file is stale. Regenerate it last.</td></tr>
+      <tr><td>Clippy's pedantic lints</td><td>Plan for them: a struct of more than three <code>bool</code>s, a function over 100 lines, and two variables with similar names all fail. Split the function; allow the lint with a reason where the shape is the point (five independent flags).</td></tr>
+    </tbody>
+  </table></div>
+  <div class="callout warn"><p><b>Nothing checks that you reached every layer.</b> The MCP schema, the command line, and the UI's address keys are hand-written, and a missing one compiles and passes. Walk the table above.</p></div>
+</section>
+
+<section id="example">
+  <h2>Worked example: "does not contain" in the query log</h2>
+  <p>A user asked to search the query log for what does <i>not</i> match (<a href="https://github.com/miguellzzz72-source/wayline/issues/58">#58</a>, ADR-171). The result: five flags (<code>nameNot</code>, <code>clientNot</code>, <code>statusNot</code>, <code>qtypeNot</code>, <code>rcodeNot</code>) on <code>GET /api/v1/queries</code>, four of them on the live stream, the same in the MCP tool, <code>--not-name</code> and its siblings on <code>wayline qlog search</code>, and a "not" in the Match menu and beside the other filters on the page.</p>
+  <ul>
+    <li><b>The storage change was small because the design fit.</b> A name filter is resolved against each file's dictionary into a yes or no per name, so negating it flips that set. What it gave up was the bloom filter's shortcut: a bloom says "maybe here", never "not in any row", so a negated name reads every block the time range leaves. The docs say so and advise a time range.</li>
+    <li><b>An older node would have answered wrongly.</b> The new flags would be silently ignored, and the result would mix negated rows from new nodes with ordinary rows from old ones. A negated search therefore goes out as a new read that old nodes don't know, and they are listed as not reached.</li>
+    <li><b>A flag without its filter is a 400</b> that names it, on the API and on the command line, and the page drops such a flag from an old address instead of sending it.</li>
+    <li><b>The first end-to-end test broke another test.</b> It asked the same name three times, which put it at the top of the Cache page's list (ranked by hits), and a later test that expected a different name first failed. It asks each name once now. See <a href="dev-ui-tests.html">Write UI tests</a>.</li>
+    <li><b>It also tripped over time.</b> The API reads <code>to</code> in whole seconds and the log is flushed about once a second, so a test window must end well after its rows and in the past.</li>
+    <li><b>Clippy had opinions.</b> One function grew past 100 lines and the flag struct had five booleans. The first was split (a helper that builds the per-file sets), and the second is allowed with a comment, because the five are independent switches.</li>
+  </ul>
+  <div class="guide-nav">
+    <a class="btn" href="dev-budgets.html">← Size and performance budgets</a>
+    <a class="btn primary" href="dev-cluster.html">Next: Extend the cluster protocol →</a>
+  </div>
+</section>
+
+</div>
+</main>
+<!-- @footer -->
+</body>
+</html>
