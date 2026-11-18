@@ -3,7 +3,7 @@
 //!
 //! The `Backend` trait is synchronous, so a federated read starts its RPCs on the runtime and
 //! waits for the answers on a thread of its own: a blocking-pool thread, where the API runs its
-//! backend calls. Two rules:
+//! backend calls. Three rules:
 //!
 //! 1. The wait never needs the runtime to end it. It is a `recv_timeout` on a `std` channel,
 //!    for the RPC's own timeout plus a short grace. A runtime that can't run the tasks (every
@@ -14,12 +14,26 @@
 //! 2. Few waits at once. Each holds a thread (of the blocking pool's 512) for up to its deadline,
 //!    so a slow or dead primary can't pile them up. Past [`MAX_WAITS`] a read is told "didn't
 //!    answer" without being sent.
+//! 3. Few calls in a read. A read is one task per call and holds one place under rule 2 for all
+//!    of them, so the places bound reads, not tasks: a read of more than [`MAX_CALLS`] calls is
+//!    not sent either (every call: "wasn't asked"). A read for the nodes' time buckets is one
+//!    call per node and window of time (`wayline_api::federation::timeseries_chunks`, which
+//!    bounds that on its own, first).
+//!
+//! A read that is refused is counted and said in the log, as a warning at most once a minute
+//! ([`Limiter::refused`]).
+//!
+//! What this does not do: a read made on a worker thread of a multi-thread runtime costs its
+//! deadline even when the runtime is healthy. Tokio puts a task a worker spawns in that worker's
+//! own LIFO slot, which no other worker steals, and the worker is the one parked in
+//! `recv_timeout`, so the task (the last, or only, call of the read) never runs. No caller does
+//! that: every one is under `blocking()` or `spawn_blocking`. This is for the next handler.
 //!
 //! No `block_in_place`: it panics outside a worker (the release profile aborts on a panic) and
 //! ties the runtime's own liveness to the blocking pool.
 
 use std::future::Future;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, mpsc};
 use std::time::{Duration, Instant};
 
@@ -30,14 +44,87 @@ pub(super) const GRACE: Duration = Duration::from_millis(250);
 /// A healthy cluster's reads end in milliseconds; this only bounds a slow or dead peer's cost.
 const MAX_WAITS: usize = 32;
 
+/// The most calls one read may have. A read is one call to each peer, or, for a range of time,
+/// one to each peer for each window of it (the longest range any step documents is 87 windows,
+/// and `wayline_api::federation::TIMESERIES_MAX_WINDOWS` caps one at 256): this lets a cluster
+/// of 11 peers ask for all of history by the day, and 23 for 7 days of minutes, and no more.
+/// Over it the whole read is not sent: each of its calls is a task, and the places of
+/// [`MAX_WAITS`] count reads.
+pub(super) const MAX_CALLS: usize = 1024;
+
 /// The cap every federated read of this process shares.
 pub(super) static WAITS: LazyLock<Limiter> = LazyLock::new(|| Limiter::new(MAX_WAITS));
+
+/// How often, at most, refused reads are said in the log.
+const SAY_EVERY_MS: u64 = 60_000;
+
+/// Why a read was not sent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Refused {
+    /// [`MAX_WAITS`] reads were already waiting.
+    Full,
+    /// The read asked for too much at once: over [`MAX_CALLS`] calls, or a range of time of too
+    /// many windows.
+    TooBig,
+}
+
+/// How many reads were refused for each reason.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct Tally {
+    full: u64,
+    too_big: u64,
+}
+
+/// What was refused since the last line said so, and when that was.
+#[derive(Debug, Default)]
+struct RefusalLog {
+    /// The clock (milliseconds, any origin) of the last line, plus one: zero is "never".
+    last: AtomicU64,
+    full: AtomicU64,
+    too_big: AtomicU64,
+}
+
+impl RefusalLog {
+    /// Counts a refused read. Returns what to say when a line is due: the first time, then once
+    /// a minute at most, with what was counted since the last line (which this resets). Of any
+    /// number of threads that find a line due, one gets it, and a refusal is in exactly one line.
+    fn note(&self, why: Refused, now_ms: u64) -> Option<Tally> {
+        match why {
+            Refused::Full => self.full.fetch_add(1, Ordering::AcqRel),
+            Refused::TooBig => self.too_big.fetch_add(1, Ordering::AcqRel),
+        };
+        let stamp = now_ms.saturating_add(1);
+        let last = self.last.load(Ordering::Acquire);
+        if last != 0 && stamp.saturating_sub(last) < SAY_EVERY_MS {
+            return None;
+        }
+        self.last
+            .compare_exchange(last, stamp, Ordering::AcqRel, Ordering::Acquire)
+            .ok()?;
+        Some(Tally {
+            full: self.full.swap(0, Ordering::AcqRel),
+            too_big: self.too_big.swap(0, Ordering::AcqRel),
+        })
+    }
+
+    /// What is counted and not yet said.
+    #[cfg(test)]
+    fn pending(&self) -> Tally {
+        Tally {
+            full: self.full.load(Ordering::Acquire),
+            too_big: self.too_big.load(Ordering::Acquire),
+        }
+    }
+}
 
 /// A count of federated waits in flight, with a cap.
 #[derive(Debug)]
 pub(super) struct Limiter {
     in_flight: Arc<AtomicUsize>,
     max: usize,
+    log: RefusalLog,
+    /// The refusal log's clock: monotonic, from when this was made.
+    since: Instant,
 }
 
 /// One wait's place under the cap. It is given back when the wait's last task ends (not when
@@ -56,6 +143,28 @@ impl Limiter {
         Self {
             in_flight: Arc::new(AtomicUsize::new(0)),
             max,
+            log: RefusalLog::default(),
+            since: Instant::now(),
+        }
+    }
+
+    /// REQ: CLU-004 (final review, F2) — counts a read that was not sent, and says so in the log
+    /// as a warning: the first time, then at most once a minute, with how many were refused
+    /// since the last line. A silent refusal showed as healthy peers in `missingNodes`.
+    pub(super) fn refused(&self, why: Refused) {
+        let now = u64::try_from(self.since.elapsed().as_millis()).unwrap_or(u64::MAX);
+        if let Some(n) = self.log.note(why, now) {
+            tracing::warn!(
+                "federated reads are being refused and were not sent: {} because {} reads were \
+                 already waiting (a slow or silent node), {} because they asked for too much at \
+                 once (over {MAX_CALLS} calls, or over {} windows of time a node); counted since \
+                 the last line of this kind, at most one a minute. The nodes they were for show \
+                 as not answering",
+                n.full,
+                self.max,
+                n.too_big,
+                wayline_api::federation::TIMESERIES_MAX_WINDOWS,
+            );
         }
     }
 
@@ -98,8 +207,9 @@ impl Drop for Pending {
 }
 
 /// Starts each of `calls` (a peer, and its RPC) as a task on `rt` and returns at once. `timeout`
-/// is the RPCs' own; the wait ends [`GRACE`] after it at the latest. Over the cap nothing is
-/// started, and every call's result is "wasn't asked".
+/// is the RPCs' own; the wait ends [`GRACE`] after it at the latest. Over the cap of reads, or
+/// with more than [`MAX_CALLS`] calls, nothing is started, and every call's result is "wasn't
+/// asked".
 pub(super) fn start<Fut>(
     limiter: &Limiter,
     rt: &tokio::runtime::Handle,
@@ -121,7 +231,20 @@ where
     if futures.is_empty() {
         return pending(peers, results, None);
     }
+    // REQ: CLU-004, CLU-002 (final review, F1) — the places below count reads, not the tasks
+    // each makes: a read of this many calls is not sent, and takes no place.
+    if futures.len() > MAX_CALLS {
+        limiter.refused(Refused::TooBig);
+        drop(futures);
+        for (r, peer) in results.iter_mut().zip(&peers) {
+            *r = Some(Err(format!(
+                "{peer} wasn't asked: the read has too many calls at once"
+            )));
+        }
+        return pending(peers, results, None);
+    }
     let Some(permit) = limiter.acquire() else {
+        limiter.refused(Refused::Full);
         for (r, peer) in results.iter_mut().zip(&peers) {
             *r = Some(Err(format!(
                 "{peer} wasn't asked: too many cluster reads are already waiting"
@@ -409,6 +532,182 @@ mod tests {
         )
         .wait();
         assert_eq!(third[0].1, Ok(b"T".to_vec()));
+        assert_eq!(sent.load(Ordering::SeqCst), 0);
+    }
+
+    /// A call that counts the times it is run.
+    fn counting(sent: &Arc<AtomicUsize>) -> Call {
+        let sent = Arc::clone(sent);
+        Box::pin(async move {
+            sent.fetch_add(1, Ordering::SeqCst);
+            Ok(b"ok".to_vec())
+        })
+    }
+
+    // REQ: CLU-004, CLU-002 (ADR-174, final review F1) — a read of more than 1024 calls is not
+    // sent at all: none of its calls is run, none takes a place under the cap, and every call is
+    // told "wasn't asked". Before: one task per call, however many (a viewer's request for a long
+    // range of seconds made millions), under one place.
+    #[test]
+    fn clu_004_a_read_over_the_call_cap_is_not_sent() {
+        let rt = runtime(2);
+        let limiter = Limiter::new(8);
+        let sent = Arc::new(AtomicUsize::new(0));
+        assert_eq!(MAX_CALLS, 1024, "the number the ADR and the docs give");
+        let calls: Vec<(String, Call)> = (0..=MAX_CALLS)
+            .map(|i| (format!("p{i}"), counting(&sent)))
+            .collect();
+        let started = Instant::now();
+        let got = start(&limiter, rt.handle(), calls, Duration::from_secs(30)).wait();
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            started.elapsed()
+        );
+        assert_eq!(
+            got.len(),
+            MAX_CALLS + 1,
+            "one answer for each call, in order"
+        );
+        assert!(
+            got.iter().enumerate().all(|(i, (peer, r))| {
+                *peer == format!("p{i}") && r.as_ref().is_err_and(|e| e.contains("wasn't asked"))
+            }),
+            "{:?}",
+            got.first()
+        );
+        assert_eq!(limiter.in_flight(), 0, "a refused read takes no place");
+        assert_eq!(sent.load(Ordering::SeqCst), 0, "no call was run");
+    }
+
+    // REQ: CLU-004, CLU-002 (final review, F1) — the cap is on what a read may ask, not a cut
+    // in what is sent: a read of exactly 1024 calls (a 12-node cluster's whole history by the
+    // day) is sent in full and answered in order.
+    #[test]
+    fn clu_004_a_read_at_the_call_cap_is_sent_in_full() {
+        let rt = runtime(2);
+        let limiter = Limiter::new(8);
+        let sent = Arc::new(AtomicUsize::new(0));
+        let calls: Vec<(String, Call)> = (0..MAX_CALLS)
+            .map(|i| (format!("p{i}"), counting(&sent)))
+            .collect();
+        let got = start(&limiter, rt.handle(), calls, Duration::from_secs(30)).wait();
+        assert_eq!(got.len(), MAX_CALLS);
+        assert!(
+            got.iter()
+                .enumerate()
+                .all(|(i, (peer, r))| { *peer == format!("p{i}") && *r == Ok(b"ok".to_vec()) }),
+            "{:?}",
+            got.iter().find(|(_, r)| r.is_err())
+        );
+        assert_eq!(sent.load(Ordering::SeqCst), MAX_CALLS);
+        wait_until("every place is given back", || limiter.in_flight() == 0);
+    }
+
+    // REQ: CLU-004 (final review, F2) — a refused read is said out loud (a warning) the first
+    // time, then at most once a minute, with how many were refused for each reason since the
+    // last line. The clock is the test's own.
+    #[test]
+    fn clu_004_refused_reads_are_logged_once_a_minute_with_their_count() {
+        let log = RefusalLog::default();
+        let tally = |full, too_big| Some(Tally { full, too_big });
+        // The first one is said at once.
+        assert_eq!(log.note(Refused::Full, 5), tally(1, 0));
+        // Then a minute of counting and no line.
+        assert_eq!(log.note(Refused::Full, 6), None);
+        assert_eq!(log.note(Refused::TooBig, 30_000), None);
+        assert_eq!(log.note(Refused::Full, 59_004), None);
+        // A minute after the last line, one line with what came in since (and this one).
+        assert_eq!(log.note(Refused::TooBig, 60_005), tally(2, 2));
+        assert_eq!(log.pending(), Tally::default(), "a line resets the count");
+        // And quiet for another minute.
+        assert_eq!(log.note(Refused::Full, 60_006), None);
+        assert_eq!(log.note(Refused::Full, 120_004), None);
+        assert_eq!(log.note(Refused::Full, 120_005), tally(3, 0));
+    }
+
+    // REQ: CLU-004 (final review, F2) — however many threads refuse at once, no refusal is lost
+    // or counted twice: what the lines said, and what is still waiting for the next line, add up
+    // to every refusal.
+    #[test]
+    fn clu_004_refusals_are_counted_exactly_under_concurrency() {
+        let log = Arc::new(RefusalLog::default());
+        let (threads, each) = (8_u64, 2_000_u64);
+        let said: u64 = (0..threads)
+            .map(|t| {
+                let log = Arc::clone(&log);
+                std::thread::spawn(move || {
+                    let mut said = 0;
+                    for i in 0..each {
+                        // A virtual second per refusal, so a line is due about every 60th.
+                        let why = if (t + i) % 3 == 0 {
+                            Refused::TooBig
+                        } else {
+                            Refused::Full
+                        };
+                        if let Some(n) = log.note(why, i * 1000) {
+                            said += n.full + n.too_big;
+                        }
+                    }
+                    said
+                })
+            })
+            .collect::<Vec<_>>()
+            .into_iter()
+            .map(|h| h.join().unwrap())
+            .sum();
+        let waiting = log.pending();
+        assert_eq!(said + waiting.full + waiting.too_big, threads * each);
+    }
+
+    // REQ: CLU-004 (final review, F2) — a read that `start` does not send is counted for the
+    // line, for either reason.
+    #[test]
+    fn clu_004_a_refused_read_is_counted_for_the_log() {
+        let rt = runtime(2);
+        let limiter = Limiter::new(1);
+        // The first refusal is the one that is said at once; take it, so the next are only counted.
+        let _ = limiter.log.note(Refused::Full, 0);
+        let (open, shut) = tokio::sync::oneshot::channel::<()>();
+        let held: Vec<(String, Call)> = vec![(
+            "held".into(),
+            Box::pin(async move {
+                let _ = shut.await;
+                Ok(b"H".to_vec())
+            }),
+        )];
+        let first = start(&limiter, rt.handle(), held, Duration::from_secs(30));
+        let sent = Arc::new(AtomicUsize::new(0));
+        // Over the cap of reads.
+        let _ = start(
+            &limiter,
+            rt.handle(),
+            vec![("late".into(), counting(&sent))],
+            Duration::from_secs(30),
+        )
+        .wait();
+        assert_eq!(
+            limiter.log.pending(),
+            Tally {
+                full: 1,
+                too_big: 0
+            }
+        );
+        open.send(()).unwrap();
+        assert_eq!(first.wait()[0].1, Ok(b"H".to_vec()));
+        wait_until("the place is given back", || limiter.in_flight() == 0);
+        // Over the cap of calls.
+        let calls: Vec<(String, Call)> = (0..=MAX_CALLS)
+            .map(|i| (format!("p{i}"), counting(&sent)))
+            .collect();
+        let _ = start(&limiter, rt.handle(), calls, Duration::from_secs(30)).wait();
+        assert_eq!(
+            limiter.log.pending(),
+            Tally {
+                full: 1,
+                too_big: 1
+            }
+        );
         assert_eq!(sent.load(Ordering::SeqCst), 0);
     }
 
