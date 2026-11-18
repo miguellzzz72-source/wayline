@@ -275,3 +275,30 @@ tests:
           - exp_labels: { severity: warning, job: wayline-metrics, instance: k3s, node: c3, site: lab }
             exp_annotations:
               summary: Cluster node c3 (lab) hasn't been heard from for over a minute; DNS on every node keeps working. See Cluster in the web UI.
+
+  # REQ: FLT-004 — a list failing for over 48 hours fires; a list disabled at runtime (its last
+  # success frozen) and a weekly list between refreshes are just as old but healthy, and don't.
+  - interval: 1m
+    input_series:
+      - series: 'wayline_list_last_success_timestamp_seconds{job="wayline-metrics",instance="pi",list="broken"}'
+        values: "-200000x60"
+      - series: 'wayline_list_fetch_consecutive_failures{job="wayline-metrics",instance="pi",list="broken"}'
+        values: "40x60"
+      - series: 'wayline_list_last_success_timestamp_seconds{job="wayline-metrics",instance="pi",list="disabled"}'
+        values: "-200000x60"
+      - series: 'wayline_list_fetch_consecutive_failures{job="wayline-metrics",instance="pi",list="disabled"}'
+        values: "0x60"
+      - series: 'wayline_list_last_success_timestamp_seconds{job="wayline-metrics",instance="pi",list="weekly"}'
+        values: "-500000x60"
+      - series: 'wayline_list_fetch_consecutive_failures{job="wayline-metrics",instance="pi",list="weekly"}'
+        values: "0x60"
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: WaylineListStale
+        exp_alerts: []
+      - eval_time: 45m
+        alertname: WaylineListStale
+        exp_alerts:
+          - exp_labels: { severity: warning, job: wayline-metrics, instance: pi, list: broken }
+            exp_annotations:
+              summary: Filter list broken has failed to refresh for over 48 hours (the last good copy is still in use).
