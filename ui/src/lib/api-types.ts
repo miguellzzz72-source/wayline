@@ -2851,7 +2851,10 @@ export interface paths {
         };
         /**
          * Users (admin).
-         * @description Every user with role, status, and two-factor state.
+         * @description Every user with role, status, and two-factor state, and `passwordLogin`: whether password
+         *     sign-in is limited to admins on trusted networks (`[auth.oidc] disable_local_login`) and which
+         *     networks (`allowed_admin_networks`) on the node that answers. The public `GET /auth/status`
+         *     carries only the yes or no.
          */
         get: operations["list_users"];
         put?: never;
@@ -3381,6 +3384,13 @@ export interface components {
             localLogin: boolean;
             /** @description OIDC providers: send the browser to `GET /api/v1/auth/oidc/{id}/start`. */
             oidc: components["schemas"]["OidcButton"][];
+            /**
+             * @description Password sign-in is limited to admins on trusted networks (`[auth.oidc]
+             *     disable_local_login` is on). The same for every client: `localLogin` says whether the form
+             *     is offered to this one. The networks are not listed here; admins read them in
+             *     `GET /api/v1/users` (`passwordLogin`).
+             */
+            passwordLoginRestricted: boolean;
             /** @description No user exists yet: create the first admin with the setup token. */
             setupRequired: boolean;
             user?: components["schemas"]["Me"] | null;
@@ -6261,22 +6271,6 @@ export interface components {
                 scopes?: string[];
             }[];
         };
-        /** @description List wrapper. */
-        Listed_UserInfo: {
-            items: {
-                allowBasicApi: boolean;
-                /** Format: int64 */
-                createdUnixSeconds: number;
-                disabled: boolean;
-                /** Format: int64 */
-                id: number;
-                /** @description The sign-in provider for users created by OIDC sign-in (they have no password here). */
-                oidcProvider?: string | null;
-                role: components["schemas"]["Role"];
-                totpEnabled: boolean;
-                username: string;
-            }[];
-        };
         /** @description A name Wayline answers itself. */
         LocalName: {
             /** @example nas.home.arpa */
@@ -6671,6 +6665,34 @@ export interface components {
         };
         PasswordConfirm: {
             password: string;
+        };
+        /**
+         * @description How password sign-in is restricted on this node: what an admin is shown under Settings, Users
+         *     (`passwordLogin` in `GET /users`). It carries the networks, so it is never in a public answer.
+         */
+        PasswordLogin: {
+            /**
+             * @description While `restricted`: the networks (`address/prefix`, in the order of
+             *     `allowed_admin_networks`) admins may use a password from. Empty means nobody can: if the
+             *     sign-in provider is down, nobody can sign in with a password. Empty when not restricted.
+             */
+            networks: string[];
+            /**
+             * @description While `restricted`: some network is wider than this machine (not only loopback), so people
+             *     elsewhere on your network are still shown the password form. False when not restricted.
+             */
+            reachesBeyondLoopback: boolean;
+            /**
+             * @description `[auth.oidc] disable_local_login` is on: password sign-in and HTTP Basic work only for
+             *     admins from `networks`.
+             */
+            restricted: boolean;
+            /**
+             * @description `[api] trusted_proxies` has entries. Without it a reverse proxy in front of this node hides
+             *     its clients' addresses, so a loopback-only list is open to everyone the proxy serves.
+             *     (Whether a proxy exists is not something this node can tell.)
+             */
+            trustedProxiesSet: boolean;
         };
         /** @description One active pause. */
         PauseInfo: {
@@ -7911,6 +7933,16 @@ export interface components {
             role: components["schemas"]["Role"];
             totpEnabled: boolean;
             username: string;
+        };
+        /** @description The users, and how this node limits password sign-in (admins only). */
+        UserList: {
+            items: components["schemas"]["UserInfo"][];
+            /**
+             * @description Whether `disable_local_login` is on and which networks admins may use a password from, on
+             *     the node that answers. The networks are why this is here and not in the public
+             *     `GET /auth/status`.
+             */
+            passwordLogin: components["schemas"]["PasswordLogin"];
         };
         /** @description What a `vqlog` query costs (REQ: AGT-012). */
         VqlogCost: {
@@ -13771,7 +13803,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["Listed_UserInfo"];
+                    "application/json": components["schemas"]["UserList"];
                 };
             };
             /** @description Signed in, but not allowed to do this (role, token scope, or agent restriction). */
