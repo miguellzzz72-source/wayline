@@ -94,7 +94,7 @@ prometheusRule:
 grafanaDashboard:
   enabled: true        # the dashboard as a ConfigMap, labelled grafana_dashboard: "1"</code></pre>
       <ul>
-        <li><b>The alert rules</b> cover the server down, all upstreams down, the SERVFAIL rate, lists that failed to refresh for 48 hours, dropped telemetry, masked client IPs, device anomalies, the host (<code>WaylineDataDiskLow</code>, <code>WaylineMemoryPressure</code>, <code>WaylineOutOfMemoryKill</code>, <code>WaylineCpuThrottled</code>, <code>WaylineRunningHot</code>), and the listeners (<code>WaylineListenerNotAnswering</code>, <code>WaylineListenerCertExpiring</code>).</li>
+        <li><b>The alert rules</b> cover the server down, all upstreams down, the SERVFAIL rate, lists whose last good copy is over 48 hours old and whose latest refresh failed, dropped telemetry, masked client IPs, device anomalies, the host (<code>WaylineDataDiskLow</code>, <code>WaylineMemoryPressure</code>, <code>WaylineOutOfMemoryKill</code>, <code>WaylineCpuThrottled</code>, <code>WaylineRunningHot</code>), and the listeners (<code>WaylineListenerNotAnswering</code>, <code>WaylineListenerCertExpiring</code>).</li>
         <li><b>In <code>mode: scaled</code></b>, the ServiceMonitor also scrapes the resolver pods (through a headless <code>&lt;release&gt;-resolver-metrics</code> Service), so the query, SERVFAIL, and latency metrics cover all the traffic. The alert and SLO rules watch both jobs, so an alert can fire for a resolver pod too.</li>
         <li><b>With kube-prometheus-stack,</b> Prometheus only loads rules that carry its release label. Add it, or the rules are created but never evaluated:
 <pre><code>prometheusRule:
