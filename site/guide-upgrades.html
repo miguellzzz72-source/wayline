@@ -86,7 +86,7 @@ sudo wayline self-update --channel edge --restart  # builds from main</code></pr
     </div>
 
     <div class="panel" id="up-docker"><h3>Docker</h3>
-      <p>With Docker Compose (the recommended way on a Pi), in the folder with <code>compose.yaml</code>:</p>
+      <p>With the Docker Compose bundle, in the folder with <code>compose.yaml</code>:</p>
 <pre><code>docker compose pull &amp;&amp; docker compose up -d</code></pre>
       <p><code>wayline self-update</code> refuses to run in a container: pull a new image instead. Your data lives in the <code>/var/lib/wayline</code> volume, the only path the container writes to.</p>
     </div>
