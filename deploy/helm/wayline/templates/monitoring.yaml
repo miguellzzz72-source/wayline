@@ -87,10 +87,14 @@ spec:
         can't do that per label set. A list that succeeded once, however long ago, has the series
         and belongs to WaylineListStale. `for: 1h`: the failure count is 0 until the first
         refresh (its download attempts included) has failed, so a node still on its first fetch is
-        quiet; after that the fetcher retries at 5, 10, 20 and 40 minutes, then hourly, so an hour
-        of failures is four failed refreshes in a row, and a network that comes back within the
-        hour never pages. An inline list (never fetched, so never exporting a last success) that
-        fails to load is reported by this rule too. */}}
+        quiet; after that a failing URL or file list is retried 5, 10, 20 and 40 minutes after its
+        previous refresh started, then hourly, so with fast failures the refreshes start about 0,
+        5, 15, 35 and 75 minutes after the first one (refreshes that time out stretch the gaps)
+        and an hour of failures is four failed refreshes in a row. A network that is back in time
+        for the refresh at about 35 minutes never pages; one that returns later can fire the alert
+        at the hour, and it clears by itself at the next refresh (about 75 minutes). An inline
+        list (never fetched, so never exporting a last success) that fails to load is reported by
+        this rule too; the retry times above are not promised for it. */}}
         - alert: WaylineListNeverLoaded
           expr: |
             (wayline_list_fetch_consecutive_failures{job=~"{{ include "wayline.fullname" . }}(-resolver)?-metrics"} > 0)
@@ -98,7 +102,7 @@ spec:
           for: 1h
           labels: { severity: warning }
           annotations:
-            summary: Filter list {{ "{{" }} $labels.list {{ "}}" }} has never refreshed successfully on {{ "{{" }} $labels.instance {{ "}}" }} and its latest refresh failed (check its URL or path; it blocks nothing until a refresh works).
+            summary: Filter list {{ "{{" }} $labels.list {{ "}}" }} has never refreshed successfully on {{ "{{" }} $labels.instance {{ "}}" }} and its latest refresh failed (check its URL, path or rules).
         - alert: WaylineTelemetryDropping
           expr: sum by (instance) (rate(wayline_telemetry_dropped_total{job=~"{{ include "wayline.fullname" . }}(-resolver)?-metrics"}[10m])) > 0
           for: 30m
