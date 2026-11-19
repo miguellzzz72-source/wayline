@@ -710,7 +710,8 @@ The issue-driven work of the 2026-11-18 integration. Each item names who found o
 - [x] **T25.5 The chart's list alert fires for failing lists, not old ones.** *(FLT-004; ADR-147; GitHub PR #70 by gregpakes)* `WaylineListStale` fired for any list whose last success was over 48 hours old, including a healthy list that refreshes less often and a list disabled while the server runs. It now also needs the list's latest refresh to have failed (`wayline_list_fetch_consecutive_failures > 0`, joined on `instance` and `list`). Follow-ups: the summary says what the rule measures, three more promtool groups pin the join and the known gaps, and the docs say what is not covered.
   - *AC:* (1) a failing list with an old last success fires; a weekly list, a disabled list, and an old healthy list on another instance do not; (2) a list that has never succeeded, and a held list (a shrunk download kept out by `max_shrink_percent`), are not covered by this rule, and the docs say so; (3) the summary, the Helm comment, and the docs say "last good copy over 48 hours old and latest refresh failed".
   - *Done 2026-11-18:* the four promtool groups in `deploy/helm/tests/alerts.test.yml`, `monitoring.yaml`, the docs, and ADR-147's paragraph.
-  - *Open:* the in-app `list_failing` alert covers a list that never succeeded and a held one; the chart alert doesn't.
+  - *Follow-up 2026-11-19 (FLT-004, ADR-147):* the chart's `WaylineListNeverLoaded` (`for: 1h`) covers a list that never succeeded, and a list disabled in the configuration is left out of the `wayline_list_*` metrics (so it stops alerting at once). The promtool groups "never loaded ..." and the test `flt_004_disabled_lists_are_left_out_of_the_list_metrics` pin both.
+  - *Open:* the in-app `list_failing` alert covers a held list; the chart alerts don't (a `wayline_list_held` gauge would change that: owner decision).
 
 ## M24 — Query-log negation and a cluster-wide support package (GitHub issues #58 and #55)
 
