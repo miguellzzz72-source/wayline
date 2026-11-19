@@ -122,6 +122,7 @@ done
 echo "ok (epoch $(metric 29201 wayline_cluster_epoch))"
 
 echo "== 2. kill g: a node that isn't Git-managed becomes the emergency primary"
+epoch_before=$(metric 29201 wayline_cluster_epoch)
 t0=$(date +%s)
 kill -9 "$G_PID"; wait "$G_PID" 2>/dev/null || true; G_PID=
 EMERG=; OTHER=; EMERG_MET=; OTHER_MET=; EMERG_DNS=
@@ -136,12 +137,19 @@ for _ in $(seq 240); do
 done
 [ -n "$EMERG" ] || fail "nobody was elected within 60 s of g's death"
 took=$(( $(date +%s) - t0 ))
-[ "$took" -le 45 ] || fail "the election took $took s"
 epoch=$(metric "$EMERG_MET" wayline_cluster_epoch)
+# REQ: CLU-005 — spec/12 §10: after the primary is killed, a new primary within 30 s. One election
+# round takes about one lease (15 s). When both candidates ask at once the vote splits and the next
+# round costs another lease, so two rounds (31 to 35 s seen) already pass the spec's 30 s. This
+# limit tolerates that one split and no more: a third round (about 50 s) fails the step on
+# purpose, with the number of rounds in the message, because it is a finding about the election
+# (spec/12 §5), not noise in the test. Widening the limit would hide it.
+rounds=$(( epoch - epoch_before ))
+[ "$took" -le 45 ] || fail "the election took $took s: $rounds election round(s) (epoch $epoch_before to $epoch, about 15 s each; a second round means the candidates split the vote, and spec/12 §10 allows 30 s in all)"
 [ "$epoch" -ge 2 ] || fail "the new primary's epoch is $epoch"
 grep 'elected primary' "$E/$EMERG.log" | grep -q 'role.*Emergency' || fail "$EMERG wasn't made an emergency primary: $(grep 'elected primary' "$E/$EMERG.log" | tail -1)"
 [ "$(q "$EMERG_DNS" a.fo.test)" = 10.0.0.1 ] || fail "$EMERG doesn't answer DNS"
-echo "ok ($EMERG elected after ${took} s as an emergency primary, epoch $epoch)"
+echo "ok ($EMERG elected after ${took} s as an emergency primary, epoch $epoch: $rounds election round(s) from epoch $epoch_before)"
 
 echo "== 3. g returns; it asks the emergency primary to hand over and is elected"
 "$B" run -c "$E/g.toml" > "$E/g2.log" 2>&1 & G_PID=$!
