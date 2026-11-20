@@ -9,7 +9,7 @@
 # small regular file the wayline user wrote, removes it, and acts only on a release or edge
 # build newer than the one installed and on the node's channel (WAYLINE_UPDATE_CHANNEL below: a
 # stable node takes only releases; an edge node edge builds and releases, and stays on edge), and
-# not on a version rolled back or failed here in the last day. It installs only a binary that the
+# not on a version whose build it installed here and that didn't come up in the last day. It installs only a binary that the
 # release key signed, under the version its signed index names, and only where root alone can
 # write; then it restarts the node and waits up to two minutes for it to be healthy at
 # WAYLINE_UPDATE_HEALTH_URL (empty: the API is off, no check); if it isn't, it puts the previous
