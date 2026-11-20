@@ -117,6 +117,23 @@ sh "$HERE/install.sh" --disable-resolved-stub >/dev/null
 grep -q "# local edit" /etc/wayline/wayline.toml || { fail "config overwritten"; }
 systemctl is-active --quiet wayline
 
+# REQ: OPS-014 (ADR-177) — the update service: installed and off; once on, it picks up a request
+# the wayline user writes, removes it, refuses this build (a local build never installs from a
+# request), records the outcome where the node can read it, and leaves the node running.
+echo "== the update service picks a request up"
+[ -f /etc/systemd/system/wayline-update.path ] || { fail "wayline-update.path not installed"; }
+if systemctl is-enabled --quiet wayline-update.path; then fail "wayline-update.path is on by default"; fi
+systemctl enable --now wayline-update.path
+now=$(( $(date +%s) * 1000 ))
+sudo -u wayline sh -c "printf '%s' '{\"id\":\"1a-2b\",\"to\":\"9.9.9\",\"by\":\"e2e\",\"requestedMs\":$now}' > /var/lib/wayline/update-request.json"
+for _ in $(seq 1 30); do [ -f /var/lib/wayline-update/result.json ] && break; sleep 0.5; done
+result="$(sudo -u wayline cat /var/lib/wayline-update/result.json 2>&1)" || { journalctl -u wayline-update --no-pager | tail -20; fail "the node can't read the outcome: $result"; }
+grep -q '"state": "refused"' <<<"$result" || { journalctl -u wayline-update --no-pager | tail -20; fail "no refusal recorded: $result"; }
+grep -q '"id": "1a-2b"' <<<"$result" || { fail "the outcome isn't the request's: $result"; }
+[ ! -e /var/lib/wayline/update-request.json ] || { fail "the request was left behind"; }
+systemctl is-active --quiet wayline || { fail "the update service stopped the node"; }
+systemctl disable --now wayline-update.path
+
 # REQ: OPS-001 (T7.6) — the guided setup on a fresh machine: answers on stdin, the first admin
 # made from the answers (its drop-in removed once the service is up), the answers in the config.
 echo "== guided install, admin made now"
