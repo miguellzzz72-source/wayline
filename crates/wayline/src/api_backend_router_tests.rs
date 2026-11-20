@@ -1,0 +1,356 @@
+// REQ: T8.2, API-002 (ADR-181) — routers made through the API and the UI, with keys pasted and
+// saved as files on the node that took the write, driven through the real routes, sign-in and
+// backend. The router consoles here are loopback fakes; nothing leaves the machine.
+
+use std::sync::Arc;
+
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
+use wayline_api::auth::{self, Auth, Role};
+use tower::ServiceExt as _;
+
+use super::*;
+
+fn now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// How a caller signs in: the headers it sends.
+type Creds = Vec<(&'static str, String)>;
+
+fn bearer(t: &str) -> Creds {
+    vec![("authorization", format!("Bearer {t}"))]
+}
+
+fn token(auth: &Auth, user: i64, scope: &str, agent_scopes: Option<&str>) -> Creds {
+    let (id, secret) = (auth::crypto::random_id(), auth::crypto::random_secret());
+    auth.state()
+        .create_token(
+            &id,
+            user,
+            "tests",
+            &auth::crypto::secret_hash(&secret),
+            scope,
+            None,
+            now(),
+        )
+        .unwrap();
+    if let Some(s) = agent_scopes {
+        // Stored as given: a token an earlier build made may hold a scope this one doesn't offer.
+        auth.state().set_token_agent(&id, s, None, None).unwrap();
+    }
+    bearer(&format!("tt_{id}_{secret}"))
+}
+
+/// The running configuration from the files and `state.db`, as a reload builds it.
+fn apply(src: &Sources) {
+    let file = src.file_config.load_full();
+    if let Some(a) = src.auth.get()
+        && let Ok(c) = crate::managed::merge(&file, &crate::managed::entries(a.state()))
+    {
+        src.config.store(Arc::new(c));
+    }
+}
+
+/// What the test's reload does when a write asks for one.
+enum Reload {
+    /// Applies the change (the files plus `state.db`), as the main loop does.
+    Applies,
+}
+
+/// One node with a state database and callers of every kind.
+struct Node {
+    src: Arc<Sources>,
+    app: axum::Router,
+    auth: Arc<Auth>,
+    /// An admin's API token, and the same admin's signed-in session.
+    admin: Creds,
+    admin_session: Creds,
+    operator: Creds,
+    viewer: Creds,
+    /// Agent tokens: an operator's with every write area, and an admin's with the scope an
+    /// earlier build gave routers (and `cluster:admin`).
+    operator_agent: Creds,
+    admin_agent: Creds,
+    dir: tempfile::TempDir,
+}
+
+impl Node {
+    fn new(reload: Reload) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = crate::http::tests::sources_in(dir.path());
+        let mut file = wayline_config::Config::default();
+        file.node.data_dir =
+            wayline_config::SafeString::new(dir.path().to_str().unwrap()).unwrap();
+        s.file_config = arc_swap::ArcSwap::from_pointee(file.clone());
+        s.config = arc_swap::ArcSwap::from_pointee(file);
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<tokio::sync::oneshot::Sender<bool>>(4);
+        s.reload = tx;
+        let state =
+            Arc::new(wayline_store::state::State::open(&dir.path().join("state.db")).unwrap());
+        let auth = Arc::new(Auth::new(state, auth::Settings::default()));
+        let src = Arc::new(s);
+        let _ = src.auth.set(Arc::clone(&auth));
+        let applier = Arc::clone(&src);
+        tokio::spawn(async move {
+            while let Some(done) = rx.recv().await {
+                match &reload {
+                    Reload::Applies => {
+                        apply(&applier);
+                        let _ = done.send(true);
+                    }
+                }
+            }
+        });
+        let root = auth
+            .create_user("root", "correct horse battery", Role::Admin, false, now())
+            .unwrap();
+        let olga = auth
+            .create_user("olga", "an operator password", Role::Operator, false, now())
+            .unwrap();
+        let vic = auth
+            .create_user("vic", "a viewer's password", Role::Viewer, false, now())
+            .unwrap();
+        let session = auth
+            .start_session(&root, "127.0.0.1".parse().unwrap(), now())
+            .unwrap();
+        let admin_session = vec![
+            (
+                "cookie",
+                format!("{}={}", wayline_api::auth::routes::COOKIE, session.cookie),
+            ),
+            ("x-csrf-token", session.csrf),
+        ];
+        let app = wayline_api::router(
+            Arc::new(ApiBackend {
+                src: Arc::clone(&src),
+            }),
+            Arc::clone(&auth),
+        );
+        let every_write = "config:write:clients config:write:records config:write:forwards config:write:rules config:write:upstreams config:write:lists config:write:alerts config:write:groups config:read";
+        Self {
+            admin: token(&auth, root.id, "admin", None),
+            operator: token(&auth, olga.id, "write", None),
+            viewer: token(&auth, vic.id, "read", None),
+            operator_agent: token(&auth, olga.id, "write", Some(every_write)),
+            admin_agent: token(
+                &auth,
+                root.id,
+                "write",
+                Some("config:write:routers cluster:admin config:read"),
+            ),
+            admin_session,
+            src,
+            app,
+            auth,
+            dir,
+        }
+    }
+
+    fn request(
+        method: &str,
+        uri: &str,
+        creds: &Creds,
+        body: Option<&serde_json::Value>,
+    ) -> Request<Body> {
+        let mut req = Request::builder()
+            .method(method)
+            .uri(uri)
+            // Agents say why (AGT-005); people may.
+            .header("x-wayline-reason", "router tests");
+        for (k, v) in creds {
+            req = req.header(*k, v.as_str());
+        }
+        let body = match body {
+            Some(b) => {
+                req = req.header("content-type", "application/json");
+                Body::from(b.to_string())
+            }
+            None => Body::empty(),
+        };
+        req.body(body).unwrap()
+    }
+
+    async fn send(
+        &self,
+        method: &str,
+        uri: &str,
+        creds: &Creds,
+        body: Option<serde_json::Value>,
+    ) -> (StatusCode, serde_json::Value) {
+        let resp = self
+            .app
+            .clone()
+            .oneshot(Self::request(method, uri, creds, body.as_ref()))
+            .await
+            .unwrap();
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap_or_default())
+    }
+
+    async fn put(
+        &self,
+        name: &str,
+        creds: &Creds,
+        dry: bool,
+        body: serde_json::Value,
+    ) -> (StatusCode, serde_json::Value) {
+        let uri = format!(
+            "/api/v1/routers/{name}{}",
+            if dry { "?dryRun=true" } else { "" }
+        );
+        self.send("PUT", &uri, creds, Some(body)).await
+    }
+
+    /// The stored API entry for `name`.
+    fn stored(&self, name: &str) -> Option<wayline_config::RouterConfig> {
+        crate::managed::entries(self.auth.state())
+            .routers
+            .into_iter()
+            .find_map(|(n, o)| match o {
+                crate::managed::Ovr::Set(r) if n == name => Some(r),
+                _ => None,
+            })
+    }
+
+    /// Every file under `<data_dir>/secrets/` but the API's own list.
+    fn secret_files(&self) -> Vec<String> {
+        let dir = self.dir.path().join("secrets");
+        let mut v: Vec<String> = std::fs::read_dir(&dir)
+            .map(|d| {
+                d.filter_map(Result::ok)
+                    .map(|e| e.file_name().to_string_lossy().into_owned())
+                    .filter(|n| !n.starts_with(".written"))
+                    .collect()
+            })
+            .unwrap_or_default();
+        v.sort();
+        v
+    }
+}
+
+/// A UniFi router with a pasted API key at `url`.
+fn unifi(url: &str, key: &str) -> serde_json::Value {
+    serde_json::json!({ "type": "unifi", "url": url, "api_key": key, "offline_days": 0 })
+}
+
+// ---- T1: who may write a router.
+
+/// REQ: API-002, T8.2 (ADR-181, as ADR-179) — a router is added, changed or removed only by an
+/// administrator's own sign-in or an admin API token: an operator, a viewer, an operator's agent
+/// token with every write area, and an admin's agent token holding the scope an earlier build
+/// gave routers are all refused, dry run or not, PUT or DELETE, and nothing is stored or written.
+#[tokio::test]
+async fn api_002_only_an_admin_writes_a_router() {
+    let n = Node::new(Reload::Applies);
+    let body = unifi("https://192.0.2.1", "a-key");
+    for (who, creds) in [
+        ("operator", &n.operator),
+        ("viewer", &n.viewer),
+        ("operator's agent", &n.operator_agent),
+        ("admin's agent", &n.admin_agent),
+    ] {
+        for dry in [true, false] {
+            let (s, v) = n.put("udm", creds, dry, body.clone()).await;
+            assert_eq!(s, StatusCode::FORBIDDEN, "{who} dry={dry}: {v}");
+        }
+        let (s, v) = n.send("DELETE", "/api/v1/routers/udm", creds, None).await;
+        assert_eq!(s, StatusCode::FORBIDDEN, "{who} DELETE: {v}");
+    }
+    assert!(n.stored("udm").is_none(), "nothing was stored");
+    assert!(n.secret_files().is_empty(), "{:?}", n.secret_files());
+    // An administrator's session and token may.
+    let (s, v) = n.put("udm", &n.admin_session, true, body.clone()).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let (s, v) = n.put("udm", &n.admin, false, body).await;
+    assert_eq!(
+        (s, v["applied"].as_bool()),
+        (StatusCode::OK, Some(true)),
+        "{v}"
+    );
+    // An admin's agent token can't change one that is there, even without a key in the body,
+    // nor remove it.
+    let (s, v) = n
+        .put(
+            "udm",
+            &n.admin_agent,
+            false,
+            serde_json::json!({"type": "unifi", "url": "https://192.0.2.1", "offline_days": 0, "interval_secs": 60}),
+        )
+        .await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{v}");
+    let (s, v) = n
+        .send("DELETE", "/api/v1/routers/udm", &n.admin_agent, None)
+        .await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{v}");
+    assert!(n.stored("udm").is_some());
+    let (s, v) = n
+        .send("DELETE", "/api/v1/routers/udm", &n.admin_session, None)
+        .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+}
+
+/// REQ: API-002, T8.2 (ADR-181, as ADR-179) — a router write forwarded from another node is
+/// planned on this node (the primary) with the same rule: without the entry node's word that an
+/// administrator made it (a write from a node that doesn't say is not one), it is refused, dry run
+/// or not, PUT or DELETE, and nothing is stored or written; with it, it is planned and applied.
+#[tokio::test]
+async fn api_002_a_forwarded_router_write_needs_an_admin() {
+    let n = Node::new(Reload::Applies);
+    let local: wayline_api::Shared = Arc::new(ApiBackend {
+        src: Arc::clone(&n.src),
+    });
+    let write = |by_admin: bool, dry_run: bool, body: Option<serde_json::Value>| {
+        crate::forward::Write::Managed {
+            kind: ManagedKind::Router,
+            name: "udm".into(),
+            body,
+            dry_run,
+            expect: None,
+            by: "olga".into(),
+            simulate: None,
+            by_admin,
+        }
+    };
+    for dry_run in [false, true] {
+        for body in [Some(unifi("https://192.0.2.1", "a-key")), None] {
+            let a = crate::forward::apply(
+                &n.src,
+                &local,
+                "node-b",
+                "site-b",
+                write(false, dry_run, body),
+            )
+            .await;
+            let a = serde_json::to_value(a).unwrap();
+            assert_eq!(a["err"]["code"], "forbidden", "dry_run={dry_run}: {a}");
+        }
+    }
+    assert!(n.stored("udm").is_none(), "nothing was stored");
+    assert!(n.secret_files().is_empty(), "{:?}", n.secret_files());
+    let a = crate::forward::apply(
+        &n.src,
+        &local,
+        "node-b",
+        "site-b",
+        write(true, true, Some(unifi("https://192.0.2.1", "a-key"))),
+    )
+    .await;
+    let a = serde_json::to_value(a).unwrap();
+    assert_eq!(a["ok"]["applied"], false, "planned as a dry run: {a}");
+    let a = crate::forward::apply(
+        &n.src,
+        &local,
+        "node-b",
+        "site-b",
+        write(true, false, Some(unifi("https://192.0.2.1", "a-key"))),
+    )
+    .await;
+    let a = serde_json::to_value(a).unwrap();
+    assert_eq!(a["ok"]["applied"], true, "{a}");
+}
