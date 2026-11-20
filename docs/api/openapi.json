@@ -37,7 +37,7 @@
           "config"
         ],
         "summary": "Add or change an alert destination (OBS-010, T9.6).",
-        "description": "The body has the same fields as `[[alerts.destination]]` (the name comes from the path):\n`{\"type\": \"ntfy\", \"url\": \"https://ntfy.sh/my-topic\"}`, or for email\n`{\"type\": \"email\", \"url\": \"smtp://smtp.gmail.com:587\", \"from\": \"me@gmail.com\", \"to\":\n[\"me@gmail.com\"], \"username\": \"me@gmail.com\", \"password_file\": \"/run/secrets/smtp\"}`.\nSecrets stay in files on the node (`token_file`, `password_file`): only the path is sent.\nA destination the config files define is overridden until this one is deleted.",
+        "description": "The body has the same fields as `[[alerts.destination]]` (the name comes from the path):\n`{\"type\": \"ntfy\", \"url\": \"https://ntfy.sh/my-topic\"}`, or for email\n`{\"type\": \"email\", \"url\": \"smtp://smtp.gmail.com:587\", \"from\": \"me@gmail.com\", \"to\":\n[\"me@gmail.com\"], \"username\": \"me@gmail.com\", \"password_file\": \"/run/secrets/smtp\"}`.\nSecrets stay in files on the node (`token_file`, `password_file`): only the path is sent.\nA destination that names either file, before or after the change, is added or changed only\nby an administrator (an admin's sign-in or API token; agent tokens can't); without one, or to\ndelete one, the operator role is enough. The file is an absolute path under `/run/secrets/`,\n`/etc/wayline-secrets/` or the data directory's `secrets/` folder (not\n`/run/secrets/kubernetes.io/`), written without `.` or `..`; links are followed. It needn't\nexist yet.\nA destination the config files define is overridden until this one is deleted.",
         "operationId": "put_alert_destination",
         "parameters": [
           {
@@ -98,6 +98,26 @@
               }
             }
           },
+          "403": {
+            "description": "The destination names a credential file (`token_file`, `password_file`), before or after the change, and the caller isn't an administrator.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The Idempotency-Key was used for another request, or its first request is still running (`change_in_progress`, with `Retry-After`: retry shortly for its answer).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
           "412": {
             "description": "The configuration changed since the If-Match version: re-read it and retry.",
             "content": {
@@ -110,6 +130,16 @@
           },
           "422": {
             "description": "A field is wrong, or the configuration wouldn't be valid: problem+json says which.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Too many configuration changes are running at once (`Retry-After`: retry shortly).",
             "content": {
               "application/json": {
                 "schema": {
@@ -186,8 +216,28 @@
               }
             }
           },
+          "409": {
+            "description": "The Idempotency-Key was used for another request, or its first request is still running (`change_in_progress`, with `Retry-After`: retry shortly for its answer).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
           "422": {
             "description": "A rule still uses it.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Too many configuration changes are running at once (`Retry-After`: retry shortly).",
             "content": {
               "application/json": {
                 "schema": {
@@ -205,7 +255,7 @@
           "config"
         ],
         "summary": "Send a test alert to one destination (OBS-010, T9.6).",
-        "description": "Sends a message marked as a test, from this node, and answers with what happened: `ok`, or\nthe destination's error (a wrong password, an unreachable server). Nothing is stored, but\nthe test is audited. Needs the operator role.",
+        "description": "Sends a message marked as a test, from this node, and answers with what happened: `ok`, or\nthe destination's error (a wrong password, an unreachable server). Nothing is stored, but\nthe test is audited. Needs the operator role. When the private CA file (`tls_ca`) can't be\nused, only an administrator is told why; anyone else gets that it couldn't be (ADR-180).",
         "operationId": "test_alert_destination",
         "parameters": [
           {
@@ -309,6 +359,16 @@
               }
             }
           },
+          "409": {
+            "description": "The Idempotency-Key was used for another request, or its first request is still running (`change_in_progress`, with `Retry-After`: retry shortly for its answer).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
           "412": {
             "description": "The configuration changed since the If-Match version: re-read it and retry.",
             "content": {
@@ -321,6 +381,16 @@
           },
           "422": {
             "description": "A field is wrong, or the configuration wouldn't be valid: problem+json says which.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Too many configuration changes are running at once (`Retry-After`: retry shortly).",
             "content": {
               "application/json": {
                 "schema": {
@@ -389,6 +459,26 @@
           },
           "404": {
             "description": "No entry by that name.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The Idempotency-Key was used for another request, or its first request is still running (`change_in_progress`, with `Retry-After`: retry shortly for its answer).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Too many configuration changes are running at once (`Retry-After`: retry shortly).",
             "content": {
               "application/json": {
                 "schema": {
@@ -977,6 +1067,16 @@
               }
             }
           },
+          "409": {
+            "description": "The Idempotency-Key was used for another request, or its first request is still running (`change_in_progress`, with `Retry-After`: retry shortly for its answer).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
           "412": {
             "description": "The configuration changed since the If-Match version: re-read it and retry.",
             "content": {
@@ -989,6 +1089,16 @@
           },
           "422": {
             "description": "A field is wrong (no device or group, an unknown kind, a name that matches nothing, a MAC address), or the configuration wouldn't be valid.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Too many configuration changes are running at once (`Retry-After`: retry shortly).",
             "content": {
               "application/json": {
                 "schema": {
@@ -1057,6 +1167,26 @@
           },
           "404": {
             "description": "No entry by that name.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The Idempotency-Key was used for another request, or its first request is still running (`change_in_progress`, with `Retry-After`: retry shortly for its answer).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Too many configuration changes are running at once (`Retry-After`: retry shortly).",
             "content": {
               "application/json": {
                 "schema": {
@@ -2047,7 +2177,7 @@
           "config"
         ],
         "summary": "Check a draft upstream before saving it (API-002, T9.12).",
-        "description": "The body has the same fields as `PUT /api/v1/upstreams/{name}` (`name` optional). This node\nbuilds it and asks it for the root's NS records, as health checks do, and answers with what\nhappened: `ok` with the rcode, records, and time, or the error (a bad URL, a TLS name that\ndoesn't match, a timeout). Nothing is saved; the check is audited. Needs the operator role\n(agents: `config:write:upstreams`).",
+        "description": "The body has the same fields as `PUT /api/v1/upstreams/{name}` (`name` optional). This node\nbuilds it and asks it for the root's NS records, as health checks do, and answers with what\nhappened: `ok` with the rcode, records, and time, or the error (a bad URL, a TLS name that\ndoesn't match, a timeout). Nothing is saved; the check is audited. Needs the operator role\n(agents: `config:write:upstreams`). A plugin draft (`exec://`, `unix://`, `args`) is refused\nbefore anything is built, for everyone: plugin upstreams are defined in the config file\n(ADR-180). When a TLS file the draft names (`tls_ca`, `tls_client_cert`, `tls_client_key`)\ncan't be used, only an administrator is told why; anyone else gets that it couldn't be.",
         "operationId": "check_upstream",
         "requestBody": {
           "content": {
@@ -2071,7 +2201,7 @@
             }
           },
           "422": {
-            "description": "The body isn't an upstream (an unknown or mistyped field).",
+            "description": "The body isn't an upstream (an unknown or mistyped field), or it's a plugin (`exec://`, `unix://`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -2436,7 +2566,7 @@
             }
           },
           "409": {
-            "description": "Defined in the config files, or an Idempotency-Key reused for another request.",
+            "description": "Defined in the config files, or an Idempotency-Key reused for another request; or the Idempotency-Key's first request is still running (`change_in_progress`, with `Retry-After`: retry shortly for its answer).",
             "content": {
               "application/json": {
                 "schema": {
@@ -2457,6 +2587,16 @@
           },
           "422": {
             "description": "The resulting configuration is invalid (e.g. an unknown group).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Too many configuration changes are running at once (`Retry-After`: retry shortly).",
             "content": {
               "application/json": {
                 "schema": {
@@ -2534,7 +2674,7 @@
             }
           },
           "409": {
-            "description": "Defined in the config files.",
+            "description": "Defined in the config files; or the Idempotency-Key's first request is still running (`change_in_progress`, with `Retry-After`: retry shortly for its answer).",
             "content": {
               "application/json": {
                 "schema": {
@@ -2545,6 +2685,16 @@
           },
           "412": {
             "description": "The configuration changed since the If-Match version: re-read it and retry.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Too many configuration changes are running at once (`Retry-After`: retry shortly).",
             "content": {
               "application/json": {
                 "schema": {
@@ -2985,6 +3135,16 @@
               }
             }
           },
+          "409": {
+            "description": "The Idempotency-Key was used for another request, or its first request is still running (`change_in_progress`, with `Retry-After`: retry shortly for its answer).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
           "412": {
             "description": "The configuration changed since the If-Match version: re-read it and retry.",
             "content": {
@@ -2997,6 +3157,16 @@
           },
           "422": {
             "description": "A bound is out of range or a canary isn't a node ID, `site:<name>`, or `ephemeral`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Too many configuration changes are running at once (`Retry-After`: retry shortly).",
             "content": {
               "application/json": {
                 "schema": {
@@ -3056,6 +3226,26 @@
           },
           "404": {
             "description": "Nothing was changed through the API: the file's settings are in effect already.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The Idempotency-Key was used for another request, or its first request is still running (`change_in_progress`, with `Retry-After`: retry shortly for its answer).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Too many configuration changes are running at once (`Retry-After`: retry shortly).",
             "content": {
               "application/json": {
                 "schema": {
@@ -3309,7 +3499,7 @@
           "config"
         ],
         "summary": "The configuration's upstreams, upstream groups, lists, and groups, with their sources.",
-        "description": "Each definition in effect, with the same fields as in `wayline.toml`, and where it comes\nfrom (ADR-069): `file`, `added` (made through the UI or API), `override` (replaces the\nconfig files' entry of the same name), or `hidden` (the files' entry is left out; listed so\nit can be brought back). `DELETE` on an override's or a hidden entry's path brings the\nfiles' version back. Secrets aren't part of these sections.",
+        "description": "Each definition in effect, with the same fields as in `wayline.toml`, and where it comes\nfrom (ADR-069): `file`, `added` (made through the UI or API), `override` (replaces the\nconfig files' entry of the same name), or `hidden` (the files' entry is left out; listed so\nit can be brought back). `DELETE` on an override's or a hidden entry's path brings the\nfiles' version back. Secrets aren't part of these sections. A router's key-file paths and\n`username` are shown to an administrator only (their own sign-in or an admin API token);\neveryone gets each router's `credentials` status.",
         "operationId": "config_entries",
         "parameters": [
           {
@@ -3342,7 +3532,7 @@
           "config"
         ],
         "summary": "Devices found on the network (API-010; T8.2, T8.3).",
-        "description": "The DHCP clients of the routers Wayline reads (`[[router]]`: UniFi, OPNsense,\nMikroTik), then the names devices announce over mDNS (`[clients] mdns`), each with the name\nthe device has in Wayline. Wayline doesn't run a DHCP server itself (ADR-091); the path keeps its name\nbecause these are the router's DHCP leases.",
+        "description": "The DHCP clients of the routers Wayline reads (`[[router]]`: UniFi, OPNsense,\nMikroTik), then the names devices announce over mDNS (`[clients] mdns`), each with the name\nthe device has in Wayline. Wayline doesn't run a DHCP server itself (ADR-091); the\npath keeps its name because these are the router's DHCP leases.",
         "operationId": "dhcp_leases",
         "responses": {
           "200": {
@@ -3640,6 +3830,16 @@
               }
             }
           },
+          "409": {
+            "description": "The Idempotency-Key was used for another request, or its first request is still running (`change_in_progress`, with `Retry-After`: retry shortly for its answer).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
           "412": {
             "description": "The configuration changed since the If-Match version: re-read it and retry.",
             "content": {
@@ -3652,6 +3852,16 @@
           },
           "422": {
             "description": "A name isn't a domain name, a client isn't an address or network, or the configuration wouldn't be valid.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Too many configuration changes are running at once (`Retry-After`: retry shortly).",
             "content": {
               "application/json": {
                 "schema": {
@@ -3711,6 +3921,26 @@
           },
           "404": {
             "description": "Nothing was changed through the API: the file's exclusions are in effect already.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The Idempotency-Key was used for another request, or its first request is still running (`change_in_progress`, with `Retry-After`: retry shortly for its answer).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Too many configuration changes are running at once (`Retry-After`: retry shortly).",
             "content": {
               "application/json": {
                 "schema": {
@@ -3821,7 +4051,7 @@
           "config"
         ],
         "summary": "Send a domain to other DNS servers (conditional forwarding; API-011).",
-        "description": "Every name under `domain` is asked of `servers` (in order, failing over) instead of the\npublic upstreams: a work network's DNS over a VPN, a router that knows your devices, another\nlab. A bare address means plain DNS; `tls://` and `https://` URLs work too. Local names still\nanswer first. Domains routed in the config files are read-only here (409).",
+        "description": "Every name under `domain` is asked of `servers` (in order, failing over) instead of the\npublic upstreams: a work network's DNS over a VPN, a router that knows your devices, another\nlab. A bare address means plain DNS; `tls://` and `https://` URLs work too. Local names still\nanswer first. Domains routed in the config files are read-only here (409). A server can't be a\nplugin (`exec://`, `unix://`): those are defined in the config file (422, ADR-180).",
         "operationId": "put_forward",
         "parameters": [
           {
@@ -3883,7 +4113,7 @@
             }
           },
           "409": {
-            "description": "Conflicts with the current state: problem+json says what to change.",
+            "description": "Conflicts with the current state: problem+json says what to change; or the Idempotency-Key's first request is still running (`change_in_progress`, with `Retry-After`: retry shortly for its answer).",
             "content": {
               "application/json": {
                 "schema": {
@@ -3903,7 +4133,17 @@
             }
           },
           "422": {
-            "description": "A server isn't an address or a supported URL.",
+            "description": "A server isn't an address or a supported URL, or it's a plugin (`exec://`, `unix://`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Too many configuration changes are running at once (`Retry-After`: retry shortly).",
             "content": {
               "application/json": {
                 "schema": {
@@ -3981,7 +4221,7 @@
             }
           },
           "409": {
-            "description": "Conflicts with the current state: problem+json says what to change.",
+            "description": "Conflicts with the current state: problem+json says what to change; or the Idempotency-Key's first request is still running (`change_in_progress`, with `Retry-After`: retry shortly for its answer).",
             "content": {
               "application/json": {
                 "schema": {
@@ -3992,6 +4232,16 @@
           },
           "412": {
             "description": "The configuration changed since the If-Match version: re-read it and retry.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Too many configuration changes are running at once (`Retry-After`: retry shortly).",
             "content": {
               "application/json": {
                 "schema": {
@@ -4092,6 +4342,16 @@
               }
             }
           },
+          "409": {
+            "description": "The Idempotency-Key was used for another request, or its first request is still running (`change_in_progress`, with `Retry-After`: retry shortly for its answer).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
           "412": {
             "description": "The configuration changed since the If-Match version: re-read it and retry.",
             "content": {
@@ -4104,6 +4364,16 @@
           },
           "422": {
             "description": "A field is wrong, or the configuration wouldn't be valid: problem+json says which.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Too many configuration changes are running at once (`Retry-After`: retry shortly).",
             "content": {
               "application/json": {
                 "schema": {
@@ -4180,6 +4450,16 @@
               }
             }
           },
+          "409": {
+            "description": "The Idempotency-Key was used for another request, or its first request is still running (`change_in_progress`, with `Retry-After`: retry shortly for its answer).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
           "412": {
             "description": "The configuration changed since the If-Match version: re-read it and retry.",
             "content": {
@@ -4192,6 +4472,16 @@
           },
           "422": {
             "description": "Something still uses it: problem+json says what.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Too many configuration changes are running at once (`Retry-After`: retry shortly).",
             "content": {
               "application/json": {
                 "schema": {
@@ -4315,6 +4605,16 @@
               }
             }
           },
+          "409": {
+            "description": "The Idempotency-Key was used for another request, or its first request is still running (`change_in_progress`, with `Retry-After`: retry shortly for its answer).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
           "412": {
             "description": "The configuration changed since the If-Match version: re-read it and retry.",
             "content": {
@@ -4327,6 +4627,16 @@
           },
           "422": {
             "description": "No such group, or an unknown kind.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Too many configuration changes are running at once (`Retry-After`: retry shortly).",
             "content": {
               "application/json": {
                 "schema": {
@@ -4395,6 +4705,26 @@
           },
           "404": {
             "description": "No rule by that key.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The Idempotency-Key was used for another request, or its first request is still running (`change_in_progress`, with `Retry-After`: retry shortly for its answer).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Too many configuration changes are running at once (`Retry-After`: retry shortly).",
             "content": {
               "application/json": {
                 "schema": {
@@ -4525,7 +4855,7 @@
           "config"
         ],
         "summary": "Filter lists and their download state.",
-        "description": "Every configured list with its kind (block/allow), source, download state (`ok`, `failed`,\n`pending`) and last error, size, and how many names it contributes to the active snapshot.\n`hits` adds up every node's in a cluster.",
+        "description": "Every configured list with its kind (block/allow), source, download state (`ok`, `failed`,\n`pending`) and last error, size, and how many names it contributes to the active snapshot.\n`hits` adds up every node's in a cluster. For a list read from a local file, the error is\nshown in full to an administrator; anyone else sees a generic reason (ADR-180).",
         "operationId": "lists",
         "responses": {
           "200": {
@@ -4547,7 +4877,7 @@
           "config"
         ],
         "summary": "Add or change a filter list (ADR-069).",
-        "description": "The body has the same fields as `[[list]]` in `wayline.toml` (the name comes from the path),\ne.g. `{\"url\": \"https://example.com/hosts.txt\"}`. A name the config files use is overridden: this definition replaces theirs\nuntil it's deleted again (`GET /api/v1/config/overrides` lists such changes). The whole\nconfiguration is checked before anything is stored. On a node whose configuration comes from\nGit, the response's `toml` says what to add to the repository to keep the change.",
+        "description": "The body has the same fields as `[[list]]` in `wayline.toml` (the name comes from the path),\ne.g. `{\"url\": \"https://example.com/hosts.txt\"}`. A name the config files use is overridden: this definition replaces theirs\nuntil it's deleted again (`GET /api/v1/config/overrides` lists such changes). The whole\nconfiguration is checked before anything is stored. On a node whose configuration comes from\nGit, the response's `toml` says what to add to the repository to keep the change. A list read\nfrom a local file (`path`) is added, or pointed at another file, only by an administrator (an\nadmin's sign-in or API token; no agent token); the operator role covers URL lists, inline\nrules, a file list's other settings, and deleting any list (ADR-180).",
         "operationId": "put_list",
         "parameters": [
           {
@@ -4608,6 +4938,26 @@
               }
             }
           },
+          "403": {
+            "description": "The list names a local file (`path`) it didn't read before, and the caller isn't an administrator.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The Idempotency-Key was used for another request, or its first request is still running (`change_in_progress`, with `Retry-After`: retry shortly for its answer).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
           "412": {
             "description": "The configuration changed since the If-Match version: re-read it and retry.",
             "content": {
@@ -4620,6 +4970,16 @@
           },
           "422": {
             "description": "A field is wrong, or the configuration wouldn't be valid: problem+json says which.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Too many configuration changes are running at once (`Retry-After`: retry shortly).",
             "content": {
               "application/json": {
                 "schema": {
@@ -4696,6 +5056,16 @@
               }
             }
           },
+          "409": {
+            "description": "The Idempotency-Key was used for another request, or its first request is still running (`change_in_progress`, with `Retry-After`: retry shortly for its answer).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
           "412": {
             "description": "The configuration changed since the If-Match version: re-read it and retry.",
             "content": {
@@ -4708,6 +5078,16 @@
           },
           "422": {
             "description": "Something still uses it: problem+json says what.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Too many configuration changes are running at once (`Retry-After`: retry shortly).",
             "content": {
               "application/json": {
                 "schema": {
@@ -5628,6 +6008,16 @@
               }
             }
           },
+          "409": {
+            "description": "The Idempotency-Key was used for another request, or its first request is still running (`change_in_progress`, with `Retry-After`: retry shortly for its answer).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
           "412": {
             "description": "The configuration changed since the If-Match version: re-read it and retry.",
             "content": {
@@ -5640,6 +6030,16 @@
           },
           "422": {
             "description": "A field is wrong (a prefix, a CIDR, zero queries while enabled), or the configuration wouldn't be valid.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Too many configuration changes are running at once (`Retry-After`: retry shortly).",
             "content": {
               "application/json": {
                 "schema": {
@@ -5699,6 +6099,26 @@
           },
           "404": {
             "description": "Nothing was changed through the API: the file's rate limit is in effect already.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The Idempotency-Key was used for another request, or its first request is still running (`change_in_progress`, with `Retry-After`: retry shortly for its answer).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Too many configuration changes are running at once (`Retry-After`: retry shortly).",
             "content": {
               "application/json": {
                 "schema": {
@@ -5800,7 +6220,7 @@
             }
           },
           "409": {
-            "description": "Defined in the config files, or an Idempotency-Key reused.",
+            "description": "Defined in the config files, or an Idempotency-Key reused; or the Idempotency-Key's first request is still running (`change_in_progress`, with `Retry-After`: retry shortly for its answer).",
             "content": {
               "application/json": {
                 "schema": {
@@ -5821,6 +6241,16 @@
           },
           "422": {
             "description": "A value doesn't fit its type (e.g. A with a name), or the result is invalid.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Too many configuration changes are running at once (`Retry-After`: retry shortly).",
             "content": {
               "application/json": {
                 "schema": {
@@ -5898,7 +6328,7 @@
             }
           },
           "409": {
-            "description": "Conflicts with the current state: problem+json says what to change.",
+            "description": "Conflicts with the current state: problem+json says what to change; or the Idempotency-Key's first request is still running (`change_in_progress`, with `Retry-After`: retry shortly for its answer).",
             "content": {
               "application/json": {
                 "schema": {
@@ -5916,6 +6346,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Too many configuration changes are running at once (`Retry-After`: retry shortly).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
           }
         }
       }
@@ -5926,7 +6366,7 @@
           "config"
         ],
         "summary": "Add or change a router integration (T8.2, API-002).",
-        "description": "The body has the same fields as `[[router]]` (the name comes from the path), e.g. a UniFi\nconsole: `{\"type\": \"unifi\", \"url\": \"https://192.168.1.1\", \"api_key\": \"…\",\n\"tls_insecure_skip_verify\": true}`. The UniFi API key, the OPNsense key and secret, or a\nUniFi or MikroTik password are sent as `api_key`, `api_secret`, and `password`:\nWayline writes each to a new file only it can read under `<data_dir>/secrets/` and\nstores that file's path; the value is never stored, logged, or returned (ADR-181).\nCredential files named here (`api_key_file`, …) must be under `<data_dir>/secrets/` too.\nLeave a credential out to keep the current one, unless the type, address, site, or TLS settings change: then it must\nbe entered again. Admins only (agents: `config:write:routers`, which `config:write:*`\ndoesn't include). The routers are read again within seconds; a router the config files\ndefine is overridden until this one is deleted.",
+        "description": "The body has the same fields as `[[router]]` (the name comes from the path), e.g. a UniFi\nconsole: `{\"type\": \"unifi\", \"url\": \"https://192.168.1.1\", \"api_key\": \"…\",\n\"tls_insecure_skip_verify\": true}`. The UniFi API key, the OPNsense key and secret, or a\nUniFi or MikroTik password are sent as `api_key`, `api_secret`, and `password`: Wayline writes\neach to a new file only it can read under `<data_dir>/secrets/` on this node and stores that\nfile's path. The value itself is never stored, logged, or returned; with an `Idempotency-Key`,\nthe record kept for a retry holds only a keyed hash of it, for a day (ADR-181). A pasted key goes only\nto an `https://` address (or a loopback one), and with `tls_insecure_skip_verify` only to an\naddress written as a number, not a host name. The body names no key file (`api_key_file`, …)\nbut the router's own, sent back unchanged at the same address: paste the key instead (a file\nelsewhere, such as a Docker or Kubernetes secret, is named in the config file); with a pasted\nvalue, the file named for it is replaced. Leave a credential out to keep the current one,\nunless the type, address, site, or TLS settings change: then it must be entered again. Admins\nonly: an administrator's own sign-in or an admin API token; agent tokens can't. The routers\nare read again within 5 seconds after the reads in progress end; a router the config files\ndefine is overridden until this one is deleted. A key left out with none of its own is\nrefused (422) by the name to paste (`api_key`, `api_secret`, `password`).",
         "operationId": "put_router",
         "parameters": [
           {
@@ -5987,6 +6427,26 @@
               }
             }
           },
+          "403": {
+            "description": "Not an administrator (agent tokens never are).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The Idempotency-Key was used for another request, or its first request is still running (`change_in_progress`, with `Retry-After`: retry shortly for its answer).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
           "412": {
             "description": "The configuration changed since the If-Match version: re-read it and retry.",
             "content": {
@@ -5998,7 +6458,17 @@
             }
           },
           "422": {
-            "description": "A field is wrong (the URL, missing credentials), or the configuration wouldn't be valid.",
+            "description": "A field is wrong (the URL, missing credentials, a key file named, a pasted key for an http:// address or, with an unchecked certificate, for a host name, the key not entered again for a new address, a node whose data_dir isn't a plain absolute path), or the configuration wouldn't be valid.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Too many configuration changes are running at once (`Retry-After`: retry shortly).",
             "content": {
               "application/json": {
                 "schema": {
@@ -6014,7 +6484,7 @@
           "config"
         ],
         "summary": "Remove a router integration (T8.2, API-002).",
-        "description": "Its devices lose the names it gave them at the next read. A router the config files define\nis hidden until the files' entry is brought back (DELETE again, or Revert to the file).",
+        "description": "Its devices lose the names it gave them after the next round of reads, which starts within 5\nseconds after the reads in progress end. A router the config files define\nis hidden until the files' entry is brought back (DELETE again, or Revert to the file).\nAdmins only, as for `PUT`.",
         "operationId": "delete_router",
         "parameters": [
           {
@@ -6065,8 +6535,38 @@
               }
             }
           },
+          "403": {
+            "description": "Not an administrator (agent tokens never are).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
           "404": {
             "description": "No entry by that name.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The Idempotency-Key was used for another request, or its first request is still running (`change_in_progress`, with `Retry-After`: retry shortly for its answer).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Too many configuration changes are running at once (`Retry-After`: retry shortly).",
             "content": {
               "application/json": {
                 "schema": {
@@ -6168,7 +6668,7 @@
             }
           },
           "409": {
-            "description": "Defined in the config files, or an Idempotency-Key reused.",
+            "description": "Defined in the config files, or an Idempotency-Key reused; or the Idempotency-Key's first request is still running (`change_in_progress`, with `Retry-After`: retry shortly for its answer).",
             "content": {
               "application/json": {
                 "schema": {
@@ -6189,6 +6689,16 @@
           },
           "422": {
             "description": "An unknown device or group, a bad domain, or an expiry in the past.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Too many configuration changes are running at once (`Retry-After`: retry shortly).",
             "content": {
               "application/json": {
                 "schema": {
@@ -6266,7 +6776,7 @@
             }
           },
           "409": {
-            "description": "Defined in the config files.",
+            "description": "Defined in the config files; or the Idempotency-Key's first request is still running (`change_in_progress`, with `Retry-After`: retry shortly for its answer).",
             "content": {
               "application/json": {
                 "schema": {
@@ -6277,6 +6787,16 @@
           },
           "412": {
             "description": "The configuration changed since the If-Match version: re-read it and retry.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Too many configuration changes are running at once (`Retry-After`: retry shortly).",
             "content": {
               "application/json": {
                 "schema": {
@@ -6355,6 +6875,16 @@
               }
             }
           },
+          "409": {
+            "description": "The Idempotency-Key was used for another request, or its first request is still running (`change_in_progress`, with `Retry-After`: retry shortly for its answer).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
           "412": {
             "description": "The configuration changed since the If-Match version: re-read it and retry.",
             "content": {
@@ -6367,6 +6897,16 @@
           },
           "422": {
             "description": "A field is wrong (a window's time, an unknown list or service), or the configuration wouldn't be valid.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Too many configuration changes are running at once (`Retry-After`: retry shortly).",
             "content": {
               "application/json": {
                 "schema": {
@@ -6443,8 +6983,28 @@
               }
             }
           },
+          "409": {
+            "description": "The Idempotency-Key was used for another request, or its first request is still running (`change_in_progress`, with `Retry-After`: retry shortly for its answer).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
           "422": {
             "description": "A group still uses it.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Too many configuration changes are running at once (`Retry-After`: retry shortly).",
             "content": {
               "application/json": {
                 "schema": {
@@ -6484,7 +7044,7 @@
           "config"
         ],
         "summary": "What a candidate configuration would have done (OBS-024).",
-        "description": "The body's `config` is a shared configuration as JSON: the sections a cluster replicates,\nas a Git commit's `wayline/shared.toml` becomes (`wayline config simulate` reads the TOML\nand sends this). Node-local sections are ignored: this node's own apply. Each logged query\nover `window` (default `[simulate] default_window`, at most 7 days; newest first, at most\n`[simulate] max_rows` rows and `max_secs` seconds) is decided again under the configuration\nin effect and under the candidate, and the differences are counted: newly blocked, newly\nallowed, a changed route, a changed answer, by name, device, and group. In a cluster every\nnode replays its own log (and the logs shipped to it) and the counts are summed; nodes that\ndidn't answer are in `missingNodes`. Nothing changes and nothing is audited. Needs the\nviewer role (agents: `config:read` and `querylog:read`).",
+        "description": "The body's `config` is a shared configuration as JSON: the sections a cluster replicates,\nas a Git commit's `wayline/shared.toml` becomes (`wayline config simulate` reads the TOML\nand sends this). Node-local sections are ignored: this node's own apply. Each logged query\nover `window` (default `[simulate] default_window`, at most 7 days; newest first, at most\n`[simulate] max_rows` rows and `max_secs` seconds) is decided again under the configuration\nin effect and under the candidate, and the differences are counted: newly blocked, newly\nallowed, a changed route, a changed answer, by name, device, and group. In a cluster every\nnode replays its own log (and the logs shipped to it) and the counts are summed; nodes that\ndidn't answer are in `missingNodes`. Nothing changes and nothing is audited. Needs the\nviewer role (agents: `config:read` and `querylog:read`). A caller who isn't an administrator\ncan name only the local files (a list's `path`, a zone's `file`, `[local] hosts_files`, an\nupstream's TLS files) and plugin upstreams that the configuration in effect names: anything\nelse is refused before it's read (422, ADR-180).",
         "operationId": "simulate",
         "requestBody": {
           "content": {
@@ -6518,7 +7078,7 @@
             }
           },
           "422": {
-            "description": "The configuration isn't valid, or the window isn't a duration of at most 7 days (`simulation_window`).",
+            "description": "The configuration isn't valid, the window isn't a duration of at most 7 days (`simulation_window`), or a caller below admin named a new local file, program or socket.",
             "content": {
               "application/json": {
                 "schema": {
@@ -6588,6 +7148,16 @@
               }
             }
           },
+          "409": {
+            "description": "The Idempotency-Key was used for another request, or its first request is still running (`change_in_progress`, with `Retry-After`: retry shortly for its answer).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
           "412": {
             "description": "The configuration changed since the If-Match version: re-read it and retry.",
             "content": {
@@ -6600,6 +7170,16 @@
           },
           "422": {
             "description": "A bound is out of range, or the configuration wouldn't be valid.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Too many configuration changes are running at once (`Retry-After`: retry shortly).",
             "content": {
               "application/json": {
                 "schema": {
@@ -6659,6 +7239,26 @@
           },
           "404": {
             "description": "Nothing was changed through the API: the file's settings are in effect already.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The Idempotency-Key was used for another request, or its first request is still running (`change_in_progress`, with `Retry-After`: retry shortly for its answer).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Too many configuration changes are running at once (`Retry-After`: retry shortly).",
             "content": {
               "application/json": {
                 "schema": {
@@ -7292,7 +7892,7 @@
           "stats"
         ],
         "summary": "Query counts over time.",
-        "description": "Buckets by status, query type, and response code, plus upstream exchanges. `step=second`\ncovers the last 15 minutes, `step=minute` 7 days (48 hours live), `step=hour` 400 days,\n`step=day` everything. Buckets without queries are omitted. Example:\n`GET /api/v1/stats/timeseries?from=-30d&step=hour`.",
+        "description": "Buckets by status, query type, and response code, plus upstream exchanges. `step=second`\ncovers the last 15 minutes, `step=minute` 7 days (48 hours live), `step=hour` 400 days,\n`step=day` everything. On a cluster the longest ranges can come back partial: the nodes\nwhose answers were left out are in `missingNodes`. Buckets without queries are omitted.\nExample:\n`GET /api/v1/stats/timeseries?from=-30d&step=hour`.",
         "operationId": "stats_timeseries",
         "parameters": [
           {
@@ -7838,6 +8438,16 @@
               }
             }
           },
+          "409": {
+            "description": "The Idempotency-Key was used for another request, or its first request is still running (`change_in_progress`, with `Retry-After`: retry shortly for its answer).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
           "412": {
             "description": "The configuration changed since the If-Match version: re-read it and retry.",
             "content": {
@@ -7850,6 +8460,16 @@
           },
           "422": {
             "description": "A field is wrong, or the configuration wouldn't be valid: problem+json says which.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Too many configuration changes are running at once (`Retry-After`: retry shortly).",
             "content": {
               "application/json": {
                 "schema": {
@@ -7926,6 +8546,16 @@
               }
             }
           },
+          "409": {
+            "description": "The Idempotency-Key was used for another request, or its first request is still running (`change_in_progress`, with `Retry-After`: retry shortly for its answer).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
           "412": {
             "description": "The configuration changed since the If-Match version: re-read it and retry.",
             "content": {
@@ -7938,6 +8568,16 @@
           },
           "422": {
             "description": "Something still uses it: problem+json says what.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Too many configuration changes are running at once (`Retry-After`: retry shortly).",
             "content": {
               "application/json": {
                 "schema": {
@@ -7977,7 +8617,7 @@
           "config"
         ],
         "summary": "Add or change an upstream resolver (ADR-069).",
-        "description": "The body has the same fields as `[[upstream]]` in `wayline.toml` (the name comes from the path),\ne.g. `{\"url\": \"tls://9.9.9.9\", \"tls_server_name\": \"dns.quad9.net\"}`. A name the config files use is overridden: this definition replaces theirs\nuntil it's deleted again (`GET /api/v1/config/overrides` lists such changes). The whole\nconfiguration is checked before anything is stored. On a node whose configuration comes from\nGit, the response's `toml` says what to add to the repository to keep the change.",
+        "description": "The body has the same fields as `[[upstream]]` in `wayline.toml` (the name comes from the path),\ne.g. `{\"url\": \"tls://9.9.9.9\", \"tls_server_name\": \"dns.quad9.net\"}`. A name the config files use is overridden: this definition replaces theirs\nuntil it's deleted again (`GET /api/v1/config/overrides` lists such changes). The whole\nconfiguration is checked before anything is stored. On a node whose configuration comes from\nGit, the response's `toml` says what to add to the repository to keep the change. Plugin\nupstreams (`exec://`, `unix://`, and `args`) are defined in the config file: such a body is\nrefused for everyone, an administrator included (422, ADR-180).",
         "operationId": "put_upstream",
         "parameters": [
           {
@@ -8038,6 +8678,16 @@
               }
             }
           },
+          "409": {
+            "description": "The Idempotency-Key was used for another request, or its first request is still running (`change_in_progress`, with `Retry-After`: retry shortly for its answer).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
           "412": {
             "description": "The configuration changed since the If-Match version: re-read it and retry.",
             "content": {
@@ -8049,7 +8699,17 @@
             }
           },
           "422": {
-            "description": "A field is wrong, or the configuration wouldn't be valid: problem+json says which.",
+            "description": "A field is wrong, the configuration wouldn't be valid, or the upstream is a plugin (`exec://`, `unix://`): problem+json says which.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Too many configuration changes are running at once (`Retry-After`: retry shortly).",
             "content": {
               "application/json": {
                 "schema": {
@@ -8126,6 +8786,16 @@
               }
             }
           },
+          "409": {
+            "description": "The Idempotency-Key was used for another request, or its first request is still running (`change_in_progress`, with `Retry-After`: retry shortly for its answer).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
           "412": {
             "description": "The configuration changed since the If-Match version: re-read it and retry.",
             "content": {
@@ -8138,6 +8808,16 @@
           },
           "422": {
             "description": "Something still uses it: problem+json says what.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Too many configuration changes are running at once (`Retry-After`: retry shortly).",
             "content": {
               "application/json": {
                 "schema": {
@@ -11497,7 +12177,8 @@
           "drill_active",
           "drill_targets",
           "node_is_primary",
-          "node_is_up"
+          "node_is_up",
+          "change_in_progress"
         ]
       },
       "ConfigChange": {
@@ -11579,12 +12260,25 @@
           "source"
         ],
         "properties": {
+          "credentials": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "REQ: API-002, T8.2 (ADR-181) — a router's credentials, by name (`api_key`, `api_secret`,\n`password`), as the node that answered sees them (on a replica, the primary): `saved` (its\nfile is there, and that node uses it), `missing` (no file there, and it is one the node\nsaves when a key is pasted: enter the key again, as after a restore on another machine or\na failover), `file_missing` (no file there, and it is one a platform mounts or a config\nfile names: put the file there), or `not_used` (the file is there, but it isn't one that\nnode sends for this router). Read without the secret. Absent for other kinds.",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
           "definition": {
             "type": [
               "object",
               "null"
             ],
-            "description": "The definition in effect, with the same fields as in `wayline.toml` (absent when\nhidden)."
+            "description": "The definition in effect, with the same fields as in `wayline.toml` (absent when\nhidden). REQ: API-002, T8.2 (ADR-181) — a router's key-file fields and `username` are\nshown to an administrator only."
           },
           "kind": {
             "type": "string",
@@ -14387,12 +15081,25 @@
                 "source"
               ],
               "properties": {
+                "credentials": {
+                  "type": [
+                    "object",
+                    "null"
+                  ],
+                  "description": "REQ: API-002, T8.2 (ADR-181) — a router's credentials, by name (`api_key`, `api_secret`,\n`password`), as the node that answered sees them (on a replica, the primary): `saved` (its\nfile is there, and that node uses it), `missing` (no file there, and it is one the node\nsaves when a key is pasted: enter the key again, as after a restore on another machine or\na failover), `file_missing` (no file there, and it is one a platform mounts or a config\nfile names: put the file there), or `not_used` (the file is there, but it isn't one that\nnode sends for this router). Read without the secret. Absent for other kinds.",
+                  "additionalProperties": {
+                    "type": "string"
+                  },
+                  "propertyNames": {
+                    "type": "string"
+                  }
+                },
                 "definition": {
                   "type": [
                     "object",
                     "null"
                   ],
-                  "description": "The definition in effect, with the same fields as in `wayline.toml` (absent when\nhidden)."
+                  "description": "The definition in effect, with the same fields as in `wayline.toml` (absent when\nhidden). REQ: API-002, T8.2 (ADR-181) — a router's key-file fields and `username` are\nshown to an administrator only."
                 },
                 "kind": {
                   "type": "string",

@@ -42,6 +42,12 @@ export interface paths {
          *     `{"type": "email", "url": "smtp://smtp.gmail.com:587", "from": "me@gmail.com", "to":
          *     ["me@gmail.com"], "username": "me@gmail.com", "password_file": "/run/secrets/smtp"}`.
          *     Secrets stay in files on the node (`token_file`, `password_file`): only the path is sent.
+         *     A destination that names either file, before or after the change, is added or changed only
+         *     by an administrator (an admin's sign-in or API token; agent tokens can't); without one, or to
+         *     delete one, the operator role is enough. The file is an absolute path under `/run/secrets/`,
+         *     `/etc/wayline-secrets/` or the data directory's `secrets/` folder (not
+         *     `/run/secrets/kubernetes.io/`), written without `.` or `..`; links are followed. It needn't
+         *     exist yet.
          *     A destination the config files define is overridden until this one is deleted.
          */
         put: operations["put_alert_destination"];
@@ -69,7 +75,8 @@ export interface paths {
          * Send a test alert to one destination (OBS-010, T9.6).
          * @description Sends a message marked as a test, from this node, and answers with what happened: `ok`, or
          *     the destination's error (a wrong password, an unreachable server). Nothing is stored, but
-         *     the test is audited. Needs the operator role.
+         *     the test is audited. Needs the operator role. When the private CA file (`tls_ca`) can't be
+         *     used, only an administrator is told why; anyone else gets that it couldn't be (ADR-180).
          */
         post: operations["test_alert_destination"];
         delete?: never;
@@ -911,7 +918,10 @@ export interface paths {
          *     builds it and asks it for the root's NS records, as health checks do, and answers with what
          *     happened: `ok` with the rcode, records, and time, or the error (a bad URL, a TLS name that
          *     doesn't match, a timeout). Nothing is saved; the check is audited. Needs the operator role
-         *     (agents: `config:write:upstreams`).
+         *     (agents: `config:write:upstreams`). A plugin draft (`exec://`, `unix://`, `args`) is refused
+         *     before anything is built, for everyone: plugin upstreams are defined in the config file
+         *     (ADR-180). When a TLS file the draft names (`tls_ca`, `tls_client_cert`, `tls_client_key`)
+         *     can't be used, only an administrator is told why; anyone else gets that it couldn't be.
          */
         post: operations["check_upstream"];
         delete?: never;
@@ -1404,7 +1414,9 @@ export interface paths {
          *     from (ADR-069): `file`, `added` (made through the UI or API), `override` (replaces the
          *     config files' entry of the same name), or `hidden` (the files' entry is left out; listed so
          *     it can be brought back). `DELETE` on an override's or a hidden entry's path brings the
-         *     files' version back. Secrets aren't part of these sections.
+         *     files' version back. Secrets aren't part of these sections. A router's key-file paths and
+         *     `username` are shown to an administrator only (their own sign-in or an admin API token);
+         *     everyone gets each router's `credentials` status.
          */
         get: operations["config_entries"];
         put?: never;
@@ -1426,8 +1438,8 @@ export interface paths {
          * Devices found on the network (API-010; T8.2, T8.3).
          * @description The DHCP clients of the routers Wayline reads (`[[router]]`: UniFi, OPNsense,
          *     MikroTik), then the names devices announce over mDNS (`[clients] mdns`), each with the name
-         *     the device has in Wayline. Wayline doesn't run a DHCP server itself (ADR-091); the path keeps its name
-         *     because these are the router's DHCP leases.
+         *     the device has in Wayline. Wayline doesn't run a DHCP server itself (ADR-091); the
+         *     path keeps its name because these are the router's DHCP leases.
          */
         get: operations["dhcp_leases"];
         put?: never;
@@ -1622,7 +1634,8 @@ export interface paths {
          * @description Every name under `domain` is asked of `servers` (in order, failing over) instead of the
          *     public upstreams: a work network's DNS over a VPN, a router that knows your devices, another
          *     lab. A bare address means plain DNS; `tls://` and `https://` URLs work too. Local names still
-         *     answer first. Domains routed in the config files are read-only here (409).
+         *     answer first. Domains routed in the config files are read-only here (409). A server can't be a
+         *     plugin (`exec://`, `unix://`): those are defined in the config file (422, ADR-180).
          */
         put: operations["put_forward"];
         post?: never;
@@ -1804,7 +1817,8 @@ export interface paths {
          * Filter lists and their download state.
          * @description Every configured list with its kind (block/allow), source, download state (`ok`, `failed`,
          *     `pending`) and last error, size, and how many names it contributes to the active snapshot.
-         *     `hits` adds up every node's in a cluster.
+         *     `hits` adds up every node's in a cluster. For a list read from a local file, the error is
+         *     shown in full to an administrator; anyone else sees a generic reason (ADR-180).
          */
         get: operations["lists"];
         put?: never;
@@ -1829,7 +1843,10 @@ export interface paths {
          *     e.g. `{"url": "https://example.com/hosts.txt"}`. A name the config files use is overridden: this definition replaces theirs
          *     until it's deleted again (`GET /api/v1/config/overrides` lists such changes). The whole
          *     configuration is checked before anything is stored. On a node whose configuration comes from
-         *     Git, the response's `toml` says what to add to the repository to keep the change.
+         *     Git, the response's `toml` says what to add to the repository to keep the change. A list read
+         *     from a local file (`path`) is added, or pointed at another file, only by an administrator (an
+         *     admin's sign-in or API token; no agent token); the operator role covers URL lists, inline
+         *     rules, a file list's other settings, and deleting any list (ADR-180).
          */
         put: operations["put_list"];
         post?: never;
@@ -2145,21 +2162,29 @@ export interface paths {
          * @description The body has the same fields as `[[router]]` (the name comes from the path), e.g. a UniFi
          *     console: `{"type": "unifi", "url": "https://192.168.1.1", "api_key": "…",
          *     "tls_insecure_skip_verify": true}`. The UniFi API key, the OPNsense key and secret, or a
-         *     UniFi or MikroTik password are sent as `api_key`, `api_secret`, and `password`:
-         *     Wayline writes each to a new file only it can read under `<data_dir>/secrets/` and
-         *     stores that file's path; the value is never stored, logged, or returned (ADR-181).
-         *     Credential files named here (`api_key_file`, …) must be under `<data_dir>/secrets/` too.
-         *     Leave a credential out to keep the current one, unless the type, address, site, or TLS settings change: then it must
-         *     be entered again. Admins only (agents: `config:write:routers`, which `config:write:*`
-         *     doesn't include). The routers are read again within seconds; a router the config files
-         *     define is overridden until this one is deleted.
+         *     UniFi or MikroTik password are sent as `api_key`, `api_secret`, and `password`: Wayline writes
+         *     each to a new file only it can read under `<data_dir>/secrets/` on this node and stores that
+         *     file's path. The value itself is never stored, logged, or returned; with an `Idempotency-Key`,
+         *     the record kept for a retry holds only a keyed hash of it, for a day (ADR-181). A pasted key goes only
+         *     to an `https://` address (or a loopback one), and with `tls_insecure_skip_verify` only to an
+         *     address written as a number, not a host name. The body names no key file (`api_key_file`, …)
+         *     but the router's own, sent back unchanged at the same address: paste the key instead (a file
+         *     elsewhere, such as a Docker or Kubernetes secret, is named in the config file); with a pasted
+         *     value, the file named for it is replaced. Leave a credential out to keep the current one,
+         *     unless the type, address, site, or TLS settings change: then it must be entered again. Admins
+         *     only: an administrator's own sign-in or an admin API token; agent tokens can't. The routers
+         *     are read again within 5 seconds after the reads in progress end; a router the config files
+         *     define is overridden until this one is deleted. A key left out with none of its own is
+         *     refused (422) by the name to paste (`api_key`, `api_secret`, `password`).
          */
         put: operations["put_router"];
         post?: never;
         /**
          * Remove a router integration (T8.2, API-002).
-         * @description Its devices lose the names it gave them at the next read. A router the config files define
+         * @description Its devices lose the names it gave them after the next round of reads, which starts within 5
+         *     seconds after the reads in progress end. A router the config files define
          *     is hidden until the files' entry is brought back (DELETE again, or Revert to the file).
+         *     Admins only, as for `PUT`.
          */
         delete: operations["delete_router"];
         options?: never;
@@ -2291,7 +2316,10 @@ export interface paths {
          *     allowed, a changed route, a changed answer, by name, device, and group. In a cluster every
          *     node replays its own log (and the logs shipped to it) and the counts are summed; nodes that
          *     didn't answer are in `missingNodes`. Nothing changes and nothing is audited. Needs the
-         *     viewer role (agents: `config:read` and `querylog:read`).
+         *     viewer role (agents: `config:read` and `querylog:read`). A caller who isn't an administrator
+         *     can name only the local files (a list's `path`, a zone's `file`, `[local] hosts_files`, an
+         *     upstream's TLS files) and plugin upstreams that the configuration in effect names: anything
+         *     else is refused before it's read (422, ADR-180).
          */
         post: operations["simulate"];
         delete?: never;
@@ -2546,7 +2574,9 @@ export interface paths {
          * Query counts over time.
          * @description Buckets by status, query type, and response code, plus upstream exchanges. `step=second`
          *     covers the last 15 minutes, `step=minute` 7 days (48 hours live), `step=hour` 400 days,
-         *     `step=day` everything. Buckets without queries are omitted. Example:
+         *     `step=day` everything. On a cluster the longest ranges can come back partial: the nodes
+         *     whose answers were left out are in `missingNodes`. Buckets without queries are omitted.
+         *     Example:
          *     `GET /api/v1/stats/timeseries?from=-30d&step=hour`.
          */
         get: operations["stats_timeseries"];
@@ -2861,7 +2891,9 @@ export interface paths {
          *     e.g. `{"url": "tls://9.9.9.9", "tls_server_name": "dns.quad9.net"}`. A name the config files use is overridden: this definition replaces theirs
          *     until it's deleted again (`GET /api/v1/config/overrides` lists such changes). The whole
          *     configuration is checked before anything is stored. On a node whose configuration comes from
-         *     Git, the response's `toml` says what to add to the repository to keep the change.
+         *     Git, the response's `toml` says what to add to the repository to keep the change. Plugin
+         *     upstreams (`exec://`, `unix://`, and `args`) are defined in the config file: such a body is
+         *     refused for everyone, an administrator included (422, ADR-180).
          */
         put: operations["put_upstream"];
         post?: never;
@@ -4275,7 +4307,7 @@ export interface components {
          * @description Stable error codes.
          * @enum {string}
          */
-        Code: "invalid_parameter" | "not_found" | "unsupported_scope" | "unavailable" | "internal" | "unauthorized" | "totp_required" | "forbidden" | "csrf_rejected" | "conflict" | "version_conflict" | "invalid_config" | "rate_limited" | "gitops_managed" | "maintenance_too_long" | "maintenance_invalid" | "node_unreachable" | "node_unknown" | "simulation_busy" | "simulation_window" | "cluster_pinned" | "no_rollout" | "version_unknown" | "version_blobs_missing" | "annotation_text" | "annotation_time" | "method_not_allowed" | "heatmap_window" | "privacy_level" | "kubernetes_disabled" | "drill_refused" | "drill_active" | "drill_targets" | "node_is_primary" | "node_is_up";
+        Code: "invalid_parameter" | "not_found" | "unsupported_scope" | "unavailable" | "internal" | "unauthorized" | "totp_required" | "forbidden" | "csrf_rejected" | "conflict" | "version_conflict" | "invalid_config" | "rate_limited" | "gitops_managed" | "maintenance_too_long" | "maintenance_invalid" | "node_unreachable" | "node_unknown" | "simulation_busy" | "simulation_window" | "cluster_pinned" | "no_rollout" | "version_unknown" | "version_blobs_missing" | "annotation_text" | "annotation_time" | "method_not_allowed" | "heatmap_window" | "privacy_level" | "kubernetes_disabled" | "drill_refused" | "drill_active" | "drill_targets" | "node_is_primary" | "node_is_up" | "change_in_progress";
         /** @description What a change to local names or forwarded domains did (or would do, with `dryRun`). */
         ConfigChange: {
             /** @description The entry after (absent after a delete). */
@@ -4314,8 +4346,21 @@ export interface components {
          */
         ConfigEntry: {
             /**
+             * @description REQ: API-002, T8.2 (ADR-181) — a router's credentials, by name (`api_key`, `api_secret`,
+             *     `password`), as the node that answered sees them (on a replica, the primary): `saved` (its
+             *     file is there, and that node uses it), `missing` (no file there, and it is one the node
+             *     saves when a key is pasted: enter the key again, as after a restore on another machine or
+             *     a failover), `file_missing` (no file there, and it is one a platform mounts or a config
+             *     file names: put the file there), or `not_used` (the file is there, but it isn't one that
+             *     node sends for this router). Read without the secret. Absent for other kinds.
+             */
+            credentials?: {
+                [key: string]: string;
+            } | null;
+            /**
              * @description The definition in effect, with the same fields as in `wayline.toml` (absent when
-             *     hidden).
+             *     hidden). REQ: API-002, T8.2 (ADR-181) — a router's key-file fields and `username` are
+             *     shown to an administrator only.
              */
             definition?: Record<string, never> | null;
             /** @description `upstream`, `upstream_group`, `list`, or `group`. */
@@ -5411,8 +5456,21 @@ export interface components {
         Items_ConfigEntry: {
             items: {
                 /**
+                 * @description REQ: API-002, T8.2 (ADR-181) — a router's credentials, by name (`api_key`, `api_secret`,
+                 *     `password`), as the node that answered sees them (on a replica, the primary): `saved` (its
+                 *     file is there, and that node uses it), `missing` (no file there, and it is one the node
+                 *     saves when a key is pasted: enter the key again, as after a restore on another machine or
+                 *     a failover), `file_missing` (no file there, and it is one a platform mounts or a config
+                 *     file names: put the file there), or `not_used` (the file is there, but it isn't one that
+                 *     node sends for this router). Read without the secret. Absent for other kinds.
+                 */
+                credentials?: {
+                    [key: string]: string;
+                } | null;
+                /**
                  * @description The definition in effect, with the same fields as in `wayline.toml` (absent when
-                 *     hidden).
+                 *     hidden). REQ: API-002, T8.2 (ADR-181) — a router's key-file fields and `username` are
+                 *     shown to an administrator only.
                  */
                 definition?: Record<string, never> | null;
                 /** @description `upstream`, `upstream_group`, `list`, or `group`. */
@@ -8216,6 +8274,24 @@ export interface operations {
                     "application/json": components["schemas"]["ConfigChange"];
                 };
             };
+            /** @description The destination names a credential file (`token_file`, `password_file`), before or after the change, and the caller isn't an administrator. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The Idempotency-Key was used for another request, or its first request is still running (`change_in_progress`, with `Retry-After`: retry shortly for its answer). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
             /** @description The configuration changed since the If-Match version: re-read it and retry. */
             412: {
                 headers: {
@@ -8227,6 +8303,15 @@ export interface operations {
             };
             /** @description A field is wrong, or the configuration wouldn't be valid: problem+json says which. */
             422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Too many configuration changes are running at once (`Retry-After`: retry shortly). */
+            503: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -8281,8 +8366,26 @@ export interface operations {
                     "application/json": components["schemas"]["Problem"];
                 };
             };
+            /** @description The Idempotency-Key was used for another request, or its first request is still running (`change_in_progress`, with `Retry-After`: retry shortly for its answer). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
             /** @description A rule still uses it. */
             422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Too many configuration changes are running at once (`Retry-After`: retry shortly). */
+            503: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -8364,6 +8467,15 @@ export interface operations {
                     "application/json": components["schemas"]["ConfigChange"];
                 };
             };
+            /** @description The Idempotency-Key was used for another request, or its first request is still running (`change_in_progress`, with `Retry-After`: retry shortly for its answer). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
             /** @description The configuration changed since the If-Match version: re-read it and retry. */
             412: {
                 headers: {
@@ -8375,6 +8487,15 @@ export interface operations {
             };
             /** @description A field is wrong, or the configuration wouldn't be valid: problem+json says which. */
             422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Too many configuration changes are running at once (`Retry-After`: retry shortly). */
+            503: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -8422,6 +8543,24 @@ export interface operations {
             };
             /** @description No entry by that name. */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The Idempotency-Key was used for another request, or its first request is still running (`change_in_progress`, with `Retry-After`: retry shortly for its answer). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Too many configuration changes are running at once (`Retry-After`: retry shortly). */
+            503: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -8835,6 +8974,15 @@ export interface operations {
                     "application/json": components["schemas"]["ConfigChange"];
                 };
             };
+            /** @description The Idempotency-Key was used for another request, or its first request is still running (`change_in_progress`, with `Retry-After`: retry shortly for its answer). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
             /** @description The configuration changed since the If-Match version: re-read it and retry. */
             412: {
                 headers: {
@@ -8846,6 +8994,15 @@ export interface operations {
             };
             /** @description A field is wrong (no device or group, an unknown kind, a name that matches nothing, a MAC address), or the configuration wouldn't be valid. */
             422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Too many configuration changes are running at once (`Retry-After`: retry shortly). */
+            503: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -8893,6 +9050,24 @@ export interface operations {
             };
             /** @description No entry by that name. */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The Idempotency-Key was used for another request, or its first request is still running (`change_in_progress`, with `Retry-After`: retry shortly for its answer). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Too many configuration changes are running at once (`Retry-After`: retry shortly). */
+            503: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -9676,7 +9851,7 @@ export interface operations {
                     "application/json": components["schemas"]["CheckResult"];
                 };
             };
-            /** @description The body isn't an upstream (an unknown or mistyped field). */
+            /** @description The body isn't an upstream (an unknown or mistyped field), or it's a plugin (`exec://`, `unix://`). */
             422: {
                 headers: {
                     [name: string]: unknown;
@@ -9928,7 +10103,7 @@ export interface operations {
                     "application/json": components["schemas"]["ClientChange"];
                 };
             };
-            /** @description Defined in the config files, or an Idempotency-Key reused for another request. */
+            /** @description Defined in the config files, or an Idempotency-Key reused for another request; or the Idempotency-Key's first request is still running (`change_in_progress`, with `Retry-After`: retry shortly for its answer). */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -9948,6 +10123,15 @@ export interface operations {
             };
             /** @description The resulting configuration is invalid (e.g. an unknown group). */
             422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Too many configuration changes are running at once (`Retry-After`: retry shortly). */
+            503: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -10002,7 +10186,7 @@ export interface operations {
                     "application/json": components["schemas"]["Problem"];
                 };
             };
-            /** @description Defined in the config files. */
+            /** @description Defined in the config files; or the Idempotency-Key's first request is still running (`change_in_progress`, with `Retry-After`: retry shortly for its answer). */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -10013,6 +10197,15 @@ export interface operations {
             };
             /** @description The configuration changed since the If-Match version: re-read it and retry. */
             412: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Too many configuration changes are running at once (`Retry-After`: retry shortly). */
+            503: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -10339,6 +10532,15 @@ export interface operations {
                     "application/json": components["schemas"]["ConfigChange"];
                 };
             };
+            /** @description The Idempotency-Key was used for another request, or its first request is still running (`change_in_progress`, with `Retry-After`: retry shortly for its answer). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
             /** @description The configuration changed since the If-Match version: re-read it and retry. */
             412: {
                 headers: {
@@ -10350,6 +10552,15 @@ export interface operations {
             };
             /** @description A bound is out of range or a canary isn't a node ID, `site:<name>`, or `ephemeral`. */
             422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Too many configuration changes are running at once (`Retry-After`: retry shortly). */
+            503: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -10394,6 +10605,24 @@ export interface operations {
             };
             /** @description Nothing was changed through the API: the file's settings are in effect already. */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The Idempotency-Key was used for another request, or its first request is still running (`change_in_progress`, with `Retry-After`: retry shortly for its answer). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Too many configuration changes are running at once (`Retry-After`: retry shortly). */
+            503: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -10851,6 +11080,15 @@ export interface operations {
                     "application/json": components["schemas"]["ConfigChange"];
                 };
             };
+            /** @description The Idempotency-Key was used for another request, or its first request is still running (`change_in_progress`, with `Retry-After`: retry shortly for its answer). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
             /** @description The configuration changed since the If-Match version: re-read it and retry. */
             412: {
                 headers: {
@@ -10862,6 +11100,15 @@ export interface operations {
             };
             /** @description A name isn't a domain name, a client isn't an address or network, or the configuration wouldn't be valid. */
             422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Too many configuration changes are running at once (`Retry-After`: retry shortly). */
+            503: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -10906,6 +11153,24 @@ export interface operations {
             };
             /** @description Nothing was changed through the API: the file's exclusions are in effect already. */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The Idempotency-Key was used for another request, or its first request is still running (`change_in_progress`, with `Retry-After`: retry shortly for its answer). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Too many configuration changes are running at once (`Retry-After`: retry shortly). */
+            503: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -11016,7 +11281,7 @@ export interface operations {
                     "application/json": components["schemas"]["ConfigChange"];
                 };
             };
-            /** @description Conflicts with the current state: problem+json says what to change. */
+            /** @description Conflicts with the current state: problem+json says what to change; or the Idempotency-Key's first request is still running (`change_in_progress`, with `Retry-After`: retry shortly for its answer). */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -11034,8 +11299,17 @@ export interface operations {
                     "application/json": components["schemas"]["Problem"];
                 };
             };
-            /** @description A server isn't an address or a supported URL. */
+            /** @description A server isn't an address or a supported URL, or it's a plugin (`exec://`, `unix://`). */
             422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Too many configuration changes are running at once (`Retry-After`: retry shortly). */
+            503: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -11090,7 +11364,7 @@ export interface operations {
                     "application/json": components["schemas"]["Problem"];
                 };
             };
-            /** @description Conflicts with the current state: problem+json says what to change. */
+            /** @description Conflicts with the current state: problem+json says what to change; or the Idempotency-Key's first request is still running (`change_in_progress`, with `Retry-After`: retry shortly for its answer). */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -11101,6 +11375,15 @@ export interface operations {
             };
             /** @description The configuration changed since the If-Match version: re-read it and retry. */
             412: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Too many configuration changes are running at once (`Retry-After`: retry shortly). */
+            503: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -11170,6 +11453,15 @@ export interface operations {
                     "application/json": components["schemas"]["ConfigChange"];
                 };
             };
+            /** @description The Idempotency-Key was used for another request, or its first request is still running (`change_in_progress`, with `Retry-After`: retry shortly for its answer). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
             /** @description The configuration changed since the If-Match version: re-read it and retry. */
             412: {
                 headers: {
@@ -11181,6 +11473,15 @@ export interface operations {
             };
             /** @description A field is wrong, or the configuration wouldn't be valid: problem+json says which. */
             422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Too many configuration changes are running at once (`Retry-After`: retry shortly). */
+            503: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -11235,6 +11536,15 @@ export interface operations {
                     "application/json": components["schemas"]["Problem"];
                 };
             };
+            /** @description The Idempotency-Key was used for another request, or its first request is still running (`change_in_progress`, with `Retry-After`: retry shortly for its answer). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
             /** @description The configuration changed since the If-Match version: re-read it and retry. */
             412: {
                 headers: {
@@ -11246,6 +11556,15 @@ export interface operations {
             };
             /** @description Something still uses it: problem+json says what. */
             422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Too many configuration changes are running at once (`Retry-After`: retry shortly). */
+            503: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -11340,6 +11659,15 @@ export interface operations {
                     "application/json": components["schemas"]["Problem"];
                 };
             };
+            /** @description The Idempotency-Key was used for another request, or its first request is still running (`change_in_progress`, with `Retry-After`: retry shortly for its answer). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
             /** @description The configuration changed since the If-Match version: re-read it and retry. */
             412: {
                 headers: {
@@ -11351,6 +11679,15 @@ export interface operations {
             };
             /** @description No such group, or an unknown kind. */
             422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Too many configuration changes are running at once (`Retry-After`: retry shortly). */
+            503: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -11398,6 +11735,24 @@ export interface operations {
             };
             /** @description No rule by that key. */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The Idempotency-Key was used for another request, or its first request is still running (`change_in_progress`, with `Retry-After`: retry shortly for its answer). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Too many configuration changes are running at once (`Retry-After`: retry shortly). */
+            503: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -11539,6 +11894,24 @@ export interface operations {
                     "application/json": components["schemas"]["ConfigChange"];
                 };
             };
+            /** @description The list names a local file (`path`) it didn't read before, and the caller isn't an administrator. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The Idempotency-Key was used for another request, or its first request is still running (`change_in_progress`, with `Retry-After`: retry shortly for its answer). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
             /** @description The configuration changed since the If-Match version: re-read it and retry. */
             412: {
                 headers: {
@@ -11550,6 +11923,15 @@ export interface operations {
             };
             /** @description A field is wrong, or the configuration wouldn't be valid: problem+json says which. */
             422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Too many configuration changes are running at once (`Retry-After`: retry shortly). */
+            503: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -11604,6 +11986,15 @@ export interface operations {
                     "application/json": components["schemas"]["Problem"];
                 };
             };
+            /** @description The Idempotency-Key was used for another request, or its first request is still running (`change_in_progress`, with `Retry-After`: retry shortly for its answer). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
             /** @description The configuration changed since the If-Match version: re-read it and retry. */
             412: {
                 headers: {
@@ -11615,6 +12006,15 @@ export interface operations {
             };
             /** @description Something still uses it: problem+json says what. */
             422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Too many configuration changes are running at once (`Retry-After`: retry shortly). */
+            503: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -12180,6 +12580,15 @@ export interface operations {
                     "application/json": components["schemas"]["ConfigChange"];
                 };
             };
+            /** @description The Idempotency-Key was used for another request, or its first request is still running (`change_in_progress`, with `Retry-After`: retry shortly for its answer). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
             /** @description The configuration changed since the If-Match version: re-read it and retry. */
             412: {
                 headers: {
@@ -12191,6 +12600,15 @@ export interface operations {
             };
             /** @description A field is wrong (a prefix, a CIDR, zero queries while enabled), or the configuration wouldn't be valid. */
             422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Too many configuration changes are running at once (`Retry-After`: retry shortly). */
+            503: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -12235,6 +12653,24 @@ export interface operations {
             };
             /** @description Nothing was changed through the API: the file's rate limit is in effect already. */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The Idempotency-Key was used for another request, or its first request is still running (`change_in_progress`, with `Retry-After`: retry shortly for its answer). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Too many configuration changes are running at once (`Retry-After`: retry shortly). */
+            503: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -12304,7 +12740,7 @@ export interface operations {
                     "application/json": components["schemas"]["ConfigChange"];
                 };
             };
-            /** @description Defined in the config files, or an Idempotency-Key reused. */
+            /** @description Defined in the config files, or an Idempotency-Key reused; or the Idempotency-Key's first request is still running (`change_in_progress`, with `Retry-After`: retry shortly for its answer). */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -12324,6 +12760,15 @@ export interface operations {
             };
             /** @description A value doesn't fit its type (e.g. A with a name), or the result is invalid. */
             422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Too many configuration changes are running at once (`Retry-After`: retry shortly). */
+            503: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -12378,7 +12823,7 @@ export interface operations {
                     "application/json": components["schemas"]["Problem"];
                 };
             };
-            /** @description Conflicts with the current state: problem+json says what to change. */
+            /** @description Conflicts with the current state: problem+json says what to change; or the Idempotency-Key's first request is still running (`change_in_progress`, with `Retry-After`: retry shortly for its answer). */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -12389,6 +12834,15 @@ export interface operations {
             };
             /** @description The configuration changed since the If-Match version: re-read it and retry. */
             412: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Too many configuration changes are running at once (`Retry-After`: retry shortly). */
+            503: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -12438,6 +12892,24 @@ export interface operations {
                     "application/json": components["schemas"]["ConfigChange"];
                 };
             };
+            /** @description Not an administrator (agent tokens never are). */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The Idempotency-Key was used for another request, or its first request is still running (`change_in_progress`, with `Retry-After`: retry shortly for its answer). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
             /** @description The configuration changed since the If-Match version: re-read it and retry. */
             412: {
                 headers: {
@@ -12447,8 +12919,17 @@ export interface operations {
                     "application/json": components["schemas"]["Problem"];
                 };
             };
-            /** @description A field is wrong (the URL, missing credentials), or the configuration wouldn't be valid. */
+            /** @description A field is wrong (the URL, missing credentials, a key file named, a pasted key for an http:// address or, with an unchecked certificate, for a host name, the key not entered again for a new address, a node whose data_dir isn't a plain absolute path), or the configuration wouldn't be valid. */
             422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Too many configuration changes are running at once (`Retry-After`: retry shortly). */
+            503: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -12494,8 +12975,35 @@ export interface operations {
                     "application/json": components["schemas"]["ConfigChange"];
                 };
             };
+            /** @description Not an administrator (agent tokens never are). */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
             /** @description No entry by that name. */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The Idempotency-Key was used for another request, or its first request is still running (`change_in_progress`, with `Retry-After`: retry shortly for its answer). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Too many configuration changes are running at once (`Retry-After`: retry shortly). */
+            503: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -12565,7 +13073,7 @@ export interface operations {
                     "application/json": components["schemas"]["ConfigChange"];
                 };
             };
-            /** @description Defined in the config files, or an Idempotency-Key reused. */
+            /** @description Defined in the config files, or an Idempotency-Key reused; or the Idempotency-Key's first request is still running (`change_in_progress`, with `Retry-After`: retry shortly for its answer). */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -12585,6 +13093,15 @@ export interface operations {
             };
             /** @description An unknown device or group, a bad domain, or an expiry in the past. */
             422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Too many configuration changes are running at once (`Retry-After`: retry shortly). */
+            503: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -12639,7 +13156,7 @@ export interface operations {
                     "application/json": components["schemas"]["Problem"];
                 };
             };
-            /** @description Defined in the config files. */
+            /** @description Defined in the config files; or the Idempotency-Key's first request is still running (`change_in_progress`, with `Retry-After`: retry shortly for its answer). */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -12650,6 +13167,15 @@ export interface operations {
             };
             /** @description The configuration changed since the If-Match version: re-read it and retry. */
             412: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Too many configuration changes are running at once (`Retry-After`: retry shortly). */
+            503: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -12699,6 +13225,15 @@ export interface operations {
                     "application/json": components["schemas"]["ConfigChange"];
                 };
             };
+            /** @description The Idempotency-Key was used for another request, or its first request is still running (`change_in_progress`, with `Retry-After`: retry shortly for its answer). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
             /** @description The configuration changed since the If-Match version: re-read it and retry. */
             412: {
                 headers: {
@@ -12710,6 +13245,15 @@ export interface operations {
             };
             /** @description A field is wrong (a window's time, an unknown list or service), or the configuration wouldn't be valid. */
             422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Too many configuration changes are running at once (`Retry-After`: retry shortly). */
+            503: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -12764,8 +13308,26 @@ export interface operations {
                     "application/json": components["schemas"]["Problem"];
                 };
             };
+            /** @description The Idempotency-Key was used for another request, or its first request is still running (`change_in_progress`, with `Retry-After`: retry shortly for its answer). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
             /** @description A group still uses it. */
             422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Too many configuration changes are running at once (`Retry-After`: retry shortly). */
+            503: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -12826,7 +13388,7 @@ export interface operations {
                     "application/json": components["schemas"]["Problem"];
                 };
             };
-            /** @description The configuration isn't valid, or the window isn't a duration of at most 7 days (`simulation_window`). */
+            /** @description The configuration isn't valid, the window isn't a duration of at most 7 days (`simulation_window`), or a caller below admin named a new local file, program or socket. */
             422: {
                 headers: {
                     [name: string]: unknown;
@@ -12874,6 +13436,15 @@ export interface operations {
                     "application/json": components["schemas"]["ConfigChange"];
                 };
             };
+            /** @description The Idempotency-Key was used for another request, or its first request is still running (`change_in_progress`, with `Retry-After`: retry shortly for its answer). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
             /** @description The configuration changed since the If-Match version: re-read it and retry. */
             412: {
                 headers: {
@@ -12885,6 +13456,15 @@ export interface operations {
             };
             /** @description A bound is out of range, or the configuration wouldn't be valid. */
             422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Too many configuration changes are running at once (`Retry-After`: retry shortly). */
+            503: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -12929,6 +13509,24 @@ export interface operations {
             };
             /** @description Nothing was changed through the API: the file's settings are in effect already. */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The Idempotency-Key was used for another request, or its first request is still running (`change_in_progress`, with `Retry-After`: retry shortly for its answer). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Too many configuration changes are running at once (`Retry-After`: retry shortly). */
+            503: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -13709,6 +14307,15 @@ export interface operations {
                     "application/json": components["schemas"]["ConfigChange"];
                 };
             };
+            /** @description The Idempotency-Key was used for another request, or its first request is still running (`change_in_progress`, with `Retry-After`: retry shortly for its answer). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
             /** @description The configuration changed since the If-Match version: re-read it and retry. */
             412: {
                 headers: {
@@ -13720,6 +14327,15 @@ export interface operations {
             };
             /** @description A field is wrong, or the configuration wouldn't be valid: problem+json says which. */
             422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Too many configuration changes are running at once (`Retry-After`: retry shortly). */
+            503: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -13774,6 +14390,15 @@ export interface operations {
                     "application/json": components["schemas"]["Problem"];
                 };
             };
+            /** @description The Idempotency-Key was used for another request, or its first request is still running (`change_in_progress`, with `Retry-After`: retry shortly for its answer). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
             /** @description The configuration changed since the If-Match version: re-read it and retry. */
             412: {
                 headers: {
@@ -13785,6 +14410,15 @@ export interface operations {
             };
             /** @description Something still uses it: problem+json says what. */
             422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Too many configuration changes are running at once (`Retry-After`: retry shortly). */
+            503: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -13854,6 +14488,15 @@ export interface operations {
                     "application/json": components["schemas"]["ConfigChange"];
                 };
             };
+            /** @description The Idempotency-Key was used for another request, or its first request is still running (`change_in_progress`, with `Retry-After`: retry shortly for its answer). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
             /** @description The configuration changed since the If-Match version: re-read it and retry. */
             412: {
                 headers: {
@@ -13863,8 +14506,17 @@ export interface operations {
                     "application/json": components["schemas"]["Problem"];
                 };
             };
-            /** @description A field is wrong, or the configuration wouldn't be valid: problem+json says which. */
+            /** @description A field is wrong, the configuration wouldn't be valid, or the upstream is a plugin (`exec://`, `unix://`): problem+json says which. */
             422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Too many configuration changes are running at once (`Retry-After`: retry shortly). */
+            503: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -13919,6 +14571,15 @@ export interface operations {
                     "application/json": components["schemas"]["Problem"];
                 };
             };
+            /** @description The Idempotency-Key was used for another request, or its first request is still running (`change_in_progress`, with `Retry-After`: retry shortly for its answer). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
             /** @description The configuration changed since the If-Match version: re-read it and retry. */
             412: {
                 headers: {
@@ -13930,6 +14591,15 @@ export interface operations {
             };
             /** @description Something still uses it: problem+json says what. */
             422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Too many configuration changes are running at once (`Retry-After`: retry shortly). */
+            503: {
                 headers: {
                     [name: string]: unknown;
                 };
