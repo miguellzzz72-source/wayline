@@ -292,7 +292,7 @@ grafanaDashboard:
 # the newest on the edge channel (see whenUnavailable). Nodes on an older version without this
 # feature are upgraded by hand once, on their own channel (wayline self-update --restart, with
 # --channel edge on an edge node). Helm waits for a hook only `helm upgrade --timeout` (5m by
-# default): give it at least activeDeadlineSeconds (`--timeout 30m`). docs/running.md
+# default): give it at least activeDeadlineSeconds (`--timeout 45m`). docs/running.md
 # "Upgrading from the cluster" has the Argo CD notes.
 upgradeHook:
   enabled: false
@@ -331,9 +331,10 @@ upgradeHook:
   # release; `skip` leaves that node on its version with a loud log line and goes on (the
   # replicas-first order is lost for that node in that run).
   whenUnavailable: fail
-  # The whole hook's limit, for every node together: give it `timeout` for each native node it
-  # may upgrade (1800 covers two; raise it, and helm's --timeout and Argo CD's, for more).
-  activeDeadlineSeconds: 1800
+  # The whole hook's limit, for every node together: `timeout` for each native node it may
+  # upgrade, plus room for the pre-flight and the pod's start (2700 covers two nodes; raise it,
+  # and helm's --timeout and Argo CD's sync timeout with it, for more).
+  activeDeadlineSeconds: 2700
   resources:
     requests:
       cpu: 10m
