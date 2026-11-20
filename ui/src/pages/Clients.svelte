@@ -17,6 +17,7 @@
   import { groupFromText, loadWorkloads, workloadOf, workloads } from '../lib/workloads.svelte';
   import { mode } from '../lib/mode.svelte';
   import ConfigEditor, { type Field } from '../lib/components/ConfigEditor.svelte';
+  import { plainHttpPage } from '../lib/plainHttp';
 
   let configured = $state<S['ClientInfo'][]>([]);
   let groups = $state<S['GroupInfo'][]>([]);
@@ -35,21 +36,22 @@
   // REQ: T8.2, API-002 (ADR-181) — the routers, added and changed here (admins). A key or
   // password is pasted, never a file named: the server saves it to a new file under secrets/
   // in the data folder of the node that took the change, and never shows it again. Changing the
-  // address, type, site or TLS settings needs it pasted again. Each row says whether its keys
-  // are saved on the node that answered, or missing there (after a restore or a failover).
+  // address, type, site or TLS settings needs it pasted again. Each row says whether the node
+  // that answered has its keys and uses them, or not (after a restore or a failover; a key in
+  // /run/secrets/ or /etc/wayline-secrets/ is used on any node).
   type KeyStatus = { credentials?: Record<string, string> | null };
   const kept = (field: string, what: string) => (_: Record<string, unknown>, __: string, e?: KeyStatus) => {
     const s = e?.credentials?.[field];
     if (s === 'saved') return `Saved. Type a new ${what} to replace it.`;
-    if (s === 'missing') return `Key missing on this node: enter the ${what} again`;
-    if (s === 'not_used') return `Not used on this node: enter the ${what} again`;
+    if (s === 'missing') return `Key missing: enter the ${what} again`;
+    if (s === 'not_used') return `Not used: enter the ${what} again`;
     return `Paste the ${what}`;
   };
   const routerStatus = (e: KeyStatus) => {
     const s = Object.values(e.credentials ?? {});
     if (s.length === 0) return null;
     if (s.includes('missing')) return { text: 'key missing: enter it again', cls: 'bad' };
-    if (s.includes('not_used')) return { text: 'key not used here: enter it again', cls: 'bad' };
+    if (s.includes('not_used')) return { text: 'key not used: enter it again', cls: 'bad' };
     return { text: 'key saved', cls: 'ok' };
   };
   const routerFields: Field[] = [
@@ -57,7 +59,7 @@
     { key: 'url', label: 'Address', type: 'text', placeholder: 'https://192.168.1.1',
       help: 'UniFi OS consoles: https://192.168.1.1. The classic Network application: https://controller:8443. OPNsense: https://opnsense.lan. A pasted key is sent only over https://. Changing the address (or the type, site or TLS settings) needs the key pasted again.' },
     { key: 'api_key', label: 'API key', type: 'secret', placeholderFor: kept('api_key', 'API key'),
-      help: 'UniFi Network 9+: Settings → Control Plane → Integrations. OPNsense: System → Access → Users → API keys. It is saved on this node only, and not in backups.' },
+      help: 'UniFi Network 9+: Settings → Control Plane → Integrations. OPNsense: System → Access → Users → API keys. It is saved on the node that takes configuration changes, and not in backups.' },
     { key: 'api_secret', label: 'API secret (OPNsense)', type: 'secret', placeholderFor: kept('api_secret', 'API secret') },
     { key: 'username', label: 'Username (UniFi, instead of an API key)', type: 'text', placeholder: 'wayline', advanced: true,
       help: 'A local UniFi user; read-only is enough.' },
@@ -68,11 +70,18 @@
     { key: 'tls_server_name', label: 'Name in the certificate', type: 'text', placeholder: 'unifi.local',
       help: 'UniFi consoles name themselves unifi.local.' },
     { key: 'tls_insecure_skip_verify', label: "Don't check the certificate", type: 'bool',
-      help: 'Works with any console, but anything on your network could pose as it and receive the key.' },
+      help: 'Works with any console, but anything on your network could pose as it and receive the key. With a pasted key, give the address as a number (https://192.168.1.1).' },
     { key: 'interval_secs', label: 'Read every (seconds)', type: 'number', placeholder: '300', advanced: true },
     { key: 'offline_days', label: 'Offline devices seen within (days, UniFi)', type: 'number', placeholder: '30', advanced: true,
       help: '0: only the connected clients.' },
   ];
+  // REQ: API-002, T8.2 (ADR-181) — the key files stay the server's: never sent back.
+  const routerFiles = ['api_key_file', 'api_secret_file', 'password_file'];
+  // REQ: API-002, T8.2 (ADR-181) — security F2: a page opened over plain HTTP from another
+  // machine sends what is pasted into it unencrypted; say so (the server can't tell).
+  const plainHttpNotice = plainHttpPage(location)
+    ? 'You are on a plain-HTTP page: a key you paste crosses the network unencrypted. Open this page over https first.'
+    : null;
   const named = (ip: string) => configured.some((c) => c.match.includes(ip));
   // REQ: OBS-025 — what each device looks like, by address.
   let identities = $state<Record<string, S['DeviceIdentity']>>({});
@@ -324,7 +333,7 @@
     </section>
     <ConfigEditor kind="router" path="routers" title="Routers" noun="router" fields={routerFields} role="admin"
       summary={(d) => `${String(d.type ?? '')} · ${String(d.url ?? '')}`}
-      status={routerStatus}
+      status={routerStatus} omit={routerFiles} notice={plainHttpNotice}
       onchanged={load} />
   {/if}
   </TabPanel>
