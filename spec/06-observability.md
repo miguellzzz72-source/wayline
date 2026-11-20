@@ -99,6 +99,7 @@ A custom, append-only columnar segment format optimized for "filter by time, cli
 | `wayline_client_queries_total` | counter | `node, client` **opt-in**, top-N capped (default off; N=100) |
 | `wayline_telemetry_dropped_total`, `wayline_qlog_write_seconds`, `wayline_qlog_bytes` | | `node` |
 | `wayline_cluster_snapshot_lag`, `wayline_cluster_peer_up`, `wayline_cluster_role` | gauge | `node, peer` |
+| `wayline_federated_refused_total` (CLU-004, ADR-174) | counter | `reason` (`waits`, `spent`, `ceiling`, `bytes`) |
 | `wayline_ratelimited_total`, `wayline_dnssec_validation_total{result}` | counter | |
 
 ### Others
