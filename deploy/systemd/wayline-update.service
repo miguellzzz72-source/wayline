@@ -1,16 +1,20 @@
 # Wayline: install a version the cluster asked for (REQ: OPS-014, ADR-182). Started by
 # wayline-update.path; installed by deploy/systemd/install.sh, which writes the node's data
-# directory into it (/var/lib/wayline is the default).
+# directory into it (/var/lib/wayline is the default), its update channel, and where its health
+# check asks (from the node's [api]).
 #
 # It runs as root because it replaces the binary and restarts the service, which the sandboxed
 # wayline service can't (ADR-038, ADR-046). It trusts nothing in the request: it opens it in
 # the request's own folder without following a link or waiting on it, reads it only if it is a
 # small regular file the wayline user wrote, removes it, and acts only on a release or edge
-# build newer than the one installed and on the node's own channel (a stable node takes only a
-# release). It installs only a binary that the release key signed, under the version its signed
-# index names, then restarts the node and waits up to a minute for it to be healthy; if it isn't,
-# it puts the previous binary back and restarts once more. The outcome goes to
-# /var/lib/wayline-update/result.json, which the node reads.
+# build newer than the one installed and on the node's channel (WAYLINE_UPDATE_CHANNEL below: a
+# stable node takes only releases; an edge node edge builds and releases, and stays on edge), and
+# not on a version rolled back or failed here in the last day. It installs only a binary that the
+# release key signed, under the version its signed index names, and only where root alone can
+# write; then it restarts the node and waits up to two minutes for it to be healthy at
+# WAYLINE_UPDATE_HEALTH_URL (empty: the API is off, no check); if it isn't, it puts the previous
+# binary back and restarts once more. The outcome goes to /var/lib/wayline-update/result.json,
+# which the node reads.
 [Unit]
 Description=Wayline: install a version the cluster asked for
 Documentation=https://github.com/miguellzzz72-source/wayline/blob/main/docs/running.md#upgrading-from-the-cluster
@@ -22,8 +26,13 @@ Type=oneshot
 ExecStart=/usr/local/bin/wayline self-update --request /var/lib/wayline/update/request.json --restart
 Environment=WAYLINE_INSTALL=native
 Environment=WAYLINE_LOG=info
-# The downloads (each has its own five-minute limit), the restart, a minute for the new build to
-# be healthy, and one rollback.
+# Written by install.sh: the node's update channel (edge or stable), and where the health check
+# after an install asks (the node's [api] address; empty when the API is off). Never from the
+# request.
+Environment=WAYLINE_UPDATE_CHANNEL=stable
+Environment=WAYLINE_UPDATE_HEALTH_URL=http://127.0.0.1:8053/readyz?startup=1
+# The downloads (eight minutes for them all), the restart and two minutes for the new build to be
+# healthy, and one rollback: under this limit with room to spare (node_update::run_budget_secs).
 TimeoutStartSec=900
 StateDirectory=wayline-update
 StateDirectoryMode=0755
@@ -33,8 +42,10 @@ UMask=0022
 # folder (CAP_DAC_OVERRIDE); writing the binary's own directory and its state needs no capability.
 CapabilityBoundingSet=CAP_DAC_OVERRIDE
 NoNewPrivileges=yes
-# Writes only the binary's directory, the request's folder (to remove the request), and its own
-# state; nothing else of the data directory.
+# The code writes only the binary's directory, the request's folder (to remove the request), and
+# its own state. This sandbox is defence in depth, not the proof of that: the request's folder is
+# in a folder the wayline user owns, which systemd resolves when it builds the namespace. A
+# root-owned request spool is the follow-up (ADR-182).
 ProtectSystem=strict
 ReadWritePaths=/usr/local/bin -/var/lib/wayline/update
 ProtectHome=yes
