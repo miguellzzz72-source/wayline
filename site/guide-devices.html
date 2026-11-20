@@ -154,7 +154,13 @@ match = ["10.0.5.0/24"]       # no groups: its network's group, else "default"</
 <section id="router">
   <h2>Names from your router and mDNS</h2>
   <p>Your router's DHCP hands out addresses; Wayline can read its client list, so devices show up by name without any typing.</p>
-  <p><b>In the UI</b> (admins): Clients → Discovered → <b>Routers</b> → Add router. Pick UniFi or OPNsense, give its address, and paste the API key. Wayline saves it to a new file only it can read, under <code>secrets/</code> in the data folder, and never shows it again; changing the address or TLS settings needs it typed again. Changes apply within seconds, without a restart. Or in the configuration file:</p>
+  <p><b>In the UI</b> (admins): Clients → Discovered → <b>Routers</b> → Add router. Pick UniFi or OPNsense, give its <code>https://</code> address, and paste the API key. Wayline saves it to a new file only it can read, under <code>secrets/</code> in the data folder, and never shows it again; the row says <b>key saved</b>. Changing the address, the type, the site, or the TLS settings needs the key typed again. Changes apply within seconds, without a restart.</p>
+  <ul>
+    <li><b>Only administrators</b> change routers (their own sign-in or an admin API token; agent tokens can't). Others see them without their key files or user names.</li>
+    <li><b>Paste the key, don't name a file.</b> A key kept in a Docker or Kubernetes secret is named in the configuration file instead. A pasted key needs an <code>https://</code> address (or a loopback one).</li>
+    <li><b>The key stays on the node that saved it</b>, and isn't in backups. After a restore on another machine, or a failover to another primary, the router says <b>key missing: enter it again</b> until you paste it on that node. A copy of the whole data folder or a volume snapshot does hold the keys: keep it private, and encrypt the volume.</li>
+  </ul>
+  <p>Or in the configuration file:</p>
 <pre><code>[[router]]
 name = "udm"
 type = "unifi"                         # UniFi OS consoles and the Network application
@@ -172,7 +178,7 @@ api_secret_file = "/etc/wayline/opn-secret"</code></pre>
   <ul>
     <li><b>UniFi</b> gives the connected clients and the offline ones it saw in the last 30 days (<code>offline_days</code>; 0 for connected ones only), at their last address, named by their UniFi alias, else their host name. <b>OPNsense</b> gives its DHCP leases (Dnsmasq, Kea, or ISC).</li>
     <li><b>A self-signed UniFi console:</b> save its certificate as <code>tls_ca</code> (<code>openssl s_client -connect 192.168.1.1:443 &lt;/dev/null | openssl x509 &gt; udm.pem</code>). It names <code>unifi.local</code>, not the address you reach it at, so set <code>tls_server_name</code> to that name. The console is then verified, and only that certificate is trusted.</li>
-    <li>Credentials stay in files (a key pasted in the UI is saved to one). Routers are read every <code>interval_secs</code> (300). Routers in the configuration file are read at startup; ones added or changed in the UI apply within 5 seconds.</li>
+    <li>Credentials stay in files (a key pasted in the UI is saved to one). Routers are read every <code>interval_secs</code> (300). Routers in the configuration file apply at start and on reload (<code>SIGHUP</code>); ones added or changed in the UI apply within 5 seconds.</li>
   </ul>
   <p><b>mDNS:</b> phones, speakers, printers, and NAS boxes announce names like <code>Kitchen-HomePod.local</code>. To use them for devices you haven't named:</p>
 <pre><code>[clients]
@@ -304,7 +310,7 @@ exempt = ["127.0.0.0/8", "::1/128"]</code></pre>
       <tr><td>A device isn't in its VLAN's group</td><td>Check that it reaches Wayline with its own address, and that no <code>[[client]]</code> entry gives it other <code>groups</code> (those win over the network).</td></tr>
       <tr><td>The config is refused: a network in two groups</td><td>A CIDR can belong to one group only. Nested networks are fine.</td></tr>
       <tr><td>You can't edit a device in the UI</td><td>It's defined in a config file; files win. Change it there.</td></tr>
-      <tr><td>Router or mDNS names don't appear</td><td>Restart after changing <code>[[router]]</code> or <code>mdns</code>. mDNS needs host networking. For a self-signed UniFi console, set <code>tls_ca</code> and <code>tls_server_name</code>.</td></tr>
+      <tr><td>Router or mDNS names don't appear</td><td>A router whose row says <b>key missing</b> needs its key pasted again on this node. <code>[[router]]</code> changes in the file apply on reload (<code>SIGHUP</code>); <code>mdns</code> needs a restart and host networking. For a self-signed UniFi console, set <code>tls_ca</code> and <code>tls_server_name</code>.</td></tr>
       <tr><td>A phone shows no maker</td><td>Phones use private Wi-Fi addresses, so the maker is unknown; the domains and name decide the guess.</td></tr>
       <tr><td>Queries through your router are refused</td><td>It's over the rate limit as one address: add it to <code>[ratelimit] exempt</code> or raise <code>queries</code>.</td></tr>
       <tr><td>Rebinding protection blocks a service you use</td><td>Add its domain to the group's <code>rebinding_allow</code>.</td></tr>
