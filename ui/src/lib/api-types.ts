@@ -1957,8 +1957,10 @@ export interface paths {
          * A node's version and update state.
          * @description The version it runs, how it was installed, whether its root update service
          *     (`wayline-update.path`) is enabled, a request it hasn't picked up yet, and the service's
-         *     latest run (`installing`, `updated`, `up_to_date`, `failed`, or `refused`, with the error).
-         *     `id` is `local` (the node answering) or a cluster node's ID, site, or pod name: the read goes
+         *     latest run (`installing`, `updated`, `up_to_date`, `rolled_back`, `failed`, or `refused`, with
+         *     the error): after a restart the new build must come up healthy, or the previous one is put
+         *     back (`rolled_back`). `id` is `local` (the node answering) or a cluster node's ID, site, or pod
+         *     name: the read goes
          *     to that node over the cluster channel.
          */
         get: operations["node_update_status"];
@@ -6789,7 +6791,7 @@ export interface components {
             /** @description When the state was written (RFC 3339). */
             at: string;
             by: string;
-            /** @description What went wrong, for `failed` and `refused`. */
+            /** @description What went wrong, for `failed`, `rolled_back` and `refused`. */
             error?: string | null;
             /**
              * @description The version the node ran when the run started.
@@ -6799,8 +6801,11 @@ export interface components {
             /** @description The request it answers. */
             id: string;
             /**
-             * @description `installing`, `updated` (the service then restarts the node), `up_to_date`, `failed`, or
-             *     `refused` (the request was stale, malformed, or older than the node's version).
+             * @description `installing` (also while the restarted node is checked), `updated` (installed, restarted,
+             *     and healthy), `up_to_date`, `rolled_back` (the new build wasn't healthy after the restart:
+             *     the previous binary is back and running), `failed` (not installed, or rolled back and
+             *     still not healthy), or `refused` (the request was stale, malformed, older than the node's
+             *     version, or on another channel). REQ: OPS-014 (ADR-182).
              * @example updated
              */
             state: string;
