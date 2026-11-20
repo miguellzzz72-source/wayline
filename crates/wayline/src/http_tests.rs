@@ -68,7 +68,6 @@ pub(crate) fn sources_in(dir: &std::path::Path) -> Sources {
         config: ArcSwap::from_pointee(cfg),
         file_config: ArcSwap::from_pointee(wayline_config::Config::default()),
         files_unread: std::sync::atomic::AtomicBool::new(false),
-        secret_mounts: crate::secret_path::mount_roots(),
         config_files: Vec::new(),
         update: Arc::new(std::sync::Mutex::new(crate::updates::initial(false))),
         rollups: None,
