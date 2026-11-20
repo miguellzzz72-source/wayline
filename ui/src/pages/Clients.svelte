@@ -33,29 +33,35 @@
   let found = $state<S['DhcpLease'][]>([]);
   const sourceText: Record<string, string> = { router: 'router', mdns: 'mDNS' };
   // REQ: T8.2, API-002 (ADR-181) — the routers, added and changed here (admins). A key or
-  // password is typed once: the server saves it to a new file under secrets/ in the data
-  // folder and never shows it again. Changing the address, type, or TLS settings needs it
-  // typed again.
-  const slug = (name: string) => name.replace(/[^A-Za-z0-9_-]/g, '_');
-  const defaultFile = (field: string) => (_: Record<string, unknown>, name: string) =>
-    `default: secrets/router-${name ? slug(name) + (slug(name) === name ? '' : '-…') : '<name>'}.${field}.…`;
-  const kept = (fileKey: string, what: string) => (v: Record<string, unknown>) =>
-    v[fileKey] ? `Saved. Type a new ${what} to replace it.` : `Paste the ${what}`;
-  const fileHelp =
-    'In the data folder\u2019s secrets/ (relative paths are in the data folder, /var/lib/wayline by default). Leave it empty for a new file there; or name a new one; or name a file you put in secrets/ yourself and leave the field above empty. A file elsewhere is set in wayline.toml.';
+  // password is pasted, never a file named: the server saves it to a new file under secrets/
+  // in the data folder of the node that took the change, and never shows it again. Changing the
+  // address, type, site or TLS settings needs it pasted again. Each row says whether its keys
+  // are saved on the node that answered, or missing there (after a restore or a failover).
+  type KeyStatus = { credentials?: Record<string, string> | null };
+  const kept = (field: string, what: string) => (_: Record<string, unknown>, __: string, e?: KeyStatus) => {
+    const s = e?.credentials?.[field];
+    if (s === 'saved') return `Saved. Type a new ${what} to replace it.`;
+    if (s === 'missing') return `Key missing on this node: enter the ${what} again`;
+    if (s === 'not_used') return `Not used on this node: enter the ${what} again`;
+    return `Paste the ${what}`;
+  };
+  const routerStatus = (e: KeyStatus) => {
+    const s = Object.values(e.credentials ?? {});
+    if (s.length === 0) return null;
+    if (s.includes('missing')) return { text: 'key missing: enter it again', cls: 'bad' };
+    if (s.includes('not_used')) return { text: 'key not used here: enter it again', cls: 'bad' };
+    return { text: 'key saved', cls: 'ok' };
+  };
   const routerFields: Field[] = [
     { key: 'type', label: 'Type', type: 'select', options: ['unifi', 'opnsense'], initial: 'unifi' },
     { key: 'url', label: 'Address', type: 'text', placeholder: 'https://192.168.1.1',
-      help: 'UniFi OS consoles: https://192.168.1.1. The classic Network application: https://controller:8443. OPNsense: https://opnsense.lan. Changing it (or the type or TLS settings) needs the key typed again.' },
-    { key: 'api_key', label: 'API key', type: 'secret', placeholderFor: kept('api_key_file', 'API key'),
-      help: 'UniFi Network 9+: Settings → Control Plane → Integrations. OPNsense: System → Access → Users → API keys.' },
-    { key: 'api_key_file', label: 'API key file', type: 'text', placeholderFor: defaultFile('api_key'), help: fileHelp },
-    { key: 'api_secret', label: 'API secret (OPNsense)', type: 'secret', placeholderFor: kept('api_secret_file', 'API secret') },
-    { key: 'api_secret_file', label: 'API secret file (OPNsense)', type: 'text', placeholderFor: defaultFile('api_secret') },
+      help: 'UniFi OS consoles: https://192.168.1.1. The classic Network application: https://controller:8443. OPNsense: https://opnsense.lan. A pasted key is sent only over https://. Changing the address (or the type, site or TLS settings) needs the key pasted again.' },
+    { key: 'api_key', label: 'API key', type: 'secret', placeholderFor: kept('api_key', 'API key'),
+      help: 'UniFi Network 9+: Settings → Control Plane → Integrations. OPNsense: System → Access → Users → API keys. It is saved on this node only, and not in backups.' },
+    { key: 'api_secret', label: 'API secret (OPNsense)', type: 'secret', placeholderFor: kept('api_secret', 'API secret') },
     { key: 'username', label: 'Username (UniFi, instead of an API key)', type: 'text', placeholder: 'wayline', advanced: true,
       help: 'A local UniFi user; read-only is enough.' },
-    { key: 'password', label: 'Password (UniFi)', type: 'secret', placeholderFor: kept('password_file', 'password'), advanced: true },
-    { key: 'password_file', label: 'Password file (UniFi)', type: 'text', placeholderFor: defaultFile('password'), advanced: true },
+    { key: 'password', label: 'Password (UniFi)', type: 'secret', placeholderFor: kept('password', 'password'), advanced: true },
     { key: 'site', label: 'Site (UniFi)', type: 'text', placeholder: 'default', advanced: true },
     { key: 'tls_ca', label: 'Console certificate', type: 'text', placeholder: '/etc/wayline/udm.pem',
       help: 'A self-signed console: a file with its certificate, so it is verified.' },
@@ -318,6 +324,7 @@
     </section>
     <ConfigEditor kind="router" path="routers" title="Routers" noun="router" fields={routerFields} role="admin"
       summary={(d) => `${String(d.type ?? '')} · ${String(d.url ?? '')}`}
+      status={routerStatus}
       onchanged={load} />
   {/if}
   </TabPanel>
