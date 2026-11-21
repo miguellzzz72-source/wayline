@@ -16,7 +16,7 @@ use std::net::{IpAddr, Ipv4Addr};
 use criterion::{Criterion, criterion_group, criterion_main};
 use wayline_config::Config;
 use wayline_policy::{
-    ClientTable, GroupOrigin, Neighbors, Pod, Workload, WorkloadTable, Workloads,
+    ClientTable, GroupOrigin, MacTable, Neighbors, Pod, Workload, WorkloadTable, Workloads,
 };
 
 fn table(n: u32) -> WorkloadTable {
@@ -97,10 +97,9 @@ const TV_MAC: [u8; 6] = [0xaa, 0xbb, 0xcc, 0x00, 0x00, 0x01];
 /// A MAC no named device has.
 const OTHER_MAC: [u8; 6] = [0x02, 0xff, 0xff, 0xff, 0xff, 0xff];
 
-/// A neighbor table of `n` entries: `n - 2` made-up devices (`02:00:..` MACs from a counter),
-/// the TV at `192.168.1.20`, and a device no named device has at `192.168.1.21`.
-fn mac_table(n: u32) -> Neighbors {
-    let table = Neighbors::default();
+/// A MAC table's `n` entries: `n - 2` made-up devices (`02:00:..` MACs from a counter), the TV
+/// at `192.168.1.20`, and a device no named device has at `192.168.1.21`.
+fn mac_entries(n: u32) -> Vec<(IpAddr, [u8; 6])> {
     let mut entries: Vec<(IpAddr, [u8; 6])> = (0..n.saturating_sub(2))
         .map(|i| {
             (
@@ -111,16 +110,19 @@ fn mac_table(n: u32) -> Neighbors {
         .collect();
     entries.push((IpAddr::V4(Ipv4Addr::new(192, 168, 1, 20)), TV_MAC));
     entries.push((IpAddr::V4(Ipv4Addr::new(192, 168, 1, 21)), OTHER_MAC));
-    table.replace(entries);
+    entries
+}
+
+/// A neighbor table of `n` entries, all from the kernel (as before ADR-183).
+fn mac_table(n: u32) -> Neighbors {
+    let table = Neighbors::default();
+    table.replace(mac_entries(n));
     table
 }
 
-/// REQ: FLT-006 (ADR-183) — the MAC step of `identify`. Without a device named by its MAC the
-/// table is never read (the gate); with one, a querier whose MAC it holds is found by two hash
-/// lookups, and one whose MAC no device has by the same two (the table's, then the devices').
-fn identify_mac(c: &mut Criterion) {
-    let none = ClientTable::from_config(&Config::default());
-    let named = ClientTable::from_config(
+/// The clients of the MAC benches: one device, named by its MAC.
+fn named_by_mac() -> ClientTable {
+    ClientTable::from_config(
         &wayline_config::Loader::new()
             .toml_str(
                 "bench.toml",
@@ -130,7 +132,15 @@ fn identify_mac(c: &mut Criterion) {
             .load()
             .unwrap()
             .config,
-    );
+    )
+}
+
+/// REQ: FLT-006 (ADR-183) — the MAC step of `identify`. Without a device named by its MAC the
+/// table is never read (the gate); with one, a querier whose MAC it holds is found by two hash
+/// lookups, and one whose MAC no device has by the same two (the table's, then the devices').
+fn identify_mac(c: &mut Criterion) {
+    let none = ClientTable::from_config(&Config::default());
+    let named = named_by_mac();
     let hit = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 20));
     let miss = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 21));
     let workloads = Workloads::none();
@@ -150,5 +160,23 @@ fn identify_mac(c: &mut Criterion) {
     g.finish();
 }
 
-criterion_group!(benches, identify, identify_mac);
+/// REQ: FLT-006 (ADR-183) — head only (the base has no router entries): the same step when the
+/// querier's MAC comes from a router, which is what a Docker node or a pod holds. A hit at 2, 200
+/// and 10,000 entries, next to `flt_006_identify_mac` (the kernel's entries).
+fn identify_router_mac(c: &mut Criterion) {
+    let named = named_by_mac();
+    let hit = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 20));
+    let workloads = Workloads::none();
+    let mut g = c.benchmark_group("flt_006_identify_router_mac");
+    for n in [2_u32, 200, 10_000] {
+        let neighbors = Neighbors::default();
+        neighbors.swap(MacTable::from_sources([], mac_entries(n), [], 0));
+        g.bench_function(format!("{n} entries, router MAC, hit"), |b| {
+            b.iter(|| named.identify(black_box(hit), None, None, &neighbors, workloads));
+        });
+    }
+    g.finish();
+}
+
+criterion_group!(benches, identify, identify_mac, identify_router_mac);
 criterion_main!(benches);
