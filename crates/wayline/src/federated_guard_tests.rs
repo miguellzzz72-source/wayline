@@ -170,10 +170,21 @@ const ALLOWED: &[Allowed] = &[
         file: "wayline/src/federated.rs",
         in_fn: "answer",
         method: "*",
-        count: 32,
+        count: 31,
         why: "`answer` runs a peer's read on this node's own backend (`b` is the local \
               `ApiBackend`): one call for each kind of read. A new kind of read adds a call, and \
-              has to be looked at",
+              has to be looked at. (`Read::Identity` calls `identity_for_peer`, which `Federated` \
+              doesn't override, so it isn't counted: ADR-183)",
+    },
+    Allowed {
+        file: "wayline-api/src/lib.rs",
+        in_fn: "identity_for_peer",
+        method: "identity",
+        count: 1,
+        why: "the trait's default for a peer's identity read (ADR-183): a backend that doesn't \
+              override it answers with its own `identity` minus `recognition`. `Federated` doesn't \
+              override it, and a peer's read is answered by the local backend (`ApiBackend`, which \
+              does), so this call is never the cluster's",
     },
     Allowed {
         file: "wayline/src/health.rs",
