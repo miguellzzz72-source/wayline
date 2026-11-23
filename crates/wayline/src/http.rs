@@ -661,12 +661,7 @@ pub(crate) fn render(src: &Sources) -> String {
             until,
         );
     }
-    w.family(
-        "wayline_neighbors",
-        "gauge",
-        "Entries in the IP-to-MAC neighbor table used to recognize clients. It is read only while a [[client]] matches by MAC address, so 0 is normal without one.",
-    )
-    .sample("wayline_neighbors", &[], src.pipeline.neighbors.len());
+    render_mac_table(&mut w, &src.pipeline.neighbors);
     // REQ: OBS-013 — device anomaly findings (alert rules count their increase).
     if let Some(a) = &src.anomalies {
         let (totals, devices, evicted) = a.counters();
@@ -1122,6 +1117,32 @@ fn render_qlog(w: &mut PromWriter, q: &wayline_store::qlog::Stats) {
         "Query-log segment files on disk.",
     )
     .sample("wayline_qlog_segments", &[], q.segments.load(Relaxed));
+}
+
+/// REQ: FLT-006, OBS-005 (ADR-183) — the MAC table by source: the kernel's neighbor table, and
+/// the bindings the routers report (this node's, other full members'), with the ones withheld.
+/// One table for the whole scrape: the counts are of one table, not of two swapped between them.
+fn render_mac_table(w: &mut PromWriter, neighbors: &wayline_policy::Neighbors) {
+    let macs = neighbors.table();
+    w.family(
+        "wayline_neighbors",
+        "gauge",
+        "Entries from the kernel's neighbor table (ARP/NDP), read every neighbor_refresh_secs while [clients] neighbor_table is on.",
+    )
+    .sample("wayline_neighbors", &[], macs.kernel());
+    w.family(
+        "wayline_router_macs",
+        "gauge",
+        "Address-to-MAC bindings in use that routers report, by whose router (router: this node's, peer: other full cluster members'). They enter the table only while a [[client]] matches by MAC address and [clients] router_macs is on.",
+    )
+    .sample("wayline_router_macs", &[("source", "router")], macs.router())
+    .sample("wayline_router_macs", &[("source", "peer")], macs.peer());
+    w.family(
+        "wayline_router_macs_unsure",
+        "gauge",
+        "Router bindings withheld from identifying a device: this node's own that are not sure, addresses other members withdrew or disagree on, and MACs reported at more than one address.",
+    )
+    .sample("wayline_router_macs_unsure", &[], macs.unsure());
 }
 
 /// REQ: DNS-011 — DNSSEC verdicts on forwarded answers (`spec/06` §5).
