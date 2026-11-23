@@ -1106,9 +1106,9 @@ dependencies = [
 
 [[package]]
 name = "regex-syntax"
-version = "0.8.11"
+version = "0.8.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d6f6ff9a378485b298a5286656da665ba74413d36db0979633275d2e708145d4"
+checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 
 [[package]]
 name = "ring"
@@ -1141,9 +1141,9 @@ checksum = "9278fb35b3e730abe136e9b395b5b81b96d06b9f5478a50f0c8430a2237b22de"
 
 [[package]]
 name = "rusqlite"
-version = "0.42.0"
+version = "0.43.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a4edff0039f148731aee2fd80f76dbfeb12d204ab3d1c544838d34e02151049b"
+checksum = "f172c4812a19b26d1c23cdb0070e69db335503dfa378b910eb857386e5b8beba"
 dependencies = [
  "bitflags 2.13.2",
  "fallible-iterator",
@@ -1432,7 +1432,7 @@ dependencies = [
 
 [[package]]
 name = "wayline-cache"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "parking_lot",
  "wayline-proto",
@@ -1441,7 +1441,7 @@ dependencies = [
 
 [[package]]
 name = "wayline-config"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "jiff",
  "schemars",
@@ -1454,7 +1454,7 @@ dependencies = [
 
 [[package]]
 name = "wayline-filter"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "blake3",
  "bytes",
@@ -1500,7 +1500,7 @@ dependencies = [
 
 [[package]]
 name = "wayline-net"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "bytes",
  "h3",
@@ -1523,7 +1523,7 @@ dependencies = [
 
 [[package]]
 name = "wayline-proto"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "thiserror",
  "xxhash-rust",
@@ -1531,7 +1531,7 @@ dependencies = [
 
 [[package]]
 name = "wayline-store"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "blake3",
  "memchr",
@@ -1546,7 +1546,7 @@ dependencies = [
 
 [[package]]
 name = "wayline-support"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "blake3",
  "miniz_oxide",
@@ -1559,7 +1559,7 @@ dependencies = [
 
 [[package]]
 name = "wayline-telemetry"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "blake3",
  "hdrhistogram",
