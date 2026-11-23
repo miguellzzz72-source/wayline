@@ -958,26 +958,33 @@ fn dns_011_order_cache_hit_stale_and_reload_keep_the_record_order() {
     // Stand-in RRSIG RDATA: the cache doesn't read it.
     let sig = [7u8; 24];
     let mut buf = [0u8; 1500];
-    let mut b = ResponseBuilder::new(&q, &mut buf, rcode::NOERROR).unwrap();
-    b.answer_rdata(Some(&www), rtype::CNAME, 300, cdn.as_wire())
+    let mut builder = ResponseBuilder::new(&q, &mut buf, rcode::NOERROR).unwrap();
+    builder
+        .answer_rdata(Some(&www), rtype::CNAME, 300, cdn.as_wire())
         .unwrap();
-    b.answer_rdata(Some(&www), rtype::RRSIG, 300, &sig).unwrap();
-    b.answer_rdata(Some(&cdn), rtype::A, 60, &[192, 0, 2, 2])
+    builder
+        .answer_rdata(Some(&www), rtype::RRSIG, 300, &sig)
         .unwrap();
-    b.answer_rdata(Some(&cdn), rtype::A, 60, &[192, 0, 2, 1])
+    builder
+        .answer_rdata(Some(&cdn), rtype::A, 60, &[192, 0, 2, 2])
         .unwrap();
-    b.answer_rdata(Some(&cdn), rtype::RRSIG, 60, &sig).unwrap();
-    let len = b.finish(Some(EdnsOut::new(1232))).unwrap();
+    builder
+        .answer_rdata(Some(&cdn), rtype::A, 60, &[192, 0, 2, 1])
+        .unwrap();
+    builder
+        .answer_rdata(Some(&cdn), rtype::RRSIG, 60, &sig)
+        .unwrap();
+    let len = builder.finish(Some(EdnsOut::new(1232))).unwrap();
     let stored = answer_records(&buf[..len]);
     assert_eq!(stored.len(), 5);
     cache.insert(&key(&q), &q, &buf[..len], t0).unwrap();
-    let c = Client::from_query(&q, Some(EdnsOut::new(1232)));
+    let client = Client::from_query(&q, Some(EdnsOut::new(1232)));
     let mut out = [0u8; 1500];
 
     let Lookup::Hit { len, .. } = cache.get(
         &key(&q),
         &q.qname,
-        &c,
+        &client,
         t0 + Duration::from_secs(10),
         &mut out,
     ) else {
@@ -986,13 +993,13 @@ fn dns_011_order_cache_hit_stale_and_reload_keep_the_record_order() {
     assert_eq!(answer_records(&out[..len]), stored, "a hit");
 
     // Past the addresses' 60 s, inside the stale window.
-    let t = t0 + Duration::from_secs(90);
+    let stale_at = t0 + Duration::from_secs(90);
     assert_eq!(
-        cache.get(&key(&q), &q.qname, &c, t, &mut out),
+        cache.get(&key(&q), &q.qname, &client, stale_at, &mut out),
         Lookup::Expired
     );
     let len = cache
-        .get_stale(&key(&q), &q.qname, &c, t, &mut out)
+        .get_stale(&key(&q), &q.qname, &client, stale_at, &mut out)
         .unwrap();
     assert_eq!(answer_records(&out[..len]), stored, "a stale answer");
 
@@ -1000,12 +1007,12 @@ fn dns_011_order_cache_hit_stale_and_reload_keep_the_record_order() {
     assert_eq!(cache.dump(t0, 1, &mut dump).unwrap(), 1);
     let after = Cache::new(policy);
     let hash = |wire: &[u8]| {
-        let mut n = NameBuf::default();
-        wayline_proto::read_name_uncompressed(wire, 0, &mut n).ok()?;
-        Some(n.hash64(SEED))
+        let mut name = NameBuf::default();
+        wayline_proto::read_name_uncompressed(wire, 0, &mut name).ok()?;
+        Some(name.hash64(SEED))
     };
     assert_eq!(after.load(&dump, t0, 1, hash).unwrap(), 1);
-    let Lookup::Hit { len, .. } = after.get(&key(&q), &q.qname, &c, t0, &mut out) else {
+    let Lookup::Hit { len, .. } = after.get(&key(&q), &q.qname, &client, t0, &mut out) else {
         panic!("expected a hit after the reload");
     };
     assert_eq!(answer_records(&out[..len]), stored, "after a reload");
