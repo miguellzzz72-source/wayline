@@ -17,8 +17,8 @@ use std::net::IpAddr;
 use wayline_config::Cidr;
 
 pub use clients::{
-    AnswerFilter, BlockPolicy, Client, ClientTable, Group, IdSource, Identity, Neighbors, Pause,
-    Rewrite, RewriteTarget,
+    AnswerFilter, BlockPolicy, Client, ClientTable, Group, IdSource, Identity, MacEntry, MacFrom,
+    MacTable, Neighbors, Pause, Rewrite, RewriteTarget,
 };
 pub use local::{LoadReport, LocalData, reverse_name};
 pub use quick::{QuickMatch, QuickRule, QuickRules, RuleScope, quick_ref};
