@@ -530,10 +530,10 @@
       "id": "quick-rules",
       "title": "Allow or block a site for one device or group",
       "term": "Quick rules",
-      "summary": "A quick rule allows or blocks a site (and everything under it) for one device, a group, or everyone, for a while or until you remove it. It decides before any list: a device's rule beats its group's, which beats everyone's. It takes effect on the next query. Press Edit on the Quick rules page to change one; it keeps who made it and when.",
+      "summary": "A quick rule allows or blocks a site (and everything under it) for one device, a group, or everyone, for a while or until you remove it. It decides before any list: a device's rule beats its group's, which beats everyone's. It takes effect on the next query. Press Edit on the Quick rules page to change one; it keeps who made it and when. A rule can be for a device you've named, an IP address, a network, or a group. The name the query log shows for an unnamed device (from your router or the device itself) isn't one of those: the form fills in the address instead, unless Wayline recognizes the device there, or the log names a device you named whose own IP, network or MAC address could be this one. A Kubernetes workload starts as a rule for its group only where an operator placed it in one.",
       "when": "Unblock a game's server on one phone for an evening; block a site on the kids' tablets until tomorrow; allow something a list blocks by mistake while you report it.",
       "example": "Allow game.example.com for Mom's phone for 2 hours. Block videos.example.com for the kids group until midnight.",
-      "caution": "DNS sees whole sites, not pages, and an app often uses many sites. A rule follows a device only as well as Wayline recognizes it (give it a fixed address, or turn off its private Wi-Fi address for your network). Devices may keep an old answer for a few minutes, and mobile data, a VPN, or a hard-coded DNS server get around it.",
+      "caution": "DNS sees whole sites, not pages, and an app often uses many sites. A rule for an address stops matching when the address changes: reserve the address in your router, or name the device so you change one place, not every rule. A rule follows a device only as well as Wayline recognizes it (a private Wi-Fi address changes; turn it off for your network). Devices may keep an old answer for a few minutes, and mobile data, a VPN, or a hard-coded DNS server get around it.",
       "docs": "quick-rules"
     },
     {
