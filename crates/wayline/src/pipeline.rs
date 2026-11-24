@@ -247,7 +247,7 @@ pub(crate) struct Who {
 /// Drops a swapped-out value on a background thread after a grace period (T2.7). Readers
 /// hold short-lived guards, so after the pause this is the last reference, and freeing a
 /// large snapshot (tens of MB of FST and index) never lands on a DNS worker mid-query.
-fn retire<T: Send + 'static>(old: T) {
+pub(crate) fn retire<T: Send + 'static>(old: T) {
     let spawned = std::thread::Builder::new()
         .name("wayline-retire".into())
         .spawn(move || {
@@ -578,6 +578,10 @@ pub(crate) struct Pipeline {
     /// REQ: CLU-002 (ADR-125) — the names other nodes' routers and mDNS know (after this
     /// node's own).
     pub(crate) peer_names: arc_swap::ArcSwap<crate::devices::Names>,
+    /// REQ: FLT-006, CLU-002 (ADR-183) — the address-to-MAC bindings the other full members'
+    /// routers report (from answers that carry `vetted`, at most 15 minutes old), and the
+    /// addresses they withhold. Written by the `devices` task, read by the MAC table task.
+    pub(crate) peer_router_macs: arc_swap::ArcSwap<crate::devices::PeerMacs>,
     /// REQ: CLU-013 — while the cluster is pinned, the snapshot the primary serves: no other
     /// snapshot (a list refresh's) may replace it. Never read on the query path.
     pub(crate) filter_pin: ArcSwapOption<std::path::PathBuf>,
@@ -666,6 +670,7 @@ impl Pipeline {
             router_leases: Arc::default(),
             mdns_names: Arc::default(),
             peer_names: arc_swap::ArcSwap::default(),
+            peer_router_macs: arc_swap::ArcSwap::default(),
             filter_pin: ArcSwapOption::empty(),
             flights: Singleflight::new(),
             seed: rand::random(),
@@ -3313,6 +3318,383 @@ groups = ["kids"]
             ask("10.0.0.6:1000", "videos.example"),
             rcode::REFUSED,
             "not in kids"
+        );
+    }
+
+    const TABLET_MAC: [u8; 6] = [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x01];
+    const STRANGER_MAC: [u8; 6] = [0x02, 0, 0, 0, 0, 0x99];
+
+    /// Devices for the MAC tests: `tablet` named by its MAC, in the group `kids`, which blocks the
+    /// list `ads` with NXDOMAIN (the compiled snapshot names its one list "ads"); `guest` named by
+    /// the address 10.0.0.9, in `default`, which has no lists. No upstream: what isn't blocked ends
+    /// in REFUSED. `extra` is more configuration.
+    fn mac_pipeline(extra: &str) -> Arc<Pipeline> {
+        use wayline_filter::matcher::Lookup;
+        let cfg: wayline_config::Config = wayline_config::Loader::new()
+            .toml_str(
+                "t.toml",
+                format!(
+                    r#"
+{extra}
+[[list]]
+name = "ads"
+rules = ["||x^"]
+
+[[group]]
+name = "default"
+lists = []
+
+[[group]]
+name = "kids"
+lists = ["ads"]
+block_mode = "nxdomain"
+
+[[client]]
+name = "tablet"
+match = ["aa:bb:cc:dd:ee:01"]
+groups = ["kids"]
+
+[[client]]
+name = "guest"
+match = ["10.0.0.9"]
+groups = ["default"]
+"#
+                ),
+            )
+            .env(Vec::<(String, String)>::new())
+            .load()
+            .unwrap()
+            .config;
+        let p = Pipeline::new(
+            Settings::default(),
+            Arc::new(Cache::new(CachePolicy::default())),
+            Arc::new(Router::default()),
+            Policy {
+                allowed: Policy::open().allowed,
+                ..Policy::from_config(&cfg, LocalData::default())
+            },
+        );
+        install_filter(&p, "||ads.example.com^\n", Lookup::Indexed);
+        p
+    }
+
+    /// The answer code for `ads.example.com` asked from `peer` (an address without a port).
+    fn ads_from(p: &Arc<Pipeline>, peer: &str) -> u16 {
+        let mut out = [0u8; 4096];
+        let meta = RequestMeta {
+            peer: format!("{peer}:1000").parse().unwrap(),
+            local: None,
+            transport: Transport::Udp,
+            client_id: None,
+        };
+        match Handler(Arc::clone(p)).handle(
+            &query("ads.example.com", rtype::A, true),
+            &meta,
+            &mut out,
+        ) {
+            Response::Ready(len) => summarize(&out[..len]).unwrap().rcode,
+            _ => u16::MAX,
+        }
+    }
+
+    fn router_lease(last: u8, mac: &str, unsure: bool) -> crate::devices::Lease {
+        crate::devices::Lease {
+            mac: mac.into(),
+            ip: std::net::Ipv4Addr::new(10, 0, 0, last),
+            hostname: Some("x".into()),
+            expires: 0,
+            offline: false,
+            unsure,
+            stale: false,
+        }
+    }
+
+    /// Gives the pipeline this node's routers' view and the members' bindings and fills the MAC
+    /// table the way the table task does: the kernel's entries, then the routers', then the members'.
+    fn fill_mac_table(
+        p: &Arc<Pipeline>,
+        kernel: &[(IpAddr, [u8; 6])],
+        own: &[crate::devices::Lease],
+        peers: &[(u8, [u8; 6])],
+    ) {
+        p.router_leases
+            .store(Arc::new(own.iter().map(|l| (l.ip, l.clone())).collect()));
+        p.peer_router_macs.store(Arc::new(crate::devices::PeerMacs {
+            macs: peers
+                .iter()
+                .map(|(last, mac)| (std::net::Ipv4Addr::new(10, 0, 0, *last), *mac))
+                .collect(),
+            ..Default::default()
+        }));
+        drop(crate::server::rebuild_now(
+            p,
+            kernel,
+            &crate::server::MacInputs::load(p),
+        ));
+    }
+
+    // REQ: FLT-006 (ADR-183) — a MAC this node's router reports for an address identifies the
+    // device named by it there: its group and lists apply, at an address nobody named.
+    #[test]
+    fn flt_006_router_lease_mac_identifies_named_device() {
+        let p = mac_pipeline("");
+        assert_eq!(
+            ads_from(&p, "10.0.0.77"),
+            rcode::REFUSED,
+            "an unknown device"
+        );
+        fill_mac_table(
+            &p,
+            &[],
+            &[router_lease(77, "aa:bb:cc:dd:ee:01", false)],
+            &[],
+        );
+        assert_eq!(
+            ads_from(&p, "10.0.0.77"),
+            rcode::NXDOMAIN,
+            "the tablet's lists"
+        );
+        assert_eq!(ads_from(&p, "10.0.0.78"), rcode::REFUSED, "another address");
+    }
+
+    // REQ: FLT-006 (ADR-183) — the kernel's entry for an address wins over a router's: what the
+    // host saw on its own link is what is there now.
+    #[test]
+    fn flt_006_kernel_neighbor_wins_over_router_lease() {
+        let p = mac_pipeline("");
+        let ip = |s: &str| -> IpAddr { s.parse().unwrap() };
+        fill_mac_table(
+            &p,
+            &[
+                (ip("10.0.0.77"), STRANGER_MAC),
+                (ip("10.0.0.78"), TABLET_MAC),
+            ],
+            &[
+                router_lease(77, "aa:bb:cc:dd:ee:01", false),
+                router_lease(78, "02:00:00:00:00:99", false),
+            ],
+            &[],
+        );
+        assert_eq!(
+            ads_from(&p, "10.0.0.77"),
+            rcode::REFUSED,
+            "the kernel saw another device; the router's tablet doesn't count"
+        );
+        assert_eq!(
+            ads_from(&p, "10.0.0.78"),
+            rcode::NXDOMAIN,
+            "the kernel saw the tablet; the router's stranger doesn't count"
+        );
+    }
+
+    // REQ: FLT-006, CLU-010 (ADR-183) — with `[clients] router_macs = false` the routers' MACs
+    // identify nothing, and the device named by the exact address is the device.
+    #[test]
+    fn flt_006_router_macs_off_keeps_ip_identification() {
+        // The tablet's MAC at one address at a time (at two it would be shared and identify none).
+        let at_77 = [router_lease(77, "aa:bb:cc:dd:ee:01", false)];
+        let at_9 = [router_lease(9, "aa:bb:cc:dd:ee:01", false)];
+        let on = mac_pipeline("");
+        fill_mac_table(&on, &[], &at_77, &[]);
+        assert_eq!(ads_from(&on, "10.0.0.77"), rcode::NXDOMAIN);
+        fill_mac_table(&on, &[], &at_9, &[]);
+        assert_eq!(
+            ads_from(&on, "10.0.0.9"),
+            rcode::NXDOMAIN,
+            "the MAC beats the guest named by this address"
+        );
+
+        let off = mac_pipeline("[clients]\nrouter_macs = false\n");
+        fill_mac_table(&off, &[], &at_77, &[]);
+        assert_eq!(off.neighbors.router_len(), 0);
+        assert_eq!(ads_from(&off, "10.0.0.77"), rcode::REFUSED);
+        fill_mac_table(&off, &[], &at_9, &[]);
+        assert_eq!(
+            ads_from(&off, "10.0.0.9"),
+            rcode::REFUSED,
+            "the guest, by its address, in `default`"
+        );
+    }
+
+    // REQ: FLT-006, CLU-002 (ADR-183) — a binding another full member's router reports identifies
+    // the device the same way.
+    #[test]
+    fn flt_006_peer_router_macs_identify() {
+        let p = mac_pipeline("");
+        fill_mac_table(&p, &[], &[], &[(78, TABLET_MAC)]);
+        assert_eq!((p.neighbors.router_len(), p.neighbors.peer_len()), (0, 1));
+        assert_eq!(ads_from(&p, "10.0.0.78"), rcode::NXDOMAIN);
+        assert_eq!(ads_from(&p, "10.0.0.79"), rcode::REFUSED);
+    }
+
+    // REQ: FLT-006 (ADR-183) — an address this node's own view isn't sure of is not filled by a
+    // member's binding: a router here disagreed, or is silent, and the member doesn't see that.
+    #[test]
+    fn flt_006_own_unsure_address_is_not_filled_by_a_peer() {
+        let p = mac_pipeline("");
+        fill_mac_table(
+            &p,
+            &[],
+            &[router_lease(79, "aa:bb:cc:dd:ee:01", true)],
+            &[(79, TABLET_MAC), (80, TABLET_MAC)],
+        );
+        assert_eq!(
+            ads_from(&p, "10.0.0.79"),
+            rcode::REFUSED,
+            "this node isn't sure of .79"
+        );
+        assert_eq!(
+            ads_from(&p, "10.0.0.80"),
+            rcode::REFUSED,
+            "the member puts the same MAC at .79 and .80, and this node's router at .79: a MAC at two addresses, wherever one of them is withheld"
+        );
+        assert_eq!(
+            (
+                p.neighbors.router_len(),
+                p.neighbors.peer_len(),
+                p.neighbors.unsure_len()
+            ),
+            (0, 0, 2),
+            "one tombstone and one shared address"
+        );
+        // With the member's binding for .80 alone, it is the member's.
+        fill_mac_table(
+            &p,
+            &[],
+            &[router_lease(79, "aa:bb:cc:dd:ee:09", true)],
+            &[(79, STRANGER_MAC), (80, TABLET_MAC)],
+        );
+        assert_eq!(ads_from(&p, "10.0.0.79"), rcode::REFUSED);
+        assert_eq!(
+            ads_from(&p, "10.0.0.80"),
+            rcode::NXDOMAIN,
+            "an address this node has no doubt about is the member's"
+        );
+    }
+
+    // REQ: FLT-006 (ADR-183) — where the binding is withheld (unsure), the device named by the exact
+    // address is the device again.
+    #[test]
+    fn flt_006_exact_ip_device_wins_again_when_the_binding_is_unsure() {
+        let p = mac_pipeline("");
+        fill_mac_table(&p, &[], &[router_lease(9, "aa:bb:cc:dd:ee:01", false)], &[]);
+        assert_eq!(ads_from(&p, "10.0.0.9"), rcode::NXDOMAIN, "a sure binding");
+        fill_mac_table(&p, &[], &[router_lease(9, "aa:bb:cc:dd:ee:01", true)], &[]);
+        assert_eq!(
+            ads_from(&p, "10.0.0.9"),
+            rcode::REFUSED,
+            "an unsure one: the guest, by its address, in `default`"
+        );
+    }
+
+    // REQ: FLT-006 (ADR-183) — one MAC at two addresses, across this node's routers and the
+    // members', identifies a device at neither.
+    #[test]
+    fn flt_006_one_mac_at_two_addresses_does_not_identify() {
+        let p = mac_pipeline("");
+        fill_mac_table(
+            &p,
+            &[],
+            &[router_lease(80, "aa:bb:cc:dd:ee:01", false)],
+            &[(81, TABLET_MAC)],
+        );
+        assert_eq!(ads_from(&p, "10.0.0.80"), rcode::REFUSED);
+        assert_eq!(ads_from(&p, "10.0.0.81"), rcode::REFUSED);
+        assert_eq!(
+            (
+                p.neighbors.router_len(),
+                p.neighbors.peer_len(),
+                p.neighbors.unsure_len()
+            ),
+            (0, 0, 2),
+            "both are counted as withheld"
+        );
+        // Alone at one address, it identifies.
+        fill_mac_table(
+            &p,
+            &[],
+            &[router_lease(80, "aa:bb:cc:dd:ee:01", false)],
+            &[],
+        );
+        assert_eq!(ads_from(&p, "10.0.0.80"), rcode::NXDOMAIN);
+    }
+
+    // REQ: FLT-005, FLT-006 (ADR-183) — a quick rule for a device named by its MAC follows the
+    // device when its address changes: the router reports the MAC at another address, and the rule
+    // applies there and no longer at the old one.
+    #[test]
+    fn flt_005_quick_rule_follows_mac_device_across_ip_change() {
+        use wayline_filter::matcher::Lookup;
+        let cfg: wayline_config::Config = wayline_config::Loader::new()
+            .toml_str(
+                "t.toml",
+                r#"
+[[list]]
+name = "ads"
+rules = ["||x^"]
+
+[[group]]
+name = "default"
+lists = ["ads"]
+block_mode = "nxdomain"
+
+[[client]]
+name = "tablet"
+match = ["aa:bb:cc:dd:ee:01"]
+
+[[rule]]
+id = "tablet-ads"
+action = "allow"
+domain = "ads.example.com"
+devices = ["tablet"]
+"#,
+            )
+            .env(Vec::<(String, String)>::new())
+            .load()
+            .unwrap()
+            .config;
+        let p = Pipeline::new(
+            Settings::default(),
+            Arc::new(Cache::new(CachePolicy::default())),
+            Arc::new(Router::default()),
+            Policy {
+                allowed: Policy::open().allowed,
+                ..Policy::from_config(&cfg, LocalData::default())
+            },
+        );
+        install_filter(&p, "||ads.example.com^\n", Lookup::Indexed);
+        assert_eq!(
+            ads_from(&p, "10.0.0.77"),
+            rcode::NXDOMAIN,
+            "blocked for anyone"
+        );
+        fill_mac_table(
+            &p,
+            &[],
+            &[router_lease(77, "aa:bb:cc:dd:ee:01", false)],
+            &[],
+        );
+        assert_eq!(
+            ads_from(&p, "10.0.0.77"),
+            rcode::REFUSED,
+            "the tablet's allow beats the list (no upstream: REFUSED)"
+        );
+        // The router now reports the tablet at .88.
+        fill_mac_table(
+            &p,
+            &[],
+            &[router_lease(88, "aa:bb:cc:dd:ee:01", false)],
+            &[],
+        );
+        assert_eq!(
+            ads_from(&p, "10.0.0.88"),
+            rcode::REFUSED,
+            "the rule followed it"
+        );
+        assert_eq!(
+            ads_from(&p, "10.0.0.77"),
+            rcode::NXDOMAIN,
+            "and its old address is blocked again"
         );
     }
 
