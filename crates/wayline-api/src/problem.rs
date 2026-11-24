@@ -89,6 +89,28 @@ pub enum Code {
     /// REQ: AGT-003 (ADR-181) — the first request with this Idempotency-Key is still running:
     /// retry after `Retry-After` for its answer.
     ChangeInProgress,
+    /// REQ: OPS-014 — this node can't install a version for the cluster: it runs in a
+    /// container or Kubernetes (its image is upgraded by its deployment), or it is a local build.
+    UpdateUnsupported,
+    /// REQ: OPS-014 — the node's root update service (`wayline-update.path`) isn't enabled, so
+    /// nothing would pick a request up.
+    UpdateNotEnabled,
+    /// REQ: OPS-014 — the version asked for is older than the one the node runs (downgrades
+    /// are done by hand, as root).
+    UpdateDowngrade,
+    /// REQ: OPS-014 — not a release (`0.8.0`) or edge build (`0.8.0-edge.393`) version.
+    UpdateInvalid,
+    /// REQ: OPS-014 (ADR-182) — a request never changes a node's channel: a node on the stable
+    /// channel takes only a release (an edge build is installed by hand, with `self-update`).
+    UpdateChannel,
+    /// REQ: OPS-014 (ADR-182) — the node already has a request waiting for its update service,
+    /// or an update running (one at a time per node): retry after `Retry-After`.
+    UpdateInProgress,
+    /// REQ: OPS-014 (ADR-182) — this version's new build was installed on the node less than 24
+    /// hours ago and didn't come up (`rolled_back`, or `failed` after the swap; a failure in the
+    /// downloads doesn't count): it isn't asked for again for a day (install it by hand
+    /// with `self-update --to`, or wait).
+    UpdateFailedRecently,
 }
 
 impl Code {
@@ -130,6 +152,13 @@ impl Code {
             Self::NodeIsPrimary => "https://wayline.dev/problems/node_is_primary",
             Self::NodeIsUp => "https://wayline.dev/problems/node_is_up",
             Self::ChangeInProgress => "https://wayline.dev/problems/change_in_progress",
+            Self::UpdateUnsupported => "https://wayline.dev/problems/update_unsupported",
+            Self::UpdateNotEnabled => "https://wayline.dev/problems/update_not_enabled",
+            Self::UpdateDowngrade => "https://wayline.dev/problems/update_downgrade",
+            Self::UpdateInvalid => "https://wayline.dev/problems/update_invalid",
+            Self::UpdateChannel => "https://wayline.dev/problems/update_channel",
+            Self::UpdateInProgress => "https://wayline.dev/problems/update_in_progress",
+            Self::UpdateFailedRecently => "https://wayline.dev/problems/update_failed_recently",
         }
     }
 
@@ -171,6 +200,13 @@ impl Code {
             Self::NodeIsPrimary => "The node is the primary",
             Self::NodeIsUp => "The node is up",
             Self::ChangeInProgress => "The change is still running",
+            Self::UpdateUnsupported => "The node doesn't update itself",
+            Self::UpdateNotEnabled => "Updates from the cluster are off on the node",
+            Self::UpdateDowngrade => "Older than the node's version",
+            Self::UpdateInvalid => "Invalid version",
+            Self::UpdateChannel => "Not on the node's channel",
+            Self::UpdateInProgress => "An update is already under way on the node",
+            Self::UpdateFailedRecently => "This version didn't come up on the node in the last day",
         }
     }
 
@@ -193,7 +229,13 @@ impl Code {
             | Self::DrillActive
             | Self::NodeIsPrimary
             | Self::NodeIsUp
-            | Self::ChangeInProgress => StatusCode::CONFLICT,
+            | Self::ChangeInProgress
+            | Self::UpdateUnsupported
+            | Self::UpdateNotEnabled
+            | Self::UpdateDowngrade
+            | Self::UpdateChannel
+            | Self::UpdateInProgress
+            | Self::UpdateFailedRecently => StatusCode::CONFLICT,
             Self::RateLimited => StatusCode::TOO_MANY_REQUESTS,
             Self::VersionConflict => StatusCode::PRECONDITION_FAILED,
             Self::InvalidConfig
@@ -204,7 +246,8 @@ impl Code {
             | Self::AnnotationTime
             | Self::HeatmapWindow
             | Self::PrivacyLevel
-            | Self::DrillTargets => StatusCode::UNPROCESSABLE_ENTITY,
+            | Self::DrillTargets
+            | Self::UpdateInvalid => StatusCode::UNPROCESSABLE_ENTITY,
             Self::MethodNotAllowed => StatusCode::METHOD_NOT_ALLOWED,
         }
     }
@@ -244,6 +287,17 @@ pub struct Problem {
     /// Seconds to wait, sent as `Retry-After` (rate limits).
     #[serde(skip)]
     pub retry_after: Option<u64>,
+    /// REQ: FLT-005, AGT-004 (GitHub issue #73) — `hint` with what the node that refused learned
+    /// from its own tables (which address a device name belongs to). `hint` itself is the plain
+    /// text, so a node that doesn't know this field (an older one, in a rolling upgrade) shows the
+    /// plain text and nothing else. Never serialized into the public problem: the node that answers
+    /// the caller puts this in place of `hint` only for a caller who may read every device's queries
+    /// (`simulate_api::sanitize_problem`: not an agent token without `querylog:read`). (Boxed:
+    /// `Problem` is the error of most of the API, and a bigger one makes every `Result` that carries
+    /// it large, which clippy refuses past 128 bytes.)
+    #[serde(skip)]
+    #[allow(clippy::box_collection)] // a `Box<String>` is 8 bytes; a `String` is 24
+    pub fuller_hint: Option<Box<String>>,
 }
 
 impl Problem {
@@ -257,7 +311,16 @@ impl Problem {
             hint: None,
             diff: None,
             retry_after: None,
+            fuller_hint: None,
         }
+    }
+
+    /// Gives the hint a fuller form, for callers who may see what it learned from this node's
+    /// tables (see [`Problem::fuller_hint`]); `hint` is what everyone else gets.
+    #[must_use]
+    pub fn fuller_hint(mut self, fuller: impl Into<String>) -> Self {
+        self.fuller_hint = Some(Box::new(fuller.into()));
+        self
     }
 
     /// Attaches the diff a `cluster_pinned` problem shows.

@@ -1,0 +1,17 @@
+# Wayline: install the versions the cluster asks for (REQ: OPS-014, ADR-182). Installed by
+# deploy/systemd/install.sh, which writes the node's data directory into it (/var/lib/wayline is
+# the default), and off until enabled:
+#   sudo systemctl enable --now wayline-update.path     (or install.sh --cluster-updates)
+# The node writes <data_dir>/update/request.json when an admin (or `wayline ctl upgrade`, or the
+# Helm chart's upgradeHook) asks it for a version; this starts wayline-update.service, which
+# checks the request, verifies the signed build, installs it, restarts the node, and puts the
+# previous binary back if the new one isn't healthy.
+[Unit]
+Description=Wayline update requests from the cluster
+Documentation=https://github.com/miguellzzz72-source/wayline/blob/main/docs/running.md#upgrading-from-the-cluster
+
+[Path]
+PathExists=/var/lib/wayline/update/request.json
+
+[Install]
+WantedBy=paths.target
