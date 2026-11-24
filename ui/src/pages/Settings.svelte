@@ -5,6 +5,9 @@
   import { can, session, refreshSession } from '../lib/session.svelte';
   import { ago, dateTime, duration } from '../lib/format';
   import { poll } from '../lib/poll';
+  // REQ: API-011 — `t` is already taken here (a token, and the rows of both token tables), so the
+  // catalog comes in as `tr`.
+  import { t as tr, tn, type MessageKey } from '../lib/i18n';
   import ErrorNote from '../lib/components/ErrorNote.svelte';
   import HelpButton from '../lib/components/HelpButton.svelte';
   import ConfigEditor, { type Field } from '../lib/components/ConfigEditor.svelte';
@@ -20,54 +23,57 @@
 
   const tabs = $derived<TabItem[]>(
     [
-      { id: 'account', label: 'Account' },
-      { id: 'tokens', label: 'API tokens' },
-      ...(can('admin') ? [{ id: 'users', label: 'Users' }, { id: 'audit', label: 'Audit log' }] : []),
-      { id: 'system', label: 'System' },
+      { id: 'account', label: tr('settings.tab.account') },
+      { id: 'tokens', label: tr('settings.tab.tokens') },
+      ...(can('admin')
+        ? [{ id: 'users', label: tr('settings.tab.users') }, { id: 'audit', label: tr('settings.tab.audit') }]
+        : []),
+      { id: 'system', label: tr('settings.tab.system') },
       // REQ: API-005 (ADR-121) — how queries are handled (cache, rate limit, what's kept out of
       // the log, simulation), apart from the node's own housekeeping.
-      { id: 'queries', label: 'Query handling' },
+      { id: 'queries', label: tr('settings.tab.queries') },
       // REQ: CLU-013 — staged rollouts are an admin's.
-      ...(can('admin') ? [{ id: 'cluster', label: 'Cluster' }] : []),
+      ...(can('admin') ? [{ id: 'cluster', label: tr('settings.tab.cluster') }] : []),
     ],
   );
-  // REQ: DNS-014 (review 01 q1) — the fields of `[ratelimit]`.
-  const rateLimitFields: Field[] = [
-    { key: 'enabled', label: 'Limit queries per client', type: 'bool', initial: true },
-    { key: 'queries', label: 'Queries allowed per window', type: 'number', placeholder: '1000',
-      help: 'Per client; short bursts up to this are fine. A client over it gets the action below until its allowance refills.' },
-    { key: 'window_secs', label: 'Window (seconds)', type: 'number', placeholder: '60' },
-    { key: 'action', label: 'When over the limit', type: 'select', options: ['refused', 'drop'],
-      help: 'refused answers REFUSED; drop answers nothing.' },
-    { key: 'exempt', label: 'Never limited', type: 'lines', placeholder: '127.0.0.0/8\n192.168.1.1/32',
-      help: 'Addresses or networks, one per line (a router that forwards for the whole network, say). Replaces the list from the config file, so keep 127.0.0.0/8 and ::1/128.' },
-    { key: 'ipv4_prefix', label: 'IPv4: count clients per /N', type: 'number', advanced: true, placeholder: '32',
-      help: '32 counts each address on its own.' },
-    { key: 'ipv6_prefix', label: 'IPv6: count clients per /N', type: 'number', advanced: true, placeholder: '64',
-      help: '64 groups a device\'s rotating privacy addresses.' },
-  ];
+  // REQ: DNS-014 (review 01 q1) — the fields of `[ratelimit]`. A getter: the labels follow the
+  // language on screen.
+  const rateLimitFields = $derived.by((): Field[] => [
+    { key: 'enabled', label: tr('settings.queries.ratelimit.enabled'), type: 'bool', initial: true },
+    { key: 'queries', label: tr('settings.queries.ratelimit.queries'), type: 'number', placeholder: '1000',
+      help: tr('settings.queries.ratelimit.queriesHelp') },
+    { key: 'window_secs', label: tr('settings.queries.ratelimit.window'), type: 'number', placeholder: '60' },
+    { key: 'action', label: tr('settings.queries.ratelimit.action'), type: 'select', options: ['refused', 'drop'],
+      help: tr('settings.queries.ratelimit.actionHelp') },
+    { key: 'exempt', label: tr('settings.queries.ratelimit.exempt'), type: 'lines', placeholder: '127.0.0.0/8\n192.168.1.1/32',
+      help: tr('settings.queries.ratelimit.exemptHelp') },
+    { key: 'ipv4_prefix', label: tr('settings.queries.ratelimit.ipv4'), type: 'number', advanced: true, placeholder: '32',
+      help: tr('settings.queries.ratelimit.ipv4Help') },
+    { key: 'ipv6_prefix', label: tr('settings.queries.ratelimit.ipv6'), type: 'number', advanced: true, placeholder: '64',
+      help: tr('settings.queries.ratelimit.ipv6Help') },
+  ]);
   // REQ: OBS-022 (T12.1) — the fields of `[exclusions]`.
-  const exclusionFields: Field[] = [
-    { key: 'enabled', label: 'Leave these out of the log and stats', type: 'bool', initial: true,
-      help: 'Off keeps the lists below but logs everything again.' },
-    { key: 'names', label: 'Names', type: 'lines', placeholder: 'connectivitycheck.gstatic.com\nntp.org',
-      help: 'One per line; each covers its subdomains too. Noise like connectivity checks, time servers, or a monitoring probe.' },
-    { key: 'clients', label: 'Devices', type: 'lines', placeholder: '192.168.1.10\n10.20.0.0/24',
-      help: 'Addresses or networks, one per line (a monitoring host, say).' },
-  ];
+  const exclusionFields = $derived.by((): Field[] => [
+    { key: 'enabled', label: tr('settings.queries.exclusions.enabled'), type: 'bool', initial: true,
+      help: tr('settings.queries.exclusions.enabledHelp') },
+    { key: 'names', label: tr('settings.queries.exclusions.names'), type: 'lines', placeholder: 'connectivitycheck.gstatic.com\nntp.org',
+      help: tr('settings.queries.exclusions.namesHelp') },
+    { key: 'clients', label: tr('settings.queries.exclusions.clients'), type: 'lines', placeholder: '192.168.1.10\n10.20.0.0/24',
+      help: tr('settings.queries.exclusions.clientsHelp') },
+  ]);
   // REQ: OBS-024 (T13.1) — the fields of `[simulate]`.
-  const simulateFields: Field[] = [
-    { key: 'enabled', label: 'Allow change simulations', type: 'bool', initial: true,
-      help: 'The "What would this have done?" button, the simulate parameter of dry runs, and simulate_change for agents.' },
-    { key: 'plans_by_default', label: "Agents' plans simulate by default", type: 'bool', initial: false,
-      help: 'Off: a plan simulates only when the agent asks (simulate: "24h"). On: every plan replays the query log, which costs CPU on each node.' },
-    { key: 'default_window', label: 'Default window', type: 'text', placeholder: '24h',
-      help: 'How far back a simulation replays when no window is given: 30m, 24h, up to 7d.' },
-    { key: 'max_secs', label: 'Time limit per node (seconds)', type: 'number', placeholder: '20', advanced: true,
-      help: '1 to 300. A node that runs out of time answers with what it read so far (partial).' },
-    { key: 'max_rows', label: 'Most logged queries read per node', type: 'number', placeholder: '2000000', advanced: true,
-      help: 'At least 1,000. Newest first.' },
-  ];
+  const simulateFields = $derived.by((): Field[] => [
+    { key: 'enabled', label: tr('settings.queries.simulate.enabled'), type: 'bool', initial: true,
+      help: tr('settings.queries.simulate.enabledHelp') },
+    { key: 'plans_by_default', label: tr('settings.queries.simulate.plans'), type: 'bool', initial: false,
+      help: tr('settings.queries.simulate.plansHelp') },
+    { key: 'default_window', label: tr('settings.queries.simulate.window'), type: 'text', placeholder: '24h',
+      help: tr('settings.queries.simulate.windowHelp') },
+    { key: 'max_secs', label: tr('settings.queries.simulate.maxSecs'), type: 'number', placeholder: '20', advanced: true,
+      help: tr('settings.queries.simulate.maxSecsHelp') },
+    { key: 'max_rows', label: tr('settings.queries.simulate.maxRows'), type: 'number', placeholder: '2000000', advanced: true,
+      help: tr('settings.queries.simulate.maxRowsHelp') },
+  ]);
   // REQ: CLU-013 (T13.2) — `[cluster.rollout]`: a canary picker over the cluster's nodes, sites,
   // and its resolver pods, the bake, and the guard.
   let clusterView = $state<S['ClusterView'] | null>(null);
@@ -77,47 +83,54 @@
     const sites = [...new Set(nodes.filter((n) => !n.witness).map((n) => n.site))].sort();
     const options = [...fixed.map((n) => n.nodeId), ...sites.map((s) => `site:${s}`), 'ephemeral'];
     const optionLabels: Record<string, string> = {
-      ephemeral: 'resolver pods (Kubernetes)',
+      ephemeral: tr('settings.cluster.rollout.ephemeral'),
       ...Object.fromEntries(fixed.map((n) => [n.nodeId, `${n.site} (${n.nodeId.slice(0, 8)})`])),
-      ...Object.fromEntries(sites.map((s) => [`site:${s}`, `every node at site ${s}`])),
+      ...Object.fromEntries(sites.map((s) => [`site:${s}`, tr('settings.cluster.rollout.site', { site: s })])),
     };
     return [
-      { key: 'canaries', label: 'Canary nodes', type: 'multi', options, optionLabels,
-        help: 'They (and the primary) get each change first. None: changes reach every node at once.' },
-      { key: 'bake_secs', label: 'Bake time (seconds)', type: 'number', placeholder: '300',
-        help: 'How long a change runs on the canaries before everyone gets it. At least 5.' },
-      { key: 'servfail_pct', label: 'Fail above this SERVFAIL share (%)', type: 'number', placeholder: '5',
-        help: "Or 2 points over the canaries' share before the change, whichever is higher; judged from 50 answers." },
-      { key: 'require_traffic', label: 'Wait for 50 answers before judging', type: 'bool', advanced: true,
-        help: 'Off: a quiet bake passes. On: keep baking until the canaries answered 50 queries (or the longest bake), then judge.' },
-      { key: 'max_bake_secs', label: 'Longest bake (seconds)', type: 'number', placeholder: '3600', advanced: true },
-      { key: 'fail_on_disconnect', label: 'Fail when a canary disconnects for a minute', type: 'bool', advanced: true, initial: true,
-        help: 'It might have crashed on the change. A pod rescheduled mid-bake fails the rollout too; unpin to try again.' },
-      { key: 'history', label: 'Versions kept for pinning', type: 'number', placeholder: '20', advanced: true },
+      { key: 'canaries', label: tr('settings.cluster.rollout.canaries'), type: 'multi', options, optionLabels,
+        help: tr('settings.cluster.rollout.canariesHelp') },
+      { key: 'bake_secs', label: tr('settings.cluster.rollout.bakeTime'), type: 'number', placeholder: '300',
+        help: tr('settings.cluster.rollout.bakeTimeHelp') },
+      { key: 'servfail_pct', label: tr('settings.cluster.rollout.servfail'), type: 'number', placeholder: '5',
+        help: tr('settings.cluster.rollout.servfailHelp') },
+      { key: 'require_traffic', label: tr('settings.cluster.rollout.requireTraffic'), type: 'bool', advanced: true,
+        help: tr('settings.cluster.rollout.requireTrafficHelp') },
+      { key: 'max_bake_secs', label: tr('settings.cluster.rollout.maxBake'), type: 'number', placeholder: '3600', advanced: true },
+      { key: 'fail_on_disconnect', label: tr('settings.cluster.rollout.failOnDisconnect'), type: 'bool', advanced: true, initial: true,
+        help: tr('settings.cluster.rollout.failOnDisconnectHelp') },
+      { key: 'history', label: tr('settings.cluster.rollout.history'), type: 'number', placeholder: '20', advanced: true },
     ];
   });
   const rolloutNote = (v: Record<string, unknown>) => {
     const c = (v.canaries as string[] | undefined) ?? [];
-    if (!c.length) return 'No canaries: a change reaches every node at once.';
+    if (!c.length) return tr('settings.cluster.rollout.noteNone');
     const named = c.map((x) => rolloutFields[0].optionLabels?.[x] ?? x).join(', ');
     const secs = Number(v.bake_secs ?? 300);
-    return `Changes reach ${named} (and the primary) first, and the rest after ${secs >= 120 ? `${Math.round(secs / 60)} minutes` : `${secs} s`} if nothing fails.`;
+    const time = secs >= 120 ? tn('settings.cluster.rollout.minutes', Math.round(secs / 60)) : tr('settings.cluster.rollout.seconds', { n: secs });
+    return tr('settings.cluster.rollout.noteBody', { names: named, time });
   };
   const tab = $derived(activeTab(tabs));
+  // A role in the reader's language; a value this build doesn't know stays as the server sent it.
+  const roleName = (role: string) =>
+    role === 'admin' || role === 'operator' || role === 'viewer' ? tr(`common.role.${role}` as MessageKey) : role;
+  // A node's part in a cluster: the same words the sidebar uses.
+  const nodeRole = (role: string) => (role === 'primary' ? tr('nav.primary') : role === 'replica' ? tr('nav.replica') : role);
 
   // ---- account
   let current = $state('');
   let next = $state('');
-  let pwMsg = $state('');
+  // A flag, not a sentence: the notice is translated when it is drawn, so it follows the language.
+  let pwChanged = $state(false);
   let pwError = $state<unknown>(null);
   async function changePassword(e: SubmitEvent) {
     e.preventDefault();
     pwError = null;
-    pwMsg = '';
+    pwChanged = false;
     try {
       await api.changePassword({ currentPassword: current, newPassword: next });
       current = next = '';
-      pwMsg = 'Password changed. Your other sessions were signed out.';
+      pwChanged = true;
     } catch (err) {
       pwError = err;
     }
@@ -166,18 +179,19 @@
   let tokenName = $state('');
   let tokenScope = $state<S['Scope']>('read');
   let tokenDays = $state('');
-  // REQ: AGT-004 — agent tokens: scopes instead of a role, optional group, rate limit.
   let tokenKind = $state<'user' | 'agent'>('user');
-  const agentScopes: [string, string][] = [
-    ['analytics:read', 'Statistics, top lists, anomalies, explain'],
-    ['querylog:read', 'The query log (who asked for what)'],
-    ['config:read', 'Lists, groups, devices, names, upstreams'],
-    ['config:write:clients', 'Name and regroup devices'],
-    ['config:write:records', 'Change names on my network'],
-    ['config:write:forwards', 'Send domains to other servers'],
-    ['cluster:admin', 'Promote a node; staged rollouts and pins'],
-    ['cluster:upgrade', 'Install newer Wayline versions on nodes'],
-  ];
+  // REQ: AGT-004 — agent tokens: scopes instead of a role, optional group, rate limit. The
+  // identifier in each pair is what the API is sent; only the sentence beside it is translated.
+  const agentScopes = $derived.by((): [string, string][] => [
+    ['analytics:read', tr('settings.tokens.scope.analytics')],
+    ['querylog:read', tr('settings.tokens.scope.querylog')],
+    ['config:read', tr('settings.tokens.scope.configRead')],
+    ['config:write:clients', tr('settings.tokens.scope.clients')],
+    ['config:write:records', tr('settings.tokens.scope.records')],
+    ['config:write:forwards', tr('settings.tokens.scope.forwards')],
+    ['cluster:admin', tr('settings.tokens.scope.clusterAdmin')],
+    ['cluster:upgrade', tr('settings.tokens.scope.upgrade')],
+  ]);
   let tokenScopes = $state<string[]>(['analytics:read', 'config:read']);
   let tokenGroup = $state('');
   let newToken = $state('');
@@ -403,10 +417,10 @@
     p.certDaysLeft == null
       ? (p.certError ?? '')
       : p.certSelfSigned && p.certDaysLeft > 36_500
-        ? 'self-signed certificate (doesn\'t expire)'
+        ? tr('settings.probes.certSelfSigned')
         : p.certDaysLeft < 0
-          ? `certificate expired ${-p.certDaysLeft} day(s) ago`
-          : `certificate expires in ${p.certDaysLeft} day(s)`;
+          ? tr('settings.probes.certExpired', { n: -p.certDaysLeft })
+          : tr('settings.probes.certExpires', { n: p.certDaysLeft });
 
   // REQ: OPS-004 — check the release index now instead of at the daily check.
   let checking = $state(false);
@@ -426,88 +440,87 @@
 </script>
 
 <div class="page">
-  <h1>Settings</h1>
-  <Tabs {tabs} active={tab} label="Settings" />
+  <h1>{tr('settings.title')}</h1>
+  <Tabs {tabs} active={tab} label={tr('settings.title')} />
 
   <TabPanel active={tab}>
   {#if tab === 'account' && session.user}
     <div class="grid-2">
       <section class="card">
-        <h2>Account<HelpButton id="account" /></h2>
-        <p><strong>{session.user.username}</strong> · <span class="badge">{session.user.role}</span></p>
+        <h2>{tr('settings.account.title')}<HelpButton id="account" /></h2>
+        <p><strong>{session.user.username}</strong> · <span class="badge">{roleName(session.user.role)}</span></p>
         <form class="stack" onsubmit={changePassword}>
-          <h3>Change password</h3>
-          <label class="field">Current password
+          <h3>{tr('settings.account.changePassword')}</h3>
+          <label class="field">{tr('settings.account.currentPassword')}
             <input type="password" autocomplete="current-password" required bind:value={current} />
           </label>
-          <label class="field">New password (at least 10 characters)
+          <label class="field">{tr('settings.account.newPassword')}
             <input type="password" autocomplete="new-password" minlength="10" required bind:value={next} />
           </label>
           <ErrorNote error={pwError} />
-          {#if pwMsg}<div class="notice ok">{pwMsg}</div>{/if}
-          <div><button class="primary" type="submit">Change password</button></div>
+          {#if pwChanged}<div class="notice ok">{tr('settings.account.passwordChanged')}</div>{/if}
+          <div><button class="primary" type="submit">{tr('settings.account.changePassword')}</button></div>
         </form>
       </section>
 
       <section class="card stack-card">
-        <h2>Two-factor sign-in<HelpButton id="two-factor" /></h2>
+        <h2>{tr('settings.twoFactor.title')}<HelpButton id="two-factor" /></h2>
         <ErrorNote error={totpError} />
         {#if recovery.length}
           <div class="notice warn">
-            <strong>Save these recovery codes now.</strong> Each works once if you lose your phone; they won't be shown again.
+            <strong>{tr('settings.twoFactor.saveCodes')}</strong> {tr('settings.twoFactor.saveCodesNote')}
             <ul class="codes mono">{#each recovery as c (c)}<li>{c}</li>{/each}</ul>
           </div>
         {/if}
         {#if session.user.totpEnabled}
-          <p><span class="badge ok">on</span> {session.user.recoveryCodesLeft} recovery codes left.</p>
+          <p><span class="badge ok">{tr('settings.value.on')}</span> {tr('settings.twoFactor.codesLeft', { n: session.user.recoveryCodesLeft })}</p>
           <form class="stack" onsubmit={disableTotp}>
-            <label class="field">Password, to turn it off
+            <label class="field">{tr('settings.twoFactor.offPassword')}
               <input type="password" autocomplete="current-password" required bind:value={totpPassword} />
             </label>
-            <div><button class="danger" type="submit">Turn off two-factor</button></div>
+            <div><button class="danger" type="submit">{tr('settings.twoFactor.turnOff')}</button></div>
           </form>
         {:else if totp}
           <ol class="steps">
-            <li>Add this account to an authenticator app: on a phone, <a href={totp.otpauthUrl}>open it in the app</a>, or enter the key by hand:
+            <li>{tr('settings.twoFactor.stepOneLead')} <a href={totp.otpauthUrl}>{tr('settings.twoFactor.stepOneLink')}</a>{tr('settings.twoFactor.stepOneTail')}
               <div class="mono key">{totp.secretBase32.replace(/(.{4})/g, '$1 ').trim()}</div>
             </li>
-            <li>Enter the 6-digit code it shows.</li>
+            <li>{tr('settings.twoFactor.stepTwo')}</li>
           </ol>
           <!-- REQ: API-003 (issue #64) — in a quoted attribute Svelte reads `{6}` as an expression, so the pattern is one. -->
           <form class="row" onsubmit={enableTotp}>
-            <input aria-label="6-digit code" title="6 digits" inputmode="numeric" autocomplete="one-time-code" maxlength="6" pattern={'[0-9]{6}'} required placeholder="123456" bind:value={totpCode} />
-            <button class="primary" type="submit">Turn on</button>
-            <button type="button" onclick={() => (totp = null)}>Cancel</button>
+            <input aria-label={tr('settings.twoFactor.codeLabel')} title={tr('settings.twoFactor.codeTitle')} inputmode="numeric" autocomplete="one-time-code" maxlength="6" pattern={'[0-9]{6}'} required placeholder="123456" bind:value={totpCode} />
+            <button class="primary" type="submit">{tr('settings.twoFactor.turnOn')}</button>
+            <button type="button" onclick={() => (totp = null)}>{tr('common.cancel')}</button>
           </form>
         {:else}
-          <p class="muted">Ask for a code from an authenticator app when signing in, on top of the password.</p>
-          <div><button onclick={startTotp}>Set up two-factor sign-in</button></div>
+          <p class="muted">{tr('settings.twoFactor.about')}</p>
+          <div><button onclick={startTotp}>{tr('settings.twoFactor.setup')}</button></div>
         {/if}
       </section>
 
       <!-- REQ: OBS-039 (ADR-167) — how this browser draws the mark left of a domain name. -->
       <section class="card stack-card" data-testid="icons-card">
-        <h2>Domain icons<HelpButton id="domain-icons" /></h2>
+        <h2>{tr('settings.icons.title')}<HelpButton id="domain-icons" /></h2>
         <p class="muted">
-          The small mark left of a domain name in the dashboard's lists and the query log. It's drawn from what Wayline already
-          knows, so nothing about your queries is sent to anyone. Remembered for you in this browser.
+          {tr('settings.icons.about')}
         </p>
         <div class="icon-row">
-          <span class="icon-lbl" id="icons-style-lbl">Style</span>
+          <span class="icon-lbl" id="icons-style-lbl">{tr('settings.icons.style')}</span>
           <span class="seg small" role="group" aria-labelledby="icons-style-lbl">
-            <button aria-pressed={iconPrefs.style === 'brand'} onclick={() => setIconPrefs({ style: 'brand' })}>Brand and monogram</button>
-            <button aria-pressed={iconPrefs.style === 'mono'} onclick={() => setIconPrefs({ style: 'mono' })}>Monogram only</button>
-            <button aria-pressed={iconPrefs.style === 'off'} onclick={() => setIconPrefs({ style: 'off' })}>Off</button>
+            <button aria-pressed={iconPrefs.style === 'brand'} onclick={() => setIconPrefs({ style: 'brand' })}>{tr('settings.icons.brand')}</button>
+            <button aria-pressed={iconPrefs.style === 'mono'} onclick={() => setIconPrefs({ style: 'mono' })}>{tr('settings.icons.mono')}</button>
+            <button aria-pressed={iconPrefs.style === 'off'} onclick={() => setIconPrefs({ style: 'off' })}>{tr('settings.icons.off')}</button>
           </span>
         </div>
         <div class="icon-row">
-          <span class="icon-lbl" id="icons-size-lbl">Size</span>
+          <span class="icon-lbl" id="icons-size-lbl">{tr('settings.icons.size')}</span>
           <span class="seg small" role="group" aria-labelledby="icons-size-lbl">
-            <button aria-pressed={iconPrefs.size === 'default'} disabled={iconPrefs.style === 'off'} onclick={() => setIconPrefs({ size: 'default' })}>Default</button>
-            <button aria-pressed={iconPrefs.size === 'small'} disabled={iconPrefs.style === 'off'} onclick={() => setIconPrefs({ size: 'small' })}>Small</button>
+            <button aria-pressed={iconPrefs.size === 'default'} disabled={iconPrefs.style === 'off'} onclick={() => setIconPrefs({ size: 'default' })}>{tr('settings.icons.default')}</button>
+            <button aria-pressed={iconPrefs.size === 'small'} disabled={iconPrefs.style === 'off'} onclick={() => setIconPrefs({ size: 'small' })}>{tr('settings.icons.small')}</button>
           </span>
         </div>
-        <ul class="icon-preview" aria-label="Preview">
+        <ul class="icon-preview" aria-label={tr('settings.icons.preview')}>
           {#each ICON_PREVIEW as n (n)}
             <li><DomainIcon name={n} /><span class="mono small">{n}</span></li>
           {/each}
@@ -516,61 +529,60 @@
     </div>
   {:else if tab === 'tokens'}
     <section class="card">
-      <h2>API tokens<HelpButton id="api-tokens" /></h2>
+      <h2>{tr('settings.tokens.title')}<HelpButton id="api-tokens" /></h2>
       <p class="muted">
-        For scripts, dashboards, and AI agents: send <code>Authorization: Bearer &lt;token&gt;</code>.
-        A token never has more rights than you.
+        {tr('settings.tokens.aboutLead')} <code>Authorization: Bearer &lt;token&gt;</code>{tr('settings.tokens.aboutTail')}
       </p>
       <form class="row" onsubmit={createToken}>
-        <input aria-label="Token name" required placeholder="name, e.g. grafana" bind:value={tokenName} />
-        <select aria-label="Kind" bind:value={tokenKind}>
-          <option value="user">for my scripts</option>
-          <option value="agent">for an AI agent</option>
+        <input aria-label={tr('settings.tokens.nameLabel')} required placeholder={tr('settings.tokens.namePlaceholder')} bind:value={tokenName} />
+        <select aria-label={tr('settings.tokens.kindLabel')} bind:value={tokenKind}>
+          <option value="user">{tr('settings.tokens.kindUser')}</option>
+          <option value="agent">{tr('settings.tokens.kindAgent')}</option>
         </select>
         {#if tokenKind === 'user'}
-          <select aria-label="Scope" bind:value={tokenScope}>
-            <option value="read">read (viewer)</option>
-            <option value="write">write (operator)</option>
-            <option value="admin">admin</option>
+          <select aria-label={tr('settings.tokens.scopeLabel')} bind:value={tokenScope}>
+            <option value="read">{tr('settings.tokens.scopeRead')}</option>
+            <option value="write">{tr('settings.tokens.scopeWrite')}</option>
+            <option value="admin">{tr('settings.tokens.scopeAdmin')}</option>
           </select>
         {/if}
-        <select aria-label="Expires" bind:value={tokenDays}>
-          <option value="">never expires</option>
-          <option value="7">7 days</option>
-          <option value="30">30 days</option>
-          <option value="90">90 days</option>
-          <option value="365">1 year</option>
+        <select aria-label={tr('settings.tokens.expiresLabel')} bind:value={tokenDays}>
+          <option value="">{tr('settings.tokens.expiresNever')}</option>
+          <option value="7">{tr('settings.tokens.expires7')}</option>
+          <option value="30">{tr('settings.tokens.expires30')}</option>
+          <option value="90">{tr('settings.tokens.expires90')}</option>
+          <option value="365">{tr('settings.tokens.expiresYear')}</option>
         </select>
         <HelpButton id="token-scope" />
-        <button class="primary" type="submit">Create token</button>
+        <button class="primary" type="submit">{tr('settings.tokens.create')}</button>
       </form>
       {#if tokenKind === 'agent'}
         <fieldset class="agent-scopes">
-          <legend>What the agent may do<HelpButton id="agent-tokens" /></legend>
+          <legend>{tr('settings.tokens.agentLegend')}<HelpButton id="agent-tokens" /></legend>
           {#each agentScopes as [id, label] (id)}
             <label><input type="checkbox" value={id} bind:group={tokenScopes} /> {label} <code class="small">{id}</code></label>
           {/each}
-          <label>Only this group's devices and queries (optional):
-            <input aria-label="Group" placeholder="e.g. kids" bind:value={tokenGroup} /></label>
+          <label>{tr('settings.tokens.groupOnly')}
+            <input aria-label={tr('settings.tokens.groupLabel')} placeholder={tr('settings.tokens.groupPlaceholder')} bind:value={tokenGroup} /></label>
           <p class="muted small">
-            Agents must give a reason for every change, are limited to 120 requests a minute, show as
-            <code>agent:&lt;name&gt;</code> in the audit log, and stop at once with <code>[agents] enabled = false</code>.
+            {tr('settings.tokens.agentNoteLead')}
+            <code>agent:&lt;name&gt;</code> {tr('settings.tokens.agentNoteMid')} <code>[agents] enabled = false</code>{tr('settings.tokens.agentNoteTail')}
           </p>
         </fieldset>
       {/if}
       <ErrorNote error={tokenError} />
       {#if newToken}
         <div class="notice ok new-token">
-          <strong>Copy the token now; it won't be shown again.</strong>
-          <div class="row"><code class="token">{newToken}</code><button onclick={() => copy(newToken)}>Copy</button><button class="link" onclick={() => (newToken = '')}>Done</button></div>
+          <strong>{tr('settings.tokens.copyNow')}</strong>
+          <div class="row"><code class="token">{newToken}</code><button onclick={() => copy(newToken)}>{tr('common.copy')}</button><button class="link" onclick={() => (newToken = '')}>{tr('settings.tokens.done')}</button></div>
         </div>
       {/if}
       {#if tokens.length === 0}
-        <p class="empty">No tokens yet.</p>
+        <p class="empty">{tr('settings.tokens.empty')}</p>
       {:else}
         <div class="table-wrap">
           <table>
-            <thead><tr><th>Name</th><th>Scope</th><th>Created</th><th>Last used</th><th>Expires</th><th></th></tr></thead>
+            <thead><tr><th>{tr('settings.tokens.colName')}</th><th>{tr('settings.tokens.colScope')}</th><th>{tr('settings.tokens.colCreated')}</th><th>{tr('settings.tokens.colLastUsed')}</th><th>{tr('settings.tokens.colExpires')}</th><th></th></tr></thead>
             <tbody>
               {#each tokens as t (t.id)}
                 <tr>
@@ -578,15 +590,15 @@
                   <td>
                     {#if t.kind === 'agent'}
                       <span class="badge">agent</span>
-                      <div class="muted small">{(t.scopes ?? []).join(', ')}{t.group ? ` · group ${t.group}` : ''}</div>
+                      <div class="muted small">{(t.scopes ?? []).join(', ')}{t.group ? tr('settings.tokens.groupSuffix', { group: t.group }) : ''}</div>
                     {:else}
                       <span class="badge">{t.scope}</span>
                     {/if}
                   </td>
                   <td class="small">{ago(t.createdUnixSeconds)}</td>
                   <td class="small">{ago(t.lastUsedUnixSeconds)}</td>
-                  <td class="small">{t.expiresUnixSeconds ? dateTime(t.expiresUnixSeconds) : 'never'}</td>
-                  <td class="num"><button class="danger" onclick={() => revoke(t.id)}>Revoke</button></td>
+                  <td class="small">{t.expiresUnixSeconds ? dateTime(t.expiresUnixSeconds) : tr('common.never')}</td>
+                  <td class="num"><button class="danger" onclick={() => revoke(t.id)}>{tr('settings.tokens.revoke')}</button></td>
                 </tr>
               {/each}
             </tbody>
@@ -598,58 +610,58 @@
     <!-- REQ: API-004 (ADR-175) — where password sign-in is allowed, when `disable_local_login` limits it. -->
     {#if passwordLogin?.restricted}
       <section class="card" data-testid="password-sign-in">
-        <h2>Password sign-in</h2>
+        <h2>{tr('settings.users.passwordSignIn')}</h2>
         {#if passwordLogin.networks.length}
-          <p>Password sign-in is limited to admins on these networks:</p>
+          <p>{tr('settings.users.limitedTo')}</p>
           <ul class="nets mono">
             <!-- Not keyed on `n`: allowed_admin_networks may repeat an entry, and Svelte throws on a duplicate key. -->
             {#each passwordLogin.networks as n}<li>{n}</li>{/each}
           </ul>
           {#if passwordLogin.coversWholeNetworks}
-            <p class="small"><span class="badge warn">Includes whole networks</span> Anyone on these networks is still shown the sign-in form, not just the machines you name. To limit it to the machines you manage from, list each as a single address, such as <code>192.168.1.10/32</code>.</p>
+            <p class="small"><span class="badge warn">{tr('settings.users.wholeNetworks')}</span> {tr('settings.users.wholeNetworksLead')} <code>192.168.1.10/32</code>{tr('settings.users.wholeNetworksTail')}</p>
           {:else}
-            <p class="muted small">Only the machines listed are shown the sign-in form.</p>
+            <p class="muted small">{tr('settings.users.onlyListed')}</p>
             {#if passwordLogin.includesLoopback && !passwordLogin.loopbackIsTrustedProxy}
-              <p class="muted small">If a reverse proxy on this machine serves this page, add <code>127.0.0.1/32</code> to <code>trusted_proxies</code> under <code>[api]</code>. Until then everyone it serves looks like this machine and can use a password.</p>
+              <p class="muted small">{tr('settings.users.loopbackLead')} <code>127.0.0.1/32</code> {tr('settings.users.loopbackMid')} <code>trusted_proxies</code> {tr('settings.users.loopbackMid2')} <code>[api]</code>{tr('settings.users.loopbackTail')}</p>
             {/if}
           {/if}
         {:else}
-          <p>Password sign-in is limited to admins on no network, so if your sign-in provider is down, nobody can sign in with a password.</p>
+          <p>{tr('settings.users.noNetworks')}</p>
         {/if}
-        <p class="muted small">Change it with <code>allowed_admin_networks</code> under <code>[auth.oidc]</code> in the configuration file, then restart. See <a href="https://github.com/miguellzzz72-source/wayline/blob/main/docs/running.md#users-and-sign-in" target="_blank" rel="noreferrer">Users and sign-in</a> in the guide.</p>
+        <p class="muted small">{tr('settings.users.changeLead')} <code>allowed_admin_networks</code> {tr('settings.users.changeMid')} <code>[auth.oidc]</code>{tr('settings.users.changeMid2')} <a href="https://github.com/miguellzzz72-source/wayline/blob/main/docs/running.md#users-and-sign-in" target="_blank" rel="noreferrer">{tr('settings.users.changeLink')}</a> {tr('settings.users.changeTail')}</p>
       </section>
     {/if}
     <section class="card">
-      <h2>Users<HelpButton id="users" /></h2>
+      <h2>{tr('settings.users.title')}<HelpButton id="users" /></h2>
       <ErrorNote error={userError} />
       <div class="table-wrap">
         <table>
-          <thead><tr><th>User</th><th>Role</th><th>Two-factor</th><th>HTTP Basic</th><th>Status</th><th></th></tr></thead>
+          <thead><tr><th>{tr('settings.users.colUser')}</th><th>{tr('settings.users.colRole')}</th><th>{tr('settings.users.colTwoFactor')}</th><th>{tr('settings.users.colBasic')}</th><th>{tr('settings.users.colStatus')}</th><th></th></tr></thead>
           <tbody>
             {#each users as u (u.id)}
               <tr>
                 <td>
-                  <strong>{u.username}</strong>{#if u.id === session.user?.id} <span class="muted small">(you)</span>{/if}
-                  {#if u.oidcProvider}<div class="muted small">signs in with {u.oidcProvider}</div>{/if}
+                  <strong>{u.username}</strong>{#if u.id === session.user?.id} <span class="muted small">{tr('settings.users.you')}</span>{/if}
+                  {#if u.oidcProvider}<div class="muted small">{tr('settings.users.signsInWith', { provider: u.oidcProvider })}</div>{/if}
                 </td>
                 <td>
-                  <select aria-label={`Role of ${u.username}`} value={u.role} onchange={(e) => patchUser(u, { role: e.currentTarget.value as S['Role'] })}>
-                    <option value="viewer">viewer</option>
-                    <option value="operator">operator</option>
-                    <option value="admin">admin</option>
+                  <select aria-label={tr('settings.users.roleOf', { name: u.username })} value={u.role} onchange={(e) => patchUser(u, { role: e.currentTarget.value as S['Role'] })}>
+                    <option value="viewer">{tr('common.role.viewer')}</option>
+                    <option value="operator">{tr('common.role.operator')}</option>
+                    <option value="admin">{tr('common.role.admin')}</option>
                   </select>
                 </td>
                 <td>
-                  {#if u.totpEnabled}<span class="badge ok">on</span> <button class="link small" onclick={() => patchUser(u, { resetTotp: true })}>Reset</button>{:else}<span class="muted">off</span>{/if}
+                  {#if u.totpEnabled}<span class="badge ok">{tr('settings.value.on')}</span> <button class="link small" onclick={() => patchUser(u, { resetTotp: true })}>{tr('settings.users.reset')}</button>{:else}<span class="muted">{tr('settings.value.off')}</span>{/if}
                 </td>
-                <td><input type="checkbox" role="switch" aria-label={`HTTP Basic for ${u.username}`} checked={u.allowBasicApi} onchange={(e) => patchUser(u, { allowBasicApi: e.currentTarget.checked })} /></td>
+                <td><input type="checkbox" role="switch" aria-label={tr('settings.users.basicFor', { name: u.username })} checked={u.allowBasicApi} onchange={(e) => patchUser(u, { allowBasicApi: e.currentTarget.checked })} /></td>
                 <td>
-                  <button class="link" onclick={() => patchUser(u, { disabled: !u.disabled })}>{u.disabled ? 'Disabled · enable' : 'Active · disable'}</button>
+                  <button class="link" onclick={() => patchUser(u, { disabled: !u.disabled })}>{u.disabled ? tr('settings.users.disabledEnable') : tr('settings.users.activeDisable')}</button>
                 </td>
                 <td class="num">
-                  <button class="link" aria-expanded={tokensOf === u.id} onclick={() => showTokens(u)}>Tokens</button>
+                  <button class="link" aria-expanded={tokensOf === u.id} onclick={() => showTokens(u)}>{tr('settings.users.tokens')}</button>
                   {#if u.id !== session.user?.id}
-                    <button class="danger" onclick={() => removeUser(u)}>{armed === u.id ? 'Really delete?' : 'Delete'}</button>
+                    <button class="danger" onclick={() => removeUser(u)}>{armed === u.id ? tr('settings.users.reallyDelete') : tr('settings.users.delete')}</button>
                   {/if}
                 </td>
               </tr>
@@ -657,18 +669,18 @@
                 <tr class="user-tokens">
                   <td colspan="6">
                     {#if userTokens.length === 0}
-                      <span class="muted small">{u.username} has no API tokens.</span>
+                      <span class="muted small">{tr('settings.users.noTokens', { name: u.username })}</span>
                     {:else}
                       <table>
-                        <thead><tr><th>{u.username}'s token</th><th>Scope</th><th>Last used</th><th>Expires</th><th></th></tr></thead>
+                        <thead><tr><th>{tr('settings.users.tokenOf', { name: u.username })}</th><th>{tr('settings.tokens.colScope')}</th><th>{tr('settings.tokens.colLastUsed')}</th><th>{tr('settings.tokens.colExpires')}</th><th></th></tr></thead>
                         <tbody>
                           {#each userTokens as t (t.id)}
                             <tr>
                               <td><strong>{t.name}</strong><div class="muted small mono">tt_{t.id}_…</div></td>
                               <td>{#if t.kind === 'agent'}<span class="badge">agent</span>{:else}<span class="badge">{t.scope}</span>{/if}</td>
                               <td class="small">{ago(t.lastUsedUnixSeconds)}</td>
-                              <td class="small">{t.expiresUnixSeconds ? dateTime(t.expiresUnixSeconds) : 'never'}</td>
-                              <td class="num"><button class="danger" onclick={() => revokeUserToken(u, t.id)}>Revoke</button></td>
+                              <td class="small">{t.expiresUnixSeconds ? dateTime(t.expiresUnixSeconds) : tr('common.never')}</td>
+                              <td class="num"><button class="danger" onclick={() => revokeUserToken(u, t.id)}>{tr('settings.tokens.revoke')}</button></td>
                             </tr>
                           {/each}
                         </tbody>
@@ -682,19 +694,19 @@
         </table>
       </div>
       <form class="stack add-user" onsubmit={addUser}>
-        <h3>Add a user</h3>
+        <h3>{tr('settings.users.addTitle')}</h3>
         <div class="row">
-          <input aria-label="Username" required placeholder="username" autocomplete="off" bind:value={nu.username} />
-          <input aria-label="Password" required type="password" minlength="10" placeholder="password (10+ characters)" autocomplete="new-password" bind:value={nu.password} />
-          <select aria-label="Role" bind:value={nu.role}>
-            <option value="viewer">viewer</option>
-            <option value="operator">operator</option>
-            <option value="admin">admin</option>
+          <input aria-label={tr('settings.users.usernameLabel')} required placeholder={tr('settings.users.usernamePlaceholder')} autocomplete="off" bind:value={nu.username} />
+          <input aria-label={tr('settings.users.passwordLabel')} required type="password" minlength="10" placeholder={tr('settings.users.passwordPlaceholder')} autocomplete="new-password" bind:value={nu.password} />
+          <select aria-label={tr('settings.users.roleLabel')} bind:value={nu.role}>
+            <option value="viewer">{tr('common.role.viewer')}</option>
+            <option value="operator">{tr('common.role.operator')}</option>
+            <option value="admin">{tr('common.role.admin')}</option>
           </select>
-          <label class="switch small"><input type="checkbox" role="switch" bind:checked={nu.allowBasicApi} />HTTP Basic</label><HelpButton id="http-basic" />
-          <button class="primary" type="submit">Add</button>
+          <label class="switch small"><input type="checkbox" role="switch" bind:checked={nu.allowBasicApi} />{tr('settings.users.colBasic')}</label><HelpButton id="http-basic" />
+          <button class="primary" type="submit">{tr('settings.users.add')}</button>
         </div>
-        <p class="muted small">Viewers see dashboards and the query log; operators can also pause blocking and manage lists, clients, and groups; admins can do everything.</p>
+        <p class="muted small">{tr('settings.users.rolesNote')}</p>
       </form>
     </section>
     <!-- REQ: OBS-035 (T14.13) — wall displays. -->
@@ -702,40 +714,39 @@
   {:else if tab === 'audit' && can('admin')}
     <section class="card">
       <div class="card-head">
-        <h2>Audit log<HelpButton id="audit-log" /></h2>
+        <h2>{tr('settings.audit.title')}<HelpButton id="audit-log" /></h2>
         <div class="row">
           <span class="pill-field bare">
-            <select aria-label="Action" bind:value={auditAction} onchange={() => loadAudit()}>
-              <option value="">All changes</option>
-              <option value="user.">Users</option>
-              <option value="token.">API tokens</option>
-              <option value="auth.">Sign-ins and lockouts</option>
-              <option value="config.">Configuration</option>
+            <select aria-label={tr('settings.audit.actionLabel')} bind:value={auditAction} onchange={() => loadAudit()}>
+              <option value="">{tr('settings.audit.allChanges')}</option>
+              <option value="user.">{tr('settings.audit.users')}</option>
+              <option value="token.">{tr('settings.audit.tokens')}</option>
+              <option value="auth.">{tr('settings.audit.signIns')}</option>
+              <option value="config.">{tr('settings.audit.config')}</option>
             </select>
           </span>
-          <button onclick={verifyAudit}>Verify chain</button>
+          <button onclick={verifyAudit}>{tr('settings.audit.verify')}</button>
         </div>
       </div>
       <p class="muted small">
-        Every change to users, passwords, two-factor sign-in, and API tokens, plus sign-ins, lockouts, and configuration
-        reloads. Entries can't be edited, and each one is chained to the one before it, so tampering is detectable.
+        {tr('settings.audit.about')}
       </p>
       {#if verified}
         <div class="notice {verified.ok ? 'ok' : 'bad'} verify-result" role="status">
           {#if verified.ok}
-            Chain intact: {verified.entries} entries. Head <code class="mono">{verified.headHash.slice(0, 16)}…</code>
+            {tr('settings.audit.intact', { n: verified.entries })} <code class="mono">{verified.headHash.slice(0, 16)}…</code>
           {:else}
-            <strong>Chain broken at entry {verified.firstBadSeq}</strong>: the log was changed outside Wayline.
+            <strong>{tr('settings.audit.broken', { n: String(verified.firstBadSeq ?? '–') })}</strong>{tr('settings.audit.brokenTail')}
           {/if}
         </div>
       {/if}
       <ErrorNote error={auditError} />
       {#if audit.length === 0}
-        <p class="empty">No entries.</p>
+        <p class="empty">{tr('settings.audit.empty')}</p>
       {:else}
         <div class="table-wrap">
           <table class="audit">
-            <thead><tr><th class="num">#</th><th>When</th><th>Who</th><th>What</th><th>Details</th></tr></thead>
+            <thead><tr><th class="num">#</th><th>{tr('settings.audit.colWhen')}</th><th>{tr('settings.audit.colWho')}</th><th>{tr('settings.audit.colWhat')}</th><th>{tr('settings.audit.colDetails')}</th></tr></thead>
             <tbody>
               {#each audit as e (e.seq)}
                 <tr>
@@ -748,7 +759,7 @@
                   <td><code>{e.action}</code><div class="small">{e.target}</div></td>
                   <td class="small">
                     {summary(e)}
-                    {#if e.reason}<div class="muted">Reason: {e.reason}</div>{/if}
+                    {#if e.reason}<div class="muted">{tr('settings.audit.reason', { reason: e.reason })}</div>{/if}
                   </td>
                 </tr>
               {/each}
@@ -756,73 +767,74 @@
           </table>
         </div>
         {#if auditCursor}
-          <div class="row foot"><span class="spacer"></span><button onclick={() => loadAudit(true)}>Older</button></div>
+          <div class="row foot"><span class="spacer"></span><button onclick={() => loadAudit(true)}>{tr('settings.audit.older')}</button></div>
         {/if}
       {/if}
     </section>
   {:else if tab === 'cluster' && can('admin')}
     {#if clusterView && !clusterView.enabled}
-      <section class="card"><p class="empty">This node runs on its own: staged rollouts need a cluster (see the Cluster page).</p></section>
+      <section class="card"><p class="empty">{tr('settings.cluster.standalone')}</p></section>
     {:else}
       <!-- REQ: CLU-013 (T13.2) — staged rollouts: who gets a change first, and the guard. -->
-      <ConfigEditor kind="rollout" path="cluster/rollout-settings" singleton role="admin" title="Staged rollouts" noun="rollout settings"
+      <ConfigEditor kind="rollout" path="cluster/rollout-settings" singleton role="admin" title={tr('settings.cluster.rollout.title')} noun={tr('settings.cluster.rollout.noun')}
         fields={rolloutFields} help="rollouts" note={rolloutNote}
         summary={(d) => {
           const c = Array.isArray(d.canaries) ? (d.canaries as string[]) : [];
-          return c.length ? `${c.length} canary entr${c.length === 1 ? 'y' : 'ies'}; bake ${String(d.bake_secs ?? 300)} s` : 'off: changes reach every node at once';
+          return c.length
+            ? tn('settings.cluster.rollout.summary', c.length, { bake: String(d.bake_secs ?? 300) })
+            : tr('settings.cluster.rollout.summaryOff');
         }} />
       <p class="muted small">
-        A change to these settings reaches every node at once (it's never staged itself). The Cluster page shows the version
-        baking, the guard's readings, and the versions you can pin back to.
+        {tr('settings.cluster.rollout.footnote')}
       </p>
     {/if}
   {:else if tab === 'system'}
     <section class="card">
-      <h2>System<HelpButton id="system" /></h2>
+      <h2>{tr('settings.system.title')}<HelpButton id="system" /></h2>
       {#if info}
         <dl class="sys">
-          <dt>Version</dt><dd>{info.version}</dd>
-          <dt>Node</dt><dd>{info.node} ({info.role})</dd>
-          <dt>Started</dt><dd>{dateTime(Date.parse(info.startedAt) / 1000)} · up {duration(info.uptimeSeconds)}</dd>
+          <dt>{tr('settings.system.version')}</dt><dd>{info.version}</dd>
+          <dt>{tr('settings.system.node')}</dt><dd>{info.node} ({nodeRole(info.role)})</dd>
+          <dt>{tr('settings.system.started')}</dt><dd>{tr('settings.system.startedValue', { time: dateTime(Date.parse(info.startedAt) / 1000), uptime: duration(info.uptimeSeconds) })}</dd>
           <!-- REQ: OBS-002 (T9.13) -->
           {#if info.starts > 1}
-            <dt>Restarts</dt><dd data-testid="restarts">{info.starts - 1}{#if info.uncleanStarts} ({info.uncleanStarts} after a crash or a kill){/if}</dd>
+            <dt>{tr('settings.system.restarts')}</dt><dd data-testid="restarts">{info.starts - 1}{#if info.uncleanStarts} {tr('settings.system.unclean', { n: info.uncleanStarts })}{/if}</dd>
           {/if}
-          <dt>DNS listeners</dt><dd class="mono">{info.listeners.join(', ')}</dd>
-          <dt>Query log</dt><dd>{info.queryLog ? 'on' : 'off'}</dd>
-          <dt>Filter snapshot</dt><dd>{info.filterSnapshot ?? 'none yet'} · {info.filterNames.toLocaleString()} names</dd>
+          <dt>{tr('settings.system.listeners')}</dt><dd class="mono">{info.listeners.join(', ')}</dd>
+          <dt>{tr('settings.system.queryLog')}</dt><dd>{info.queryLog ? tr('settings.value.on') : tr('settings.value.off')}</dd>
+          <dt>{tr('settings.system.snapshot')}</dt><dd>{info.filterSnapshot ?? tr('settings.system.noSnapshot')}{tr('settings.system.names', { names: info.filterNames.toLocaleString() })}</dd>
         </dl>
       {/if}
-      <p class="muted small">API reference: <a href="/api/v1/openapi.json" target="_blank" rel="noreferrer">/api/v1/openapi.json</a> (OpenAPI 3.1).</p>
+      <p class="muted small">{tr('settings.system.apiRef')} <a href="/api/v1/openapi.json" target="_blank" rel="noreferrer">/api/v1/openapi.json</a> {tr('settings.system.apiRefNote')}</p>
     </section>
     <!-- REQ: OBS-020 (ADR-107) — can clients reach each listener? -->
     <section class="card" data-testid="probes">
-      <h2>Listener checks<HelpButton id="probes" /></h2>
+      <h2>{tr('settings.probes.title')}<HelpButton id="probes" /></h2>
       {#if probes == null}
-        <p class="empty">Loading…</p>
+        <p class="empty">{tr('common.loading')}</p>
       {:else if probes.length === 0}
-        <p class="empty">No results yet (the first round runs a few seconds after start), or probes are off (<code>[probe] enabled = false</code>).</p>
+        <p class="empty">{tr('settings.probes.emptyLead')}<code>[probe] enabled = false</code>{tr('settings.probes.emptyTail')}</p>
       {:else}
         <div class="table-wrap">
           <table class="compact">
-            <thead><tr>{#if probes.some((p) => p.node)}<th>Node</th>{/if}<th>Asked</th><th>Result</th><th class="num">Time</th><th>Notes</th></tr></thead>
+            <thead><tr>{#if probes.some((p) => p.node)}<th>{tr('settings.probes.colNode')}</th>{/if}<th>{tr('settings.probes.colAsked')}</th><th>{tr('settings.probes.colResult')}</th><th class="num">{tr('settings.probes.colTime')}</th><th>{tr('settings.probes.colNotes')}</th></tr></thead>
             <tbody>
               {#each probes as p (`${p.node ?? ''}|${p.target}`)}
                 <tr>
                   {#if probes.some((x) => x.node)}<td>{p.node ?? ''}</td>{/if}
-                  <td>{#if p.proto === 'api'}<div class="web-ui">Web UI and API</div>{/if}<span class="mono">{p.target}</span>{#if !p.listener}<span class="muted small"> (extra target)</span>{/if}</td>
+                  <td>{#if p.proto === 'api'}<div class="web-ui">{tr('settings.probes.webUi')}</div>{/if}<span class="mono">{p.target}</span>{#if !p.listener}<span class="muted small">{tr('settings.probes.extraTarget')}</span>{/if}</td>
                   <td>
-                    {#if p.skipped}<span class="badge">skipped</span>
-                    {:else if p.ok}<span class="badge ok">answers</span>
-                    {:else if p.consecutiveFailures >= 2}<span class="badge bad">not answering</span>
-                    {:else}<span class="badge warn">missed once</span>{/if}
+                    {#if p.skipped}<span class="badge">{tr('settings.probes.skipped')}</span>
+                    {:else if p.ok}<span class="badge ok">{tr('settings.probes.answers')}</span>
+                    {:else if p.consecutiveFailures >= 2}<span class="badge bad">{tr('settings.probes.notAnswering')}</span>
+                    {:else}<span class="badge warn">{tr('settings.probes.missedOnce')}</span>{/if}
                   </td>
                   <td class="num">{p.latencyMs != null ? `${p.latencyMs.toFixed(1)} ms` : '–'}</td>
                   <td class="small">
                     {p.skipped ?? p.error ?? ''}
                     {#if certText(p)}<span class:cert-soon={(p.certDaysLeft ?? 99) < 14}>{certText(p)}</span>{/if}
                     <!-- REQ: API-003 (ADR-149) — what the certificate covers, and its fingerprint to compare with the browser's. -->
-                    {#if p.certNames?.length}<div class="muted" data-testid="cert-names">for {p.certNames.join(', ')}</div>{/if}
+                    {#if p.certNames?.length}<div class="muted" data-testid="cert-names">{tr('settings.probes.forNames', { names: p.certNames.join(', ') })}</div>{/if}
                     {#if p.certSha256}<div class="muted fingerprint" data-testid="cert-sha256">SHA-256 <span class="mono">{p.certSha256}</span></div>{/if}
                   </td>
                 </tr>
@@ -831,37 +843,37 @@
           </table>
         </div>
       {/if}
-      <p class="muted small">Every 30 s each node asks each of its listeners a question through the listener's own protocol, the way a device would. With HTTPS on the web UI (<code>[api] tls</code>), it's checked too: compare its SHA-256 fingerprint with the one your browser shows before trusting a self-signed certificate.</p>
+      <p class="muted small">{tr('settings.probes.footnoteLead')}<code>[api] tls</code>{tr('settings.probes.footnoteTail')}</p>
     </section>
     <section class="card" data-testid="changes-list">
-      <h2>Changes<HelpButton id="change-markers" /></h2>
+      <h2>{tr('settings.changes.title')}<HelpButton id="change-markers" /></h2>
       <div class="change-filters">
         <label class="pill-field">
-          Kind
-          <select bind:value={changeKind} aria-label="Kind of change">
-            <option value="">every kind</option>
-            <option value="config.applied">configuration applied</option>
-            <option value="note">notes</option>
-            <option value="lists.refreshed">list refreshes</option>
-            <option value="rollout.stage">rollouts</option>
-            <option value="build.started,node.restarted">builds and restarts</option>
-            <option value="maintenance.entered,maintenance.left">maintenance</option>
-            <option value="blocking.paused,blocking.resumed">pauses</option>
-            <option value="cache.flushed">cache flushes</option>
-            <option value="upstream.breaker">upstreams benched or recovered</option>
+          {tr('settings.changes.kind')}
+          <select bind:value={changeKind} aria-label={tr('settings.changes.kindLabel')}>
+            <option value="">{tr('settings.changes.kindAll')}</option>
+            <option value="config.applied">{tr('settings.changes.kindConfig')}</option>
+            <option value="note">{tr('settings.changes.kindNotes')}</option>
+            <option value="lists.refreshed">{tr('settings.changes.kindLists')}</option>
+            <option value="rollout.stage">{tr('settings.changes.kindRollouts')}</option>
+            <option value="build.started,node.restarted">{tr('settings.changes.kindBuilds')}</option>
+            <option value="maintenance.entered,maintenance.left">{tr('settings.changes.kindMaintenance')}</option>
+            <option value="blocking.paused,blocking.resumed">{tr('settings.changes.kindPauses')}</option>
+            <option value="cache.flushed">{tr('settings.changes.kindCache')}</option>
+            <option value="upstream.breaker">{tr('settings.changes.kindUpstreams')}</option>
           </select>
         </label>
-        <input class="small" type="search" placeholder="Filter" bind:value={changeText} aria-label="Filter changes" />
+        <input class="small" type="search" placeholder={tr('settings.changes.filterPlaceholder')} bind:value={changeText} aria-label={tr('settings.changes.filterLabel')} />
       </div>
       <ErrorNote error={changeError} />
       {#if changeList == null}
-        <p class="empty">Loading…</p>
+        <p class="empty">{tr('common.loading')}</p>
       {:else if shownChanges.length === 0}
-        <p class="empty">No changes recorded{changeKind || changeText ? ' that match' : ''} in the last 90 days.</p>
+        <p class="empty">{tr('settings.changes.empty')}{changeKind || changeText ? tr('settings.changes.emptyMatch') : ''}{tr('settings.changes.emptyTail')}</p>
       {:else}
         <div class="table-wrap">
           <table class="compact">
-            <thead><tr><th>When</th>{#if shownChanges.some((a) => a.node)}<th>Node</th>{/if}<th>What</th><th>Who</th></tr></thead>
+            <thead><tr><th>{tr('settings.changes.colWhen')}</th>{#if shownChanges.some((a) => a.node)}<th>{tr('settings.changes.colNode')}</th>{/if}<th>{tr('settings.changes.colWhat')}</th><th>{tr('settings.changes.colWho')}</th></tr></thead>
             <tbody>
               {#each shownChanges as a, i (i)}
                 <tr>
@@ -875,35 +887,35 @@
           </table>
         </div>
       {/if}
-      {#if changeList?.missingNodes?.length}<p class="muted small">Not answering: {changeList.missingNodes.join(', ')}.</p>{/if}
-      <p class="muted small">The last 200 configuration versions, builds, restarts, list refreshes, rollouts, maintenance, pauses, cache flushes, upstreams benched or recovered, and notes, from every node. Each node keeps 90 days.</p>
+      {#if changeList?.missingNodes?.length}<p class="muted small">{tr('settings.changes.missing', { nodes: changeList.missingNodes.join(', ') })}</p>{/if}
+      <p class="muted small">{tr('settings.changes.footnote')}</p>
     </section>
     {#if info}
       <!-- REQ: OPS-004 (ADR-046) -->
       <section class="card" data-testid="updates">
-        <h2>Version and updates<HelpButton id="updates" /></h2>
+        <h2>{tr('settings.updates.title')}<HelpButton id="updates" /></h2>
         <dl class="sys">
-          <dt>This build</dt><dd><strong>{info.build.version}</strong> · commit <code>{info.build.commit}</code> · {info.build.channel} channel</dd>
-          <dt>Built</dt><dd>{info.build.date} · {info.build.target} · {info.build.install} install</dd>
-          <dt>Status</dt>
+          <dt>{tr('settings.updates.thisBuild')}</dt><dd><strong>{info.build.version}</strong>{tr('settings.updates.commit')} <code>{info.build.commit}</code>{tr('settings.updates.channel', { channel: info.build.channel })}</dd>
+          <dt>{tr('settings.updates.built')}</dt><dd>{tr('settings.updates.builtValue', { date: info.build.date, target: info.build.target, install: info.build.install })}</dd>
+          <dt>{tr('settings.updates.status')}</dt>
           <dd>
             {#if info.update.state === 'available'}
-              <span class="badge warn">Update available</span> {info.update.latest}{info.update.latestDate ? ` (${info.update.latestDate})` : ''}
-              {#if info.update.notesUrl}<a href={info.update.notesUrl} target="_blank" rel="noreferrer">What's new</a>{/if}
+              <span class="badge warn">{tr('settings.updates.available')}</span> {info.update.latest}{#if info.update.latestDate} {tr('settings.updates.date', { date: info.update.latestDate })}{/if}
+              {#if info.update.notesUrl}<a href={info.update.notesUrl} target="_blank" rel="noreferrer">{tr('settings.updates.whatsNew')}</a>{/if}
             {:else if info.update.state === 'up_to_date'}
-              Up to date
+              {tr('settings.updates.upToDate')}
             {:else if info.update.state === 'newer'}
-              Newer than the published {info.build.channel} build{info.update.latest ? ` (${info.update.latest})` : ''}
+              {tr('settings.updates.newer', { channel: info.build.channel })}{#if info.update.latest} {tr('settings.updates.newerVersion', { version: info.update.latest })}{/if}
             {:else if info.update.state === 'off'}
-              Not checked (<code>[updates] check = false</code>)
+              {tr('settings.updates.notCheckedLead')}<code>[updates] check = false</code>{tr('settings.updates.notCheckedTail')}
             {:else}
-              Not known yet{info.update.error ? `: ${info.update.error}` : ''}
+              {tr('settings.updates.unknown')}{#if info.update.error}{tr('settings.updates.unknownError', { error: info.update.error })}{/if}
             {/if}
             <div class="muted small">
-              {#if info.update.checkedUnixSeconds}Checked {ago(info.update.checkedUnixSeconds)}{/if}
+              {#if info.update.checkedUnixSeconds}{tr('settings.updates.checked', { time: ago(info.update.checkedUnixSeconds) })}{/if}
               {#if can('admin') && info.update.state !== 'off'}
                 <button class="link small" disabled={checking} onclick={checkNow} data-testid="check-updates"
-                  >{checking ? 'Checking…' : 'Check now'}</button
+                  >{checking ? tr('settings.updates.checking') : tr('settings.updates.checkNow')}</button
                 >
               {/if}
             </div>
@@ -916,15 +928,14 @@
     {#if can('admin')}
       <!-- REQ: API-007 (T6.7) -->
       <section class="card">
-        <h2>Backup<HelpButton id="backup" /></h2>
+        <h2>{tr('settings.backup.title')}<HelpButton id="backup" /></h2>
         <p>
-          One file with your settings, users and API tokens, the devices and names you added here, the audit log, and
-          statistics history. Restore it on a new machine with <code>wayline backup restore FILE</code>.
+          {tr('settings.backup.aboutLead')} <code>wayline backup restore FILE</code>{tr('settings.backup.aboutTail')}
         </p>
-        <p><a class="button" href="/api/v1/backup" download>Download a backup</a></p>
+        <p><a class="button" href="/api/v1/backup" download>{tr('settings.backup.download')}</a></p>
         <p class="muted small">
-          It holds password hashes, so keep it private. The query log isn't included; for that, run
-          <code>wayline backup create --include-qlog</code> on the server.
+          {tr('settings.backup.privateLead')}
+          <code>wayline backup create --include-qlog</code> {tr('settings.backup.privateTail')}
         </p>
       </section>
       <!-- REQ: OPS-011 (ADR-156) — one redacted file for a bug report. -->
@@ -933,37 +944,39 @@
   {:else if tab === 'queries'}
     <!-- REQ: DNS-006 (T6.15) — the cache has its own page now. -->
     <section class="card">
-      <h2>Cache</h2>
-      <p class="small">Hit rates, what's cached, settings, lookups, and flushing are on the <a href="#/cache">Cache page</a>.</p>
+      <h2>{tr('settings.queries.cacheTitle')}</h2>
+      <p class="small">{tr('settings.queries.cacheAboutLead')} <a href="#/cache">{tr('settings.queries.cacheAboutLink')}</a>{tr('settings.queries.cacheAboutTail')}</p>
     </section>
     <!-- REQ: DNS-014 (review 01 q1) — the per-client rate limit, adjustable here and in the config file. -->
-    <ConfigEditor kind="ratelimit" path="ratelimit" singleton title="Rate limit" noun="rate limit" fields={rateLimitFields}
-      summary={(d) => (d.enabled === false ? 'off' : `${String(d.queries)} queries per ${String(d.window_secs)} s per client, then ${String(d.action)}`)} />
+    <ConfigEditor kind="ratelimit" path="ratelimit" singleton title={tr('settings.queries.ratelimit.title')} noun={tr('settings.queries.ratelimit.noun')} fields={rateLimitFields}
+      summary={(d) => (d.enabled === false
+        ? tr('settings.queries.ratelimit.summaryOff')
+        : tr('settings.queries.ratelimit.summary', { queries: String(d.queries), window: String(d.window_secs), action: String(d.action) }))} />
     <p class="muted small">
-      One client is one address (IPv6: one /64). A router or proxy that forwards for a whole network looks like one client:
-      add it to "Never limited", or raise the number. A change applies at once and every client's count starts over.
+      {tr('settings.queries.ratelimit.footnote')}
     </p>
     <!-- REQ: OBS-022 (T12.1) — names and devices kept out of the query log and analytics. -->
-    <ConfigEditor kind="exclusions" path="exclusions" singleton title="Kept out of the log" noun="exclusions" fields={exclusionFields}
+    <ConfigEditor kind="exclusions" path="exclusions" singleton title={tr('settings.queries.exclusions.title')} noun={tr('settings.queries.exclusions.noun')} fields={exclusionFields}
       summary={(d) => {
         const n = (k: string) => (Array.isArray(d[k]) ? (d[k] as unknown[]).length : 0);
-        if (n('names') + n('clients') === 0) return 'nothing excluded';
-        return `${d.enabled === false ? 'off: ' : ''}${n('names')} names, ${n('clients')} devices`;
+        if (n('names') + n('clients') === 0) return tr('settings.queries.exclusions.summaryNone');
+        return `${d.enabled === false ? tr('settings.queries.exclusions.summaryOff') : ''}${tr('settings.queries.exclusions.summary', { names: n('names'), clients: n('clients') })}`;
       }} />
     <p class="muted small">
-      Their queries are still answered and still counted in <code>/metrics</code>, but left out of the query log, the live view,
-      the dashboard and top lists, anomalies, and exports, on every node. Queries logged before stay.<HelpButton id="exclusions" />
+      {tr('settings.queries.exclusions.footnoteLead')} <code>/metrics</code>{tr('settings.queries.exclusions.footnoteTail')}<HelpButton id="exclusions" />
     </p>
     <!-- REQ: OBS-024 (T13.1) — change simulation's switches and bounds. -->
-    <ConfigEditor kind="simulate" path="simulate-settings" singleton title="Change simulation" noun="simulation settings" fields={simulateFields}
+    <ConfigEditor kind="simulate" path="simulate-settings" singleton title={tr('settings.queries.simulate.title')} noun={tr('settings.queries.simulate.noun')} fields={simulateFields}
       help="simulate"
       summary={(d) =>
         d.enabled === false
-          ? 'off'
-          : `on, ${String(d.default_window ?? '24h')} by default; agents' plans ${d.plans_by_default ? 'always simulate' : 'simulate when asked'}`} />
+          ? tr('settings.queries.simulate.summaryOff')
+          : tr('settings.queries.simulate.summary', {
+              window: String(d.default_window ?? '24h'),
+              plans: d.plans_by_default ? tr('settings.queries.simulate.always') : tr('settings.queries.simulate.whenAsked'),
+            })} />
     <p class="muted small">
-      A simulation replays the query log with and without a change and shows what would have been answered differently. It never
-      touches DNS answers and runs at background priority; at query-log privacy level 1 or above names can't be replayed.
+      {tr('settings.queries.simulate.footnote')}
     </p>
   {/if}
   </TabPanel>
