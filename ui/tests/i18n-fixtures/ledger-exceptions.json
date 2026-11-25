@@ -1,4 +1,20 @@
 {
+  "lib/components/AgentInbox.svelte": [
+    {
+      "fragments": [
+        "{} agent change{} to review"
+      ],
+      "sentence": "{n} agent change to review"
+    },
+    {
+      "fragments": [
+        "agent change",
+        "s",
+        "to review"
+      ],
+      "sentence": "{n} agent changes to review"
+    }
+  ],
   "lib/components/BudgetAttribution.svelte": [
     {
       "fragments": [
@@ -256,6 +272,191 @@
         "{}{}: {} queries from {} devices"
       ],
       "sentence": "{node}: {queries} queries from {devices} devices"
+    }
+  ],
+  "lib/components/ExplainView.svelte": [
+    {
+      "fragments": [
+        "Upstream group",
+        "(matched a route)"
+      ],
+      "sentence": "Upstream group <strong>{group}</strong> (matched a route)"
+    },
+    {
+      "fragments": [
+        "Upstream group",
+        "(default)"
+      ],
+      "sentence": "Upstream group <strong>{group}</strong> (default)"
+    }
+  ],
+  "lib/components/FlowDiagram.svelte": [
+    {
+      "fragments": [
+        "asks for",
+        "; Wayline",
+        "answers from memory, because it was asked recently",
+        "."
+      ],
+      "sentence": "{device} asks for {name}; Wayline answers from memory, because it was asked recently."
+    },
+    {
+      "fragments": [
+        "asks for",
+        "; Wayline",
+        "answers from memory, because it was asked recently",
+        "(",
+        ")",
+        "."
+      ],
+      "sentence": "{device} asks for {name}; Wayline answers from memory, because it was asked recently ({detail})."
+    },
+    {
+      "fragments": [
+        "asks for",
+        "; Wayline",
+        "answers with one of your own names",
+        "."
+      ],
+      "sentence": "{device} asks for {name}; Wayline answers with one of your own names."
+    },
+    {
+      "fragments": [
+        "asks for",
+        "; Wayline",
+        "answers with one of your own names",
+        "(",
+        ")",
+        "."
+      ],
+      "sentence": "{device} asks for {name}; Wayline answers with one of your own names ({detail})."
+    },
+    {
+      "fragments": [
+        "asks for",
+        "; Wayline",
+        "blocks it, so it never loads",
+        "."
+      ],
+      "sentence": "{device} asks for {name}; Wayline blocks it, so it never loads."
+    },
+    {
+      "fragments": [
+        "asks for",
+        "; Wayline",
+        "blocks it, so it never loads",
+        "(",
+        ")",
+        "."
+      ],
+      "sentence": "{device} asks for {name}; Wayline blocks it, so it never loads ({detail})."
+    },
+    {
+      "fragments": [
+        "asks for",
+        "; Wayline",
+        "asks the server you chose for that domain",
+        "."
+      ],
+      "sentence": "{device} asks for {name}; Wayline asks the server you chose for that domain."
+    },
+    {
+      "fragments": [
+        "asks for",
+        "; Wayline",
+        "asks the server you chose for that domain",
+        "(",
+        ")",
+        "."
+      ],
+      "sentence": "{device} asks for {name}; Wayline asks the server you chose for that domain ({detail})."
+    },
+    {
+      "fragments": [
+        "asks for",
+        "; Wayline",
+        "asks a public DNS server and remembers the answer",
+        "."
+      ],
+      "sentence": "{device} asks for {name}; Wayline asks a public DNS server and remembers the answer."
+    },
+    {
+      "fragments": [
+        "asks for",
+        "; Wayline",
+        "asks a public DNS server and remembers the answer",
+        "(",
+        ")",
+        "."
+      ],
+      "sentence": "{device} asks for {name}; Wayline asks a public DNS server and remembers the answer ({detail})."
+    },
+    {
+      "fragments": [
+        "asks for",
+        "; Wayline",
+        "refuses, because the device may not use this server",
+        "."
+      ],
+      "sentence": "{device} asks for {name}; Wayline refuses, because the device may not use this server."
+    },
+    {
+      "fragments": [
+        "asks for",
+        "; Wayline",
+        "refuses, because the device may not use this server",
+        "(",
+        ")",
+        "."
+      ],
+      "sentence": "{device} asks for {name}; Wayline refuses, because the device may not use this server ({detail})."
+    }
+  ],
+  "lib/components/HealthIcon.svelte": [
+    {
+      "fragments": [
+        "Health: {} ({} reason{})"
+      ],
+      "sentence": "Health: {level} ({n} reason)"
+    },
+    {
+      "fragments": [
+        "Health:",
+        "(",
+        "reason",
+        "s",
+        ")"
+      ],
+      "sentence": "Health: {level} ({n} reasons)"
+    },
+    {
+      "fragments": [
+        "{} node{} in maintenance:"
+      ],
+      "sentence": "{n} node in maintenance:"
+    },
+    {
+      "fragments": [
+        "node",
+        "s",
+        "in maintenance:"
+      ],
+      "sentence": "{n} nodes in maintenance:"
+    },
+    {
+      "fragments": [
+        "until {} ({})"
+      ],
+      "sentence": "<strong>{node}</strong> until {until} ({reason})"
+    }
+  ],
+  "lib/components/HelpButton.svelte": [
+    {
+      "fragments": [
+        "The DNS term for this is",
+        "."
+      ],
+      "sentence": "The DNS term for this is <b>{term}</b>."
     }
   ],
   "lib/components/HostCard.svelte": [
