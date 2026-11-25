@@ -1457,6 +1457,38 @@ note = "hourly reverse-DNS sweep"
     }
 }
 
+/// REQ: OBS-038 (ADR-186) — a mute may name `reverse_sweep` (a sweep of private reverse names is
+/// its own kind), and it resolves like any kind: listed after `nxdomain_storm`, whose order is
+/// unchanged.
+#[test]
+fn obs_038_a_mute_may_name_reverse_sweep() {
+    let load = |kinds: &str| {
+        wayline_config::Loader::new()
+            .toml_str(
+                "t.toml",
+                format!(
+                    "[[anomaly_mute]]\nname = \"lg-tv-reverse-sweep\"\ndevices = [\"192.168.1.30\"]\nkinds = {kinds}\nnote = \"hourly reverse-DNS sweep\"\n"
+                ),
+            )
+            .env(Vec::<(String, String)>::new())
+            .load()
+            .unwrap_or_else(|e| panic!("{kinds}: {e:?}"))
+    };
+    for (kinds, want) in [
+        ("[\"reverse_sweep\"]", vec!["reverse_sweep"]),
+        (
+            "[\"reverse_sweep\", \"nxdomain_storm\"]",
+            vec!["nxdomain_storm", "reverse_sweep"],
+        ),
+    ] {
+        let loaded = load(kinds);
+        let r = wayline_config::mute::resolve(&loaded.config);
+        assert_eq!(r.len(), 1, "{kinds}");
+        let labels: Vec<&str> = r[0].kinds.iter().map(|k| k.label()).collect();
+        assert_eq!(labels, want);
+    }
+}
+
 /// REQ: T8.2, CLU-003 (ADR-166) — `offline_days`: 30 unless set, 0 turns offline names off,
 /// more than a year is refused, and the default is not written back, so a node on an older
 /// build (the section refuses fields it doesn't know) still reads the shared configuration.
@@ -1567,4 +1599,49 @@ fn flt_006_router_macs_default_on_and_not_written() {
     // A typo is still an error with its path.
     let errs = load_str("[clients]\nrouter_mac = false\n").unwrap_err();
     assert_eq!(errs.len(), 1, "{errs:?}");
+}
+
+/// REQ: DNS-019, CLU-010 (ADR-187) — `[special] resolver_arpa`: on unless set, `false` is read and
+/// written, and the default is not written back, so a node on an older build (the section refuses
+/// fields it doesn't know) still reads the shared configuration.
+#[test]
+fn dns_019_resolver_arpa_default_on_and_not_written() {
+    let special = |toml: &str| load_str(toml).unwrap().config.special;
+    let written = |s: &wayline_config::SpecialConfig| serde_json::to_value(s).unwrap();
+
+    let default = special("");
+    assert!(default.resolver_arpa);
+    assert!(
+        written(&default).get("resolver_arpa").is_none(),
+        "{default:?}"
+    );
+    assert!(
+        serde_json::to_value(Config::default()).unwrap()["special"]
+            .get("resolver_arpa")
+            .is_none()
+    );
+
+    // Other `[special]` settings leave it on, and still don't write it.
+    let other = special("[special]\nrefuse_chaos = false\n");
+    assert!(other.resolver_arpa);
+    assert!(written(&other).get("resolver_arpa").is_none());
+    let on = special("[special]\nresolver_arpa = true\n");
+    assert!(on.resolver_arpa);
+    assert!(
+        written(&on).get("resolver_arpa").is_none(),
+        "on is the default"
+    );
+
+    // Off is written, and reads back as off.
+    let off = special("[special]\nresolver_arpa = false\n");
+    assert!(!off.resolver_arpa);
+    let text = written(&off);
+    assert_eq!(text["resolver_arpa"], false);
+    let back: wayline_config::SpecialConfig = serde_json::from_value(text).unwrap();
+    assert!(!back.resolver_arpa);
+
+    // A typo or a wrong type is still an error.
+    let errs = load_str("[special]\nresolver_arpas = false\n").unwrap_err();
+    assert_eq!(errs.len(), 1, "{errs:?}");
+    assert!(load_str("[special]\nresolver_arpa = \"no\"\n").is_err());
 }
