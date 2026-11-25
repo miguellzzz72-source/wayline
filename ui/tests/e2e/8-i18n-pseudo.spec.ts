@@ -9,7 +9,7 @@
 // pseudo character, or sits under translate="no". Text nodes, the attributes a reader sees or hears,
 // and canvas text (fillText/strokeText, hooked) are read. Once every file is on the layer this is
 // the design's whole-page rule.
-import { expect, test, type Page } from '@playwright/test';
+import { expect, test, type Page, type Route } from '@playwright/test';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import * as lib from '../../scripts/i18n-lib.mjs';
@@ -27,17 +27,18 @@ const HELP: string[] = JSON.parse(readFileSync(join(UI, '../docs/help/topics.jso
 const OFF = new Set([...Object.entries(LEDGER).filter(([rel]) => !LAYER.has(rel)).flatMap(([, e]) => [...e.markup, ...e.script]), ...HELP]);
 // Values the test server holds that read like English a file on the layer had: the note
 // 1-ui.spec.ts adds (the note form's example text), the support manifest's "unknown" and the health
-// level "severe" the wall shows as it is (words the layer only compares with), and (A1d) the tooltip
-// DashboardLegacy.svelte, a file off the layer, joins at run time from two of its own sentences (a
-// path's, and " Over " plus a protocol's): no literal of that file is the whole text, and its pieces
-// read like the pattern of SimulationCard.svelte's old "{} quer{}, {} device{}{}". They are data on
-// the page, not text of the layer.
+// level "severe" the wall shows as it is (words the layer only compares with). They are data on the
+// page, not text of the layer.
 const DATA = new Set([
   'moved the access point to the hallway',
   'unknown',
   'severe',
-  "Answered without looking anything up: blocked names, refused or rate-limited queries, malformed ones, and special names (like Firefox's DNS-over-HTTPS canary). Over plain DNS over UDP, what most devices use.",
 ]);
+// A1e: words of the server's own vocabulary (a status, a response code) that a shared file shows as it
+// is: the wall's flow panel (WallFlow.svelte, A1d) writes a node's name in its SVG, which the mocked
+// flow of the wall test names `cached`, `forwarded` and `NOERROR`. The same words are the Monitor
+// pages' English since those pages moved to the layer. Text nodes only.
+const SERVER_WORDS = new Set(['cached', 'forwarded', 'NOERROR']);
 const escape = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 const letters = (s: string) => (s.replace(/\{\}/g, '').match(/[A-Za-z]/g) ?? []).length;
 /** A path, a key, a type or a format: one token with a separator in it, no space. */
@@ -89,9 +90,10 @@ async function watch(page: Page) {
 
 /** Every text the page shows that is English only files on the layer had (empty: the rule holds). */
 async function leftovers(page: Page): Promise<string[]> {
-  const pieces: string[] = await page.evaluate(() => {
+  const { text, other } = await page.evaluate(() => {
     const ATTRS = ['aria-label', 'title', 'placeholder', 'alt', 'aria-roledescription', 'aria-description', 'aria-valuetext', 'aria-placeholder'];
     const out: string[] = [];
+    const attrs: string[] = [];
     const free = (el: Element) => !el.closest('[translate="no"], script, style');
     const tidy = (s: string) => s.replace(/\s+/g, ' ').trim();
     const walk = document.createTreeWalker(document.body, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT);
@@ -99,18 +101,21 @@ async function leftovers(page: Page): Promise<string[]> {
       if (n.nodeType === Node.TEXT_NODE) {
         if (n.parentElement && free(n.parentElement) && tidy(n.textContent ?? '')) out.push(tidy(n.textContent ?? ''));
       } else if (n instanceof Element && free(n)) {
-        for (const a of ATTRS) if (n.hasAttribute(a)) out.push(tidy(n.getAttribute(a) ?? ''));
-        if (n.localName === 'optgroup' && n.hasAttribute('label')) out.push(tidy(n.getAttribute('label') ?? ''));
+        for (const a of ATTRS) if (n.hasAttribute(a)) attrs.push(tidy(n.getAttribute(a) ?? ''));
+        if (n.localName === 'optgroup' && n.hasAttribute('label')) attrs.push(tidy(n.getAttribute('label') ?? ''));
       }
     }
-    return [...out, ...(window as unknown as { __i18aCanvas: string[] }).__i18aCanvas.map(tidy)];
+    return { text: out, other: [...attrs, ...(window as unknown as { __i18aCanvas: string[] }).__i18aCanvas.map(tidy)] };
   });
   const found: string[] = [];
-  for (const p of new Set(pieces)) {
+  for (const p of new Set([...text, ...other])) {
     // A piece an off-layer file has belongs to that file, whatever pattern of a layer file it also
     // matches (`{}query log {}` matched whole sentences of the Settings and Heatmap pages, and
     // `{}% of the budget left` the wall's "{}: {} % of the budget left").
     if (PSEUDO.test(p) || OFF.has(p) || DATA.has(p)) continue;
+    // A server's word the page shows as it is, as a text node only (an attribute or canvas text is
+    // the page's own).
+    if (SERVER_WORDS.has(p) && text.includes(p) && !other.includes(p)) continue;
     const m = OWN.find((o) => o.re.test(p));
     if (m && !OFF_PATTERNS.some((re) => re.test(p))) found.push(`${JSON.stringify(p)} (${m.from})`);
   }
@@ -183,7 +188,7 @@ test('api_012 pseudo locale leaves no literal text: query log', async ({ page })
   await expect(page.locator('.drawer').first()).toBeVisible();
   expect(await leftovers(page), 'a device drawer').toEqual([]);
   await page.keyboard.press('Escape');
-  await page.getByRole('button', { name: 'Why?', exact: true }).first().click();
+  await page.locator('table.log tbody tr td:last-child button').first().click();
   await expect(page.getByTestId('quick-rule-form')).toBeVisible();
   expect(await leftovers(page), 'the why drawer and its quick rule').toEqual([]);
   await clean(page, sent);
@@ -442,7 +447,7 @@ const burn = (window: string, rate: number | null) => ({ window, rate, bad: 12, 
 const objective = (o: Record<string, unknown>) => ({ alert: null, budgetRemainingPercent: 62.4, name: 'availability', good: 99_900, goodMeans: "answers that aren't SERVFAIL", latencyMs: null, sliPercent: 99.912, summary: 'x', targetPercent: 99.9, total: 100_000, burnRates: [burn('5m', 0.4), burn('1h', 1.2), burn('3d', null)], ...o });
 const SLO = {
   enabled: true, windowDays: 30, missingNodes: ['attic'],
-  objectives: [objective({ alert: 'fast', budgetRemainingPercent: 12.5 }), objective({ name: 'latency', alert: 'ticket', budgetRemainingPercent: -3, latencyMs: 50 }), objective({ name: 'other', alert: 'slow', budgetRemainingPercent: null, sliPercent: null, total: 0 })],
+  objectives: [objective({ alert: 'fast', budgetRemainingPercent: 12.5 }), objective({ name: 'latency', alert: 'ticket', budgetRemainingPercent: -3, latencyMs: 50 }), objective({ name: 'custom-slo', alert: 'slow', budgetRemainingPercent: null, sliPercent: null, total: 0 })],
 };
 const SUMMARY = (to: boolean) => ({ activeClients: 12, blocked: 5000, blockedPercent: 20, cacheHitPercent: 62, cached: 12_000, forwarded: 8000, fromUnixSeconds: NOW - 3600, latency: [], missingNodes: [], nxdomain: 300, queries: to ? 10 : 25_000, refreshed: 100, servfail: 40, toUnixSeconds: NOW });
 const ATTRIBUTION = {
@@ -667,4 +672,345 @@ test('api_012 pseudo text never reaches a request or storage: the shared forms',
   expect(await leftovers(page), 'the device drawer').toEqual([]);
   await clean(page, sent);
   expect(sent.some((s) => s.startsWith('PUT ') && s.includes('/api/v1/clients/')) || !(await form.count()), 'a device was saved').toBe(true);
+});
+
+// A1e: what the dashboards, the query log, the traffic map, the rhythm heatmap, the flow, Analyze,
+// Explain and the anomalies show only with data a one-node test server does not have (a cluster,
+// groups, partial answers, a query log of every status, a heatmap of days, a flow that folds, a long
+// query's answers, a finding of every kind).
+const problem = (status: number, detail: string) => ({ status, json: { type: 'about:blank', title: detail, status, code: 'internal', detail } });
+const lrow = (key: string, count: number, p50: number, p90: number, p99: number, max: number) => ({ key, count, p50Ms: p50, p90Ms: p90, p99Ms: p99, p999Ms: max, maxMs: max });
+const LATENCY = {
+  path: [lrow('cache/udp', 8000, 0.2, 0.4, 0.9, 3), lrow('upstream/udp', 2500, 14, 41, 90, 210), lrow('upstream/doh', 120, 30, 80, 150, 300), lrow('synthesized/tcp', 300, 0.1, 0.2, 0.4, 2), lrow('mystery', 4, 1, 2, 3, 4)],
+  stage: [lrow('upstream', 2500, 12, 38, 80, 200), lrow('filter', 9000, 0.05, 0.1, 0.2, 0.5)],
+};
+const DASH_BUCKETS = (step: number) => {
+  const last = Math.floor(Date.now() / 1000 / step) * step;
+  return Array.from({ length: 40 }, (_, i) => {
+    const total = 200 + ((i * 37) % 90);
+    return {
+      startUnixSeconds: last - (39 - i) * step, total, byStatus: { blocked: Math.round(total * 0.2), cached: Math.round(total * 0.5), forwarded: Math.round(total * 0.25), stale: 3, local: 2 },
+      byQtype: { A: total }, byRcode: { NOERROR: total }, upstreamQueries: Math.round(total * 0.25), upstreamFailures: i % 7 === 0 ? 2 : 0,
+      byGroup: { default: Math.round(total * 0.6), kids: Math.round(total * 0.4) }, blockedByGroup: { kids: 10 }, slow: 1,
+    };
+  });
+};
+const topItem = (key: string, count: number, o: Record<string, unknown> = {}) => ({ key, count, errorBound: 0, ...o });
+const DASH_TOP: Record<string, unknown[]> = {
+  domains: [topItem('ads.example.com', 900), topItem('cdn.example.net', 700)],
+  internal: [topItem('nas.lan', 300)],
+  blocked: [topItem('track.example.net', 330)],
+  clients: [topItem('192.168.1.20', 1500, { name: 'work-pc', groups: ['default', 'kids'], byStatus: { blocked: 500, cached: 600, forwarded: 300 } })],
+};
+const UPSTREAMS = { items: [{ id: 1, name: 'quad9', breaker: 'closed', requests: 600, latencyEwmaMs: 21, failures: 0 }, { id: 2, name: 'cloudflare', breaker: 'open', requests: 200, latencyEwmaMs: 48, failures: 12 }] };
+
+test('api_012 pseudo locale leaves no literal text: both dashboards, with a cluster, groups, partial answers and no data', async ({ page }) => {
+  const sent = await watch(page);
+  await page.addInitScript(() => localStorage.setItem('wayline.mode.admin', 'advanced'));
+  type Phase = 'full' | 'partial' | 'empty' | 'error';
+  let phase = 'full' as Phase;
+  const answer = (r: Route, full: unknown, empty: unknown = { items: [] }) => r.fulfill({ json: phase === 'empty' ? empty : full });
+  await page.route('**/api/v1/cluster', (r) => r.fulfill({ json: CLUSTER3 }));
+  await page.route('**/api/v1/groups', (r) => r.fulfill({ json: { items: [{ name: 'default', color: '#4c9ffe' }, { name: 'kids', color: '#e8590c' }] } }));
+  await page.route('**/api/v1/clients/identities', (r) => answer(r, { items: [{ client: '192.168.1.20', class: 'phone' }, { client: '192.168.1.22', class: 'tv' }] }));
+  await page.route(/\/api\/v1\/stats\/slo(\?.*)?$/, (r) => r.fulfill({ json: SLO }));
+  await page.route('**/api/v1/stats/summary?**', (r) => {
+    const to = new URL(r.request().url()).searchParams.has('to');
+    if (phase === 'error') return r.fulfill(problem(500, 'the statistics store is busy'));
+    if (phase === 'empty') return r.fulfill({ json: { ...SUMMARY(to), queries: 0, blocked: 0, blockedPercent: 0, cacheHitPercent: 0, cached: 0, forwarded: 0, activeClients: 0, nxdomain: 0, servfail: 0 } });
+    return r.fulfill({ json: { ...SUMMARY(to), latency: LATENCY.path, missingNodes: phase === 'partial' ? ['attic', 'pi'] : [] } });
+  });
+  await page.route('**/api/v1/stats/timeseries?**', (r) => {
+    const step = { second: 1, minute: 60, hour: 3600 }[new URL(r.request().url()).searchParams.get('step') ?? 'minute'] ?? 60;
+    return answer(r, { items: DASH_BUCKETS(step) });
+  });
+  await page.route('**/api/v1/stats/top?**', (r) => answer(r, { items: DASH_TOP[new URL(r.request().url()).searchParams.get('kind') ?? 'domains'] ?? [] }));
+  await page.route('**/api/v1/upstreams', (r) => answer(r, UPSTREAMS));
+  await page.route('**/api/v1/stats/latency?**', (r) => answer(r, { items: LATENCY[new URL(r.request().url()).searchParams.get('by') === 'stage' ? 'stage' : 'path'] }));
+  await page.route('**/api/v1/stats/latency/heatmap?**', (r) => r.fulfill({ json: HEAT('path', ['cache', 'upstream', 'local', 'synthesized']) }));
+  await page.route('**/api/v1/stats/latency/exemplars?**', (r) => r.fulfill({ json: EXEMPLARS }));
+  await signIn(page);
+  const nodes = page.locator('.page .pill-field select').first();
+  await open(page, '/', '[data-testid="stat-queries"]');
+  await expect(page.getByTestId('slo-availability')).toBeVisible();
+  await expect(page.locator('table.times tbody tr').first()).toBeVisible();
+  await expect(page.getByTestId('devices-by-type')).toBeVisible();
+  await expect(nodes).toBeVisible();
+  expect(await leftovers(page), 'the dashboard, advanced: service level, where time goes, upstreams, lists, clients by type').toEqual([]);
+  await nodes.selectOption('site:k8s');
+  await page.locator('.views button').last().click();
+  expect(await leftovers(page), 'a site chosen, the upstream exchanges chart').toEqual([]);
+  await nodes.selectOption('node:n-bbbb2222');
+  await page.getByTestId('domains-internal-tab').click();
+  await page.getByTestId('time-heatmap-tab').click();
+  await expect(page.getByTestId('latency-heatmap')).toBeVisible();
+  expect(await leftovers(page), 'another node chosen, internal names, the latency heatmap').toEqual([]);
+  await open(page, '/?view=legacy', '[data-testid="slo-card"]');
+  await expect(page.getByTestId('client-split').first()).toBeVisible();
+  expect(await leftovers(page), 'the previous dashboard, advanced').toEqual([]);
+  const states: [Phase, string, string][] = [
+    ['partial', '.notice.warn', 'partial answers'],
+    ['empty', '.empty', 'no data'],
+    ['error', '[role="alert"]', 'an error'],
+  ];
+  for (const [p, ready, what] of states) {
+    phase = p;
+    for (const hash of ['/?view=legacy', '/?view=new']) {
+      await open(page, hash, '[data-testid="stat-queries"], .kpis');
+      await page.reload();
+      await expect(page.locator(ready).first()).toBeVisible();
+      expect(await leftovers(page), `${hash}: ${what}`).toEqual([]);
+    }
+  }
+  await clean(page, sent);
+});
+
+const QROW = (i: number, o: Record<string, unknown>) => ({
+  answers: 1, client: '192.168.1.20', clientName: 'work-pc', group: 'kids', list: 'ads', name: 'blocked.example', node: 'pi', proto: 'udp', qtype: 'A', rcode: null, responseBytes: 64, rule: '||blocked.example^',
+  status: 'blocked', time: T0, totalMs: 0.4, tsUnixMicros: Date.parse(T0) * 1000 - i, upstreamMs: 0, ...o,
+});
+const QROWS = [
+  QROW(0, {}),
+  QROW(1, { name: 'plain.example', status: 'forwarded', list: null, rule: null, group: null, node: null, totalMs: 38.5, upstreamMs: 35, clientName: null, client: '192.168.1.33' }),
+  QROW(2, { name: 'refused.example', status: 'refused', rcode: 'REFUSED', list: null, rule: null, qtype: 'AAAA', totalMs: 0.1 }),
+  QROW(3, { name: 'servfail.example', status: 'servfail', rcode: 'SERVFAIL', list: 'shadow', rule: 'rule-9', qtype: 'MX', totalMs: 1200, upstreamMs: 1190 }),
+];
+
+test('api_012 pseudo locale leaves no literal text: the query log, filtered, live, empty and failing', async ({ page }) => {
+  const sent = await watch(page);
+  let mode: 'rows' | 'none' | 'error' = 'rows';
+  await page.route('**/api/v1/groups', (r) => r.fulfill({ json: { items: [{ name: 'default', color: '#4c9ffe' }, { name: 'kids', color: '#e8590c' }] } }));
+  await page.route('**/api/v1/queries?**', (r) => {
+    if (mode === 'error') return r.fulfill(problem(500, 'the log store is being rebuilt'));
+    return r.fulfill({
+      json: { items: mode === 'none' ? [] : QROWS, nextCursor: mode === 'none' ? null : 'c-2', scanned: { blocksRead: 12, blocksTotal: 340, rowsScanned: 12_000, segments: 5 }, missingNodes: mode === 'none' ? [] : ['attic'] },
+    });
+  });
+  await signIn(page);
+  const filters =
+    'name=blocked&match=!suffix&client=192.168.1.20&clientNot=true&status=blocked,cached&statusNot=true&qtype=A&qtypeNot=true&rcode=NXDOMAIN&rcodeNot=true&minLatencyMs=5&from=-1h&group=kids';
+  await open(page, `/queries?${filters}&trace=0af7651916cd43dd8448eb211c80319c`, '[data-testid="trace-filter"]');
+  await expect(page.locator('table.log tbody tr').first()).toBeVisible();
+  await expect(page.locator('.row.foot button')).toBeVisible();
+  expect(await leftovers(page), 'the filters, a trace, rows of every status, the footer with a node not reached').toEqual([]);
+  await page.locator('table.log tbody tr td:last-child button').first().click();
+  await expect(page.locator('.drawer').first()).toBeVisible();
+  await expect(page.getByTestId('explain-flow')).toBeVisible();
+  expect(await leftovers(page), 'the why drawer of a logged query').toEqual([]);
+  await page.keyboard.press('Escape');
+  await open(page, `/queries?${filters}`, 'table.log tbody tr');
+  await page.locator('.live-toggle input').check();
+  await expect(page.locator('.live-toggle .badge')).toBeVisible();
+  await expect(page.locator('.notice.warn').first()).toBeVisible();
+  expect(await leftovers(page), 'live, with filters it ignores').toEqual([]);
+  await page.locator('.live-toggle input').uncheck();
+  mode = 'none';
+  await open(page, '/queries?name=nothing-matches', '.empty');
+  expect(await leftovers(page), 'no query matches').toEqual([]);
+  mode = 'error';
+  await open(page, '/queries', '[role="alert"]');
+  expect(await leftovers(page), 'an error').toEqual([]);
+  await clean(page, sent);
+});
+
+const TRAFFIC_TOP = (kind: string) =>
+  kind === 'blocked'
+    ? [topItem('track.example.net', 330), topItem('ads.example.com', 120), topItem('x.ads.example.co.uk', 60)]
+    : [
+        ...Array.from({ length: 12 }, (_, i) => topItem(`n${i}.streamco.example`, 500 - i * 20)),
+        topItem('track.example.net', 430), topItem('ads.example.com', 220), topItem('x.ads.example.co.uk', 90), topItem('www.example.org', 150),
+      ];
+const HEATMAP = (url: URL) => {
+  const grain = url.searchParams.get('grain') ?? '15m';
+  const slot = ({ hour: 3600, '15m': 900, minute: 60 } as Record<string, number>)[grain] ?? 900;
+  const days = ({ '-24h': 1, '-7d': 7, '-30d': 30, '-90d': 90 } as Record<string, number>)[url.searchParams.get('from') ?? '-7d'] ?? 7;
+  const kind = url.searchParams.get('kind') ?? 'network';
+  const dayEnd = Math.floor(Date.now() / 1000 / 86400) * 86400 + 86400;
+  const n = (days * 86400) / slot;
+  const starts = Array.from({ length: n }, (_, i) => dayEnd - (n - i) * slot);
+  return {
+    covered: kind === 'network' ? null : starts.map((_, i) => i % 9 !== 4), from: T0, grain, key: url.searchParams.get('key'), kind, measure: url.searchParams.get('measure') ?? 'queries',
+    missingNodes: ['attic'], precision: kind === 'network' ? 'exact' : 'topList', slotSeconds: slot, starts, to: T0,
+    values: starts.map((t, i) => Math.round(40 * (1 + Math.sin(((((t % 86400) / 3600) - 6) / 24) * 2 * Math.PI)) * (1 + (i % 5) / 10))),
+  };
+};
+const FLOW_FOLD = {
+  ...FLOW, client: null, partial: false, source: 'buckets', truncated: false,
+  nodes: [fnode('group', 'default', 995), fnode('group', 'kids', 198), fnode('group', 'iot', 4), fnode('group', 'tv', 3), fnode('status', 'cached', 500), fnode('status', 'forwarded', 600), fnode('status', 'blocked', 100), fnode('upstream', 'quad9', 400), fnode('rcode', 'NOERROR', 1100), fnode('rcode', 'SERVFAIL', 20)],
+  links: [
+    flink('group:default', 'status:cached', 400), flink('group:default', 'status:forwarded', 500), flink('group:default', 'status:blocked', 95), flink('group:kids', 'status:cached', 98), flink('group:kids', 'status:forwarded', 100),
+    flink('group:iot', 'status:cached', 2), flink('group:iot', 'status:blocked', 2), flink('group:tv', 'status:blocked', 3), flink('status:forwarded', 'upstream:quad9', 400),
+    flink('upstream:quad9', 'rcode:NOERROR', 380), flink('upstream:quad9', 'rcode:SERVFAIL', 20, true), flink('status:cached', 'rcode:NOERROR', 500),
+  ],
+};
+
+test('api_012 pseudo locale leaves no literal text: the traffic map, the rhythm heatmap and the flow, with data', async ({ page }) => {
+  const sent = await watch(page);
+  await page.route('**/api/v1/services', (r) => r.fulfill({ json: { items: [{ id: 'streamco', name: 'StreamCo', category: 'streaming', domains: [...Array.from({ length: 12 }, (_, i) => `n${i}.streamco.example`)] }] } }));
+  await page.route('**/api/v1/stats/top?**', (r) => r.fulfill({ json: { items: TRAFFIC_TOP(new URL(r.request().url()).searchParams.get('kind') ?? 'domains') } }));
+  await page.route('**/api/v1/stats/heatmap?**', (r) => r.fulfill({ json: HEATMAP(new URL(r.request().url())) }));
+  await page.route('**/api/v1/stats/flow?**', (r) => {
+    const client = new URL(r.request().url()).searchParams.get('client');
+    return r.fulfill({ json: client ? { ...FLOW_FOLD, client, source: 'querylog', partial: true, truncated: true, missingNodes: ['attic'] } : FLOW_FOLD });
+  });
+  await signIn(page);
+  await open(page, '/traffic', 'a.tile');
+  await page.locator('a.tile').first().hover({ position: { x: 5, y: 5 } });
+  await expect(page.locator('.details .members')).toBeVisible();
+  expect(await leftovers(page), 'the traffic map and a tile with its names').toEqual([]);
+  await page.locator('.page-head .seg').first().locator('button').nth(2).click();
+  await page.locator('.page-head .pill-field select').selectOption('previous');
+  await expect(page.locator('a.tile').first()).toBeVisible();
+  expect(await leftovers(page), 'names, the previous hour').toEqual([]);
+  const drawn = () => page.evaluate(() => (window as unknown as { __i18aCanvas: string[] }).__i18aCanvas.length);
+  const before = await drawn();
+  await open(page, '/heatmap', '[data-testid="heatmap-canvas"]');
+  await expect.poll(drawn).toBeGreaterThan(before);
+  await page.getByTestId('heatmap-canvas').hover({ position: { x: 200, y: 60 } });
+  await expect(page.getByTestId('heatmap-tip')).toBeVisible();
+  expect(await leftovers(page), 'the heatmap, its canvas text, a cell and the legend').toEqual([]);
+  await page.getByTestId('heatmap-fold').check();
+  await page.getByTestId('heatmap-canvas').hover({ position: { x: 120, y: 40 } });
+  await page.locator('[data-testid="heatmap"] button.link').click();
+  await expect(page.getByTestId('heatmap-table')).toBeVisible();
+  expect(await leftovers(page), 'a typical week, as a table').toEqual([]);
+  await page.locator('[data-testid="heatmap"] button.link').click();
+  await open(page, '/heatmap?kind=client&key=192.168.1.20&measure=blocked', '[data-testid="heatmap-canvas"]');
+  await expect(page.getByTestId('heatmap-day')).toBeVisible();
+  expect(await leftovers(page), "a device's heatmap with its coverage").toEqual([]);
+  await open(page, '/heatmap?kind=name', '[data-testid="heatmap-key"]');
+  expect(await leftovers(page), 'a name to pick').toEqual([]);
+  await open(page, '/flow', '[data-testid="flow-svg"]');
+  await expect(page.getByTestId('flow-node').first()).toBeVisible();
+  await page.getByTestId('flow-node').first().hover({ position: { x: 3, y: 3 } });
+  await expect(page.getByTestId('flow-tip')).toBeVisible();
+  expect(await leftovers(page), 'the flow with its small groups folded and a node tip').toEqual([]);
+  await page.getByTestId('flow-link').first().focus();
+  await page.getByTestId('flow-live').check();
+  await expect(page.getByTestId('flow-updated')).toBeVisible();
+  await page.getByTestId('flow-table-toggle').click();
+  await expect(page.getByTestId('flow-table')).toBeVisible();
+  expect(await leftovers(page), 'live, and the flow as a table').toEqual([]);
+  await open(page, '/flow?client=192.168.1.20', '[data-testid="flow-partial"]');
+  await expect(page.getByTestId('flow-truncated')).toBeVisible();
+  expect(await leftovers(page), "a device's flow from the query log, partial and cut short").toEqual([]);
+  await clean(page, sent);
+});
+
+const VQ = (o: Record<string, unknown>) => ({
+  columns: ['name', 'count', 'p95(latency)'], cost: { blocks: 40, elapsedMs: 12, estimatedRows: 20_000, rowsMatched: 3, rowsScanned: 12_000, segments: 5 }, groups: 3, missingNodes: [], note: null,
+  query: 'from -24h | top 3 name', rows: [['ads.example.com', 900, 41.5], ['cdn.example.net', 700, null]], source: 'querylog', truncated: false, truncatedReason: null, ...o,
+});
+
+test('api_012 pseudo locale leaves no literal text: Analyze and Explain, with answers, estimates and errors', async ({ page }) => {
+  const sent = await watch(page);
+  await page.route('**/api/v1/analytics/vqlog?**', (r) => {
+    const url = new URL(r.request().url());
+    const q = url.searchParams.get('q') ?? '';
+    if (url.searchParams.get('dryRun') === 'true') return r.fulfill({ json: VQ({ query: q, rows: [], groups: 0, cost: { blocks: 40, elapsedMs: 1, estimatedRows: 20_000, rowsMatched: 0, rowsScanned: 0, segments: 5 } }) });
+    if (q.includes('#bad')) return r.fulfill(problem(400, 'unknown stage "frm" at 1'));
+    if (q.includes('#none')) return r.fulfill({ json: VQ({ query: q, rows: [], groups: 0 }) });
+    if (q.includes('#odd')) return r.fulfill({ json: VQ({ query: q, truncated: true, truncatedReason: 'the scan limit was reached', missingNodes: ['attic'], source: 'rollups', note: 'The window is longer than the log keeps.' }) });
+    return r.fulfill({ json: VQ({ query: q }) });
+  });
+  await signIn(page);
+  await open(page, '/analyze?q=from -24h | top 3 name', '[data-testid="vqlog-result"]');
+  expect(await leftovers(page), 'a result with its cost').toEqual([]);
+  await open(page, '/analyze?q=from -24h | top 3 name&estimate=1', '[data-testid="vqlog-result"]');
+  expect(await leftovers(page), 'an estimate').toEqual([]);
+  await open(page, '/analyze?q=from -30d | top 1 name %23odd', '[data-testid="vqlog-source"]');
+  await expect(page.getByTestId('vqlog-note')).toBeVisible();
+  expect(await leftovers(page), 'partial, from the rollups, with a note').toEqual([]);
+  await open(page, '/analyze?q=from -24h | where x = y %23none', '.empty');
+  expect(await leftovers(page), 'nothing matched').toEqual([]);
+  await open(page, '/analyze?q=frm -24h %23bad', '[role="alert"]');
+  expect(await leftovers(page), 'an error').toEqual([]);
+  await open(page, '/analyze?tab=budget', 'h1');
+  expect(await leftovers(page), 'the error budget tab').toEqual([]);
+  await page.route('**/api/v1/explain?**', (r) => r.fulfill(problem(400, 'name is not a valid DNS name')));
+  await open(page, '/explain?name=bad..name', '[role="alert"]');
+  expect(await leftovers(page), 'an explanation that failed').toEqual([]);
+  await page.unroute('**/api/v1/explain?**');
+  await open(page, '/explain?name=ads.example.com&client=127.0.1.11', '[data-testid="explain-flow"]');
+  expect(await leftovers(page), 'an explanation').toEqual([]);
+  await clean(page, sent);
+});
+
+const FINDING = (id: string, kind: string, o: Record<string, unknown> = {}) => ({ ...BEACON(id, kind), ...o });
+const FINDINGS_ALL = {
+  items: [
+    FINDING('f-1', 'beacon', { clientName: 'work-pc', nodes: ['pi', 'attic'] }),
+    FINDING('f-2', 'rate_spike', { domain: null, rhythm: null }),
+    FINDING('f-3', 'domain_volume', { informational: true, rhythm: null }),
+    FINDING('f-4', 'drift', { domain: null, rhythm: null }),
+    FINDING('f-5', 'chatty_loop'),
+    FINDING('f-6', 'nxdomain_storm', { domain: null, rhythm: null, windowSeconds: 300 }),
+    FINDING('f-7', 'reverse_sweep', { domain: null, rhythm: null, stormMute: 'old-storm-mute', windowSeconds: 86_400 }),
+    FINDING('f-8', 'reverse_sweep', { domain: null, rhythm: null, stormMute: 'file-storm-mute', client: '192.168.1.43' }),
+    FINDING('f-9', 'dga', { rhythm: null }),
+    FINDING('f-10', 'brand_new', { domain: null, rhythm: null }),
+    FINDING('f-11', 'beacon', { mutedBy: 'noisy-tv', client: '192.168.1.30', clientName: 'den-tv' }),
+    FINDING('f-12', 'drift', { acknowledged: { at: T0, by: 'admin', note: 'looked fine' }, domain: null, rhythm: null }),
+    FINDING('f-13', 'drift', { acknowledged: { at: T0, by: 'pi', note: null }, domain: null, rhythm: null }),
+  ],
+};
+const mute = (name: string, source: string, definition: Record<string, unknown>) => ({ kind: 'anomaly_mute', name, source, definition });
+const MUTES = {
+  items: [
+    mute('noisy-tv', 'api', { devices: ['192.168.1.30'], groups: ['kids'], kinds: ['beacon', 'drift'], expires: '2099-01-01T00:00:00Z', note: 'it phones home on purpose' }),
+    mute('old-storm-mute', 'api', { groups: ['default'], kinds: ['nxdomain_storm'], expires: '2020-01-01T00:00:00Z' }),
+    mute('file-storm-mute', 'file', { devices: ['192.168.1.43'], kinds: ['nxdomain_storm', 'something_else'] }),
+  ],
+};
+
+test('api_012 pseudo locale leaves no literal text: the anomalies of every kind, their mutes and actions', async ({ page }) => {
+  const sent = await watch(page);
+  let items: unknown[] = FINDINGS_ALL.items;
+  let failing = false;
+  await page.route('**/api/v1/analytics/anomalies?**', (r) => r.fulfill({ json: { items } }));
+  await page.route('**/api/v1/config/entries?**', (r) => r.fulfill({ json: items.length ? MUTES : { items: [] } }));
+  await page.route('**/api/v1/analytics/new-domains?**', (r) =>
+    r.fulfill({ json: { items: items.length ? [{ client: '192.168.1.20', clientName: 'work-pc', dgaScore: 0.85, domain: 'xkqjzv.example', time: T0 }, { client: '192.168.1.21', clientName: null, dgaScore: 0.2, domain: 'docs.example.org', time: T0 }] : [] } }),
+  );
+  await page.route('**/api/v1/analytics/anomalies/acknowledge', (r) => (failing ? r.fulfill(problem(500, 'the acknowledgement could not be stored')) : r.fallback()));
+  await page.route('**/api/v1/anomaly-mutes/**', (r) => {
+    if (r.request().method() === 'DELETE') return r.fulfill(problem(409, 'the mute is held by the config file'));
+    const dry = new URL(r.request().url()).searchParams.get('dryRun') === 'true';
+    return r.fulfill({ json: { applied: !dry, configVersion: 5, impact: 'Hides 3 findings from the badge, the alerts and the metrics.', keepInGit: dry ? null : '[[anomaly_mutes]]\nname = "x"\n', warnings: [], recentQueries: 0 } });
+  });
+  await signIn(page);
+  await open(page, '/anomalies', '[data-testid="anomaly"]');
+  await expect(page.getByTestId('storm-mute-hint').first()).toBeVisible();
+  await expect(page.getByTestId('mutes')).toBeVisible();
+  expect(await leftovers(page), 'findings of every kind, a sweep with a mute that no longer covers it, the mutes, new domains').toEqual([]);
+  await page.getByTestId('show-acknowledged').check();
+  await page.getByTestId('show-muted').check();
+  await expect(page.getByTestId('muted').first()).toBeVisible();
+  await expect(page.getByTestId('acknowledged').first()).toBeVisible();
+  expect(await leftovers(page), 'acknowledged and muted findings shown').toEqual([]);
+  await page.getByTestId('show-acknowledged').uncheck();
+  await page.getByTestId('show-muted').uncheck();
+  failing = true;
+  await page.getByTestId('ack-all').click();
+  await expect(page.locator('[role="alert"]').first()).toBeVisible();
+  await page.getByTestId('remove-storm-mute').click();
+  expect(await leftovers(page), 'actions that fail').toEqual([]);
+  await page.getByTestId('mute').first().click();
+  await expect(page.getByTestId('mute-preview')).toBeVisible();
+  await page.getByTestId('mute-save').click();
+  await expect(page.getByTestId('mute-saved')).toBeVisible();
+  expect(await leftovers(page), 'a mute saved').toEqual([]);
+  items = FINDINGS_ALL.items.filter((f) => (f as { id: string }).id === 'f-12' || (f as { id: string }).id === 'f-13');
+  await page.reload();
+  await expect(page.locator('.empty').first()).toBeVisible();
+  expect(await leftovers(page), 'every finding acknowledged').toEqual([]);
+  items = FINDINGS_ALL.items.filter((f) => (f as { id: string }).id === 'f-11');
+  await page.reload();
+  await expect(page.locator('.empty').first()).toBeVisible();
+  expect(await leftovers(page), 'one muted finding hidden').toEqual([]);
+  items = [];
+  await page.reload();
+  await expect(page.locator('.empty').first()).toBeVisible();
+  expect(await leftovers(page), 'nothing unusual').toEqual([]);
+  await clean(page, sent);
 });
