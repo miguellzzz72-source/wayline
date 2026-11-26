@@ -1,3 +1,38 @@
+<script module lang="ts">
+  // REQ: API-012 — the binder and the device kinds' names are made once for the file, not once per
+  // chip: the chip is a row of the query log, and the kinds are read only in the name drawer's list.
+  import { tk, tr, type Msg } from '../i18n';
+  import T from '../i18n/T.svelte';
+  const { t, m } = tr('clientChip');
+
+  const kinds = ['phone', 'tablet', 'laptop', 'desktop', 'tv', 'streaming', 'speaker', 'console', 'camera', 'doorbell', 'plug', 'bulb', 'thermostat', 'hub', 'vacuum', 'printer', 'nas', 'network', 'appliance', 'wearable', 'car', 'other', 'unknown'];
+  /** How each kind is named in the list (the value sent stays the kind). */
+  const KIND_TEXT: Record<string, Msg> = {
+    phone: m('phone'),
+    tablet: m('tablet'),
+    laptop: m('laptop'),
+    desktop: m('desktop'),
+    tv: m('tv'),
+    streaming: m('streaming'),
+    speaker: m('speaker'),
+    console: m('console'),
+    camera: m('camera'),
+    doorbell: m('doorbell'),
+    plug: m('plug'),
+    bulb: m('bulb'),
+    thermostat: m('thermostat'),
+    hub: m('hub'),
+    vacuum: m('vacuum'),
+    printer: m('printer'),
+    nas: m('nas'),
+    network: m('network'),
+    appliance: m('appliance'),
+    wearable: m('wearable'),
+    car: m('car'),
+    other: m('other'),
+  };
+</script>
+
 <script lang="ts">
   // REQ: API-010 — a device anywhere in the UI (top clients, query log, live tail): a menu with
   // "Name this device…", "Add to group…", and "Show queries". Naming stores a device through
@@ -39,7 +74,11 @@
   const label = $derived(workload ? (name ?? workload.name) : (name ?? ip));
   const tip = $derived(
     workload
-      ? `Kubernetes workload ${workload.name}${pod ? ` (pod ${pod}, ${ip})` : workload.pods.length ? ` (pods: ${workload.pods.map((p) => p.name).join(', ')})` : ''}`
+      ? pod
+        ? t('Kubernetes workload {name} (pod {pod}, {ip})', { name: workload.name, pod, ip })
+        : workload.pods.length
+          ? t('Kubernetes workload {name} (pods: {pods})', { name: workload.name, pods: workload.pods.map((p) => p.name).join(', ') })
+          : t('Kubernetes workload {name}', { name: workload.name })
       : name
         ? `${name} (${ip})`
         : ip,
@@ -73,27 +112,27 @@
   const macChosen = $derived(offerMac && useMac);
   /** The device the form edits: the one that has the MAC when the MAC is chosen, else the one at this address. */
   const target = $derived(macChosen && heldElsewhere ? macHolder : existing);
-  const macSource = $derived(recognition?.macFrom === 'neighbor' ? 'seen on this network' : 'from your router');
+  const macSource = $derived(recognition?.macFrom === 'neighbor' ? t('seen on this network') : t('from your router'));
   /** What keeps vouching for the MAC, and what it can't follow: the sentence says so, not just that the MAC "follows". */
   const macVouch = $derived(
     recognition?.macFrom === 'neighbor'
-      ? "this server's neighbor table still holds this MAC at one address"
-      : 'your router still reports this MAC at one address (IPv4 only)',
+      ? t("this server's neighbor table still holds this MAC at one address")
+      : t('your router still reports this MAC at one address (IPv4 only)'),
   );
   /** Why the address, not the MAC, is what the form starts with. */
   const macReason = $derived(
     recognition?.macShared
       ? recognition.macFrom === 'neighbor'
-        ? "This server's neighbor table holds this MAC address at more than one address (a range extender or bridge may share it), so it can't tell these devices apart."
-        : "Your router reports this MAC address at more than one address (a range extender or bridge may share it), so it can't tell these devices apart."
+        ? t("This server's neighbor table holds this MAC address at more than one address (a range extender or bridge may share it), so it can't tell these devices apart.")
+        : t("Your router reports this MAC address at more than one address (a range extender or bridge may share it), so it can't tell these devices apart.")
       : recognition?.macFrom === 'neighbor'
-        ? "Only this server sees this MAC address directly: other servers in your cluster, or one in Docker or Kubernetes, won't recognize the device by it."
+        ? t("Only this server sees this MAC address directly: other servers in your cluster, or one in Docker or Kubernetes, won't recognize the device by it.")
         : '',
   );
   /** Who the sentences below talk about. */
-  const who = $derived(macChosen ? `this device (${mac}, now at ${ip})` : ip);
-  const article = (p: string) => (/^[aeiou]/i.test(p) ? 'an' : 'a');
-  const kinds = ['phone', 'tablet', 'laptop', 'desktop', 'tv', 'streaming', 'speaker', 'console', 'camera', 'doorbell', 'plug', 'bulb', 'thermostat', 'hub', 'vacuum', 'printer', 'nas', 'network', 'appliance', 'wearable', 'car', 'other', 'unknown'];
+  const who = $derived(macChosen ? t('this device ({mac}, now at {ip})', { mac, ip }) : ip);
+  /** An English article goes with the product's name: one message for each (REQ: API-012). */
+  const an = (p: string) => /^[aeiou]/i.test(p);
   let busy = $state(false);
   // The form appears only once its data is in, so a slow load can't wipe what was typed.
   let loading = $state(false);
@@ -152,7 +191,7 @@
     error = '';
     try {
       await api.putWorkloadGroup(workload.name, wGroup);
-      done = `Saved. ${workload.name}'s next query uses ${wGroup}.`;
+      done = t("Saved. {name}'s next query uses {group}.", { name: workload.name, group: wGroup });
       void loadWorkloads(true);
       onchanged?.(workload.name);
     } catch (e) {
@@ -261,7 +300,7 @@
     ev.preventDefault();
     const n = newName.trim();
     if (!n) {
-      error = 'Give the device a name.';
+      error = t('Give the device a name.');
       return;
     }
     busy = true;
@@ -275,8 +314,8 @@
       });
       done =
         r.recentQueries > 0
-          ? `Saved. ${r.recentQueries} recent queries now show “${n}”.`
-          : `Saved. Queries from ${who} now show “${n}”.`;
+          ? t('Saved. {n} recent queries now show “{name}”.', { n: r.recentQueries, name: n })
+          : t('Saved. Queries from {who} now show “{name}”.', { who, name: n });
       onchanged?.(n);
     } catch (e) {
       error = e instanceof ApiError && e.hint ? `${e.message} ${e.hint}` : e instanceof Error ? e.message : String(e);
@@ -299,122 +338,158 @@
       e.stopPropagation();
       open = !open;
     }}
-    >{#if workload}<span class="glyph" aria-label="Kubernetes workload"><Icon name="workload" size={14} /></span>{/if}{display ?? label}</button
+    >{#if workload}<span class="glyph" aria-label={t('Kubernetes workload')}><Icon name="workload" size={14} /></span>{/if}{display ?? label}</button
   >
   {#if open}
-    <span class="menu" role="menu" aria-label={`Device ${ip}`}>
+    <span class="menu" role="menu" aria-label={t('Device {ip}', { ip })}>
       {#if canEdit && workload}
-        <button role="menuitem" disabled title="Kubernetes names workloads">Name this device… <span class="muted small">(named by Kubernetes)</span></button>
-        <button role="menuitem" onclick={editWorkload}>Add to group…</button>
+        <button role="menuitem" disabled title={t('Kubernetes names workloads')}>{t('Name this device…')} <span class="muted small">{t('(named by Kubernetes)')}</span></button>
+        <button role="menuitem" onclick={editWorkload}>{t('Add to group…')}</button>
       {:else if canEdit}
-        <button role="menuitem" onclick={() => edit('name')}>Name this device…</button>
-        <button role="menuitem" onclick={() => edit('groups')}>Add to group…</button>
+        <button role="menuitem" onclick={() => edit('name')}>{t('Name this device…')}</button>
+        <button role="menuitem" onclick={() => edit('groups')}>{t('Add to group…')}</button>
       {/if}
-      <a role="menuitem" href={href('/queries', { client: workload ? workload.name : ip })} onclick={close}>Show queries</a>
+      <a role="menuitem" href={href('/queries', { client: workload ? workload.name : ip })} onclick={close}>{t('Show queries')}</a>
     </span>
   {/if}
 </span>
 
 {#if editing === 'workload' && workload}
-  <Drawer title="Put the workload in a group" onclose={() => (editing = null)}>
+  <Drawer title={t('Put the workload in a group')} onclose={() => (editing = null)}>
     {#if loading}
-      <p class="muted" role="status" aria-live="polite">Loading…</p>
+      <p class="muted" role="status" aria-live="polite">{t('Loading…')}</p>
     {:else}
       <form class="stack" onsubmit={saveWorkload} data-testid="workload-group-form">
         <p class="muted small">
-          <b>{workload.name}</b> is a Kubernetes workload: its name comes from Kubernetes.
-          {#if workload.group}Its group is {workload.group} now (set by its {groupFromText[workload.groupFrom] ?? workload.groupFrom}).{:else}It has no
-            group of its own now: its network's group applies.{/if} This adds a rule for exactly this workload; a <code>wayline.io/group</code> label on its pods or namespace still
-          wins, and is the way to do it from Git.<HelpButton id="kubernetes-workloads" />
+          <T ctx="clientChip" msg={'<b>{name}</b> is a Kubernetes workload: its name comes from Kubernetes.'} params={{ name: workload.name }}
+            >{#snippet b(text: string)}<b translate="no">{text}</b>{/snippet}</T
+          >
+          {#if workload.group}{t('Its group is {group} now (set by its {from}).', { group: workload.group, from: groupFromText(workload.groupFrom) })}{:else}{t(
+              "It has no group of its own now: its network's group applies.",
+            )}{/if}
+          <T
+            ctx="clientChip"
+            msg={'This adds a rule for exactly this workload; a <groupkey/> label on its pods or namespace still wins, and is the way to do it from Git.'}
+            >{#snippet groupkey()}<code translate="no">wayline.io/group</code>{/snippet}</T
+          ><HelpButton id="kubernetes-workloads" />
         </p>
         <label>
-          Group
-          <select bind:value={wGroup} onchange={() => (preview = null)} aria-label="Group">
-            <option value="" disabled>Choose a group</option>
-            {#each groups as g (g.name)}<option value={g.name}>{g.name}</option>{/each}
+          {t('Group')}
+          <select bind:value={wGroup} onchange={() => (preview = null)} aria-label={t('Group')}>
+            <option value="" disabled>{t('Choose a group')}</option>
+            {#each groups as g (g.name)}<option value={g.name} translate="no">{g.name}</option>{/each}
           </select>
         </label>
         {#if preview}
           <div class="notice" data-testid="workload-dry-run">
             <p class="impact">{preview.impact}</p>
-            {#if preview.keepInGit}<pre class="small">{preview.keepInGit}</pre>{/if}
+            {#if preview.keepInGit}<pre class="small" translate="no">{preview.keepInGit}</pre>{/if}
           </div>
         {/if}
         {#if error}<p class="notice bad" role="alert">{error}</p>{/if}
         {#if done}<p class="notice ok" role="status">{done}</p>{/if}
         <div class="row">
           {#if !preview}
-            <button type="button" class="primary" disabled={busy || !wGroup} onclick={previewWorkload}>{busy ? 'Checking…' : 'Preview'}</button>
+            <button type="button" class="primary" disabled={busy || !wGroup} onclick={previewWorkload}>{busy ? t('Checking…') : t('Preview')}</button>
           {:else}
-            <button type="submit" class="primary" disabled={busy || !!done}>{busy ? 'Saving…' : 'Save'}</button>
+            <button type="submit" class="primary" disabled={busy || !!done}>{busy ? t('Saving…') : t('Save')}</button>
           {/if}
-          <button type="button" onclick={() => (editing = null)}>Close</button>
+          <button type="button" onclick={() => (editing = null)}>{t('Close')}</button>
         </div>
       </form>
     {/if}
   </Drawer>
 {:else if editing === 'name' || editing === 'groups'}
-  <Drawer title={editing === 'name' ? 'Name this device' : 'Add to a group'} onclose={() => (editing = null)}>
+  <Drawer title={editing === 'name' ? t('Name this device') : t('Add to a group')} onclose={() => (editing = null)}>
     {#if loading}
-      <p class="muted" role="status" aria-live="polite">Loading…</p>
+      <p class="muted" role="status" aria-live="polite">{t('Loading…')}</p>
     {:else if existing && existing.source === 'file'}
       <p class="notice">
-        <b>{existing.name}</b> is defined in the configuration file, so it's changed there, not here.
+        <T ctx="clientChip" msg={"<b>{name}</b> is defined in the configuration file, so it's changed there, not here."} params={{ name: existing.name }}
+          >{#snippet b(text: string)}<b translate="no">{text}</b>{/snippet}</T
+        >
       </p>
     {:else}
       <form class="stack" onsubmit={save}>
         <p class="muted small">
-          Queries from {#if macChosen}this device (<code>{mac}</code>, now at <code>{ip}</code>){:else}<code>{ip}</code>{/if} will show this name
-          everywhere, including past ones. The device is recognized by {matchFor().join(', ')}.
+          {#if macChosen}
+            <T
+              ctx="clientChip"
+              msg={'Queries from this device (<code>{mac}</code>, now at <code>{ip}</code>) will show this name everywhere, including past ones. The device is recognized by {keys}.'}
+              params={{ mac, ip, keys: matchFor().join(', ') }}>{#snippet code(text: string)}<code translate="no">{text}</code>{/snippet}</T
+            >
+          {:else}
+            <T
+              ctx="clientChip"
+              msg={'Queries from <code>{ip}</code> will show this name everywhere, including past ones. The device is recognized by {keys}.'}
+              params={{ ip, keys: matchFor().join(', ') }}>{#snippet code(text: string)}<code translate="no">{text}</code>{/snippet}</T
+            >
+          {/if}
         </p>
         <label>
-          Name
-          <input name="device-name" bind:value={newName} placeholder="Living room TV" maxlength="64" required />
+          {t('Name')}
+          <input name="device-name" bind:value={newName} placeholder={t('Living room TV')} maxlength="64" required />
         </label>
         <HelpButton id="device-name" />
         {#if identity?.available && identity.level !== 'unknown' && identity.product && identity.source !== 'override'}
           <p class="muted small" data-testid="identity-suggestion">
-            Looks like {article(identity.product)} {identity.product} ({identity.level}).
-            {#if identity.suggestedGroup}The {identity.suggestedGroup} group asks for this kind of device.{/if}
+            {an(identity.product)
+              ? t('Looks like an {product} ({level}).', { product: identity.product, level: identity.level })
+              : t('Looks like a {product} ({level}).', { product: identity.product, level: identity.level })}
+            {#if identity.suggestedGroup}{t('The {group} group asks for this kind of device.', { group: identity.suggestedGroup })}{/if}
           </p>
         {/if}
         <label>
-          What it is
-          <select bind:value={kind} aria-label="What it is">
-            <option value="">Let Wayline guess</option>
-            {#each kinds as k (k)}<option value={k}>{k === 'unknown' ? 'unknown (stop guessing)' : k}</option>{/each}
+          {t('What it is')}
+          <select bind:value={kind} aria-label={t('What it is')}>
+            <option value="">{t('Let Wayline guess')}</option>
+            {#each kinds as k (k)}<option value={k}>{k === 'unknown' ? t('unknown (stop guessing)') : tk(KIND_TEXT[k])}</option>{/each}
           </select>
         </label>
         <fieldset>
-          <legend>Groups <span class="muted small">(first one's settings apply)</span><HelpButton id="device-groups" /></legend>
+          <legend>{t('Groups')} <span class="muted small">{t("(first one's settings apply)")}</span><HelpButton id="device-groups" /></legend>
           {#each groups as g (g.name)}
-            <label class="check"><input type="checkbox" checked={chosen.includes(g.name)} onchange={() => toggle(g.name)} /> {g.name}</label>
+            <label class="check" translate="no"><input type="checkbox" checked={chosen.includes(g.name)} onchange={() => toggle(g.name)} /> {g.name}</label>
           {/each}
         </fieldset>
         {#if offerMac}
           <!-- REQ: FLT-006, API-010 (ADR-183) — a MAC address follows the device when its address changes. -->
           <fieldset data-testid="recognize-by">
-            <legend>Recognize it by<HelpButton id="device-mac" /></legend>
+            <legend>{t('Recognize it by')}<HelpButton id="device-mac" /></legend>
             <label class="check">
               <input type="radio" name="recognize-by" value="mac" checked={useMac} onchange={() => recognizeBy(true)} />
-              <span>Its MAC address, <code>{mac}</code> <span class="muted small">({macSource}): follows the device when its address changes, while {macVouch}</span></span>
+              <span
+                ><T
+                  ctx="clientChip"
+                  msg={'Its MAC address, <code>{mac}</code> <muted>({source}): follows the device when its address changes, while {vouch}</muted>'}
+                  params={{ mac, source: macSource, vouch: macVouch }}
+                  >{#snippet code(text: string)}<code translate="no">{text}</code>{/snippet}{#snippet muted(text: string)}<span class="muted small">{text}</span>{/snippet}</T
+                ></span
+              >
             </label>
             <label class="check">
               <input type="radio" name="recognize-by" value="ip" checked={!useMac} onchange={() => recognizeBy(false)} />
-              <span>This address, <code>{ip}</code><span class="muted small">: stops matching if the device gets another address (a DHCP reservation in your router keeps it)</span></span>
+              <span
+                ><T
+                  ctx="clientChip"
+                  msg={'This address, <code>{ip}</code><muted>: stops matching if the device gets another address (a DHCP reservation in your router keeps it)</muted>'}
+                  params={{ ip }}
+                  >{#snippet code(text: string)}<code translate="no">{text}</code>{/snippet}{#snippet muted(text: string)}<span class="muted small">{text}</span>{/snippet}</T
+                ></span
+              >
             </label>
             {#if macReason}<p class="muted small" data-testid="mac-reason">{macReason}</p>{/if}
             {#if macChosen && heldElsewhere && macHolder}
-              <p class="notice" data-testid="mac-holder">{macHolder.name} already has this MAC address: this changes {macHolder.name}.</p>
+              <p class="notice" data-testid="mac-holder">{t('{name} already has this MAC address: this changes {name}.', { name: macHolder.name })}</p>
             {/if}
             {#if macChosen && recognition?.macRandomized}
               <p class="notice" data-testid="mac-randomized">
-                This is a private Wi-Fi address the device made up. It stays the same on your network unless the device is set to change it or forgets the network; if it changes, name the device again, or turn its private address off for this network.
+                {t('This is a private Wi-Fi address the device made up. It stays the same on your network unless the device is set to change it or forgets the network; if it changes, name the device again, or turn its private address off for this network.')}
               </p>
             {/if}
             {#if macChosen && !matchFor().some((k) => !isMac(k) && !k.startsWith('id:'))}
               <p class="muted small" data-testid="mac-only-limits">
-                With only a MAC address, this device isn't covered by its group's anomaly mutes, change previews and simulations, the Clients page's guess of what it is, or look-ups of its identity and rhythm by name.
+                {t('With only a MAC address, this device isn\'t covered by its group\'s anomaly mutes, change previews and simulations, the Clients page\'s guess of what it is, or look-ups of its identity and rhythm by name.')}
               </p>
             {/if}
           </fieldset>
@@ -423,16 +498,20 @@
           <ChangePreview
             highlight="blocked"
             device={newName.trim()}
-            name="any site"
-            sentence={`Queries from ${who} will show “${newName.trim()}”, past ones included, and get the lists of ${chosen.length ? chosen.join(', ') : 'default'}.`}
+            name={t('any site')}
+            sentence={t('Queries from {who} will show “{name}”, past ones included, and get the lists of {groups}.', {
+              who,
+              name: newName.trim(),
+              groups: chosen.length ? chosen.join(', ') : 'default',
+            })}
             simulate={simulateChange}
           />
         {/if}
         {#if error}<p class="notice bad" role="alert">{error}</p>{/if}
         {#if done}<p class="notice ok" role="status">{done}</p>{/if}
         <div class="row">
-          <button type="submit" class="primary" disabled={busy}>{busy ? 'Saving…' : 'Save'}</button>
-          <button type="button" onclick={() => (editing = null)}>Close</button>
+          <button type="submit" class="primary" disabled={busy}>{busy ? t('Saving…') : t('Save')}</button>
+          <button type="button" onclick={() => (editing = null)}>{t('Close')}</button>
         </div>
       </form>
     {/if}
