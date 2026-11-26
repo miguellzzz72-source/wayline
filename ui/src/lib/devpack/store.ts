@@ -14,9 +14,11 @@ import { DEVPACK_KEY } from '../i18n/devpack';
  * `away` after the pack left a page because someone went away, `in` after a page reloaded for a sign-in. */
 export const ONCE_KEY = 'wayline.devpack.once';
 /** This web UI's build: the path of the page's entry module (`/assets/index-<hash>.js`, whose content-hashed
- * name changes with the English by construction), from the page's one module script. */
+ * name changes with the English by construction; under the development server, `/src/main.ts`), whatever other
+ * module scripts the page holds (a browser extension's, the development server's client). */
 export function entryPath(): string {
-  const s = document.querySelector<HTMLScriptElement>('script[type="module"]');
+  const s =
+    document.querySelector<HTMLScriptElement>('script[type="module"][src*="/assets/index-"]') ?? document.querySelector<HTMLScriptElement>('script[type="module"][src*="/src/main."]');
   return s ? new URL(s.src, location.href).pathname : '';
 }
 
