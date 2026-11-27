@@ -255,6 +255,44 @@ fn obs_005_render_includes_core_families() {
     assert!(text.contains("wayline_local_records 0"));
 }
 
+/// REQ: DNS-020 (ADR-039) — connections whose PROXY header named no client address are one
+/// counter with a `kind` label, summed over the `tcp`, `dot` and `doh` listeners; with no such
+/// connection every kind is there, at 0.
+#[test]
+fn dns_020_proxy_headers_without_an_address_are_exported_by_kind() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let src = sources();
+    let text = render(&src);
+    assert!(
+        text.contains("# TYPE wayline_proxy_protocol_no_address_total counter\n"),
+        "{text}"
+    );
+    for kind in ["local", "unspec", "unix"] {
+        let series = format!("wayline_proxy_protocol_no_address_total{{kind=\"{kind}\"}}");
+        assert_eq!(sample_value(&text, &series), Some(0), "{series}");
+    }
+    let (tcp, dot, doh) = (
+        Arc::new(TcpStats::default()),
+        Arc::new(TcpStats::default()),
+        Arc::new(DohStats::default()),
+    );
+    tcp.proxy_no_address.local.fetch_add(2, Relaxed);
+    dot.proxy_no_address.unix.fetch_add(1, Relaxed);
+    doh.proxy_no_address.local.fetch_add(1, Relaxed);
+    doh.proxy_no_address.unspec.fetch_add(4, Relaxed);
+    src.tcp.store(Arc::new(vec![tcp, dot]));
+    src.doh.store(Arc::new(vec![doh]));
+    let text = render(&src);
+    for (kind, want) in [("local", 3), ("unspec", 4), ("unix", 1)] {
+        let series = format!("wayline_proxy_protocol_no_address_total{{kind=\"{kind}\"}}");
+        assert_eq!(sample_value(&text, &series), Some(want), "{series}");
+    }
+    assert_eq!(
+        sample_value(&text, "wayline_proxy_protocol_rejected_total"),
+        Some(0)
+    );
+}
+
 /// REQ: FLT-003, OBS-011 (review 02-09) — the active filter's lookup mode is a gauge: none
 /// without a filter, `walk` for a matcher without the index (as before the index is built, or
 /// when the snapshot has too many list combinations for it).
