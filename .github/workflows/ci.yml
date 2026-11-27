@@ -108,6 +108,9 @@ jobs:
         working-directory: ui
     steps:
       - uses: actions/checkout@v4
+        with:
+          # REQ: API-012 — the i18n report compares a locale file with HEAD^1 (sensitive and swap lines).
+          fetch-depth: 2
       - uses: actions/setup-node@v7
         with:
           node-version: 24
@@ -122,13 +125,15 @@ jobs:
       - run: npm run check
       # REQ: API-011 — every "?" in the UI has a glossary topic and every topic is used.
       - run: npm run check:help
+      # REQ: API-012 — messages, contexts, locale files and the text ratchets (ADR-189).
+      - run: npm run check:i18n
       - name: Build (fails over the size budget)
         run: npm run build
       - uses: dtolnay/rust-toolchain@1.99.0
       - uses: Swatinem/rust-cache@v2
       - run: cargo build -p wayline
         working-directory: .
-      - run: npx playwright install --with-deps --only-shell chromium
+      - run: npx playwright install --with-deps chromium
       - run: npm run test:e2e
       - uses: actions/upload-artifact@v7
         if: failure()
@@ -158,7 +163,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo build -p wayline
         working-directory: .
-      - run: npx playwright install --with-deps --only-shell chromium
+      - run: npx playwright install --with-deps chromium
       - name: Wait for Authentik to apply its blueprint
         run: |
           # Authentik's startup blueprint run can die on a Postgres deadlock and isn't retried
