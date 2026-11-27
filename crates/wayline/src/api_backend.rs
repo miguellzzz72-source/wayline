@@ -3732,28 +3732,178 @@ fn client_impact(
     (recent_queries, impact)
 }
 
-/// Checks a device write against the running configuration (ADR-040): files win, names are
-/// unique, and the resulting configuration must validate.
+/// REQ: API-002, API-010, CLU-003 (ADR-040, ADR-051; GitHub issue #113) — what a reload merges
+/// the entries made through the API onto, for the write checks: the config files, or on a primary
+/// promoted from replica the files plus the cluster version it builds on.
+fn managed_base(src: &Sources) -> Arc<wayline_config::Config> {
+    src.managed_base
+        .load_full()
+        .unwrap_or_else(|| src.file_config.load_full())
+}
+
+/// REQ: API-010 (ADR-040; GitHub issue #113) — a device of the base is read-only here: the config
+/// files' one, or on a primary promoted from replica (`inherited`) one of the version it builds on.
+fn defined_in_base(name: &str, inherited: bool) -> Problem {
+    if inherited {
+        Problem::new(
+            Code::Conflict,
+            format!(
+                "`{name}` is in the cluster version this node builds on as primary (the one it last applied as a replica)"
+            ),
+        )
+        .hint("The devices of that version can't be changed or renamed through the API on this node; a device made here needs another name, and match keys none of them uses.")
+    } else {
+        Problem::new(
+            Code::Conflict,
+            format!("`{name}` is defined in the config files"),
+        )
+        .hint("Change it in the config file, or name the device differently.")
+    }
+}
+
+/// REQ: API-010 (GitHub issue #113) — the device of `base` that already holds one of `c`'s match
+/// keys, and that key as `c` writes it.
+fn base_holder<'a>(
+    base: &'a wayline_config::Config,
+    c: &wayline_config::ClientConfig,
+) -> Option<(String, &'a str)> {
+    use wayline_config::MatchKey;
+    let keys: Vec<(&str, MatchKey)> = c
+        .match_keys
+        .iter()
+        .filter_map(|k| MatchKey::parse(k).ok().map(|p| (k.as_str(), p)))
+        .collect();
+    base.client.iter().find_map(|b| {
+        b.match_keys
+            .iter()
+            .filter_map(|k| MatchKey::parse(k).ok())
+            .find_map(|held| keys.iter().find(|(_, p)| *p == held))
+            .map(|(k, _)| ((*k).to_owned(), b.name.as_str()))
+    })
+}
+
+/// REQ: API-010 (GitHub issue #113) — a device change after which the merge a reload applies
+/// doesn't validate: the reasons (422, as before), and the device of the base that already holds a
+/// key the change uses, by name.
+fn device_refusal(
+    base: &wayline_config::Config,
+    inherited: bool,
+    after: Option<&wayline_config::ClientConfig>,
+    errs: &[String],
+) -> Problem {
+    let mut detail = errs.join("; ");
+    let hint = match after.and_then(|c| base_holder(base, c)) {
+        Some((key, holder)) => {
+            let from = if inherited {
+                "in the cluster version this node builds on (the one it last applied as a replica)"
+            } else {
+                "in the config files"
+            };
+            detail = format!("{detail}; `{key}` already identifies `{holder}` {from}");
+            format!(
+                "A match key identifies one device: give this one a key `{holder}` doesn't use."
+            )
+        }
+        None => "GET /api/v1/groups lists the groups a device can join.".to_owned(),
+    };
+    Problem::new(Code::InvalidConfig, detail).hint(hint)
+}
+
+/// The stored devices as a write leaves them: the row `from`, and the one `after` is stored as,
+/// replaced by `after`, in the store's order (by name), as a reload reads them back.
+fn with_device_change(
+    rows: &[wayline_store::state::Managed],
+    from: &str,
+    after: Option<&wayline_config::ClientConfig>,
+) -> Vec<wayline_config::ClientConfig> {
+    let mut kept: Vec<(&str, wayline_config::ClientConfig)> = rows
+        .iter()
+        .filter(|m| m.name != from && after.is_none_or(|c| m.name != c.name.as_str()))
+        .filter_map(|m| {
+            serde_json::from_str(&m.body)
+                .ok()
+                .map(|c| (m.name.as_str(), c))
+        })
+        .collect();
+    if let Some(c) = after {
+        kept.push((c.name.as_str(), c.clone()));
+        kept.sort_by(|a, b| a.0.cmp(b.0));
+    }
+    kept.into_iter().map(|(_, c)| c).collect()
+}
+
+/// The configuration a device write (of the device named `from`) leaves, and its warnings.
+/// REQ: API-010, API-002, CLU-003 (ADR-040; GitHub issue #113) — the merge a reload applies onto
+/// `base`, with the stored devices as the write leaves them: a change the reload would set aside
+/// is refused here, before anything is stored. Without a base (the files couldn't be read at
+/// start-up), the running configuration `cfg` with the change, as before.
+fn device_candidate(
+    state: &wayline_store::state::State,
+    rows: &[wayline_store::state::Managed],
+    cfg: &wayline_config::Config,
+    base: Option<&wayline_config::Config>,
+    inherited: bool,
+    from: &str,
+    after: Option<&wayline_config::ClientConfig>,
+) -> Result<(wayline_config::Config, Vec<String>), Problem> {
+    let Some(base) = base else {
+        let mut candidate = cfg.clone();
+        let new_name = after.map(|c| c.name.to_string());
+        candidate
+            .client
+            .retain(|c| c.name.as_str() != from && Some(c.name.as_str()) != new_name.as_deref());
+        if let Some(c) = after {
+            candidate.client.push(c.clone());
+        }
+        let warnings = wayline_config::validate_config(&candidate).map_err(|errs| {
+            Problem::new(
+                Code::InvalidConfig,
+                errs.iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join("; "),
+            )
+            .hint("GET /api/v1/groups lists the groups a device can join.")
+        })?;
+        return Ok((candidate, warnings));
+    };
+    let mut entries = crate::managed::entries(state);
+    entries.clients = with_device_change(rows, from, after);
+    let merged = crate::managed::merge(base, &entries)
+        .map_err(|errs| device_refusal(base, inherited, after, &errs))?;
+    let warnings = wayline_config::validate_config(&merged).unwrap_or_default();
+    Ok((merged, warnings))
+}
+
+/// Checks a device write against the merge a reload applies (ADR-040, ADR-051): what it merges the
+/// stored devices onto (the config files, or on a primary promoted from replica the files plus the
+/// cluster version it builds on) wins, names are unique, and that base plus every stored entry
+/// with this change must validate. While the files couldn't be read at start-up (ADR-179), the
+/// running configuration stands in for them, as before.
 fn plan_client(
     src: &Sources,
     state: &wayline_store::state::State,
     w: &ClientWrite,
 ) -> Result<ClientPlan, Problem> {
-    let managed: Vec<String> = state
+    let rows = state
         .managed(crate::managed::CLIENT)
-        .map_err(|e| Problem::internal(e.to_string()))?
-        .into_iter()
-        .map(|m| m.name)
-        .collect();
+        .map_err(|e| Problem::internal(e.to_string()))?;
+    let managed: Vec<String> = rows.iter().map(|m| m.name.clone()).collect();
     let cfg = src.config.load_full();
+    // REQ: API-010, CLU-003 (GitHub issue #113) — what the reload merges the stored devices onto.
+    let base =
+        (!src.files_unread.load(std::sync::atomic::Ordering::Acquire)).then(|| managed_base(src));
+    let inherited = src.managed_base.load().is_some();
     let is_managed = |n: &str| managed.iter().any(|m| m == n);
-    let in_files = |n: &str| cfg.client.iter().any(|c| c.name.as_str() == n) && !is_managed(n);
-    if in_files(&w.name) {
-        return Err(Problem::new(
-            Code::Conflict,
-            format!("`{}` is defined in the config files", w.name),
-        )
-        .hint("Change it in the config file, or name the device differently."));
+    let in_files = |n: &str| match &base {
+        Some(b) => b.client.iter().any(|c| c.name.as_str() == n),
+        None => cfg.client.iter().any(|c| c.name.as_str() == n) && !is_managed(n),
+    };
+    // A stored device with a name the base has isn't in effect (the base's is): deleting the
+    // stored one is still allowed.
+    let removes_a_row = w.input.is_none() && is_managed(&w.name);
+    if in_files(&w.name) && !removes_a_row {
+        return Err(defined_in_base(&w.name, inherited));
     }
     let before = cfg
         .client
@@ -3790,24 +3940,15 @@ fn plan_client(
             Some(c)
         }
     };
-    let mut candidate = (*cfg).clone();
-    let new_name = after.as_ref().map(|c| c.name.to_string());
-    candidate
-        .client
-        .retain(|c| c.name.as_str() != w.name && Some(c.name.as_str()) != new_name.as_deref());
-    if let Some(c) = &after {
-        candidate.client.push(c.clone());
-    }
-    let warnings = wayline_config::validate_config(&candidate).map_err(|errs| {
-        Problem::new(
-            Code::InvalidConfig,
-            errs.iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join("; "),
-        )
-        .hint("GET /api/v1/groups lists the groups a device can join.")
-    })?;
+    let (candidate, warnings) = device_candidate(
+        state,
+        &rows,
+        &cfg,
+        base.as_deref(),
+        inherited,
+        &w.name,
+        after.as_ref(),
+    )?;
     let (recent_queries, impact) = client_impact(src, &w.name, before.as_ref(), after.as_ref());
     Ok(ClientPlan {
         before,
@@ -4494,7 +4635,9 @@ fn plan_managed(
     if name.is_empty() {
         return Err(Problem::invalid("the name is empty"));
     }
-    let file = src.file_config.load_full();
+    // REQ: API-002, CLU-003 (GitHub issue #113) — what the reload merges the entries onto: the
+    // config files, or on a primary promoted from replica the files plus the version it builds on.
+    let file = managed_base(src);
     let in_files = match w.kind {
         ManagedKind::Record => file
             .record
@@ -4753,7 +4896,8 @@ fn plan_singleton(
             singleton_noun(w.kind)
         )));
     }
-    let file = src.file_config.load_full();
+    // REQ: API-002, CLU-003 (GitHub issue #113) — onto what the reload merges the entries onto.
+    let file = managed_base(src);
     let mut entries = crate::managed::entries(state);
     let change = singleton_change(w.kind, &file, &mut entries, w.body.as_ref())?;
     let warnings = wayline_config::validate_config(&change.merged).unwrap_or_default();
@@ -5240,16 +5384,25 @@ fn plan_override(
     if name.is_empty() {
         return Err(Problem::invalid("the name is empty"));
     }
-    let file = src.file_config.load_full();
+    // This node's own config files: what vouches for a plugin upstream (ADR-180), and, with the
+    // entries, what the guards below read, as before.
+    let own = src.file_config.load_full();
+    // REQ: API-002, CLU-003 (GitHub issue #113) — what the reload merges the entries onto: the
+    // files, or on a primary promoted from replica the files plus the version it builds on. The
+    // checks of what a change does, and the merge it must pass, read this.
+    let file = managed_base(src);
     let mut entries = crate::managed::entries(state);
-    let before_cfg = crate::managed::merge(&file, &entries).unwrap_or_else(|_| (*file).clone());
+    let own_cfg = crate::managed::merge(&own, &entries).unwrap_or_else(|_| (*own).clone());
+    let base_cfg = (!Arc::ptr_eq(&own, &file))
+        .then(|| crate::managed::merge(&file, &entries).unwrap_or_else(|_| (*file).clone()));
+    let before_cfg = base_cfg.as_ref().unwrap_or(&own_cfg);
     // REQ: API-002, T8.2 (ADR-181) — routers are an administrator's (checked again here, where
     // every write is planned; `do_write_managed` checks before a body's keys are looked at).
     router_guard(w)?;
     // REQ: OBS-010, API-002 (ADR-179) — before anything else about the body is checked, so
     // whoever is refused learns nothing more.
     if w.kind == ManagedKind::AlertDestination {
-        let current = before_cfg
+        let current = own_cfg
             .alerts
             .destination
             .iter()
@@ -5266,7 +5419,7 @@ fn plan_override(
     // REQ: FLT-004, API-002 (ADR-180) — likewise first: a list's local file is an
     // administrator's to choose.
     if w.kind == ManagedKind::List {
-        let current = before_cfg
+        let current = own_cfg
             .list
             .iter()
             .find(|l| l.name() == name)
@@ -5285,7 +5438,7 @@ fn plan_override(
         (Vec::new(), Vec::new())
     };
     if w.kind == ManagedKind::UpstreamGroup && w.body.is_none() {
-        upstream_group_in_use(&name, &file, &entries, &before_cfg)?;
+        upstream_group_in_use(&name, &file, &entries, before_cfg)?;
     }
 
     let (before, body) = match w.kind {
@@ -5351,7 +5504,7 @@ fn plan_override(
             &mut entries.anomaly_mutes,
         )?,
         ManagedKind::KubernetesMap => {
-            kubernetes_map_step(&name, w.body.as_ref(), &file, &before_cfg, &mut entries)?
+            kubernetes_map_step(&name, w.body.as_ref(), &file, before_cfg, &mut entries)?
         }
         _ => override_step(
             &name,
@@ -5367,9 +5520,10 @@ fn plan_override(
         && let Some((_, crate::managed::Ovr::Set(d))) =
             entries.alert_destinations.iter().find(|(n, _)| *n == name)
     {
-        credential_place(d, file.node.data_dir.as_str())?;
+        credential_place(d, own.node.data_dir.as_str())?;
     }
-    left_out_guard(w.kind, &name, &file, &entries)?;
+    // REQ: UPS-011, API-002 (ADR-180) — the node's own files say which plugin upstreams exist.
+    left_out_guard(w.kind, &name, &own, &entries)?;
     let merged = crate::managed::merge(&file, &entries).map_err(|errs| {
         // REQ: API-002, T8.2 (ADR-181) — correctness R4: a router written here names no key
         // file; a missing key is said as what to paste.
@@ -5804,12 +5958,10 @@ async fn dry_run_simulation(
     opts: &wayline_api::SimulateOpts,
     by_admin: bool,
 ) -> Result<Option<wayline_api::model::Simulation>, Problem> {
+    // REQ: API-002, CLU-003 (GitHub issue #113) — on the base the candidate was merged onto.
     let baseline = Arc::new(
-        crate::managed::merge(
-            &src.file_config.load_full(),
-            &crate::managed::entries(state),
-        )
-        .map_err(|errs| Problem::internal(errs.join("; ")))?,
+        crate::managed::merge(&managed_base(src), &crate::managed::entries(state))
+            .map_err(|errs| Problem::internal(errs.join("; ")))?,
     );
     let candidate = Arc::new(candidate.clone());
     // REQ: OBS-024 (ADR-180) — the rule of `POST /api/v1/simulate`, before anything is read:
@@ -6977,3 +7129,9 @@ mod explain_mac_tests;
 #[cfg(test)]
 #[path = "api_backend_recognition_tests.rs"]
 mod recognition_tests;
+
+// REQ: API-002, API-010, CLU-003 (ADR-040, ADR-051; GitHub issue #113) — a change is checked
+// against the configuration the node applies.
+#[cfg(test)]
+#[path = "api_backend_managed_base_tests.rs"]
+mod managed_base_tests;
