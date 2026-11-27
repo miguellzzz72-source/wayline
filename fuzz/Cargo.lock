@@ -1453,6 +1453,7 @@ dependencies = [
  "wayline-cache",
  "wayline-config",
  "wayline-filter",
+ "wayline-net",
  "wayline-proto",
  "wayline-store",
  "wayline-support",
