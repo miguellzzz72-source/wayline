@@ -61,6 +61,13 @@ pub(crate) struct Sources {
     pub(crate) config: ArcSwap<wayline_config::Config>,
     /// The config files alone (what the API's entries are merged onto; ADR-040).
     pub(crate) file_config: ArcSwap<wayline_config::Config>,
+    /// REQ: API-002, API-010, CLU-003 (ADR-040, ADR-051, ADR-191; GitHub issue #113) — what the
+    /// last reload merged the API's entries onto when that isn't `file_config` alone: on a primary
+    /// promoted from replica, the files plus the cluster version it last applied. What the API
+    /// lists reads it; a write's checks read the same merge again when the write is planned
+    /// (`api_backend::write_base`), as this copy lags a promotion until its reload. `None`: the
+    /// files alone.
+    pub(crate) managed_base: ArcSwapOption<wayline_config::Config>,
     /// REQ: OBS-010 (ADR-179) — the files couldn't be read at start-up, so `file_config` holds
     /// the running configuration instead, until a reload reads them: nothing in it counts as this
     /// node's own when alert destinations' credential files are checked.
@@ -108,6 +115,15 @@ pub(crate) struct Sources {
 }
 
 impl Sources {
+    /// REQ: OBS-010 (ADR-179), API-002, API-010, CLU-003 (ADR-040, ADR-051; GitHub issue #113) —
+    /// keeps the config files a reload read, and what it merged the API's entries onto with them
+    /// ([`crate::replication::managed_base`]).
+    pub(crate) fn store_files(&self, file: wayline_config::Config) {
+        self.managed_base
+            .store(crate::replication::managed_base(&file).map(Arc::new));
+        self.file_config.store(Arc::new(file));
+    }
+
     /// REQ: OPS-003 — whether client IPs appear masked in the latest 10-minute window.
     pub(crate) fn masked_clients(&self) -> Option<crate::masking::Masked> {
         let now = std::time::SystemTime::now()
@@ -637,7 +653,7 @@ pub(crate) fn render(src: &Sources) -> String {
     let state = src.pipeline.current();
     render_upstreams(&mut w, &state.router);
     render_upstream_quality(&mut w, &src.pipeline.quality, &state.router);
-    render_exported(&mut w, src, &state);
+    render_exported(&mut w, src);
     if let Some(l) = src.lists.load_full() {
         render_lists(&mut w, &l.fetcher, &src.config.load());
         render_filter(&mut w, &l);
@@ -1705,8 +1721,13 @@ fn render_groups(
     }
 }
 
-fn render_exported(w: &mut PromWriter, src: &Sources, state: &crate::pipeline::Dynamic) {
-    let ex = src.pipeline.telemetry.aggregates().exported.clone();
+fn render_exported(w: &mut PromWriter, src: &Sources) {
+    // REQ: OBS-005 (issue #108) — the rows and the group table they are numbered by, read
+    // together: a reload moves the rows and swaps the table under this lock.
+    let (ex, state) = {
+        let agg = src.pipeline.telemetry.aggregates();
+        (agg.exported.clone(), src.pipeline.current())
+    };
     w.family(
         "wayline_stage_duration_seconds",
         "histogram",
@@ -1940,6 +1961,27 @@ fn write_tcp_metrics(w: &mut PromWriter, src: &Sources) {
     ] {
         w.family(name, "counter", help).sample(name, &[], v);
     }
+    // REQ: DNS-020, OBS-005 (ADR-039) — connections whose PROXY header named no client address
+    // and kept the socket's peer, by kind; summed over the `tcp`, `dot` and `doh` listeners like
+    // the refusals above.
+    let doh = src.doh.load();
+    let name = "wayline_proxy_protocol_no_address_total";
+    let f = w.family(
+        name,
+        "counter",
+        "Connections whose PROXY protocol v2 header named no client address (LOCAL, AF_UNSPEC, AF_UNIX), answered as the socket's peer, by kind.",
+    );
+    for kind in wayline_net::proxy::NoAddress::ALL {
+        let n = tcp
+            .iter()
+            .map(|s| s.proxy_no_address.counter(kind).load(Relaxed))
+            .chain(
+                doh.iter()
+                    .map(|s| s.proxy_no_address.counter(kind).load(Relaxed)),
+            )
+            .sum::<u64>();
+        f.sample(name, &[("kind", kind.label())], n);
+    }
 }
 
 fn write_doh_metrics(w: &mut PromWriter, src: &Sources) {
@@ -1975,6 +2017,22 @@ fn write_doh_metrics(w: &mut PromWriter, src: &Sources) {
         ),
     ] {
         w.family(name, "counter", help).sample(name, &[], v);
+    }
+    // REQ: DNS-003, DNS-020 (ADR-194) — `doh` listeners behind listed proxies.
+    let name = "wayline_doh_forwarded_refused_total";
+    w.family(
+        name,
+        "counter",
+        "Refusals by doh listeners with trusted_proxies or x_forwarded_for, by reason: unlisted_peer (a connection from an address trusted_proxies doesn't list, closed at accept), no_client_address (a PROXY header or an X-Forwarded-For that names no usable client).",
+    );
+    for (reason, v) in [
+        ("unlisted_peer", dsum(|s| s.unlisted_peer.load(Relaxed))),
+        (
+            "no_client_address",
+            dsum(|s| s.no_client_address.load(Relaxed)),
+        ),
+    ] {
+        w.sample(name, &[("reason", reason)], v);
     }
 }
 

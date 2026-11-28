@@ -5,15 +5,20 @@
   import StatusBadge from './StatusBadge.svelte';
   import FlowDiagram from './FlowDiagram.svelte';
   import type { FlowPath } from '../help';
+  import { own, tr } from '../i18n';
+  import T from '../i18n/T.svelte';
+  const { t } = tr('explainView');
 
   let { x }: { x: S['Explanation'] } = $props();
 
   const tierLabel: Record<string, string> = {
-    important_allow: 'allow (important)',
-    important_block: 'block (important)',
-    allow: 'allow',
-    block: 'block',
+    important_allow: t('allow (important)'),
+    important_block: t('block (important)'),
+    allow: t('allow'),
+    block: t('block'),
   };
+  /** REQ: API-012 — a tier and a MAC's source come from the server: read with `Object.hasOwn` (one
+   * the UI doesn't know shows as it is). */
 
   // REQ: FLT-013, FLT-006 (ADR-183) — how the device was recognized, when it was by its MAC address,
   // and where the MAC comes from: said as the server says it (`macFrom`), no more: "from your router"
@@ -21,16 +26,16 @@
   // `identifiedBy` is shown as the server says it. Without `macFrom` (a caller who may not read
   // MACs) a router's MAC is "from a router".
   const macFromLabel: Record<string, string> = {
-    given: 'given with the question',
-    neighbor: 'seen on this network',
-    router: 'from your router',
-    peer: 'from another server in your cluster',
+    given: t('given with the question'),
+    neighbor: t('seen on this network'),
+    router: t('from your router'),
+    peer: t('from another server in your cluster'),
   };
   const by = $derived.by(() => {
     const b = x.client.identifiedBy;
     if (b !== 'router_mac' && b !== 'neighbor_mac') return b;
-    const from = x.client.macFrom ? (macFromLabel[x.client.macFrom] ?? x.client.macFrom) : b === 'router_mac' ? 'from a router' : '';
-    return from ? `its MAC address, ${from}` : 'its MAC address';
+    const from = x.client.macFrom ? (own(macFromLabel, x.client.macFrom) ?? x.client.macFrom) : b === 'router_mac' ? t('from a router') : '';
+    return from ? t('its MAC address, {from}', { from }) : t('its MAC address');
   });
 
   // REQ: API-011 — the decision as a diagram: which way this query goes.
@@ -47,14 +52,16 @@
   );
   const detail = $derived(
     x.outcome === 'blocked' && x.block
-      ? `list ${x.block.list}`
+      ? t('list {list}', { list: x.block.list })
       : x.outcome === 'special'
-        ? 'a special-use name Wayline answers itself'
+        ? t('a special-use name Wayline answers itself')
         : x.route
-          ? `upstream group ${x.route.group}`
+          ? t('upstream group {group}', { group: x.route.group })
           : '',
   );
 </script>
+
+{#snippet strong(s: string)}<strong translate="no">{s}</strong>{/snippet}
 
 <div class="explain">
   <div class="notice {x.outcome === 'blocked' || x.outcome === 'refused' ? 'bad' : 'ok'}">
@@ -63,7 +70,7 @@
       <strong>{x.summary}</strong>
     </div>
     {#if x.pausedUntilUnixSeconds}
-      <div class="muted small">Blocking is paused for this client until {dateTime(x.pausedUntilUnixSeconds)}.</div>
+      <div class="muted small">{t('Blocking is paused for this client until {until}.', { until: dateTime(x.pausedUntilUnixSeconds) })}</div>
     {/if}
   </div>
 
@@ -72,56 +79,56 @@
   </section>
 
   <section class="card">
-    <h3>Client</h3>
+    <h3>{t('Client')}</h3>
     <dl>
-      <dt>Address</dt>
-      <dd class="mono">{x.client.ip}</dd>
-      {#if x.client.mac}<dt>MAC</dt><dd><span class="mono">{x.client.mac}</span>{#if x.client.macFrom} <span class="muted small" data-testid="explain-mac-from">({macFromLabel[x.client.macFrom] ?? x.client.macFrom})</span>{/if}</dd>{/if}
-      <dt>Device</dt>
-      <dd>{x.client.device ?? 'not a configured device'} <span class="muted small" data-testid="explain-identified-by">(by {by})</span></dd>
-      <dt>Groups</dt>
-      <dd>{x.client.groups.join(', ') || '–'}</dd>
-      <dt>Query</dt>
-      <dd><span class="mono">{x.name}</span> {x.qtype}</dd>
+      <dt>{t('Address')}</dt>
+      <dd class="mono" translate="no">{x.client.ip}</dd>
+      {#if x.client.mac}<dt>{t('MAC')}</dt><dd><span class="mono" translate="no">{x.client.mac}</span>{#if x.client.macFrom} <span class="muted small" data-testid="explain-mac-from">({(own(macFromLabel, x.client.macFrom) ?? x.client.macFrom)})</span>{/if}</dd>{/if}
+      <dt>{t('Device')}</dt>
+      <dd>{x.client.device ?? t('not a configured device')} <span class="muted small" data-testid="explain-identified-by">{t('(by {by})', { by })}</span></dd>
+      <dt>{t('Groups')}</dt>
+      <dd translate="no">{x.client.groups.join(', ') || '–'}</dd>
+      <dt>{t('Query')}</dt>
+      <dd translate="no"><span class="mono" translate="no">{x.name}</span> {x.qtype}</dd>
     </dl>
   </section>
 
   {#if x.block}
     <section class="card">
-      <h3>Block response</h3>
+      <h3>{t('Block response')}</h3>
       <dl>
-        <dt>List</dt>
+        <dt>{t('List')}</dt>
         <dd>{x.block.list}</dd>
-        <dt>Answer</dt>
-        <dd>{x.block.mode} · TTL {x.block.ttlSeconds} s · EDE {x.block.edeCode}</dd>
+        <dt>{t('Answer')}</dt>
+        <dd>{t('{mode} · TTL {ttl} s · EDE {ede}', { mode: x.block.mode, ttl: x.block.ttlSeconds, ede: x.block.edeCode })}</dd>
       </dl>
     </section>
   {/if}
 
   <section class="card">
-    <h3>Matching rules</h3>
+    <h3>{t('Matching rules')}</h3>
     {#if !x.filter && ['local', 'special', 'refused'].includes(x.outcome)}
-      <p class="muted">Not checked: this query is answered before filtering.</p>
+      <p class="muted">{t('Not checked: this query is answered before filtering.')}</p>
     {:else if !x.filter}
-      <p class="muted">No filter snapshot is loaded yet.</p>
+      <p class="muted">{t('No filter snapshot is loaded yet.')}</p>
     {:else if x.filter.rules.length === 0}
-      <p class="muted">No list has a rule for this name (snapshot {x.filter.snapshot ?? '–'}).</p>
+      <p class="muted">{t('No list has a rule for this name (snapshot {snapshot}).', { snapshot: x.filter.snapshot ?? '–' })}</p>
     {:else}
-      <p class="muted small">Snapshot {x.filter.snapshot ?? '–'}, in precedence order. ★ decides; dimmed lists aren't used by this client.</p>
+      <p class="muted small">{t("Snapshot {snapshot}, in precedence order. ★ decides; dimmed lists aren't used by this client.", { snapshot: x.filter.snapshot ?? '–' })}</p>
       <ul class="rules">
         {#each x.filter.rules as r, i (i)}
           <li class:winner={r.winner} class:off={!r.enabled}>
             <div class="row">
               <span class="mark">{r.winner ? '★' : ''}</span>
-              <span class="badge {r.tier.includes('allow') ? 'ok' : 'bad'}">{tierLabel[r.tier] ?? r.tier}</span>
+              <span class="badge {r.tier.includes('allow') ? 'ok' : 'bad'}">{own(tierLabel, r.tier) ?? r.tier}</span>
               <strong>{r.list}</strong>
               <!-- REQ: OBS-018 — a shadow list's rule is counted, never enforced. -->
-              {#if r.shadow}<span class="badge info" title="This list is in shadow mode: it never blocks">shadow</span>{/if}
+              {#if r.shadow}<span class="badge info" title={t('This list is in shadow mode: it never blocks')}>{t('shadow')}</span>{/if}
               {#if r.name}<span class="mono">{r.name}</span>{/if}
               <span class="muted small">{r.kind}{r.scope ? ` · ${r.scope}` : ''}</span>
             </div>
             {#each r.lines as l (l.line)}
-              <div class="line mono"><span class="muted">{r.list}:{l.line}</span> {l.text}</div>
+              <div class="line mono" translate="no"><span class="muted">{r.list}:{l.line}</span> {l.text}</div>
             {/each}
           </li>
         {/each}
@@ -132,8 +139,14 @@
 
   {#if x.route}
     <section class="card">
-      <h3>Route</h3>
-      <p>Upstream group <strong>{x.route.group}</strong> {x.route.routed ? '(matched a route)' : '(default)'}</p>
+      <h3>{t('Route')}</h3>
+      <p>
+        {#if x.route.routed}
+          <T ctx="explainView" msg={'Upstream group <strong>{group}</strong> (matched a route)'} params={{ group: x.route.group }} {strong} />
+        {:else}
+          <T ctx="explainView" msg={'Upstream group <strong>{group}</strong> (default)'} params={{ group: x.route.group }} {strong} />
+        {/if}
+      </p>
     </section>
   {/if}
 
