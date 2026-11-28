@@ -83,7 +83,7 @@
       <ol class="guide">
         <li>Edit <code>wayline.toml</code>. Split it if you like: later files override earlier ones (<code>wayline run -c base.toml -c site.toml</code>).</li>
         <li>Check it: <code>wayline config check base.toml site.toml</code> reports every problem at once with its key path. <code>--print</code> shows the effective configuration.</li>
-        <li>Apply it without a restart: <code>systemctl reload wayline</code>, or <code>docker kill -s HUP wayline</code>. A file that doesn't validate is refused and the previous configuration keeps serving.</li>
+        <li>Apply it without a restart: <code>systemctl reload wayline</code>, or <code>sudo kill -HUP "$(docker inspect -f '{{with .State.Pid}}{{.}}{{end}}' wayline)"</code>. A file that doesn't validate is refused and the previous configuration keeps serving.</li>
       </ol>
 <pre><code>wayline config check /etc/wayline/wayline.toml   # "config OK", or every error with its path
 sudo systemctl reload wayline                       # applied with no dropped queries</code></pre>
