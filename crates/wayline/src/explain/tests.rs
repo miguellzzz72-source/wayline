@@ -206,6 +206,9 @@ fn flt_013_explain_agrees_with_the_pipeline() {
         "_dns.resolver.arpa",
         "resolver.arpa",
         "8.8.8.8.in-addr.arpa",
+        // REQ: DNS-019 (ADR-199) — a private address: answered here unless a `[[route]]` covers
+        // it; a group's own upstreams doesn't.
+        "20.1.168.192.in-addr.arpa",
     ];
     // REQ: DNS-019, UPS-007 (ADR-187) — with routes of every kind.
     for (routes, extra) in ROUTES {
@@ -293,6 +296,25 @@ fn dns_019_explain_forwards_resolver_arpa_only_by_a_route_for_it_or_below() {
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+// REQ: DNS-019, UPS-007, FLT-013 (ADR-199, issue #114) — a private reverse lookup from a device
+// whose group has its own upstreams is answered here, not sent to that upstream group; a
+// `[[route]]` naming the group without a suffix still forwards it.
+#[test]
+fn dns_019_explain_keeps_private_reverse_lookups_here_with_the_groups_own_upstreams() {
+    const PTR: &str = "20.1.168.192.in-addr.arpa";
+    let (p, sources) = setup_with(ROUTES[1].1);
+    let e = ask(&p, &sources, PTR, "10.0.0.7");
+    assert_eq!(e.outcome, Outcome::Special, "{}", e.summary);
+    assert!(e.summary.contains("RFC 6303"), "{}", e.summary);
+    assert!(e.route.is_none(), "not forwarded");
+    let e = ask(&p, &sources, "www.example.org", "10.0.0.7");
+    assert_eq!(e.route.as_ref().map(|r| r.group.as_str()), Some("lan"));
+    let (p, sources) = setup_with(ROUTES[2].1);
+    let e = ask(&p, &sources, PTR, "10.0.0.5");
+    assert_eq!(e.outcome, Outcome::Resolved, "{}", e.summary);
+    assert_eq!(e.route.as_ref().map(|r| r.group.as_str()), Some("lan"));
 }
 
 // REQ: DNS-019, FLT-013 (ADR-187) — explain says what the pipeline does with `resolver.arpa`:

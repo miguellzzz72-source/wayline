@@ -456,6 +456,42 @@ fn dns_019_simulation_forwards_resolver_arpa_only_by_a_route_for_it_or_below() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+// REQ: DNS-019, UPS-007 (ADR-199, issue #114) — giving a device's group its own upstreams moves
+// its names, but not its reverse lookups of private addresses: they stay answered here. A
+// `[[route]]` for the LAN's reverse zone does move them.
+#[test]
+fn dns_019_simulation_keeps_private_reverse_lookups_here_with_the_groups_own_upstreams() {
+    let _s = serial();
+    let lab = Lab::new("");
+    // An unknown device (10.0.0.7): 5 private reverse lookups and 2 other names.
+    lab.log("20.1.168.192.in-addr.arpa", 7, 5, t0_s(), false);
+    lab.log("www.example", 7, 2, t0_s() - 20, false);
+    let tv = "[[group]]\nname = \"tv\"\nupstreams = \"lan\"\n\
+              [[client]]\nname = \"tv\"\nmatch = [\"10.0.0.7\"]\ngroups = [\"tv\"]\n";
+    let cases = [
+        ("the group's own upstreams", tv.to_owned(), 0, 2),
+        (
+            "the group's own upstreams and a route for the reverse zone",
+            format!(
+                "{tv}[[route]]\nmatch_suffix = [\"168.192.in-addr.arpa\"]\nupstream_group = \"lan\"\n"
+            ),
+            5,
+            2,
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (routes, extra, answers, moved) in cases {
+        let s = lab.simulate(lab.candidate(&extra)).finish(None);
+        let got = (s.rows, s.changed_answer.queries, s.changed_route.queries);
+        if got != (7, answers, moved) {
+            wrong.push(format!(
+                "{routes}: (rows, changed answers, changed routes) {got:?}, expected (7, {answers}, {moved})"
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 // REQ: OBS-024 — AC (2): only lists the change adds or edits are compiled, into the side
 // snapshot; the serving snapshot is untouched, and its old version of an edited (or
 // removed) list no longer takes part.

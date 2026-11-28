@@ -1253,6 +1253,11 @@ upstreams = "privacy"
   highest-priority group with `upstreams` says.
 - **Caching is per upstream group.** An answer one group got from its resolver is never served
   to a group that uses another, so a family resolver's answers stay with the family group.
+- **Reverse lookups of private addresses stay here.** The group's `upstreams` doesn't take
+  them: `20.1.168.192.in-addr.arpa` gets NXDOMAIN locally, as for every other device, so your
+  LAN layout isn't sent to the group's resolver. To resolve them, add a `[[route]]` for your
+  reverse zone (`match_suffix = ["168.192.in-addr.arpa"]`), with `match_group` to limit it to
+  the group.
 - **Removing an upstream group** that a group (or a route) still uses is refused; pick other
   upstream servers for that group first.
 - No cost on cached answers: the choice is made only when a question goes upstream.
@@ -1774,7 +1779,7 @@ Handled before anything else (each can be turned off under `[special]`):
 | `*.invalid` | NXDOMAIN | RFC 6761 |
 | `use-application-dns.net` | NXDOMAIN | stops Firefox from silently switching to its own DoH (`block_firefox_canary`) |
 | CHAOS class (`version.bind`, …) | REFUSED | no fingerprinting (`refuse_chaos`) |
-| reverse lookups for private IPs | NXDOMAIN | your LAN layout stays off public resolvers unless a local record, a `[[route]]` or the device's group's own `upstreams` covers it (`private_ptr_nxdomain`) |
+| reverse lookups for private IPs | NXDOMAIN | your LAN layout stays off public resolvers unless a local record or a `[[route]]` covers it; a group's own `upstreams` doesn't (`private_ptr_nxdomain`) |
 | `resolver.arpa`, `_dns.resolver.arpa`, … | NOERROR, no records | encrypted-DNS discovery (RFC 9462): answered here, never forwarded, unless a local record or a `[[route]]` for `resolver.arpa` or a name below it covers it (`resolver_arpa`) |
 
 `.local` names are passed through unchanged (many Active Directory domains use them; route them with `[[route]]`).

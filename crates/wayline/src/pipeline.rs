@@ -29,7 +29,7 @@ use wayline_proto::{
     udp_limit,
 };
 use wayline_telemetry::{Hub, Metrics, Proto, QueryEvent, Rule, RuleKind, Status, UpstreamEvent};
-use wayline_upstream::{Question, Router};
+use wayline_upstream::{Question, Router, Selection};
 use tokio::sync::Semaphore;
 
 /// REQ: DNS-019, UPS-007 (ADR-187) — the labels of `resolver.arpa`.
@@ -52,6 +52,16 @@ const MIN_TRY: Duration = Duration::from_millis(100);
 /// simulation decide with this one function.
 pub(crate) fn resolver_arpa_answered_here(suffix_labels: Option<usize>) -> bool {
     suffix_labels.is_none_or(|n| n < RESOLVER_ARPA_LABELS)
+}
+
+/// REQ: DNS-019, UPS-007 (ADR-014, ADR-199) — whether a reverse lookup of a private address
+/// (RFC 6303) is answered here with NXDOMAIN, given the route `Router::select` chose. It is
+/// forwarded only by a `[[route]]` in the configuration, with or without a suffix. The default
+/// group and a group's own `upstreams` (ADR-096), which take every name of the group's devices,
+/// don't forward it (issue #114). The pipeline, explain and the change simulation decide with
+/// this one function.
+pub(crate) fn private_ptr_answered_here(selection: Option<Selection<'_>>) -> bool {
+    !selection.is_some_and(|s| s.routed && !s.group_upstreams)
 }
 
 /// Settings derived from config.
@@ -1751,8 +1761,8 @@ impl Pipeline {
         let question = Question::from_query(&q);
         // REQ: FLT-005, UPS-007 — routes can match the client's groups.
         let selection = st.router.select(&question, groups);
-        // Private reverse lookups stay local unless a route explicitly forwards them (RFC 6303).
-        if special == Some(Special::PrivatePtr) && !selection.is_some_and(|s| s.routed) {
+        // Private reverse lookups stay local unless a `[[route]]` forwards them (RFC 6303).
+        if special == Some(Special::PrivatePtr) && private_ptr_answered_here(selection) {
             return self.simple(&q, out, rcode::NXDOMAIN, None, meta);
         }
         // REQ: DNS-019, UPS-007 (ADR-187) — RFC 9462 §6.4: `resolver.arpa` is a locally served
@@ -5082,6 +5092,159 @@ groups = ["kids"]
             ),
             (1, 1)
         );
+    }
+
+    /// Where a question went: answered here with this rcode, or by the default or the family
+    /// upstream (ADR-199's test).
+    #[derive(Debug, PartialEq)]
+    enum PtrWent {
+        Here(u16),
+        Default,
+        Family,
+        Nowhere,
+    }
+
+    /// Asks `p` for `name` from `peer` and says where it went, by which of the counting
+    /// upstreams (default, family) was asked once more.
+    async fn went(
+        p: &Arc<Pipeline>,
+        asked: &(
+            Arc<std::sync::atomic::AtomicUsize>,
+            Arc<std::sync::atomic::AtomicUsize>,
+        ),
+        peer: &str,
+        name: &str,
+        qtype: u16,
+    ) -> PtrWent {
+        use std::sync::atomic::Ordering;
+        let count = || {
+            (
+                asked.0.load(Ordering::SeqCst),
+                asked.1.load(Ordering::SeqCst),
+            )
+        };
+        let before = count();
+        let meta = RequestMeta {
+            peer: format!("{peer}:1000").parse().unwrap(),
+            local: None,
+            transport: Transport::Udp,
+            client_id: None,
+        };
+        let mut out = [0u8; 4096];
+        match Handler(Arc::clone(p)).handle(&query(name, qtype, true), &meta, &mut out) {
+            Response::Ready(len) => PtrWent::Here(summarize(&out[..len]).unwrap().rcode),
+            Response::Deferred(f) => {
+                let answered = f.await.is_some();
+                let after = count();
+                match (answered, after.0 - before.0, after.1 - before.1) {
+                    (true, 1, 0) => PtrWent::Default,
+                    (true, 0, 1) => PtrWent::Family,
+                    _ => PtrWent::Nowhere,
+                }
+            }
+            Response::Drop | Response::Close => PtrWent::Nowhere,
+        }
+    }
+
+    /// REQ: DNS-019, UPS-007 (ADR-199, issue #114) — a group's own `upstreams` takes its devices'
+    /// names, but not their reverse lookups of private addresses: those stay NXDOMAIN here, as
+    /// for every other device. A `[[route]]` in the configuration, with or without a suffix,
+    /// still forwards them.
+    #[tokio::test]
+    async fn dns_019_private_reverse_lookups_stay_here_with_the_groups_own_upstreams() {
+        /// The questions of one case: (client, name, qtype, where it goes).
+        type Asks = Vec<(&'static str, &'static str, u16, PtrWent)>;
+        const TABLET: &str = "192.168.1.20"; // in `kids`
+        const OTHER: &str = "192.168.1.30";
+        const PRIVATE: &str = "20.1.168.192.in-addr.arpa";
+        const OTHER_PRIVATE: &str = "5.0.0.10.in-addr.arpa";
+        const PUBLIC: &str = "8.8.8.8.in-addr.arpa";
+        use PtrWent::{Default, Family, Here};
+        const LOCAL: PtrWent = Here(rcode::NXDOMAIN);
+        let (default, at_default) = counting_upstream().await;
+        let (family, at_family) = counting_upstream().await;
+        let asked = (at_default, at_family);
+        let base = format!(
+            "[[upstream]]
+name = \"public\"
+url = \"udp://{default}\"
+             [[upstream]]
+name = \"family-dot\"
+url = \"udp://{family}\"
+             [[upstream_group]]
+name = \"default\"
+members = [\"public\"]
+             [[upstream_group]]
+name = \"family\"
+members = [\"family-dot\"]
+             [[client]]
+name = \"tablet\"
+match = [\"{TABLET}\"]
+groups = [\"kids\"]
+"
+        );
+        let own = "[[group]]
+name = \"kids\"
+upstreams = \"family\"
+";
+        let kids = "[[group]]
+name = \"kids\"
+";
+        let cases: Vec<(&str, String, Asks)> = vec![
+            (
+                "the group's own upstreams",
+                own.into(),
+                vec![
+                    (TABLET, PRIVATE, rtype::PTR, LOCAL),
+                    (TABLET, OTHER_PRIVATE, rtype::PTR, LOCAL),
+                    (TABLET, PUBLIC, rtype::PTR, Family),
+                    (TABLET, "example.com", rtype::A, Family),
+                    (OTHER, PRIVATE, rtype::PTR, LOCAL),
+                    (OTHER, "example.com", rtype::A, Default),
+                ],
+            ),
+            (
+                "a match_group route without a suffix",
+                format!(
+                    "{kids}[[route]]
+match_group = [\"kids\"]
+upstream_group = \"family\"
+"
+                ),
+                vec![
+                    (TABLET, PRIVATE, rtype::PTR, Family),
+                    (OTHER, PRIVATE, rtype::PTR, LOCAL),
+                ],
+            ),
+            (
+                "the group's own upstreams and a route for the LAN's reverse zone",
+                format!(
+                    "{own}[[route]]
+match_suffix = [\"168.192.in-addr.arpa\"]
+upstream_group = \"default\"
+"
+                ),
+                vec![
+                    (TABLET, PRIVATE, rtype::PTR, Default),
+                    (TABLET, OTHER_PRIVATE, rtype::PTR, LOCAL),
+                    (TABLET, "example.com", rtype::A, Family),
+                ],
+            ),
+        ];
+        let mut wrong = Vec::new();
+        for (what, extra, asks) in cases {
+            for (peer, name, qtype, want) in asks {
+                // A pipeline (and cache) of its own for each question.
+                let p = pipeline_with(&format!("{base}{extra}"), "");
+                let got = went(&p, &asked, peer, name, qtype).await;
+                if got != want {
+                    wrong.push(format!(
+                        "{what}: {name} from {peer}: {got:?}, expected {want:?}"
+                    ));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
     /// REQ: DNS-019 (ADR-187, GitHub issue #77) — RFC 9462 §6.4: `resolver.arpa` is a locally

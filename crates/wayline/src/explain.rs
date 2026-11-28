@@ -342,7 +342,8 @@ pub(crate) fn explain(
     let groups = clients.group_names(ident);
     let selection = st.dynamic.router.select(&Question::from_query(&q), groups);
     // Same rules as the pipeline's `resolve_or_defer`.
-    if special == Some(Special::PrivatePtr) && !selection.as_ref().is_some_and(|s| s.routed) {
+    if special == Some(Special::PrivatePtr) && crate::pipeline::private_ptr_answered_here(selection)
+    {
         e.outcome = Outcome::Special;
         e.summary = "private reverse lookup with no [[route]] for it: NXDOMAIN without forwarding (RFC 6303)".into();
     } else if special == Some(Special::LocallyServed)

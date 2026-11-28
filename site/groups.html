@@ -104,6 +104,7 @@
         <li><code>default</code>.</li>
       </ol>
       <p class="muted">Answers are cached per upstream group, so an answer from the family resolver is never served to a group that uses another. Cached answers cost nothing extra: the choice is made only when a question goes upstream.</p>
+      <p class="muted">Reverse lookups of private addresses don't go to the group's upstream servers: they get NXDOMAIN here, as for every device, unless a route for your reverse zone sends them to the server that knows your devices.</p>
     </div>
 <pre><code>[[group]]
 name = "Kids"

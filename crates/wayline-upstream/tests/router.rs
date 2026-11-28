@@ -357,6 +357,25 @@ upstreams = "vpn"
     );
     assert_eq!(pick("example.org", rtype::A, &["guest"]), "vpn");
 
+    // REQ: DNS-019 (ADR-199) — the selection says when a group's own upstreams chose it.
+    let made_by = |name: &str, qtype: u16, groups: &[&str]| {
+        let s = r.select(&q(name, qtype), groups).unwrap();
+        (s.routed, s.group_upstreams)
+    };
+    let ptr = "20.1.168.192.in-addr.arpa";
+    assert_eq!(made_by(ptr, rtype::PTR, &["kids"]), (true, true));
+    assert_eq!(made_by(ptr, rtype::PTR, &[]), (false, false), "default");
+    assert_eq!(
+        made_by(ptr, rtype::TXT, &["guest"]),
+        (true, false),
+        "a [[route]] naming the group"
+    );
+    assert_eq!(
+        made_by("nas.home.arpa", rtype::A, &["kids"]),
+        (true, false),
+        "a domain route over the group's upstreams"
+    );
+
     let err = wayline_config::Loader::new()
         .toml_str(
             "t.toml",
