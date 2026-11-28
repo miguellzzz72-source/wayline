@@ -21,6 +21,17 @@
   import NodeCompare, { COMPARE_WINDOWS } from '../lib/components/NodeCompare.svelte';
   import { refreshHealth } from '../lib/health.svelte';
   import { tick } from 'svelte';
+  import { tr, own } from '../lib/i18n';
+  import T from '../lib/i18n/T.svelte';
+  const { t, tn } = tr('cluster');
+
+  // The words of the node rows are read once, here: the language is fixed for the life of the page.
+  const words = {
+    witness: t('witness'), pod: t('pod'), thisNode: t('this node'), gitManaged: t('Git-managed'), localFile: t('local file'),
+    maintenance: t('maintenance'), endMaintenance: t('End maintenance'), maintenanceOpen: t('Maintenance…'), drill: t('Drill…'),
+    remove: t('Remove…'), up: t('up'), down: t('down'), votesOnly: t('votes only'), canary: t('canary'), inSync: t('in sync'),
+    ready: t('ready'), notReady: t('not ready'),
+  };
 
   let view = $state<S['ClusterView'] | null>(null);
   let info = $state<S['SystemInfo'] | null>(null);
@@ -122,7 +133,7 @@
   const drillParam = $derived(new URLSearchParams(location.hash.split('?')[1] ?? '').get('drill'));
   async function drillStarted(r: S['DrillStart']) {
     drillFor = null;
-    drillNote = `${r.preview} The report follows about a minute after it ends, under Drills.`;
+    drillNote = t('{preview} The report follows about a minute after it ends, under Drills.', { preview: r.preview });
     await load();
     void refreshHealth();
   }
@@ -131,30 +142,30 @@
   const until = (m: S['NodeMaintenance']) => `${logDate(m.until)} ${logTime(m.until)}`;
 
   const kinds: Record<string, string> = {
-    joined: 'Joined',
-    connected: 'Connected',
-    disconnected: 'Disconnected',
-    published: 'Published',
-    applied: 'Applied',
-    sync_failed: 'Sync failed',
-    rejected: 'Rejected',
-    restarted: 'Restarted',
-    expired: 'Pod gone',
-    left: 'Left',
-    voted: 'Voted',
-    cert_issued: 'Certificate',
-    ca_rotation: 'CA rotation',
-    maintenance: 'Maintenance',
-    maintenance_ended: 'Back in service',
-    handover: 'Maintenance handover',
-    handover_failed: 'Handover failed',
-    lease_released: 'Lease released',
-    stepped_down: 'Stepped down',
-    rollout_started: 'Rollout',
-    rollout_promoted: 'Promoted',
-    rollout_failed: 'Rollout failed',
-    pinned: 'Pinned',
-    unpinned: 'Unpinned',
+    joined: t('Joined'),
+    connected: t('Connected'),
+    disconnected: t('Disconnected'),
+    published: t('Published'),
+    applied: t('Applied'),
+    sync_failed: t('Sync failed'),
+    rejected: t('Rejected'),
+    restarted: t('Restarted'),
+    expired: t('Pod gone'),
+    left: t('Left'),
+    voted: t('Voted'),
+    cert_issued: t('Certificate'),
+    ca_rotation: t('CA rotation'),
+    maintenance: t('Maintenance'),
+    maintenance_ended: t('Back in service'),
+    handover: t('Maintenance handover'),
+    handover_failed: t('Handover failed'),
+    lease_released: t('Lease released'),
+    stepped_down: t('Stepped down'),
+    rollout_started: t('Rollout'),
+    rollout_promoted: t('Promoted'),
+    rollout_failed: t('Rollout failed'),
+    pinned: t('Pinned'),
+    unpinned: t('Unpinned'),
   };
   const kindClass = (k: string) =>
     k === 'disconnected' || k === 'sync_failed' || k === 'rejected' || k === 'handover_failed' || k === 'rollout_failed'
@@ -174,6 +185,28 @@
     // Pods gone: left on shutdown (T6.14), or expired after dying without a word.
     return { joined: count('joined'), expired: count('expired') + count('left'), restarted: count('restarted') };
   });
+  // The last hour's churn: one whole message for each plural form (pods gone, restarts).
+  const churnText = $derived.by(() => {
+    const c = churn;
+    return c.expired === 1
+      ? c.restarted === 1
+        ? t('Last hour: {joined} joined · {expired} pod gone · {restarted} restart', c)
+        : t('Last hour: {joined} joined · {expired} pod gone · {restarted} restarts', c)
+      : c.restarted === 1
+        ? t('Last hour: {joined} joined · {expired} pods gone · {restarted} restart', c)
+        : t('Last hour: {joined} joined · {expired} pods gone · {restarted} restarts', c);
+  });
+  // Who made the commit in use: one whole message for each of its optional parts (the date, the signer).
+  const byLine = (s: NonNullable<S['ClusterView']['source']>) => {
+    const p = { author: s.author, date: s.committedAt ? logDate(s.committedAt) : null, signer: s.signedBy };
+    return s.committedAt
+      ? s.signedBy
+        ? t('by {author}, {date}, signed by {signer}', p)
+        : t('by {author}, {date}', p)
+      : s.signedBy
+        ? t('by {author}, signed by {signer}', p)
+        : t('by {author}', p);
+  };
   // T6.14 — selecting a node in the topology jumps to its row (opening its pod site).
   let selected = $state<string | null>(null);
   async function select(n: Node) {
@@ -220,15 +253,16 @@
   });
   const problems = $derived(failing.length + (view?.conflicts.length ?? 0));
   const stage = $derived(view?.rollout?.stage ?? 'none');
-  const stageWord: Record<string, string> = { canary: 'baking', waiting: 'waiting', pinned: 'pinned' };
+  const stageWord: Record<string, string> = { canary: t('baking'), waiting: t('waiting'), pinned: t('pinned') };
+  const tabWords = { nodes: t('Nodes'), health: t('Health'), rollouts: t('Rollouts'), events: t('Events'), compare: t('Compare'), drills: t('Drills'), running: t('running') };
   const tabs = $derived<TabItem[]>([
-    { id: 'nodes', label: 'Nodes', count: view?.nodes.length ?? null },
-    { id: 'health', label: 'Health', count: problems || null, alert: problems > 0 },
-    { id: 'rollouts', label: 'Rollouts', count: stageWord[stage] ?? null, alert: stage === 'pinned' },
-    { id: 'events', label: 'Events', count: recentProblems || null, alert: recentProblems > 0 },
-    { id: 'compare', label: 'Compare', count: oddNodes ? `${oddNodes} odd` : null, alert: oddNodes > 0 },
+    { id: 'nodes', label: tabWords.nodes, count: view?.nodes.length ?? null },
+    { id: 'health', label: tabWords.health, count: problems || null, alert: problems > 0 },
+    { id: 'rollouts', label: tabWords.rollouts, count: own(stageWord, stage) ?? null, alert: stage === 'pinned' },
+    { id: 'events', label: tabWords.events, count: recentProblems || null, alert: recentProblems > 0 },
+    { id: 'compare', label: tabWords.compare, count: oddNodes ? t('{n} odd', { n: oddNodes }) : null, alert: oddNodes > 0 },
     // REQ: CLU-014 — failover drills.
-    { id: 'drills', label: 'Drills', count: drilling ? 'running' : null },
+    { id: 'drills', label: tabWords.drills, count: drilling ? tabWords.running : null },
   ]);
   const tab = $derived(activeTab(tabs));
 
@@ -256,12 +290,20 @@
   }
 </script>
 
+{#snippet strong(x: string)}<strong>{x}</strong>{/snippet}
+{#snippet mono(x: string)}<span class="mono" translate="no">{x}</span>{/snippet}
+{#snippet monosmall(x: string)}<span class="mono small" translate="no">{x}</span>{/snippet}
+{#snippet strongname(x: string)}<strong translate="no">{x}</strong>{/snippet}
+{#snippet rollouts(x: string)}<a href="#/cluster?tab=rollouts">{x}</a>{/snippet}
+{#snippet joincmd()}<span class="mono" translate="no">wayline cluster join</span>{/snippet}
+{#snippet tokencmd()}<span class="mono" translate="no">wayline cluster token create</span>{/snippet}
+
 <div class="page">
   <div class="page-head">
-    <h1>Cluster<HelpButton id="cluster" /></h1>
+    <h1>{t('Cluster')}<HelpButton id="cluster" /></h1>
     {#if view?.enabled}
       <span class="badge {view.healthy ? 'ok' : 'bad'}" data-testid="cluster-health">
-        {view.healthy ? 'Healthy' : `Needs attention (${failing.length})`}
+        {view.healthy ? t('Healthy') : t('Needs attention ({n})', { n: failing.length })}
       </span>
     {/if}
   </div>
@@ -269,101 +311,97 @@
   {#if mine}
     <!-- REQ: OPS-010 — the node serving this page is in maintenance. -->
     <div class="notice warn maint-banner" role="status" data-testid="maintenance-banner">
-      <strong>This node is in maintenance</strong> until {until(mine)} ({mine.reason}, by {mine.by}): it reports not ready, so
-      load balancers send it no new queries, and it keeps answering what still arrives. Its alerts and health conditions are
-      paused.<HelpButton id="maintenance" />
+      <T ctx="cluster" msg={'<strong>This node is in maintenance</strong> until {until} ({reason}, by {by}): it reports not ready, so load balancers send it no new queries, and it keeps answering what still arrives. Its alerts and health conditions are paused.'} params={{ until: until(mine), reason: mine.reason, by: mine.by }} {strong} /><HelpButton id="maintenance" />
       {#if can('operator')}
-        <button onclick={() => endMaintenance('local')} disabled={maintBusy} data-testid="maintenance-end-banner">End maintenance</button>
+        <button onclick={() => endMaintenance('local')} disabled={maintBusy} data-testid="maintenance-end-banner">{t('End maintenance')}</button>
       {/if}
     </div>
   {/if}
-  {#if maintNote}<p class="notice small" data-testid="maintenance-note">{maintNote}</p>{/if}
+  {#if maintNote}<p class="notice small" data-testid="maintenance-note" translate="no">{maintNote}</p>{/if}
   {#if removeNote}
     <div class="notice small" role="status" data-testid="node-remove-note">
-      <strong>{removeNote.site} ({shortId(removeNote.nodeId)}) was removed from the cluster.</strong>
-      {#each removeNote.notes as note, i (i)}<div>{note}</div>{/each}
+      <strong>{t('{site} ({id}) was removed from the cluster.', { site: removeNote.site, id: shortId(removeNote.nodeId) })}</strong>
+      {#each removeNote.notes as note, i (i)}<div translate="no">{note}</div>{/each}
     </div>
   {/if}
-  {#if drillNote}<p class="notice small" data-testid="drill-note">{drillNote} <a href="#/cluster?tab=drills">Drills</a></p>{/if}
+  {#if drillNote}<p class="notice small" data-testid="drill-note">{drillNote} <a href="#/cluster?tab=drills">{t('Drills')}</a></p>{/if}
   <ErrorNote error={maintError} />
 
   {#if view && !view.enabled}
     <section class="card" data-testid="cluster-standalone">
-      <h2>This node runs on its own</h2>
+      <h2>{t('This node runs on its own')}</h2>
       <p>
-        A cluster keeps several Wayline nodes on one configuration: change it in one place, and every node (a Pi, a
-        Kubernetes pod, another machine) follows within seconds, keeps answering if the others are down, and shows up here
-        with its health.
+        {t('A cluster keeps several Wayline nodes on one configuration: change it in one place, and every node (a Pi, a Kubernetes pod, another machine) follows within seconds, keeps answering if the others are down, and shows up here with its health.')}
       </p>
-      <pre class="mono small">wayline cluster init --name home --advertise https://this-node:8443
+      <pre class="mono small" translate="no">wayline cluster init --name home --advertise https://this-node:8443
 wayline cluster token create        # then, on the other node:
 wayline cluster join tt_join_…</pre>
-      <p class="muted small">Run these as the user Wayline runs as, then restart it. See the help for what's shared and what stays per node.</p>
+      <p class="muted small">{t('Run these as the user Wayline runs as, then restart it. See the help for what\'s shared and what stays per node.')}</p>
     </section>
     {#if can('operator') && !mine}
       <!-- REQ: OPS-010 — a standalone node can be put in maintenance too (readiness, banner, alerts). -->
       <section class="card">
-        <h2>Maintenance<HelpButton id="maintenance" /></h2>
+        <h2>{t('Maintenance')}<HelpButton id="maintenance" /></h2>
         {#if maintFor === 'local'}
-          <MaintenanceForm node="local" label="this node" onclose={() => (maintFor = null)} ondone={(r) => changed(r.note)} />
+          <MaintenanceForm node="local" label={t('this node')} onclose={() => (maintFor = null)} ondone={(r) => changed(r.note)} />
         {:else}
-          <p class="small muted">Taking this machine down for a while? Maintenance makes it report not ready (so a load balancer moves away) and pauses its alerts, while it keeps answering DNS.</p>
-          <button onclick={() => (maintFor = 'local')} data-testid="maintenance-open">Maintenance…</button>
+          <p class="small muted">{t('Taking this machine down for a while? Maintenance makes it report not ready (so a load balancer moves away) and pauses its alerts, while it keeps answering DNS.')}</p>
+          <button onclick={() => (maintFor = 'local')} data-testid="maintenance-open">{t('Maintenance…')}</button>
         {/if}
       </section>
     {/if}
     {#if view.host}
       <!-- REQ: CLU-008 (T6.11) — a standalone node still shows its machine. -->
       <section class="machines">
-        <h2>This machine<HelpButton id="host-resources" /></h2>
-        <div class="host-grid"><HostCard title="This node" host={view.host} /></div>
+        <h2>{t('This machine')}<HelpButton id="host-resources" /></h2>
+        <div class="host-grid"><HostCard title={t('This node')} host={view.host} /></div>
       </section>
     {/if}
   {:else if view}
     <section class="card summary">
       <dl class="facts">
-        <dt>Cluster</dt><dd>{view.name} <span class="muted mono small">{view.clusterId}</span></dd>
-        <dt>Nodes</dt><dd>{view.nodes.length} ({view.nodes.filter((n) => n.up).length} up)</dd>
-        <dt>Configuration</dt><dd>version {num(view.newestConfigSeq)}</dd>
-        <dt>Primary</dt><dd>{view.nodes.find((n) => n.role.includes('primary'))?.site ?? 'none'}</dd>
-        <dt>Configuration from</dt>
+        <dt>{t('Cluster')}</dt><dd translate="no">{view.name} <span class="muted mono small">{view.clusterId}</span></dd>
+        <dt>{t('Nodes')}</dt><dd>{t('{n} ({up} up)', { n: view.nodes.length, up: view.nodes.filter((n) => n.up).length })}</dd>
+        <dt>{t('Configuration')}</dt><dd>{t('version {n}', { n: num(view.newestConfigSeq) })}</dd>
+        <dt>{t('Primary')}</dt><dd>{view.nodes.find((n) => n.role.includes('primary'))?.site ?? t('none')}</dd>
+        <dt>{t('Configuration from')}</dt>
         <dd>
           {#if view.source}
             <!-- REQ: CLU-003 — the Git repository, the commit in use, and the last check (ADR-049). -->
             <span data-testid="cluster-source">
-              Git: <span class="mono small">{view.source.repo}</span> @ {view.source.gitRef}, <span class="mono small">{view.source.path}</span>
+              <T ctx="cluster" msg={'Git: <mono>{repo}</mono> @ {ref}, <mono>{path}</mono>'} params={{ repo: view.source.repo, ref: view.source.gitRef, path: view.source.path }} mono={monosmall} />
             </span>
             {#if view.source.commit}
               <div class="small">
-                commit <span class="mono" title={view.source.commit}>{view.source.commit.slice(0, 12)}</span>
+                {t('commit')} <span class="mono" title={view.source.commit} translate="no">{view.source.commit.slice(0, 12)}</span>
                 {#if view.source.subject}“{view.source.subject}”{/if}
-                <span class="muted">by {view.source.author}{#if view.source.committedAt}, {logDate(view.source.committedAt)}{/if}{#if view.source.signedBy}, signed by {view.source.signedBy}{/if}</span>
+                <span class="muted">{byLine(view.source)}</span>
               </div>
             {:else}
-              <div class="small muted">no commit accepted yet: nothing is published until one is</div>
+              <div class="small muted">{t('no commit accepted yet: nothing is published until one is')}</div>
             {/if}
             {#if view.source.error}
               <div class="notice {view.source.refused ? 'bad' : 'warn'} small" role="alert">
-                {view.source.refused ? 'Newest commit refused' : 'Repository check failed'}: {view.source.error}
-                <div class="muted">Every node keeps serving the commit above.</div>
+                {view.source.refused ? t('Newest commit refused') : t('Repository check failed')}: {view.source.error}
+                <div class="muted">{t('Every node keeps serving the commit above.')}</div>
               </div>
             {/if}
           {:else}
-            {view.authority === 'gitops' ? 'Git (only Git-managed nodes may publish it)' : 'the primary (its file and UI)'}
+            {view.authority === 'gitops' ? t('Git (only Git-managed nodes may publish it)') : t('the primary (its file and UI)')}
           {/if}
         </dd>
         <!-- REQ: CLU-005 — how the cluster fails over (ADR-056). -->
         {#if view.failover}
-          <dt>Failover</dt>
+          <dt>{t('Failover')}</dt>
           <dd data-testid="cluster-failover">
             {#if view.failover.active}
-              automatic: {view.failover.reachableVoters} of {view.failover.voters} voters reachable
-              {#if view.failover.leaseHeld}<span class="muted small">· this primary's lease: {Math.round(view.failover.leaseSecondsLeft ?? 0)} s left</span>{/if}
-              {#if view.failover.votedFor}<div class="muted small">voted for {siteOf(view.failover.votedFor)} in epoch {view.failover.votedEpoch}</div>{/if}
+              {t('automatic: {reachable} of {voters} voters reachable', { reachable: view.failover.reachableVoters, voters: view.failover.voters })}
+              {#if view.failover.leaseHeld}<span class="muted small">{t("· this primary's lease: {n} s left", { n: Math.round(view.failover.leaseSecondsLeft ?? 0) })}</span>{/if}
+              {#if view.failover.votedFor}<div class="muted small">{t('voted for {site} in epoch {epoch}', { site: siteOf(view.failover.votedFor), epoch: view.failover.votedEpoch })}</div>{/if}
             {:else if view.failover.mode === 'auto'}
-              automatic, but waiting for 3 or more voters ({view.failover.voters} now)
+              {t('automatic, but waiting for 3 or more voters ({voters} now)', { voters: view.failover.voters })}
             {:else}
-              manual (promote a node when the primary is gone)
+              {t('manual (promote a node when the primary is gone)')}
             {/if}
           </dd>
         {/if}
@@ -371,42 +409,38 @@ wayline cluster join tt_join_…</pre>
       {#if me && me.role === 'replica' && can('admin') && !view.failover?.active}
         <div class="promote">
           {#if !confirming}
-            <button onclick={() => (confirming = true)} disabled={primaryUp} title={primaryUp ? 'The primary is up' : ''}
-              >{takeover ? 'Take over from the emergency primary…' : 'Promote this node…'}</button
+            <button onclick={() => (confirming = true)} disabled={primaryUp} title={primaryUp ? t('The primary is up') : ''}
+              >{takeover ? t('Take over from the emergency primary…') : t('Promote this node…')}</button
             >
-            {#if primaryUp}<span class="muted small">Available when the primary is gone.</span>{/if}
+            {#if primaryUp}<span class="muted small">{t('Available when the primary is gone.')}</span>{/if}
           {:else}
-            <div class="notice" role="alertdialog" aria-label="Promote this node">
+            <div class="notice" role="alertdialog" aria-label={t('Promote this node')}>
               {#if takeover}
                 <p>
-                  <strong>Make {me.site} the primary again?</strong> The emergency primary ({upPrimaries.map((n) => n.site).join(', ')})
-                  steps down by itself, and this node publishes from Git again, continuing from version {num(me.configSeq)}.
+                  <T ctx="cluster" msg={'<strong>Make {site} the primary again?</strong> The emergency primary ({sites}) steps down by itself, and this node publishes from Git again, continuing from version {n}.'} params={{ site: me.site, sites: upPrimaries.map((n) => n.site).join(', '), n: num(me.configSeq) }} {strong} />
                 </p>
               {:else}
                 <p>
-                  <strong>Make {me.site} the primary?</strong> Use this only when the primary is gone. This node continues from
-                  version {num(me.configSeq)}; if the old primary comes back, it steps down, and anything it changed in the
-                  meantime is listed under Conflicts.
+                  <T ctx="cluster" msg={'<strong>Make {site} the primary?</strong> Use this only when the primary is gone. This node continues from version {n}; if the old primary comes back, it steps down, and anything it changed in the meantime is listed under Conflicts.'} params={{ site: me.site, n: num(me.configSeq) }} {strong} />
                 </p>
               {/if}
               {#if view.authority === 'gitops' && me.configSource !== 'gitops'}
                 <label class="check"
-                  ><input type="checkbox" bind:checked={emergency} /> Emergency: keep the configuration at version {num(me.configSeq)} (this
-                  node isn't managed from Git, so it can't publish changes)</label
+                  ><input type="checkbox" bind:checked={emergency} /> {t("Emergency: keep the configuration at version {n} (this node isn't managed from Git, so it can't publish changes)", { n: num(me.configSeq) })}</label
                 >
               {/if}
               <label class="field"
-                >Your password <input type="password" autocomplete="current-password" bind:value={password} /></label
+                >{t('Your password')} <input type="password" autocomplete="current-password" bind:value={password} /></label
               >
               {#if session.user?.totpEnabled}
                 <label class="field"
-                  >Code from your authenticator app <input inputmode="numeric" autocomplete="one-time-code" bind:value={totp} /></label
+                  >{t('Code from your authenticator app')} <input inputmode="numeric" autocomplete="one-time-code" bind:value={totp} /></label
                 >
               {/if}
               <ErrorNote error={promoteError} />
               <div class="row">
-                <button class="primary" onclick={promote} disabled={promoting || !password}>{promoting ? 'Promoting…' : 'Promote'}</button>
-                <button onclick={() => (confirming = false)}>Cancel</button>
+                <button class="primary" onclick={promote} disabled={promoting || !password}>{promoting ? t('Promoting…') : t('Promote')}</button>
+                <button onclick={() => (confirming = false)}>{t('Cancel')}</button>
               </div>
             </div>
           {/if}
@@ -419,106 +453,107 @@ wayline cluster join tt_join_…</pre>
     {#if view.rollout?.pinned && tab !== 'rollouts'}
       {@const p = view.rollout.pinned}
       <div class="notice warn" role="status" data-testid="pin-note">
-        <strong>The cluster is pinned to version {p.to}</strong> by {p.by}: {p.reason}. Configuration changes wait until it's
-        unpinned. <a href="#/cluster?tab=rollouts">Rollouts</a>
+        <T ctx="cluster" msg={"<strong>The cluster is pinned to version {to}</strong> by {by}: {reason}. Configuration changes wait until it's unpinned. <rollouts>Rollouts</rollouts>"} params={{ to: p.to, by: p.by, reason: p.reason }} {strong} {rollouts} />
       </div>
     {/if}
-    <Tabs {tabs} active={tab} label="Cluster" />
+    <Tabs {tabs} active={tab} label={t('Cluster')} />
     <TabPanel active={tab}>
     {#if tab === 'nodes'}
       <!-- REQ: CLU-008 (T6.14) — the cluster at a glance. -->
       <section class="card">
-        <h2>Topology<HelpButton id="cluster-topology" /></h2>
+        <h2>{t('Topology')}<HelpButton id="cluster-topology" /></h2>
         <Topology nodes={view.nodes} onselect={select} {canaries} />
       </section>
 
       <section class="card">
-        <h2>Nodes</h2>
+        <h2>{t('Nodes')}</h2>
         <div class="table-wrap">
           <table class="nodes">
             <thead>
               <tr>
-                <th>Node</th>
-                <th>Status</th>
-                <th>Configuration</th>
-                <th>Serving DNS</th>
-                <th>Version</th>
-                <th>Uptime</th>
+                <th>{t('Node')}</th>
+                <th>{t('Status')}</th>
+                <th>{t('Configuration')}</th>
+                <th>{t('Serving DNS')}</th>
+                <th>{t('Version')}</th>
+                <th>{t('Uptime')}</th>
               </tr>
             </thead>
             <tbody>
               {#snippet row(n: NonNullable<typeof view>['nodes'][number])}
                 <tr data-testid="cluster-node" id={`node-${n.nodeId}`} class:selected={selected === n.nodeId}>
                   <td>
-                    <strong>{n.site}</strong>
-                    <span class="badge {n.role === 'primary' ? 'ok' : n.role.includes('emergency') ? 'warn' : ''}">{n.witness ? 'witness' : n.role}</span>
-                    {#if n.ephemeral}<span class="muted small">pod</span>{/if}
-                    {#if n.thisNode}<span class="muted small">this node</span>{/if}
+                    <strong translate="no">{n.site}</strong>
+                    <span class="badge {n.role === 'primary' ? 'ok' : n.role.includes('emergency') ? 'warn' : ''}" translate={n.witness ? undefined : 'no'}>{n.witness ? words.witness : n.role}</span>
+                    {#if n.ephemeral}<span class="muted small">{words.pod}</span>{/if}
+                    {#if n.thisNode}<span class="muted small">{words.thisNode}</span>{/if}
                     <div class="mono muted small" title={n.nodeId}>
-                      {shortId(n.nodeId)}{#if n.configSource}{' · '}{n.configSource === 'gitops' ? 'Git-managed' : 'local file'}{/if}
+                      {shortId(n.nodeId)}{#if n.configSource}{' · '}{n.configSource === 'gitops' ? words.gitManaged : words.localFile}{/if}
                     </div>
-                    {#if n.pod}<div class="muted small" data-testid="cluster-node-pod">pod <span class="mono">{n.pod}</span>{#if n.kubeNode}{' on '}<span class="mono">{n.kubeNode}</span>{/if}</div>{/if}
+                    {#if n.pod}<div class="muted small" data-testid="cluster-node-pod">{#if n.kubeNode}<T ctx="cluster" msg={'pod <mono>{pod}</mono> on <mono>{node}</mono>'} params={{ pod: n.pod, node: n.kubeNode }} {mono} />{:else}{words.pod} <span class="mono" translate="no">{n.pod}</span>{/if}</div>{/if}
                     <!-- REQ: OPS-010 — the window, and the actions for operators. -->
                     {#if n.maintenance}
                       <div class="small" data-testid="cluster-node-maintenance">
-                        <span class="badge warn" title={`by ${n.maintenance.by}`}><Icon name="wrench" size={12} /> maintenance</span>
-                        {duration(n.maintenance.secondsLeft)} left · {n.maintenance.reason}
+                        <span class="badge warn" title={t('by {by}', { by: n.maintenance.by })}><Icon name="wrench" size={12} /> {words.maintenance}</span>
+                        {t('{time} left · {reason}', { time: duration(n.maintenance.secondsLeft), reason: n.maintenance.reason })}
                       </div>
                     {/if}
                     {#if (can('operator') && !n.witness) || canRemove(n)}
                       <div class="small">
                         {#if can('operator') && !n.witness}
                           {#if n.maintenance}
-                            <button class="link small" onclick={() => endMaintenance(apiNode(n))} disabled={maintBusy} data-testid="maintenance-end">End maintenance</button>
+                            <button class="link small" onclick={() => endMaintenance(apiNode(n))} disabled={maintBusy} data-testid="maintenance-end">{words.endMaintenance}</button>
                           {:else if maintFor !== n.nodeId}
-                            <button class="link small" onclick={() => (maintFor = n.nodeId)} data-testid="maintenance-open">Maintenance…</button>
+                            <button class="link small" onclick={() => (maintFor = n.nodeId)} data-testid="maintenance-open">{words.maintenanceOpen}</button>
                           {/if}
                           {#if !n.maintenance && drillFor !== n.nodeId && (view?.nodes.length ?? 0) > 1}
-                            · <button class="link small" onclick={() => (drillFor = n.nodeId)} data-testid="drill-open-form">Drill…</button>
+                            · <button class="link small" onclick={() => (drillFor = n.nodeId)} data-testid="drill-open-form">{words.drill}</button>
                           {/if}
                         {/if}
                         <!-- REQ: CLU-001 (ADR-155) — an admin removes a stale or retired node. -->
                         {#if canRemove(n) && removeFor !== n.nodeId}
                           {#if can('operator') && !n.witness}·{/if}
-                          <button class="link small" onclick={() => (removeFor = n.nodeId)} data-testid="node-remove-open">Remove…</button>
+                          <button class="link small" onclick={() => (removeFor = n.nodeId)} data-testid="node-remove-open">{words.remove}</button>
                         {/if}
                       </div>
                     {/if}
                   </td>
                   <td>
-                    <span class="badge {n.up ? 'ok' : 'bad'}">{n.up ? 'up' : 'down'}</span>
+                    <span class="badge {n.up ? 'ok' : 'bad'}">{n.up ? words.up : words.down}</span>
                     <div class="muted small">
-                      {#if n.thisNode}—{:else}{n.link}{#if n.rttMs != null}{' · '}{ms(n.rttMs)} RTT{/if}{#if !n.up}{' · '}seen {duration(n.lastSeenSecondsAgo)} ago{/if}{/if}
+                      {#if n.thisNode}—{:else}<span translate="no">{n.link}</span>{#if n.rttMs != null}{' · '}{t('{rtt} RTT', { rtt: ms(n.rttMs) })}{/if}{#if !n.up}{' · '}{t('seen {time} ago', { time: duration(n.lastSeenSecondsAgo) })}{/if}{/if}
                     </div>
                   </td>
                   <!-- REQ: CLU-008 (ADR-056) — a witness only votes: no configuration, no DNS. -->
                   {#if n.witness}
                     <td class="muted">–</td>
-                    <td class="muted">votes only</td>
+                    <td class="muted">{words.votesOnly}</td>
                   {:else}
                     <td>
-                      version {num(n.configSeq)}
-                      {#if canaries.includes(n.nodeId) || (n.thisNode && n.role === 'primary' && canaries.length)}<span class="badge warn" data-testid="cluster-node-canary">canary</span>{/if}
+                      {t('version {n}', { n: num(n.configSeq) })}
+                      {#if canaries.includes(n.nodeId) || (n.thisNode && n.role === 'primary' && canaries.length)}<span class="badge warn" data-testid="cluster-node-canary">{words.canary}</span>{/if}
                       {#if n.sourceCommit}<span class="mono muted small" title={n.sourceCommit}> · {n.sourceCommit.slice(0, 7)}</span>{/if}
                       <div class="small {n.configLag ? 'warn-text' : 'muted'}">
-                        {#if n.configLag}{n.configLag} behind{#if n.behindSeconds != null} for {duration(n.behindSeconds)}{/if}{:else}in sync{/if}
+                        {#if n.configLag}{t('{n} behind', { n: n.configLag })}{#if n.behindSeconds != null}{t('for {time}', { time: duration(n.behindSeconds) })}{/if}{:else}{words.inSync}{/if}
                       </div>
                     </td>
                     <td>
-                      <span class="badge {n.ready ? 'ok' : 'bad'}">{n.ready ? 'ready' : 'not ready'}</span>
+                      <span class="badge {n.ready ? 'ok' : 'bad'}">{n.ready ? words.ready : words.notReady}</span>
                       <div class="muted small">
-                        {rate(n.qps)} q/s{#if n.querySharePercent != null}{` (${pct(n.querySharePercent)} of queries)`}{/if} · {pct(n.servfailPercent)} SERVFAIL · upstream p90 {n.upstreamP90Ms > 0 ? ms(n.upstreamP90Ms) : '–'}
+                        {n.querySharePercent != null
+                          ? t('{rate} q/s ({share} of queries) · {servfail} SERVFAIL · upstream p90 {p90}', { rate: rate(n.qps), share: pct(n.querySharePercent), servfail: pct(n.servfailPercent), p90: n.upstreamP90Ms > 0 ? ms(n.upstreamP90Ms) : '–' })
+                          : t('{rate} q/s · {servfail} SERVFAIL · upstream p90 {p90}', { rate: rate(n.qps), servfail: pct(n.servfailPercent), p90: n.upstreamP90Ms > 0 ? ms(n.upstreamP90Ms) : '–' })}
                       </div>
                       {#if n.cacheEntries != null}
-                        <div class="muted small">cache: {n.cacheHitPercent != null ? `${pct(n.cacheHitPercent)} hits` : 'no lookups'} · {num(n.cacheEntries)} entries</div>
+                        <div class="muted small">{n.cacheHitPercent != null ? t('cache: {hits} hits · {n} entries', { hits: pct(n.cacheHitPercent), n: num(n.cacheEntries) }) : t('cache: no lookups · {n} entries', { n: num(n.cacheEntries) })}</div>
                       {/if}
                     </td>
                   {/if}
-                  <td class="small">{n.version}</td>
+                  <td class="small" translate="no">{n.version}</td>
                   <td class="small">
                     {#if n.witness}<span class="muted">–</span>{:else}{duration(n.uptimeSeconds)}{/if}
-                    {#if n.restarts}<div class="warn-text">{n.restarts} restart{n.restarts === 1 ? '' : 's'}</div>{/if}
-                    {#if n.certExpiresAt}<div class="muted">cert until {logDate(n.certExpiresAt)}</div>{/if}
+                    {#if n.restarts}<div class="warn-text">{tn('{n} restart', '{n} restarts', n.restarts, { n: n.restarts })}</div>{/if}
+                    {#if n.certExpiresAt}<div class="muted">{t('cert until {date}', { date: logDate(n.certExpiresAt) })}</div>{/if}
                   </td>
                 </tr>
                 {#if maintFor === n.nodeId}
@@ -526,7 +561,7 @@ wayline cluster join tt_join_…</pre>
                     <td colspan="6">
                       <MaintenanceForm
                         node={apiNode(n)}
-                        label={n.thisNode ? 'this node' : (n.pod ?? n.site)}
+                        label={n.thisNode ? words.thisNode : (n.pod ?? n.site)}
                         primary={n.role === 'primary'}
                         canHandover={canHandover(n)}
                         onclose={() => (maintFor = null)}
@@ -554,7 +589,7 @@ wayline cluster join tt_join_…</pre>
                     <td colspan="6">
                       <DrillForm
                         node={apiNode(n)}
-                        label={n.thisNode ? 'this node' : (n.pod ?? n.site)}
+                        label={n.thisNode ? words.thisNode : (n.pod ?? n.site)}
                         onclose={() => (drillFor = null)}
                         ondone={drillStarted}
                       />
@@ -567,12 +602,11 @@ wayline cluster join tt_join_…</pre>
                 <tr class="pods" data-testid="cluster-pods">
                   <td colspan="6">
                     <button class="link" onclick={() => toggleSite(site)} aria-expanded={openSites.includes(site)}>
-                      {openSites.includes(site) ? '▾' : '▸'} <strong>{site}</strong>: {pods.length} resolver pod{pods.length === 1 ? '' : 's'}
+                      {openSites.includes(site) ? '▾' : '▸'} {#if pods.length === 1}<T ctx="cluster" msg={'<strong>{site}</strong>: {n} resolver pod'} params={{ site, n: pods.length }} strong={strongname} />{:else}<T ctx="cluster" msg={'<strong>{site}</strong>: {n} resolver pods'} params={{ site, n: pods.length }} strong={strongname} />{/if}
                     </button>
                     <span class="muted small">
-                      {pods.filter((p) => p.up).length} up · {pods.filter((p) => p.ready).length} ready ·
-                      {rate(pods.reduce((t, p) => t + p.qps, 0))} q/s · {pods.filter((p) => p.configLag > 0).length} behind
-                      {#if avg(pods.map((p) => p.cacheHitPercent)) != null}· cache {pct(avg(pods.map((p) => p.cacheHitPercent)) ?? 0)} hits on average (each pod has its own){/if}
+                      {t('{up} up · {ready} ready · {rate} q/s · {behind} behind', { up: pods.filter((p) => p.up).length, ready: pods.filter((p) => p.ready).length, rate: rate(pods.reduce((total, p) => total + p.qps, 0)), behind: pods.filter((p) => p.configLag > 0).length })}
+                      {#if avg(pods.map((p) => p.cacheHitPercent)) != null}{t('· cache {pct} hits on average (each pod has its own)', { pct: pct(avg(pods.map((p) => p.cacheHitPercent)) ?? 0) })}{/if}
                     </span>
                   </td>
                 </tr>
@@ -582,19 +616,19 @@ wayline cluster join tt_join_…</pre>
           </table>
         </div>
         {#if view.nodes.length === 1}
-          <p class="muted small">No other node has connected yet. On another node: <span class="mono">wayline cluster join</span> with a token from <span class="mono">wayline cluster token create</span>.</p>
+          <p class="muted small"><T ctx="cluster" msg={'No other node has connected yet. On another node: <joincmd/> with a token from <tokencmd/>.'} {joincmd} {tokencmd} /></p>
         {/if}
       </section>
     {:else if tab === 'health'}
       <section class="card">
-        <h2>Checks</h2>
+        <h2>{t('Checks')}</h2>
         <ul class="checks">
           {#each view.checks as c (c.id)}
             <li class:fail={!c.ok} data-testid="cluster-check">
               <span class="mark" aria-hidden="true">{c.ok ? '✓' : '✗'}</span>
               <div>
-                <div>{c.summary}</div>
-                {#if c.fix}<div class="muted small">{c.fix}</div>{/if}
+                <div translate="no">{c.summary}</div>
+                {#if c.fix}<div class="muted small" translate="no">{c.fix}</div>{/if}
               </div>
             </li>
           {/each}
@@ -603,16 +637,15 @@ wayline cluster join tt_join_…</pre>
 
       {#if view.conflicts.length}
         <section class="card" data-testid="cluster-conflicts">
-          <h2>Conflicts</h2>
+          <h2>{t('Conflicts')}</h2>
           <p class="muted small">
-            Versions this node published after another node took over as primary. They were never applied anywhere; to keep a
-            change, make it again where the configuration comes from now.
+            {t('Versions this node published after another node took over as primary. They were never applied anywhere; to keep a change, make it again where the configuration comes from now.')}
           </p>
           <ul class="conflicts">
             {#each view.conflicts as k (k.epoch * 1e9 + k.seq)}
               <li>
-                <strong>Version {num(k.seq)}</strong> <span class="muted small">(epoch {k.epoch}, published {logDate(k.publishedAt)} {logTime(k.publishedAt)})</span>
-                <div class="small">Changed: <span class="mono">{k.changed.join(', ') || '—'}</span></div>
+                <strong>{t('Version {n}', { n: num(k.seq) })}</strong> <span class="muted small">{t('(epoch {epoch}, published {date} {time})', { epoch: k.epoch, date: logDate(k.publishedAt), time: logTime(k.publishedAt) })}</span>
+                <div class="small">{t('Changed:')} <span class="mono" translate="no">{k.changed.join(', ') || '—'}</span></div>
               </li>
             {/each}
           </ul>
@@ -623,10 +656,10 @@ wayline cluster join tt_join_…</pre>
       {@const machines = view.nodes.filter((n) => n.host && (!n.ephemeral || openSites.includes(n.site)))}
       {#if machines.length}
         <section class="machines" data-testid="cluster-machines">
-          <h2>Machines<HelpButton id="host-resources" /></h2>
+          <h2>{t('Machines')}<HelpButton id="host-resources" /></h2>
           <div class="host-grid">
             {#each machines as n (n.nodeId)}
-              {#if n.host}<div class="host-slot" class:selected={selected === n.nodeId}><HostCard title={n.site} sub={`${n.thisNode ? 'this node' : n.role} · ${n.pod ?? shortId(n.nodeId)}`} host={n.host} /></div>{/if}
+              {#if n.host}<div class="host-slot" class:selected={selected === n.nodeId}><HostCard title={n.site} sub={`${n.thisNode ? words.thisNode : n.role} · ${n.pod ?? shortId(n.nodeId)}`} host={n.host} /></div>{/if}
             {/each}
           </div>
         </section>
@@ -640,22 +673,23 @@ wayline cluster join tt_join_…</pre>
       <DrillPanel open={drillParam} />
     {:else}
       <section class="card">
-        <h2>Events</h2>
+        <h2>{t('Events')}</h2>
         {#if podSites.length || churn.restarted}
           <p class="muted small" data-testid="cluster-churn">
-            Last hour: {churn.joined} joined · {churn.expired} pod{churn.expired === 1 ? '' : 's'} gone · {churn.restarted} restart{churn.restarted === 1 ? '' : 's'}
+            {churnText}
           </p>
         {/if}
         {#if view.events.length === 0}
-          <p class="empty">Nothing yet.</p>
+          <p class="empty">{t('Nothing yet.')}</p>
         {:else}
           <ol class="events">
             {#each view.events as e, i (i)}
+              {@const kindWord = own(kinds, e.kind)}
               <li>
                 <span class="mono small muted">{logDate(e.at)} {logTime(e.at)}</span>
-                <span class="badge {kindClass(e.kind)}">{kinds[e.kind] ?? e.kind}</span>
-                <span class="mono small">{view.nodes.find((n) => n.nodeId === e.nodeId)?.site ?? shortId(e.nodeId)}</span>
-                <span class="small">{e.detail}</span>
+                <span class="badge {kindClass(e.kind)}" translate={kindWord ? undefined : 'no'}>{kindWord ?? e.kind}</span>
+                <span class="mono small" translate="no">{view.nodes.find((n) => n.nodeId === e.nodeId)?.site ?? shortId(e.nodeId)}</span>
+                <span class="small" translate="no">{e.detail}</span>
               </li>
             {/each}
           </ol>

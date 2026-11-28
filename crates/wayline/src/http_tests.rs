@@ -67,6 +67,7 @@ pub(crate) fn sources_in(dir: &std::path::Path) -> Sources {
         qlog: None,
         config: ArcSwap::from_pointee(cfg),
         file_config: ArcSwap::from_pointee(wayline_config::Config::default()),
+        managed_base: ArcSwapOption::empty(),
         files_unread: std::sync::atomic::AtomicBool::new(false),
         config_files: Vec::new(),
         update: Arc::new(std::sync::Mutex::new(crate::updates::initial(false))),
@@ -252,6 +253,77 @@ fn obs_005_render_includes_core_families() {
     }
     assert!(text.contains("wayline_queries_total{proto=\"udp\",status=\"cached\"} 1"));
     assert!(text.contains("wayline_local_records 0"));
+}
+
+/// REQ: DNS-020 (ADR-039) — connections whose PROXY header named no client address are one
+/// counter with a `kind` label, summed over the `tcp`, `dot` and `doh` listeners; with no such
+/// connection every kind is there, at 0.
+#[test]
+fn dns_020_proxy_headers_without_an_address_are_exported_by_kind() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let src = sources();
+    let text = render(&src);
+    assert!(
+        text.contains("# TYPE wayline_proxy_protocol_no_address_total counter\n"),
+        "{text}"
+    );
+    for kind in ["local", "unspec", "unix"] {
+        let series = format!("wayline_proxy_protocol_no_address_total{{kind=\"{kind}\"}}");
+        assert_eq!(sample_value(&text, &series), Some(0), "{series}");
+    }
+    let (tcp, dot, doh) = (
+        Arc::new(TcpStats::default()),
+        Arc::new(TcpStats::default()),
+        Arc::new(DohStats::default()),
+    );
+    tcp.proxy_no_address.local.fetch_add(2, Relaxed);
+    dot.proxy_no_address.unix.fetch_add(1, Relaxed);
+    doh.proxy_no_address.local.fetch_add(1, Relaxed);
+    doh.proxy_no_address.unspec.fetch_add(4, Relaxed);
+    src.tcp.store(Arc::new(vec![tcp, dot]));
+    src.doh.store(Arc::new(vec![doh]));
+    let text = render(&src);
+    for (kind, want) in [("local", 3), ("unspec", 4), ("unix", 1)] {
+        let series = format!("wayline_proxy_protocol_no_address_total{{kind=\"{kind}\"}}");
+        assert_eq!(sample_value(&text, &series), Some(want), "{series}");
+    }
+    assert_eq!(
+        sample_value(&text, "wayline_proxy_protocol_rejected_total"),
+        Some(0)
+    );
+}
+
+/// REQ: DNS-003, OBS-005 (ADR-194) — the refusals of `doh` listeners behind listed proxies are one
+/// counter with a `reason` label, summed over the DoH listeners; with none, both reasons are
+/// there, at 0. A refusal is never counted as a kept no-address connection.
+#[test]
+fn dns_003_forwarded_refusals_are_exported_by_reason() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let src = sources();
+    let text = render(&src);
+    assert!(
+        text.contains("# TYPE wayline_doh_forwarded_refused_total counter\n"),
+        "{text}"
+    );
+    for reason in ["unlisted_peer", "no_client_address"] {
+        let series = format!("wayline_doh_forwarded_refused_total{{reason=\"{reason}\"}}");
+        assert_eq!(sample_value(&text, &series), Some(0), "{series}");
+    }
+    let (a, b) = (Arc::new(DohStats::default()), Arc::new(DohStats::default()));
+    a.unlisted_peer.fetch_add(2, Relaxed);
+    a.no_client_address.fetch_add(1, Relaxed);
+    b.unlisted_peer.fetch_add(5, Relaxed);
+    b.no_client_address.fetch_add(3, Relaxed);
+    src.doh.store(Arc::new(vec![a, b]));
+    let text = render(&src);
+    for (reason, want) in [("unlisted_peer", 7), ("no_client_address", 4)] {
+        let series = format!("wayline_doh_forwarded_refused_total{{reason=\"{reason}\"}}");
+        assert_eq!(sample_value(&text, &series), Some(want), "{series}");
+    }
+    for kind in ["local", "unspec", "unix"] {
+        let series = format!("wayline_proxy_protocol_no_address_total{{kind=\"{kind}\"}}");
+        assert_eq!(sample_value(&text, &series), Some(0), "{series}");
+    }
 }
 
 /// REQ: FLT-003, OBS-011 (review 02-09) — the active filter's lookup mode is a gauge: none
@@ -632,5 +704,311 @@ fn flt_006_router_macs_metrics() {
     assert!(
         !text.contains("0 is normal"),
         "the neighbor table is read whenever it is on, so 0 is no longer normal: {text}"
+    );
+}
+
+/// REQ: OBS-005 (issue #108) — a query of group index `group` (the numbering of the policy it
+/// was answered under). A block is a quick rule's: its `list` label needs no filter snapshot.
+fn group_query(group: u16, status: Status) -> wayline_telemetry::QueryEvent {
+    let blocked = status == Status::Blocked;
+    wayline_telemetry::QueryEvent {
+        ts_us: 1_700_000_000_000_000,
+        client_ip: std::net::Ipv4Addr::new(10, 0, 0, 7)
+            .to_ipv6_mapped()
+            .octets(),
+        client_ref: 0,
+        group,
+        qtype: 1,
+        qclass: 1,
+        rcode: Some(if blocked { 3 } else { 0 }),
+        status,
+        proto: Proto::Udp,
+        flags: 0x8180,
+        rule: blocked.then_some(wayline_telemetry::event::Rule {
+            list: 0,
+            kind: wayline_telemetry::event::RuleKind::Quick,
+            allow: false,
+        }),
+        upstream: 0,
+        attempts: 0,
+        t_total_us: 100,
+        t_upstream_us: 0,
+        resp_size: 60,
+        answers: 0,
+    }
+}
+
+/// Folds `n` queries of the group named `group` (by its index in the current policy, as the
+/// query path numbers it) into the aggregates.
+fn fold_group(src: &Sources, group: &str, status: Status, n: usize) {
+    use wayline_telemetry::event::{Name, Record};
+    let g = src
+        .pipeline
+        .current()
+        .policy
+        .clients
+        .group_id(group)
+        .unwrap();
+    let mut agg = src.pipeline.telemetry.aggregates();
+    for _ in 0..n {
+        agg.record(&Record::Query(group_query(g, status), Name::default()));
+    }
+}
+
+/// Reloads `src`'s pipeline with the configuration `toml` (its groups).
+fn reload_groups(src: &Sources, toml: &str) {
+    let cfg = wayline_config::Loader::new()
+        .toml_str("t.toml", toml)
+        .env(Vec::<(String, String)>::new())
+        .load()
+        .unwrap()
+        .config;
+    src.pipeline.reload(
+        Arc::new(Router::default()),
+        crate::pipeline::Policy::from_config(&cfg, wayline_policy::LocalData::default()),
+    );
+}
+
+/// The value of `series` (its name and labels as `/metrics` writes them) in `text`.
+fn sample_value(text: &str, series: &str) -> Option<u64> {
+    text.lines()
+        .find_map(|l| l.strip_prefix(series)?.strip_prefix(' ')?.parse().ok())
+}
+
+/// REQ: OBS-005 (issue #108) — `wayline_group_queries_total` stays with its group's name across
+/// a reload. A group added while `default` is implicit takes `default`'s index (0; `default` moves
+/// to 1): it starts at zero, and `default` keeps its count and goes on from it.
+#[test]
+fn obs_005_group_counters_keep_their_name_across_a_reload() {
+    let src = sources();
+    let default = "wayline_group_queries_total{group=\"default\",status=\"forwarded\"}";
+    fold_group(&src, "default", Status::Forwarded, 5);
+    assert_eq!(sample_value(&render(&src), default), Some(5));
+    reload_groups(&src, "[[group]]\nname = \"aaa-test\"\n");
+    let names: Vec<String> = src
+        .pipeline
+        .current()
+        .policy
+        .clients
+        .groups()
+        .iter()
+        .map(|g| g.name.to_string())
+        .collect();
+    assert_eq!(
+        names,
+        ["aaa-test", "default"],
+        "the new group takes index 0"
+    );
+    let text = render(&src);
+    assert_eq!(sample_value(&text, default), Some(5), "{text}");
+    assert!(
+        !text.contains("wayline_group_queries_total{group=\"aaa-test\""),
+        "a new group starts at zero: {text}"
+    );
+    fold_group(&src, "default", Status::Forwarded, 1);
+    let text = render(&src);
+    assert_eq!(sample_value(&text, default), Some(6), "{text}");
+    assert!(
+        !text.contains("wayline_group_queries_total{group=\"aaa-test\""),
+        "{text}"
+    );
+}
+
+/// REQ: OBS-005 (issue #108) — a group a reload removes takes its counts with it: the groups
+/// after it keep their own (none gets another group's total), nothing is left under `other`,
+/// and a group of that name added back starts at zero.
+#[test]
+fn obs_005_a_removed_group_lends_no_count() {
+    let src = sources();
+    let q = |g: &str| format!("wayline_group_queries_total{{group=\"{g}\",status=\"forwarded\"}}");
+    reload_groups(
+        &src,
+        "[[group]]\nname = \"aaa\"\n[[group]]\nname = \"bbb\"\n",
+    );
+    fold_group(&src, "aaa", Status::Forwarded, 2);
+    fold_group(&src, "bbb", Status::Forwarded, 3);
+    fold_group(&src, "default", Status::Forwarded, 4);
+    reload_groups(&src, "[[group]]\nname = \"bbb\"\n");
+    let text = render(&src);
+    assert_eq!(sample_value(&text, &q("bbb")), Some(3), "{text}");
+    assert_eq!(sample_value(&text, &q("default")), Some(4), "{text}");
+    assert!(
+        !text.contains("wayline_group_queries_total{group=\"aaa\""),
+        "{text}"
+    );
+    assert!(
+        !text.contains("wayline_group_queries_total{group=\"other\""),
+        "{text}"
+    );
+    fold_group(&src, "bbb", Status::Forwarded, 1);
+    reload_groups(
+        &src,
+        "[[group]]\nname = \"aaa\"\n[[group]]\nname = \"bbb\"\n",
+    );
+    let text = render(&src);
+    assert!(
+        !text.contains("wayline_group_queries_total{group=\"aaa\""),
+        "added back, it starts at zero: {text}"
+    );
+    assert_eq!(sample_value(&text, &q("bbb")), Some(4), "{text}");
+    assert_eq!(sample_value(&text, &q("default")), Some(4), "{text}");
+}
+
+/// REQ: OBS-005 (issue #108) — `wayline_blocked_total` (and the `blocked` status of
+/// `wayline_group_queries_total`) follows its group to its new index, and ends with a group
+/// a reload removes.
+#[test]
+fn obs_005_blocked_counters_follow_their_group() {
+    let src = sources();
+    let b = |g: &str| format!("wayline_blocked_total{{group=\"{g}\",list=\"quick\"}}");
+    let q = |g: &str| format!("wayline_group_queries_total{{group=\"{g}\",status=\"blocked\"}}");
+    reload_groups(&src, "[[group]]\nname = \"kids\"\n");
+    fold_group(&src, "kids", Status::Blocked, 2);
+    fold_group(&src, "default", Status::Blocked, 3);
+    reload_groups(
+        &src,
+        "[[group]]\nname = \"aaa-test\"\n[[group]]\nname = \"kids\"\n",
+    );
+    let text = render(&src);
+    assert_eq!(sample_value(&text, &b("kids")), Some(2), "{text}");
+    assert_eq!(sample_value(&text, &b("default")), Some(3), "{text}");
+    assert_eq!(sample_value(&text, &q("kids")), Some(2), "{text}");
+    assert_eq!(sample_value(&text, &q("default")), Some(3), "{text}");
+    assert!(
+        !text.contains("wayline_blocked_total{group=\"aaa-test\""),
+        "{text}"
+    );
+    fold_group(&src, "kids", Status::Blocked, 1);
+    assert_eq!(sample_value(&render(&src), &b("kids")), Some(3));
+    reload_groups(&src, "[[group]]\nname = \"aaa-test\"\n");
+    let text = render(&src);
+    assert!(
+        !text.contains("wayline_blocked_total{group=\"kids\""),
+        "{text}"
+    );
+    assert!(
+        !text.contains("wayline_blocked_total{group=\"aaa-test\""),
+        "{text}"
+    );
+    assert!(
+        !text.contains("wayline_blocked_total{group=\"unknown\""),
+        "{text}"
+    );
+    assert_eq!(sample_value(&text, &b("default")), Some(3), "{text}");
+}
+
+/// REQ: OBS-005 (issue #108) — `wayline_upstream_duration_seconds` stays with its upstream's
+/// name when a reload renumbers the upstreams (an ID is the upstream's place in the
+/// configuration, from 1): one added in front starts empty, the others keep their histograms,
+/// and one removed takes its histogram along.
+#[test]
+fn obs_005_upstream_histograms_keep_their_name_across_a_reload() {
+    use wayline_telemetry::event::{Record, UpstreamEvent};
+    let src = sources();
+    let reload = |names: &[&str]| {
+        let upstreams: Vec<String> = names
+            .iter()
+            .map(|n| format!("[[upstream]]\nname = \"{n}\"\nurl = \"udp://192.0.2.1:53\"\n"))
+            .collect();
+        let members: Vec<String> = names.iter().map(|n| format!("\"{n}\"")).collect();
+        let toml = format!(
+            "{}[[upstream_group]]\nname = \"default\"\nmembers = [{}]\n",
+            upstreams.concat(),
+            members.join(", ")
+        );
+        let cfg = wayline_config::Loader::new()
+            .toml_str("t.toml", &toml)
+            .env(Vec::<(String, String)>::new())
+            .load()
+            .unwrap()
+            .config;
+        src.pipeline.reload(
+            Arc::new(Router::from_config(&cfg).unwrap()),
+            crate::pipeline::Policy::from_config(&cfg, wayline_policy::LocalData::default()),
+        );
+    };
+    let fold = |name: &str, n: usize| {
+        let id = src
+            .pipeline
+            .current()
+            .router
+            .upstreams()
+            .iter()
+            .find(|u| u.name == name)
+            .unwrap()
+            .id;
+        let mut agg = src.pipeline.telemetry.aggregates();
+        for _ in 0..n {
+            agg.record(&Record::Upstream(UpstreamEvent {
+                ts_us: 1_700_000_000_000_000,
+                upstream: id,
+                latency_us: 1_500,
+                ok: true,
+                attempts: 1,
+            }));
+        }
+    };
+    let count = |text: &str, u: &str| {
+        sample_value(
+            text,
+            &format!(
+                "wayline_upstream_duration_seconds_count{{upstream=\"{u}\",protocol=\"udp\"}}"
+            ),
+        )
+    };
+    reload(&["a", "b"]);
+    fold("a", 2);
+    fold("b", 3);
+    assert_eq!(count(&render(&src), "a"), Some(2));
+    reload(&["c", "a", "b"]);
+    let text = render(&src);
+    assert_eq!(count(&text, "a"), Some(2), "{text}");
+    assert_eq!(count(&text, "b"), Some(3), "{text}");
+    assert_eq!(
+        count(&text, "c").unwrap_or(0),
+        0,
+        "a new upstream starts empty: {text}"
+    );
+    reload(&["c", "b"]);
+    let text = render(&src);
+    assert_eq!(count(&text, "a"), None, "{text}");
+    assert_eq!(count(&text, "b"), Some(3), "{text}");
+    assert_eq!(count(&text, "c").unwrap_or(0), 0, "{text}");
+    fold("b", 1);
+    assert_eq!(count(&render(&src), "b"), Some(4));
+}
+
+/// REQ: OBS-005 (issue #108) — a reload that keeps every group's name and place moves no
+/// counter, also when the groups' settings change.
+#[test]
+fn obs_005_unchanged_groups_keep_every_counter() {
+    let src = sources();
+    let groups = "[[group]]\nname = \"kids\"\n[[group]]\nname = \"default\"\n";
+    reload_groups(&src, groups);
+    fold_group(&src, "kids", Status::Forwarded, 2);
+    fold_group(&src, "kids", Status::Blocked, 1);
+    fold_group(&src, "default", Status::Forwarded, 3);
+    fold_group(&src, "default", Status::Blocked, 4);
+    let series = |text: &str| -> Vec<String> {
+        text.lines()
+            .filter(|l| {
+                l.starts_with("wayline_group_queries_total{")
+                    || l.starts_with("wayline_blocked_total{")
+            })
+            .map(str::to_owned)
+            .collect()
+    };
+    let before = series(&render(&src));
+    assert_eq!(before.len(), 6, "{before:?}");
+    reload_groups(&src, groups);
+    assert_eq!(series(&render(&src)), before, "the same configuration");
+    reload_groups(
+        &src,
+        "[[group]]\nname = \"kids\"\nblock_mode = \"nxdomain\"\npriority = 10\n[[group]]\nname = \"default\"\n",
+    );
+    assert_eq!(
+        series(&render(&src)),
+        before,
+        "the same groups, other settings"
     );
 }

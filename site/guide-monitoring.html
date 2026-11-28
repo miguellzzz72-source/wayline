@@ -192,6 +192,7 @@ to = ["phone"]</code></pre>
   <p><b>Rules worth starting with:</b> <code>upstream_down</code>, <code>servfail_rate</code>, <code>list_failing</code>, <code>disk_full</code>, <code>slo_burn</code>, <code>probe_failing</code>, and <code>cert_expiring</code> if you serve encrypted DNS. In a cluster add <code>node_down</code>, and <code>sync_lag</code> with <code>for_secs</code> around 300 so a normal sync stays quiet. Every condition, and what each sends one alert per, is in the <a href="https://github.com/miguellzzz72-source/wayline/blob/main/docs/running.md#alerts">Alerts docs</a>.</p>
   <ul>
     <li>A condition must hold for <code>for_secs</code> (60 by default) before it alerts, and a "Resolved" message follows when it clears. Anomalies, updates, new devices, pending plans, and failed rollouts go out once each.</li>
+    <li><code>upstream_down</code> follows the open state only: while a benched upstream is probed again (by a query, or on a node without queries by a health check) it shows as half-open for that one attempt, so a check of the rules that lands then resolves the alert, and it fires again <code>for_secs</code> later if the upstream is still down.</li>
     <li>In a cluster the primary checks the rules for the whole cluster, so you get one message, not one per node. Nodes in maintenance are left out of per-node rules.</li>
   </ul>
   <h3>Email</h3>
@@ -309,7 +310,7 @@ ignore_domains = ["apple.com"] # never reported (e.g. expected connectivity chec
 cert_warn_days = 14                     # a certificate expiring sooner degrades the health level
 targets = ["udp://192.168.5.112:53"]     # extra: by IP, e.g. a load balancer's address</code></pre>
   <ul>
-    <li>Targets take <code>udp://</code>, <code>tcp://</code>, <code>tls://</code>, <code>https://…/dns-query</code>, <code>h3://</code>, and <code>quic://</code> with an IP address. A listener with <code>proxy_protocol = true</code> is skipped.</li>
+    <li>Targets take <code>udp://</code>, <code>tcp://</code>, <code>tls://</code>, <code>https://…/dns-query</code>, <code>h3://</code>, and <code>quic://</code> with an IP address. A listener with <code>proxy_protocol = true</code> is skipped, and so is a <code>doh</code> listener with <code>x_forwarded_for = true</code> (probes send no client address): add the proxy's public URL as a target instead.</li>
     <li>Two failures in a row turn the health icon amber; an expired certificate turns it red. Alert on it with <code>probe_failing</code> and <code>cert_expiring</code> rules.</li>
     <li>Probe queries stay out of the query log, top lists, device analytics, and event sinks.</li>
   </ul>
