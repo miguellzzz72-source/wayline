@@ -3851,3 +3851,379 @@ async fn dns_011_offline_answer_that_does_not_reach_its_question_is_kept_300_s_a
     }
     assert_eq!(got, want);
 }
+
+// REQ: DNS-011, NFR-001 — what validated misses cost: the upstream questions of each shape below
+// (the question budget, `dns_011_offline_question_budget_*`) and how long they take with a delay
+// per upstream question (`dns_011_offline_validated_miss_timing`, run by `bench/run.sh dnssec`).
+
+/// Nothing asked first: a cold validator.
+const COLD: &[(&str, u16)] = &[];
+/// `x.t. A` asked first, as [`warm_tld`] does: the root's and `t.`'s keys cached, as on a node that
+/// has been running.
+const TLD_KEYS: &[(&str, u16)] = &[("x.t", rtype::A)];
+/// `www.s.t. A` asked first: the keys of the root, `t.` and `s.t.` cached.
+const ZONE_KEYS: &[(&str, u16)] = &[("www.s.t", rtype::A)];
+/// As `ZONE_KEYS`, then `nope.s.t. A` (a signed NXDOMAIN, whose NSEC records are kept).
+const ZONE_NXDOMAIN: &[(&str, u16)] = &[("www.s.t", rtype::A), ("nope.s.t", rtype::A)];
+/// As `TLD_KEYS`, then `x.l.v.t. A` (in the unsigned zone `v.t.`).
+const V_ZONE: &[(&str, u16)] = &[("x.t", rtype::A), ("x.l.v.t", rtype::A)];
+/// As `TLD_KEYS`, then `old.u.t. A` (the unsigned-zone proof of `u.t.`, remembered).
+const U_PROVEN: &[(&str, u16)] = &[("x.t", rtype::A), ("old.u.t", rtype::A)];
+
+/// One shape of validated miss: a question asked of a fresh validator and upstream group, after
+/// the questions `before` (asked first on the same validator, and not counted), with its verdict
+/// and the upstream questions its own `Validator::resolve` asks.
+struct Shape {
+    /// Its name in the tables.
+    label: &'static str,
+    before: &'static [(&'static str, u16)],
+    /// The question: a name without its trailing dot, and a type.
+    name: &'static str,
+    qtype: u16,
+    verdict: Verdict,
+    /// The question budget: the upstream questions it asks.
+    questions: usize,
+}
+
+const fn shape(
+    label: &'static str,
+    before: &'static [(&'static str, u16)],
+    question: (&'static str, u16),
+    verdict: Verdict,
+    questions: usize,
+) -> Shape {
+    Shape {
+        label,
+        before,
+        name: question.0,
+        qtype: question.1,
+        verdict,
+        questions,
+    }
+}
+
+/// Secure answers: on a cold validator (each key on the way down from the root is asked for), in
+/// the root and two zones below it; the same question again and another name of the zone, with its
+/// keys cached; a signed NXDOMAIN, and another one that the first one's NSEC records already prove
+/// (RFC 8198: nothing asked).
+#[rustfmt::skip]
+static SECURE_SHAPES: [Shape; 6] = [
+    //    label                     asked first    question                  verdict          questions
+    shape("secure-root-cold",       COLD,          ("a", rtype::A),          Verdict::Secure, 2),
+    shape("secure-cold",            COLD,          ("www.s.t", rtype::A),    Verdict::Secure, 6),
+    shape("secure-warm",            ZONE_KEYS,     ("www.s.t", rtype::A),    Verdict::Secure, 1),
+    shape("secure-zone-warm",       ZONE_KEYS,     ("own.w.s.t", rtype::A),  Verdict::Secure, 2),
+    shape("secure-nxdomain",        ZONE_KEYS,     ("nope.s.t", rtype::A),   Verdict::Secure, 4),
+    shape("secure-nxdomain-cached", ZONE_NXDOMAIN, ("nope2.s.t", rtype::A),  Verdict::Secure, 0),
+];
+
+/// Insecure answers under the signed top-level domain `t.` (NSEC3 Opt-Out, as `.com`): in the
+/// ordinary unsigned zone `v.t.`, cold and with `t.`'s keys cached, and a second question there;
+/// `old.u.t.`, whose answer the validation library judges bogus, so that the unsigned-zone proof
+/// (ADR-098, ADR-184) decides it; and a name of `u.t.` once that proof is remembered (nothing asked:
+/// the pipeline fetches it unvalidated).
+#[rustfmt::skip]
+static INSECURE_SHAPES: [Shape; 5] = [
+    //    label                 asked first  question                   verdict            questions
+    shape("insecure-cold",      COLD,        ("x.l.v.t", rtype::A),     Verdict::Insecure, 9),
+    shape("insecure-tld-warm",  TLD_KEYS,    ("x.l.v.t", rtype::A),     Verdict::Insecure, 7),
+    shape("insecure-zone-warm", V_ZONE,      ("x.l.v.t", rtype::AAAA),  Verdict::Insecure, 7),
+    shape("insecure-proof",     TLD_KEYS,    ("old.u.t", rtype::A),     Verdict::Insecure, 11),
+    shape("insecure-proven",    U_PROVEN,    ("www.u.t", rtype::A),     Verdict::Insecure, 0),
+];
+
+/// NXDOMAIN in unsigned zones, 2, 5 and 10 labels below the zone's apex: in `u.` (delegated from the
+/// signed root without a DS) and in `v.t.` (inside `t.`'s NSEC3 Opt-Out span), with the root's and
+/// `t.`'s keys cached.
+#[rustfmt::skip]
+static DENIAL_SHAPES: [Shape; 6] = [
+    //    label              asked first  question                                   verdict            questions
+    shape("nx-u-depth-2",    TLD_KEYS,    ("nope.nx.u", rtype::A),                   Verdict::Insecure, 9),
+    shape("nx-u-depth-5",    TLD_KEYS,    ("a.b.c.nope.nx.u", rtype::A),             Verdict::Insecure, 12),
+    shape("nx-u-depth-10",   TLD_KEYS,    ("a.b.c.d.e.f.g.h.nope.nx.u", rtype::A),   Verdict::Insecure, 17),
+    shape("nx-v.t-depth-2",  TLD_KEYS,    ("nope.nx.v.t", rtype::A),                 Verdict::Insecure, 9),
+    shape("nx-v.t-depth-5",  TLD_KEYS,    ("a.b.c.nope.nx.v.t", rtype::A),           Verdict::Insecure, 12),
+    shape("nx-v.t-depth-10", TLD_KEYS,    ("a.b.c.d.e.f.g.h.nope.nx.v.t", rtype::A), Verdict::Insecure, 17),
+];
+
+/// CNAME chains, with the root's and `t.`'s keys cached (ADR-188): a signed chain to an address;
+/// the link-by-link cases, a signed chain to a NODATA (one link and two) and to an NXDOMAIN, a
+/// signed CNAME into a zone the library misjudges (`stale.s.t.`) and into an unsigned child of an
+/// NSEC zone (`dns.s.t.`, issue #115); a signed CNAME into an unsigned zone; and the chain-order
+/// cases, inside the unsigned `u.` and across the two unsigned zones `u.t.` and `v.t.`.
+#[rustfmt::skip]
+static CNAME_SHAPES: [Shape; 9] = [
+    //    label                    asked first  question                   verdict            questions
+    shape("cname-secure",          TLD_KEYS,    ("alias.s.t", rtype::A),    Verdict::Secure,   5),
+    shape("cname-nodata-links",    TLD_KEYS,    ("alias.s.t", rtype::AAAA), Verdict::Secure,   14),
+    shape("cname-two-links",       TLD_KEYS,    ("twice.s.t", rtype::AAAA), Verdict::Secure,   21),
+    shape("cname-nxdomain-links",  TLD_KEYS,    ("gone.s.t", rtype::A),     Verdict::Secure,   16),
+    shape("cname-misjudged-links", TLD_KEYS,    ("stale.s.t", rtype::A),    Verdict::Insecure, 23),
+    shape("cname-unsigned-child",  TLD_KEYS,    ("dns.s.t", rtype::A),      Verdict::Insecure, 22),
+    shape("cname-into-unsigned",   TLD_KEYS,    ("out.s.t", rtype::A),      Verdict::Insecure, 10),
+    shape("cname-order-u",         TLD_KEYS,    ("www.u", rtype::A),        Verdict::Insecure, 9),
+    shape("cname-order-u.t",       TLD_KEYS,    ("mtalk.u.t", rtype::A),    Verdict::Insecure, 16),
+];
+
+/// Bogus answers (issue #107 changes this path): a forged signature in the root, on a cold
+/// validator; a forged CNAME signature in `s.t.`, with the root's and `t.`'s keys cached.
+#[rustfmt::skip]
+static BOGUS_SHAPES: [Shape; 2] = [
+    //    label              asked first  question                  verdict         questions
+    shape("bogus-signature", COLD,        ("bad", rtype::A),        Verdict::Bogus, 2),
+    shape("bogus-cname",     TLD_KEYS,    ("forged.s.t", rtype::A), Verdict::Bogus, 10),
+];
+
+/// Every shape, in the order of the tables above.
+fn shapes() -> impl Iterator<Item = &'static Shape> {
+    SECURE_SHAPES
+        .iter()
+        .chain(&INSECURE_SHAPES)
+        .chain(&DENIAL_SHAPES)
+        .chain(&CNAME_SHAPES)
+        .chain(&BOGUS_SHAPES)
+}
+
+/// Asks `s`'s questions before it of `v` through `g`.
+async fn warm_up(v: &Validator, g: &Arc<Group>, s: &Shape, budget: Duration) {
+    for &(name, qtype) in s.before {
+        let r = v
+            .resolve(g, question(name, qtype), budget, true, false)
+            .await;
+        assert!(r.is_ok(), "{}: {name} {qtype} first: {r:?}", s.label);
+    }
+}
+
+/// The question budget of `shapes`, each on a fresh validator and fake upstream: the verdict and
+/// the upstream questions of each, printed and compared as a whole, so that a failure shows every
+/// row. No timing.
+async fn check_question_budget(shapes: &[Shape]) {
+    let budget = Duration::from_secs(5);
+    let z = Arc::new(zone());
+    let (mut got, mut want) = (Vec::new(), Vec::new());
+    for s in shapes {
+        let (v, g, asked, _, _dir) = setup_zone(true, Arc::clone(&z)).await;
+        warm_up(&v, &g, s, budget).await;
+        let before = asked.load(Ordering::Relaxed);
+        let r = v
+            .resolve(&g, question(s.name, s.qtype), budget, true, false)
+            .await;
+        let questions = asked.load(Ordering::Relaxed) - before;
+        let verdict = r.ok().map(|r| r.verdict);
+        eprintln!(
+            "{:<24} {questions:>3} questions  {verdict:?}  ({} {})",
+            s.label,
+            s.name,
+            RecordType::from(s.qtype)
+        );
+        got.push((s.label, verdict, questions));
+        want.push((s.label, Some(s.verdict), s.questions));
+    }
+    assert_eq!(got, want);
+}
+
+/// REQ: DNS-011, NFR-001 — the question budget of secure answers ([`SECURE_SHAPES`]): the upstream
+/// questions one `Validator::resolve` asks for each. A change that asks more, or fewer, fails here:
+/// the test prints the new numbers; take them into the table and say why in the change.
+#[tokio::test]
+async fn dns_011_offline_question_budget_secure_answers() {
+    check_question_budget(&SECURE_SHAPES).await;
+}
+
+/// REQ: DNS-011, NFR-001 — the question budget of insecure answers under a signed top-level domain
+/// ([`INSECURE_SHAPES`]), as above.
+#[tokio::test]
+async fn dns_011_offline_question_budget_insecure_under_a_signed_tld() {
+    check_question_budget(&INSECURE_SHAPES).await;
+}
+
+/// REQ: DNS-011, NFR-001 — the question budget of denials in unsigned zones, 2, 5 and 10 labels
+/// deep ([`DENIAL_SHAPES`]), as above.
+#[tokio::test]
+async fn dns_011_offline_question_budget_unsigned_zone_denials() {
+    check_question_budget(&DENIAL_SHAPES).await;
+}
+
+/// REQ: DNS-011, NFR-001 — the question budget of CNAME chains ([`CNAME_SHAPES`]: ADR-188's
+/// link-by-link and chain-order cases), as above.
+#[tokio::test]
+async fn dns_011_offline_question_budget_cname_chains() {
+    check_question_budget(&CNAME_SHAPES).await;
+}
+
+/// REQ: DNS-011, NFR-001 — the question budget of bogus answers ([`BOGUS_SHAPES`]), as above.
+#[tokio::test]
+async fn dns_011_offline_question_budget_bogus_answers() {
+    check_question_budget(&BOGUS_SHAPES).await;
+}
+
+/// NFR-001 — a UDP relay in front of `to`: counts the questions in `asked`, and holds back each
+/// answer by `hop` milliseconds (read when its question arrives), each answer on its own, as a
+/// network round trip: questions asked at once are answered at once.
+async fn relay(
+    to: std::net::SocketAddr,
+    hop: Arc<AtomicU64>,
+    asked: Arc<AtomicUsize>,
+) -> std::net::SocketAddr {
+    let front = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let addr = front.local_addr().unwrap();
+    tokio::spawn(async move {
+        let mut buf = vec![0u8; 4096];
+        loop {
+            let Ok((len, from)) = front.recv_from(&mut buf).await else {
+                return;
+            };
+            asked.fetch_add(1, Ordering::Relaxed);
+            let delay = Duration::from_millis(hop.load(Ordering::Relaxed));
+            let (query, front) = (buf[..len].to_vec(), Arc::clone(&front));
+            tokio::spawn(async move {
+                let back = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+                back.send_to(&query, to).await.unwrap();
+                let mut answer = vec![0u8; 65_535];
+                let wait = Duration::from_secs(10);
+                let Ok(Ok((len, _))) =
+                    tokio::time::timeout(wait, back.recv_from(&mut answer)).await
+                else {
+                    return;
+                };
+                if !delay.is_zero() {
+                    tokio::time::sleep(delay).await;
+                }
+                let _ = front.send_to(&answer[..len], from).await;
+            });
+        }
+    });
+    addr
+}
+
+/// The fake root server behind a [`relay`], both on a thread and runtime of their own, so that
+/// their work isn't timed as the validator's: the relay's address.
+fn serve_apart(z: Arc<Zone>, hop: Arc<AtomicU64>, asked: Arc<AtomicUsize>) -> std::net::SocketAddr {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async move {
+            let upstream = serve(z, Arc::new(AtomicUsize::new(0))).await;
+            tx.send(relay(upstream, hop, asked).await).unwrap();
+            std::future::pending::<()>().await;
+        });
+    });
+    rx.recv().unwrap()
+}
+
+/// A fresh validator whose root anchor is the test root's key (in `anchors`), and a group of one
+/// upstream at `addr`, as [`setup_zone`] builds them.
+fn connect(addr: std::net::SocketAddr, anchors: &std::path::Path) -> (Validator, Arc<Group>) {
+    let v = Validator::new(&[], Arc::new(Stats::default())).with_anchors_file(anchors.to_str());
+    let ep = Endpoint::parse(&format!("udp://{addr}")).unwrap();
+    let up = Upstream::build(
+        1,
+        "root",
+        ep,
+        &UpstreamOptions::default(),
+        &TlsOptions::default(),
+    )
+    .unwrap();
+    let group = Group::new("default", vec![Arc::new(up)], Strategy::Failover);
+    (v, Arc::new(group))
+}
+
+/// A setting of the timing bench, from the environment, or `default`.
+fn bench_setting(name: &str, default: &str) -> String {
+    std::env::var(name).unwrap_or_else(|_| default.to_owned())
+}
+
+/// The `pct` percentile of `sorted` (nearest rank), in microseconds.
+fn percentile_us(sorted: &[Duration], pct: usize) -> f64 {
+    let rank = (sorted.len() * pct).div_ceil(100).clamp(1, sorted.len());
+    sorted[rank - 1].as_secs_f64() * 1e6
+}
+
+/// REQ: NFR-001, DNS-011 — the timing bench of validated misses (`bench/run.sh dnssec`, see
+/// `bench/README.md`): each shape of the question budget, `DNSSEC_BENCH_SAMPLES` times (50), each
+/// time on a fresh validator and upstream group, with each upstream answer held back by each delay
+/// of `DNSSEC_BENCH_HOPS_MS` in turn (0, 5 and 20 ms), every answer on its own as a round trip;
+/// prints the p50 and p99 of each shape at each delay. Only the shape's own question is timed and
+/// delayed (what it asks first is answered at once), with the default query budget. The fake
+/// upstream runs on a thread of its own. `DNSSEC_BENCH_ONLY` keeps the shapes whose label holds it.
+/// It checks the verdicts (after printing the rows), never the times.
+#[tokio::test]
+#[ignore = "timing: run by bench/run.sh dnssec"]
+async fn dns_011_offline_validated_miss_timing() {
+    let hops: Vec<u64> = bench_setting("DNSSEC_BENCH_HOPS_MS", "0,5,20")
+        .split(',')
+        .map(|h| h.trim().parse().unwrap())
+        .collect();
+    let samples: usize = bench_setting("DNSSEC_BENCH_SAMPLES", "50")
+        .parse::<usize>()
+        .unwrap()
+        .max(1);
+    let only = bench_setting("DNSSEC_BENCH_ONLY", "");
+    let budget = wayline_upstream::DEFAULT_BUDGET;
+    let z = Arc::new(zone());
+    let (hop, asked) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicUsize::new(0)));
+    let addr = serve_apart(Arc::clone(&z), Arc::clone(&hop), Arc::clone(&asked));
+    let dir = tempfile::tempdir().unwrap();
+    let anchors = dir.path().join("root.key");
+    std::fs::write(
+        &anchors,
+        format!(". 3600 IN DNSKEY 257 3 15 {}\n", b64(&z.key[4..])),
+    )
+    .unwrap();
+    println!(
+        "dnssec validated misses: {samples} samples per shape, query budget {budget:?}, \
+         delays {hops:?} ms per upstream question"
+    );
+    let mut off = Vec::new();
+    for &ms in &hops {
+        for s in shapes().filter(|s| s.label.contains(only.as_str())) {
+            let (mut took, mut questions) = (Vec::new(), Vec::new());
+            let mut other = 0;
+            for _ in 0..samples {
+                let (v, g) = connect(addr, &anchors);
+                hop.store(0, Ordering::Relaxed);
+                warm_up(&v, &g, s, budget).await;
+                hop.store(ms, Ordering::Relaxed);
+                let before = asked.load(Ordering::Relaxed);
+                let t0 = std::time::Instant::now();
+                let r = v
+                    .resolve(&g, question(s.name, s.qtype), budget, true, false)
+                    .await;
+                took.push(t0.elapsed());
+                questions.push(asked.load(Ordering::Relaxed) - before);
+                if r.ok().map(|r| r.verdict) != Some(s.verdict) {
+                    other += 1;
+                }
+            }
+            hop.store(0, Ordering::Relaxed);
+            took.sort();
+            questions.sort_unstable();
+            let (lo, hi) = (questions[0], questions[questions.len() - 1]);
+            let counted = if lo == hi {
+                lo.to_string()
+            } else {
+                format!("{lo}-{hi}")
+            };
+            let note = if other > 0 {
+                format!("  ({other} with another verdict than {:?})", s.verdict)
+            } else {
+                String::new()
+            };
+            println!(
+                "{:<24} hop {ms:>2} ms: {:>4} samples  {counted:>5} questions  p50 {:.1} µs  \
+                 p99 {:.1} µs{note}",
+                s.label,
+                took.len(),
+                percentile_us(&took, 50),
+                percentile_us(&took, 99),
+            );
+            if other > 0 {
+                off.push(format!("{} at {ms} ms: {other} of {samples}", s.label));
+            }
+        }
+    }
+    assert!(off.is_empty(), "verdicts other than the budget's: {off:?}");
+}

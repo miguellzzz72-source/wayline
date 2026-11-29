@@ -1,13 +1,39 @@
 #!/usr/bin/env bash
 # REQ: NFR-001 — bench entry point used by `make bench-smoke` / `make bench-full`.
-# Usage: bench/run.sh <smoke|full> [bench.py run options...]
+# Usage: bench/run.sh <smoke|full|transports|dnssec> [bench.py run options...]
 # Builds the bench-fast profile (thin LTO; the fat-LTO release build is too slow for a
 # per-task gate) unless WAYLINE_BIN or --target points elsewhere.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-mode="${1:?usage: bench/run.sh <smoke|full> [options]}"
+mode="${1:?usage: bench/run.sh <smoke|full|transports|dnssec> [options]}"
 shift
+
+# REQ: NFR-001, DNS-011 — `dnssec`: the timing bench of DNSSEC validated misses (bench/README.md),
+# the ignored test `dns_011_offline_validated_miss_timing` of the offline DNSSEC harness
+# (crates/wayline-upstream/tests/dnssec_offline.rs), built with the bench-fast profile unless
+# DNSSEC_BENCH_BIN names a test binary built before. `--build-only` builds it and prints its path,
+# to keep a copy of each variant for runs in rotation. Its settings are DNSSEC_BENCH_HOPS_MS,
+# DNSSEC_BENCH_SAMPLES and DNSSEC_BENCH_ONLY.
+if [[ "$mode" == dnssec ]]; then
+    bin="${DNSSEC_BENCH_BIN:-}"
+    if [[ -z "$bin" ]]; then
+        bin=$(cargo test --profile bench-fast -p wayline-upstream --test dnssec_offline --no-run \
+                --message-format=json-render-diagnostics \
+            | python3 -c 'import json, sys
+for line in sys.stdin:
+    m = json.loads(line)
+    if m.get("reason") == "compiler-artifact" and m.get("executable"):
+        print(m["executable"])' | tail -n 1)
+        [[ -n "$bin" ]] || { echo "bench: no test binary for dnssec_offline" >&2; exit 1; }
+    fi
+    if [[ " $* " == *" --build-only "* ]]; then
+        echo "$bin"
+        exit 0
+    fi
+    echo "dnssec bench: $bin" >&2
+    exec "$bin" dns_011_offline_validated_miss_timing --exact --ignored --nocapture --test-threads 1
+fi
 
 args=("$@")
 if [[ -n "${WAYLINE_BIN:-}" ]]; then

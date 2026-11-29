@@ -4,6 +4,7 @@
 make bench-smoke                 # cache-hot + miss-heavy, one run each (~40 s)
 make bench-full                  # every available corpus, 3 runs, 25/50/75% load points
 make bench-transports            # cache-hot over UDP, TCP, DoT, and DoH (T9.13)
+make bench-dnssec                # DNSSEC validated misses, 0/5/20 ms per upstream question
 bench/run.sh smoke --baseline bench/results/<main>.json   # fail on > 5% regression
 python3 bench/bench.py compare base.json new.json         # compare two result files
 bench/run.sh smoke --target 192.0.2.53:53                 # bench any running DNS server
@@ -50,6 +51,44 @@ Run it on a machine with spare cores (the homelab, not the Pi). Quiet-window p99
 - UDP, TCP, and DoT come from dnsperf (`-m tcp|dot`). Its second histogram for stream transports (connection setup) is left out of the percentiles.
 - DoH comes from h2load, with the corpus as RFC 8484 GET URLs (`?dns=`, ID 0), `outstanding / clients` streams per connection, and percentiles from its per-request log. dnsperf's own DoH client managed only a few dozen queries a second here (about 40 ms each even one at a time, while curl got 175 µs from the same listener), so it measured the client, not the server. h2load reports HTTP statuses, not DNS rcodes.
 - A run on one machine (WSL, 8 threads, loopback, 2026-10-06): UDP 199k qps, TCP 229k, DoT 92k, DoH 148k, all without loss; p99 at 50% load 0.9, 2.7, 3.0, and 2.6 ms. The load generators share the CPU with the server, so compare transports within a run, not with other machines. A home network's few hundred queries a second are far below any of these.
+
+## DNSSEC validated misses (NFR-001, DNS-011)
+`bench-smoke` runs with validation off and its stub upstream signs nothing, so it never reaches the validator. Two checks cover validated cache misses instead. Both use the offline DNSSEC harness (`crates/wayline-upstream/tests/dnssec_offline.rs`): a fake upstream that serves a signed test root with signed and unsigned zones below it, whose key is the trust anchor. They call `Validator::resolve` directly, so the listener, the answer cache and the client's wait aren't part of them.
+
+**The question budget** (`dns_011_offline_question_budget_*`) is a golden table of the upstream questions one validated miss asks, per shape: secure answers (cold, warm, a signed NXDOMAIN, one proven from cached NSEC records), insecure answers under a signed top-level domain, NXDOMAIN in unsigned zones 2, 5 and 10 labels deep, ADR-188's CNAME chains (link by link, and in chain order), and bogus answers. Each shape runs on a fresh validator after its warm-up questions, which aren't counted. It runs with the workspace tests, so CI checks it on every change, and it has no timing in it. A change that asks more or fewer questions fails it: the test prints the new table (`--nocapture`), and the change updates the numbers and says why.
+
+**The timing bench** (`bench/run.sh dnssec`, or `make bench-dnssec`) runs the same shapes with each upstream answer held back by 0, 5 and 20 ms in turn. A relay in front of the fake upstream delays every answer on its own, like a network round trip, so lookups sent at once are answered at once. Only the shape's own question is timed and delayed: its warm-up runs without delay. The fake upstream and the relay run on a thread of their own. The bench prints p50 and p99 per shape and delay, and the questions counted (a line of a short debug-build run):
+
+```
+secure-cold              hop  5 ms:    3 samples      6 questions  p50 44643.1 µs  p99 44676.7 µs
+```
+
+It is the ignored test `dns_011_offline_validated_miss_timing`, built with the `bench-fast` profile. It fails only when a shape ends with another verdict than the budget's, and never on time. Settings, all optional:
+
+| Variable | Default | |
+|---|---|---|
+| `DNSSEC_BENCH_HOPS_MS` | `0,5,20` | the delays per upstream question, in turn |
+| `DNSSEC_BENCH_SAMPLES` | `50` | timed questions per shape and delay, each on a fresh validator |
+| `DNSSEC_BENCH_ONLY` | | only the shapes whose label contains this text |
+| `DNSSEC_BENCH_BIN` | | a test binary built before (below), instead of building one |
+
+To compare commits, build each variant once and run the binaries in rotation, with a second copy of the baseline as the control (see `site/dev-budgets.html`):
+
+```sh
+git checkout <base>   && cp "$(bench/run.sh dnssec --build-only)" /tmp/dnssec-A
+git checkout <change> && cp "$(bench/run.sh dnssec --build-only)" /tmp/dnssec-B
+cp /tmp/dnssec-A /tmp/dnssec-C                       # the control: the same binary as A
+for round in 1 2 3; do for v in A B C; do
+  DNSSEC_BENCH_BIN=/tmp/dnssec-$v bench/run.sh dnssec > /tmp/dnssec-$v-$round.txt
+done; done
+```
+
+Read it with care:
+- The delays come from Tokio timers, which round up to the next millisecond, so a 5 ms hop takes a little over 5 ms. With a delay, a shape's time is mostly its questions times the delay. The question count is in the budget test already; the timing adds what the validator itself costs on top of it.
+- At 0 ms the time is CPU and loopback: the place to see a change to the validator's own work.
+- p99 over 50 samples is the largest sample. For a steadier tail, take more samples of fewer shapes and delays (`DNSSEC_BENCH_ONLY`, `DNSSEC_BENCH_HOPS_MS`).
+- The question budget test pins the counts; the bench's question column is there to show that a delay didn't change them.
+- These numbers compare commits on one machine. On a shared host, judge only by the spread of the control. They aren't numbers to quote.
 
 ## The v1.0 gate (T10.1)
 `bench/gate.py` measures the `spec/00` §5 gates one machine can: idle RSS, cache-hit throughput and p99 at 50 %, telemetry loss at 75 %, blocked-answer p99 and RSS with 1,000,000 blocked names and 100,000 cache entries, cold start with the snapshot on disk, 2,000,000-name compile and recompile, and the published image's size. The server runs on `--server-cpus` (default 0-3) and dnsperf on `--client-cpus` (4-7) so they don't share a core. It writes `bench/results/<UTC>-gate.json` and prints a Markdown table; `docs/v1-gate.md` keeps the latest results with the gates measured elsewhere.
