@@ -2569,8 +2569,10 @@ impl Pipeline {
             attempts,
         });
         let v = result.ok()?;
-        // REQ: OBS-019 (T11.4) — the verdict, per upstream.
-        self.quality.note_dnssec(upstream, v.verdict);
+        // REQ: OBS-019 (T11.4, ADR-201) — the verdict, per upstream; a bogus answer validated
+        // again at another member counts for the member that gave it.
+        self.quality
+            .note_validation(upstream, v.verdict, v.retried_from);
         // REQ: DNS-011 (ADR-098) — which names fail, while trying validation out.
         if v.verdict == Verdict::Bogus && d.permissive {
             tracing::info!(

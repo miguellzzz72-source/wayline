@@ -1970,7 +1970,35 @@ negative_trust_anchors = ["corp.example"]   # internal zones that aren't signed
 - **Speed:** it works on cache misses only, and a validated answer is cached with its AD bit.
   The first lookup in a new zone fetches its keys, and a cold start fetches the root's and
   the TLD's; after that they're cached.
-- **Counted** in `wayline_dnssec_validation_total{result="secure|insecure|bogus|indeterminate"}`.
+- **A bogus answer from one upstream:** in a group with more than one upstream, an answer that
+  ends bogus is validated once more through the other members, before it is refused (or, in
+  `permissive`, served), within the same deadline, when another member's breaker is closed.
+  - The upstream left out is the one that answered the question. Every lookup of the second
+    validation (the question, the keys, and the unsigned-zone proof below) leaves it out, and
+    the second validation has a validation cache of its own. With `failover`, the default,
+    every lookup of a validation goes to that upstream; with `round_robin` (and partly
+    `fastest` and `parallel`) a key lookup may have gone to another one.
+  - Its answer is served only when it is secure or insecure; an indeterminate one is nothing to
+    serve, and the first verdict stands. When it proves the zone unsigned without an answer of
+    its own, the answer is then fetched without validation through the whole group, as every
+    name of a zone proven unsigned is.
+  - A question that is bogus without that upstream too isn't asked again without it for a
+    minute, so a name that is broken everywhere costs at most one validation more per upstream
+    a minute; one whose second validation always runs out of time is tried again on every
+    question, within the same deadline. At most 8 run at once, and a group of one upstream
+    asks nothing again.
+  - The second validation can make a refused answer arrive after the client's wait: SERVFAIL
+    with EDE 22, or an expired entry with EDE 3, in place of SERVFAIL with EDE 6; in
+    `permissive`, a bogus answer that was served at once now comes after it.
+  - Counted in `wayline_dnssec_retries_total{result="served|bogus|failed"}` (`failed`: nothing
+    to serve, which is no answer in time, an indeterminate verdict, or an upstream failure);
+    the per-upstream DNSSEC counts give the bogus verdict to the upstream that answered the
+    question, one verdict per question (ADR-201).
+  - An upstream that gives bogus answers still counts as healthy (it answered: a broken zone is
+    bogus at every upstream), so with `failover` it stays first; a group without it, or a
+    negative trust anchor, avoids the extra lookups.
+- **Counted** in `wayline_dnssec_validation_total{result="secure|insecure|bogus|indeterminate"}`,
+  once per question, with the verdict it ends with.
   In `permissive` mode each bogus answer is also logged at INFO with its name, type, and
   EDE code (`DNSSEC: bogus answer served (permissive mode)`), so a trial shows which names
   `validate` would refuse.
