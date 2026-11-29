@@ -2417,22 +2417,136 @@
       }
     },
     {
+      "type": "timeseries",
+      "title": "PROXY headers without a client address",
+      "id": 41,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "description": "Connections to listeners with proxy_protocol = true whose PROXY v2 header named no client address, by kind: local (the balancer's own health checks), unspec, unix. They keep the socket's address, so the settings for the balancer's address apply to them.",
+      "gridPos": {
+        "h": 7,
+        "w": 12,
+        "x": 0,
+        "y": 99
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum by (kind) (rate(wayline_proxy_protocol_no_address_total{job=~\"$job\", instance=~\"$instance\"}[$__rate_interval]))",
+          "legendFormat": "{{kind}}",
+          "refId": "A"
+        }
+      ],
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "right",
+          "calcs": [
+            "mean",
+            "max",
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "custom": {
+            "fillOpacity": 0,
+            "lineWidth": 1,
+            "showPoints": "never",
+            "stacking": {
+              "mode": "none",
+              "group": "A"
+            }
+          }
+        },
+        "overrides": []
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "DoH refusals behind proxies",
+      "id": 42,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "description": "Refusals by doh listeners with trusted_proxies or x_forwarded_for: unlisted_peer (a connection from an address trusted_proxies doesn't list, closed at accept) and no_client_address (a PROXY header or an X-Forwarded-For that names no usable client). The log line names the reason and, for a missing client address, its kind, at most once a minute per listener and reason.",
+      "gridPos": {
+        "h": 7,
+        "w": 12,
+        "x": 12,
+        "y": 99
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum by (reason) (rate(wayline_doh_forwarded_refused_total{job=~\"$job\", instance=~\"$instance\"}[$__rate_interval]))",
+          "legendFormat": "{{reason}}",
+          "refId": "A"
+        }
+      ],
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "right",
+          "calcs": [
+            "mean",
+            "max",
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "custom": {
+            "fillOpacity": 0,
+            "lineWidth": 1,
+            "showPoints": "never",
+            "stacking": {
+              "mode": "none",
+              "group": "A"
+            }
+          }
+        },
+        "overrides": []
+      }
+    },
+    {
       "type": "row",
       "title": "Nodes",
-      "id": 41,
+      "id": 43,
       "collapsed": false,
       "gridPos": {
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 99
+        "y": 106
       },
       "panels": []
     },
     {
       "type": "timeseries",
       "title": "SERVFAIL share by node",
-      "id": 42,
+      "id": 44,
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -2442,7 +2556,7 @@
         "h": 7,
         "w": 12,
         "x": 0,
-        "y": 100
+        "y": 107
       },
       "targets": [
         {
@@ -2489,7 +2603,7 @@
     {
       "type": "timeseries",
       "title": "Slow share by node",
-      "id": 43,
+      "id": 45,
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -2499,7 +2613,7 @@
         "h": 7,
         "w": 12,
         "x": 12,
-        "y": 100
+        "y": 107
       },
       "targets": [
         {
@@ -2546,7 +2660,7 @@
     {
       "type": "table",
       "title": "Nodes over the range",
-      "id": 44,
+      "id": 46,
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -2556,7 +2670,7 @@
         "h": 6,
         "w": 24,
         "x": 0,
-        "y": 107
+        "y": 114
       },
       "targets": [
         {
@@ -2695,20 +2809,20 @@
     {
       "type": "row",
       "title": "Wayline",
-      "id": 45,
+      "id": 47,
       "collapsed": false,
       "gridPos": {
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 113
+        "y": 120
       },
       "panels": []
     },
     {
       "type": "stat",
       "title": "Uptime",
-      "id": 46,
+      "id": 48,
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -2718,7 +2832,7 @@
         "h": 4,
         "w": 6,
         "x": 0,
-        "y": 114
+        "y": 121
       },
       "targets": [
         {
@@ -2767,7 +2881,7 @@
     {
       "type": "stat",
       "title": "Restarts",
-      "id": 47,
+      "id": 49,
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -2777,7 +2891,7 @@
         "h": 4,
         "w": 6,
         "x": 6,
-        "y": 114
+        "y": 121
       },
       "targets": [
         {
@@ -2831,7 +2945,7 @@
     {
       "type": "stat",
       "title": "After a crash or a kill",
-      "id": 48,
+      "id": 50,
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -2841,7 +2955,7 @@
         "h": 4,
         "w": 6,
         "x": 12,
-        "y": 114
+        "y": 121
       },
       "targets": [
         {
@@ -2895,7 +3009,7 @@
     {
       "type": "stat",
       "title": "OOM kills",
-      "id": 49,
+      "id": 51,
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -2905,7 +3019,7 @@
         "h": 4,
         "w": 6,
         "x": 18,
-        "y": 114
+        "y": 121
       },
       "targets": [
         {
@@ -2959,7 +3073,7 @@
     {
       "type": "timeseries",
       "title": "Telemetry and query log",
-      "id": 50,
+      "id": 52,
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -2969,7 +3083,7 @@
         "h": 7,
         "w": 12,
         "x": 0,
-        "y": 118
+        "y": 125
       },
       "targets": [
         {
@@ -3043,7 +3157,7 @@
     {
       "type": "timeseries",
       "title": "Memory",
-      "id": 51,
+      "id": 53,
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -3053,7 +3167,7 @@
         "h": 7,
         "w": 12,
         "x": 12,
-        "y": 118
+        "y": 125
       },
       "targets": [
         {
@@ -3109,7 +3223,7 @@
     {
       "type": "timeseries",
       "title": "Machine",
-      "id": 52,
+      "id": 54,
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -3119,7 +3233,7 @@
         "h": 7,
         "w": 12,
         "x": 0,
-        "y": 125
+        "y": 132
       },
       "targets": [
         {
@@ -3166,7 +3280,7 @@
     {
       "type": "timeseries",
       "title": "Temperature and disk",
-      "id": 53,
+      "id": 55,
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -3176,7 +3290,7 @@
         "h": 7,
         "w": 12,
         "x": 12,
-        "y": 125
+        "y": 132
       },
       "targets": [
         {
@@ -3232,7 +3346,7 @@
     {
       "type": "state-timeline",
       "title": "Maintenance",
-      "id": 54,
+      "id": 56,
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -3242,7 +3356,7 @@
         "h": 4,
         "w": 24,
         "x": 0,
-        "y": 132
+        "y": 139
       },
       "targets": [
         {
