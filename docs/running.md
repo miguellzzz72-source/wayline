@@ -2148,7 +2148,7 @@ link comes up the log says where: `cluster: linked to a peer` with its URL and n
 A node that is elected, or steps down, while its links stay open (after a drill, a maintenance
 handover, or an election without a restart) says so on every link it has, so its peers know at
 once. Only a node that can lead counts as primary: one the registry lists as eligible, not a
-witness. A node on 0.8.x says so only on links that open afterwards; its peers still fetch its
+witness. A node on 0.9.0 or earlier says so only on links that open afterwards; its peers still fetch its
 versions from it.
 Once it has moved back, the two replicas drop each other from their peer lists within about
 18 seconds: a replica keeps a silent peer it has no stream to only if it expects to hear from
