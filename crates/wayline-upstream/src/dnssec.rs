@@ -45,10 +45,11 @@ use hickory_net::proto::op::{
     DnsRequest, DnsRequestOptions, DnsResponse, Edns, Message, OpCode, Query, ResponseCode,
 };
 use hickory_net::proto::rr::{Name, RData, Record, RecordType, RecordTypeSet};
+use hickory_net::proto::serialize::binary::BinEncodable as _;
 use hickory_net::runtime::TokioRuntimeProvider;
 use hickory_net::{DnsHandle, NetError};
 use parking_lot::Mutex;
-use wayline_proto::NameBuf;
+use wayline_proto::{NameBuf, read_name_uncompressed};
 
 use crate::group::{Answer, Group, ResolveError};
 use crate::upstream::Question;
@@ -186,8 +187,8 @@ impl DnsHandle for GroupHandle {
                 .queries
                 .first()
                 .ok_or_else(|| NetError::from("no question".to_owned()))?;
-            let name = NameBuf::from_presentation(&q.name().to_ascii())
-                .map_err(|_| NetError::from(format!("unusable name {}", q.name())))?;
+            let name = name_buf_of(q.name())
+                .ok_or_else(|| NetError::from(format!("unusable name {}", q.name())))?;
             let question = Question {
                 name,
                 qtype: u16::from(q.query_type()),
@@ -228,8 +229,8 @@ const VALIDATION_CACHE_ENTRIES: usize = 8_192;
 /// Validates forwarded answers (one per pipeline state).
 pub struct Validator {
     anchors: Arc<TrustAnchors>,
-    /// Negative trust anchors: lowercase suffixes, no trailing dot.
-    nta: Vec<String>,
+    /// REQ: DNS-011 — negative trust anchors, as names (matched by label).
+    nta: Vec<NameBuf>,
     /// One validating handle (and validation cache) per upstream group, by its address.
     handles: Mutex<HashMap<usize, DnssecDnsHandle<GroupHandle>>>,
     /// REQ: DNS-011, UPS-006 (ADR-201) — the handles bogus answers are validated again through,
@@ -270,14 +271,22 @@ impl std::fmt::Debug for Validator {
 }
 
 impl Validator {
-    /// `nta`: domains never validated. `stats` survive configuration reloads.
+    /// `nta`: domains never validated. One that isn't a domain name, and the root, are left out
+    /// (logged): the names they were meant for are validated. `stats` survive configuration
+    /// reloads.
     pub fn new(nta: &[String], stats: Arc<Stats>) -> Self {
         Self {
             anchors: Arc::new(TrustAnchors::default()),
             nta: nta
                 .iter()
-                .map(|s| s.trim_end_matches('.').to_ascii_lowercase())
-                .filter(|s| !s.is_empty())
+                .filter_map(|s| match NameBuf::from_presentation(s) {
+                    Ok(n) if !n.is_root() => Some(n),
+                    Ok(_) => None,
+                    Err(e) => {
+                        tracing::warn!(anchor = %s, error = %e, "DNSSEC: a negative trust anchor that isn't a domain name is left out");
+                        None
+                    }
+                })
                 .collect(),
             handles: Mutex::new(HashMap::new()),
             retry_handles: Mutex::new(HashMap::new()),
@@ -346,6 +355,14 @@ impl Validator {
         self.links.hold(leave)
     }
 
+    /// Test support, for tests only (the pipeline's tests): remembers `zone` (lowercase, without
+    /// the trailing dot) as proven unsigned through `group`, for 15 minutes, as a proof does, so
+    /// names under it skip validation meanwhile.
+    #[doc(hidden)]
+    pub fn remember_unsigned_zone_for_tests(&self, group: &Arc<Group>, zone: &str) {
+        self.remember_insecure(Arc::as_ptr(group) as usize, zone.to_owned(), INSECURE_FOR);
+    }
+
     /// Test support (`tests/`): each group's validation cache keeps at most `entries` record-set
     /// proofs, in place of `VALIDATION_CACHE_ENTRIES` (ADR-196). Set before the first question.
     #[doc(hidden)]
@@ -362,13 +379,15 @@ impl Validator {
         self.retries.age(by);
     }
 
-    /// Whether `name` (presentation form) is validated: not under a negative trust anchor.
-    pub fn covers(&self, name: &str) -> bool {
-        let n = name.trim_end_matches('.').to_ascii_lowercase();
-        !self
-            .nta
-            .iter()
-            .any(|a| n == *a || n.ends_with(&format!(".{a}")))
+    /// Whether `name` is validated: not at or under a negative trust anchor, compared label by
+    /// label (as routes are matched).
+    pub fn covers(&self, name: &NameBuf) -> bool {
+        !self.nta.iter().any(|a| name.is_subdomain_of(a))
+    }
+
+    /// The negative trust anchors in use (those that are domain names).
+    pub fn negative_trust_anchors(&self) -> &[NameBuf] {
+        &self.nta
     }
 
     fn handle(&self, group: &Arc<Group>, budget: Duration) -> DnssecDnsHandle<GroupHandle> {
@@ -451,12 +470,10 @@ impl Validator {
         // pipeline's in-flight permits, and a name that can't be validated must not hold it
         // for tens of seconds.
         let deadline = std::time::Instant::now() + budget * VALIDATION_BUDGETS;
-        // Fully qualified: the validator compares the question with the records' owner names.
-        let mut text = q.name.display().to_string();
-        if !text.ends_with('.') {
-            text.push('.');
-        }
-        let Ok(name) = Name::from_ascii(&text) else {
+        // REQ: DNS-011 — the question's name label by label, byte for byte, and fully qualified
+        // (the validator compares it with the records' owner names): not through presentation
+        // text, whose escapes the library reads otherwise, and which it refuses for some labels.
+        let Ok(name) = Name::from_labels(q.name.labels()) else {
             return (Err(ResolveError::Empty), None);
         };
         let group_key = Arc::as_ptr(group) as usize;
@@ -993,17 +1010,48 @@ fn left(deadline: std::time::Instant) -> Duration {
     deadline.saturating_duration_since(std::time::Instant::now())
 }
 
-/// `name` lowercase, without the trailing dot.
+/// `name` lowercase, without the root's dot (the dot a fully qualified name ends with); an
+/// escaped dot at the end of its last label stays.
 fn zone_key(name: &Name) -> String {
-    name.to_ascii().trim_end_matches('.').to_ascii_lowercase()
+    let mut key = name.to_ascii();
+    if name.is_fqdn() || name.is_root() {
+        key.pop();
+    }
+    key.to_ascii_lowercase()
 }
 
-/// The ancestors of `name` with at least two labels, shortest first, ending with `name`.
+/// The ancestors of `name` (a zone key, [`zone_key`]) with at least two labels, every label
+/// counted (a leading `*` too), shortest first, as zone keys: at most `MAX_ZONE_LEVELS` of them
+/// (the proof walks no more, so no zone in the memory has more labels), ending with `name` when
+/// it has no more labels than that.
+///
+/// REQ: DNS-011 (ADR-184) — made from the name's labels, not by splitting its text: a dot inside
+/// a label (escaped in the key) is no zone cut. Nothing for a key that isn't a name: one that
+/// doesn't parse, or ends with a backslash that escapes nothing ([`zone_key`] never writes one;
+/// the parser would drop it).
 fn zone_candidates(name: &str) -> Vec<String> {
-    let labels: Vec<&str> = name.split('.').filter(|l| !l.is_empty()).collect();
-    (2..=labels.len())
-        .map(|n| labels[labels.len() - n..].join("."))
+    let dangling = name.bytes().rev().take_while(|&b| b == b'\\').count();
+    if !dangling.is_multiple_of(2) {
+        return Vec::new();
+    }
+    let Ok(name) = Name::from_ascii(name) else {
+        return Vec::new();
+    };
+    let labels = name.iter().count();
+    (2..=labels)
+        .take(MAX_ZONE_LEVELS)
+        .map(|n| zone_key(&name.trim_to(n)))
         .collect()
+}
+
+/// REQ: DNS-011 — `name` as a [`NameBuf`], from its wire form label by label (not through
+/// presentation text, whose escapes differ between the two), lowercased as every `NameBuf` is;
+/// `None` when it can't be one.
+fn name_buf_of(name: &Name) -> Option<NameBuf> {
+    let wire = name.to_bytes().ok()?;
+    let mut out = NameBuf::default();
+    read_name_uncompressed(&wire, 0, &mut out).ok()?;
+    Some(out)
 }
 
 /// REQ: DNS-011 (ADR-203) — where to start proving a denial's zone unsigned: the owner of the
@@ -1026,8 +1074,8 @@ fn denial_zone_hint(m: &Message, name: &Name) -> Option<String> {
         .iter()
         .filter(|r| r.record_type() == RecordType::SOA && r.name.zone_of(name))
         .max_by_key(|r| r.name.num_labels())
+        .filter(|r| r.name.num_labels() >= 2)
         .map(|r| zone_key(&r.name))
-        .filter(|zone| zone.split('.').count() >= 2)
 }
 
 /// A verdict without bytes: the caller fetches the answer unvalidated.
@@ -1275,8 +1323,10 @@ impl Validator {
 
     /// [`Self::known_insecure`] at `now`.
     fn known_insecure_at(&self, group: usize, name: &str, now: std::time::Instant) -> bool {
+        // REQ: NFR-001 — the candidates are made before the memory is locked.
+        let candidates = zone_candidates(name);
         let zones = self.insecure.lock();
-        zone_candidates(name)
+        candidates
             .into_iter()
             .any(|z| zones.get(&(group, z)).is_some_and(|until| *until > now))
     }
@@ -2461,6 +2511,62 @@ mod depth_tests {
         );
         assert_eq!(zone_candidates("com"), Vec::<String>::new());
         assert_eq!(zone_candidates("a.b.c.d"), vec!["c.d", "b.c.d", "a.b.c.d"]);
+        assert_eq!(
+            zone_candidates("*.a.b.c"),
+            vec!["b.c", "a.b.c", "*.a.b.c"],
+            "a wildcard label is a label"
+        );
+    }
+
+    /// REQ: DNS-011, NFR-001 — a name of many labels gets at most `MAX_ZONE_LEVELS`
+    /// candidates, the shortest ones, as before (the proof's walk takes no more, so no zone in the
+    /// memory has more labels than the last of them).
+    #[test]
+    fn dns_011_a_long_name_has_at_most_max_zone_levels_candidates() {
+        let key = vec!["a"; 127].join(".");
+        let first: Vec<String> = (2..=MAX_ZONE_LEVELS + 1)
+            .map(|n| vec!["a"; n].join("."))
+            .collect();
+        assert_eq!(zone_candidates(&key), first);
+    }
+
+    /// REQ: DNS-011 — both conversions of a question's name, to the validation library's name (from
+    /// its labels) and back (from the library's wire form), keep every byte: a name of 255 bytes,
+    /// and labels that hold 0x00, 0x2E (a dot), 0x5C (a backslash) and 0xFF.
+    #[test]
+    fn dns_011_question_names_convert_byte_for_byte() {
+        let wire_of = |labels: &[&[u8]]| {
+            let mut w = Vec::new();
+            for l in labels {
+                w.push(u8::try_from(l.len()).unwrap());
+                w.extend_from_slice(l);
+            }
+            w.push(0);
+            w
+        };
+        let long = [
+            vec![b'x'; 63],
+            vec![b'y'; 63],
+            vec![b'z'; 63],
+            vec![b'w'; 61],
+        ];
+        let long: Vec<&[u8]> = long.iter().map(Vec::as_slice).collect();
+        let odd: [&[u8]; 3] = [b"a\x00b", b"c.d\\e", b"\xff"];
+        for labels in [long.as_slice(), odd.as_slice()] {
+            let wire = wire_of(labels);
+            let mut asked = NameBuf::default();
+            read_name_uncompressed(&wire, 0, &mut asked).unwrap();
+            assert_eq!(asked.wire_len(), wire.len());
+            let name = Name::from_labels(asked.labels()).unwrap();
+            assert!(name.is_fqdn());
+            assert_eq!(
+                name.iter().collect::<Vec<_>>(),
+                labels.to_vec(),
+                "to the library, label by label"
+            );
+            assert_eq!(name_buf_of(&name), Some(asked), "and back, byte for byte");
+        }
+        assert_eq!(wire_of(&long).len(), 255, "the longest name there is");
     }
 
     /// REQ: DNS-011, NFR-004 (review 03-05) — only `MAX_PROOFS` unsigned-zone proofs run at
@@ -3973,17 +4079,37 @@ mod tests {
         assert_eq!(v, before);
     }
 
+    /// REQ: DNS-011 — a negative trust anchor covers its name and the names below it, label by
+    /// label; one that isn't a domain name, and the root, cover nothing (the names are validated).
     #[test]
     fn dns_011_negative_trust_anchors_cover_their_subtree() {
         let v = Validator::new(
-            &["corp.example.".into(), "Home.Arpa".into()],
+            &[
+                "corp.example.".into(),
+                "Home.Arpa".into(),
+                "bad..anchor".into(),
+                ".".into(),
+            ],
             Arc::default(),
         );
-        assert!(!v.covers("corp.example"));
-        assert!(!v.covers("nas.corp.example."));
-        assert!(!v.covers("printer.home.arpa"));
-        assert!(v.covers("notcorp.example"), "a suffix match is by label");
-        assert!(v.covers("example.com"));
+        let n = |s: &str| NameBuf::from_presentation(s).unwrap();
+        assert!(!v.covers(&n("corp.example")));
+        assert!(!v.covers(&n("nas.corp.example.")));
+        assert!(!v.covers(&n("printer.home.arpa")));
+        assert!(
+            v.covers(&n("notcorp.example")),
+            "a suffix match is by label"
+        );
+        assert!(v.covers(&n("example.com")));
+        assert!(
+            v.covers(&n(r"x\.corp.example")),
+            "a dot inside a label is no cut"
+        );
+        assert_eq!(
+            v.negative_trust_anchors(),
+            [n("corp.example"), n("home.arpa")],
+            "the anchor that isn't a name and the root are left out"
+        );
     }
 
     #[test]

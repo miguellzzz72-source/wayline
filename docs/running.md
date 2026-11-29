@@ -1878,8 +1878,10 @@ instead of a cold one.
   restart bounds them, and their TTLs, as it bounds a new answer. A lowered `min_ttl` doesn't
   shorten them: the dump keeps their TTLs as they were stored, so they keep the rest of their
   life.
-- A dump taken under different upstreams or routes isn't loaded, so an answer never reaches
-  a client through the wrong upstream group.
+- A dump taken under different upstreams or routes, or another DNSSEC `mode` or negative trust
+  anchors, isn't loaded, so an answer never reaches a client through the wrong upstream group
+  or under another validation setting. The first start after an upgrade that adds a setting to
+  this check doesn't load the dump of the version before it, and starts cold once.
 - The file is owner-only, since it shows what was looked up. It's removed once loaded, so a
   crash never reloads old data.
 
@@ -1957,6 +1959,10 @@ negative_trust_anchors = ["corp.example"]   # internal zones that aren't signed
 ```
 - **Signed and valid:** the answer carries AD, for clients that ask (DO or AD set).
 - **Unsigned:** it's answered as usual, without AD.
+- **The AD bit:** with validation on, only answers validated here carry AD; any other answer (a
+  name in a zone proven unsigned, one whose validation left nothing to serve, a client that
+  sets CD, a name under a negative trust anchor) never does, whatever the upstream set. With
+  validation off, the upstream's AD bit is kept for clients that ask.
 - **Signed but broken** (forged, expired, or tampered): SERVFAIL with Extended DNS Error 6
   (DNSSEC Bogus). In `permissive` mode it's answered anyway and only counted, which is
   useful for trying validation out.
@@ -1966,7 +1972,11 @@ negative_trust_anchors = ["corp.example"]   # internal zones that aren't signed
   - a client that sets CD (checking disabled) gets the unvalidated answer;
   - names under a negative trust anchor, or under a route with `dnssec_nta = true`, aren't
     validated. Domains forwarded from the UI's "Send a domain to another server" set that
-    automatically.
+    automatically. An entry in `negative_trust_anchors` that isn't a domain name is left out
+    (and logged); write internationalised names in their `xn--` form.
+- **Changing the setting:** a reload that changes `mode` empties the cache, and one that adds
+  or removes a negative trust anchor drops the cached names under it. An answer still being
+  fetched at that moment is served to its client but not cached.
 - **Speed:** it works on cache misses only, and a validated answer is cached with its AD bit.
   The first lookup in a new zone fetches its keys, and a cold start fetches the root's and
   the TLD's; after that they're cached.
