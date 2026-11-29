@@ -55,22 +55,24 @@ Run it on a machine with spare cores (the homelab, not the Pi). Quiet-window p99
 ## DNSSEC validated misses (NFR-001, DNS-011)
 `bench-smoke` runs with validation off and its stub upstream signs nothing, so it never reaches the validator. Two checks cover validated cache misses instead. Both use the offline DNSSEC harness (`crates/wayline-upstream/tests/dnssec_offline.rs`): a fake upstream that serves a signed test root with signed and unsigned zones below it, whose key is the trust anchor. They call `Validator::resolve` directly, so the listener, the answer cache and the client's wait aren't part of them.
 
-**The question budget** (`dns_011_offline_question_budget_*`) is a golden table of the upstream questions one validated miss asks, per shape: secure answers (cold, warm, a signed NXDOMAIN, one proven from cached NSEC records), insecure answers under a signed top-level domain, NXDOMAIN in unsigned zones 2, 5 and 10 labels deep, ADR-188's CNAME chains (link by link, and in chain order), and bogus answers. Each shape runs on a fresh validator after its warm-up questions, which aren't counted. It runs with the workspace tests, so CI checks it on every change, and it has no timing in it. A change that asks more or fewer questions fails it: the test prints the new table (`--nocapture`), and the change updates the numbers and says why.
+**The question budget** (`dns_011_offline_question_budget_*`) is a golden table of the upstream questions `Validator::resolve` asks per shape (after an insecure verdict without an answer, the pipeline's own unvalidated fetch is not counted): secure answers (cold, warm, a signed NXDOMAIN, one proven from cached NSEC records), insecure answers under a signed top-level domain, NXDOMAIN in unsigned zones 2, 5 and 10 labels deep, ADR-188's CNAME chains (link by link, and in chain order), and bogus answers. Each shape runs on a fresh validator after its warm-up questions, which aren't counted. It runs with the workspace tests, so CI checks it on every change, and it has no timing in it. A change that asks more or fewer questions fails it: the test prints the new table (`--nocapture`), and the change updates the numbers and says why.
 
-**The timing bench** (`bench/run.sh dnssec`, or `make bench-dnssec`) runs the same shapes with each upstream answer held back by 0, 5 and 20 ms in turn. A relay in front of the fake upstream delays every answer on its own, like a network round trip, so lookups sent at once are answered at once. Only the shape's own question is timed and delayed: its warm-up runs without delay. The fake upstream and the relay run on a thread of their own. The bench prints p50 and p99 per shape and delay, and the questions counted (a line of a short debug-build run):
+**The timing bench** (`bench/run.sh dnssec`, or `make bench-dnssec`) runs the same shapes with each upstream answer held back by 0, 5 and 20 ms in turn. A relay in front of the fake upstream delays every answer on its own, like a network round trip, so lookups sent at once are answered at once. Only the shape's own question is timed and delayed: its warm-up runs without delay. The fake upstream and the relay run on a thread of their own. The bench prints a header with the binary's path and build (optimized, or with debug assertions), then p50, p90 and p99 per shape and delay, with the questions counted. A row looks like this (times left out):
 
 ```
-secure-cold              hop  5 ms:    3 samples      6 questions  p50 44643.1 µs  p99 44676.7 µs
+secure-cold              hop  5 ms:   50 samples      6 questions  p50 … µs  p90 … µs  p99 … µs
 ```
 
-It is the ignored test `dns_011_offline_validated_miss_timing`, built with the `bench-fast` profile. It fails only when a shape ends with another verdict than the budget's, and never on time. Settings, all optional:
+It is the ignored test `dns_011_offline_validated_miss_timing`, built with the `bench-fast` profile. It never fails on time. It fails, after printing every row, when a shape ends with another verdict or another question count than the budget's: such a row is marked `(budget N)` or with the verdicts that differed, since a count that changes with a delay is a finding. It also fails when no shape matches `DNSSEC_BENCH_ONLY`, and `bench/run.sh` refuses a binary that doesn't hold the test. Settings, all optional:
 
 | Variable | Default | |
 |---|---|---|
 | `DNSSEC_BENCH_HOPS_MS` | `0,5,20` | the delays per upstream question, in turn |
-| `DNSSEC_BENCH_SAMPLES` | `50` | timed questions per shape and delay, each on a fresh validator |
+| `DNSSEC_BENCH_SAMPLES` | `50` | timed questions per shape and delay, each on a fresh validator, after one untimed one |
 | `DNSSEC_BENCH_ONLY` | | only the shapes whose label contains this text |
-| `DNSSEC_BENCH_BIN` | | a test binary built before (below), instead of building one |
+| `DNSSEC_BENCH_BIN` | | an absolute path to a test binary built before (below), instead of building one |
+
+With the defaults a run takes about 7 minutes on the build machine, three quarters of it at 20 ms.
 
 To compare commits, build each variant once and run the binaries in rotation, with a second copy of the baseline as the control (see `site/dev-budgets.html`):
 
@@ -78,7 +80,7 @@ To compare commits, build each variant once and run the binaries in rotation, wi
 git checkout <base>   && cp "$(bench/run.sh dnssec --build-only)" /tmp/dnssec-A
 git checkout <change> && cp "$(bench/run.sh dnssec --build-only)" /tmp/dnssec-B
 cp /tmp/dnssec-A /tmp/dnssec-C                       # the control: the same binary as A
-for round in 1 2 3; do for v in A B C; do
+for round in 1 2 3 4 5; do for v in A B C; do
   DNSSEC_BENCH_BIN=/tmp/dnssec-$v bench/run.sh dnssec > /tmp/dnssec-$v-$round.txt
 done; done
 ```
@@ -86,8 +88,8 @@ done; done
 Read it with care:
 - The delays come from Tokio timers, which round up to the next millisecond, so a 5 ms hop takes a little over 5 ms. With a delay, a shape's time is mostly its questions times the delay. The question count is in the budget test already; the timing adds what the validator itself costs on top of it.
 - At 0 ms the time is CPU and loopback: the place to see a change to the validator's own work.
-- p99 over 50 samples is the largest sample. For a steadier tail, take more samples of fewer shapes and delays (`DNSSEC_BENCH_ONLY`, `DNSSEC_BENCH_HOPS_MS`).
-- The question budget test pins the counts; the bench's question column is there to show that a delay didn't change them.
+- Of 50 samples, p99 is the largest and p90 the 45th. One untimed sample per shape and delay runs first and is discarded, so that a one-time cost in the process (lazy setup, cold caches) isn't the largest sample. For a steadier tail, take more samples of fewer shapes and delays (`DNSSEC_BENCH_ONLY`, `DNSSEC_BENCH_HOPS_MS`).
+- The question budget test pins the counts; the bench checks its own count of every sample against the budget at each delay.
 - These numbers compare commits on one machine. On a shared host, judge only by the spread of the control. They aren't numbers to quote.
 
 ## The v1.0 gate (T10.1)

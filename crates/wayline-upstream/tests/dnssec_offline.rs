@@ -4029,6 +4029,7 @@ async fn setup_members(
 }
 
 /// Every shape, in the order of the tables above.
+/// Every table must be chained here: the timing bench never times a table left out.
 fn shapes() -> impl Iterator<Item = &'static Shape> {
     SECURE_SHAPES
         .iter()
@@ -4151,7 +4152,8 @@ async fn relay(
 }
 
 /// The fake root server behind a [`relay`], both on a thread and runtime of their own, so that
-/// their work isn't timed as the validator's: the relay's address.
+/// their work doesn't compete with the validator's for its thread (it is still part of each round
+/// trip's time): the relay's address.
 fn serve_apart(z: Arc<Zone>, hop: Arc<AtomicU64>, asked: Arc<AtomicUsize>) -> std::net::SocketAddr {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
@@ -4205,13 +4207,15 @@ fn percentile_us(sorted: &[Duration], pct: usize) -> f64 {
 }
 
 /// REQ: NFR-001, DNS-011 — the timing bench of validated misses (`bench/run.sh dnssec`, see
-/// `bench/README.md`): each shape of the question budget, `DNSSEC_BENCH_SAMPLES` times (50), each
-/// time on a fresh validator and upstream group, with each upstream answer held back by each delay
-/// of `DNSSEC_BENCH_HOPS_MS` in turn (0, 5 and 20 ms), every answer on its own as a round trip;
-/// prints the p50 and p99 of each shape at each delay. Only the shape's own question is timed and
-/// delayed (what it asks first is answered at once), with the default query budget. The fake
-/// upstream runs on a thread of its own. `DNSSEC_BENCH_ONLY` keeps the shapes whose label holds it.
-/// It checks the verdicts (after printing the rows), never the times.
+/// `bench/README.md`): each shape of the question budget, `DNSSEC_BENCH_SAMPLES` times (50) after one
+/// untimed sample, each time on a fresh validator and upstream group, with each upstream answer held
+/// back by each delay of `DNSSEC_BENCH_HOPS_MS` in turn (0, 5 and 20 ms), every answer on its own as
+/// a round trip; prints the binary and its build, then the p50, p90 and p99 of each shape at each
+/// delay. Only the shape's own question is timed and delayed (what it asks first is answered at
+/// once), with the default query budget. The fake upstream runs on a thread of its own.
+/// `DNSSEC_BENCH_ONLY` keeps the shapes whose label holds it, and one must. After printing the rows,
+/// it checks every sample's verdict and question count against the budget (a count that changes
+/// with a delay is a finding), never the times.
 #[tokio::test]
 #[ignore = "timing: run by bench/run.sh dnssec"]
 async fn dns_011_offline_validated_miss_timing() {
@@ -4224,6 +4228,14 @@ async fn dns_011_offline_validated_miss_timing() {
         .unwrap()
         .max(1);
     let only = bench_setting("DNSSEC_BENCH_ONLY", "");
+    // A run that times nothing must not pass (a mistyped filter).
+    let chosen: Vec<&Shape> = shapes()
+        .filter(|s| s.label.contains(only.as_str()))
+        .collect();
+    assert!(
+        !chosen.is_empty(),
+        "no row to time: no shape matched DNSSEC_BENCH_ONLY={only:?}"
+    );
     let budget = wayline_upstream::DEFAULT_BUDGET;
     let z = Arc::new(zone());
     let (hop, asked) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicUsize::new(0)));
@@ -4235,16 +4247,28 @@ async fn dns_011_offline_validated_miss_timing() {
         format!(". 3600 IN DNSKEY 257 3 15 {}\n", b64(&z.key[4..])),
     )
     .unwrap();
+    // Which binary and build made these numbers, on stdout with them (a debug binary, or the wrong
+    // copy, would otherwise show only in the magnitudes).
+    let exe = std::env::current_exe()
+        .map_or_else(|e| format!("unknown ({e})"), |p| p.display().to_string());
+    let build = if cfg!(debug_assertions) {
+        "debug assertions on"
+    } else {
+        "optimized, no debug assertions"
+    };
+    println!("dnssec validated misses: {exe} ({build})");
     println!(
-        "dnssec validated misses: {samples} samples per shape, query budget {budget:?}, \
+        "{samples} timed samples per shape and delay after 1 untimed, query budget {budget:?}, \
          delays {hops:?} ms per upstream question"
     );
-    let mut off = Vec::new();
+    let (mut off, mut miscounted) = (Vec::new(), Vec::new());
     for &ms in &hops {
-        for s in shapes().filter(|s| s.label.contains(only.as_str())) {
+        for &s in &chosen {
             let (mut took, mut questions) = (Vec::new(), Vec::new());
             let mut other = 0;
-            for _ in 0..samples {
+            // The first sample isn't timed: a one-time cost in the process (lazy setup, cold
+            // caches) is not one of the samples. Its verdict and count are checked like the rest.
+            for i in 0..=samples {
                 let (v, g) = connect(addr, &anchors, members_of(s));
                 hop.store(0, Ordering::Relaxed);
                 warm_up(&v, &g, s, budget).await;
@@ -4254,7 +4278,9 @@ async fn dns_011_offline_validated_miss_timing() {
                 let r = v
                     .resolve(&g, question(s.name, s.qtype), budget, true, false)
                     .await;
-                took.push(t0.elapsed());
+                if i > 0 {
+                    took.push(t0.elapsed());
+                }
                 questions.push(asked.load(Ordering::Relaxed) - before);
                 if r.ok().map(|r| r.verdict) != Some(s.verdict) {
                     other += 1;
@@ -4269,25 +4295,45 @@ async fn dns_011_offline_validated_miss_timing() {
             } else {
                 format!("{lo}-{hi}")
             };
-            let note = if other > 0 {
-                format!("  ({other} with another verdict than {:?})", s.verdict)
-            } else {
+            let mut notes = Vec::new();
+            if lo != s.questions || hi != s.questions {
+                notes.push(format!("(budget {})", s.questions));
+                miscounted.push(format!(
+                    "{} at {ms} ms: {counted} questions, budget {}",
+                    s.label, s.questions
+                ));
+            }
+            if other > 0 {
+                notes.push(format!(
+                    "({other} with another verdict than {:?})",
+                    s.verdict
+                ));
+                off.push(format!(
+                    "{} at {ms} ms: {other} of {}",
+                    s.label,
+                    samples + 1
+                ));
+            }
+            let note = if notes.is_empty() {
                 String::new()
+            } else {
+                format!("  {}", notes.join("  "))
             };
             println!(
                 "{:<24} hop {ms:>2} ms: {:>4} samples  {counted:>5} questions  p50 {:.1} µs  \
-                 p99 {:.1} µs{note}",
+                 p90 {:.1} µs  p99 {:.1} µs{note}",
                 s.label,
                 took.len(),
                 percentile_us(&took, 50),
+                percentile_us(&took, 90),
                 percentile_us(&took, 99),
             );
-            if other > 0 {
-                off.push(format!("{} at {ms} ms: {other} of {samples}", s.label));
-            }
         }
     }
-    assert!(off.is_empty(), "verdicts other than the budget's: {off:?}");
+    assert!(
+        off.is_empty() && miscounted.is_empty(),
+        "rows that differ from the question budget: verdicts {off:?}, question counts {miscounted:?}"
+    );
 }
 
 /// REQ: OBS-001 (ADR-202) — the validation's own time starts when its
