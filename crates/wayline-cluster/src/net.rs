@@ -732,7 +732,8 @@ pub struct Cluster {
     /// The newest manifest received from a peer (verified by whoever applies it).
     incoming: watch::Sender<Option<Arc<Signed>>>,
     /// This node's own stream to the primary (or to the node it fell back to), while it's up.
-    /// Blobs are fetched over it only while it's to the primary ([`Cluster::fetch_urls`]).
+    /// Blobs are fetched over it only while it's to the primary, or to the primary a verified
+    /// version names ([`Cluster::fetch_urls_for`], ADR-205).
     connected: Mutex<Option<MainLink>>,
     /// Replication state, for the API and the Cluster page.
     sync: Mutex<SyncStatus>,
@@ -1690,10 +1691,11 @@ impl Cluster {
     /// outside Kubernetes), so each is tried in turn.
     ///
     /// REQ: CLU-001 (ADR-205) — for the blobs of a verified version whose primary is `named`,
-    /// this node's own stream also counts when it's to that node, and that node's URLs from the
-    /// version's registry come right after it, before the URLs of the nodes that said they're
-    /// primary. The version is signed, so it names the node that serves its blobs even while
-    /// this node's member table still says that node is a replica.
+    /// the order is: this node's own stream when it's to that node, that node's URLs from the
+    /// version's registry, this node's own stream when it's to another node that said it's
+    /// primary, then [`Self::primary_urls`]. The version is signed, so it names the node that
+    /// serves its blobs even while this node's member table still says that node is a replica,
+    /// or still has another node as the primary (a node elsewhere serves only its own blobs).
     fn fetch_urls_for(&self, named: Option<&NamedPrimary>) -> Vec<String> {
         let own = &self.identity.meta.advertise;
         let link = self
@@ -1705,14 +1707,22 @@ impl Cluster {
             link.as_ref()
                 .is_some_and(|l| l.node.as_deref() == Some(n.node_id.as_str()))
         });
+        let link_url = link.map(|l| l.url);
         let mut out: Vec<String> = Vec::new();
-        if to_named || self.main_link_to_primary() {
-            out.extend(link.map(|l| l.url));
+        if to_named {
+            out.extend(link_url.clone());
         }
         for u in named.iter().flat_map(|n| n.advertise.iter()) {
             if !own.contains(u) && !out.contains(u) {
                 out.push(u.clone());
             }
+        }
+        if !to_named
+            && self.main_link_to_primary()
+            && let Some(u) = link_url
+            && !out.contains(&u)
+        {
+            out.push(u);
         }
         for u in self.primary_urls() {
             if !out.contains(&u) {
@@ -3178,6 +3188,10 @@ pub async fn dial(cluster: Arc<Cluster>, mut stop: watch::Receiver<bool>) {
     };
     let mut generation = cluster.cert_generation();
     let mut backoff = Duration::from_secs(1);
+    // REQ: CLU-001 (ADR-205) — the primary URL that answered when this node last left a link: the
+    // next round tries it first. The candidates alone can list the node just left first again (a
+    // joining URL of a node that is a replica now), and the move would repeat every probe.
+    let mut answered: Option<String> = None;
     loop {
         // A renewed certificate is used from the next connection on (T5.4c).
         if cluster.cert_generation() != generation {
@@ -3188,8 +3202,13 @@ pub async fn dial(cluster: Arc<Cluster>, mut stop: watch::Receiver<bool>) {
             }
         }
         // The candidates change: a promotion names a new primary, the registry grows.
+        let mut candidates = cluster.candidate_urls();
+        if let Some(u) = answered.take() {
+            candidates.retain(|c| *c != u);
+            candidates.insert(0, u);
+        }
         let mut moved = false;
-        for url in cluster.candidate_urls() {
+        for url in candidates {
             let started = tokio::time::Instant::now();
             // REQ: CLU-001 (GitHub issue #4) — a stream to a node that isn't the primary (the
             // primary's URLs failed, a replica answered) is not the end of the search: while
@@ -3205,13 +3224,13 @@ pub async fn dial(cluster: Arc<Cluster>, mut stop: watch::Receiver<bool>) {
             tokio::pin!(stream);
             let back = primary_is_back(&cluster, &cfg, &url);
             tokio::pin!(back);
-            let mut asked = false;
+            let mut found: Option<String> = None;
             let r = loop {
                 tokio::select! {
                     _ = stop.changed() => return,
                     r = &mut stream => break r,
-                    () = &mut back, if !asked => {
-                        asked = true;
+                    u = &mut back, if found.is_none() => {
+                        found = Some(u);
                         switch.notify_one();
                     }
                 }
@@ -3220,12 +3239,15 @@ pub async fn dial(cluster: Arc<Cluster>, mut stop: watch::Receiver<bool>) {
                 Ok(()) => debug!(%url, "cluster stream closed"),
                 Err(e) => debug!(%url, "cluster stream: {e}"),
             }
-            if asked {
-                // REQ: CLU-001 (ADR-205) — `leaving` is the link this node leaves, not where it goes.
+            if let Some(next) = found {
+                // REQ: CLU-001 (ADR-205) — `leaving` is the link this node leaves; `next` is the
+                // primary URL that answered, tried first.
                 info!(
                     leaving = %url,
-                    "cluster: the primary answers again; leaving this link, the primary's URLs are tried next"
+                    %next,
+                    "cluster: the primary answers again; leaving this link for the URL that answered"
                 );
+                answered = Some(next);
                 moved = true;
                 break;
             }
@@ -3234,7 +3256,7 @@ pub async fn dial(cluster: Arc<Cluster>, mut stop: watch::Receiver<bool>) {
             }
         }
         if moved {
-            // Not a failure: try the candidates again at once, the primary's URLs first.
+            // Not a failure: try the candidates again at once, the URL that answered first.
             backoff = Duration::from_secs(1);
             continue;
         }
@@ -3255,8 +3277,9 @@ pub async fn dial(cluster: Arc<Cluster>, mut stop: watch::Receiver<bool>) {
 /// resolves while the stream is to the primary, or on the primary itself. It looks on a jittered
 /// interval that doubles up to [`REPROBE_MAX`], at the primary's URLs only (not the stream's
 /// own): a completed TLS connection, which the cluster's certificate authority must have
-/// vouched for, is enough to try the primary again.
-async fn primary_is_back(cluster: &Cluster, cfg: &Arc<ClientConfig>, current: &str) {
+/// vouched for, is enough to try the primary again. REQ: CLU-001 (ADR-205) — it gives the URL
+/// that answered.
+async fn primary_is_back(cluster: &Cluster, cfg: &Arc<ClientConfig>, current: &str) -> String {
     let mut wait = REPROBE_MIN;
     loop {
         let jitter = 0.5 + f64::from(rand::random::<u16>()) / f64::from(u16::MAX) / 2.0;
@@ -3272,7 +3295,7 @@ async fn primary_is_back(cluster: &Cluster, cfg: &Arc<ClientConfig>, current: &s
             }
             let probe = tokio::time::timeout(PROBE_TIMEOUT, tls_connect(&url, Arc::clone(cfg)));
             if matches!(probe.await, Ok(Ok(_))) {
-                return;
+                return url;
             }
         }
     }
