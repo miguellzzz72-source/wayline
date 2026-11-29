@@ -11,6 +11,28 @@ async fn free_port() -> SocketAddr {
     l.local_addr().unwrap()
 }
 
+/// Two free ports at once: both are bound before either is let go, so they differ.
+async fn two_free_ports() -> (SocketAddr, SocketAddr) {
+    let (a, b) = (
+        TcpListener::bind("127.0.0.1:0").await.unwrap(),
+        TcpListener::bind("127.0.0.1:0").await.unwrap(),
+    );
+    (a.local_addr().unwrap(), b.local_addr().unwrap())
+}
+
+/// The node ID the cluster listener at `url` presents to `c` (`None`: no TLS answer from a node
+/// of this cluster there).
+async fn node_at(c: &Cluster, url: &str) -> Option<String> {
+    let tls = tls_connect(url, client_config(&c.identity.reload()).ok()?)
+        .await
+        .ok()?;
+    tls.get_ref()
+        .1
+        .peer_certificates()
+        .and_then(|certs| certs.first())
+        .and_then(peer_node_id)
+}
+
 async fn wait_for(mut f: impl FnMut() -> bool) {
     for _ in 0..200 {
         if f() {
@@ -3381,7 +3403,7 @@ async fn clu_001_a_plain_replica_moves_to_the_primary_once_after_a_failback() {
         tempfile::tempdir().unwrap(),
         tempfile::tempdir().unwrap(),
     );
-    let (a_addr, b_addr) = (free_port().await, free_port().await);
+    let (a_addr, b_addr) = two_free_ports().await;
     let (a_url, b_url) = (format!("https://{a_addr}"), format!("https://{b_addr}"));
     let a = Identity::init(adir.path(), "home", vec![a_url.clone()], "home").unwrap();
     let b = join_to(&a, bdir.path(), "pi", ELIGIBLE, vec![b_url.clone()]);
@@ -3424,6 +3446,17 @@ async fn clu_001_a_plain_replica_moves_to_the_primary_once_after_a_failback() {
         })
     })
     .await;
+    // Each listener is the node it should be.
+    assert_eq!(
+        node_at(&r, &a_url).await.as_ref(),
+        Some(&a_id),
+        "a's listener"
+    );
+    assert_eq!(
+        node_at(&r, &b_url).await.as_ref(),
+        Some(&b_id),
+        "b's listener"
+    );
     tokio::spawn(dial(Arc::clone(&r), stop.clone()));
     let member = |id: &str| r.members().into_iter().find(|m| m.node_id == id);
     let streams_to_b = || {
@@ -3469,7 +3502,7 @@ async fn clu_001_the_named_primary_is_tried_before_a_link_to_another_flagged_pri
         tempfile::tempdir().unwrap(),
         tempfile::tempdir().unwrap(),
     );
-    let (p_addr, x_addr) = (free_port().await, free_port().await);
+    let (p_addr, x_addr) = two_free_ports().await;
     let (p_url, x_url) = (format!("https://{p_addr}"), format!("https://{x_addr}"));
     let p = Identity::init(pdir.path(), "home", vec![p_url.clone()], "home").unwrap();
     let x = join_to(&p, xdir.path(), "pi", ELIGIBLE, vec![x_url.clone()]);
@@ -3490,6 +3523,18 @@ async fn clu_001_the_named_primary_is_tried_before_a_link_to_another_flagged_pri
         })
     })
     .await;
+    // Each listener is the node it should be (a port another test took would read as a 404 from
+    // `x` below, not as what it is).
+    assert_eq!(
+        node_at(&f, &p_url).await.as_ref(),
+        Some(&p_id),
+        "p's listener"
+    );
+    assert_eq!(
+        node_at(&f, &x_url).await.as_ref(),
+        Some(&x_id),
+        "x's listener"
+    );
     // `x` said it's the primary of epoch 1 (stale now), `p` says it's the primary of epoch 2,
     // and this node's own link is to `x`.
     let mut peer = Some(x_id.clone());
