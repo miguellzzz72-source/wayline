@@ -1185,6 +1185,20 @@ fn render_dnssec(w: &mut PromWriter, s: &wayline_upstream::dnssec::Stats) {
         "Negative answers made from cached, validated NSEC ranges instead of asking upstream (RFC 8198).",
     )
     .sample("wayline_dnssec_synthesized_total", &[], s.synthesized.load(Relaxed));
+    // REQ: DNS-011, UPS-006 (ADR-201) — bogus answers validated again at another member.
+    let name = "wayline_dnssec_retries_total";
+    let f = w.family(
+        name,
+        "counter",
+        "Bogus answers validated once more through another upstream of the group, by what that gave: served (its secure or insecure answer replaced the bogus one), bogus (bogus there too), failed (nothing to serve: no answer in time, an indeterminate verdict, or an upstream failure).",
+    );
+    for (result, v) in [
+        ("served", &s.retry_served),
+        ("bogus", &s.retry_bogus),
+        ("failed", &s.retry_failed),
+    ] {
+        f.sample(name, &[("result", result)], v.load(Relaxed));
+    }
 }
 
 /// REQ: CLU-007 — query-log ship mode, sending and receiving.

@@ -23,7 +23,13 @@
 //! (T9.16) Secure negative answers also teach the per-group NSEC cache (RFC 8198,
 //! [`crate::nsec`]): a later miss inside a proven range is answered from it, signed, without
 //! asking upstream.
+//!
+//! (ADR-201) A bogus answer is validated once more through another member of the group before it
+//! is refused (`Validator::ask_again`): every lookup of that second validation leaves out the member
+//! that answered the question, and only a secure or insecure answer replaces it.
 
+use std::borrow::Cow;
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -87,6 +93,14 @@ pub struct Stats {
     pub indeterminate: AtomicU64,
     /// REQ: DNS-011 (T9.16) — negative answers made from cached NSEC ranges (RFC 8198).
     pub synthesized: AtomicU64,
+    /// REQ: DNS-011, UPS-006 (ADR-201) — bogus answers validated once more through another
+    /// member of the group, by what that gave: an answer that was served in their place...
+    pub retry_served: AtomicU64,
+    /// ...one that was bogus too (the question isn't asked again for a minute)...
+    pub retry_bogus: AtomicU64,
+    /// ...or nothing to serve: no answer in time, an indeterminate verdict, or an upstream
+    /// failure (the bogus verdict stands).
+    pub retry_failed: AtomicU64,
 }
 
 impl Stats {
@@ -109,8 +123,32 @@ pub struct Validated {
     /// REQ: DNS-013 (T9.8) — for a bogus answer, the EDE code saying why: 7 (a signature
     /// expired), 8 (not yet valid), 10 (no signatures), else 6.
     pub ede: u16,
+    /// REQ: OBS-019 (ADR-201) — the member that answered the question (0: none), and after how
+    /// many attempts.
     pub upstream_id: u16,
     pub attempts: u8,
+    /// REQ: OBS-019, DNS-011 (ADR-201) — when this answer replaced a bogus one asked again at
+    /// another member: the member that gave the bogus answer (its verdict counts for it); else 0.
+    pub retried_from: u16,
+}
+
+tokio::task_local! {
+    /// REQ: OBS-019, DNS-011 (ADR-201) — the member that answered a validation's own question,
+    /// and after how many attempts. Each validation starts it empty; the first answer that comes
+    /// through a [`GroupHandle`] meanwhile fills it, and that is the question's (it is sent before
+    /// the keys and proofs it needs). So a validation names the member that answered it, also while
+    /// other validations go through the same group.
+    static ANSWERED: Cell<Option<(u16, u8)>>;
+}
+
+/// The member that answered the running validation's question, and after how many attempts
+/// ([`ANSWERED`]); `(0, 0)` when none has.
+fn answered() -> (u16, u8) {
+    ANSWERED
+        .try_with(Cell::get)
+        .ok()
+        .flatten()
+        .unwrap_or((0, 0))
 }
 
 /// Sends a hickory request through one of our upstream groups.
@@ -118,8 +156,9 @@ pub struct Validated {
 struct GroupHandle {
     group: Arc<Group>,
     budget: Duration,
-    /// The last upstream that answered (for telemetry).
-    last: Arc<Mutex<(u16, u8)>>,
+    /// REQ: UPS-006, DNS-011 (ADR-201) — the member this handle never asks: for a retry, the one
+    /// that gave the bogus answer.
+    without: Option<u16>,
 }
 
 impl DnsHandle for GroupHandle {
@@ -127,7 +166,7 @@ impl DnsHandle for GroupHandle {
     type Runtime = TokioRuntimeProvider;
 
     fn send(&self, request: DnsRequest) -> Self::Response {
-        let (group, budget, last) = (Arc::clone(&self.group), self.budget, Arc::clone(&self.last));
+        let (group, budget, without) = (Arc::clone(&self.group), self.budget, self.without);
         Box::pin(stream::once(async move {
             let q = request
                 .queries
@@ -144,17 +183,19 @@ impl DnsHandle for GroupHandle {
                 client_subnet: 0,
             };
             let a = group
-                .resolve(question, budget)
+                .resolve_without(question, budget, without)
                 .await
                 .map_err(upstream_failure)?;
-            *last.lock() = (a.upstream_id, a.attempts);
+            // REQ: OBS-019 (ADR-201) — a validation's first answer is its question's.
+            let _ = ANSWERED.try_with(|slot| {
+                if slot.get().is_none() {
+                    slot.set(Some((a.upstream_id, a.attempts)));
+                }
+            });
             DnsResponse::from_buffer(a.bytes).map_err(|e| NetError::from(e.to_string()))
         }))
     }
 }
-
-/// A group's validating handle, and the last upstream that answered through it.
-type Checked = (DnssecDnsHandle<GroupHandle>, Arc<Mutex<(u16, u8)>>);
 
 /// REQ: DNS-011, NFR-001 (ADR-196) — the most record-set proofs the validation library keeps per
 /// upstream group. Its own default is 1,048,576, and an entry leaves only when the cache is full
@@ -170,7 +211,11 @@ pub struct Validator {
     /// Negative trust anchors: lowercase suffixes, no trailing dot.
     nta: Vec<String>,
     /// One validating handle (and validation cache) per upstream group, by its address.
-    handles: Mutex<HashMap<usize, Checked>>,
+    handles: Mutex<HashMap<usize, DnssecDnsHandle<GroupHandle>>>,
+    /// REQ: DNS-011, UPS-006 (ADR-201) — the handles bogus answers are validated again through,
+    /// by upstream group (its address) and the member they leave out, each with a validation
+    /// cache of its own: the group's keeps a bogus answer's failed proofs for up to a minute.
+    retry_handles: Mutex<HashMap<(usize, u16), DnssecDnsHandle<GroupHandle>>>,
     /// REQ: DNS-011 (T9.16) — validated NSEC ranges per upstream group, by its address.
     nsec: Mutex<HashMap<usize, crate::nsec::Ranges>>,
     /// Use them (RFC 8198; `[dnssec] aggressive_nsec`).
@@ -185,6 +230,9 @@ pub struct Validator {
     /// REQ: DNS-011, NFR-004 (ADR-188) — bounds on link-by-link validation, apart from `proofs`
     /// (which the proofs its links need take from).
     links: ProofGate,
+    /// REQ: DNS-011, NFR-004 (ADR-201) — bounds on asking bogus answers again: a handful at once,
+    /// and a minute's memory of questions that were bogus at the other member too.
+    retries: ProofGate,
     /// REQ: DNS-011, NFR-001 (ADR-196) — entries of each group's validation cache.
     cache_entries: usize,
     pub stats: Arc<Stats>,
@@ -209,11 +257,13 @@ impl Validator {
                 .filter(|s| !s.is_empty())
                 .collect(),
             handles: Mutex::new(HashMap::new()),
+            retry_handles: Mutex::new(HashMap::new()),
             nsec: Mutex::new(HashMap::new()),
             aggressive: true,
             insecure: Mutex::new(HashMap::new()),
             proofs: ProofGate::default(),
             links: ProofGate::with_slots(MAX_LINK_WALKS),
+            retries: ProofGate::with_slots(MAX_RETRIES),
             cache_entries: VALIDATION_CACHE_ENTRIES,
             stats,
         }
@@ -281,6 +331,13 @@ impl Validator {
         self
     }
 
+    /// Test support (`tests/`): the memory of questions that were bogus at another member too
+    /// (ADR-201), as it will be `by` from now.
+    #[doc(hidden)]
+    pub fn age_retry_memory(&self, by: Duration) {
+        self.retries.age(by);
+    }
+
     /// Whether `name` (presentation form) is validated: not under a negative trust anchor.
     pub fn covers(&self, name: &str) -> bool {
         let n = name.trim_end_matches('.').to_ascii_lowercase();
@@ -290,11 +347,7 @@ impl Validator {
             .any(|a| n == *a || n.ends_with(&format!(".{a}")))
     }
 
-    fn handle(
-        &self,
-        group: &Arc<Group>,
-        budget: Duration,
-    ) -> (DnssecDnsHandle<GroupHandle>, Arc<Mutex<(u16, u8)>>) {
+    fn handle(&self, group: &Arc<Group>, budget: Duration) -> DnssecDnsHandle<GroupHandle> {
         let key = Arc::as_ptr(group) as usize;
         let mut h = self.handles.lock();
         if h.len() > 64 {
@@ -302,18 +355,42 @@ impl Validator {
         }
         h.entry(key)
             .or_insert_with(|| {
-                let last = Arc::new(Mutex::new((0, 0)));
                 let inner = GroupHandle {
                     group: Arc::clone(group),
                     budget,
-                    last: Arc::clone(&last),
+                    without: None,
                 };
-                (
-                    // REQ: DNS-011, NFR-001 (ADR-196) — a bounded validation cache.
-                    DnssecDnsHandle::with_trust_anchor(inner, Arc::clone(&self.anchors))
-                        .validation_cache_size(self.cache_entries),
-                    last,
-                )
+                // REQ: DNS-011, NFR-001 (ADR-196) — a bounded validation cache.
+                DnssecDnsHandle::with_trust_anchor(inner, Arc::clone(&self.anchors))
+                    .validation_cache_size(self.cache_entries)
+            })
+            .clone()
+    }
+
+    /// REQ: DNS-011, UPS-006, NFR-001 (ADR-201) — the handle that validates a bogus answer again
+    /// through `group` without the member `without`: every lookup it makes leaves that member out,
+    /// and its validation cache is its own (the group's keeps the bogus answer's failed proofs),
+    /// with a share of the group's bound ([`RETRY_CACHE_SHARE`]).
+    fn retry_handle(
+        &self,
+        group: &Arc<Group>,
+        budget: Duration,
+        without: u16,
+    ) -> DnssecDnsHandle<GroupHandle> {
+        let key = (Arc::as_ptr(group) as usize, without);
+        let mut h = self.retry_handles.lock();
+        if h.len() > 64 {
+            h.clear(); // groups of past configurations
+        }
+        h.entry(key)
+            .or_insert_with(|| {
+                let inner = GroupHandle {
+                    group: Arc::clone(group),
+                    budget,
+                    without: Some(without),
+                };
+                DnssecDnsHandle::with_trust_anchor(inner, Arc::clone(&self.anchors))
+                    .validation_cache_size((self.cache_entries / RETRY_CACHE_SHARE).max(1))
             })
             .clone()
     }
@@ -333,7 +410,6 @@ impl Validator {
         // pipeline's in-flight permits, and a name that can't be validated must not hold it
         // for tens of seconds.
         let deadline = std::time::Instant::now() + budget * VALIDATION_BUDGETS;
-        let (handle, last) = self.handle(group, budget);
         // Fully qualified: the validator compares the question with the records' owner names.
         let mut text = q.name.display().to_string();
         if !text.ends_with('.') {
@@ -351,6 +427,58 @@ impl Validator {
             self.stats.count(Verdict::Insecure);
             return Ok(insecure_unfetched());
         }
+        let client = (client_do, client_ad);
+        let handle = self.handle(group, budget);
+        let ask = Ask {
+            group,
+            name: &name,
+            qkey: &qkey,
+            q: &q,
+            budget,
+            deadline,
+            client,
+        };
+        let result = match self.validate(&ask, &handle).await {
+            // REQ: DNS-011, UPS-006 (ADR-201) — a bogus answer is validated once more, through
+            // another member of the group.
+            Ok(first) if first.verdict == Verdict::Bogus => Ok(self.ask_again(&ask, first).await),
+            other => other,
+        };
+        // One count per question, with the verdict it ends with (a retry's included).
+        if let Ok(v) = &result {
+            self.stats.count(v.verdict);
+        }
+        result
+    }
+
+    /// REQ: DNS-011 — one validation of the question through `handle`: the lookup, and what
+    /// corrects a bogus verdict (the unsigned-zone proof, link-by-link validation). The verdict
+    /// isn't counted here; [`ANSWERED`] names the member that answered the question.
+    async fn validate(
+        &self,
+        ask: &Ask<'_>,
+        handle: &DnssecDnsHandle<GroupHandle>,
+    ) -> Result<Validated, ResolveError> {
+        ANSWERED
+            .scope(Cell::new(None), self.validate_once(ask, handle))
+            .await
+    }
+
+    /// [`Self::validate`], inside the scope of its [`ANSWERED`].
+    async fn validate_once(
+        &self,
+        ask: &Ask<'_>,
+        handle: &DnssecDnsHandle<GroupHandle>,
+    ) -> Result<Validated, ResolveError> {
+        let Ask {
+            group,
+            name,
+            qkey,
+            q,
+            budget,
+            deadline,
+            client,
+        } = *ask;
         let mut query = Query::query(name.clone(), RecordType::from(q.qtype));
         query.set_query_class(q.qclass.into());
         let mut opts = DnsRequestOptions::default();
@@ -360,11 +488,14 @@ impl Validator {
         // A cold chain (root, TLD, zone keys) takes several sequential lookups: allow more than
         // one query budget, but leave the rest of the deadline to the proof that rescues a
         // lookup that loops. If the client gives up first, the result still lands in the cache.
-        let result =
-            tokio::time::timeout(budget * LOOKUP_SHARE.0 / LOOKUP_SHARE.1, stream.next()).await;
-        let (upstream_id, attempts) = *last.lock();
+        // A retry (ADR-201) gets what the deadline leaves, at most the same.
+        let lookup = (budget * LOOKUP_SHARE.0 / LOOKUP_SHARE.1).min(left(deadline));
+        let result = tokio::time::timeout(lookup, stream.next()).await;
+        // REQ: OBS-019 (ADR-201) — the member that answered this question, not another
+        // validation's last lookup.
+        let (upstream_id, attempts) = answered();
         let rtype = RecordType::from(q.qtype);
-        let mut response = match result.map(|r| r.map(|r| or_wildcard(r, &name, rtype))) {
+        let mut response = match result.map(|r| r.map(|r| or_wildcard(r, name, rtype))) {
             Ok(Some(Ok(r))) => r,
             // An upstream failure is an upstream failure (stale or SERVFAIL as usual).
             Ok(Some(Err(e))) if is_transport(&e) => return Err(ResolveError::Empty),
@@ -372,45 +503,42 @@ impl Validator {
                 let mut verdict = error_verdict(&e);
                 tracing::debug!(name = %q.name.display().to_string(), ?verdict, "DNSSEC: {e}");
                 if self
-                    .proven_insecure(group, &handle, &qkey, budget, deadline)
+                    .proven_insecure(group, handle, qkey, budget, deadline)
                     .await
                 {
                     verdict = Verdict::Insecure;
-                } else if denied_through_cname(&e, &name, &q)
+                } else if denied_through_cname(&e, name, q)
                     && let Some((verdict, message)) = self
-                        .validate_links(group, &handle, &name, &q, budget, deadline)
+                        .validate_links(group, handle, name, q, budget, deadline)
                         .await
                 {
                     tracing::debug!(name = %qkey, ?verdict, "DNSSEC: validated link by link");
-                    self.stats.count(verdict);
-                    let by = *last.lock();
-                    return finish(message, verdict, &q, &name, (client_do, client_ad), by);
+                    return finish(message, verdict, q, name, client, (upstream_id, attempts));
                 }
-                self.stats.count(verdict);
                 return Ok(Validated {
                     bytes: Vec::new(),
                     verdict,
                     ede: wayline_proto::ede::DNSSEC_BOGUS,
                     upstream_id,
                     attempts,
+                    retried_from: 0,
                 });
             }
             // Validation took too long (hickory can loop): unsigned after all?
             Err(_)
                 if self
-                    .proven_insecure(group, &handle, &qkey, budget, deadline)
+                    .proven_insecure(group, handle, qkey, budget, deadline)
                     .await =>
             {
-                self.stats.count(Verdict::Insecure);
                 return Ok(insecure_unfetched());
             }
             Ok(None) | Err(_) => return Err(ResolveError::Empty),
         };
         // REQ: DNS-011 (ADR-195) — an answer is secure only when it reaches the question.
-        let mut verdict = reached_verdict(verdict(&response), &mut response, &name, &q);
+        let mut verdict = reached_verdict(verdict(&response), &mut response, name, q);
         if verdict == Verdict::Bogus
             && self
-                .all_unsigned(group, &handle, &response, &qkey, budget, deadline)
+                .all_unsigned(group, handle, &response, qkey, budget, deadline)
                 .await
         {
             tracing::debug!(name = %qkey, "DNSSEC: bogus verdict corrected: the zone is unsigned");
@@ -419,29 +547,91 @@ impl Validator {
         let mut message = response.into_message();
         // A chain from a signed zone into an unsigned one the library misjudges (as above).
         if verdict == Verdict::Bogus
-            && follows_cname(&q)
-            && starts_with_cname(&message, &name)
+            && follows_cname(q)
+            && starts_with_cname(&message, name)
             && let Some(found) = self
-                .validate_links(group, &handle, &name, &q, budget, deadline)
+                .validate_links(group, handle, name, q, budget, deadline)
                 .await
         {
             tracing::debug!(name = %qkey, verdict = ?found.0, "DNSSEC: validated link by link");
             (verdict, message) = found;
         }
-        self.stats.count(verdict);
         // REQ: DNS-011 (T9.16) — a secure denial's NSEC ranges, for later questions.
         if self.aggressive && verdict == Verdict::Secure {
             let mut all = self.nsec.lock();
             if all.len() > 64 {
                 all.clear(); // groups of past configurations
             }
-            all.entry(group_key)
+            all.entry(Arc::as_ptr(group) as usize)
                 .or_default()
                 .learn(&message, std::time::Instant::now());
         }
-        let client = (client_do, client_ad);
-        finish(message, verdict, &q, &name, client, (upstream_id, attempts))
+        finish(message, verdict, q, name, client, (upstream_id, attempts))
     }
+
+    /// REQ: DNS-011, UPS-006, OBS-019, NFR-004 (ADR-201) — `first`, a bogus verdict, validated
+    /// once more through another member of the group: when the member that answered its question
+    /// is known, another member's breaker is closed, the deadline leaves [`MIN_RETRY`], the
+    /// question wasn't bogus within the last minute through the members but this one, and one of
+    /// [`MAX_RETRIES`] slots is free. Every lookup of the retry leaves out the member that answered
+    /// `first`'s question ([`Self::retry_handle`]), within the same deadline. Its answer replaces
+    /// `first` only when it is secure or insecure (an indeterminate one, with or without
+    /// an answer, is nothing to serve); otherwise `first` stands. A retry that is bogus too is
+    /// remembered per member left out: that question isn't asked again without that member for a
+    /// minute (a proof or link walk of the retry that found its slots busy counts as bogus too, and
+    /// is remembered the same way: fail-conservative). So validation isn't weakened, a question
+    /// costs at most one validation more, and a name at most one more per member left out a minute.
+    async fn ask_again(&self, ask: &Ask<'_>, first: Validated) -> Validated {
+        let bad = first.upstream_id;
+        if bad == 0 || !ask.group.another_closed(bad) || left(ask.deadline) < MIN_RETRY {
+            return first;
+        }
+        let key = format!(
+            "{} {} {} without {bad}",
+            Arc::as_ptr(ask.group) as usize,
+            ask.q.qtype,
+            ask.qkey
+        );
+        let Some(_slot) = self.retries.enter(&key) else {
+            return first;
+        };
+        let handle = self.retry_handle(ask.group, ask.budget, bad);
+        let again = self.validate(ask, &handle).await;
+        match again {
+            Ok(mut v) if matches!(v.verdict, Verdict::Secure | Verdict::Insecure) => {
+                tracing::debug!(name = %ask.qkey, qtype = ask.q.qtype, from = bad, by = v.upstream_id, verdict = ?v.verdict, "DNSSEC: bogus answer asked again at another member: served");
+                self.stats.retry_served.fetch_add(1, Ordering::Relaxed);
+                v.retried_from = bad;
+                v
+            }
+            Ok(v) if v.verdict == Verdict::Bogus => {
+                tracing::debug!(name = %ask.qkey, qtype = ask.q.qtype, from = bad, by = v.upstream_id, "DNSSEC: bogus answer asked again at another member: bogus there too");
+                self.stats.retry_bogus.fetch_add(1, Ordering::Relaxed);
+                self.retries.failed(&key);
+                first
+            }
+            other => {
+                tracing::debug!(name = %ask.qkey, qtype = ask.q.qtype, from = bad, verdict = ?other.as_ref().ok().map(|v| v.verdict), "DNSSEC: bogus answer asked again at another member: nothing to serve");
+                self.stats.retry_failed.fetch_add(1, Ordering::Relaxed);
+                first
+            }
+        }
+    }
+}
+
+/// REQ: DNS-011 — what one question's validation works with: the group, the question (and its
+/// name, fully qualified, and as a zone key), the query budget, the validation's deadline, and
+/// whether the client set DO and AD.
+#[derive(Clone, Copy)]
+struct Ask<'a> {
+    group: &'a Arc<Group>,
+    name: &'a Name,
+    /// `name` lowercase, without the trailing dot ([`zone_key`]), made once per question.
+    qkey: &'a str,
+    q: &'a Question,
+    budget: Duration,
+    deadline: std::time::Instant,
+    client: (bool, bool),
 }
 
 /// The validated answer to cache and serve, with its verdict. `client`: whether it set DO and
@@ -475,6 +665,7 @@ fn finish(
         ede,
         upstream_id: by.0,
         attempts: by.1,
+        retried_from: 0,
     })
 }
 
@@ -552,6 +743,16 @@ const MAX_LINK_WALKS: usize = 4;
 const UNPROVEN_FOR: Duration = Duration::from_mins(1);
 /// Names remembered as unproven (the map is cleared beyond this).
 const MAX_UNPROVEN: usize = 4096;
+/// REQ: DNS-011, NFR-004 (ADR-201) — bogus answers validated again at once; one that finds no slot
+/// isn't asked again (it stays bogus, and nothing is remembered). A question that was bogus
+/// without a member too isn't asked again without that member for `UNPROVEN_FOR`.
+const MAX_RETRIES: usize = 8;
+/// REQ: DNS-011 (ADR-201) — the least time the validation's deadline must leave for a retry: the
+/// least time for a try of ADR-197.
+const MIN_RETRY: Duration = Duration::from_millis(100);
+/// REQ: DNS-011, NFR-001 (ADR-201, ADR-196) — a retry handle's validation cache holds this share of
+/// a group's: 1,024 record-set proofs, about 1.6 MiB at most per member a retry leaves out.
+const RETRY_CACHE_SHARE: usize = 8;
 
 /// Limits for the unsigned-zone proof: how many run at once, and which names recently failed
 /// to be proven (the failure cost is per name: names that can't be proven aren't cached as
@@ -623,6 +824,30 @@ impl ProofGate {
             .filter_map(|_| self.slots.try_acquire().ok())
             .collect()
     }
+
+    /// The memory of failures as it will be `by` from now (tests): what would have expired by
+    /// then is gone.
+    fn age(&self, by: Duration) {
+        self.unproven
+            .lock()
+            .retain(|_, until| match until.checked_sub(by) {
+                Some(earlier) => {
+                    *until = earlier;
+                    true
+                }
+                None => false,
+            });
+    }
+}
+
+/// REQ: NFR-004 (ADR-201) — `key` in a proof gate's memory of failures, for the lookups of
+/// `handle`: as it is for a group's own handle, and apart for a retry's, whose lookups leave out
+/// the member that gave the bogus answer (what failed through that member says nothing of them).
+fn gate_key<'a>(handle: &DnssecDnsHandle<GroupHandle>, key: &'a str) -> Cow<'a, str> {
+    match handle.inner().without {
+        None => Cow::Borrowed(key),
+        Some(id) => Cow::Owned(format!("{key} without {id}")),
+    }
 }
 
 /// REQ: DNS-011 (ADR-098, ADR-188) — what an unsigned-zone proof came to.
@@ -679,6 +904,7 @@ fn insecure_unfetched() -> Validated {
         ede: 0,
         upstream_id: 0,
         attempts: 0,
+        retried_from: 0,
     }
 }
 
@@ -706,6 +932,7 @@ impl Validator {
             ede: 0,
             upstream_id: 0,
             attempts: 0,
+            retried_from: 0,
         })
     }
 
@@ -779,8 +1006,10 @@ impl Validator {
         budget: Duration,
         deadline: std::time::Instant,
     ) -> Option<(Verdict, Message)> {
-        // One entry per question, its type and name, in this gate's own memory of failures.
-        let key = format!("{} {}", q.qtype, zone_key(name));
+        // One entry per question, its type and name, in this gate's own memory of failures (a
+        // retry's apart, ADR-201).
+        let question = format!("{} {}", q.qtype, zone_key(name));
+        let key = gate_key(handle, &question);
         // No slot, or it failed within the last minute: not proven.
         let _slot = self.links.enter(&key)?;
         match self
@@ -979,7 +1208,9 @@ impl Validator {
         if self.known_insecure(Arc::as_ptr(group) as usize, name) {
             return Unsigned::Proven;
         }
-        let _slot = match self.proofs.try_enter(name) {
+        // REQ: NFR-004 (ADR-201) — a retry's failures are remembered apart.
+        let key = gate_key(handle, name);
+        let _slot = match self.proofs.try_enter(&key) {
             Ok(slot) => slot,
             Err(skipped) => {
                 tracing::debug!(%name, ?skipped, "DNSSEC: unsigned-zone proof skipped: recently failed, or too many running");
@@ -996,7 +1227,7 @@ impl Validator {
         .await
         .unwrap_or(false);
         if !proven {
-            self.proofs.failed(name);
+            self.proofs.failed(&key);
             return Unsigned::NotProven;
         }
         Unsigned::Proven
@@ -1012,10 +1243,11 @@ impl Validator {
         budget: Duration,
         deadline: std::time::Instant,
     ) -> bool {
+        // REQ: UPS-006 (ADR-201) — the SOA questions leave out the member `handle` leaves out.
         let plain = GroupHandle {
             group: Arc::clone(group),
             budget,
-            last: Arc::new(Mutex::new((0, 0))),
+            without: handle.inner().without,
         };
         for zone in zone_candidates(name).into_iter().take(MAX_ZONE_LEVELS) {
             let Ok(apex) = Name::from_ascii(format!("{zone}.")) else {
@@ -1991,6 +2223,7 @@ pub fn unvalidated(a: Answer) -> Validated {
         ede: 0,
         upstream_id: a.upstream_id,
         attempts: a.attempts,
+        retried_from: 0,
     }
 }
 
