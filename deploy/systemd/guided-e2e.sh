@@ -110,6 +110,17 @@ grep -q 'Nothing was installed' "$E/no.out" || fail "no 'Nothing was installed'"
 # REQ: OPS-004 — the installer's language: --lang zh-Hans gives the Simplified Chinese catalog
 # (prompts, summary, and the config's own comments); a zh_CN locale does too when neither --lang
 # nor WAYLINE_LANG says otherwise; a tag with no catalog yet is a placeholder and prints English.
+# The two catalogs must hold the same keys, or a missing translation would silently show English.
+i18n_keys() { # en | zh_hans
+  sed -n '/^# BEGIN i18n/,/^# END i18n/p' deploy/systemd/install.sh \
+    | sed -n "/^msg_$1() {/,/^}/p" \
+    | sed -n 's/^    \([a-z0-9_]*\)).*/\1/p' | sort
+}
+i18n_keys en > "$E/i18n.en"
+i18n_keys zh_hans > "$E/i18n.zh"
+[ -s "$E/i18n.en" ] || fail "the i18n catalog keys couldn't be read (the block or its cases moved)"
+diff -u "$E/i18n.en" "$E/i18n.zh" > "$E/i18n.keys" 2>&1 \
+  || { cat "$E/i18n.keys"; fail "the English and zh-Hans catalogs have different keys"; }
 printf '2\n\n\n\n\n\n\n\n\n\ny\n' | sh deploy/systemd/install.sh --lang zh-Hans --interactive --config-only "$E/zh.toml" > "$E/zh.out" 2>&1 \
   || { cat "$E/zh.out"; fail "zh-Hans: install.sh exited non-zero"; }
 [ -f "$E/zh.toml" ] || { cat "$E/zh.out"; fail "zh-Hans: no config written"; }
@@ -117,13 +128,29 @@ printf '2\n\n\n\n\n\n\n\n\n\ny\n' | sh deploy/systemd/install.sh --lang zh-Hans 
 grep -q '欢迎使用 Wayline' "$E/zh.out" || { cat "$E/zh.out"; fail "zh-Hans: no Chinese welcome"; }
 grep -q '第一个管理员' "$E/zh.out" || { cat "$E/zh.out"; fail "zh-Hans: no Chinese summary"; }
 grep -q '由 install.sh（引导式设置）生成' "$E/zh.toml" || { cat "$E/zh.toml"; fail "zh-Hans: the config comments aren't Chinese"; }
-printf '\n' | env -u WAYLINE_LANG -u LC_ALL LANG=zh_CN.UTF-8 sh deploy/systemd/install.sh --interactive --config-only "$E/locale-zh.toml" > "$E/locale-zh.out" 2>&1 \
+# The tag is case-insensitive (BCP 47), and WAYLINE_LANG alone selects the language too.
+printf '\n' | sh deploy/systemd/install.sh --lang zh-hans --interactive --config-only "$E/lower-zh.toml" > "$E/lower-zh.out" 2>&1 \
+  || { cat "$E/lower-zh.out"; fail "zh-hans: install.sh exited non-zero"; }
+grep -q '欢迎使用 Wayline' "$E/lower-zh.out" || { cat "$E/lower-zh.out"; fail "zh-hans: not Chinese"; }
+printf '\n' | WAYLINE_LANG=zh-Hans sh deploy/systemd/install.sh --interactive --config-only "$E/env-zh.toml" > "$E/env-zh.out" 2>&1 \
+  || { cat "$E/env-zh.out"; fail "WAYLINE_LANG: install.sh exited non-zero"; }
+grep -q '欢迎使用 Wayline' "$E/env-zh.out" || { cat "$E/env-zh.out"; fail "WAYLINE_LANG: not Chinese"; }
+printf '\n' | env -u WAYLINE_LANG -u LC_ALL -u LC_MESSAGES LANG=zh_CN.UTF-8 sh deploy/systemd/install.sh --interactive --config-only "$E/locale-zh.toml" > "$E/locale-zh.out" 2>&1 \
   || { cat "$E/locale-zh.out"; fail "zh_CN locale: install.sh exited non-zero"; }
 grep -q '欢迎使用 Wayline' "$E/locale-zh.out" || { cat "$E/locale-zh.out"; fail "zh_CN locale: not Chinese"; }
-printf '\n' | sh deploy/systemd/install.sh --lang ja --interactive --config-only "$E/placeholder.toml" > "$E/placeholder.out" 2>&1 \
+# A placeholder language falls back to English, and an explicit --lang beats the environment.
+printf '\n' | WAYLINE_LANG=zh-Hans sh deploy/systemd/install.sh --lang ja --interactive --config-only "$E/placeholder.toml" > "$E/placeholder.out" 2>&1 \
   || { cat "$E/placeholder.out"; fail "placeholder language: install.sh exited non-zero"; }
 grep -q 'Welcome to Wayline' "$E/placeholder.out" || { cat "$E/placeholder.out"; fail "placeholder language: not English"; }
 if grep -q '欢迎' "$E/placeholder.out"; then cat "$E/placeholder.out"; fail "placeholder language: showed Chinese"; fi
+# --help follows the language, and an option-like value is refused rather than taken as a tag.
+sh deploy/systemd/install.sh --lang zh-Hans --help > "$E/help-zh.out" 2>&1 \
+  || { cat "$E/help-zh.out"; fail "zh-Hans --help: exited non-zero"; }
+grep -q '用法：sudo sh install.sh' "$E/help-zh.out" || { cat "$E/help-zh.out"; fail "zh-Hans --help: not Chinese"; }
+if sh deploy/systemd/install.sh --lang --help > "$E/lang-bad.out" 2>&1; then
+  cat "$E/lang-bad.out"; fail "--lang took --help as a language tag"
+fi
+grep -q 'unknown language --help' "$E/lang-bad.out" || { cat "$E/lang-bad.out"; fail "--lang --help: not refused as a language"; }
 
 # Without a terminal (piped or automated) nothing is asked: the starter config.
 sh deploy/systemd/install.sh --config-only "$E/piped.toml" < /dev/null > "$E/piped.out" 2>&1
