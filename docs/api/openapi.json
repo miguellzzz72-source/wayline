@@ -37,7 +37,7 @@
           "config"
         ],
         "summary": "Add or change an alert destination (OBS-010, T9.6).",
-        "description": "The body has the same fields as `[[alerts.destination]]` (the name comes from the path):\n`{\"type\": \"ntfy\", \"url\": \"https://ntfy.sh/my-topic\"}`, or for email\n`{\"type\": \"email\", \"url\": \"smtp://smtp.gmail.com:587\", \"from\": \"me@gmail.com\", \"to\":\n[\"me@gmail.com\"], \"username\": \"me@gmail.com\", \"password_file\": \"/run/secrets/smtp\"}`.\nSecrets stay in files on the node (`token_file`, `password_file`): only the path is sent.\nA destination that names either file, before or after the change, is added or changed only\nby an administrator (an admin's sign-in or API token; agent tokens can't); without one, or to\ndelete one, the operator role is enough. The file is an absolute path under `/run/secrets/`,\n`/etc/wayline-secrets/` or the data directory's `secrets/` folder (not\n`/run/secrets/kubernetes.io/`), written without `.` or `..`; links are followed. It needn't\nexist yet.\nA destination the config files define is overridden until this one is deleted.",
+        "description": "The body has the same fields as `[[alerts.destination]]` (the name comes from the path):\n`{\"type\": \"ntfy\", \"url\": \"https://ntfy.sh/my-topic\"}`, or for email\n`{\"type\": \"email\", \"url\": \"smtp://smtp.gmail.com:587\", \"from\": \"me@gmail.com\", \"to\":\n[\"me@gmail.com\"], \"username\": \"me@gmail.com\", \"password_file\": \"/run/secrets/smtp\"}`.\nFor Telegram: `{\"type\": \"telegram\", \"chat_id\": \"-1001234567890\", \"bot_token_file\":\n\"/run/secrets/telegram-bot-token\"}`.\nSecrets stay in files on the node (`token_file`, `password_file`, `bot_token_file`): only the\npath is sent. A destination that names such a file, before or after the change, is added or changed only\nby an administrator (an admin's sign-in or API token; agent tokens can't); without one, or to\ndelete one, the operator role is enough. The file is an absolute path under `/run/secrets/`,\n`/etc/wayline-secrets/` or the data directory's `secrets/` folder (not\n`/run/secrets/kubernetes.io/`), written without `.` or `..`; links are followed. It needn't\nexist yet.\nA destination the config files define is overridden until this one is deleted.",
         "operationId": "put_alert_destination",
         "parameters": [
           {
@@ -99,7 +99,7 @@
             }
           },
           "403": {
-            "description": "The destination names a credential file (`token_file`, `password_file`), before or after the change, and the caller isn't an administrator.",
+            "description": "The destination names a credential file (`token_file`, `password_file`, `bot_token_file`), before or after the change, and the caller isn't an administrator.",
             "content": {
               "application/json": {
                 "schema": {
