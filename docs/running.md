@@ -1970,6 +1970,17 @@ negative_trust_anchors = ["corp.example"]   # internal zones that aren't signed
 - **Speed:** it works on cache misses only, and a validated answer is cached with its AD bit.
   The first lookup in a new zone fetches its keys, and a cold start fetches the root's and
   the TLD's; after that they're cached.
+- **A slow first lookup:** a validated miss waits as any miss does, the query budget plus
+  100 ms (2.1 s by default). If its validation is still running then (a cold start with a
+  slow upstream, or full recursion to distant servers), the client gets SERVFAIL with EDE 22
+  and the text "validation still running" (or, where an expired answer may be served and one
+  is cached, that answer with EDE 3); the validation goes on, within twice the budget, and its
+  answer is cached for the next question. When no upstream answered, the text stays "no
+  upstream answered". The validation's own time, after the question's answer arrived (the
+  keys, the proofs, its own work), is in `wayline_stage_duration_seconds{stage="dnssec"}`,
+  beside the wait for upstreams in `stage="upstream"` (validations that finished within the
+  client's wait; one that asked nothing, for a zone already proven unsigned, isn't counted)
+  (ADR-202).
 - **A bogus answer from one upstream:** in a group with more than one upstream, an answer that
   ends bogus is validated once more through the other members, before it is refused (or, in
   `permissive`, served), within the same deadline, when another member's breaker is closed.
@@ -2017,7 +2028,17 @@ negative_trust_anchors = ["corp.example"]   # internal zones that aren't signed
   way; since hickory-net 0.26.4 the library judges them insecure itself. From v0.3.0 to
   v0.7.0 the proof didn't succeed under NSEC3 Opt-Out parents. Proven zones are remembered
   per upstream group, as long as the proof's records' TTL allows and at most 15 minutes
-  (ADR-098, ADR-184). A name queried while Wayline hasn't cached its parent zone's keys
+  (ADR-098, ADR-184), and names under them aren't validated again until then. A "no such
+  name" or "no such record" answer that the validation library itself judges insecure starts
+  the same proof for its zone, once (the answer's SOA only says where it ends; a top-level
+  domain is never proven, and a signed zone never remembered), so the next names in that
+  zone skip validation instead of each costing a walk of their own (ADR-203). That first
+  denial in a zone waits for the proof (usually an SOA and a DS question, within the
+  validation's deadline); the proof runs one at a time per zone, and only while more than
+  half of the proofs' slots are free, so the proofs above always find some. When the memory
+  of proven zones is full, zones whose proof expired make room first; if every zone in it
+  still holds, the half that expires soonest goes. A name queried
+  while Wayline hasn't cached its parent zone's keys
   yet (right after a start, say) can still fail for up to a minute, and works again after
   that minute; and
   a parent zone whose NSEC3 records use more than 100 iterations can't prove its unsigned
@@ -3110,7 +3131,7 @@ Main metrics:
 |---|---|
 | `wayline_queries_total{proto,status}` | queries by outcome: `cached`, `refreshed` (an expired answer given at once while it's refreshed), `forwarded`, `stale`, `local`, `special`, `blocked`, `refused`, `rate_limited`, `malformed`, `servfail`, `dropped` |
 | `wayline_query_duration_seconds{path}` | latency histogram per path (`cache`, `upstream`, `local`, `synthesized`) |
-| `wayline_stage_duration_seconds{stage}` | time spent waiting for upstreams, per query that waited (`stage="upstream"`) |
+| `wayline_stage_duration_seconds{stage}` | time spent waiting for upstreams, per query that waited (`stage="upstream"`); and, within it, the DNSSEC validation's own time for the query's own miss, after its answer arrived, per validated miss that finished before its answer (`stage="dnssec"`; one still running when its client's wait ends, and one that asked nothing, aren't counted here) |
 | `wayline_responses_total{rcode}`, `wayline_queries_by_qtype_total{qtype}` | answers by RCODE; queries by type |
 | `wayline_cache_*` | hits, misses, stale answers served, prefetches, entries, bytes, evictions |
 | `wayline_upstream_requests_total{upstream,outcome}` | attempts per upstream, `outcome` = `success` or `failure` (timeouts, errors, SERVFAIL/REFUSED) |

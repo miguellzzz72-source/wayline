@@ -30,7 +30,7 @@
 
 use std::borrow::Cow;
 use std::cell::Cell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -133,12 +133,21 @@ pub struct Validated {
 }
 
 tokio::task_local! {
-    /// REQ: OBS-019, DNS-011 (ADR-201) — the member that answered a validation's own question,
-    /// and after how many attempts. Each validation starts it empty; the first answer that comes
-    /// through a [`GroupHandle`] meanwhile fills it, and that is the question's (it is sent before
-    /// the keys and proofs it needs). So a validation names the member that answered it, also while
-    /// other validations go through the same group.
-    static ANSWERED: Cell<Option<(u16, u8)>>;
+    /// REQ: OBS-019, OBS-001, DNS-011 (ADR-201, ADR-202) — the member that answered a validation's
+    /// own question, after how many attempts, and when. Each validation starts it empty; the first
+    /// answer that comes through a [`GroupHandle`] meanwhile fills it, and that is the question's
+    /// (it is sent before the keys and proofs it needs). So a validation names the member that
+    /// answered it, also while other validations go through the same group.
+    static ANSWERED: Cell<Option<Answered>>;
+}
+
+/// REQ: OBS-019, OBS-001 (ADR-201, ADR-202) — what [`ANSWERED`] holds.
+#[derive(Debug, Clone, Copy)]
+struct Answered {
+    upstream_id: u16,
+    attempts: u8,
+    /// When the answer arrived: the validation's own time starts there.
+    at: std::time::Instant,
 }
 
 /// The member that answered the running validation's question, and after how many attempts
@@ -148,7 +157,12 @@ fn answered() -> (u16, u8) {
         .try_with(Cell::get)
         .ok()
         .flatten()
-        .unwrap_or((0, 0))
+        .map_or((0, 0), |a| (a.upstream_id, a.attempts))
+}
+
+/// When the running validation's question was answered ([`ANSWERED`]); `None` when it wasn't.
+fn answered_at() -> Option<std::time::Instant> {
+    ANSWERED.try_with(Cell::get).ok().flatten().map(|a| a.at)
 }
 
 /// Sends a hickory request through one of our upstream groups.
@@ -186,10 +200,16 @@ impl DnsHandle for GroupHandle {
                 .resolve_without(question, budget, without)
                 .await
                 .map_err(upstream_failure)?;
-            // REQ: OBS-019 (ADR-201) — a validation's first answer is its question's.
+            // REQ: OBS-019, OBS-001 (ADR-201, ADR-202) — a validation's first answer is its
+            // question's; the clock is read for it only (once per validation, off the cache-hit
+            // path).
             let _ = ANSWERED.try_with(|slot| {
                 if slot.get().is_none() {
-                    slot.set(Some((a.upstream_id, a.attempts)));
+                    slot.set(Some(Answered {
+                        upstream_id: a.upstream_id,
+                        attempts: a.attempts,
+                        at: std::time::Instant::now(),
+                    }));
                 }
             });
             DnsResponse::from_buffer(a.bytes).map_err(|e| NetError::from(e.to_string()))
@@ -225,6 +245,9 @@ pub struct Validator {
     /// the trailing dot), until when the proof is trusted: the smallest TTL of the records that
     /// proved it, at most `INSECURE_FOR`.
     insecure: Mutex<HashMap<(usize, String), std::time::Instant>>,
+    /// REQ: DNS-011, NFR-004 (ADR-203) — the zones a denial's proof is walking now, by
+    /// upstream group (its address): one walk per zone at once ([`Walking`]).
+    walking: Mutex<HashSet<(usize, String)>>,
     /// REQ: DNS-011, NFR-004 (review 03-05) — bounds on the unsigned-zone proof.
     proofs: ProofGate,
     /// REQ: DNS-011, NFR-004 (ADR-188) — bounds on link-by-link validation, apart from `proofs`
@@ -261,6 +284,7 @@ impl Validator {
             nsec: Mutex::new(HashMap::new()),
             aggressive: true,
             insecure: Mutex::new(HashMap::new()),
+            walking: Mutex::new(HashSet::new()),
             proofs: ProofGate::default(),
             links: ProofGate::with_slots(MAX_LINK_WALKS),
             retries: ProofGate::with_slots(MAX_RETRIES),
@@ -405,6 +429,23 @@ impl Validator {
         client_do: bool,
         client_ad: bool,
     ) -> Result<Validated, ResolveError> {
+        self.resolve_timed(group, q, budget, client_do, client_ad)
+            .await
+            .0
+    }
+
+    /// [`Self::resolve`], and when the question's own answer arrived: the validation's own time
+    /// runs from there to the return (REQ: OBS-001, ADR-202). `None` when the
+    /// validator asked nothing (a zone proven unsigned, an answer from validated NSEC ranges) or
+    /// got no answer. A bogus answer validated again (ADR-201) keeps the time of the first.
+    pub async fn resolve_timed(
+        &self,
+        group: &Arc<Group>,
+        q: Question,
+        budget: Duration,
+        client_do: bool,
+        client_ad: bool,
+    ) -> (Result<Validated, ResolveError>, Option<std::time::Instant>) {
         // REQ: DNS-011, NFR-004 (review 03-05) — the whole validation (the lookup and any proof
         // that the zone is unsigned) ends within two query budgets: it holds one of the
         // pipeline's in-flight permits, and a name that can't be validated must not hold it
@@ -415,17 +456,19 @@ impl Validator {
         if !text.ends_with('.') {
             text.push('.');
         }
-        let name = Name::from_ascii(&text).map_err(|_| ResolveError::Empty)?;
+        let Ok(name) = Name::from_ascii(&text) else {
+            return (Err(ResolveError::Empty), None);
+        };
         let group_key = Arc::as_ptr(group) as usize;
         if let Some(v) = self.nsec_answer(group_key, &name, &q, client_do, client_ad) {
-            return Ok(v);
+            return (Ok(v), None);
         }
         // REQ: DNS-011 (T10.9) — a name in a zone already proven unsigned isn't validated again
         // (hickory can loop on some of them); the pipeline fetches it unvalidated.
         let qkey = zone_key(&name);
         if self.known_insecure(group_key, &qkey) {
             self.stats.count(Verdict::Insecure);
-            return Ok(insecure_unfetched());
+            return (Ok(insecure_unfetched()), None);
         }
         let client = (client_do, client_ad);
         let handle = self.handle(group, budget);
@@ -438,7 +481,8 @@ impl Validator {
             deadline,
             client,
         };
-        let result = match self.validate(&ask, &handle).await {
+        let (first, answered_at) = self.validate(&ask, &handle).await;
+        let result = match first {
             // REQ: DNS-011, UPS-006 (ADR-201) — a bogus answer is validated once more, through
             // another member of the group.
             Ok(first) if first.verdict == Verdict::Bogus => Ok(self.ask_again(&ask, first).await),
@@ -448,19 +492,23 @@ impl Validator {
         if let Ok(v) = &result {
             self.stats.count(v.verdict);
         }
-        result
+        (result, answered_at)
     }
 
     /// REQ: DNS-011 — one validation of the question through `handle`: the lookup, and what
-    /// corrects a bogus verdict (the unsigned-zone proof, link-by-link validation). The verdict
-    /// isn't counted here; [`ANSWERED`] names the member that answered the question.
+    /// corrects a bogus verdict (the unsigned-zone proof, link-by-link validation), with when its
+    /// question was answered (OBS-001, ADR-202). The verdict isn't counted here; [`ANSWERED`]
+    /// names the member that answered the question.
     async fn validate(
         &self,
         ask: &Ask<'_>,
         handle: &DnssecDnsHandle<GroupHandle>,
-    ) -> Result<Validated, ResolveError> {
+    ) -> (Result<Validated, ResolveError>, Option<std::time::Instant>) {
         ANSWERED
-            .scope(Cell::new(None), self.validate_once(ask, handle))
+            .scope(Cell::new(None), async {
+                let result = self.validate_once(ask, handle).await;
+                (result, answered_at())
+            })
             .await
     }
 
@@ -535,7 +583,20 @@ impl Validator {
             Ok(None) | Err(_) => return Err(ResolveError::Empty),
         };
         // REQ: DNS-011 (ADR-195) — an answer is secure only when it reaches the question.
-        let mut verdict = reached_verdict(verdict(&response), &mut response, name, q);
+        let library = verdict(&response);
+        // REQ: DNS-011 (ADR-203) — a denial the validation library judged insecure: the zone it is
+        // in is proven unsigned by our own proof, and remembered, so that the names under it aren't
+        // validated again (each costs the library a walk of its own). The answer's SOA only says
+        // where to start; the proof decides.
+        if library == Verdict::Insecure
+            && let Some(hint) = denial_zone_hint(&response, name)
+        {
+            let proven = self
+                .denial_proof(group, handle, &hint, budget, deadline)
+                .await;
+            tracing::debug!(name = %qkey, zone = %hint, ?proven, "DNSSEC: insecure denial: its zone's proof");
+        }
+        let mut verdict = reached_verdict(library, &mut response, name, q);
         if verdict == Verdict::Bogus
             && self
                 .all_unsigned(group, handle, &response, qkey, budget, deadline)
@@ -596,7 +657,7 @@ impl Validator {
             return first;
         };
         let handle = self.retry_handle(ask.group, ask.budget, bad);
-        let again = self.validate(ask, &handle).await;
+        let (again, _) = self.validate(ask, &handle).await;
         match again {
             Ok(mut v) if matches!(v.verdict, Verdict::Secure | Verdict::Insecure) => {
                 tracing::debug!(name = %ask.qkey, qtype = ask.q.qtype, from = bad, by = v.upstream_id, verdict = ?v.verdict, "DNSSEC: bogus answer asked again at another member: served");
@@ -735,6 +796,10 @@ const LOOKUP_SHARE: (u32, u32) = (3 * VALIDATION_BUDGETS, 4);
 /// Unsigned-zone proofs running at once; a burst of names that can't be validated must not
 /// take every in-flight permit (`spec/02` §8.4). A proof that finds no slot is "not proven".
 const MAX_PROOFS: usize = 8;
+/// REQ: DNS-011, NFR-004 (ADR-203) — the unsigned-zone proof slots a denial's proof
+/// leaves free once it has its own: half of them, for the proofs that rescue an answer. So it
+/// starts only while more than half are free.
+const DENIAL_PROOF_LEAVES: usize = MAX_PROOFS / 2;
 /// REQ: DNS-011, NFR-004 (ADR-188) — link-by-link validations running at once, on slots of their
 /// own: the unsigned-zone proofs their links need take one of `MAX_PROOFS`. One that finds no slot
 /// is "not proven".
@@ -791,11 +856,18 @@ impl ProofGate {
     /// A slot to run a proof for `name`, or `None` when it failed within the last minute or
     /// every slot is busy.
     fn enter(&self, name: &str) -> Option<tokio::sync::SemaphorePermit<'_>> {
-        self.try_enter(name).ok()
+        self.try_enter(name, 0).ok()
     }
 
-    /// [`Self::enter`], saying why there is no slot.
-    fn try_enter(&self, name: &str) -> Result<tokio::sync::SemaphorePermit<'_>, Skipped> {
+    /// [`Self::enter`], saying why there is no slot. `leave`: the slots that must still be free
+    /// once this one is taken; when fewer would be, there is no slot ([`Skipped::Busy`]). Checked
+    /// before taking one, so it never holds one of the last `leave` even for an instant, and again
+    /// after, so that proofs entering at once never leave fewer.
+    fn try_enter(
+        &self,
+        name: &str,
+        leave: usize,
+    ) -> Result<tokio::sync::SemaphorePermit<'_>, Skipped> {
         let now = std::time::Instant::now();
         if self
             .unproven
@@ -805,16 +877,29 @@ impl ProofGate {
         {
             return Err(Skipped::Failed);
         }
-        self.slots.try_acquire().map_err(|_| Skipped::Busy)
+        if self.slots.available_permits() <= leave {
+            return Err(Skipped::Busy);
+        }
+        let slot = self.slots.try_acquire().map_err(|_| Skipped::Busy)?;
+        if self.slots.available_permits() < leave {
+            return Err(Skipped::Busy);
+        }
+        Ok(slot)
     }
 
     /// `name` couldn't be proven unsigned.
     fn failed(&self, name: &str) {
+        let now = std::time::Instant::now();
         let mut m = self.unproven.lock();
         if m.len() >= MAX_UNPROVEN {
-            m.clear();
+            // REQ: NFR-001 (ADR-203) — the failures whose minute is over make room
+            // first; the memory is cleared only when every one still holds.
+            m.retain(|_, until| *until > now);
+            if m.len() >= MAX_UNPROVEN {
+                m.clear();
+            }
         }
-        m.insert(name.to_owned(), std::time::Instant::now() + UNPROVEN_FOR);
+        m.insert(name.to_owned(), now + UNPROVEN_FOR);
     }
 
     /// Takes every free slot but `leave`, until the permits are dropped (tests).
@@ -847,6 +932,31 @@ fn gate_key<'a>(handle: &DnssecDnsHandle<GroupHandle>, key: &'a str) -> Cow<'a, 
     match handle.inner().without {
         None => Cow::Borrowed(key),
         Some(id) => Cow::Owned(format!("{key} without {id}")),
+    }
+}
+
+/// REQ: DNS-011, NFR-004 (ADR-203) — a zone a denial's proof is walking, for an
+/// upstream group (its address): while it is, another denial in that zone doesn't walk it too. It
+/// leaves the set when dropped: the walk ended, or the validation was dropped with it.
+struct Walking<'a> {
+    set: &'a Mutex<HashSet<(usize, String)>>,
+    zone: (usize, String),
+}
+
+impl<'a> Walking<'a> {
+    /// `zone` is walked for `group` from now on; `None` when it already is.
+    fn start(set: &'a Mutex<HashSet<(usize, String)>>, group: usize, zone: &str) -> Option<Self> {
+        let zone = (group, zone.to_owned());
+        if !set.lock().insert(zone.clone()) {
+            return None;
+        }
+        Some(Self { set, zone })
+    }
+}
+
+impl Drop for Walking<'_> {
+    fn drop(&mut self) {
+        self.set.lock().remove(&self.zone);
     }
 }
 
@@ -894,6 +1004,30 @@ fn zone_candidates(name: &str) -> Vec<String> {
     (2..=labels.len())
         .map(|n| labels[labels.len() - n..].join("."))
         .collect()
+}
+
+/// REQ: DNS-011 (ADR-203) — where to start proving a denial's zone unsigned: the owner of the
+/// closest SOA in its authority section that the question's name is at or below, with at least
+/// two labels (the proof's walk starts there, and an unsigned top-level domain is never proven,
+/// ADR-098). An SOA of another zone is no hint. Only a hint: the proof walks the hinted name's
+/// ancestors from the top and trusts only a validated DS denial. `m` must be a denial: NOERROR or
+/// NXDOMAIN with no answer records (a SERVFAIL or REFUSED a group passes on as the last answer it
+/// has is none); otherwise there is no hint.
+fn denial_zone_hint(m: &Message, name: &Name) -> Option<String> {
+    let denial = m.answers.is_empty()
+        && matches!(
+            m.metadata.response_code,
+            ResponseCode::NoError | ResponseCode::NXDomain
+        );
+    if !denial {
+        return None;
+    }
+    m.authorities
+        .iter()
+        .filter(|r| r.record_type() == RecordType::SOA && r.name.zone_of(name))
+        .max_by_key(|r| r.name.num_labels())
+        .map(|r| zone_key(&r.name))
+        .filter(|zone| zone.split('.').count() >= 2)
 }
 
 /// A verdict without bytes: the caller fetches the answer unvalidated.
@@ -1164,7 +1298,18 @@ impl Validator {
     ) {
         let mut zones = self.insecure.lock();
         if zones.len() >= MAX_INSECURE_ZONES {
-            zones.clear();
+            // REQ: NFR-001 (ADR-203) — the zones whose proof expired make room first
+            // (denials fill the memory far more often than rescues did).
+            zones.retain(|_, until| *until > now);
+            if zones.len() >= MAX_INSECURE_ZONES {
+                // REQ: NFR-001 (ADR-203) — every zone still holds: the half that
+                // expires soonest goes (O(n), only then), so the zones proven to hold longest
+                // stay, rescue-proven ones among them.
+                let mut all: Vec<_> = zones.drain().collect();
+                let half = all.len() / 2;
+                all.select_nth_unstable_by_key(half, |(_, until)| *until);
+                zones.extend(all.drain(half..));
+            }
         }
         zones.insert((group, zone), now + ttl.min(INSECURE_FOR));
     }
@@ -1210,7 +1355,63 @@ impl Validator {
         }
         // REQ: NFR-004 (ADR-201) — a retry's failures are remembered apart.
         let key = gate_key(handle, name);
-        let _slot = match self.proofs.try_enter(&key) {
+        self.gated_walk(group, handle, name, (&key, 0), budget, deadline)
+            .await
+    }
+
+    /// REQ: DNS-011, NFR-004 (ADR-203) — the proof a denial the validation library
+    /// judged insecure starts for the zone `hint` names ([`denial_zone_hint`]). It shares the
+    /// unsigned-zone proofs' slots and memory with the proofs that rescue an answer, and is kept
+    /// from crowding them out:
+    /// - it starts only while more than half of the slots are free ([`DENIAL_PROOF_LEAVES`]);
+    /// - a zone already being walked for another denial isn't walked again meanwhile, and the
+    ///   denial that skips remembers nothing ([`Walking`]);
+    /// - a walk that fails, by running out of time say, is remembered for a minute apart from the
+    ///   rescues' failures, so it doesn't keep a rescue of the zone's apex from running.
+    ///
+    /// Its outcome never changes the denial's verdict.
+    async fn denial_proof(
+        &self,
+        group: &Arc<Group>,
+        handle: &DnssecDnsHandle<GroupHandle>,
+        hint: &str,
+        budget: Duration,
+        deadline: std::time::Instant,
+    ) -> Unsigned {
+        let group_key = Arc::as_ptr(group) as usize;
+        let Some(_walking) = Walking::start(&self.walking, group_key, hint) else {
+            tracing::debug!(zone = %hint, "DNSSEC: insecure denial: its zone is being proven already");
+            return Unsigned::Busy;
+        };
+        if self.known_insecure(group_key, hint) {
+            return Unsigned::Proven;
+        }
+        let key = format!("{} after a denial", gate_key(handle, hint));
+        self.gated_walk(
+            group,
+            handle,
+            hint,
+            (&key, DENIAL_PROOF_LEAVES),
+            budget,
+            deadline,
+        )
+        .await
+    }
+
+    /// [`Self::walk_zones`] for `name`, on a slot of the unsigned-zone proofs: `gate` is the key
+    /// its failure is remembered under for a minute, and the slots that must still be free once it
+    /// has its own ([`ProofGate::try_enter`]).
+    async fn gated_walk(
+        &self,
+        group: &Arc<Group>,
+        handle: &DnssecDnsHandle<GroupHandle>,
+        name: &str,
+        gate: (&str, usize),
+        budget: Duration,
+        deadline: std::time::Instant,
+    ) -> Unsigned {
+        let (key, leave) = gate;
+        let _slot = match self.proofs.try_enter(key, leave) {
             Ok(slot) => slot,
             Err(skipped) => {
                 tracing::debug!(%name, ?skipped, "DNSSEC: unsigned-zone proof skipped: recently failed, or too many running");
@@ -1227,7 +1428,7 @@ impl Validator {
         .await
         .unwrap_or(false);
         if !proven {
-            self.proofs.failed(&key);
+            self.proofs.failed(key);
             return Unsigned::NotProven;
         }
         Unsigned::Proven
@@ -2282,6 +2483,65 @@ mod depth_tests {
             .lock()
             .insert("broken.example".into(), std::time::Instant::now());
         assert!(gate.enter("broken.example").is_some());
+    }
+
+    /// REQ: DNS-011, NFR-001 (ADR-203) — when the memory of failures is full, the
+    /// failures whose minute is over make room first; it is cleared only when every one still
+    /// holds.
+    #[test]
+    fn dns_011_expired_failures_make_room_first() {
+        let gate = ProofGate::default();
+        for i in 0..MAX_UNPROVEN / 2 {
+            gate.failed(&format!("old{i}.example"));
+        }
+        // Those failures' minute is over.
+        gate.age(Duration::from_mins(2));
+        for i in 0..MAX_UNPROVEN / 2 {
+            gate.failed(&format!("new{i}.example"));
+        }
+        gate.failed("last.example");
+        assert!(
+            gate.enter("new0.example").is_none(),
+            "a failure that still holds is kept"
+        );
+        assert!(gate.enter("last.example").is_none(), "the new failure");
+        assert_eq!(
+            gate.unproven.lock().len(),
+            MAX_UNPROVEN / 2 + 1,
+            "the failures whose minute was over made room"
+        );
+    }
+
+    /// REQ: DNS-011, NFR-004 (ADR-203) — a proof that must leave half the slots free
+    /// (a denial's) enters only while more than half are: with 5 of 8 free it enters, with 4 it
+    /// doesn't; a proof that needn't leave any (a rescue) enters while one is free.
+    #[test]
+    fn dns_011_a_denial_proof_needs_more_than_half_the_slots_free() {
+        let gate = ProofGate::default();
+        let held = gate.hold(5);
+        assert!(
+            gate.try_enter("five.example", DENIAL_PROOF_LEAVES).is_ok(),
+            "5 free: it enters"
+        );
+        drop(held);
+        let held = gate.hold(4);
+        assert_eq!(
+            gate.try_enter("four.example", DENIAL_PROOF_LEAVES).err(),
+            Some(Skipped::Busy),
+            "4 free: it doesn't"
+        );
+        assert!(
+            gate.try_enter("rescue.example", 0).is_ok(),
+            "a rescue still enters"
+        );
+        drop(held);
+        let held = gate.hold(0);
+        assert_eq!(
+            gate.try_enter("none.example", 0).err(),
+            Some(Skipped::Busy),
+            "none free"
+        );
+        drop(held);
     }
 
     /// REQ: DNS-011 (ADR-098) — base32hex (RFC 4648 §10 vectors, lowercase, unpadded).

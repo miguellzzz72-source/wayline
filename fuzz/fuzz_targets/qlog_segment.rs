@@ -44,6 +44,7 @@ fn events(data: &[u8]) -> (Vec<(QueryEvent, Vec<u8>)>, &[u8]) {
             attempts: chunk[3] % 4,
             t_total_us: u32::from_le_bytes(*chunk.first_chunk::<4>().unwrap()),
             t_upstream_us: u32::from(chunk[7]),
+            t_dnssec_us: 0,
             resp_size: u16::from(chunk[0]) * 3,
             answers: u16::from(chunk[1] % 9),
         };

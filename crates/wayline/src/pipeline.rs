@@ -2244,9 +2244,11 @@ impl Pipeline {
             let mut answer = Arc::clone(&this)
                 .resolve_for_client(req.clone(), key, view, stale_ok, transport, waited)
                 .await
-                .map(|(bytes, status, upstream)| {
+                .map(|(bytes, status, upstream, t_dnssec_us)| {
                     // REQ: OBS-001 (review 04-07) — the upstream that answered.
                     oc.upstream = upstream;
+                    // REQ: OBS-001 (ADR-202) — the time the validation of this miss took.
+                    oc.t_dnssec_us = t_dnssec_us;
                     this.deferred_cname_block(&req, who, transport, bytes, status)
                 });
             // REQ: DNS-016 (T7.21) — no AAAA: made from the name's A records.
@@ -2283,7 +2285,8 @@ impl Pipeline {
 
     /// The deferred stage: resolve upstream (shared via singleflight), then build the client's
     /// response from the answer, from stale data, or as SERVFAIL with an EDE. `since` is when
-    /// the client started waiting.
+    /// the client started waiting. With the response: its status, the upstream that answered,
+    /// and this miss's DNSSEC validation's own time (ADR-202; 0 when none finished here).
     async fn resolve_for_client(
         self: Arc<Self>,
         req: Vec<u8>,
@@ -2292,7 +2295,7 @@ impl Pipeline {
         stale_ok: bool,
         transport: Transport,
         since: Instant,
-    ) -> Option<(Vec<u8>, Status, u16)> {
+    ) -> Option<(Vec<u8>, Status, u16, u32)> {
         let q = parse_query(&req).ok()?;
         // REQ: NFR-002 (T10.2) — the client's response buffer is allocated once the answer is
         // in, sized to it. Allocated here, a 64 KiB buffer per query waiting upstream added up
@@ -2312,13 +2315,13 @@ impl Pipeline {
                     &mut full(),
                     transport,
                 )
-                .map(|(b, s)| (b, s, 0));
+                .map(|(b, s)| (b, s, 0, 0));
         };
         // Run the resolution as its own task so that, if we give up waiting and serve stale,
         // it still completes and refreshes the cache (RFC 8767 §5).
         let deadline = self.wanted_until(since);
         let shared = Arc::clone(&self).resolve_shared(req.clone(), key, view, deadline, permit);
-        let task = tokio::spawn(shared);
+        let (task, stage) = self.spawn_resolution(shared);
         let wait = if stale_ok {
             self.settings.stale_answer_timeout
         } else {
@@ -2335,7 +2338,8 @@ impl Pipeline {
                 _ => None,
             }
         };
-        let fallen = |r: Option<(Vec<u8>, Status)>| r.map(|(b, s)| (b, s, 0));
+        let (validating, t_dnssec) = stage.as_deref().map_or((false, 0), ValidationStage::read);
+        let fallen = |r: Option<(Vec<u8>, Status)>| r.map(|(b, s)| (b, s, 0, t_dnssec));
         match answer {
             // REQ: DNS-011 — validation failed: SERVFAIL with EDE 6 (or why: T9.8), never a
             // stale answer.
@@ -2360,7 +2364,7 @@ impl Pipeline {
                     Some(len) => {
                         let len = self.finish(&q, &mut out, len, transport);
                         out.truncate(len);
-                        Some((out, Status::Forwarded, upstream))
+                        Some((out, Status::Forwarded, upstream, t_dnssec))
                     }
                     None => fallen(self.fallback(
                         &q,
@@ -2393,18 +2397,40 @@ impl Pipeline {
                     } else {
                         s
                     };
-                    (b, s, 0)
+                    (b, s, 0, t_dnssec)
                 }),
             None => fallen(self.fallback(
                 &q,
                 key,
                 stale_ok,
                 ede::NO_REACHABLE_AUTHORITY,
-                "no upstream answered",
+                late_text(validating),
                 &mut full(),
                 transport,
             )),
         }
+    }
+
+    /// REQ: OBS-001, DNS-013 (ADR-202) — a client miss's resolution, `shared`, in a task of its
+    /// own, with the slot the task records its DNSSEC validation in; with validation off (the
+    /// default), no slot (nothing to record, nothing allocated).
+    fn spawn_resolution<F>(
+        &self,
+        shared: F,
+    ) -> (
+        tokio::task::JoinHandle<F::Output>,
+        Option<Arc<ValidationStage>>,
+    )
+    where
+        F: std::future::Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
+        if self.dnssec.load().is_none() {
+            return (tokio::spawn(shared), None);
+        }
+        let stage = Arc::new(ValidationStage::default());
+        let task = tokio::spawn(VALIDATION.scope(Arc::clone(&stage), shared));
+        (task, Some(stage))
     }
 
     /// REQ: DNS-006 (ADR-197) — when a query that starts waiting at `since` stops being
@@ -2548,9 +2574,10 @@ impl Pipeline {
     ) -> Option<(Arc<[u8]>, u16)> {
         use wayline_upstream::dnssec::Verdict;
         let client_do = q.edns.is_some_and(|e| e.dnssec_ok);
-        let result = d
+        ValidationStage::started();
+        let (result, answered_at) = d
             .validator
-            .resolve(
+            .resolve_timed(
                 group,
                 *question,
                 self.settings.budget,
@@ -2558,13 +2585,21 @@ impl Pipeline {
                 q.header.flags.ad(),
             )
             .await;
+        // REQ: OBS-001 (ADR-202) — one clock read ends both times: the upstream
+        // event's, from `started`, and the validation's own, from when its question's answer
+        // arrived (the validator read the clock then); 0 when it asked nothing or got no answer.
+        let ended = Instant::now();
+        let took_us = micros(ended.saturating_duration_since(started));
+        ValidationStage::done(
+            answered_at.map_or(0, |at| micros(ended.saturating_duration_since(at))),
+        );
         let (upstream, attempts) = result
             .as_ref()
             .map_or((0, 0), |v| (v.upstream_id, v.attempts));
         self.telemetry.emit_upstream(&UpstreamEvent {
             ts_us: self.telemetry.ts_us(started),
             upstream,
-            latency_us: micros(started.elapsed()),
+            latency_us: took_us,
             ok: result.is_ok(),
             attempts,
         });
@@ -2692,6 +2727,9 @@ pub(crate) struct Outcome {
     pub(crate) rule: Option<Rule>,
     /// REQ: OBS-001 (review 04-07) — the upstream that answered a forwarded query (0: none).
     pub(crate) upstream: u16,
+    /// REQ: OBS-001 (ADR-202) — this miss's own DNSSEC validation's own time, after its question's
+    /// answer arrived (0: none here).
+    pub(crate) t_dnssec_us: u32,
 }
 
 fn rule_of(a: &wayline_filter::matcher::Attribution, allow: bool) -> Rule {
@@ -2733,6 +2771,72 @@ fn micros(d: Duration) -> u32 {
     u32::try_from(d.as_micros()).unwrap_or(u32::MAX)
 }
 
+/// REQ: DNS-013 (ADR-202) — EDE 22's text when a client's wait ends without an answer: late
+/// because its miss's validation still runs, or because no upstream answered.
+fn late_text(validating: bool) -> &'static str {
+    if validating {
+        "validation still running"
+    } else {
+        "no upstream answered"
+    }
+}
+
+tokio::task_local! {
+    /// REQ: OBS-001, DNS-013 (ADR-202) — the DNSSEC stage of the resolution a client's miss
+    /// spawned ([`Pipeline::resolve_for_client`]): the task records it, and the client reads it
+    /// when its wait ends. Resolutions no client waits on (prefetches) have none.
+    static VALIDATION: Arc<ValidationStage>;
+}
+
+/// REQ: OBS-001, DNS-013 (ADR-202) — whether a resolution's validation is running, and what it
+/// took once done.
+#[derive(Debug, Default)]
+struct ValidationStage {
+    /// [`Self::RUNNING`] while the validator runs, [`Self::DONE`] after (0: not validated).
+    state: std::sync::atomic::AtomicU8,
+    /// The validation's own time, in microseconds (read once done).
+    took_us: std::sync::atomic::AtomicU32,
+}
+
+impl ValidationStage {
+    const RUNNING: u8 = 1;
+    const DONE: u8 = 2;
+
+    /// Whether the validation is still running, and what it took once done (else 0).
+    fn read(&self) -> (bool, u32) {
+        use std::sync::atomic::Ordering;
+        match self.state.load(Ordering::Acquire) {
+            Self::DONE => (false, self.took_us.load(Ordering::Relaxed)),
+            Self::RUNNING => (true, 0),
+            _ => (false, 0),
+        }
+    }
+
+    /// The running resolution's validation starts (outside a client's resolution: nothing).
+    ///
+    /// REQ: DNS-013 (ADR-202) — only from "not validated": a second try (ADR-197)
+    /// follows a first one whose validation ended without an answer, and the slot keeps saying so
+    /// (the client is told "no upstream answered", not "validation still running").
+    fn started() {
+        use std::sync::atomic::Ordering;
+        let _ = VALIDATION.try_with(|s| {
+            let _ =
+                s.state
+                    .compare_exchange(0, Self::RUNNING, Ordering::Relaxed, Ordering::Relaxed);
+        });
+    }
+
+    /// The running resolution's validation ended; its own time was `took_us` (a second try's
+    /// replaces the first's).
+    fn done(took_us: u32) {
+        use std::sync::atomic::Ordering;
+        let _ = VALIDATION.try_with(|s| {
+            s.took_us.store(took_us, Ordering::Relaxed);
+            s.state.store(Self::DONE, Ordering::Release);
+        });
+    }
+}
+
 impl Pipeline {
     /// REQ: OBS-001, OBS-002 — the query's event, into this thread's ring. Wait-free and
     /// allocation-free (after the thread's first event); reads the name from the request.
@@ -2769,6 +2873,7 @@ impl Pipeline {
             attempts: 0,
             t_total_us: micros(start.elapsed()),
             t_upstream_us: micros(t_upstream),
+            t_dnssec_us: oc.t_dnssec_us,
             resp_size: resp.map_or(0, |r| u16::try_from(r.len()).unwrap_or(u16::MAX)),
             answers: u16::from_be_bytes([hdr(6), hdr(7)]),
         };
@@ -2897,6 +3002,7 @@ impl QueryHandler for Handler {
             group: 0,
             rule: None,
             upstream: 0,
+            t_dnssec_us: 0,
         };
         let resp = self.0.handle_sync(req, meta, out, start, &mut oc);
         // REQ: OBS-002 — counters on the hot path: lock-free, allocation-free. Deferred answers
@@ -6059,6 +6165,7 @@ members = [\"u\"]
             upstream: 0,
             attempts: 0,
             t_total_us: 10,
+            t_dnssec_us: 0,
             t_upstream_us: 0,
             resp_size: 60,
             answers: 1,
@@ -6322,6 +6429,10 @@ members = [\"u\"]
 mod flight_tests;
 
 #[cfg(test)]
+#[path = "pipeline_stage_tests.rs"]
+mod stage_tests;
+
+#[cfg(test)]
 mod policy_tests {
     use wayline_cache::CachePolicy;
     use wayline_config::{Cidr, RateLimitConfig};
@@ -6549,6 +6660,7 @@ value = "192.168.5.100"
                 group: 0,
                 rule: None,
                 upstream: 0,
+                t_dnssec_us: 0,
             };
             let req = raw.unwrap_or(&buf[..len]);
             let _ = p.handle_sync(req, &meta, &mut out, Instant::now(), &mut oc);

@@ -552,6 +552,7 @@ fn obs_025_a_pass_over_1024_devices_is_fast() {
                 upstream: 0,
                 attempts: 1,
                 t_total_us: 10,
+                t_dnssec_us: 0,
                 t_upstream_us: 5,
                 resp_size: 60,
                 answers: 1,

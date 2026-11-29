@@ -7197,6 +7197,7 @@ mod top_range_tests {
                 upstream: 0,
                 attempts: 0,
                 t_total_us: 100,
+                t_dnssec_us: 0,
                 t_upstream_us: 0,
                 resp_size: 64,
                 answers: 1,

@@ -926,6 +926,7 @@ mod tests {
             upstream: u16::from(i % 2 == 1),
             attempts: 1,
             t_total_us: u32::try_from(i * 1000).unwrap(),
+            t_dnssec_us: 0,
             t_upstream_us: 0,
             resp_size: 60,
             answers: 1,

@@ -41,6 +41,7 @@ fn query(ts_us: u64, client: [u8; 16], status: Status, total_us: u32) -> QueryEv
         upstream: 0,
         attempts: 0,
         t_total_us: total_us,
+        t_dnssec_us: 0,
         t_upstream_us: 0,
         resp_size: 64,
         answers: 1,
@@ -62,6 +63,8 @@ fn obs_001_query_and_upstream_records_round_trip() {
     });
     ev.rcode = None;
     ev.t_upstream_us = 7;
+    // REQ: OBS-001 (ADR-202) — the validation's time survives the ring too.
+    ev.t_dnssec_us = 5;
     let mut buf = [0u8; MAX_RECORD];
     let name = wire("Ads.Example.COM");
     let len = event::encode_query(&ev, &name, &mut buf);

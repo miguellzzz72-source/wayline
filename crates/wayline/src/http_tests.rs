@@ -370,6 +370,7 @@ fn ops_003_masked_client_ips_reach_metrics_and_api() {
         upstream: 1,
         attempts: 1,
         t_total_us: 100,
+        t_dnssec_us: 0,
         t_upstream_us: 90,
         resp_size: 60,
         answers: 1,
@@ -385,6 +386,45 @@ fn ops_003_masked_client_ips_reach_metrics_and_api() {
     let m = src.masked_clients().unwrap();
     assert_eq!((m.share_percent, m.queries), (100, 141));
     assert_eq!(m.sources, ["127.0.0.1", "127.0.0.2"]);
+}
+
+/// REQ: OBS-001, OBS-005 (ADR-202) — `/metrics` shows both stage series of
+/// `wayline_stage_duration_seconds`: the wait upstream, and within it the DNSSEC validation's own
+/// time, each counted from the query events that carry one.
+#[test]
+fn obs_001_metrics_show_both_stage_series() {
+    use wayline_telemetry::event::{Name, Record};
+    let src = sources();
+    let event = |t_dnssec_us| wayline_telemetry::QueryEvent {
+        ts_us: 1,
+        client_ip: [0; 16],
+        client_ref: 0,
+        group: 0,
+        qtype: 1,
+        qclass: 1,
+        rcode: Some(0),
+        status: Status::Forwarded,
+        proto: Proto::Udp,
+        flags: 0x8180,
+        rule: None,
+        upstream: 1,
+        attempts: 1,
+        t_total_us: 30_000,
+        t_dnssec_us,
+        t_upstream_us: 25_000,
+        resp_size: 60,
+        answers: 1,
+    };
+    {
+        let mut agg = src.pipeline.telemetry.aggregates();
+        agg.record(&Record::Query(event(12_000), Name::default()));
+        agg.record(&Record::Query(event(0), Name::default()));
+    }
+    let text = render(&src);
+    for (stage, count) in [("upstream", 2), ("dnssec", 1)] {
+        let line = format!("wayline_stage_duration_seconds_count{{stage=\"{stage}\"}} {count}");
+        assert!(text.contains(&line), "{line}: {text}");
+    }
 }
 
 /// REQ: OBS-002, OBS-005 — rings of threads that share a name (Tokio's workers) are one
@@ -408,6 +448,7 @@ fn obs_005_ring_series_are_unique_per_thread_name() {
         upstream: 0,
         attempts: 0,
         t_total_us: 10,
+        t_dnssec_us: 0,
         t_upstream_us: 0,
         resp_size: 60,
         answers: 1,
@@ -732,6 +773,7 @@ fn group_query(group: u16, status: Status) -> wayline_telemetry::QueryEvent {
         upstream: 0,
         attempts: 0,
         t_total_us: 100,
+        t_dnssec_us: 0,
         t_upstream_us: 0,
         resp_size: 60,
         answers: 0,

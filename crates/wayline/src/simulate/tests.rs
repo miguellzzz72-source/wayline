@@ -223,6 +223,7 @@ fn event(ts_us: u64, ip: [u8; 4], blocked: bool) -> QueryEvent {
         upstream: 0,
         attempts: 1,
         t_total_us: 100,
+        t_dnssec_us: 0,
         t_upstream_us: 50,
         resp_size: 64,
         answers: 1,
