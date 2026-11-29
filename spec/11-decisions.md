@@ -3912,3 +3912,27 @@ A guard, green before and after: `ops_009_a_reload_that_keeps_the_groups_routes_
 `ups_007_routes_from_a_running_router_match_a_new_build` (in `wayline-upstream`) covers seven pairs of configurations that differ only in `[[group]]`: a group's upstreams changed, a priority swap, a rename, an equal-priority reorder, `upstreams = "default"`, a group added, and a group's upstreams removed. For each, `with_routes_from` gives the same routes as a new router of the second configuration (their `Debug` text). Every upstream and upstream group is the running router's own (`Arc::ptr_eq`), and the name index and `default` are the same.
 
 REQ: UPS-007, OPS-009, UPS-006.
+
+## ADR-205 — Telegram alert destinations: `type = "telegram"` with `chat_id` and `bot_token_file`, sent to the Bot API's fixed address as plain text (Proposed)
+**Context:** OBS-010, GitHub issue #129. Telegram's Bot API takes a message as `POST https://api.telegram.org/bot<token>/sendMessage` with `chat_id` and `text`. The `webhook` kind can't send that: its body is fixed, and the token would have to be in `url`, which is in the configuration, Git, and the Alerts page.
+
+**Decision:**
+- A destination names one chat (`chat_id`) and a file that holds the bot's token (`bot_token_file`). It has no `url`: the address is built from the token when a message is sent, and is always `https://api.telegram.org`. `url` defaults to empty so that it can be left out, and the validation still asks every other kind for one.
+- `chat_id` and `bot_token_file` on another kind, and `token_file` or `url` on this one, are configuration errors rather than ignored.
+- ADR-179 covers `bot_token_file` as it does the other two: an administrator sets it, the API takes it only in a folder meant for secrets, and it is checked again when it's used.
+- What the file holds goes into the path, so it must look like a bot token (`<digits>:<letters, digits, - and _>`) before a request is made. The refusal doesn't repeat it.
+- A failure says why. The HTTP client's errors name the host, never the path. When the Bot API answers with an error, its `description` follows the status, on one line and at most 200 characters.
+- The message is plain text (no `parse_mode`): the title, a line break, the summary. Over 4096 characters it isn't sent, as the issue asks.
+- The support package leaves `chat_id` out.
+
+**Alternatives considered:**
+- *(a) Reuse `token_file`.* One field fewer, and ADR-179 would cover it without a change. The issue asks for `bot_token_file`, whose name says which token it is, so that's what this has; the maintainer may prefer (a).
+- *(b) A list of chats.* One destination per chat gives each its own delivery status and its own place in a rule's `to`.
+- *(c) Markdown or HTML formatting.* Summaries hold names and addresses with the characters Telegram's markup uses; a missed escape makes Telegram refuse the alert.
+- *(d) Cut a long message short.* The issue asks for an error; summaries are far below the limit.
+
+**Consequences:** an older node doesn't know the kind: a replica refuses a shared configuration that has it and keeps the last one, so every node is upgraded first (`docs/running.md`, Telegram). Nothing is on the query path, and there's no new dependency.
+
+**Verification:** `obs_010_destination_formats`, `obs_010_telegram_payload_preserves_text_and_checks_character_limit`, `obs_010_telegram_url_takes_only_a_bot_token`, `obs_010_telegram_error_says_why`; `bot_token_file` in `obs_010_only_an_admin_sets_a_credential_file`, `obs_010_credential_files_must_be_in_a_place_for_secrets` and `obs_010_refused_are_destinations_not_the_nodes_own_outside_the_secrets_folders`; the validation in `wayline-config`'s tests; Playwright `obs_010 alerts page`. No test sends to Telegram itself.
+
+REQ: OBS-010, API-002.

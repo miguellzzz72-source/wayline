@@ -686,6 +686,46 @@ fn sinks(cfg: &Config, r: &mut Report<'_>) {
     }
 }
 
+// REQ: OBS-010 (ADR-205) — a Telegram destination has a chat and a token file and nothing else's;
+// no other kind has them.
+fn telegram(d: &crate::schema::AlertDestination, p: &str, r: &mut Report<'_>) {
+    if d.kind != crate::schema::AlertKind::Telegram {
+        for (field, set) in [
+            ("chat_id", d.chat_id.is_some()),
+            ("bot_token_file", d.bot_token_file.is_some()),
+        ] {
+            if set {
+                r.err(format!("{p}.{field}"), "only for telegram destinations");
+            }
+        }
+        return;
+    }
+    if !d.url.is_empty() {
+        r.err(
+            format!("{p}.url"),
+            "leave it out: telegram always sends to api.telegram.org",
+        );
+    }
+    if d.token_file.is_some() {
+        r.err(format!("{p}.token_file"), "telegram reads bot_token_file");
+    }
+    if d.bot_token_file
+        .as_ref()
+        .is_none_or(|v| v.trim().is_empty())
+    {
+        r.err(
+            format!("{p}.bot_token_file"),
+            "a file holding the bot's token",
+        );
+    }
+    if d.chat_id.as_ref().is_none_or(|v| v.trim().is_empty()) {
+        r.err(
+            format!("{p}.chat_id"),
+            "the chat's ID, or a public channel's @name",
+        );
+    }
+}
+
 // REQ: OBS-010 (T7.12) — alerts: unique names, rules sent to destinations that exist,
 // http(s) URLs, a sane interval and threshold.
 fn alerts(cfg: &Config, r: &mut Report<'_>) {
@@ -700,6 +740,7 @@ fn alerts(cfg: &Config, r: &mut Report<'_>) {
             r.err(format!("{p}.name"), "must be unique and not empty");
         }
         let u = d.url.as_str();
+        telegram(d, &p, r);
         if d.kind == crate::schema::AlertKind::Email {
             // REQ: OBS-010 (T9.4)
             if !(u.starts_with("smtp://")
@@ -729,7 +770,9 @@ fn alerts(cfg: &Config, r: &mut Report<'_>) {
                     "a password is never sent unencrypted: use smtp:// or smtps://",
                 );
             }
-        } else if !(u.starts_with("https://") || u.starts_with("http://")) {
+        } else if d.kind != crate::schema::AlertKind::Telegram
+            && !(u.starts_with("https://") || u.starts_with("http://"))
+        {
             r.err(format!("{p}.url"), "use an http:// or https:// URL");
         }
     }

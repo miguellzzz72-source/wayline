@@ -713,6 +713,48 @@ threshold = 10
 to = ["phone"]
 "#;
     assert!(load(ok).is_ok(), "{:?}", load(ok).err());
+    let telegram = r#"
+[[alerts.destination]]
+name = "ops"
+type = "telegram"
+chat_id = "-12345"
+bot_token_file = "/run/secrets/telegram"
+"#;
+    assert!(load(telegram).is_ok());
+    for (bad, why) in [
+        (telegram.replace("-12345", ""), "destination[0].chat_id"),
+        (
+            telegram.replace("/run/secrets/telegram", ""),
+            "destination[0].bot_token_file",
+        ),
+        (
+            format!("{telegram}url = \"https://example.test\""),
+            "destination[0].url",
+        ),
+        (
+            format!("{telegram}token_file = \"/run/secrets/t\""),
+            "destination[0].token_file",
+        ),
+        (
+            ok.replace("type = \"ntfy\"", "type = \"ntfy\"\nchat_id = \"-1\""),
+            "destination[0].chat_id",
+        ),
+        (
+            ok.replace(
+                "type = \"ntfy\"",
+                "type = \"ntfy\"\nbot_token_file = \"/run/secrets/t\"",
+            ),
+            "destination[0].bot_token_file",
+        ),
+        // `url` may be left out only for telegram.
+        (
+            "[[alerts.destination]]\nname = \"x\"\ntype = \"webhook\"\n".to_owned(),
+            "destination[0].url",
+        ),
+    ] {
+        let e = format!("{:?}", load(&bad).unwrap_err());
+        assert!(e.contains(why), "{bad}: {e}");
+    }
     for (bad, why) in [
         (
             ok.replace("to = [\"phone\"]\n[[", "to = [\"pager\"]\n[["),

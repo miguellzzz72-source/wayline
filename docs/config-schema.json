@@ -561,6 +561,22 @@
       "description": "One place alerts go.",
       "type": "object",
       "properties": {
+        "bot_token_file": {
+          "description": "REQ: OBS-010 (ADR-205) — `telegram`: a file holding the bot's token, so it stays out of the\nconfig and Git.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[^\\u0000-\\u001F\\u007F-\\u009F]*$"
+        },
+        "chat_id": {
+          "description": "`telegram`: the chat's ID (`-1001234567890`), or a public channel's `@name`.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[^\\u0000-\\u001F\\u007F-\\u009F]*$"
+        },
         "from": {
           "description": "REQ: OBS-010 (T9.4) — `email`: the sender address.",
           "type": [
@@ -606,12 +622,13 @@
           "pattern": "^[^\\u0000-\\u001F\\u007F-\\u009F]*$"
         },
         "type": {
-          "description": "`webhook` (JSON POST), `ntfy`, `gotify`, `slack` (Slack-compatible webhooks:\nSlack, Mattermost, Discord's `/slack` endpoint), or `email`.",
+          "description": "`webhook` (JSON POST), `ntfy`, `gotify`, `telegram`, `slack` (Slack-compatible webhooks:\nSlack, Mattermost, Discord's `/slack` endpoint), or `email`.",
           "$ref": "#/$defs/AlertKind"
         },
         "url": {
-          "description": "The webhook URL, the ntfy topic URL (`https://ntfy.sh/my-topic`), the Gotify server,\nor the mail server: `smtp://smtp.gmail.com:587` (STARTTLS), `smtps://host:465` (TLS),\nor `smtp+insecure://127.0.0.1:1025` (no encryption: a local mail catcher only).",
+          "description": "The webhook URL, the ntfy topic URL (`https://ntfy.sh/my-topic`), the Gotify server,\nor the mail server: `smtp://smtp.gmail.com:587` (STARTTLS), `smtps://host:465` (TLS),\nor `smtp+insecure://127.0.0.1:1025` (no encryption: a local mail catcher only).\nLeft out for `telegram`.",
           "type": "string",
+          "default": "",
           "pattern": "^[^\\u0000-\\u001F\\u007F-\\u009F]*$"
         },
         "username": {
@@ -626,8 +643,7 @@
       "additionalProperties": false,
       "required": [
         "name",
-        "type",
-        "url"
+        "type"
       ]
     },
     "AlertKind": {
@@ -639,6 +655,7 @@
             "webhook",
             "ntfy",
             "gotify",
+            "telegram",
             "slack"
           ]
         },

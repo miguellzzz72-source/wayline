@@ -1381,14 +1381,23 @@ impl Default for AlertsConfig {
 pub struct AlertDestination {
     /// Unique name, used in a rule's `to`.
     pub name: SafeString,
-    /// `webhook` (JSON POST), `ntfy`, `gotify`, `slack` (Slack-compatible webhooks:
+    /// `webhook` (JSON POST), `ntfy`, `gotify`, `telegram`, `slack` (Slack-compatible webhooks:
     /// Slack, Mattermost, Discord's `/slack` endpoint), or `email`.
     #[serde(rename = "type")]
     pub kind: AlertKind,
     /// The webhook URL, the ntfy topic URL (`https://ntfy.sh/my-topic`), the Gotify server,
     /// or the mail server: `smtp://smtp.gmail.com:587` (STARTTLS), `smtps://host:465` (TLS),
     /// or `smtp+insecure://127.0.0.1:1025` (no encryption: a local mail catcher only).
+    /// Left out for `telegram`.
+    #[serde(default)]
     pub url: SafeString,
+    /// REQ: OBS-010 (ADR-205) — `telegram`: a file holding the bot's token, so it stays out of the
+    /// config and Git.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bot_token_file: Option<SafeString>,
+    /// `telegram`: the chat's ID (`-1001234567890`), or a public channel's `@name`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chat_id: Option<SafeString>,
     /// A file holding the token (ntfy access token, Gotify application token), so it stays
     /// out of the config and Git.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1418,6 +1427,7 @@ pub enum AlertKind {
     Webhook,
     Ntfy,
     Gotify,
+    Telegram,
     Slack,
     /// REQ: OBS-010 (T9.4)
     Email,
