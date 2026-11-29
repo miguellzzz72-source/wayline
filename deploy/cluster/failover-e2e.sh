@@ -107,6 +107,11 @@ wait_metric() { # port name value seconds
 T=$("$B" cluster token create --ttl 10m --eligible --witness -c "$E/p.toml" 2>/dev/null)
 "$B" run -c "$E/p.toml" > "$E/p.log" 2>&1 & P_PID=$!
 for _ in $(seq 50); do [ "$(q 25401 a.fo.test)" = 10.0.0.1 ] && break; sleep 0.1; done
+# The others join once the primary has published its first version. They take the registry from
+# a version, and a node answers vote requests only from a node its registry lists: when both had
+# joined before the primary's election loop first ran, that loop found three voters, the
+# primary waited for a lease before it published anything, and nobody could grant it one.
+for _ in $(seq 80); do [ "$(metric 29101 wayline_cluster_config_seq)" -ge 1 ] 2>/dev/null && break; sleep 0.25; done
 join() { # retries until the primary's cluster port is up
   for _ in $(seq 40); do "$B" cluster join "$T" "$@" >/dev/null 2>&1 && return 0; sleep 0.25; done
   fail "couldn't join: $*"
