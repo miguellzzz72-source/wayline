@@ -1077,7 +1077,7 @@ ede_text = true             # name the list in the EDE text (set false to hide l
 
 **CNAME inspection:** if an answer leads through a CNAME to a blocked name (`www.microsoft.com` → `…edgekey.net` → `….akamaiedge.net`), the answer is replaced with the client's block answer, with EDE text `CNAME target blocked by list …`. This also applies to answers served from the cache, which is shared by every group, so one group's policy never leaks into another's.
 
-**Pause:** blocking can be paused for everyone or for one group, for a set time, and resumes on its own. Pause and resume through the API or `wayline ctl pause --minutes 10` (`ctl resume`); the metric `wayline_filter_paused_until_seconds{group}` shows active pauses.
+**Pause:** blocking can be paused for everyone or for one group, for a set time, and resumes on its own. Pause and resume through the API or `wayline ctl pause --minutes 10` (`ctl resume`); the metric `wayline_filter_paused_until_seconds{group}` shows active pauses. A pause is kept in each node's memory (in a cluster, every node that serves DNS is asked): a reload keeps it, and a restart ends it on the node that restarted, which blocks again while the others are still paused.
 When rules disagree, the most important one wins:
 
 | Wins | Rule | Example |
@@ -1832,6 +1832,14 @@ upstream_group = "lan"
 ```
 The longest matching suffix wins; routes can also match `match_qtype = ["PTR"]`.
 
+**The health check of a forward.** While no query uses an upstream, the node checks it now and then
+by asking it for the root's NS records (`. NS`); a NOERROR or NXDOMAIN answer passes. A server
+that answers only its own names (many routers, and a zone's authoritative servers) fails that
+check when it answers that question with FORMERR or REFUSED, or not at all. With every member of
+its upstream group failing, the group shows as down and the health level as severe, which also
+holds back a [failover drill](#failover-drills). Make such a server a
+[stub zone](#stub-zones-the-zones-own-servers) instead: its check asks the zone's SOA.
+
 ### Stub zones (the zone's own servers)
 Forwarding asks a server to look the name up for you (recursion desired). A zone's own
 **authoritative** servers won't: they answer only for their zones, refuse everything else,
@@ -2128,12 +2136,20 @@ up or not.
 advertises; if none answers, it attaches to another eligible node, so it still gets the
 cluster's state. While it is attached to a node that isn't the primary, it looks for the
 primary again every 2 to 30 seconds (jittered, backing off) and moves back as soon as it
-answers, with `cluster: the primary answers again` in the log. It never moves to an address
+answers, with `cluster: the primary answers again` in the log (`leaving=` is the link it leaves;
+the primary's addresses are tried next). It never moves to an address
 of a node it knows is not the primary. Only the node's own link counts: the primary also opens
 links to eligible nodes, and one of those doesn't stop the search. Configuration and blocklist
 files always come from the primary (another replica has none to give), over the node's own
-link when that's to the primary, else from the primary's addresses directly. Each time the
+link when that's to the primary, else from the primary's addresses directly. That is the node
+the version itself names (versions are signed), at the addresses the cluster's registry lists
+for it, so it holds right after an election too. Each time the
 link comes up the log says where: `cluster: linked to a peer` with its URL and node ID.
+A node that is elected, or steps down, while its links stay open (after a drill, a maintenance
+handover, or an election without a restart) says so on every link it has, so its peers know at
+once. Only a node that can lead counts as primary: one the registry lists as eligible, not a
+witness. A node on 0.8.x says so only on links that open afterwards; its peers still fetch its
+versions from it.
 Once it has moved back, the two replicas drop each other from their peer lists within about
 18 seconds: a replica keeps a silent peer it has no stream to only if it expects to hear from
 it, the primary (the node that said so when its stream opened, or the one named by the last
@@ -2309,6 +2325,12 @@ what was added in its UI or API. Each node keeps its own `[node]`, `[[listen]]`,
   authority) may take over from it while it runs.
 - **What happens:**
   - the node takes a new *epoch* and continues from the last version it applied;
+  - so the shared sections of its own config file (upstreams, lists, local names, groups…) aren't
+    used, as on a replica: that version has the cluster's. This holds whenever a node that has been
+    a replica is the primary again, also when it is elected later (ADR-051). Make changes through
+    the UI or the API, which apply on top. The node logs it once per version: `this primary
+    carries on from the cluster version it applied as a replica`, naming the sections of its file
+    that aren't used;
   - every node follows it;
   - an old primary that comes back steps down by itself when it sees the newer epoch;
   - for changes made in the UI or the API, the version it continues from counts as its config
@@ -2846,10 +2868,17 @@ replaces the window. `[node] maintenance_default_secs` sets the default length.
 **The primary.** Under automatic failover with another eligible node online, maintenance on the
 primary hands the role over first: the primary stops renewing its lease, another node is elected
 within the lease window (configuration changes pause for about 30 s, as in any failover), and the
-old primary follows for the rest of the window. The form shows this as a checked box
+old primary follows for the rest of the window and after it: it applies every version the new
+primary publishes, changes made after the handover included. The form shows this as a checked box
 ("hand the primary role to another node first"; `handover: false` over the API keeps the role).
 In manual failover, or with no other eligible node online, the primary stays primary and keeps
 publishing; the answer says so. Promote another node first if you're taking it offline.
+
+**Moving the primary back.** The role doesn't return to a node by itself when it is back, and
+**Promote this node…** doesn't move it: under automatic failover a manual promotion is refused.
+To move the primary back, put the current primary in maintenance (with the handover): another
+eligible node that is online and not in maintenance is elected, and with two eligible nodes that
+is the one you want. End the maintenance once it is elected.
 
 **Kubernetes.** One readiness probe serves every Service that selects a pod. A resolver pod in
 maintenance leaves the DNS Service, which is the point. The controller pod in maintenance also

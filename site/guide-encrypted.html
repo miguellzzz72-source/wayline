@@ -309,6 +309,7 @@ upstream_group = "lan"</code></pre>
 <section id="stub">
   <h2>When the server only knows that domain (stub zones)</h2>
   <p>Sending a domain asks the server to look names up for you. A domain's own <b>authoritative</b> servers won't: they answer only for their domain, refuse other questions, and hand sub-domains to other servers instead of answering them. Forwarded to, they look broken (they're benched, and names in a handed-off sub-domain come back empty). Make the domain a <b>stub zone</b> instead, as BIND does: Wayline looks names under it up itself, starting at those servers and following their hand-offs.</p>
+  <p>The same goes for a server, such as a router, that answers only its own names. A forward's health check asks the root's NS records (<code>. NS</code>); answered with FORMERR or REFUSED, or not at all, the check fails, and with every member failing the upstream group shows as down and the health level as severe. A stub zone's check asks the zone's SOA instead.</p>
   <div class="tabs">
     <div role="tablist" aria-label="Ways to add a stub zone">
       <button role="tab" type="button">Web UI</button>
