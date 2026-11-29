@@ -23,9 +23,9 @@
 #                            unless --disable-resolved-stub answers it.)
 #   --interactive            ask even without a terminal, reading answers from stdin
 #   --lang TAG               the language of the questions and messages: en (the default) or
-#                            zh-Hans (Simplified Chinese). Without it, a zh_CN or zh_SG locale
-#                            selects zh-Hans, and any other locale selects English. Other tags
-#                            are placeholders for now and print English.
+#                            zh-Hans (Simplified Chinese, case-insensitive). Without it, a zh_CN
+#                            or zh_SG locale selects zh-Hans, and any other locale selects
+#                            English. Other tags are placeholders for now and print English.
 #   --config-only FILE       ask, write the config to FILE, and stop (no root needed)
 #   --disable-resolved-stub  turn off systemd-resolved's stub listener on 127.0.0.53:53
 #                            (needed when it holds port 53; asked interactively otherwise).
@@ -81,17 +81,19 @@ die() { printf 'error: %s\n' "$*" >&2; exit 1; }
 # trailing newline: msg() adds one, msgf() does not (a prompt continues on the same line).
 # Add a language: write msg_<tag>() beside msg_zh_hans() and name it in msg(). The tag is the
 # web UI's (ADR-189): zh-Hans, not zh_CN.
+ui_lang_key() { printf '%s' "$1" | tr '[:upper:]' '[:lower:]'; }
 ui_lang_tag() { # tag → en, zh-Hans, or the tag itself (a placeholder, English for now)
-  case "$1" in
-    en|en_*|en-*|en.*|C|POSIX) printf '%s\n' en ;;
-    zh|zh_CN*|zh-CN*|zh_SG*|zh-SG*|zh_Hans*|zh-Hans*) printf '%s\n' zh-Hans ;;
+  _ui_tag="$(ui_lang_key "$1")"
+  case "$_ui_tag" in
+    en|en_*|en-*|en.*|c|posix) printf '%s\n' en ;;
+    zh|zh_cn*|zh-cn*|zh_sg*|zh-sg*|zh_hans*|zh-hans*) printf '%s\n' zh-Hans ;;
     *) printf '%s\n' "$1" ;;
   esac
 }
 ui_lang_locale() { # the process locale's language: one this installer has, else English
-  _locale=${LC_ALL:-${LC_MESSAGES:-${LANG:-}}}
-  case "$_locale" in
-    zh|zh_CN*|zh-CN*|zh_SG*|zh-SG*|zh_Hans*|zh-Hans*) printf '%s\n' zh-Hans ;;
+  _ui_locale="$(ui_lang_key "${LC_ALL:-${LC_MESSAGES:-${LANG:-}}}")"
+  case "$_ui_locale" in
+    zh|zh_cn*|zh-cn*|zh_sg*|zh-sg*|zh_hans*|zh-hans*) printf '%s\n' zh-Hans ;;
     *) printf '%s\n' en ;;
   esac
 }
@@ -509,7 +511,7 @@ wayline 系统用户，安装加固的 systemd 单元和初始配置（已有配
                            systemd-resolved stub 监听器的问题仍会询问，除非用
                            --disable-resolved-stub 回答。）
   --interactive            即使没有终端也提问，从标准输入读取回答
-  --lang TAG               问题和消息的语言：en（默认）或 zh-Hans（简体中文）。不指定时，
+  --lang TAG               问题和消息的语言：en（默认）或 zh-Hans（简体中文，不区分大小写）。不指定时，
                            zh_CN 或 zh_SG locale 会选择 zh-Hans，其他 locale 选择英文。
                            其他标签目前只是占位，会显示英文。
   --config-only FILE       提问，把配置写入 FILE 后停止（不需要 root）
@@ -551,7 +553,7 @@ while [ $# -gt 0 ]; do
     --lang)
       shift
       { [ $# -gt 0 ] && [ -n "$1" ]; } || die_msg err_lang_missing
-      case "$1" in *[!abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-]*) die_msg err_lang "$1" ;; esac
+      case "$1" in -*|*[!abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-]*) die_msg err_lang "$1" ;; esac
       UI_LANG="$(ui_lang_tag "$1")" ;;
     --config-only) shift; [ $# -gt 0 ] || die_msg err_config_only_file; CONFIG_ONLY=$1 ;;
     --uninstall) UNINSTALL=yes ;;
