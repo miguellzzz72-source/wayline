@@ -74,19 +74,23 @@
     }).forEach(function (d) { list.appendChild(d); });
   }
   function openHash() {
-    var m = /^#(adr-\d{3})$/.exec(location.hash);
+    // Only the three digits are taken from the address; the id and the target are built from them.
+    var m = /^#adr-(\d{3})$/.exec(location.hash);
     if (!m) return;
-    var d = document.getElementById(m[1]);
+    var id = "adr-" + m[1];
+    var d = document.getElementById(id);
     if (!d) {
       // A record this part page doesn't hold (an older link, from before the pages were split
       // again): the index knows its page.
-      if (!isIndex) location.replace("decisions.html" + m[0]);
+      if (!isIndex) location.replace("decisions.html#" + id);
       return;
     }
-    // An old link to the one-page record: on to the page that holds it now.
+    // An old link to the one-page record: on to the page that holds it now. The link is built
+    // into the page; it is followed only if it is exactly a decision page of this site.
     if (isIndex) {
       var a = d.querySelector("a.adr-head");
-      if (a) location.replace(a.getAttribute("href"));
+      var href = a ? a.getAttribute("href") : null;
+      if (href && /^decisions-\d+\.html#adr-\d{3}$/.test(href)) location.replace(href);
       return;
     }
     if (d.hidden) {
