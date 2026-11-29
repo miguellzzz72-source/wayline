@@ -27,6 +27,14 @@ for line in sys.stdin:
         print(m["executable"])' | tail -n 1)
         [[ -n "$bin" ]] || { echo "bench: no test binary for dnssec_offline" >&2; exit 1; }
     fi
+    # A binary without the timing test (built before it, or another test binary) would run no test
+    # and pass: refuse it.
+    listed=$("$bin" --list --ignored 2>/dev/null || true)
+    if ! grep -q '^dns_011_offline_validated_miss_timing: ' <<<"$listed"; then
+        echo "bench: $bin has no timing rows: it doesn't list dns_011_offline_validated_miss_timing" \
+            "(build one with bench/run.sh dnssec --build-only)" >&2
+        exit 1
+    fi
     if [[ " $* " == *" --build-only "* ]]; then
         echo "$bin"
         exit 0
