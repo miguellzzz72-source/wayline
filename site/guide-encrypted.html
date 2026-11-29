@@ -45,7 +45,7 @@ wayline presets show nextdns --param profile=abc123    # templated presets need 
     <li><code>round_robin</code>: each healthy member in turn.</li>
     <li><code>weighted</code>: in turn, in proportion to each upstream's <code>weight</code>.</li>
     <li><code>fastest</code>: the healthy member with the lowest recent response time, plus another one for 5% of queries so its time stays current.</li>
-    <li><code>parallel</code>: the <code>parallel_fanout</code> healthy members with the lowest response time at once (2 by default; between 2 and the number of members), and the first good answer wins. The rest start like hedges, after about 3× the last started member's usual time, or as soon as an attempt fails. To ask every member at once, set <code>parallel_fanout</code> to the number of members.</li>
+    <li><code>parallel</code>: the <code>parallel_fanout</code> healthy members with the lowest response time at once (2 by default; between 2 and the number of members), and the first good answer wins. The rest start later, like hedges, after about 3× the last started member's usual time (100 ms for a member that hasn't been measured yet, and never more than its attempt timeout), or as soon as an attempt fails. To ask every member at once, set <code>parallel_fanout</code> to the number of members.</li>
   </ul>
   <div class="tabs">
     <div role="tablist" aria-label="Ways to change upstreams">

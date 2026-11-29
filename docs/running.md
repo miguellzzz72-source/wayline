@@ -589,7 +589,7 @@ A group's `strategy` decides which members a query goes to:
 - `round_robin`: each healthy member in turn.
 - `weighted`: in turn, in proportion to each upstream's `weight`.
 - `fastest`: the healthy member with the lowest recent response time, plus another one for 5% of queries so its time stays current.
-- `parallel`: the `parallel_fanout` healthy members with the lowest response time at once (2 by default; between 2 and the number of members), and the first good answer wins. The rest aren't part of the race: each starts like a hedge, after about 3 × the last started member's usual time + 10 ms (at least 20 ms), or as soon as an attempt fails. To ask every member at once, set `parallel_fanout` to the number of members.
+- `parallel`: the `parallel_fanout` healthy members with the lowest response time at once (2 by default; between 2 and the number of members), and the first good answer wins. The rest start later, like hedges: each after about 3 × the last started member's usual time + 10 ms (at least 20 ms; 100 ms for a member that hasn't been measured yet, and never more than its attempt timeout), or as soon as an attempt fails. To ask every member at once, set `parallel_fanout` to the number of members.
 
 With every strategy, a member that is slow to answer is hedged: the next one is asked as well, and the first good answer wins (see [How a query is answered](#how-a-query-is-answered)).
 
