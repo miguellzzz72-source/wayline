@@ -3756,3 +3756,51 @@ Revisit if a profile on real hardware shows syscalls dominating at the owner's t
 - Assistants connect with SSO and the user's consent, and no long-lived token is stored in the assistant.
 - Each request verifies a signature (keys cached with discovery, refreshed on rotation); no per-token cache is kept.
 - Providers that only issue opaque access tokens need a token per agent instead, until introspection is added.
+
+## ADR-200 — A listener that can't bind on a reload stops nothing else, and its protocol keeps every listener the reload would have closed; a replaced listener whose new settings fail keeps or gets back its previous ones (Proposed)
+**Context:** OPS-009 and `spec/08` §5: a reload binds new listeners before it closes removed ones, so a moved address never leaves a gap. `Listeners::apply` returned at the first listener that failed to bind. The entries after it were never tried, and no removal was made. A stream listener (`tcp`, `dot`, `doh`, `doq`, `doh3`) whose settings changed on the same address was closed just before its successor bound, so a successor that failed (a certificate file not there yet, a port another program took) left that address with nothing serving it. The log still said "listeners unchanged where binding failed".
+
+**Decision:** the owner's option (a) of 2026-11-28, read conservatively where "apply the removals" meets "DNS keeps answering" (the owner's decision, AGENTS.md rule 3).
+- **Every entry is tried.** A listener that fails is recorded with its reason (the start-up text, with its hint: OPS-004), and the next entry is tried.
+- **A protocol with a listener that could not be bound in a reload keeps all of its listeners that the reload would have closed.** Each `ListenProto` (`udp`, `tcp`, `dot`, `doh`, `doq`, `doh3`) is its own kind: a client of one can't use another, and `apply` keys them apart (UDP by address, the others by their whole entry). So a failed move keeps its old address answering: a typo in an address (one the machine doesn't have), a port another program holds, an address family the machine can't bind (`0.0.0.0:53` replaced by `[::]:53` without IPv6). This also holds when the protocol has other listeners, as in the documented setup with one address per family or per network (`docs/running.md`: "list every address that should answer"). A protocol with no failure has its removals made.
+- **A running listener that holds the port of an addition that failed on it is kept** (a move between the wildcard address and one address on the same port, or a change of protocol on one port such as `tcp` to `dot`). When the failure is a port in use, a restart applies the change. For any other failure (a typo in the address, a certificate file that can't be read), the change needs fixing first, and the error says so.
+- **Each kept listener is named** in a warning and, unless it holds a port in use, on the error of the failure it is kept for: "... is kept: a Udp listener could not be bound in this reload (fix the cause and reload)", or "... is kept: it holds the port Udp ... needs (fix the cause and reload)".
+- **A replaced listener's new certificate files are read first.** For a stream listener whose settings changed on the same address, the new certificate and key are read and checked (the TLS server configuration the bind builds from them) before the old listener is closed. If they can't be, the error says so and the old listener keeps serving with its previous settings, untouched: no gap and no drain, and a later reload with the same files only reads them again. The other settings of a listener (limits, path, the proxy flags) can't fail at bind.
+- **A replaced listener whose successor fails at the socket is put back.** Two sockets can't share one address (TCP and QUIC listeners don't set `SO_REUSEPORT`), so the old listener stops accepting and lets its open connections finish, and only then are the new settings bound. If they can't bind, the previous settings are bound again at once and kept through the removals. If even that fails, the error says that nothing serves the address. A QUIC listener (`doq`, `doh3`) whose port is still held by the endpoint just closed is bound again after 50 ms, up to 20 times. quinn lets the UDP socket go only once the old endpoint's driver task has ended, and that waits for every connection to drain (three probe timeouts each). That is usually within a second, but a client still connected during the close can hold the port longer. Such a failure gets no hint about another program. A TCP socket is free at once.
+- **One error for all of them:** each failed listener with its reason, in `[[listen]]` order, joined by ` | ` after "N listeners could not bind:". A single failure with nothing kept reads exactly as before. On a reload it is logged with "the other listener changes were applied, except where this line or a line above says a listener was kept". An info line then lists every listener that serves ("DNS listeners after the reload"), also after a reload that changed `[[listen]]` without a failure. At start-up the node still doesn't start, and the error names every listener that failed.
+
+**The gap that remains:** a same-address replacement whose new files can be read. While the old listener's open connections finish, new connections to the address wait in the kernel's queue and are reset when its socket closes. That is up to the idle timeout (10 s by default), or about 30 s for a client that stalls in a PROXY header, a TLS handshake or a write; it is usually milliseconds. Only between the close and the bind (well under a millisecond) are they refused. A drain longer than 1 s is logged at info. A `doq` or `doh3` listener refuses new connections as soon as it stops (for up to 2 s while its connections go idle), and its successor binds once the old endpoint lets the port go (above). A new address, a new protocol, and plain UDP (which has no settings besides its address, so it is never replaced) have no gap. Queries keep being answered on every other listener throughout.
+
+**Alternatives considered:**
+- *Close the old listener when its move fails* (option (a) read literally): a reload could leave a protocol, or the whole node, with nothing serving, while `/readyz` stays ready. Not chosen.
+- *Keep a protocol's removed listeners only when it would otherwise have none* (the first version of this decision): the documented setup with an address per family lost the failed address's old listener, so IPv4 DNS stopped while IPv6 answered. Not chosen.
+- *(b) Close before bind for every move on the same port* (the wildcard address to one address and back): it applies such moves on a reload, with a short gap like a same-address replacement. Not chosen: the gap would come to a change that serves today with none, and the restart that applies it is already documented.
+- *`SO_REUSEPORT` on TCP and QUIC listeners*, so a successor binds before the old one closes: no gap at all, but it lets another process with the same user share the port, and it is a change to `wayline-net` that needs its own review.
+- *For QUIC, await the accept task instead of aborting it, and yield before binding*: it leaves the endpoint's driver task, which holds the socket, to the runtime's timing. The bounded retry doesn't depend on it.
+
+**Consequences:**
+- A reload with one bad listener applies everything else. The log says which listener failed, why, what was kept, and what serves. DNS keeps answering at every address it answered at before a failed move.
+- The cost: when two listeners of one protocol move in one reload and only one move fails, the other's old address is kept too (its port stays held) until a reload where everything binds. Likewise, a listener the operator meant to close (narrowing a wildcard listener to one address, say) keeps serving while its replacement can't bind. The warning names it; removing the failing entry or a restart closes it.
+- A kept or put-back listener keeps its old address or previous settings until a reload whose settings bind. Until then the running configuration (and `sources.config`) lists the wanted listeners, not the bound ones; the info line has the bound ones.
+- A put-back after a socket error means the next reload with the same settings tries again, with the same short gap.
+- Nothing changes on the query path: this is start-up and reload code.
+
+**Verification:**
+- Real sockets on loopback, red before this decision: `ops_009_a_failed_listener_does_not_stop_the_next`, `ops_009_removals_happen_after_a_failed_addition` (of another protocol), `ops_009_the_error_names_every_failed_listener`, `ops_009_a_listener_holding_a_failed_ones_port_keeps_serving`.
+- Red on the first version of this decision:
+  - `ops_009_a_failed_move_keeps_the_last_listener_of_its_kind` (UDP and TCP, both answer);
+  - `ops_009_a_move_that_cannot_bind_keeps_dns_answering` (a typo, a busy port, the other family);
+  - `ops_009_a_replacement_with_missing_files_never_closes_the_old` (a connection opened before two reloads still answers);
+  - `ops_009_a_doq_replacement_on_the_same_address_serves` (DoQ and DoH3; red before the retry, with "Address already in use" for the successor and the put-back).
+- Red on its second version:
+  - `ops_009_a_failed_move_of_one_of_two_keeps_its_old_address`;
+  - `ops_009_a_dual_stack_typo_keeps_the_old_ipv4_address` (one address per family for UDP and TCP; `::1` where the host has it, else a second loopback address);
+  - `ops_009_a_typo_on_the_same_port_keeps_the_old_and_says_fix_it`;
+  - `ops_009_a_moved_dot_listener_with_missing_files_keeps_the_old`.
+- The put-back:
+  - `ops_009_a_failed_successor_is_put_back_by_apply`: a test-only switch makes the successor's bind fail right after the close, as a socket error a test can't time would;
+  - `ops_009_a_failed_replacement_puts_the_old_listener_back` and `ops_009_a_replacement_that_cannot_be_put_back_says_so` drive `bind_previous` from a closed listener.
+- Also `ops_009_bound_lists_what_serves`. The OPS-004 tests keep their text (`ops_004_busy_port_held_by_this_server_has_no_hint` pins the holder of a port in use).
+- Not tested: the two log lines of `reload()` itself, start-up with a failing listener, and a QUIC client still connected during the close.
+
+REQ: OPS-009, OPS-004.
