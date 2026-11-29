@@ -15,8 +15,14 @@ const N_BUCKET: usize = BUCKETS_US.len() + 1;
 const MAX_UPSTREAMS: usize = 256;
 /// (group, list) pairs tracked for `wayline_blocked_total`; beyond this, the rest share one.
 const MAX_BLOCK_PAIRS: usize = 4096;
-/// Rows of [`Exported::groups`]: one per group index, the last shared by every higher index.
-const GROUP_ROWS: usize = 64;
+/// REQ: OBS-005, FLT-005 (ADR-050) — groups with a row of their own in [`Exported::groups`]
+/// (the first 64 by index: every group of a checked configuration, which holds at most 63 plus
+/// `default`); every higher index shares one more row, written as `group="other"` (marked
+/// `shared="true"`).
+pub const NAMED_GROUP_ROWS: usize = 64;
+/// Rows of [`Exported::groups`]: one per group index below [`NAMED_GROUP_ROWS`], then the shared
+/// one.
+const GROUP_ROWS: usize = NAMED_GROUP_ROWS + 1;
 
 /// `wayline_blocked_total{list}` keys that aren't list IDs. `Rule::list` names a filter list
 /// only for list rules: a quick rule carries its 16-bit reference, a schedule its reference,
@@ -116,7 +122,8 @@ pub struct Exported {
     pub blocked: HashMap<(u16, u16), u64>,
     /// Blocks past [`MAX_BLOCK_PAIRS`] distinct pairs.
     pub blocked_other: u64,
-    /// Queries by primary group index and status (ADR-050), groups capped at 64.
+    /// Queries by primary group index and status (ADR-050): a row for each of the first 64
+    /// groups, then one row ([`NAMED_GROUP_ROWS`]) every later group shares.
     pub groups: Vec<[u64; crate::N_STATUS]>,
     /// Queries per client (v4-mapped), when enabled; at most `client_cap` clients.
     pub clients: HashMap<[u8; 16], u64>,
@@ -128,6 +135,7 @@ pub struct Exported {
 
 impl Exported {
     pub(crate) fn add_query(&mut self, e: &QueryEvent) {
+        // REQ: OBS-005 (ADR-050) — the 65th group and later share the last row.
         let g = usize::from(e.group).min(GROUP_ROWS - 1);
         if self.groups.len() <= g {
             self.groups.resize(g + 1, [0; crate::N_STATUS]);
@@ -177,9 +185,14 @@ impl Exported {
     /// group added in front of another (an implicit `default` is always last) would otherwise
     /// show that group's count, and a removed one would hand its count to the next. A name that
     /// is gone takes its counts along (its series end), and a new name starts at zero. A row
-    /// with no name in `old` is dropped; the last row still holds every index past it, under
-    /// the name it was shown with. The same table moves nothing. Reload path only: it
+    /// with no name in `old` is dropped. The same table moves nothing. Reload path only: it
     /// allocates, the query path never calls it.
+    ///
+    /// REQ: OBS-005 (ADR-050) — the shared row (every group past the 64th) is no group's, so it
+    /// never moves to a name: it stays the shared row while the new table has more than 64
+    /// groups, and ends with a table of 64 or fewer. A group the reload moves past the 64th
+    /// adds its count to it (its own series ends), and one that comes back from past it starts
+    /// at zero: no row ever shows another group's total.
     pub fn regroup(&mut self, old: &[&str], new: &[&str]) {
         if old == new {
             return;
@@ -189,9 +202,15 @@ impl Exported {
             index.entry(*name).or_insert(i);
         }
         let to = |g: usize| old.get(g).and_then(|name| index.get(name)).copied();
+        let shared = new.len() > NAMED_GROUP_ROWS;
         let mut groups: Vec<[u64; crate::N_STATUS]> = Vec::new();
         for (g, row) in self.groups.iter().enumerate() {
-            let Some(i) = to(g).map(|i| i.min(GROUP_ROWS - 1)) else {
+            let to_row = if g >= NAMED_GROUP_ROWS {
+                shared.then_some(NAMED_GROUP_ROWS)
+            } else {
+                to(g).map(|i| i.min(NAMED_GROUP_ROWS))
+            };
+            let Some(i) = to_row else {
                 continue;
             };
             if groups.len() <= i {
@@ -376,8 +395,8 @@ mod tests {
 
     /// REQ: OBS-005 (issue #108) — `regroup` moves each row to its name's new index: the same
     /// table moves nothing, a gone name and a row with no name are dropped, a new name starts at
-    /// zero, the blocks past the pair cap stay, and the last row still holds every index past
-    /// it (under the name it is shown with), also when names move past the cap.
+    /// zero, and the blocks past the pair cap stay. Past 64 groups (ADR-050): a name moved past
+    /// the 64th joins the shared row, which stays shared, and ends with a table of 64 or fewer.
     #[test]
     fn obs_005_regroup_moves_rows_by_name() {
         let mut x = Exported::default();
@@ -409,31 +428,124 @@ mod tests {
         add(&mut x, 63, Status::Forwarded, 2);
         add(&mut x, 69, Status::Forwarded, 4);
         add(&mut x, 69, Status::Blocked, 1);
-        assert_eq!(forwarded(&x, 63), 6, "index 69 shares the last row");
+        assert_eq!(forwarded(&x, 63), 2, "the 64th keeps its own row");
+        assert_eq!(forwarded(&x, 64), 4, "index 69 shares the last row");
         let mut front = vec!["x0", "x1"];
         front.extend_from_slice(&many);
         x.regroup(&many, &front);
         assert_eq!(x.groups.len(), GROUP_ROWS);
+        assert_eq!(forwarded(&x, 63), 0, "the 64th is now g61, which had none");
         assert_eq!(
-            forwarded(&x, 63),
+            forwarded(&x, 64),
             7,
-            "g62 moved past the cap: it joins the last row"
+            "g62 and g63 moved past the 64th: they join the shared row"
         );
         assert_eq!(
             x.blocked.get(&(71, 3)),
             Some(&1),
             "block keys aren't capped"
         );
-        // The last row is shown as the 64th name, now g61: it goes with that name.
+        // The shared row is no group's: with two groups there is none, so it ends.
         x.regroup(&front, &["g61", "g69"]);
-        assert_eq!((forwarded(&x, 0), forwarded(&x, 1)), (7, 0));
-        assert_eq!(x.groups.len(), 1);
+        assert_eq!((forwarded(&x, 0), forwarded(&x, 1)), (0, 0));
+        assert_eq!(x.groups.len(), 1, "g61's row, empty");
         assert_eq!(
             x.blocked.get(&(1, 3)),
             Some(&1),
             "g69's block, by its own index"
         );
         assert_eq!(x.blocked.len(), 1);
+    }
+
+    /// REQ: OBS-005, FLT-005 (ADR-050) — at 64 groups or fewer (the most a checked configuration
+    /// holds: 63 plus `default`) every group has its own row and nothing is shared, before and
+    /// after a reload that renumbers them (a guard: the same since the 64-row rule).
+    #[test]
+    fn obs_005_64_groups_or_fewer_share_no_row() {
+        let names: Vec<String> = (0..65).map(|i| format!("g{i}")).collect();
+        let old: Vec<&str> = names[..64].iter().map(String::as_str).collect();
+        let mut x = Exported::default();
+        add(&mut x, 0, Status::Forwarded, 1);
+        add(&mut x, 62, Status::Forwarded, 2);
+        add(&mut x, 63, Status::Forwarded, 3);
+        assert_eq!(x.groups.len(), 64);
+        assert_eq!((forwarded(&x, 62), forwarded(&x, 63)), (2, 3));
+        x.regroup(&old, &old[1..]);
+        assert_eq!(
+            x.groups.len(),
+            63,
+            "g0 is gone, and the others move one place back"
+        );
+        assert_eq!((forwarded(&x, 61), forwarded(&x, 62)), (2, 3));
+        let back: Vec<&str> = names[1..].iter().map(String::as_str).collect();
+        x.regroup(&old[1..], &back);
+        assert_eq!(x.groups.len(), 63, "a new name starts at zero");
+        add(&mut x, 63, Status::Forwarded, 4);
+        assert_eq!(x.groups.len(), 64);
+        assert_eq!((forwarded(&x, 62), forwarded(&x, 63)), (3, 4));
+    }
+
+    /// REQ: OBS-005, FLT-005 (ADR-050) — with more than 64 groups (a table no checked
+    /// configuration makes today: the cap is 63 plus `default`) the 64th group (index 63) keeps
+    /// a row of its own, and every group after it counts in one more row, shared
+    /// (`group="other"` on `/metrics`). Block keys stay by each group's own index.
+    #[test]
+    fn obs_005_the_64th_group_keeps_its_row_past_64_groups() {
+        let mut x = Exported::default();
+        add(&mut x, 62, Status::Forwarded, 1);
+        add(&mut x, 63, Status::Forwarded, 2);
+        add(&mut x, 64, Status::Forwarded, 3);
+        add(&mut x, 69, Status::Forwarded, 4);
+        add(&mut x, 69, Status::Blocked, 1);
+        assert_eq!(x.groups.len(), 65, "64 rows by group, then one shared");
+        assert_eq!(forwarded(&x, 62), 1);
+        assert_eq!(forwarded(&x, 63), 2, "the 64th group's own count");
+        assert_eq!(forwarded(&x, 64), 7, "the 65th and later, together");
+        assert_eq!(x.groups[64][Status::Blocked as usize], 1);
+        assert_eq!(
+            x.blocked.get(&(69, 3)),
+            Some(&1),
+            "block keys aren't capped"
+        );
+    }
+
+    /// REQ: OBS-005 (ADR-050) — `regroup` past 64 groups moves no total to another name: a
+    /// group added in front makes the 63rd the 64th (with its own count) and moves the old
+    /// 64th into the shared row, which stays shared; removed again, the groups go back to rows
+    /// of their own (the one that was past the line starts at zero). A table of 64 groups or
+    /// fewer has no shared row, so the shared row ends with it.
+    #[test]
+    fn obs_005_regroup_keeps_the_shared_row_past_64_groups() {
+        let names: Vec<String> = (0..66).map(|i| format!("g{i}")).collect();
+        let old: Vec<&str> = names.iter().map(String::as_str).collect();
+        let mut x = Exported::default();
+        add(&mut x, 62, Status::Forwarded, 1);
+        add(&mut x, 63, Status::Forwarded, 2);
+        add(&mut x, 64, Status::Forwarded, 3);
+        add(&mut x, 65, Status::Forwarded, 4);
+        let mut front = vec!["new"];
+        front.extend_from_slice(&old);
+        x.regroup(&old, &front);
+        assert_eq!(
+            forwarded(&x, 63),
+            1,
+            "g62, now the 64th, with its own count"
+        );
+        assert_eq!(
+            forwarded(&x, 64),
+            9,
+            "g63 moved past the 64th: it joins the shared row, which keeps its own"
+        );
+        assert_eq!(x.groups.len(), 65);
+
+        x.regroup(&front, &old);
+        assert_eq!(forwarded(&x, 62), 1, "g62 goes back with its count");
+        assert_eq!(forwarded(&x, 63), 0, "g63's count stays in the shared row");
+        assert_eq!(forwarded(&x, 64), 9);
+
+        x.regroup(&old, &["g62", "g63"]);
+        assert_eq!(x.groups.len(), 2, "64 groups or fewer: no shared row");
+        assert_eq!((forwarded(&x, 0), forwarded(&x, 1)), (1, 0));
     }
 
     /// `n` exchanges with upstream ID `id`.
