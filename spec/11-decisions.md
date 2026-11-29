@@ -2326,7 +2326,7 @@ A plain listener behind a proxy would see only loopback, so a request without a 
 - peer-credential checks on the Unix socket;
 - detecting a proxy that passes a client's `X-Forwarded-For` through unchanged;
 - device analytics keyed by client ID (its own issue);
-- a fuzz target for the PROXY header parser (`proxy_header`).
+- a fuzz target for the PROXY header parser (`proxy_header`). *2026-11-28:* done in `fuzz/fuzz_targets/proxy_header.rs`, nightly with a seed in Caddy's shape.
 
 **Consequences:**
 - A proxy on other machines gives each client its own address while the hop stays encrypted. A layer-4 balancer can be the only peer a listener accepts. With part B, a proxy on the same host needs no second TLS hop.

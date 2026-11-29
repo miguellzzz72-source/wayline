@@ -270,4 +270,63 @@ mod tests {
         );
         assert!(after.load(b"nope", now, 42, hash).is_err());
     }
+
+    /// REQ: NFR-004, DNS-009 — the `cache_dump` fuzz target's seed
+    /// (`fuzz/seeds/cache_dump/one-entry`) is a real dump: what `Cache::dump` writes for one fresh
+    /// answer, with its dump time set past any clock, so no time since it was written ages the
+    /// entry and the fuzzer reaches the entry's restore. Loaded under the fingerprint in its own
+    /// bytes 4..12, as the target loads every input, it gives that answer back. A missing or stale
+    /// seed fails with the bytes to write there.
+    #[test]
+    fn nfr_004_the_cache_dump_seed_is_a_real_dump() {
+        use std::fmt::Write as _;
+        let now = Instant::now();
+        let policy = || CachePolicy {
+            serve_stale: false,
+            ..CachePolicy::default()
+        };
+        let before = Cache::new(policy());
+        let req = query("seed.example");
+        let q = parse_query(&req).unwrap();
+        let key = CacheKey::new(&q, q.qname.hash64(11), 0);
+        before.insert(&key, &q, &answer(&req, 3600), now).unwrap();
+        let mut want = Vec::new();
+        assert_eq!(
+            before.dump(now, 0x0123_4567_89ab_cdef, &mut want).unwrap(),
+            1
+        );
+        want[12..20].copy_from_slice(&u64::MAX.to_le_bytes());
+
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fuzz/seeds/cache_dump/one-entry");
+        let seed = std::fs::read(&path).unwrap_or_default();
+        let hex = want.iter().fold(String::new(), |mut s, b| {
+            let _ = write!(s, "{b:02x}");
+            s
+        });
+        assert!(
+            seed == want,
+            "{} is missing or stale: write these bytes there (hex): {hex}",
+            path.display()
+        );
+
+        let fingerprint = u64::from_le_bytes(seed[4..12].try_into().unwrap());
+        let hash = |wire: &[u8]| {
+            let mut n = NameBuf::default();
+            wayline_proto::read_name_uncompressed(wire, 0, &mut n).ok()?;
+            Some(n.hash64(99))
+        };
+        let after = Cache::new(policy());
+        assert_eq!(after.load(&seed, now, fingerprint, hash).unwrap(), 1);
+        let key = CacheKey::new(&q, q.qname.hash64(99), 0);
+        let mut out = vec![0u8; 512];
+        let client = Client::from_query(&q, None);
+        assert!(
+            matches!(
+                after.get(&key, &q.qname, &client, now, &mut out),
+                crate::Lookup::Hit { .. }
+            ),
+            "the seed's answer is served after loading it"
+        );
+    }
 }
