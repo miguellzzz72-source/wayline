@@ -1850,6 +1850,10 @@ stops, and reloads it when it starts. Upgrades and restarts then start with a wa
 instead of a cold one.
 - Only answers that can still be served come back (fresh, or within the serve-stale
   window), and the time spent down counts against them.
+- They come back under the `[cache]` settings in force now: a `max_ttl` lowered before the
+  restart bounds them, and their TTLs, as it bounds a new answer. A lowered `min_ttl` doesn't
+  shorten them: the dump keeps their TTLs as they were stored, so they keep the rest of their
+  life.
 - A dump taken under different upstreams or routes isn't loaded, so an answer never reaches
   a client through the wrong upstream group.
 - The file is owner-only, since it shows what was looked up. It's removed once loaded, so a
