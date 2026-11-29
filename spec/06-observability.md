@@ -101,6 +101,9 @@ A custom, append-only columnar segment format optimized for "filter by time, cli
 | `wayline_cluster_snapshot_lag`, `wayline_cluster_peer_up`, `wayline_cluster_role` | gauge | `node, peer` |
 | `wayline_federated_refused_total` (CLU-004, ADR-174) | counter | `reason` (`waits`, `spent`, `ceiling`, `bytes`) |
 | `wayline_ratelimited_total`, `wayline_dnssec_validation_total{result}` | counter | |
+| `wayline_proxy_protocol_rejected_total` (DNS-020) | counter | |
+| `wayline_proxy_protocol_no_address_total` (DNS-020, ADR-039) | counter | `kind` (`local`, `unspec`, `unix`) |
+| `wayline_doh_forwarded_refused_total` (DNS-003, ADR-194) | counter | `reason` (`unlisted_peer`, `no_client_address`) |
 
 ### Others
 - **OTLP (P1):** the same metric set via OTLP/HTTP; optional QueryEvent export as OTel logs.

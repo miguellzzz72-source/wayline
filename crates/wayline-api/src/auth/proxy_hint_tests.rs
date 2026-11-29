@@ -493,6 +493,77 @@ fn api_004_xff_bytes_left_of_the_deciding_entry_never_matter() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// REQ: API-004 (ADR-034) — a walk that stops at an entry that isn't a bare address says so in the
+/// log, at most once in ten minutes (as the hint about a same-host proxy), at info: it names the
+/// listed proxy that wrote the entry (the hop to its right, or the peer for the rightmost entry)
+/// and says to make that proxy write bare addresses. Never the entry, nor anything left of it. The
+/// client is the peer, as before, and a header of bare addresses says nothing.
+#[test]
+fn api_004_a_walk_stopped_at_a_non_address_entry_logs_one_hint_in_ten_minutes() {
+    let ext = from("10.0.0.1");
+    // Other tests reach this log site in parallel, from threads without a subscriber. Reach it
+    // once here first (another `Auth`, so its ten minutes are its own): every `said` below then
+    // starts a new subscriber, which re-reads the interest of every site already registered.
+    let _ = said(|| remote(&auth(&[("10.0.0.1", 32)]), &ext, &forwarded(&[&b"x"[..]])));
+    let a = auth(&[("10.0.0.1", 32), ("10.0.0.2", 32)]);
+    // 10.0.0.2 appended the entry to its left, the one with a port.
+    let h = forwarded(&[&b"192.168.1.5, 203.0.113.9:4711, 10.0.0.2"[..]]);
+    let (answers, lines) = said(|| (0..50).map(|_| remote(&a, &ext, &h)).collect::<Vec<_>>());
+    assert!(
+        answers.iter().all(|x| *x == ip("10.0.0.1")),
+        "the client is the peer: {answers:?}"
+    );
+    assert_eq!(lines.len(), 1, "one line for fifty requests: {lines:?}");
+    let (level, text) = &lines[0];
+    assert_eq!(*level, tracing::Level::INFO);
+    for want in [
+        "the listed proxy 10.0.0.2",
+        "isn't a bare IP address",
+        "taken as coming from 10.0.0.1",
+        "make that proxy write bare addresses",
+        "or isn't text",
+        "at most once in ten minutes",
+    ] {
+        assert!(text.contains(want), "no `{want}` in: {text}");
+    }
+    for never in ["203.0.113.9", "4711", "192.168.1.5"] {
+        assert!(!text.contains(never), "`{never}` is in: {text}");
+    }
+    assert!(
+        text.chars().all(|c| !c.is_control()),
+        "one clean line: {text:?}"
+    );
+
+    // A millisecond short of ten minutes: quiet. Ten minutes after the line: once more.
+    a.proxy_hint.advance(Duration::from_millis(599_999));
+    let (_, lines) = said(|| remote(&a, &ext, &h));
+    assert!(lines.is_empty(), "{lines:?}");
+    a.proxy_hint.advance(Duration::from_millis(1));
+    let ((), lines) = said(|| {
+        for _ in 0..5 {
+            remote(&a, &ext, &h);
+        }
+    });
+    assert_eq!(lines.len(), 1, "{lines:?}");
+
+    // The rightmost entry was written by the peer: the line names it.
+    let b = auth(&[("10.0.0.1", 32)]);
+    let (got, lines) = said(|| remote(&b, &ext, &forwarded(&[&b"[2001:db8::1]:443"[..]])));
+    assert_eq!(got, ip("10.0.0.1"));
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(
+        lines[0].1.contains("the listed proxy 10.0.0.1"),
+        "{lines:?}"
+    );
+    assert!(!lines[0].1.contains("2001:db8::1"), "{lines:?}");
+
+    // Bare addresses: the client is read, and nothing is said.
+    let c = auth(&[("10.0.0.1", 32)]);
+    let (got, lines) = said(|| remote(&c, &ext, &forwarded(&[&b"192.168.1.5"[..]])));
+    assert_eq!(got, ip("192.168.1.5"));
+    assert!(lines.is_empty(), "{lines:?}");
+}
+
 /// The walk as it was before ADR-034's amendment of 2026-11-27: the oracle for
 /// `api_004_xff_walk_matches_the_old_walk_for_bare_entries`.
 fn old_remote(a: &Auth, peer: IpAddr, headers: &HeaderMap) -> IpAddr {
