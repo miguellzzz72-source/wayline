@@ -2079,7 +2079,8 @@ pub struct SpecialConfig {
     /// `localhost` and `*.localhost` → `127.0.0.1` / `::1` (RFC 6761 §6.3).
     pub localhost: bool,
     /// Reverse lookups for private addresses → NXDOMAIN instead of asking public upstreams,
-    /// unless a local record or route covers them (Pi-hole "bogus-priv").
+    /// unless a local record or an explicit `[[route]]` covers them; a group's own `upstreams`
+    /// don't (Pi-hole "bogus-priv"; ADR-014, ADR-199).
     pub private_ptr_nxdomain: bool,
     /// CHAOS-class `version.bind`, `id.server`, ... → REFUSED.
     pub refuse_chaos: bool,

@@ -937,7 +937,10 @@ impl Decider {
         }
         let names = self.policy.clients.group_names(ident);
         let selection = self.router.select(&Question::from_query(q), names);
-        if special == Some(Special::PrivatePtr) && !selection.as_ref().is_some_and(|s| s.routed) {
+        // REQ: DNS-019 (ADR-014, ADR-199) — forwarded only by an explicit `[[route]]`.
+        if special == Some(Special::PrivatePtr)
+            && crate::pipeline::private_ptr_answered_here(selection.as_ref())
+        {
             return Verdict::Answered(Arc::from("private reverse lookup: NXDOMAIN"));
         }
         // REQ: DNS-019, UPS-007 (ADR-187) — forwarded only by a route for it or a name below it.

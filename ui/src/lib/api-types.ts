@@ -4942,8 +4942,19 @@ export interface components {
         ExplainRoute: {
             /** @description Upstream group. */
             group: string;
-            /** @description An explicit route matched (not just the default group). */
+            /**
+             * @description A route chose the upstream group (an explicit `[[route]]`, or the client group's own
+             *     upstream servers: `source` says which), not just the default group.
+             */
             routed: boolean;
+            /**
+             * @description REQ: FLT-013, API-011, DNS-019 (ADR-199) — what chose the upstream group: `route` (an
+             *     explicit `[[route]]`), `group_upstreams` (the client group's own upstream servers,
+             *     `[[group]] upstreams`), or `default`. A reverse lookup of a private address is forwarded
+             *     only by a `route`.
+             * @example group_upstreams
+             */
+            source: string;
         };
         ExplainRule: {
             /** @description The client's groups use this list. */

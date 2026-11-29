@@ -104,6 +104,7 @@
         <li><code>default</code>.</li>
       </ol>
       <p class="muted">Answers are cached per upstream group, so an answer from the family resolver is never served to a group that uses another. Cached answers cost nothing extra: the choice is made only when a question goes upstream.</p>
+      <p class="muted">Reverse lookups of private addresses stay on your network: a group's upstream servers don't get them, only a route does (<a href="faq.html#q-ptr">reverse lookups</a>).</p>
     </div>
 <pre><code>[[group]]
 name = "Kids"
