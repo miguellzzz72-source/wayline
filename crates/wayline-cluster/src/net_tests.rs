@@ -2801,3 +2801,564 @@ async fn clu_001_replicas_that_streamed_both_ways_forget_each_other() {
     assert_eq!(primary.members().len(), 2);
     stop_tx.send(true).unwrap();
 }
+
+// ---- ADR-205: a node announces its role on the streams it has; a follower fetches from the
+// primary its verified version names; only a node that can lead counts as primary ----
+
+/// A Hello from `node` to `c`: the URL it advertises, whether it says it's primary and eligible,
+/// and its epoch.
+fn hello_from(
+    c: &Cluster,
+    node: &str,
+    url: &str,
+    primary: bool,
+    epoch: u64,
+    eligible: bool,
+) -> Frame {
+    Frame {
+        body: Some(Body::Hello(Hello {
+            protocol: PROTOCOL,
+            cluster_id: c.identity.meta.cluster_id.clone(),
+            node_id: node.to_owned(),
+            version: "0.1.0".into(),
+            site: "k8s".into(),
+            eligible,
+            advertise: vec![url.to_owned()],
+            epoch,
+            applied_seq: 0,
+            primary,
+            config_source: String::new(),
+            source_commit: String::new(),
+        })),
+    }
+}
+
+/// `node`'s Hello on a stream of its own: what `meet` does, with a URL and an epoch.
+fn claims(c: &Arc<Cluster>, node: &str, url: &str, primary: bool) {
+    let mut peer = Some(node.to_owned());
+    c.on_frame(
+        &mut peer,
+        hello_from(c, node, url, primary, 1, true),
+        "inbound",
+        &EchoSlot::default(),
+    )
+    .unwrap();
+}
+
+/// Joins a node to `primary`'s cluster in `dir`, with what `grants` lets it be, at `advertise`.
+fn join_to(
+    primary: &Identity,
+    dir: &std::path::Path,
+    site: &str,
+    grants: crate::node::TokenGrants,
+    advertise: Vec<String>,
+) -> Identity {
+    let token = primary.create_token_for(600, None, grants).unwrap();
+    let key = pki::new_node_key().unwrap();
+    let req = JoinRequest {
+        witness: grants.witness,
+        ephemeral: false,
+        secret: token.secret,
+        csr_pem: key.csr_pem.clone(),
+        advertise: advertise.clone(),
+        site: site.into(),
+        eligible: grants.eligible,
+        version: "0.1.0".into(),
+    };
+    let resp = primary.accept_join(&req, None).unwrap();
+    Identity::save_joined(dir, &key.key_pem, &resp, site, grants.eligible, advertise).unwrap()
+}
+
+const ELIGIBLE: crate::node::TokenGrants = crate::node::TokenGrants {
+    eligible: true,
+    witness: false,
+};
+
+/// The frames a stream's writer sends, read as the other end of the stream reads them.
+struct Frames {
+    body: Channel<Bytes>,
+    buf: Vec<u8>,
+    ready: VecDeque<Frame>,
+}
+
+impl Frames {
+    fn new(body: Channel<Bytes>) -> Self {
+        Self {
+            body,
+            buf: Vec::new(),
+            ready: VecDeque::new(),
+        }
+    }
+
+    /// The next Hello within `bound` (other frames are passed over), or `None` if none came.
+    async fn next_hello(&mut self, bound: Duration) -> Option<Hello> {
+        let (body, buf, ready) = (&mut self.body, &mut self.buf, &mut self.ready);
+        tokio::time::timeout(bound, async move {
+            loop {
+                while let Some(f) = ready.pop_front() {
+                    if let Some(Body::Hello(h)) = f.body {
+                        return Some(h);
+                    }
+                }
+                let frame = body.frame().await?.ok()?;
+                if let Ok(data) = frame.into_data() {
+                    buf.extend_from_slice(&data);
+                    ready.extend(wire::decode_all(buf).unwrap());
+                }
+            }
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+}
+
+// REQ: CLU-001 (ADR-205) — a stream stays open through an election, and a peer learns who is
+// primary from Hellos only, so a node sends its Hello again on every open stream when its role
+// or its epoch changes. A Hello used to be sent once, when the stream opened: a node elected on
+// an open stream still read as a replica at the other end (GitHub issue #121).
+#[tokio::test(flavor = "multi_thread")]
+async fn clu_001_a_role_change_resends_hello_on_open_streams() {
+    let dir = tempfile::tempdir().unwrap();
+    let id = Identity::init(
+        dir.path(),
+        "home",
+        vec!["https://127.0.0.1:1".into()],
+        "k8s",
+    )
+    .unwrap();
+    let c = Cluster::new(id, "0.1.0");
+    let (tx, body) = Channel::<Bytes>::new(16);
+    let writer = tokio::spawn(write_frames(
+        Arc::clone(&c),
+        tx,
+        EchoSlot::default(),
+        Some("peer-b".into()),
+    ));
+    let mut frames = Frames::new(body);
+    let first = frames
+        .next_hello(Duration::from_secs(5))
+        .await
+        .expect("the Hello a stream opens with");
+    assert!(first.primary && first.epoch == 1, "{first:?}");
+    // A newer epoch fences this node: the open stream hears it now, not when it opens again.
+    c.set_role(Role::Replica, 2).unwrap();
+    let fenced = frames
+        .next_hello(Duration::from_secs(3))
+        .await
+        .expect("a Hello again on the open stream after the role changed (only heartbeats came)");
+    assert!(!fenced.primary && fenced.epoch == 2, "{fenced:?}");
+    // Elected in the next epoch: again.
+    c.set_role(Role::Primary, 3).unwrap();
+    let elected = frames
+        .next_hello(Duration::from_secs(3))
+        .await
+        .expect("a Hello again on the open stream after the election");
+    assert!(elected.primary && elected.epoch == 3, "{elected:?}");
+    writer.abort();
+}
+
+// REQ: CLU-001 (ADR-205) — a second Hello on the same stream is what the peer is now: its role,
+// epoch, URLs and eligibility are updated, while the stream keeps the time it came up and the
+// figures its heartbeats gave, and the timeline gets no second `connected`. A Hello on another
+// stream is still a connection of its own.
+#[test]
+fn clu_001_a_repeated_hello_is_a_refresh_not_a_new_connection() {
+    let (c, _dir) = lone_replica(true);
+    let b = "node-b";
+    let mut nodes = c.identity.registry();
+    nodes.push(record(b, true, false));
+    c.identity.save_registry(&nodes).unwrap();
+    let (old_url, new_url) = ("https://10.0.0.2:8443", "https://10.0.0.3:8443");
+    let connections = |c: &Arc<Cluster>| {
+        c.events()
+            .iter()
+            .filter(|e| e.kind == "connected" && e.node == b)
+            .count()
+    };
+    let stream = EchoSlot::default();
+    let mut peer = Some(b.to_owned());
+    c.on_frame(
+        &mut peer,
+        hello_from(&c, b, old_url, false, 4, false),
+        "outbound",
+        &stream,
+    )
+    .unwrap();
+    let heartbeat = Frame {
+        body: Some(Body::Heartbeat(Heartbeat {
+            ts_ms: 1,
+            epoch: 4,
+            qps: 42,
+            ..Heartbeat::default()
+        })),
+    };
+    c.on_frame(&mut peer, heartbeat, "outbound", &stream)
+        .unwrap();
+    // As if the stream came up a while ago.
+    c.members.lock().unwrap().get_mut(b).unwrap().connected_ms = 1_234;
+    assert_eq!(connections(&c), 1);
+
+    // It is elected while the stream is open, and says so on it.
+    c.on_frame(
+        &mut peer,
+        hello_from(&c, b, new_url, true, 5, true),
+        "outbound",
+        &stream,
+    )
+    .unwrap();
+    let m = c.members().into_iter().find(|m| m.node_id == b).unwrap();
+    assert!(m.primary && m.epoch == 5 && m.eligible, "{m:?}");
+    assert_eq!(m.advertise, [new_url]);
+    assert_eq!(
+        m.connected_ms, 1_234,
+        "the stream keeps the time it came up"
+    );
+    assert_eq!(m.qps, 42, "and what its heartbeats said");
+    assert!(m.connected && m.via == "outbound");
+    assert_eq!(connections(&c), 1, "a refresh isn't another connection");
+    assert_eq!(c.primary_urls().first().map(String::as_str), Some(new_url));
+
+    // A Hello on a stream of its own is one.
+    let mut other = Some(b.to_owned());
+    c.on_frame(
+        &mut other,
+        hello_from(&c, b, new_url, true, 5, true),
+        "inbound",
+        &EchoSlot::default(),
+    )
+    .unwrap();
+    assert_eq!(connections(&c), 2);
+    let m = c.members().into_iter().find(|m| m.node_id == b).unwrap();
+    assert_ne!(m.connected_ms, 1_234);
+    assert_eq!(m.via, "inbound");
+}
+
+// REQ: CLU-005 (ADR-205, ADR-143) — only a node that can lead counts as primary. A Hello's
+// `primary`, and the URLs it advertises where the primary is looked for, count only from a node
+// the registry lists as eligible and not a witness, as votes do. A node whose registry lists no
+// other node yet (it has just joined, and the registry comes with the first version it applies)
+// takes the claim as before.
+#[test]
+fn clu_005_a_primary_claim_from_a_node_that_cannot_lead_is_ignored() {
+    let (c, _dir) = lone_replica(false);
+    // No registry yet: the claim counts, as before.
+    claims(&c, "early", "https://10.0.0.9:8443", true);
+    assert!(
+        c.members()
+            .iter()
+            .any(|m| m.node_id == "early" && m.primary)
+    );
+    c.members.lock().unwrap().clear();
+
+    let mut nodes = c.identity.registry();
+    nodes.extend([
+        record("primary-p", true, false),
+        record("plain-x", false, false),
+        record("witness-w", false, true),
+        crate::node::NodeRecord {
+            ephemeral: true,
+            ..record("pod-e", false, false)
+        },
+    ]);
+    c.identity.save_registry(&nodes).unwrap();
+    let theirs = [
+        ("plain-x", "https://10.0.0.66:8443"),
+        ("witness-w", "https://10.0.0.67:8443"),
+        ("pod-e", "https://10.0.0.68:8443"),
+        ("unknown-u", "https://10.0.0.69:8443"),
+    ];
+    for (node, url) in theirs {
+        claims(&c, node, url, true);
+    }
+    let primaries: Vec<String> = c
+        .members()
+        .into_iter()
+        .filter(|m| m.primary)
+        .map(|m| m.node_id)
+        .collect();
+    assert!(
+        primaries.is_empty(),
+        "a claim counted from a node that can't lead: {primaries:?}"
+    );
+    let (looked_at, dialled) = (c.primary_urls(), c.candidate_urls());
+    for (_, url) in theirs {
+        let url = url.to_owned();
+        assert!(!looked_at.contains(&url), "{looked_at:?}");
+        assert!(!dialled.contains(&url), "{dialled:?}");
+    }
+    assert!(!c.connected_to_primary() && c.reachable_primary().is_none());
+
+    // The primary says so. A plain member's Hello that lists the same URL leaves the list as
+    // it is: its URLs don't count there.
+    let p_url = "https://10.0.0.1:8443";
+    claims(&c, "primary-p", p_url, true);
+    claims(&c, "plain-x", p_url, false);
+    assert!(
+        c.members()
+            .iter()
+            .any(|m| m.node_id == "primary-p" && m.primary)
+    );
+    assert_eq!(c.primary_urls().first().map(String::as_str), Some(p_url));
+    assert_eq!(c.candidate_urls().first().map(String::as_str), Some(p_url));
+}
+
+// REQ: CLU-001 (ADR-205) — the old primary of GitHub issue #121: a replica it streams with is
+// elected while the stream is open, and the old primary steps down. It must then fetch the new
+// primary's version from it. Its member table had the new primary as a replica (its Hello at
+// stream open said so) and, as the cluster's founding node, it has no joining URLs: it had no
+// URL to fetch from, and logged "not connected to the primary" every 2 s until a restart.
+#[tokio::test(flavor = "multi_thread")]
+#[allow(clippy::too_many_lines)] // one scenario: link, elect on the open stream, publish, fetch
+async fn clu_001_the_old_primary_fetches_from_a_primary_elected_on_an_open_stream() {
+    let (pdir, rdir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (p_addr, r_addr) = (free_port().await, free_port().await);
+    let (p_url, r_url) = (format!("https://{p_addr}"), format!("https://{r_addr}"));
+    let p = Identity::init(pdir.path(), "home", vec![p_url], "home").unwrap();
+    let r = join_to(&p, rdir.path(), "pi", ELIGIBLE, vec![r_url]);
+    // What replication gives a replica: the registry.
+    r.save_registry(&p.registry()).unwrap();
+    let (p_id, r_id) = (p.meta.node_id.clone(), r.meta.node_id.clone());
+    let (p, r) = (Cluster::new(p, "0.1.0"), Cluster::new(r, "0.1.0"));
+    let (stop_tx, stop) = watch::channel(false);
+    tokio::spawn(serve(Arc::clone(&p), p_addr, stop.clone()));
+    tokio::spawn(serve(Arc::clone(&r), r_addr, stop.clone()));
+    wait_until("both nodes listen", || {
+        [p_addr, r_addr].iter().all(|addr| {
+            std::net::TcpStream::connect_timeout(addr, Duration::from_millis(200)).is_ok()
+        })
+    })
+    .await;
+    // The replica's own stream to the primary: the one that stays open through the election.
+    tokio::spawn(dial(Arc::clone(&r), stop.clone()));
+    let sees = |c: &Arc<Cluster>, id: &str, primary: bool| {
+        c.members()
+            .iter()
+            .any(|m| m.node_id == id && m.connected && m.primary == primary)
+    };
+    wait_until("the replica is linked to the primary", || {
+        sees(&r, &p_id, true) && sees(&p, &r_id, false)
+    })
+    .await;
+
+    // The replica is elected on the open stream; the old primary steps down to the new epoch.
+    r.set_role(Role::Primary, 2).unwrap();
+    p.set_role(Role::Replica, 2).unwrap();
+    // The new primary publishes a version with blobs the old primary doesn't have.
+    publish(&r, pdir.path(), 1, b"{\"v\":2}", &[random_blob(4096, 7)]);
+    let m = verify_now(&p, &r.published().unwrap()).unwrap();
+    assert_eq!(m.primary, r_id);
+    let refs: Vec<BlobRef> = m.blobs().into_iter().cloned().collect();
+    let store = BlobStore::open(pdir.path()).unwrap();
+    let mut last = String::new();
+    let mut fetched = None;
+    for _ in 0..200 {
+        match p.fetch(&refs, &store).await {
+            Ok(n) => {
+                fetched = Some(n);
+                break;
+            }
+            Err(e) => last = e,
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(
+        fetched,
+        Some(2),
+        "the old primary couldn't fetch from the new one: {last}"
+    );
+    assert!(
+        sees(&p, &r_id, true),
+        "the old primary sees the new one as primary"
+    );
+    let new = p.members().into_iter().find(|m| m.node_id == r_id).unwrap();
+    assert_eq!(new.epoch, 2);
+    wait_until("the new primary sees the old one as a replica", || {
+        sees(&r, &p_id, false)
+    })
+    .await;
+    stop_tx.send(true).unwrap();
+}
+
+// REQ: CLU-001 (ADR-205) — a follower fetches a verified version's blobs from the primary the
+// version names, even while its member table still says that node is a replica (a primary on an
+// older build, elected on an open stream, doesn't say so on it) and no stream of its own is to
+// that node. The URLs come from the registry the version carries (here the one this node keeps
+// has an old, dead URL for it). Integrity is unchanged: every blob is checked against its hash.
+#[tokio::test(flavor = "multi_thread")]
+#[allow(clippy::too_many_lines)] // one scenario: a stale member table, a signed version, an apply
+async fn clu_001_fetch_falls_back_to_the_signed_manifests_primary() {
+    use crate::sync::blob_ref;
+    let (pdir, fdir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (p_addr, dead) = (free_port().await, free_port().await);
+    let (p_url, dead_url) = (format!("https://{p_addr}"), format!("https://{dead}"));
+    let p = Identity::init(pdir.path(), "home", vec![p_url.clone()], "home").unwrap();
+    let f = join_to(&p, fdir.path(), "pi", ELIGIBLE, vec![]);
+    let p_id = p.meta.node_id.clone();
+    // This node's registry has the primary at a URL it no longer answers on.
+    let mut kept = p.registry();
+    for n in &mut kept {
+        if n.node_id == p_id {
+            n.advertise = vec![dead_url.clone()];
+        }
+    }
+    f.save_registry(&kept).unwrap();
+    let (p, f) = (Cluster::new(p, "0.1.0"), Cluster::new(f, "0.1.0"));
+    let (stop_tx, stop) = watch::channel(false);
+    tokio::spawn(serve(Arc::clone(&p), p_addr, stop.clone()));
+    wait_until("the primary listens", || {
+        std::net::TcpStream::connect_timeout(&p_addr, Duration::from_millis(200)).is_ok()
+    })
+    .await;
+    // Its member table says the primary is a replica: its Hello on a stream that is still
+    // open said so before it was elected.
+    claims(&f, &p_id, &p_url, false);
+
+    // The primary's version, signed, with the registry it carries.
+    let ca_key = std::fs::read_to_string(crate::node::dir_of(pdir.path()).join("ca.key")).unwrap();
+    let config = b"{\"v\":3}".to_vec();
+    let config_ref = blob_ref("config.json", &config);
+    let mut blobs = HashMap::new();
+    blobs.insert(
+        config_ref.hash.clone(),
+        BlobSource::Bytes(Bytes::from(config)),
+    );
+    let m = ClusterManifest {
+        cluster_id: p.identity.meta.cluster_id.clone(),
+        epoch: 1,
+        seq: 1,
+        created_ms: now_ms(),
+        primary: p_id.clone(),
+        config: config_ref,
+        nodes: p.identity.registry(),
+        ..ClusterManifest::default()
+    };
+    let signed = Signed::sign(&m, &ca_key).unwrap();
+    p.publish(signed.clone(), blobs);
+
+    let applied = Arc::new(Mutex::new(Vec::<u64>::new()));
+    let a = Arc::clone(&applied);
+    tokio::spawn(follow(
+        Arc::clone(&f),
+        BlobStore::open(fdir.path()).unwrap(),
+        (0, 0),
+        move |m| {
+            let a = Arc::clone(&a);
+            async move {
+                a.lock().unwrap().push(m.seq);
+                Ok(())
+            }
+        },
+        stop.clone(),
+    ));
+    f.incoming.send_replace(Some(Arc::new(signed)));
+    for _ in 0..200 {
+        if !applied.lock().unwrap().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(
+        *applied.lock().unwrap(),
+        [1],
+        "not applied: {:?}",
+        f.sync_status().error
+    );
+    assert_eq!(f.sync_status().fetched, 1);
+    assert!(
+        f.members().iter().any(|m| m.node_id == p_id && !m.primary),
+        "the version was followed, not the member table"
+    );
+    stop_tx.send(true).unwrap();
+}
+
+// REQ: CLU-005, CLU-001 (ADR-205) — the failback of GitHub issue #121: the witness is linked to
+// a node that is a replica when the link comes up, and that node is elected on the open link.
+// Then the node that was primary before comes back from a restart still saying it is the
+// primary of its older epoch. The witness must stay with the elected node: it learns of the
+// election on the open link, so its link is to the primary and it doesn't move to the node that
+// came back (which lost the primary its renewals through the witness), and the node that came
+// back learns the newer epoch from the witness and says on its link that it is a replica now.
+#[tokio::test(flavor = "multi_thread")]
+#[allow(clippy::too_many_lines)] // one scenario: link, elect, a stale primary comes back, it steps down
+async fn clu_005_the_witness_stays_with_the_primary_after_a_failback() {
+    let (adir, bdir, wdir) = (
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+    );
+    let (a_addr, w_addr, b_addr) = (free_port().await, free_port().await, free_port().await);
+    let (a_url, w_url, b_url) = (
+        format!("https://{a_addr}"),
+        format!("https://{w_addr}"),
+        format!("https://{b_addr}"),
+    );
+    let a = Identity::init(adir.path(), "home", vec![a_url.clone()], "home").unwrap();
+    let b = join_to(&a, bdir.path(), "pi", ELIGIBLE, vec![b_url]);
+    let witness = crate::node::TokenGrants {
+        eligible: false,
+        witness: true,
+    };
+    let w = join_to(&a, wdir.path(), "nas", witness, vec![w_url.clone()]);
+    let registry = a.registry();
+    b.save_registry(&registry).unwrap();
+    w.save_registry(&registry).unwrap();
+    let (a_id, b_id) = (a.meta.node_id.clone(), b.meta.node_id.clone());
+    let (a, b, w) = (
+        Cluster::new(a, "0.1.0"),
+        Cluster::new(b, "0.1.0"),
+        Cluster::new(w, "0.1.0"),
+    );
+    // `b` was the primary of epoch 5 and is down; `a` follows it in that epoch.
+    a.set_role(Role::Replica, 5).unwrap();
+    let (stop_tx, stop) = watch::channel(false);
+    tokio::spawn(serve(Arc::clone(&a), a_addr, stop.clone()));
+    tokio::spawn(serve(Arc::clone(&w), w_addr, stop.clone()));
+    wait_until("the two nodes listen", || {
+        [a_addr, w_addr].iter().all(|addr| {
+            std::net::TcpStream::connect_timeout(addr, Duration::from_millis(200)).is_ok()
+        })
+    })
+    .await;
+    tokio::spawn(dial(Arc::clone(&w), stop.clone()));
+    let member = |c: &Arc<Cluster>, id: &str| c.members().into_iter().find(|m| m.node_id == id);
+    wait_until("the witness links to `a` while `a` is a replica", || {
+        w.connected_primary().as_ref() == Some(&a_url)
+            && member(&w, &a_id).is_some_and(|m| m.connected && !m.primary)
+    })
+    .await;
+
+    // `a` is elected in epoch 6 on the open link.
+    a.set_role(Role::Primary, 6).unwrap();
+    wait_until(
+        "the witness sees the node elected on its open link as the primary",
+        || member(&w, &a_id).is_some_and(|m| m.primary && m.epoch == 6),
+    )
+    .await;
+    assert!(w.main_link_to_primary());
+
+    // `b` comes back from a restart as the primary of epoch 5 (its cluster.json says so) and
+    // links to the witness.
+    b.set_role(Role::Primary, 5).unwrap();
+    let cfg = client_config(&b.identity.reload()).unwrap();
+    let (b2, url) = (Arc::clone(&b), w_url);
+    tokio::spawn(async move {
+        let _ = stream_once(b2, &url, cfg, false, Arc::new(Notify::new())).await;
+    });
+    wait_until("the witness hears from `b`", || {
+        member(&w, &b_id).is_some_and(|m| m.connected)
+    })
+    .await;
+    // The witness's link is to the primary of the newest epoch: nothing to move back to.
+    assert!(w.main_link_to_primary());
+    assert_eq!(w.primary_urls().first(), Some(&a_url));
+    // `b` learns epoch 6 from the witness, steps down, and says so on its link.
+    wait_until("`b` steps down and says so on its open link", || {
+        b.role() == (Role::Replica, 6) && member(&w, &b_id).is_some_and(|m| !m.primary)
+    })
+    .await;
+    assert_eq!(w.connected_primary(), Some(a_url), "the witness stayed");
+    assert!(w.main_link_to_primary());
+    assert!(member(&w, &a_id).is_some_and(|m| m.primary && m.connected));
+    stop_tx.send(true).unwrap();
+}
