@@ -4,7 +4,7 @@ description: >-
   Wayline: a filtering, encrypted, observable DNS resolver with a built-in web UI and API.
 type: application
 # REQ: OPS-002 — chart version; appVersion is the image tag used when image.tag is empty.
-version: 0.9.0
+version: 0.10.0
 appVersion: "edge"
 kubeVersion: ">=1.26.0-0"
 home: https://miguellzzz72-source.github.io/wayline/
