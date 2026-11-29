@@ -116,6 +116,9 @@ impl UpstreamTotals {
 pub struct Exported {
     /// Time spent waiting for upstreams, per client query that waited.
     pub stage_upstream: Buckets,
+    /// REQ: OBS-001, DNS-011 (ADR-202) — the DNSSEC validation's own time (after its question's
+    /// answer arrived), per client query whose own validated miss finished before its answer.
+    pub stage_dnssec: Buckets,
     /// By upstream ID.
     pub upstreams: Vec<UpstreamTotals>,
     /// Blocked queries by (primary group index, list ID).
@@ -143,6 +146,10 @@ impl Exported {
         self.groups[g][e.status as usize] += 1;
         if e.t_upstream_us > 0 && e.status.answered() {
             self.stage_upstream.record(u64::from(e.t_upstream_us));
+        }
+        // REQ: OBS-001 (ADR-202) — as `stage_upstream`, for the validation's share of it.
+        if e.t_dnssec_us > 0 && e.status.answered() {
+            self.stage_dnssec.record(u64::from(e.t_dnssec_us));
         }
         if e.status == Status::Blocked {
             let key = (e.group, blocked_by(e.rule));
@@ -305,10 +312,33 @@ mod tests {
             upstream: 0,
             attempts: 0,
             t_total_us: upstream_us + 50,
+            t_dnssec_us: 0,
             t_upstream_us: upstream_us,
             resp_size: 64,
             answers: 1,
         }
+    }
+
+    /// REQ: OBS-001, DNS-011 (ADR-202) — the DNSSEC stage counts the queries whose own validation
+    /// was timed, as the upstream stage counts those that waited: not cache hits, not queries
+    /// without a validation time, not unanswered ones.
+    #[test]
+    fn obs_001_exported_stage_dnssec_counts_timed_validations() {
+        let mut x = Exported::default();
+        let mut validated = query(1, Status::Forwarded, None, 30_000);
+        validated.t_dnssec_us = 12_000;
+        x.add_query(&validated);
+        x.add_query(&query(1, Status::Forwarded, None, 30_000));
+        x.add_query(&query(2, Status::Cached, None, 0));
+        let mut dropped = validated;
+        dropped.status = Status::Dropped;
+        x.add_query(&dropped);
+        assert_eq!(x.stage_dnssec.count(), 1, "the one timed validation");
+        assert_eq!(x.stage_upstream.count(), 2);
+        assert_eq!(
+            x.stage_dnssec.counts[8], 1,
+            "12 ms lands in the 25 ms bucket"
+        );
     }
 
     #[test]

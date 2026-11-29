@@ -252,7 +252,8 @@ ts("Where time goes", 12, 12, 8,
    [(q(0.5, "wayline_stage_duration_seconds", "stage"), "p50 {{stage}}"),
     (q(0.95, "wayline_stage_duration_seconds", "stage"), "p95 {{stage}}"),
     (q(0.5, "wayline_query_duration_seconds", "path"), "p50 total {{path}}")],
-   "s", "Stage times (waiting for upstreams) against total answer times.", fill=0)
+   "s", "Stage times (waiting for upstreams, and within it the DNSSEC validation's own time after "
+   "a miss's answer arrived) against total answer times.", fill=0)
 advance(8)
 
 # ---- Upstreams (OBS-011)

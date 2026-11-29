@@ -1426,7 +1426,7 @@
         "type": "prometheus",
         "uid": "${datasource}"
       },
-      "description": "Stage times (waiting for upstreams) against total answer times.",
+      "description": "Stage times (waiting for upstreams, and within it the DNSSEC validation's own time after a miss's answer arrived) against total answer times.",
       "gridPos": {
         "h": 8,
         "w": 12,

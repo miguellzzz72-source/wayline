@@ -394,7 +394,7 @@ negative_trust_anchors = ["corp.example"]   # internal zones that aren't signed<
   <ul>
     <li>A client that sets CD (checking disabled) gets the unvalidated answer.</li>
     <li>In a group with several upstreams, a broken answer is checked once more through the other upstreams first (never the one that answered the question), and only a secure or insecure answer from them is served; otherwise the SERVFAIL stands.</li>
-    <li>It works on cache misses only, and a validated answer is cached with its AD bit.</li>
+    <li>It works on cache misses only, and a validated answer is cached with its AD bit. A first lookup whose validation takes longer than the client waits (2.1 s by default) gets SERVFAIL with Extended DNS Error 22, "validation still running"; the validation goes on and the next question is answered from the cache.</li>
     <li>The root's 2017 and 2024 keys are built in, so the root key rollover needs nothing from you.</li>
   </ul>
   <p class="muted">NSEC proofs, unsigned-zone handling, and trust anchors: <a href="https://github.com/miguellzzz72-source/wayline/blob/main/docs/running.md#dnssec-validation">DNSSEC validation in the docs</a>.</p>

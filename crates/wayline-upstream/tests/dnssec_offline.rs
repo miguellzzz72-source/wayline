@@ -2015,7 +2015,9 @@ async fn dns_011_offline_denial_beside_an_unrelated_unsigned_soa_is_bogus() {
 /// REQ: DNS-011 (T10.9, ADR-098) — the control of the test above: a genuine denial in an unsigned
 /// zone, with that zone's own SOA, stays insecure (served, without AD), never bogus. NODATA and
 /// NXDOMAIN in `u.` (delegated from the signed root without a DS) and in `v.t.` (inside `t.`'s
-/// NSEC3 Opt-Out span), one and five labels below the zone.
+/// NSEC3 Opt-Out span), one and five labels below the zone. (ADR-203) The first denial in `v.t.`
+/// also proves that zone unsigned, so the questions after it there are insecure without bytes:
+/// the pipeline fetches them without validation. `u.`, a top-level domain, is never remembered.
 #[tokio::test]
 async fn dns_011_offline_unsigned_zone_denials_stay_insecure() {
     use wayline_proto::rcode::{NOERROR, NXDOMAIN};
@@ -2023,6 +2025,7 @@ async fn dns_011_offline_unsigned_zone_denials_stay_insecure() {
     let (v, g, _, stats, _dir) = setup(true).await;
     warm_tld(&v, &g).await;
     let (mut got, mut want) = (Vec::new(), Vec::new());
+    let mut v_proven = false;
     for (name, qtype, code) in [
         ("cdn.u", rtype::AAAA, NOERROR),
         ("nope.nx.u", rtype::A, NXDOMAIN),
@@ -2037,7 +2040,10 @@ async fn dns_011_offline_unsigned_zone_denials_stay_insecure() {
                 .await;
             let what = format!("{name} {qtype} (question {round})");
             got.push((what.clone(), r.ok().map(|r| (r.verdict, served(&r.bytes)))));
-            want.push((what, Some((Verdict::Insecure, Some((code, false, vec![]))))));
+            let in_v = name.ends_with(".v.t");
+            let bytes = (!(in_v && v_proven)).then(|| (code, false, vec![]));
+            want.push((what, Some((Verdict::Insecure, bytes))));
+            v_proven |= in_v;
         }
     }
     assert_eq!(got, want);
@@ -3869,6 +3875,9 @@ const ZONE_NXDOMAIN: &[(&str, u16)] = &[("www.s.t", rtype::A), ("nope.s.t", rtyp
 const V_ZONE: &[(&str, u16)] = &[("x.t", rtype::A), ("x.l.v.t", rtype::A)];
 /// As `TLD_KEYS`, then `old.u.t. A` (the unsigned-zone proof of `u.t.`, remembered).
 const U_PROVEN: &[(&str, u16)] = &[("x.t", rtype::A), ("old.u.t", rtype::A)];
+/// As `TLD_KEYS`, then `nope.nx.v.t. A`, a denial in `v.t.` the validation library judges insecure
+/// itself (ADR-203: the zone proven by our own proof, and remembered).
+const V_DENIED: &[(&str, u16)] = &[("x.t", rtype::A), ("nope.nx.v.t", rtype::A)];
 
 /// One shape of validated miss: a question asked of a fresh validator and upstream group, after
 /// the questions `before` (asked first on the same validator, and not counted), with its verdict
@@ -3921,29 +3930,35 @@ static SECURE_SHAPES: [Shape; 6] = [
 /// ordinary unsigned zone `v.t.`, cold and with `t.`'s keys cached, and a second question there;
 /// `old.u.t.`, whose answer the validation library judges bogus, so that the unsigned-zone proof
 /// (ADR-098, ADR-184) decides it; and a name of `u.t.` once that proof is remembered (nothing asked:
-/// the pipeline fetches it unvalidated).
+/// the pipeline fetches it unvalidated). ADR-203: a denial the library judges insecure proves its
+/// zone too, once: `insecure-zone-warm` (the zone's first denial) pays that proof's SOA and DS
+/// questions (7 → 9), and a second, deep name after a denial there asks nothing
+/// (`insecure-denial-proven`, a k + 7 question walk before).
 #[rustfmt::skip]
-static INSECURE_SHAPES: [Shape; 5] = [
-    //    label                 asked first  question                   verdict            questions
-    shape("insecure-cold",      COLD,        ("x.l.v.t", rtype::A),     Verdict::Insecure, 9),
-    shape("insecure-tld-warm",  TLD_KEYS,    ("x.l.v.t", rtype::A),     Verdict::Insecure, 7),
-    shape("insecure-zone-warm", V_ZONE,      ("x.l.v.t", rtype::AAAA),  Verdict::Insecure, 7),
-    shape("insecure-proof",     TLD_KEYS,    ("old.u.t", rtype::A),     Verdict::Insecure, 11),
-    shape("insecure-proven",    U_PROVEN,    ("www.u.t", rtype::A),     Verdict::Insecure, 0),
+static INSECURE_SHAPES: [Shape; 6] = [
+    //    label                     asked first  question                       verdict            questions
+    shape("insecure-cold",          COLD,        ("x.l.v.t", rtype::A),         Verdict::Insecure, 9),
+    shape("insecure-tld-warm",      TLD_KEYS,    ("x.l.v.t", rtype::A),         Verdict::Insecure, 7),
+    shape("insecure-zone-warm",     V_ZONE,      ("x.l.v.t", rtype::AAAA),      Verdict::Insecure, 9),
+    shape("insecure-proof",         TLD_KEYS,    ("old.u.t", rtype::A),         Verdict::Insecure, 11),
+    shape("insecure-proven",        U_PROVEN,    ("www.u.t", rtype::A),         Verdict::Insecure, 0),
+    shape("insecure-denial-proven", V_DENIED,    ("a.b.c.nope.nx.v.t", rtype::A), Verdict::Insecure, 0),
 ];
 
 /// NXDOMAIN in unsigned zones, 2, 5 and 10 labels below the zone's apex: in `u.` (delegated from the
 /// signed root without a DS) and in `v.t.` (inside `t.`'s NSEC3 Opt-Out span), with the root's and
-/// `t.`'s keys cached.
+/// `t.`'s keys cached. ADR-203: each `v.t.` row is the zone's first denial, which also proves the
+/// zone unsigned (its SOA and DS questions: 9, 12, 17 → 11, 14, 19); `u.`, a top-level domain, is
+/// never proven.
 #[rustfmt::skip]
 static DENIAL_SHAPES: [Shape; 6] = [
     //    label              asked first  question                                   verdict            questions
     shape("nx-u-depth-2",    TLD_KEYS,    ("nope.nx.u", rtype::A),                   Verdict::Insecure, 9),
     shape("nx-u-depth-5",    TLD_KEYS,    ("a.b.c.nope.nx.u", rtype::A),             Verdict::Insecure, 12),
     shape("nx-u-depth-10",   TLD_KEYS,    ("a.b.c.d.e.f.g.h.nope.nx.u", rtype::A),   Verdict::Insecure, 17),
-    shape("nx-v.t-depth-2",  TLD_KEYS,    ("nope.nx.v.t", rtype::A),                 Verdict::Insecure, 9),
-    shape("nx-v.t-depth-5",  TLD_KEYS,    ("a.b.c.nope.nx.v.t", rtype::A),           Verdict::Insecure, 12),
-    shape("nx-v.t-depth-10", TLD_KEYS,    ("a.b.c.d.e.f.g.h.nope.nx.v.t", rtype::A), Verdict::Insecure, 17),
+    shape("nx-v.t-depth-2",  TLD_KEYS,    ("nope.nx.v.t", rtype::A),                 Verdict::Insecure, 11),
+    shape("nx-v.t-depth-5",  TLD_KEYS,    ("a.b.c.nope.nx.v.t", rtype::A),           Verdict::Insecure, 14),
+    shape("nx-v.t-depth-10", TLD_KEYS,    ("a.b.c.d.e.f.g.h.nope.nx.v.t", rtype::A), Verdict::Insecure, 19),
 ];
 
 /// CNAME chains, with the root's and `t.`'s keys cached (ADR-188): a signed chain to an address;
@@ -4273,6 +4288,41 @@ async fn dns_011_offline_validated_miss_timing() {
         }
     }
     assert!(off.is_empty(), "verdicts other than the budget's: {off:?}");
+}
+
+/// REQ: OBS-001 (ADR-202) — the validation's own time starts when its
+/// question's answer arrives, which `resolve_timed` says (within the call); a validation that asks
+/// nothing, for a name under a zone proven unsigned, has no such time. `old.u.t. A` (whose answer
+/// the validation library judges bogus) is validated, and its rescue proves `u.t.` unsigned; then
+/// `www.u.t. A` asks nothing.
+#[tokio::test]
+async fn obs_001_offline_validation_time_starts_when_the_answer_arrives() {
+    let (v, g, _asked, _stats, _dir) = setup(true).await;
+    warm_tld(&v, &g).await;
+    let budget = Duration::from_secs(5);
+    let before = std::time::Instant::now();
+    let (r, at) = v
+        .resolve_timed(&g, question("old.u.t", rtype::A), budget, true, false)
+        .await;
+    let after = std::time::Instant::now();
+    assert_eq!(
+        r.unwrap().verdict,
+        Verdict::Insecure,
+        "rescued: u.t. unsigned"
+    );
+    assert!(
+        at.is_some_and(|at| at > before && at < after),
+        "its answer arrived during the call: {at:?}"
+    );
+    let (r, at) = v
+        .resolve_timed(&g, question("www.u.t", rtype::A), budget, true, false)
+        .await;
+    let r = r.unwrap();
+    assert_eq!(
+        (r.verdict, r.bytes.is_empty(), at),
+        (Verdict::Insecure, true, None),
+        "under the proven zone: nothing asked, no time"
+    );
 }
 
 // REQ: DNS-011, UPS-006, OBS-019 (ADR-201) — a bogus answer is validated once more through another
@@ -4776,6 +4826,173 @@ async fn obs_019_bogus_verdict_is_counted_for_the_member_that_gave_it() {
     );
 }
 
+// REQ: DNS-011 (ADR-203) — after the validation library judges a denial insecure, the zone it is
+// in is proven unsigned by our own proof and remembered (at most 15 minutes and the proof's TTL),
+// so the names under it aren't validated again; the denial's SOA only says where the proof starts.
+
+/// The upstream questions `v` asks for `name` `qtype` through `g` (counted by `asked`), with its
+/// verdict and whether it gave bytes to serve.
+async fn cost(
+    v: &Validator,
+    g: &Arc<Group>,
+    asked: &dyn Fn() -> usize,
+    name: &str,
+    qtype: u16,
+) -> (Verdict, usize, bool) {
+    let before = asked();
+    let r = v
+        .resolve(
+            g,
+            question(name, qtype),
+            Duration::from_secs(5),
+            true,
+            false,
+        )
+        .await
+        .unwrap();
+    (r.verdict, asked() - before, !r.bytes.is_empty())
+}
+
+/// REQ: DNS-011 (ADR-203) — a denial in the unsigned zone `v.t.` (its NXDOMAIN carries the zone's
+/// SOA) proves the zone unsigned, once; a second name, however deep under it, then asks nothing
+/// (the pipeline fetches it without validation). The unsigned top-level domain `u.` is never
+/// proven (one label): a second denial there costs as the first.
+#[tokio::test]
+async fn dns_011_offline_a_second_deep_name_under_a_proven_zone_asks_nothing() {
+    let (v, g, asked, _stats, _dir) = setup(true).await;
+    warm_tld(&v, &g).await;
+    let count = || asked.load(Ordering::Relaxed);
+    let (verdict, _, has_bytes) = cost(&v, &g, &count, "nope.nx.v.t", rtype::A).await;
+    assert_eq!(
+        (verdict, has_bytes),
+        (Verdict::Insecure, true),
+        "the first denial"
+    );
+    assert_eq!(
+        cost(&v, &g, &count, "a.b.c.d.e.nope.nx.v.t", rtype::A).await,
+        (Verdict::Insecure, 0, false),
+        "a second name under the proven zone"
+    );
+    assert_eq!(
+        cost(&v, &g, &count, "x.l.v.t", rtype::AAAA).await,
+        (Verdict::Insecure, 0, false),
+        "another name and type there"
+    );
+    let first = cost(&v, &g, &count, "nope.nx.u", rtype::A).await;
+    let second = cost(&v, &g, &count, "a.b.nope.nx.u", rtype::A).await;
+    assert_eq!((first.0, second.0), (Verdict::Insecure, Verdict::Insecure));
+    assert!(
+        second.1 > 0,
+        "a top-level domain isn't remembered: {second:?}"
+    );
+}
+
+/// The SOA record of `zone` in `records`.
+fn soa_record(records: &BTreeMap<(Name, RecordType), Vec<Record>>, zone: &str) -> Record {
+    records[&(n(zone), RecordType::SOA)][0].clone()
+}
+
+/// REQ: DNS-011 (ADR-203, ADR-184) — a signed zone is never remembered as unsigned, by the proof
+/// this decision adds or by the one before it (they are one proof, which remembers only a zone whose
+/// DS its parent validly denies):
+/// - once a denial in `v.t.` has proven it unsigned (this decision's trigger: the validation library
+///   judges the denial insecure), names in the signed `t.` and `s.t.` are still validated, secure;
+/// - the proof walks from the top, so the signed zone on its way is passed: a denial in
+///   `steer.s.t.` (unsigned, delegated from the signed `s.t.`; its server here sends its SOA with
+///   each denial, as a typical authoritative server does; the library refuses these denials, so the
+///   proof of ADR-184 answers them) proves `steer.s.t.`, and a second name there asks nothing, while
+///   `s.t.` is still validated.
+#[tokio::test]
+async fn dns_011_offline_a_signed_zone_is_never_remembered() {
+    let (v, g, asked_total, _stats, _dir) = setup(true).await;
+    warm_tld(&v, &g).await;
+    let total = || asked_total.load(Ordering::Relaxed);
+    let (verdict, _, has_bytes) = cost(&v, &g, &total, "nope.nx.v.t", rtype::A).await;
+    assert_eq!(
+        (verdict, has_bytes),
+        (Verdict::Insecure, true),
+        "v.t.'s denial"
+    );
+    for (name, what) in [
+        ("x.t", "the signed top-level domain"),
+        ("www.s.t", "a signed zone below it"),
+    ] {
+        let (verdict, questions, has_bytes) = cost(&v, &g, &total, name, rtype::A).await;
+        assert_eq!((verdict, has_bytes), (Verdict::Secure, true), "{what}");
+        assert!(questions > 0, "{what} is asked for");
+    }
+
+    let z = Arc::new(zone());
+    let server = serve(Arc::clone(&z), Arc::new(AtomicUsize::new(0))).await;
+    let steer_soa = soa_record(&z.tld.steer, "steer.s.t.");
+    let with_soa: Edit = Arc::new(move |m: &mut Message| {
+        let steer = m
+            .queries
+            .first()
+            .is_some_and(|q| n("steer.s.t.").zone_of(q.name()) && q.query_type() != RecordType::DS);
+        if steer && m.answers.is_empty() && m.authorities.is_empty() {
+            m.authorities.push(steer_soa.clone());
+        }
+        true
+    });
+    let only = member(server, with_soa, 0).await;
+    let (v, _stats, _dir) = validator_of(&z);
+    let g = group_at(&[only.addr], Strategy::Failover);
+    warm_tld(&v, &g).await;
+    let count = || asked(&only);
+    let (verdict, _, _) = cost(&v, &g, &count, "nope.steer.s.t", rtype::A).await;
+    assert_eq!(verdict, Verdict::Insecure, "the first denial in steer.s.t.");
+    assert_eq!(
+        cost(&v, &g, &count, "other.steer.s.t", rtype::A).await,
+        (Verdict::Insecure, 0, false),
+        "the unsigned zone is remembered"
+    );
+    let (verdict, questions, has_bytes) = cost(&v, &g, &count, "www.s.t", rtype::A).await;
+    assert_eq!(
+        (verdict, has_bytes),
+        (Verdict::Secure, true),
+        "the signed parent is validated"
+    );
+    assert!(questions > 0, "and asked for");
+}
+
+/// REQ: DNS-011 (ADR-203) — an SOA of another zone in a denial proves nothing: with `u.t.`'s SOA in
+/// place of `v.t.`'s, no zone is remembered, and a second denial in `v.t.` costs as before, as does
+/// a name in `u.t.`.
+#[tokio::test]
+async fn dns_011_offline_an_unrelated_soa_hint_proves_nothing() {
+    let z = Arc::new(zone());
+    let server = serve(Arc::clone(&z), Arc::new(AtomicUsize::new(0))).await;
+    let foreign = Record::from_rdata(n("u.t."), 300, RData::SOA(soa_of("u.t.")));
+    let other_soa: Edit = Arc::new(move |m: &mut Message| {
+        let in_v = m
+            .queries
+            .first()
+            .is_some_and(|q| n("v.t.").zone_of(q.name()) && *q.name() != n("v.t."));
+        if in_v && m.answers.is_empty() {
+            m.authorities.retain(|r| r.record_type() != RecordType::SOA);
+            m.authorities.push(foreign.clone());
+        }
+        true
+    });
+    let only = member(server, other_soa, 0).await;
+    let (v, _stats, _dir) = validator_of(&z);
+    let g = group_at(&[only.addr], Strategy::Failover);
+    warm_tld(&v, &g).await;
+    let count = || asked(&only);
+    let (verdict, _, has_bytes) = cost(&v, &g, &count, "x.l.v.t", rtype::AAAA).await;
+    assert_eq!(
+        (verdict, has_bytes),
+        (Verdict::Insecure, true),
+        "the first denial"
+    );
+    let (verdict, questions, _) = cost(&v, &g, &count, "nope.nx.v.t", rtype::A).await;
+    assert_eq!(verdict, Verdict::Insecure);
+    assert!(questions > 0, "nothing remembered for v.t.");
+    let (_, questions, _) = cost(&v, &g, &count, "www.u.t", rtype::A).await;
+    assert!(questions > 0, "nor for u.t.");
+}
+
 /// Whether the question of `m` is for `name`, of any type.
 fn asks_for(m: &Message, name: &str) -> bool {
     m.queries.first().is_some_and(|q| *q.name() == n(name))
@@ -5037,4 +5254,268 @@ async fn dns_011_offline_an_insecure_retry_without_an_answer_is_served() {
         "the zone is remembered"
     );
     assert_eq!(asked(&first) + asked(&second), before, "nothing asked");
+}
+
+// REQ: DNS-011, NFR-004 (ADR-203) — what the proof a denial starts may take: half of
+// the unsigned-zone proof slots at most, one walk per zone at once, and a memory of failures apart
+// from the rescues'; and only a NOERROR or NXDOMAIN denial starts it.
+
+/// Counts the answers to `zone SOA` in `count`, and holds each back by `lag_ms`; every other
+/// answer at once.
+fn soa_answers(count: &Arc<AtomicUsize>, zone: &'static str, lag_ms: u64) -> Lag {
+    let count = Arc::clone(count);
+    Arc::new(move |m: &Message| {
+        let soa = m
+            .queries
+            .first()
+            .is_some_and(|q| *q.name() == n(zone) && q.query_type() == RecordType::SOA);
+        if soa {
+            count.fetch_add(1, Ordering::Relaxed);
+            lag_ms
+        } else {
+            0
+        }
+    })
+}
+
+/// A fresh validator in front of `z`'s server through one relay, which leaves the answers as `edit`
+/// does and holds them back as `lag` says, with the keys of the root and `t.` cached: the
+/// validator, the directory of its anchors, the relay, and the group of that one member.
+async fn relayed(
+    z: &Arc<Zone>,
+    edit: Edit,
+    lag: Lag,
+) -> (Validator, tempfile::TempDir, Member, Arc<Group>) {
+    let server = serve(Arc::clone(z), Arc::new(AtomicUsize::new(0))).await;
+    let only = member_lagged(server, edit, lag).await;
+    let (v, _stats, dir) = validator_of(z);
+    let g = group_at(&[only.addr], Strategy::Failover);
+    warm_tld(&v, &g).await;
+    (v, dir, only, g)
+}
+
+/// REQ: DNS-011, NFR-004 (ADR-203) — the proof a denial starts leaves at
+/// least half of the unsigned-zone proof slots to the proofs that rescue an answer: with 4 of the 8
+/// free, a first denial in `v.t.` walks nothing (no SOA question, and a second name there is
+/// validated again), and `old.u.t. A`, whose answer the validation library judges bogus, is still
+/// proven insecure; with 5 free, the next denial in `v.t.` walks it, and the zone is remembered.
+#[tokio::test]
+async fn dns_011_offline_insecure_denial_proof_leaves_slots_for_rescues() {
+    let z = Arc::new(zone());
+    let soa = Arc::new(AtomicUsize::new(0));
+    let (v, _dir, only, g) = relayed(&z, as_served(), soa_answers(&soa, "v.t.", 0)).await;
+    let count = || asked(&only);
+    let held = v.hold_proof_slots(4);
+    assert_eq!(held.len(), 4, "half of the slots taken");
+    let (verdict, _, has_bytes) = cost(&v, &g, &count, "nope.nx.v.t", rtype::A).await;
+    assert_eq!(
+        (verdict, has_bytes),
+        (Verdict::Insecure, true),
+        "the first denial"
+    );
+    let (verdict, questions, has_bytes) = cost(&v, &g, &count, "a.b.nope.nx.v.t", rtype::A).await;
+    assert_eq!(
+        (verdict, has_bytes, questions > 0),
+        (Verdict::Insecure, true, true),
+        "validated again, {questions} questions: nothing remembered"
+    );
+    assert_eq!(soa.load(Ordering::Relaxed), 0, "no proof walked v.t.");
+    let (verdict, _, _) = cost(&v, &g, &count, "old.u.t", rtype::A).await;
+    assert_eq!(verdict, Verdict::Insecure, "a rescue still finds a slot");
+    drop(held);
+
+    let held = v.hold_proof_slots(5);
+    assert_eq!(held.len(), 3, "3 of the slots taken: 5 free");
+    let (verdict, _, _) = cost(&v, &g, &count, "c.nope.nx.v.t", rtype::A).await;
+    assert_eq!(verdict, Verdict::Insecure, "the next denial");
+    assert_eq!(soa.load(Ordering::Relaxed), 1, "its proof walked v.t.");
+    assert_eq!(
+        cost(&v, &g, &count, "d.nope.nx.v.t", rtype::A).await,
+        (Verdict::Insecure, 0, false),
+        "the zone is remembered"
+    );
+    drop(held);
+}
+
+/// REQ: DNS-011, NFR-004 (ADR-203) — a denial's proof that is dropped in the middle of
+/// its walk (its validation cut short by a 1 s timeout while `v.t.`'s SOA answer is held back for
+/// 10 s) leaves no mark: the next first denial in `v.t.` walks the zone again (a second SOA
+/// question), and the zone is remembered.
+#[tokio::test]
+async fn dns_011_offline_a_dropped_denial_proof_lets_the_next_walk() {
+    let z = Arc::new(zone());
+    let soa = Arc::new(AtomicUsize::new(0));
+    let first = Arc::new(AtomicBool::new(true));
+    let lag: Lag = {
+        let (soa, first) = (Arc::clone(&soa), Arc::clone(&first));
+        Arc::new(move |m: &Message| {
+            let is_soa = m
+                .queries
+                .first()
+                .is_some_and(|q| *q.name() == n("v.t.") && q.query_type() == RecordType::SOA);
+            if !is_soa {
+                return 0;
+            }
+            soa.fetch_add(1, Ordering::Relaxed);
+            if first.swap(false, Ordering::Relaxed) {
+                10_000
+            } else {
+                0
+            }
+        })
+    };
+    let (v, _dir, only, g) = relayed(&z, as_served(), lag).await;
+    let budget = Duration::from_secs(5);
+    let cut = tokio::time::timeout(
+        Duration::from_secs(1),
+        v.resolve(&g, question("one.nx.v.t", rtype::A), budget, true, false),
+    )
+    .await;
+    assert!(cut.is_err(), "dropped in the middle of its walk");
+    // The held-back SOA question reached the relay before the cut: a bounded wait for its count.
+    let start = std::time::Instant::now();
+    while soa.load(Ordering::Relaxed) == 0 && start.elapsed() < Duration::from_secs(5) {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(
+        soa.load(Ordering::Relaxed),
+        1,
+        "its walk had asked for v.t.'s SOA"
+    );
+    let r = v
+        .resolve(&g, question("two.nx.v.t", rtype::A), budget, true, false)
+        .await
+        .unwrap();
+    assert_eq!(r.verdict, Verdict::Insecure, "the next denial");
+    assert_eq!(soa.load(Ordering::Relaxed), 2, "walked again");
+    let count = || asked(&only);
+    assert_eq!(
+        cost(&v, &g, &count, "three.nx.v.t", rtype::A).await,
+        (Verdict::Insecure, 0, false),
+        "the zone is remembered"
+    );
+}
+
+/// REQ: DNS-011, NFR-004 (ADR-203) — first denials in one zone that come together walk
+/// it once: three at once in `v.t.`, while the proof's SOA answer takes 300 ms, ask that question
+/// once; each is answered as the validation library judged it, and the zone, proven by that one
+/// walk, is remembered.
+#[tokio::test]
+async fn dns_011_offline_concurrent_first_denials_walk_their_zone_once() {
+    let z = Arc::new(zone());
+    let soa = Arc::new(AtomicUsize::new(0));
+    let (v, _dir, only, g) = relayed(&z, as_served(), soa_answers(&soa, "v.t.", 300)).await;
+    let budget = Duration::from_secs(5);
+    let (vr, gr) = (&v, &g);
+    let ask =
+        move |name: &'static str| vr.resolve(gr, question(name, rtype::A), budget, true, false);
+    let (one, two, three) = tokio::join!(ask("one.nx.v.t"), ask("two.nx.v.t"), ask("three.nx.v.t"));
+    let verdicts = [one, two, three].map(|r| r.unwrap().verdict);
+    assert_eq!(verdicts, [Verdict::Insecure; 3]);
+    assert_eq!(soa.load(Ordering::Relaxed), 1, "one walk of v.t.");
+    let count = || asked(&only);
+    assert_eq!(
+        cost(&v, &g, &count, "four.nx.v.t", rtype::A).await,
+        (Verdict::Insecure, 0, false),
+        "the zone is remembered"
+    );
+}
+
+/// REQ: DNS-011 (ADR-203) — a denial's proof that runs out of time doesn't keep the
+/// proof that rescues an answer from running. `old.u.t. AAAA` is a denial whose SOA is its own (the
+/// parked `u.t.` sends an SOA for every name), so its proof walks `u.t.` and `old.u.t.`; their SOA
+/// answers are held back past the validation's deadline, and the denial is answered at that
+/// deadline, not later. `old.u.t. A`, whose answer the validation library judges bogus, is then
+/// still proven insecure: the rescue's walk for `old.u.t.` isn't held back by the failed one.
+#[tokio::test]
+async fn dns_011_offline_a_denial_proof_out_of_time_leaves_the_rescue_alone() {
+    let z = Arc::new(zone());
+    let slow = Arc::new(AtomicBool::new(false));
+    let held = Arc::new(AtomicUsize::new(0));
+    let lag: Lag = {
+        let (slow, held) = (Arc::clone(&slow), Arc::clone(&held));
+        Arc::new(move |m: &Message| {
+            let soa = m
+                .queries
+                .first()
+                .is_some_and(|q| q.query_type() == RecordType::SOA && n("u.t.").zone_of(q.name()));
+            if soa && slow.load(Ordering::Relaxed) {
+                held.fetch_add(1, Ordering::Relaxed);
+                10_000
+            } else {
+                0
+            }
+        })
+    };
+    let (v, _dir, _only, g) = relayed(&z, as_served(), lag).await;
+    let budget = Duration::from_millis(500);
+    slow.store(true, Ordering::Relaxed);
+    let started = std::time::Instant::now();
+    let r = v
+        .resolve(&g, question("old.u.t", rtype::AAAA), budget, true, false)
+        .await
+        .unwrap();
+    let took = started.elapsed();
+    slow.store(false, Ordering::Relaxed);
+    assert_eq!(
+        r.verdict,
+        Verdict::Insecure,
+        "the denial, as the library judged it"
+    );
+    assert!(
+        held.load(Ordering::Relaxed) > 0,
+        "its proof asked for an SOA in u.t."
+    );
+    let deadline = budget * 2;
+    assert!(
+        took >= deadline && took < deadline + Duration::from_millis(500),
+        "the proof ran to the validation's deadline, and no further: {took:?}"
+    );
+    let r = v
+        .resolve(&g, question("old.u.t", rtype::A), budget, true, false)
+        .await
+        .unwrap();
+    assert_eq!(
+        r.verdict,
+        Verdict::Insecure,
+        "rescued: u.t. proven unsigned"
+    );
+}
+
+/// REQ: DNS-011 (ADR-203) — only a NOERROR or NXDOMAIN denial starts the proof: a
+/// SERVFAIL that carries `v.t.`'s SOA (a group passes one on when it is all it has) asks no SOA
+/// question and proves nothing, so `v.t.`'s first NXDOMAIN after it is still validated.
+#[tokio::test]
+async fn dns_011_offline_a_servfail_with_an_soa_starts_no_proof() {
+    let z = Arc::new(zone());
+    let soa = Arc::new(AtomicUsize::new(0));
+    let servfail: Edit = Arc::new(|m: &mut Message| {
+        if asks_for(m, "bad.nx.v.t.") {
+            m.metadata.response_code = ResponseCode::ServFail;
+        }
+        true
+    });
+    let (v, _dir, only, g) = relayed(&z, servfail, soa_answers(&soa, "v.t.", 0)).await;
+    let r = v
+        .resolve(
+            &g,
+            question("bad.nx.v.t", rtype::A),
+            Duration::from_secs(5),
+            true,
+            false,
+        )
+        .await;
+    assert_eq!(
+        soa.load(Ordering::Relaxed),
+        0,
+        "no proof walked v.t.: {:?}",
+        r.map(|r| r.verdict)
+    );
+    let count = || asked(&only);
+    let (verdict, questions, has_bytes) = cost(&v, &g, &count, "nope.nx.v.t", rtype::A).await;
+    assert_eq!(
+        (verdict, has_bytes, questions > 0),
+        (Verdict::Insecure, true, true),
+        "validated, {questions} questions: nothing remembered"
+    );
 }

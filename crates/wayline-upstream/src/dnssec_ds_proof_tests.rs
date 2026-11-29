@@ -572,3 +572,132 @@ fn dns_011_proven_zone_is_remembered_for_its_proof_ttl() {
         "no records: nothing to remember"
     );
 }
+
+/// REQ: DNS-011, NFR-001 (ADR-203) — when the memory of zones proven
+/// unsigned is full, the zones whose proof expired make room first; only when every zone in it
+/// still holds does the half that expires soonest go.
+#[test]
+fn dns_011_expired_proven_zones_make_room_first() {
+    let t0 = std::time::Instant::now();
+    let later = t0 + Duration::from_mins(2);
+    let v = Validator::new(&[], Arc::default());
+    // Half of the zones expire after a minute, the other half hold for 15 minutes.
+    for i in 0..MAX_INSECURE_ZONES {
+        let ttl = if i % 2 == 0 {
+            Duration::from_mins(1)
+        } else {
+            INSECURE_FOR
+        };
+        v.remember_insecure_at(1, format!("z{i}.test"), ttl, t0);
+    }
+    v.remember_insecure_at(1, "new.test".into(), INSECURE_FOR, later);
+    assert!(
+        v.known_insecure_at(1, "www.z1.test", later),
+        "a zone that still holds is kept"
+    );
+    assert!(
+        v.known_insecure_at(1, "www.new.test", later),
+        "the new zone"
+    );
+    assert_eq!(
+        v.insecure.lock().len(),
+        MAX_INSECURE_ZONES / 2 + 1,
+        "the expired zones made room"
+    );
+
+    let v = Validator::new(&[], Arc::default());
+    for i in 0..MAX_INSECURE_ZONES {
+        v.remember_insecure_at(1, format!("z{i}.test"), INSECURE_FOR, t0);
+    }
+    v.remember_insecure_at(1, "new.test".into(), INSECURE_FOR, later);
+    assert_eq!(
+        v.insecure.lock().len(),
+        MAX_INSECURE_ZONES / 2 + 1,
+        "every zone still holds: half of them go, not all"
+    );
+    assert!(v.known_insecure_at(1, "www.new.test", later));
+}
+
+/// REQ: DNS-011, NFR-001 (ADR-203) — a memory full of zones that all still hold
+/// keeps the half that holds longest: the soonest-expiring half goes, so a zone proven to hold
+/// longer (as a rescue's proof with a long TTL) stays, and the new zone is added.
+#[test]
+fn dns_011_a_full_memory_evicts_the_soonest_expiring_half() {
+    let t0 = std::time::Instant::now();
+    let v = Validator::new(&[], Arc::default());
+    // Each zone holds a millisecond longer than the one before; the rescued one longest.
+    for i in 0..MAX_INSECURE_ZONES - 1 {
+        let ttl = Duration::from_millis(1_000 + u64::try_from(i).unwrap());
+        v.remember_insecure_at(1, format!("z{i}.test"), ttl, t0);
+    }
+    v.remember_insecure_at(1, "rescued.test".into(), Duration::from_mins(10), t0);
+    v.remember_insecure_at(1, "new.test".into(), INSECURE_FOR, t0);
+    let half = MAX_INSECURE_ZONES / 2;
+    let known = |zone: &str| v.known_insecure_at(1, &format!("www.{zone}"), t0);
+    assert_eq!(
+        [
+            known("z0.test"),
+            known(&format!("z{}.test", half - 1)),
+            known(&format!("z{half}.test")),
+            known(&format!("z{}.test", MAX_INSECURE_ZONES - 2)),
+            known("rescued.test"),
+            known("new.test"),
+        ],
+        [false, false, true, true, true, true],
+        "the soonest-expiring half went; the later half, the rescued zone and the new one stay"
+    );
+    assert_eq!(v.insecure.lock().len(), MAX_INSECURE_ZONES - half + 1);
+}
+
+/// REQ: DNS-011 (ADR-203) — a denial's SOA gives a hint only for a denial (NOERROR
+/// or NXDOMAIN, no answer records), only when it is at or above the question's name, and only
+/// with at least two labels; the deepest such SOA is the hint.
+#[test]
+fn dns_011_denial_zone_hint_needs_a_denial_and_an_ancestor_soa() {
+    let q = name("x.u.test.");
+    let reply = |rcode: ResponseCode, owners: &[&str], answer: bool| {
+        let mut m = Message::response(1, OpCode::Query);
+        m.metadata.response_code = rcode;
+        m.authorities = owners.iter().map(|o| soa(o, Proof::Insecure)).collect();
+        if answer {
+            let data = RData::A(hickory_net::proto::rr::rdata::A::new(192, 0, 2, 1));
+            m.answers = vec![Record::from_rdata(q.clone(), 300, data)];
+        }
+        m
+    };
+    let hint = |m: Message| denial_zone_hint(&m, &q);
+    let u = Some("u.test".to_owned());
+    assert_eq!(
+        [
+            ResponseCode::NoError,
+            ResponseCode::NXDomain,
+            ResponseCode::ServFail,
+            ResponseCode::Refused,
+            ResponseCode::FormErr,
+            ResponseCode::NotImp,
+        ]
+        .map(|rc| hint(reply(rc, &["u.test."], false))),
+        [u.clone(), u.clone(), None, None, None, None],
+        "NODATA and NXDOMAIN only"
+    );
+    assert_eq!(
+        hint(reply(ResponseCode::NoError, &["u.test."], true)),
+        None,
+        "answers"
+    );
+    assert_eq!(
+        hint(reply(ResponseCode::NXDomain, &["other.test."], false)),
+        None,
+        "an SOA not at or above the name"
+    );
+    assert_eq!(
+        hint(reply(ResponseCode::NXDomain, &["test."], false)),
+        None,
+        "an SOA of one label"
+    );
+    assert_eq!(
+        hint(reply(ResponseCode::NXDomain, &["test.", "u.test."], false)),
+        u,
+        "the deepest of several"
+    );
+}
