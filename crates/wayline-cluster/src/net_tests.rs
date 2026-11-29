@@ -3489,7 +3489,7 @@ async fn clu_001_a_plain_replica_moves_to_the_primary_once_after_a_failback() {
 // REQ: CLU-001 (ADR-205) — the fetch tries the primary a verified version names before this
 // node's own link to another node that said it's primary: a node serves only the blobs it
 // published, and the fetch doesn't go on to the next URL after an answer. Here the member table
-// has two primaries (one from a Hello that is stale now, as a node on 0.8.x elected on an open
+// has two primaries (one from a Hello that is stale now, as a node on 0.9.0 or earlier elected on an open
 // stream, or one that stepped down there, leaves it), the link is to the stale one, and the
 // version names the other. The fetch used to go over the link, get 404, and retry every 2 s.
 // (One scenario: two primaries in the member table, the link to the wrong one, an apply.)
