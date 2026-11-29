@@ -95,6 +95,8 @@ services:
 - Schema in `wayline-config`, with a JSON Schema generated for editor completion (`wayline config schema`). Startup validation reports every error with its path, and `wayline config check file.toml` validates a file offline.
 - Every config struct has `#[serde(deny_unknown_fields)]`. Config migrations are versioned (`config_version = 1`).
 - Hot reload never drops queries: listener changes bind new sockets before closing old ones.
+- A listener that can't bind stops no other listener change: every entry is tried, the removals are made, and a listener whose new settings fail on the same address is bound again with its previous ones (OPS-009, ADR-200).
+- A protocol with a listener that could not be bound in a reload keeps all of its listeners that the reload would have closed, so a failed move keeps its old address answering; each kept listener is named in a warning, and in the error unless it holds a port in use (ADR-200, the owner's decision under AGENTS.md rule 3).
 
 ## 6. Security
 - **Auth (API-003/004) — two supported identity sources, no LDAP:**
