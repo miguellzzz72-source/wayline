@@ -69,7 +69,7 @@ sudo -u wayline /usr/local/bin/wayline auth setup-token -c /etc/wayline/wayline.
 ```
 **Guided setup.** Run in a terminal on a new machine, the installer asks one question first: press Enter for the recommended settings (the starter config: encrypted upstreams, one balanced blocklist, a 7-day query log), or choose **Walk me through the options**. Each step shows its default in `[brackets]`; Enter or `skip` keeps it:
 1. **Builds:** releases or edge.
-2. **Upstreams:** Cloudflare and Quad9 (encrypted, the default), one provider (Cloudflare, Quad9, Google, Mullvad, AdGuard), plain DNS for networks that block port 853, or your own server.
+2. **Upstreams:** Cloudflare and Quad9 (encrypted, the default), one provider (Cloudflare, Quad9, Google, Mullvad, AdGuard), Alibaba and Tencent together (AliDNS and DNSPod, whichever is faster), plain DNS for networks that block port 853, or your own server.
 3. **Starting blocklists:** one or more of HaGeZi Pro (the default), Light, Pro++, Threat Intelligence, Steven Black's hosts, and OISD small, or none (add lists later on the Lists page).
 4. **Where DNS listens:** every address, or one.
 5. **systemd-resolved:** turn its stub listener off if it holds port 53.

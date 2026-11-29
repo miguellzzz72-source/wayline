@@ -133,8 +133,9 @@ msg_en() {
     upstream_4) printf '%s' 'Google, encrypted' ;;
     upstream_5) printf '%s' 'Mullvad, encrypted' ;;
     upstream_6) printf '%s' 'AdGuard, encrypted (also blocks ads)' ;;
-    upstream_7) printf '%s' 'Cloudflare and Quad9, plain DNS (for networks that block port 853)' ;;
-    upstream_8) printf 'your own: %s' "$2" ;;
+    upstream_7) printf '%s' 'Alibaba and Tencent (AliDNS and DNSPod), encrypted, whichever is faster' ;;
+    upstream_8) printf '%s' 'Cloudflare and Quad9, plain DNS (for networks that block port 853)' ;;
+    upstream_9) printf 'your own: %s' "$2" ;;
     list_1) printf '%s' 'HaGeZi Pro: ads, trackers, and more; the balanced choice' ;;
     list_2) printf '%s' 'HaGeZi Light: fewer names, the safest picks' ;;
     list_3) printf '%s' 'HaGeZi Pro++: stricter, may need an occasional allow' ;;
@@ -317,8 +318,9 @@ msg_zh_hans() {
     upstream_4) printf '%s' 'Google，加密' ;;
     upstream_5) printf '%s' 'Mullvad，加密' ;;
     upstream_6) printf '%s' 'AdGuard，加密（也会拦截广告）' ;;
-    upstream_7) printf '%s' 'Cloudflare 和 Quad9，明文 DNS（适用于封锁 853 端口的网络）' ;;
-    upstream_8) printf '你自己的：%s' "$2" ;;
+    upstream_7) printf '%s' '阿里和腾讯（AliDNS 和 DNSPod），加密，取较快的一个' ;;
+    upstream_8) printf '%s' 'Cloudflare 和 Quad9，明文 DNS（适用于封锁 853 端口的网络）' ;;
+    upstream_9) printf '你自己的：%s' "$2" ;;
     list_1) printf '%s' 'HaGeZi Pro：广告、跟踪器及其他；均衡之选' ;;
     list_2) printf '%s' 'HaGeZi Light：规则更少，最稳妥的选择' ;;
     list_3) printf '%s' 'HaGeZi Pro++：更严格，偶尔需要放行' ;;
@@ -750,11 +752,11 @@ guided() {
 
   echo
   msg upstreams_title
-  for i in 1 2 3 4 5 6 7; do printf '   %s) %s\n' "$i" "$(upstream_label "$i")"; done
-  printf '   8) %s\n' "$(msg upstream_own)"
-  choose ask_which_indented "$UPSTREAMS" 8
+  for i in 1 2 3 4 5 6 7 8; do printf '   %s) %s\n' "$i" "$(upstream_label "$i")"; done
+  printf '   9) %s\n' "$(msg upstream_own)"
+  choose ask_which_indented "$UPSTREAMS" 9
   UPSTREAMS=$REPLY
-  if [ "$UPSTREAMS" = 8 ]; then
+  if [ "$UPSTREAMS" = 9 ]; then
     ask ask_address "udp://192.168.1.1"
     CUSTOM_URL=$REPLY
     case "$CUSTOM_URL" in *://*) ;; *) CUSTOM_URL="udp://$CUSTOM_URL" ;; esac
@@ -877,9 +879,15 @@ write_config() { # file
     fi
     echo
     msg config_upstreams "$(upstream_label "$UPSTREAMS")"
-    up() { # name url [tls name]
+    up() { # name url [tls name] [bootstrap servers, space-separated]
       printf '[[upstream]]\nname = "%s"\nurl = "%s"\n' "$1" "$2"
       if [ -n "${3:-}" ]; then printf 'tls_server_name = "%s"\n' "$3"; fi
+      if [ -n "${4:-}" ]; then
+        printf 'bootstrap = ['
+        _sep=
+        for _b in $4; do printf '%s"%s"' "$_sep" "$_b"; _sep=', '; done
+        printf ']\n'
+      fi
       echo
     }
     case "$UPSTREAMS" in
@@ -889,8 +897,9 @@ write_config() { # file
       4) up google "tls://8.8.8.8:853" dns.google; up google-2 "tls://8.8.4.4:853" dns.google; M='"google", "google-2"' ;;
       5) up mullvad "tls://194.242.2.2:853" dns.mullvad.net; M='"mullvad"' ;;
       6) up adguard "tls://94.140.14.14:853" dns.adguard-dns.com; up adguard-2 "tls://94.140.15.15:853" dns.adguard-dns.com; M='"adguard", "adguard-2"' ;;
-      7) up cloudflare "udp://1.1.1.1"; up quad9 "udp://9.9.9.9"; M='"cloudflare", "quad9"' ;;
-      8) up mine "$CUSTOM_URL" "$CUSTOM_SNI"; M='"mine"' ;;
+      7) up alibaba "tls://223.5.5.5:853" dns.alidns.com; up tencent "tls://dot.pub:853" "" 119.29.29.29; M='"alibaba", "tencent"' ;;
+      8) up cloudflare "udp://1.1.1.1"; up quad9 "udp://9.9.9.9"; M='"cloudflare", "quad9"' ;;
+      9) up mine "$CUSTOM_URL" "$CUSTOM_SNI"; M='"mine"' ;;
     esac
     case "$M" in *,*) S=fastest ;; *) S=failover ;; esac
     printf '[[upstream_group]]\nname = "default"\nmembers = [%s]\nstrategy = "%s"\n' "$M" "$S"
