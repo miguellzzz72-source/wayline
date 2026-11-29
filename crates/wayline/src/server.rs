@@ -1956,10 +1956,18 @@ fn cache_dump_path(cfg: &Config) -> PathBuf {
 }
 
 /// What the cached answers depend on besides the question: upstreams and routes (a "view"
-/// is a position in them). A dump taken under other routing isn't loaded.
+/// is a position in them), and the DNSSEC setting they were cached under (REQ: DNS-011: its mode
+/// and negative trust anchors). A dump taken under other routing or another DNSSEC setting
+/// isn't loaded.
 fn cache_fingerprint(cfg: &Config) -> u64 {
-    let b =
-        serde_json::to_vec(&(&cfg.upstream, &cfg.upstream_group, &cfg.route)).unwrap_or_default();
+    let b = serde_json::to_vec(&(
+        &cfg.upstream,
+        &cfg.upstream_group,
+        &cfg.route,
+        &cfg.dnssec.mode,
+        &cfg.dnssec.negative_trust_anchors,
+    ))
+    .unwrap_or_default();
     let h = blake3::hash(&b);
     u64::from_le_bytes(h.as_bytes()[..8].try_into().unwrap_or([0; 8]))
 }
@@ -2250,6 +2258,24 @@ mod tests {
 
     use super::*;
     use crate::pipeline::{Handler, Policy};
+
+    /// REQ: DNS-009, DNS-011 — a cache dump is loaded only under the DNSSEC setting it was taken
+    /// under: the mode and the negative trust anchors are part of its fingerprint, and equal
+    /// settings give equal fingerprints (other DNSSEC keys don't count).
+    #[test]
+    fn dns_009_the_cache_fingerprint_covers_the_dnssec_setting() {
+        let of = |t: &str| cache_fingerprint(&toml::from_str::<Config>(t).unwrap());
+        let validate = "[dnssec]\nmode = \"validate\"\n";
+        let nta = "[dnssec]\nmode = \"validate\"\nnegative_trust_anchors = [\"corp.example\"]\n";
+        assert_ne!(of(""), of(validate), "off and validate");
+        assert_ne!(of(validate), of(nta), "a negative trust anchor more");
+        assert_eq!(of(validate), of(validate), "equal settings");
+        assert_eq!(
+            of(validate),
+            of("[dnssec]\nmode = \"validate\"\naggressive_nsec = false\n"),
+            "another DNSSEC key"
+        );
+    }
 
     // REQ: OBS-037 — `cluster.local` is internal only with Kubernetes on; `[telemetry]
     // internal_names` adds suffixes; private reverse lookups always are; validation refuses a

@@ -1,10 +1,12 @@
-//! REQ: OBS-001, DNS-011, DNS-013 (ADR-202) — the DNSSEC stage of a client's validated miss:
-//! its time in the query event, and what the client is told when it outlasts the client's wait.
-//! Through the pipeline, with upstreams on 127.0.0.1 and validation in `permissive` mode (an
-//! answer these upstreams can't prove is still served).
+//! REQ: OBS-001, DNS-011, DNS-013 (ADR-202, ADR-098) — the DNSSEC stage of a client's validated
+//! miss: its time in the query event, what the client is told when it outlasts the client's wait,
+//! and the AD bit of an answer the miss fetches without validation. Through the pipeline, with
+//! upstreams on 127.0.0.1 and validation mostly in `permissive` mode (an answer these upstreams
+//! can't prove is still served).
 
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use wayline_cache::{Cache, CachePolicy};
@@ -36,13 +38,18 @@ const FIRST_ANSWER: Duration = Duration::from_millis(500);
 
 /// A query for `name` A with DO set (`cd`: checking disabled).
 fn query(name: &str, id: u16, cd: bool) -> Vec<u8> {
+    typed_query(name, rtype::A, id, cd)
+}
+
+/// A query for `name` `qtype` with DO set (`cd`: checking disabled).
+fn typed_query(name: &str, qtype: u16, id: u16, cd: bool) -> Vec<u8> {
     let mut buf = [0u8; 512];
     let n = NameBuf::from_presentation(name).unwrap();
     let len = build_query(
         &mut buf,
         id,
         &n,
-        rtype::A,
+        qtype,
         1,
         true,
         Some(EdnsOut {
@@ -70,17 +77,35 @@ fn meta() -> RequestMeta {
 /// A pipeline with query budget `budget`, DNSSEC validation in `permissive` mode, and one
 /// upstream at `up` in its default group.
 fn validating_pipeline(up: SocketAddr, budget: Duration) -> Arc<Pipeline> {
+    pipeline_in_mode(up, budget, Some("permissive"), "")
+}
+
+/// The configuration of these tests: one upstream at `up` in the default group, DNSSEC
+/// validation in `mode` (`None`: no `[dnssec]` section, so off), then `extra` (more `[dnssec]`
+/// keys, or tables of their own).
+fn config(up: SocketAddr, mode: Option<&str>, extra: &str) -> wayline_config::Config {
+    let dnssec = mode.map_or_else(String::new, |m| format!("[dnssec]\nmode = \"{m}\"\n"));
     let toml = format!(
         "[[upstream]]\nname = \"u\"\nurl = \"udp://{up}\"\n\
          [[upstream_group]]\nname = \"default\"\nmembers = [\"u\"]\n\
-         [dnssec]\nmode = \"permissive\"\n"
+         {dnssec}{extra}"
     );
-    let cfg: wayline_config::Config = wayline_config::Loader::new()
+    wayline_config::Loader::new()
         .toml_str("t.toml", toml)
         .env(Vec::<(String, String)>::new())
         .load()
         .unwrap()
-        .config;
+        .config
+}
+
+/// [`validating_pipeline`] with [`config`]`(up, mode, extra)`.
+fn pipeline_in_mode(
+    up: SocketAddr,
+    budget: Duration,
+    mode: Option<&str>,
+    extra: &str,
+) -> Arc<Pipeline> {
+    let cfg = config(up, mode, extra);
     let p = Pipeline::new(
         Settings {
             budget,
@@ -377,4 +402,477 @@ async fn dns_013_ede_22_keeps_no_upstream_answered_when_a_second_try_runs() {
         })
         .collect();
     assert_eq!(timed, [0, 0], "no validation time: no answer came");
+}
+
+/// The questions a [`recording_upstream`] got: each name's wire form, its type, and whether CD
+/// was set (the validator's questions set it; a client's here don't).
+type Seen = Arc<std::sync::Mutex<Vec<(Vec<u8>, u16, bool)>>>;
+
+/// An upstream on 127.0.0.1 that answers an A question with an address and anything else with a
+/// NODATA with an SOA, and records every question it gets.
+async fn recording_upstream() -> (SocketAddr, Seen) {
+    let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let addr = sock.local_addr().unwrap();
+    let seen: Seen = Arc::default();
+    let record = Arc::clone(&seen);
+    tokio::spawn(async move {
+        let mut buf = [0u8; 512];
+        while let Ok((len, from)) = sock.recv_from(&mut buf).await {
+            let Ok(question) = parse_query(&buf[..len]) else {
+                continue;
+            };
+            record.lock().unwrap().push((
+                question.qname.as_wire().to_vec(),
+                question.qtype,
+                question.header.flags.cd(),
+            ));
+            let mut out = [0u8; 512];
+            let mut reply = ResponseBuilder::new(&question, &mut out, rcode::NOERROR).unwrap();
+            if question.qtype == rtype::A {
+                reply.answer_a(60, Ipv4Addr::new(192, 0, 2, 8)).unwrap();
+            } else {
+                reply.authority_soa(60).unwrap();
+            }
+            let size = reply.finish(None).unwrap();
+            let _ = sock.send_to(&out[..size], from).await;
+        }
+    });
+    (addr, seen)
+}
+
+/// Whether `seen` holds an A question for `name` with CD set: the validator asked it.
+fn validator_asked(seen: &Seen, name: &str) -> bool {
+    let wire = NameBuf::from_presentation(name).unwrap();
+    seen.lock()
+        .unwrap()
+        .iter()
+        .any(|(n, t, cd)| *n == wire.as_wire() && *t == rtype::A && *cd)
+}
+
+/// REQ: DNS-011 — a negative trust anchor covers its own name and the names below it, label by
+/// label: under the anchor `corp.example.com`, the anchor and `www.corp.example.com` aren't
+/// validated, while the name whose first label is `x.corp`, under `example.com`, is.
+#[tokio::test]
+async fn dns_011_a_negative_trust_anchor_is_matched_by_label() {
+    let (up, seen) = recording_upstream().await;
+    let nta = "negative_trust_anchors = [\"corp.example.com\"]\n";
+    let p = pipeline_in_mode(up, Duration::from_secs(2), Some("permissive"), nta);
+    let names = [
+        r"x\.corp.example.com",
+        "www.corp.example.com",
+        "corp.example.com",
+    ];
+    for (id, name) in (1u16..).zip(names) {
+        let _ = answer(&p, &typed_query(name, rtype::A, id, false)).await;
+    }
+    assert_eq!(
+        names.map(|n| validator_asked(&seen, n)),
+        [true, false, false],
+        "validated: the dotted label; not: below the anchor, the anchor"
+    );
+}
+
+/// REQ: DNS-011 — the question's name reaches the validation library and the upstream as it was
+/// asked, label by label: a label byte 0x8D (`\141` in decimal escapes) is not taken for another
+/// name in the memory of unsigned zones (`a.example.` is remembered), and every A question the
+/// upstream gets is for that name as asked.
+#[tokio::test]
+async fn dns_011_a_question_name_is_passed_on_label_by_label() {
+    let (up, seen) = recording_upstream().await;
+    let p = pipeline_in_mode(up, Duration::from_secs(2), Some("validate"), "");
+    let state = p.state.load_full();
+    let group = state.router.group("default").unwrap();
+    let dnssec = p.dnssec.load_full().unwrap();
+    dnssec
+        .validator
+        .remember_unsigned_zone_for_tests(group, "a.example");
+    let name = r"www.\141.example";
+    let _ = answer(&p, &typed_query(name, rtype::A, 1, false)).await;
+    let wire = NameBuf::from_presentation(name).unwrap();
+    let questions: Vec<_> = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(_, t, _)| *t == rtype::A)
+        .cloned()
+        .collect();
+    assert!(
+        validator_asked(&seen, name),
+        "validated, not taken for a name under a.example.: {questions:02x?}"
+    );
+    assert!(
+        questions.iter().all(|(n, _, _)| *n == wire.as_wire()),
+        "every A question for the name as asked: {questions:02x?}"
+    );
+}
+
+/// REQ: DNS-011 — a name with a label that starts with `-`, or holds a character other than a
+/// letter, a digit, `-` or `_`, is validated and answered as any other name is.
+#[tokio::test]
+async fn dns_011_any_label_is_validated_and_answered() {
+    let (up, seen) = recording_upstream().await;
+    let p = validating_pipeline(up, Duration::from_secs(2));
+    let names = ["-lead.example", "b!ng.example"];
+    let mut got = Vec::new();
+    for (id, name) in (1u16..).zip(names) {
+        let (resp, _) = answer(&p, &typed_query(name, rtype::A, id, false)).await;
+        got.push((
+            summarize(&resp).unwrap().rcode,
+            resp.windows(4).any(|w| w == [192, 0, 2, 8]),
+            validator_asked(&seen, name),
+        ));
+    }
+    assert_eq!(
+        got,
+        [(rcode::NOERROR, true, true); 2],
+        "for each name: the RCODE, the address in the answer, and whether it was validated"
+    );
+}
+
+/// REQ: DNS-011 — the same names in `validate`, under a zone in the memory of unsigned zones: an
+/// ordinary name there asks the validator nothing and is answered; a name with such a label isn't
+/// matched against that memory (its key is no name the memory reads), so it is validated in full,
+/// and these upstreams' unsigned answers stay refused (SERVFAIL).
+#[tokio::test]
+async fn dns_011_any_label_is_validated_in_validate_mode_too() {
+    let (up, seen) = recording_upstream().await;
+    let p = pipeline_in_mode(up, Duration::from_secs(2), Some("validate"), "");
+    let state = p.state.load_full();
+    let group = state.router.group("default").unwrap();
+    let dnssec = p.dnssec.load_full().unwrap();
+    dnssec
+        .validator
+        .remember_unsigned_zone_for_tests(group, "unsigned.example");
+    let names = [
+        "www.unsigned.example",
+        "-lead.unsigned.example",
+        "b!ng.unsigned.example",
+    ];
+    let mut got = Vec::new();
+    for (id, name) in (1u16..).zip(names) {
+        let (resp, _) = answer(&p, &typed_query(name, rtype::A, id, false)).await;
+        got.push((
+            summarize(&resp).unwrap().rcode,
+            validator_asked(&seen, name),
+        ));
+    }
+    assert_eq!(
+        got,
+        [
+            (rcode::NOERROR, false),
+            (rcode::SERVFAIL, true),
+            (rcode::SERVFAIL, true)
+        ],
+        "for each name: the RCODE, and whether the validator asked for it"
+    );
+}
+
+/// An upstream on 127.0.0.1 that sets AD on every answer: an address for an A question, a NODATA
+/// with an SOA for anything else. With how many questions of type `counted` it got.
+async fn ad_upstream(counted: u16) -> (SocketAddr, Arc<AtomicUsize>) {
+    let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let addr = sock.local_addr().unwrap();
+    let asked = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&asked);
+    tokio::spawn(async move {
+        let mut buf = [0u8; 512];
+        while let Ok((len, from)) = sock.recv_from(&mut buf).await {
+            let Ok(question) = parse_query(&buf[..len]) else {
+                continue;
+            };
+            if question.qtype == counted {
+                seen.fetch_add(1, Ordering::Relaxed);
+            }
+            let mut out = [0u8; 512];
+            let mut reply = ResponseBuilder::new(&question, &mut out, rcode::NOERROR).unwrap();
+            if question.qtype == rtype::A {
+                reply.answer_a(60, Ipv4Addr::new(192, 0, 2, 8)).unwrap();
+            } else {
+                reply.authority_soa(60).unwrap();
+            }
+            let size = reply.finish(None).unwrap();
+            // The AD bit: header byte 3, 0x20.
+            out[3] |= 0x20;
+            let _ = sock.send_to(&out[..size], from).await;
+        }
+    });
+    (addr, asked)
+}
+
+/// Whether `resp` has the AD bit set.
+fn has_ad(resp: &[u8]) -> bool {
+    wayline_proto::header::flags(resp).ad()
+}
+
+/// REQ: DNS-011 (ADR-098) — an answer fetched without validation never carries AD, whatever the
+/// upstream set, to a client that sets DO, neither when it is served nor later from the cache:
+/// - (a) a name under a zone proven unsigned, in `validate` (the validator asks nothing, and the
+///   pipeline fetches the answer);
+/// - (b) a validation that left nothing to serve, in `permissive` (a NODATA these upstreams can't
+///   prove with the real root's keys: it ends bogus, and the pipeline fetches it).
+#[tokio::test]
+async fn dns_011_unvalidated_fetch_never_carries_the_upstreams_ad() {
+    let (up, asked) = ad_upstream(rtype::A).await;
+    let p = pipeline_in_mode(up, Duration::from_secs(2), Some("validate"), "");
+    let state = p.state.load_full();
+    let group = state.router.group("default").unwrap();
+    let dnssec = p.dnssec.load_full().unwrap();
+    dnssec
+        .validator
+        .remember_unsigned_zone_for_tests(group, "unsigned.example");
+    let a = asked_twice(&p, "www.unsigned.example", rtype::A, false, &asked).await;
+
+    let (up, asked) = ad_upstream(rtype::AAAA).await;
+    let p = validating_pipeline(up, Duration::from_secs(2));
+    let b = asked_twice(&p, "nodata.example", rtype::AAAA, false, &asked).await;
+
+    assert_eq!(
+        [a, b],
+        [
+            ([false, false], true, 1, NO_AD),
+            ([false, false], true, 2, NO_AD)
+        ],
+        "for (a) and (b): AD on the answer served and on the one from the cache, whether the \
+         second came from the cache, the questions of its type the upstream got for the first \
+         (the fetch's; then the validator's and the fetch's), and the served header's flags"
+    );
+}
+
+/// The flag bytes (header bytes 2 and 3) of an answer of [`ad_upstream`] to a client that set RD:
+/// QR and RD, then RA and AD. [`NO_AD`] is the same without AD.
+const WITH_AD: [u8; 2] = [0x81, 0xa0];
+const NO_AD: [u8; 2] = [0x81, 0x80];
+
+/// What `p` answers a client that sets DO (and CD with `cd`) for `name` `qtype`, asked twice:
+/// whether each answer has AD, whether the second came from the cache, how many questions of that
+/// type `asked` counted for the first, and the first answer's flag bytes (header bytes 2 and 3).
+async fn asked_twice(
+    p: &Arc<Pipeline>,
+    name: &str,
+    qtype: u16,
+    cd: bool,
+    asked: &AtomicUsize,
+) -> ([bool; 2], bool, usize, [u8; 2]) {
+    let (first, at_once) = answer(p, &typed_query(name, qtype, 1, cd)).await;
+    assert!(!at_once, "{name}: a miss");
+    let questions = asked.load(Ordering::Relaxed);
+    let (cached, at_once) = answer(p, &typed_query(name, qtype, 2, cd)).await;
+    for resp in [&first, &cached] {
+        assert_eq!(summarize(resp).unwrap().rcode, rcode::NOERROR, "{name}");
+    }
+    (
+        [has_ad(&first), has_ad(&cached)],
+        at_once,
+        questions,
+        [first[2], first[3]],
+    )
+}
+
+/// [`asked_twice`] for `name` A through a new pipeline in `mode` with `extra` (see [`config`]) in
+/// front of a new [`ad_upstream`].
+async fn ad_case(
+    mode: Option<&str>,
+    extra: &str,
+    name: &str,
+    cd: bool,
+) -> ([bool; 2], bool, usize, [u8; 2]) {
+    let (up, asked) = ad_upstream(rtype::A).await;
+    let p = pipeline_in_mode(up, Duration::from_secs(2), mode, extra);
+    asked_twice(&p, name, rtype::A, cd, &asked).await
+}
+
+/// REQ: DNS-011 (ADR-098) — with DNSSEC validation on, an answer not validated here never carries
+/// AD, whatever the upstream set, neither when it is served nor later from the cache; only that
+/// bit of the header differs from the upstream's:
+/// - (c) a client that sets CD (and DO), in `validate`;
+/// - (d) a name under a negative trust anchor;
+/// - (e) a name under a route with `dnssec_nta = true`;
+/// - (f) with validation off (no `[dnssec]`), the upstream's AD is kept for a client that sets DO.
+#[tokio::test]
+async fn dns_011_answers_not_validated_here_never_carry_the_upstreams_ad() {
+    let validate = Some("validate");
+    let c = ad_case(validate, "", "checking.example", true).await;
+    let nta = "negative_trust_anchors = [\"corp.example\"]\n";
+    let d = ad_case(validate, nta, "www.corp.example", false).await;
+    let route = "[[route]]\nmatch_suffix = [\"lan.example\"]\nupstream_group = \"default\"\n\
+                 dnssec_nta = true\n";
+    let e = ad_case(validate, route, "www.lan.example", false).await;
+    let f = ad_case(None, "", "plain.example", false).await;
+    // With CD, the upstream's answer (and so ours) has CD set too.
+    let cd = 0x10;
+    assert_eq!(
+        [c, d, e, f],
+        [
+            ([false, false], true, 1, [NO_AD[0], NO_AD[1] | cd]),
+            ([false, false], true, 1, NO_AD),
+            ([false, false], true, 1, NO_AD),
+            ([true, true], true, 1, WITH_AD),
+        ],
+        "for (c) to (f): AD on the answer served and on the one from the cache, whether the second \
+         came from the cache, the A questions the upstream got for the first, and its flag bytes"
+    );
+}
+
+/// REQ: DNS-011 (ADR-098) — clearing AD changes that bit only: the answer keeps its length, and
+/// every other byte is as it was.
+#[test]
+fn dns_011_clearing_ad_changes_only_that_bit() {
+    let req = query("bit.example", 7, true);
+    let q = parse_query(&req).unwrap();
+    let mut out = [0u8; 512];
+    let mut reply = ResponseBuilder::new(&q, &mut out, rcode::NOERROR).unwrap();
+    reply.answer_a(60, Ipv4Addr::new(192, 0, 2, 9)).unwrap();
+    let size = reply.finish(None).unwrap();
+    let mut msg = out[..size].to_vec();
+    msg[3] |= 0x20;
+    let before = msg.clone();
+    super::without_ad(&mut msg);
+    let changed: Vec<(usize, u8, u8)> = before
+        .iter()
+        .zip(&msg)
+        .enumerate()
+        .filter(|(_, (was, now))| was != now)
+        .map(|(i, (was, now))| (i, *was, *now))
+        .collect();
+    assert_eq!(msg.len(), before.len(), "the same length");
+    assert_eq!(
+        changed,
+        [(3, before[3], before[3] & !0x20)],
+        "byte 3's 0x20 only"
+    );
+}
+
+/// Whether `p`'s cache holds an answer for `name`.
+fn cached(p: &Pipeline, name: &str) -> bool {
+    let n = NameBuf::from_presentation(name).unwrap();
+    !p.cache.inspect(&n, Instant::now()).is_empty()
+}
+
+/// REQ: DNS-011, DNS-009 (ADR-098) — answers cached under one DNSSEC setting don't outlive a change
+/// of it: a change of mode (off to `validate`, `permissive` to `validate`, `validate` to off)
+/// drops the cache; a negative trust anchor that is removed, or added, drops the names under it,
+/// and only them; the same setting again drops nothing.
+#[tokio::test]
+async fn dns_011_a_dnssec_change_drops_what_was_cached_under_the_old_setting() {
+    let (up, _) = ad_upstream(rtype::A).await;
+    let p = pipeline_in_mode(up, Duration::from_secs(2), None, "");
+    let _ = answer(&p, &typed_query("www.example", rtype::A, 1, false)).await;
+    assert!(cached(&p, "www.example"), "cached with validation off");
+    p.set_dnssec(&config(up, Some("validate"), ""));
+    assert!(
+        !cached(&p, "www.example"),
+        "dropped when validation is turned on"
+    );
+
+    let nta = "negative_trust_anchors = [\"corp.example\"]\n";
+    let p = pipeline_in_mode(up, Duration::from_secs(2), Some("validate"), nta);
+    let _ = answer(&p, &typed_query("www.corp.example", rtype::A, 2, false)).await;
+    // With CD: cached without validation, under no anchor.
+    let _ = answer(&p, &typed_query("keep.example", rtype::A, 3, true)).await;
+    assert!(cached(&p, "www.corp.example") && cached(&p, "keep.example"));
+    p.set_dnssec(&config(up, Some("validate"), ""));
+    assert_eq!(
+        (cached(&p, "www.corp.example"), cached(&p, "keep.example")),
+        (false, true),
+        "the removed anchor's names, and only them"
+    );
+    p.set_dnssec(&config(up, Some("validate"), ""));
+    assert!(cached(&p, "keep.example"), "the same setting drops nothing");
+
+    // An anchor added drops the names under it (cached with CD before), and only them.
+    let _ = answer(&p, &typed_query("www.corp.example", rtype::A, 4, true)).await;
+    assert!(cached(&p, "www.corp.example"));
+    p.set_dnssec(&config(up, Some("validate"), nta));
+    assert_eq!(
+        (cached(&p, "www.corp.example"), cached(&p, "keep.example")),
+        (false, true),
+        "the added anchor's names, and only them"
+    );
+
+    // The other changes of mode: `permissive` to `validate`, then `validate` to off.
+    let p = pipeline_in_mode(up, Duration::from_secs(2), Some("permissive"), "");
+    let _ = answer(&p, &typed_query("first.example", rtype::A, 5, true)).await;
+    assert!(cached(&p, "first.example"));
+    p.set_dnssec(&config(up, Some("validate"), ""));
+    assert!(!cached(&p, "first.example"), "permissive to validate");
+    let _ = answer(&p, &typed_query("second.example", rtype::A, 6, true)).await;
+    assert!(cached(&p, "second.example"));
+    p.set_dnssec(&config(up, None, ""));
+    assert!(!cached(&p, "second.example"), "validate to off");
+}
+
+/// An upstream on 127.0.0.1 that answers as [`ad_upstream`] does (with AD), wakes `received` at
+/// each question, and holds every answer until `release` has permits.
+async fn held_upstream() -> (SocketAddr, Arc<tokio::sync::Notify>, Arc<Semaphore>) {
+    let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let addr = sock.local_addr().unwrap();
+    let received = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(Semaphore::new(0));
+    let (got, gate) = (Arc::clone(&received), Arc::clone(&release));
+    tokio::spawn(async move {
+        let mut buf = [0u8; 512];
+        while let Ok((len, from)) = sock.recv_from(&mut buf).await {
+            let Ok(question) = parse_query(&buf[..len]) else {
+                continue;
+            };
+            let mut out = [0u8; 512];
+            let mut reply = ResponseBuilder::new(&question, &mut out, rcode::NOERROR).unwrap();
+            if question.qtype == rtype::A {
+                reply.answer_a(60, Ipv4Addr::new(192, 0, 2, 8)).unwrap();
+            } else {
+                reply.authority_soa(60).unwrap();
+            }
+            let size = reply.finish(None).unwrap();
+            // The AD bit: header byte 3, 0x20.
+            out[3] |= 0x20;
+            got.notify_one();
+            let (bytes, sock, gate) = (out[..size].to_vec(), Arc::clone(&sock), Arc::clone(&gate));
+            tokio::spawn(async move {
+                // Held until released (a permit is taken and given back, so it stays open).
+                let _open = gate.acquire().await;
+                let _ = sock.send_to(&bytes, from).await;
+            });
+        }
+    });
+    (addr, received, release)
+}
+
+/// REQ: DNS-011, DNS-009 (ADR-098) — an answer still being fetched when the DNSSEC setting changes
+/// is served, and not cached: the reload's change happens while the upstream holds the answer,
+/// which is then released.
+/// - (i) validation turned on (off to `validate`): the answer carries the upstream's AD;
+/// - (ii) `permissive` to `validate`: the answer that `permissive` would cache;
+/// - (iii) a negative trust anchor removed while a name under it is fetched.
+#[tokio::test]
+async fn dns_011_an_answer_fetched_across_a_dnssec_change_is_not_cached() {
+    let nta = "negative_trust_anchors = [\"corp.example\"]\n";
+    let cases = [
+        (None, "", "on.example"),
+        (Some("permissive"), "", "strict.example"),
+        (Some("validate"), nta, "www.corp.example"),
+    ];
+    let mut got = Vec::new();
+    for (mode, extra, name) in cases {
+        let (up, received, release) = held_upstream().await;
+        let p = pipeline_in_mode(up, Duration::from_secs(2), mode, extra);
+        let client = {
+            let (p, req) = (Arc::clone(&p), typed_query(name, rtype::A, 1, false));
+            tokio::spawn(async move { answer(&p, &req).await })
+        };
+        received.notified().await;
+        p.set_dnssec(&config(up, Some("validate"), ""));
+        release.add_permits(1_000);
+        let (resp, at_once) = client.await.unwrap();
+        got.push((name, at_once, summarize(&resp).is_ok(), cached(&p, name)));
+    }
+    assert_eq!(
+        got,
+        [
+            ("on.example", false, true, false),
+            ("strict.example", false, true, false),
+            ("www.corp.example", false, true, false),
+        ],
+        "for each change: the name, whether it was answered at once, whether it was answered, and \
+         whether it is cached"
+    );
 }

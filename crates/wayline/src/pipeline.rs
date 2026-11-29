@@ -673,6 +673,10 @@ pub(crate) struct Pipeline {
     rt: Option<tokio::runtime::Handle>,
     /// DNSSEC validation (DNS-011), when `[dnssec] mode` isn't `off`; replaced on reload.
     dnssec: ArcSwapOption<Dnssec>,
+    /// REQ: DNS-011, DNS-009 — counts the changes of the DNSSEC setting that dropped cached
+    /// answers ([`Self::drop_cached_under`]); a miss caches its answer only if it is unchanged
+    /// since the miss began ([`Self::cache_if_current`]).
+    dnssec_epoch: std::sync::atomic::AtomicU64,
     /// Validation counters, kept across reloads.
     pub(crate) dnssec_stats: Arc<wayline_upstream::dnssec::Stats>,
     /// REQ: OBS-019 (T11.4) — per-upstream answer quality (EDE codes, DNSSEC verdicts, second
@@ -688,6 +692,9 @@ pub(crate) struct Dnssec {
     validator: wayline_upstream::dnssec::Validator,
     /// Serve bogus answers anyway (counted).
     permissive: bool,
+    /// REQ: DNS-011, DNS-009 — the negative trust anchors (configured, and of `dnssec_nta`
+    /// routes) as names, to tell what a change of them leaves cached ([`Pipeline::set_dnssec`]).
+    nta: Vec<NameBuf>,
 }
 
 /// Largest response we build for a deferred answer (TCP may carry up to 64 KiB).
@@ -748,6 +755,7 @@ impl Pipeline {
             loops: std::sync::atomic::AtomicU64::new(0),
             rt: tokio::runtime::Handle::try_current().ok(),
             dnssec: ArcSwapOption::empty(),
+            dnssec_epoch: std::sync::atomic::AtomicU64::new(0),
             dnssec_stats: Arc::default(),
             quality: Arc::default(),
             checker: ArcSwapOption::empty(),
@@ -802,9 +810,11 @@ impl Pipeline {
     /// REQ: DNS-011 — turns DNSSEC validation on or off for `cfg` (at start and on reload).
     pub(crate) fn set_dnssec(&self, cfg: &wayline_config::Config) {
         use wayline_config::DnssecMode;
+        let before = self.dnssec.load_full();
         let permissive = match cfg.dnssec.mode {
             DnssecMode::Off => {
                 self.dnssec.store(None);
+                self.drop_cached_under(before.as_deref(), None);
                 return;
             }
             DnssecMode::Validate => false,
@@ -826,10 +836,54 @@ impl Pipeline {
             wayline_upstream::dnssec::Validator::new(&nta, Arc::clone(&self.dnssec_stats))
                 .with_anchors_file(cfg.dnssec.trust_anchors_file.as_deref())
                 .with_aggressive_nsec(cfg.dnssec.aggressive_nsec);
-        self.dnssec.store(Some(Arc::new(Dnssec {
+        let after = Arc::new(Dnssec {
             validator,
             permissive,
-        })));
+            nta: nta
+                .iter()
+                .filter_map(|s| NameBuf::from_presentation(s).ok())
+                .filter(|n| !n.is_root())
+                .collect(),
+        });
+        self.dnssec.store(Some(Arc::clone(&after)));
+        self.drop_cached_under(before.as_deref(), Some(after.as_ref()));
+    }
+
+    /// REQ: DNS-011, DNS-009 (ADR-098) — after the DNSSEC setting changed from `before` to `after`
+    /// (`None`: off), what was cached under the old one doesn't outlive it: a change of mode drops
+    /// the whole cache, and the negative trust anchors added or removed drop the names under them
+    /// (one pass for all of them). Before it drops anything it moves the epoch on, so that a miss
+    /// still out under the old setting doesn't cache its answer afterwards. Run on a reload, off
+    /// the query path; at start the cache is still empty.
+    fn drop_cached_under(&self, before: Option<&Dnssec>, after: Option<&Dnssec>) {
+        use std::sync::atomic::Ordering;
+        let mode = |d: Option<&Dnssec>| d.map(|d| d.permissive);
+        if mode(before) != mode(after) {
+            self.dnssec_epoch.fetch_add(1, Ordering::Release);
+            self.cache.flush_all();
+            return;
+        }
+        let (Some(before), Some(after)) = (before, after) else {
+            return;
+        };
+        let removed = before.nta.iter().filter(|n| !after.nta.contains(n));
+        let added = after.nta.iter().filter(|n| !before.nta.contains(n));
+        let changed: Vec<NameBuf> = removed.chain(added).copied().collect();
+        if !changed.is_empty() {
+            self.dnssec_epoch.fetch_add(1, Ordering::Release);
+            let _ = self.cache.flush_subtrees(&changed);
+        }
+    }
+
+    /// REQ: DNS-011, DNS-009 (ADR-098) — caches `answer` for `key`, unless the DNSSEC setting
+    /// changed since the miss began at `epoch` ([`Self::drop_cached_under`]): an answer fetched
+    /// under the old setting is served, and not cached. The epoch is read under the entry's shard
+    /// lock, which the flush that follows a change takes too, so the two can't cross.
+    fn cache_if_current(&self, epoch: u64, key: &CacheKey, q: &Query<'_>, answer: &[u8]) {
+        use std::sync::atomic::Ordering;
+        let _ = self.cache.insert_if(key, q, answer, Instant::now(), || {
+            self.dnssec_epoch.load(Ordering::Acquire) == epoch
+        });
     }
 
     /// Explains what this pipeline would do with a query, and why (FLT-013).
@@ -2530,14 +2584,19 @@ impl Pipeline {
         // The view chosen at selection time (by qname, qtype, and client groups) names the group.
         let group = Arc::clone(st.router.group_by_view(view)?);
         let started = Instant::now();
+        // REQ: DNS-011, DNS-009 (ADR-098) — the epoch first, then the setting: a reload stores the
+        // new setting before it moves the epoch on, so a miss never pairs the new epoch with the
+        // old setting.
+        let epoch = self.dnssec_epoch.load(std::sync::atomic::Ordering::Acquire);
         // REQ: DNS-011 — validate unless the client set CD or the name is under a negative
-        // trust anchor.
-        if let Some(d) = self.dnssec.load_full()
+        // trust anchor (matched by label).
+        let dnssec = self.dnssec.load_full();
+        if let Some(d) = &dnssec
             && !q.header.flags.cd()
-            && d.validator.covers(&q.qname.display().to_string())
+            && d.validator.covers(&q.qname)
         {
             return self
-                .resolve_validated(&st, q, key, &group, &question, &d, started)
+                .resolve_validated(&st, q, key, &group, &question, d, (started, epoch))
                 .await;
         }
         let result = group.resolve(question, self.settings.budget).await;
@@ -2553,14 +2612,22 @@ impl Pipeline {
             ok: result.is_ok(),
             attempts,
         });
-        let answer = result.ok()?;
-        let _ = self.cache.insert(&key, q, &answer.bytes, Instant::now());
+        let mut answer = result.ok()?;
+        // REQ: DNS-011 (ADR-098) — with DNSSEC validation on, an answer not validated here (a
+        // client that set CD, a name under a negative trust anchor) never carries AD, whatever the
+        // upstream set; with it off, the upstream's AD is kept for clients that ask.
+        if dnssec.is_some() {
+            without_ad(&mut answer.bytes);
+        }
+        self.cache_if_current(epoch, &key, q, &answer.bytes);
         self.after_upstream(&st, &group, &question, &answer.bytes, upstream);
         Some((answer.bytes.into(), upstream))
     }
 
     /// One upstream answer, DNSSEC-validated (DNS-011). Bogus answers come back as an empty
     /// marker (SERVFAIL + EDE 6) and are never cached; in permissive mode they're served.
+    /// `begun`: when the miss began, and the DNSSEC epoch it began under
+    /// ([`Self::cache_if_current`]).
     #[allow(clippy::too_many_arguments)]
     async fn resolve_validated(
         &self,
@@ -2570,9 +2637,10 @@ impl Pipeline {
         group: &Arc<wayline_upstream::Group>,
         question: &Question,
         d: &Dnssec,
-        started: Instant,
+        begun: (Instant, u64),
     ) -> Option<(Arc<[u8]>, u16)> {
         use wayline_upstream::dnssec::Verdict;
+        let (started, epoch) = begun;
         let client_do = q.edns.is_some_and(|e| e.dnssec_ok);
         ValidationStage::started();
         let (result, answered_at) = d
@@ -2623,12 +2691,16 @@ impl Pipeline {
         if v.bytes.is_empty() && v.verdict != Verdict::Secure {
             // Nothing validated to serve (permissive, validation couldn't finish, or a zone
             // proven unsigned, T10.9): fetch it unvalidated.
-            let a = group.resolve(*question, self.settings.budget).await.ok()?;
-            let _ = self.cache.insert(&key, q, &a.bytes, Instant::now());
+            let mut a = group.resolve(*question, self.settings.budget).await.ok()?;
+            // REQ: DNS-011 (ADR-098) — an answer fetched without validation never carries AD,
+            // whatever the upstream set: only answers validated here do. Cleared before it is
+            // cached, so the answer served now and the ones served from the cache agree.
+            without_ad(&mut a.bytes);
+            self.cache_if_current(epoch, &key, q, &a.bytes);
             self.after_upstream(st, group, question, &a.bytes, a.upstream_id);
             return Some((a.bytes.into(), a.upstream_id));
         }
-        let _ = self.cache.insert(&key, q, &v.bytes, Instant::now());
+        self.cache_if_current(epoch, &key, q, &v.bytes);
         self.after_upstream(st, group, question, &v.bytes, upstream);
         Some((v.bytes.into(), upstream))
     }
@@ -2769,6 +2841,12 @@ fn cname_rule(list: u16) -> Rule {
 
 fn micros(d: Duration) -> u32 {
     u32::try_from(d.as_micros()).unwrap_or(u32::MAX)
+}
+
+/// REQ: DNS-011 (ADR-098) — `msg` with its header's AD bit cleared.
+fn without_ad(msg: &mut [u8]) {
+    let flags = wayline_proto::header::flags(msg).with(wayline_proto::FlagBit::Ad, false);
+    wayline_proto::header::set_flags(msg, flags);
 }
 
 /// REQ: DNS-013 (ADR-202) — EDE 22's text when a client's wait ends without an answer: late

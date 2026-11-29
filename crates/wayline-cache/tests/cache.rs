@@ -526,6 +526,45 @@ fn dns_006_flush_by_name_and_subtree() {
     assert_eq!(cache.stats().entries, 0);
 }
 
+/// REQ: DNS-011, DNS-009 — several subtrees are flushed in one pass: every name at or below any of
+/// them goes, and only those.
+#[test]
+fn dns_011_flush_several_subtrees_at_once() {
+    let cache = Cache::new(CachePolicy::default());
+    let t0 = Instant::now();
+    for n in [
+        "a.corp.example",
+        "corp.example",
+        "x.lan.example",
+        "keep.example",
+    ] {
+        let m = query_bytes(n, rtype::A, None, 1);
+        let q = parse_query(&m).unwrap();
+        cache
+            .insert(&key(&q), &q, &upstream_a(&q, &[300]), t0)
+            .unwrap();
+    }
+    let names = ["corp.example", "lan.example"].map(|n| NameBuf::from_presentation(n).unwrap());
+    assert_eq!(cache.flush_subtrees(&names), 3);
+    assert_eq!(cache.flush_subtrees(&[]), 0);
+    assert_eq!(cache.stats().entries, 1, "keep.example stays");
+}
+
+/// REQ: DNS-011, DNS-009 — a conditional insert goes in only while its condition holds, checked
+/// when the entry's shard is locked; an uncacheable answer is refused either way.
+#[test]
+fn dns_011_insert_if_checks_its_condition() {
+    let cache = Cache::new(CachePolicy::default());
+    let t0 = Instant::now();
+    let m = query_bytes("cond.example", rtype::A, None, 1);
+    let q = parse_query(&m).unwrap();
+    let a = upstream_a(&q, &[300]);
+    assert_eq!(cache.insert_if(&key(&q), &q, &a, t0, || false), Ok(false));
+    assert_eq!(cache.stats().entries, 0, "not inserted");
+    assert_eq!(cache.insert_if(&key(&q), &q, &a, t0, || true), Ok(true));
+    assert_eq!(cache.stats().entries, 1, "inserted");
+}
+
 /// REQ: DNS-006 (T6.13) — inspecting a name lists each cached variant with its TTL and age,
 /// without counting as a hit; the counted flush reports how many entries went.
 #[test]

@@ -701,3 +701,75 @@ fn dns_011_denial_zone_hint_needs_a_denial_and_an_ancestor_soa() {
         "the deepest of several"
     );
 }
+
+/// REQ: DNS-011 (ADR-184) — a name's zone candidates are its ancestors by label: a dot inside a
+/// label (the label `a.z` under `example.`, as RFC 6763 instance names may have) is no zone cut,
+/// so a remembered `z.example.` doesn't cover that name, while an ordinary name under it is.
+#[test]
+fn dns_011_a_dot_inside_a_label_is_not_a_zone_cut() {
+    let v = Validator::new(&[], Arc::default());
+    let t0 = std::time::Instant::now();
+    v.remember_insecure_at(1, "z.example".into(), INSECURE_FOR, t0);
+    let dotted = Name::from_ascii(r"a\.z.example.").unwrap();
+    assert_eq!(dotted.num_labels(), 2, "one label holds the dot");
+    let key = zone_key(&dotted);
+    assert_eq!(
+        key, r"a\.z.example",
+        "the dot inside the label is escaped in the key"
+    );
+    assert_eq!(
+        zone_candidates(&key),
+        vec![key.clone()],
+        "its only candidate"
+    );
+    assert!(
+        !v.known_insecure_at(1, &key, t0),
+        "not covered by z.example."
+    );
+    assert!(
+        v.known_insecure_at(1, "www.z.example", t0),
+        "an ordinary name under it is"
+    );
+}
+
+/// REQ: DNS-011 (ADR-184) — a zone key keeps everything but the root's dot: a last label that
+/// ends with a dot byte keeps its escape, so its candidates are its own ancestors by label;
+/// and a key whose last backslash escapes nothing is no name and has no candidates.
+#[test]
+fn dns_011_a_zone_key_keeps_its_escapes() {
+    let not_fqdn = Name::from_ascii(r"www.foo.com\.").unwrap();
+    assert!(!not_fqdn.is_fqdn());
+    assert_eq!(zone_key(&not_fqdn), r"www.foo.com\.", "not fully qualified");
+    let labels: [&[u8]; 3] = [b"www", b"foo", b"com."];
+    let fqdn = Name::from_labels(labels).unwrap();
+    assert_eq!(zone_key(&fqdn), r"www.foo.com\.", "fully qualified");
+    assert_eq!(
+        zone_candidates(&zone_key(&fqdn)),
+        vec![r"foo.com\.", r"www.foo.com\."],
+        "its ancestors by label, none of them under `com.`"
+    );
+    assert_eq!(zone_candidates(r"www.foo.com\"), Vec::<String>::new());
+    assert_eq!(zone_key(&Name::root()), "");
+}
+
+/// REQ: DNS-011 (ADR-203) — a denial's SOA gives a hint only when its owner has at least two
+/// labels, counted as labels: an owner of one label that holds a dot (`a\.b`) gives none.
+#[test]
+fn dns_011_a_one_label_soa_owner_is_no_hint() {
+    let denial = |owner: &str| {
+        let mut m = Message::response(1, OpCode::Query);
+        m.metadata.response_code = ResponseCode::NXDomain;
+        m.authorities = vec![soa(owner, Proof::Insecure)];
+        m
+    };
+    assert_eq!(
+        denial_zone_hint(&denial(r"a\.b."), &name(r"x.a\.b.")),
+        None,
+        "one label"
+    );
+    assert_eq!(
+        denial_zone_hint(&denial("u.test."), &name("x.u.test.")),
+        Some("u.test".to_owned()),
+        "two labels"
+    );
+}
