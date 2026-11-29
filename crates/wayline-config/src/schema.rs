@@ -690,7 +690,11 @@ pub struct UpstreamGroup {
     pub members: Vec<SafeString>,
     #[serde(default)]
     pub strategy: Strategy,
-    /// How many members to race (strategy `parallel` only).
+    /// How many members to race at once (strategy `parallel` only): the healthy ones with the
+    /// lowest response time. Between 2 and the number of members. The others start one at a
+    /// time, after a hedge delay (about 3 × the last started member's usual time + 10 ms, at
+    /// least 20 ms) or as soon as an attempt fails. Set it to the number of members to ask
+    /// every member at once.
     #[serde(default = "default_parallel_fanout")]
     pub parallel_fanout: u8,
     /// REQ: CLU-006, FLT-017 — keep this group on this node only (like `upstream.node_only`).

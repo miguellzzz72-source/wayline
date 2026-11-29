@@ -4188,7 +4188,7 @@
           "type": "boolean"
         },
         "parallel_fanout": {
-          "description": "How many members to race (strategy `parallel` only).",
+          "description": "How many members to race at once (strategy `parallel` only): the healthy ones with the\nlowest response time. Between 2 and the number of members. The others start one at a\ntime, after a hedge delay (about 3 × the last started member's usual time + 10 ms, at\nleast 20 ms) or as soon as an attempt fails. Set it to the number of members to ask\nevery member at once.",
           "type": "integer",
           "format": "uint8",
           "default": 2,
