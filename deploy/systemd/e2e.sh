@@ -7,6 +7,9 @@
 # is refused. Changes the machine (user, unit, systemd-resolved stub): never run it on a
 # machine you care about.
 set -euo pipefail
+# The assertions below are English: keep the installer in its English catalog whatever the
+# machine running the test has in LANG (--lang in one run can still pick another language).
+export WAYLINE_LANG=en
 
 BIN="$(realpath "${1:?usage: e2e.sh path/to/wayline}")"
 HERE="$(cd "$(dirname "$0")" && pwd)"
