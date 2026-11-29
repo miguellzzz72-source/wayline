@@ -568,3 +568,61 @@ upstream_group = "corp"
     let s = r.select(&q("www.corp.example", rtype::A), &[] as &[&str]);
     assert_eq!(s.unwrap().group.name, "corp");
 }
+
+/// REQ: DNS-019, UPS-007 (ADR-199, ADR-204) — the routes built again over the running upstreams
+/// by a reload that changed only the groups mark a selection exactly as a whole new router
+/// does: a group's own `upstreams` chose it (so a private reverse lookup stays answered here),
+/// an explicit `[[route]]` did not.
+#[test]
+fn dns_019_a_routes_only_reload_marks_selections_like_a_new_router() {
+    let head = r#"[[upstream]]
+name = "a"
+url = "udp://127.0.0.1:9"
+[[upstream_group]]
+name = "default"
+members = ["a"]
+[[upstream_group]]
+name = "family"
+members = ["a"]
+[[upstream_group]]
+name = "lan"
+members = ["a"]
+[[route]]
+match_suffix = ["168.192.in-addr.arpa"]
+upstream_group = "lan"
+"#;
+    let before = format!("{head}[[group]]\nname = \"kids\"\nupstreams = \"family\"\n");
+    let after = format!(
+        "{head}[[group]]\nname = \"kids\"\nupstreams = \"lan\"\n[[group]]\nname = \"guest\"\nupstreams = \"family\"\n"
+    );
+    let running = router(&before).unwrap();
+    let reloaded = running.with_routes_from(&config(&after)).unwrap();
+    let fresh = router(&after).unwrap();
+    for (name, qtype, groups) in [
+        ("example.org", rtype::A, vec!["kids"]),
+        ("5.0.0.10.in-addr.arpa", rtype::PTR, vec!["kids"]),
+        ("20.1.168.192.in-addr.arpa", rtype::PTR, vec!["kids"]),
+        ("5.0.0.10.in-addr.arpa", rtype::PTR, vec!["guest"]),
+        ("example.org", rtype::A, vec!["guest"]),
+        ("example.org", rtype::A, vec![]),
+    ] {
+        let pick = |r: &Router| {
+            let s = r.select(&q(name, qtype), &groups).unwrap();
+            (s.group.name.clone(), s.routed, s.by_group_upstreams)
+        };
+        assert_eq!(pick(&reloaded), pick(&fresh), "{name} {qtype} {groups:?}");
+    }
+    // a private reverse lookup of a device in `kids`: its group's upstreams chose it, so it is
+    // answered here (ADR-199); the explicit reverse-zone route is not a group's own choice
+    let s = reloaded
+        .select(&q("5.0.0.10.in-addr.arpa", rtype::PTR), &["kids"])
+        .unwrap();
+    assert!(s.routed && s.by_group_upstreams);
+    let s = reloaded
+        .select(&q("20.1.168.192.in-addr.arpa", rtype::PTR), &["kids"])
+        .unwrap();
+    assert!(
+        s.routed && !s.by_group_upstreams,
+        "the longer explicit route wins"
+    );
+}
