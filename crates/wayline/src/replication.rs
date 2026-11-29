@@ -210,7 +210,7 @@ fn note_carried_on_once(dir: &Path, version: (u64, u64), ignored: Vec<String>) {
             epoch,
             seq,
             sections = ?ignored,
-            "this primary carries on from the cluster version it applied as a replica: the shared sections of its own configuration file aren't used (ADR-051); change them through the UI or the API"
+            "this primary carries on from the cluster version it applied as a replica: the shared sections of its own configuration file aren't used (ADR-051); add or change entries through the UI or the API (the ones that version has are read-only there)"
         );
     }
     last.insert(dir.to_path_buf(), now);

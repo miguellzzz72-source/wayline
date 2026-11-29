@@ -2136,8 +2136,8 @@ up or not.
 advertises; if none answers, it attaches to another eligible node, so it still gets the
 cluster's state. While it is attached to a node that isn't the primary, it looks for the
 primary again every 2 to 30 seconds (jittered, backing off) and moves back as soon as it
-answers, with `cluster: the primary answers again` in the log (`leaving=` is the link it leaves;
-the primary's addresses are tried next). It never moves to an address
+answers, with `cluster: the primary answers again` in the log (`leaving=` is the link it leaves,
+`next=` the address that answered, which it tries first). It never moves to an address
 of a node it knows is not the primary. Only the node's own link counts: the primary also opens
 links to eligible nodes, and one of those doesn't stop the search. Configuration and blocklist
 files always come from the primary (another replica has none to give), over the node's own
@@ -2327,8 +2327,9 @@ what was added in its UI or API. Each node keeps its own `[node]`, `[[listen]]`,
   - the node takes a new *epoch* and continues from the last version it applied;
   - so the shared sections of its own config file (upstreams, lists, local names, groups…) aren't
     used, as on a replica: that version has the cluster's. This holds whenever a node that has been
-    a replica is the primary again, also when it is elected later (ADR-051). Make changes through
-    the UI or the API, which apply on top. The node logs it once per version: `this primary
+    a replica is the primary again, also when it is elected later (ADR-051). Add or change entries
+    through the UI or the API, which apply on top; the entries that version has are read-only there
+    (below). The node logs it once per version: `this primary
     carries on from the cluster version it applied as a replica`, naming the sections of its file
     that aren't used;
   - every node follows it;
