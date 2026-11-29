@@ -463,6 +463,70 @@ name = "iot"
     );
 }
 
+/// REQ: DNS-019, UPS-007 (ADR-199) — a selection says when a client group's own `upstreams`
+/// chose it: only when no explicit `[[route]]` matches. An explicit route of the same depth (a
+/// `match_group` or `match_qtype` route, written first) or a longer one wins and isn't marked;
+/// nor is the default group. The precedence itself is ADR-096's, unchanged.
+#[test]
+fn ups_007_a_selection_says_when_a_groups_own_upstreams_chose_it() {
+    let r = router(
+        r#"[[upstream]]
+name = "a"
+url = "udp://127.0.0.1:9"
+[[upstream_group]]
+name = "default"
+members = ["a"]
+[[upstream_group]]
+name = "family"
+members = ["a"]
+[[upstream_group]]
+name = "lan"
+members = ["a"]
+[[route]]
+match_suffix = ["168.192.in-addr.arpa"]
+upstream_group = "lan"
+[[route]]
+match_group = ["kids"]
+match_qtype = ["PTR"]
+upstream_group = "family"
+[[group]]
+name = "kids"
+upstreams = "family"
+[[group]]
+name = "guest"
+upstreams = "lan"
+"#,
+    )
+    .unwrap();
+    let pick = |name: &str, qtype: u16, groups: &[&str]| {
+        let s = r.select(&q(name, qtype), groups).unwrap();
+        (s.group.name.clone(), s.routed, s.by_group_upstreams)
+    };
+    assert_eq!(
+        pick("example.org", rtype::A, &["kids"]),
+        ("family".into(), true, true),
+        "the group's own upstreams"
+    );
+    assert_eq!(
+        pick("5.0.0.10.in-addr.arpa", rtype::PTR, &["kids"]),
+        ("family".into(), true, false),
+        "an explicit route of the same depth, to the same upstream group"
+    );
+    assert_eq!(
+        pick("20.1.168.192.in-addr.arpa", rtype::PTR, &["guest"]),
+        ("lan".into(), true, false),
+        "a longer explicit route, to the same upstream group"
+    );
+    assert_eq!(
+        pick("5.0.0.10.in-addr.arpa", rtype::PTR, &["guest"]),
+        ("lan".into(), true, true)
+    );
+    assert_eq!(
+        pick("example.org", rtype::A, &[]),
+        ("default".into(), false, false)
+    );
+}
+
 /// REQ: DNS-022 — a stub upstream's health check asks its zone's SOA (its servers are
 /// authoritative only); other upstreams keep asking the root's NS.
 #[test]

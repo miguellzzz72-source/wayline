@@ -1251,6 +1251,11 @@ upstreams = "privacy"
   4. `default`.
 - **A device in several groups** (a network group plus a `[[client]]` group) goes where its
   highest-priority group with `upstreams` says.
+- **Reverse lookups of private addresses** (`20.1.168.192.in-addr.arpa`) from the group's
+  devices are answered here, not sent to its upstream servers: those are often a public family
+  or privacy resolver, and these names describe your network. Only a `[[route]]` sends them
+  somewhere. If the group's servers are your own resolver that knows these names, add a route
+  for the group: see [Special names](#special-names).
 - **Caching is per upstream group.** An answer one group got from its resolver is never served
   to a group that uses another, so a family resolver's answers stay with the family group.
 - **Removing an upstream group** that a group (or a route) still uses is refused; pick other
@@ -1774,10 +1779,24 @@ Handled before anything else (each can be turned off under `[special]`):
 | `*.invalid` | NXDOMAIN | RFC 6761 |
 | `use-application-dns.net` | NXDOMAIN | stops Firefox from silently switching to its own DoH (`block_firefox_canary`) |
 | CHAOS class (`version.bind`, …) | REFUSED | no fingerprinting (`refuse_chaos`) |
-| reverse lookups for private IPs | NXDOMAIN | your LAN layout stays off public resolvers unless a local record, a `[[route]]` or the device's group's own `upstreams` covers it (`private_ptr_nxdomain`) |
+| reverse lookups for private IPs | NXDOMAIN | your LAN layout stays off public resolvers unless a local record or a `[[route]]` covers it; a group's own `upstreams` doesn't (`private_ptr_nxdomain`) |
 | `resolver.arpa`, `_dns.resolver.arpa`, … | NOERROR, no records | encrypted-DNS discovery (RFC 9462): answered here, never forwarded, unless a local record or a `[[route]]` for `resolver.arpa` or a name below it covers it (`resolver_arpa`) |
 
 `.local` names are passed through unchanged (many Active Directory domains use them; route them with `[[route]]`).
+
+Reverse lookups of private addresses (`20.1.168.192.in-addr.arpa`: the ranges `10/8`, `172.16/12`, `192.168/16`, `100.64/10`, `169.254/16`, `127/8`, `0/8`, `fc00::/7`, `fe80::/10` and `::1`) describe your network, so they don't leave it unless you say where they go. Local records and zones answer first. Any `[[route]]` that matches one forwards it: a route for your reverse zone (see [Routing](#routing-conditional-forwarding)), for `arpa` or `.`, or a `match_group` or `match_qtype` route. A group's own `upstreams` ([Upstream servers per group](#upstream-servers-per-group)) doesn't: the group's devices get NXDOMAIN for them, as every other device does, while their other names go to the group's servers.
+- **If a group's upstream servers know these names** (your router, an office resolver), add a route for that group. This one sends every PTR question of the group's devices to its upstream group, as releases before 0.9.0 did, for a device in that group only: a device that is also in a higher-priority group with its own upstreams follows this route for its PTR questions too (before, they went to that group's servers).
+  ```toml
+  [[route]]
+  match_group = ["Office"]       # the group
+  match_qtype = ["PTR"]
+  upstream_group = "office"      # the group's `upstreams`
+  ```
+  To send only your reverse zone there, use `match_suffix = ["168.192.in-addr.arpa"]` with the same `match_group` instead of `match_qtype`; that also covers the zone's other record types. With `[dnssec] mode = "validate"`, use that reverse-zone route and add `dnssec_nta = true` (or list the zone under `[dnssec] negative_trust_anchors`): a route without `match_suffix` can't carry a trust anchor, so your resolver's answers for these names are validated, and can fail.
+- **In the web UI,** **Send a domain to another server** with your reverse zone (`168.192.in-addr.arpa`) and these servers does the same for every device, not only the group's (it sets the trust anchor too).
+- **`wayline config check`** warns about a group whose upstream servers are all at private addresses (given by address, not by name; loopback isn't counted) and that no route sends these lookups for. It names the route above and the web UI's way, and with `validate` the trust anchor.
+- **During a rolling upgrade** to 0.9.0, nodes on an earlier version still send these lookups to the group's upstream servers, and upgraded nodes answer them here, so a device can get different answers from different nodes until every node runs 0.9.0. A route like the one above gives the same answer on both.
+- **`[special] private_ptr_nxdomain = false`** turns the rule off: every reverse lookup goes where the routes send it, a group's own `upstreams` included.
 
 `_dns.resolver.arpa` is the name a device asks to find an encrypted resolver (DDR). RFC 9462 says a resolver answers it itself, so Wayline doesn't pass it to your upstreams: their own answer, about their own encrypted endpoints, can't be validated (`[dnssec] mode = "validate"` would answer SERVFAIL). The answer says there's no encrypted endpoint to discover, and the device keeps asking Wayline as before. Wayline doesn't advertise encrypted endpoints of its own there yet.
 - **To forward it anyway** (to your own DDR responder, say), add a `[[route]]` whose `match_suffix` is `resolver.arpa` (or `_dns.resolver.arpa`). Add `match_group` to forward it only for that group's devices. No other route forwards it: a route for `arpa` (every reverse lookup to your router, say) or for `.`, a group's own `upstreams`, and a `match_group` or `match_qtype` route without a suffix send their devices' other names to their upstream group, and `_dns.resolver.arpa` is still answered here, so your router's or its provider's discovery record doesn't reach your devices.

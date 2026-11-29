@@ -3779,7 +3779,7 @@
           "default": true
         },
         "private_ptr_nxdomain": {
-          "description": "Reverse lookups for private addresses → NXDOMAIN instead of asking public upstreams,\nunless a local record or route covers them (Pi-hole \"bogus-priv\").",
+          "description": "Reverse lookups for private addresses → NXDOMAIN instead of asking public upstreams,\nunless a local record or an explicit `[[route]]` covers them; a group's own `upstreams`\ndon't (Pi-hole \"bogus-priv\"; ADR-014, ADR-199).",
           "type": "boolean",
           "default": true
         },

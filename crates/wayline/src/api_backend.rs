@@ -1769,6 +1769,8 @@ impl Backend for ApiBackend {
             route: e.route.map(|r| ExplainRoute {
                 group: r.group,
                 routed: r.routed,
+                // REQ: API-011 (ADR-199)
+                source: r.source.to_owned(),
             }),
             notes: e.notes,
         })

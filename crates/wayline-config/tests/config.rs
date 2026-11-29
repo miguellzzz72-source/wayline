@@ -1749,6 +1749,181 @@ fn dns_019_resolver_arpa_default_on_and_not_written() {
     assert!(load_str("[special]\nresolver_arpa = \"no\"\n").is_err());
 }
 
+/// REQ: DNS-019, UPS-007 (ADR-199, GitHub issue #114) — `config check` warns about a client group
+/// whose own `upstreams` are all at private addresses (a router or an internal resolver, which
+/// may know the network's reverse names): its devices' reverse lookups of private addresses are
+/// answered here, not sent there, unless a `[[route]]` says so. The warning names the route that
+/// sends them there as before, and that route, or any route that forwards some of the group's
+/// private reverse lookups, quiets it. Public, named or mixed upstreams, a group without its own,
+/// and `private_ptr_nxdomain = false` get no warning.
+#[test]
+fn dns_019_config_check_hints_at_a_groups_private_upstreams() {
+    const BASE: &str = "[[upstream]]\nname = \"router\"\nurl = \"udp://192.168.1.1\"\n\
+        [[upstream]]\nname = \"corp\"\nurl = \"udp://[fd00::53]:53\"\n\
+        [[upstream]]\nname = \"public\"\nurl = \"udp://9.9.9.9\"\n\
+        [[upstream]]\nname = \"named\"\nurl = \"https://dns.example/dns-query\"\n\
+        [[upstream_group]]\nname = \"default\"\nmembers = [\"public\"]\n\
+        [[upstream_group]]\nname = \"office\"\nmembers = [\"router\", \"corp\"]\n\
+        [[upstream_group]]\nname = \"mixed\"\nmembers = [\"router\", \"public\"]\n\
+        [[upstream_group]]\nname = \"elsewhere\"\nmembers = [\"named\"]\n";
+    let hints = |extra: &str| -> Vec<String> {
+        load_str(&format!("{BASE}{extra}"))
+            .unwrap()
+            .warnings
+            .into_iter()
+            .filter(|w| w.contains("reverse lookups"))
+            .collect()
+    };
+    let office = "[[group]]\nname = \"Office\"\nupstreams = \"office\"\n";
+    let warned = hints(office);
+    assert_eq!(warned.len(), 1, "{warned:?}");
+    let w = &warned[0];
+    assert!(w.starts_with("group[0].upstreams:"), "{w}");
+    for part in [
+        "`office`",
+        "private address",
+        "answered here",
+        "[[route]]",
+        "match_group = [\"Office\"]",
+        "match_qtype = [\"PTR\"]",
+        "upstream_group = \"office\"",
+    ] {
+        assert!(w.contains(part), "{part}: {w}");
+    }
+    // The route it names, and other routes that forward some of the group's private reverse
+    // lookups, quiet it.
+    for route in [
+        "[[route]]\nmatch_group = [\"Office\"]\nmatch_qtype = [\"PTR\"]\nupstream_group = \"office\"\n",
+        "[[route]]\nmatch_suffix = [\"168.192.in-addr.arpa\"]\nmatch_group = [\"Office\"]\nupstream_group = \"office\"\n",
+        "[[route]]\nmatch_suffix = [\"1.168.192.IN-ADDR.ARPA.\"]\nupstream_group = \"office\"\n",
+        "[[route]]\nmatch_suffix = [\"ip6.arpa\"]\nupstream_group = \"office\"\n",
+        "[[route]]\nmatch_suffix = [\"arpa\"]\nupstream_group = \"office\"\n",
+        "[[route]]\nmatch_suffix = [\".\"]\nupstream_group = \"default\"\n",
+        "[[route]]\nmatch_qtype = [\"ptr\"]\nupstream_group = \"default\"\n",
+        "[[route]]\nmatch_group = [\"Office\"]\nupstream_group = \"office\"\n",
+    ] {
+        assert_eq!(
+            hints(&format!("{office}{route}")),
+            Vec::<String>::new(),
+            "{route}"
+        );
+    }
+    // Routes that forward none of them leave it.
+    for route in [
+        "[[route]]\nmatch_suffix = [\"home.arpa\"]\nupstream_group = \"office\"\n",
+        "[[route]]\nmatch_group = [\"Other\"]\nmatch_qtype = [\"PTR\"]\nupstream_group = \"office\"\n",
+        "[[route]]\nmatch_group = [\"Office\"]\nmatch_qtype = [\"TXT\"]\nupstream_group = \"office\"\n",
+    ] {
+        assert_eq!(hints(&format!("{office}{route}")).len(), 1, "{route}");
+    }
+    // No warning.
+    for quiet in [
+        "[[group]]\nname = \"Kids\"\nupstreams = \"mixed\"\n".to_owned(),
+        "[[group]]\nname = \"Kids\"\nupstreams = \"elsewhere\"\n".to_owned(),
+        "[[group]]\nname = \"Kids\"\nupstreams = \"default\"\n".to_owned(),
+        "[[group]]\nname = \"Kids\"\n".to_owned(),
+        format!("{office}[special]\nprivate_ptr_nxdomain = false\n"),
+    ] {
+        assert_eq!(hints(&quiet), Vec::<String>::new(), "{quiet}");
+    }
+}
+
+/// REQ: DNS-019, UPS-007, DNS-011 (ADR-199) — the hint also names the web UI's way (Send a domain
+/// to another server with the reverse zone, which forwards it for every device). With `[dnssec]
+/// mode = "validate"` it adds that a route for the reverse zone with `dnssec_nta = true` (or a
+/// negative trust anchor) is the one to use, since a route without `match_suffix` can't carry a
+/// trust anchor and the answers of the group's own resolver would be validated; in the other modes
+/// it doesn't.
+#[test]
+fn dns_019_config_check_hint_names_the_trust_anchor_in_validate_mode() {
+    const BASE: &str = "[[upstream]]\nname = \"router\"\nurl = \"udp://192.168.1.1\"\n\
+        [[upstream]]\nname = \"public\"\nurl = \"udp://9.9.9.9\"\n\
+        [[upstream_group]]\nname = \"default\"\nmembers = [\"public\"]\n\
+        [[upstream_group]]\nname = \"office\"\nmembers = [\"router\"]\n\
+        [[group]]\nname = \"Office\"\nupstreams = \"office\"\n";
+    for (extra, validate) in [
+        ("", false),
+        ("[dnssec]\nmode = \"permissive\"\n", false),
+        ("[dnssec]\nmode = \"validate\"\n", true),
+    ] {
+        let warned: Vec<String> = load_str(&format!("{BASE}{extra}"))
+            .unwrap()
+            .warnings
+            .into_iter()
+            .filter(|w| w.contains("reverse lookups"))
+            .collect();
+        assert_eq!(warned.len(), 1, "{extra:?}: {warned:?}");
+        let w = &warned[0];
+        for part in [
+            "match_qtype = [\"PTR\"]",
+            "Send a domain to another server",
+            "168.192.in-addr.arpa",
+            "every device",
+        ] {
+            assert!(w.contains(part), "{part} ({extra:?}): {w}");
+        }
+        for part in [
+            "mode = \"validate\"",
+            "match_suffix",
+            "dnssec_nta = true",
+            "negative_trust_anchors",
+            "trust anchor",
+        ] {
+            assert_eq!(w.contains(part), validate, "{part} ({extra:?}): {w}");
+        }
+    }
+}
+
+/// REQ: DNS-019, UPS-007 (ADR-199) — the hint's sample route writes the group and its upstream
+/// group as TOML strings that read back as those names, whatever they hold (a quote, a backslash,
+/// a combining mark).
+#[test]
+fn dns_019_config_check_hint_quotes_names_as_toml() {
+    // A combining acute accent, written as an escape so the source stays in one Unicode form.
+    let mark = '\u{301}';
+    let config = format!(
+        r#"[[upstream]]
+name = "router"
+url = "udp://10.0.0.1"
+[[upstream]]
+name = "public"
+url = "udp://9.9.9.9"
+[[upstream_group]]
+name = "default"
+members = ["public"]
+[[upstream_group]]
+name = "of\"fice\\"
+members = ["router"]
+[[group]]
+name = "Bob's \"den\" \\ cafe{mark}"
+upstreams = "of\"fice\\"
+"#
+    );
+    let warnings = load_str(&config).unwrap().warnings;
+    let w = warnings
+        .iter()
+        .find(|w| w.contains("reverse lookups"))
+        .unwrap_or_else(|| panic!("no hint: {warnings:?}"));
+    let between = |from: &str, to: &str| -> String {
+        let start = w.find(from).unwrap_or_else(|| panic!("{from}: {w}")) + from.len();
+        let len = w[start..].find(to).unwrap_or_else(|| panic!("{to}: {w}"));
+        w[start..start + len].to_owned()
+    };
+    let read = |value: &str| -> String {
+        let t: toml::Table =
+            toml::from_str(&format!("v = {value}")).unwrap_or_else(|e| panic!("{value}: {e}"));
+        t["v"].as_str().unwrap().to_owned()
+    };
+    assert_eq!(
+        read(&between("match_group = [", "], match_qtype")),
+        "Bob's \"den\" \\ cafe\u{301}"
+    );
+    assert_eq!(
+        read(&between("upstream_group = ", ", or, in the web UI")),
+        "of\"fice\\"
+    );
+}
+
 /// A TLS `doh` listener on all addresses, for the ADR-194 tests to add keys to.
 const DOH_TLS: &str = "[[listen]]\nproto = \"doh\"\naddr = \"0.0.0.0:443\"\ntls = { cert = \"/etc/wayline/tls.crt\", key = \"/etc/wayline/tls.key\" }\n";
 

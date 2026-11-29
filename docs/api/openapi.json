@@ -13656,7 +13656,8 @@
         "type": "object",
         "required": [
           "group",
-          "routed"
+          "routed",
+          "source"
         ],
         "properties": {
           "group": {
@@ -13665,7 +13666,12 @@
           },
           "routed": {
             "type": "boolean",
-            "description": "An explicit route matched (not just the default group)."
+            "description": "A route chose the upstream group (an explicit `[[route]]`, or the client group's own\nupstream servers: `source` says which), not just the default group."
+          },
+          "source": {
+            "type": "string",
+            "description": "REQ: FLT-013, API-011, DNS-019 (ADR-199) — what chose the upstream group: `route` (an\nexplicit `[[route]]`), `group_upstreams` (the client group's own upstream servers,\n`[[group]] upstreams`), or `default`. A reverse lookup of a private address is forwarded\nonly by a `route`.",
+            "example": "group_upstreams"
           }
         }
       },

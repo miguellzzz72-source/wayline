@@ -45,6 +45,8 @@ pub(crate) fn validate(cfg: &Config, errors: &mut Vec<ConfigError>) -> Vec<Strin
     let upstreams = upstreams(cfg, &mut r);
     let groups = groups(cfg, &upstreams, &mut r);
     routes(cfg, &groups, &mut r);
+    // REQ: DNS-019, UPS-007 (ADR-199)
+    group_private_reverse(cfg, &mut r);
     lists(cfg, &mut r);
     clients(cfg, &mut r);
     rules(cfg, &mut r);
@@ -1749,6 +1751,127 @@ fn routes(cfg: &Config, groups: &HashSet<&str>, r: &mut Report<'_>) {
             }
         }
     }
+}
+
+/// REQ: DNS-019, UPS-007 (ADR-199) — a client group whose own `upstreams` are all at private
+/// addresses (a router or an office resolver, which may know this network's reverse names) isn't
+/// sent its devices' reverse lookups of private addresses: only a `[[route]]` forwards those
+/// (ADR-014). Say so, with the route that sends them there as before and the web UI's way, unless
+/// a route already forwards some of them. With `[dnssec] mode = "validate"`, also say that such a
+/// route can't carry a negative trust anchor (only a route's `match_suffix` does), so a route for
+/// the reverse zone with `dnssec_nta = true` is the one to use there.
+fn group_private_reverse(cfg: &Config, r: &mut Report<'_>) {
+    if !cfg.special.private_ptr_nxdomain {
+        return;
+    }
+    let validate = if cfg.dnssec.mode == crate::DnssecMode::Validate {
+        ". With [dnssec] mode = \"validate\", use a route for your reverse zone instead (match_suffix = [\"168.192.in-addr.arpa\"], with match_group) and dnssec_nta = true, or list the zone under [dnssec] negative_trust_anchors: a route without match_suffix can't carry a trust anchor, so your resolver's answers for these names would be validated"
+    } else {
+        ""
+    };
+    for (i, g) in cfg.group.iter().enumerate() {
+        let Some(target) = g.upstreams.as_deref() else {
+            continue;
+        };
+        let Some(members) = cfg
+            .upstream_group
+            .iter()
+            .find(|x| x.name.as_str() == target)
+            .map(|x| &x.members)
+        else {
+            continue; // an unknown upstream group is an error of its own
+        };
+        let private = !members.is_empty()
+            && members.iter().all(|m| {
+                cfg.upstream
+                    .iter()
+                    .find(|u| u.name.as_str() == m.as_str())
+                    .is_some_and(at_private_address)
+            });
+        let name = g.name.as_str();
+        if !private
+            || cfg
+                .route
+                .iter()
+                .any(|route| forwards_private_reverse(route, name))
+        {
+            continue;
+        }
+        r.warn(format!(
+            "group[{i}].upstreams: every server of upstream group `{target}` is at a private address, but this group's reverse lookups of private addresses are answered here (NXDOMAIN) and not sent to them: only a [[route]] forwards those. To send them there, add a [[route]] with match_group = [{}], match_qtype = [\"PTR\"] and upstream_group = {}, or, in the web UI, send your reverse zone (for example 168.192.in-addr.arpa) to these servers with Send a domain to another server (that forwards it for every device, not only this group's){validate}",
+            toml_quoted(name),
+            toml_quoted(target),
+        ));
+    }
+}
+
+/// REQ: DNS-019 (ADR-199) — `s` as a TOML basic string, for a sample a user copies into the
+/// configuration: a quotation mark and a backslash escaped, a control character as `\uXXXX`, and
+/// every other character as it is (TOML takes them as they are).
+fn toml_quoted(s: &str) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            c if c.is_control() => {
+                // Every control character (`Cc`) is below U+00A0: four hex digits.
+                let _ = write!(out, "\\u{:04X}", u32::from(c));
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// REQ: DNS-019, UPS-007 (ADR-199) — whether an upstream's URL host is an address in a private,
+/// shared, link-local or unique local range: `10/8`, `172.16/12`, `192.168/16`, `100.64/10`,
+/// `169.254/16`, `fc00::/7`, `fe80::/10` (an IPv4 address also in its mapped IPv6 form).
+/// Loopback isn't counted (a resolver on this host is usually a recursive one, which keeps these
+/// names local itself), nor is a host name, a DNS stamp, a plugin or `recursive://`: validation
+/// can't tell where those answer from.
+fn at_private_address(u: &crate::schema::Upstream) -> bool {
+    let Some((scheme, rest)) = u.url.as_str().split_once("://") else {
+        return false;
+    };
+    if !matches!(scheme, "udp" | "tcp" | "tls" | "https" | "h3" | "quic") {
+        return false;
+    }
+    match url_host(rest)
+        .parse::<std::net::IpAddr>()
+        .map(|ip| ip.to_canonical())
+    {
+        Ok(std::net::IpAddr::V4(v4)) => {
+            let [a, b, ..] = v4.octets();
+            v4.is_private() || v4.is_link_local() || (a == 100 && (64..=127).contains(&b))
+        }
+        Ok(std::net::IpAddr::V6(v6)) => v6.is_unique_local() || v6.is_unicast_link_local(),
+        Err(_) => false,
+    }
+}
+
+/// REQ: DNS-019, UPS-007 (ADR-199) — whether `route` forwards some of the private reverse lookups
+/// of the devices of client group `group`: it names that group or no group, it takes PTR
+/// questions (or every type), and it has no suffix or one that covers private reverse names
+/// (`.`, `arpa`, `in-addr.arpa`, `ip6.arpa`, or a name below the last two).
+fn forwards_private_reverse(route: &crate::schema::Route, group: &str) -> bool {
+    let for_group =
+        route.match_group.is_empty() || route.match_group.iter().any(|g| g.as_str() == group);
+    let ptr = route.match_qtype.is_empty()
+        || route.match_qtype.iter().any(|t| {
+            t.as_str().eq_ignore_ascii_case("PTR") || t.as_str().eq_ignore_ascii_case("TYPE12")
+        });
+    let reverse = route.match_suffix.is_empty()
+        || route.match_suffix.iter().any(|s| {
+            let s = s.as_str().trim_end_matches('.').to_ascii_lowercase();
+            matches!(s.as_str(), "" | "arpa" | "in-addr.arpa" | "ip6.arpa")
+                || s.ends_with(".in-addr.arpa")
+                || s.ends_with(".ip6.arpa")
+        });
+    for_group && ptr && reverse
 }
 
 /// Most lists one snapshot can hold: list-ID bitsets are 1024 bits wide (`spec/05` §3.1).

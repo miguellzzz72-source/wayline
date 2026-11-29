@@ -756,8 +756,15 @@ pub struct ExplainLine {
 pub struct ExplainRoute {
     /// Upstream group.
     pub group: String,
-    /// An explicit route matched (not just the default group).
+    /// A route chose the upstream group (an explicit `[[route]]`, or the client group's own
+    /// upstream servers: `source` says which), not just the default group.
     pub routed: bool,
+    /// REQ: FLT-013, API-011, DNS-019 (ADR-199) — what chose the upstream group: `route` (an
+    /// explicit `[[route]]`), `group_upstreams` (the client group's own upstream servers,
+    /// `[[group]] upstreams`), or `default`. A reverse lookup of a private address is forwarded
+    /// only by a `route`.
+    #[schema(example = "group_upstreams")]
+    pub source: String,
 }
 
 /// A filter list and its download state.

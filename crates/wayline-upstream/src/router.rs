@@ -24,6 +24,9 @@ struct Route {
     client_groups: Vec<String>,
     qtypes: Vec<u16>,
     target: usize,
+    /// REQ: DNS-019, UPS-007 (ADR-199) — made from a client group's own `[[group]] upstreams`
+    /// (ADR-096), not written as a `[[route]]`.
+    from_group: bool,
 }
 
 /// The selected group plus a cache view ID that keeps answers from different groups apart.
@@ -31,8 +34,13 @@ struct Route {
 pub struct Selection<'a> {
     pub group: &'a Arc<Group>,
     pub view: u16,
-    /// True if an explicit `[[route]]` matched (not just the default group).
+    /// True if a route chose the group: an explicit `[[route]]`, or a client group's own
+    /// `[[group]] upstreams` (`by_group_upstreams` says which). False for the default group.
     pub routed: bool,
+    /// REQ: DNS-019, UPS-007 (ADR-199) — the route that chose the group was made from a client
+    /// group's own `[[group]] upstreams`, not written as a `[[route]]`. Such a route matches
+    /// every name but, unlike an explicit one, doesn't forward a private reverse lookup.
+    pub by_group_upstreams: bool,
     /// REQ: DNS-019, UPS-007 (ADR-187) — the label count of the suffix that chose the route
     /// (`resolver.arpa`: 2). 0 for the default group and for a route without a suffix (a
     /// `[[group]] upstreams`, `match_group` or `match_qtype` route, or one for `.`), which matches
@@ -449,6 +457,7 @@ impl Router {
                 client_groups: r.match_group.iter().map(ToString::to_string).collect(),
                 qtypes,
                 target,
+                from_group: false,
             });
         }
         // REQ: UPS-007 (T9.25) — `[[group]] upstreams`: a route for the group's clients, after
@@ -469,6 +478,7 @@ impl Router {
             client_groups: vec![name],
             qtypes: Vec::new(),
             target,
+            from_group: true,
         }));
         let default = by_name.get("default").copied();
         if errors.is_empty() {
@@ -516,7 +526,10 @@ impl Router {
         q: &Question,
         client_groups: &[S],
     ) -> Option<Selection<'_>> {
-        let mut best: Option<(usize, usize)> = None; // (suffix label count, target)
+        // (suffix label count, target, made from a group's own upstreams). The explicit routes
+        // come first and a later route wins only with a longer suffix, so a group's own route
+        // chooses only when no explicit route matches (ADR-096, ADR-199).
+        let mut best: Option<(usize, usize, bool)> = None;
         for r in &self.routes {
             if !r.qtypes.is_empty() && !r.qtypes.contains(&q.qtype) {
                 continue;
@@ -539,17 +552,18 @@ impl Router {
                     .max()
             };
             if let Some(d) = depth
-                && best.is_none_or(|(bd, _)| d > bd)
+                && best.is_none_or(|(bd, _, _)| d > bd)
             {
-                best = Some((d, r.target));
+                best = Some((d, r.target, r.from_group));
             }
         }
-        let idx = best.map(|(_, t)| t).or(self.default)?;
+        let idx = best.map(|(_, t, _)| t).or(self.default)?;
         Some(Selection {
             group: &self.groups[idx],
             view: u16::try_from(idx).unwrap_or(u16::MAX),
             routed: best.is_some(),
-            suffix_labels: best.map_or(0, |(d, _)| d),
+            by_group_upstreams: best.is_some_and(|(_, _, g)| g),
+            suffix_labels: best.map_or(0, |(d, _, _)| d),
         })
     }
 
