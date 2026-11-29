@@ -3804,3 +3804,36 @@ Revisit if a profile on real hardware shows syscalls dominating at the owner's t
 - Not tested: the two log lines of `reload()` itself, start-up with a failing listener, and a QUIC client still connected during the close.
 
 REQ: OPS-009, OPS-004.
+
+## ADR-204 — A reload that changes only groups' routes builds the routes again over the running upstreams (Proposed)
+**Context:** UPS-007 and OPS-009. A reload keeps the running router when `[[upstream]]`, `[[upstream_group]]`, `[[route]]` and `[[listen]]` are unchanged, so the upstreams' health state, pooled connections and bootstrap cache survive (T2.7). The router also builds one route for each `[[group]]` that names `upstreams`, ordered by `priority` (`Router::assemble`), and `[[group]]` was not compared. So a reload (SIGHUP, an API change or a replicated version) that changed only a group's `upstreams`, added such a group, renamed one, or changed a `priority` kept the old routes until a restart or until a compared section changed. The reload-level tests showed it: after such a reload the questions still went to the old upstream group, or to `default` for a new or renamed group.
+
+**Decision:** keep the running upstreams and build only the routes again.
+- When those four sections are unchanged but the groups' routes may have changed, the reload keeps the running upstreams and upstream groups: the same handles, with their health state, pooled connections, bootstrap cache and the groups' round-robin and weighted state. Only the routes are built again from the new configuration over them (`Router::with_routes_from`, which runs the same route building as `Router::assemble`), and the log says so ("groups changed: the routes are built again over the running upstreams"; the rest of the reload is built after it and can still fail, which it logs).
+- The comparison takes every group's `name`, `upstreams` and `priority`, in order. That is a little more than the router reads, since it builds routes only for groups with `upstreams`. It is kept conservative on purpose: a change to a group without `upstreams` builds the same routes again, which costs one route build and changes nothing else.
+- When nothing the router reads from `[[group]]` changed (a block mode, lists, networks, or nothing), the running router is kept as before.
+- When a compared section changed, the router is built anew as before.
+
+**Alternatives considered:**
+- *(a) Compare the group fields in `same_upstreams`, so a change of them builds the whole router again.* Simpler, but a group-only edit would then reset every upstream's health state (breakers, latency averages, the rolling window), close its pooled TCP, DoT and DoH connections (the next queries pay a new handshake), clear the bootstrap cache, and restart the active health checks. That is a cost for an edit that changed no upstream. Not chosen.
+
+**Consequences:**
+- A group's own upstreams, a new or renamed group with own upstreams, and a priority change apply on the reload, as the docs promised ("Applied immediately ... groups").
+- The upstreams' health state survives such a reload, and their `wayline_upstream_*` counters go on.
+- Upstream IDs and names don't change, so the per-upstream histograms stay as they are.
+- Nothing changes on the query path: `Router::select` and `Selection` are untouched, and the routes are the same type, built on the reload path only.
+
+**Verification:** reload-level tests that run the node binary with two counting stub upstreams on loopback, edit the configuration and send SIGHUP. Red before this decision:
+- `ups_007_a_reload_that_changes_a_groups_upstreams_routes_to_the_new_ones` (also: the counters of the unchanged upstream go on);
+- `ups_007_a_reload_that_adds_a_group_with_its_own_upstreams_routes_to_them`;
+- `ups_007_a_reload_that_renames_a_group_keeps_its_route`;
+- `ups_007_a_reload_that_changes_a_priority_moves_a_device_in_two_groups`;
+- `ups_007_a_reload_that_removes_a_groups_upstreams_routes_to_default`.
+
+Each of these five also checks that the reload took the routes-only path: the log line appears once.
+
+A guard, green before and after: `ops_009_a_reload_that_keeps_the_groups_routes_keeps_the_router`. A block-mode change, the change back, and a reload of the identical file keep the running router: no routes are built again (no log line), the questions go where they went, and the upstream's counters go on.
+
+`ups_007_routes_from_a_running_router_match_a_new_build` (in `wayline-upstream`) covers seven pairs of configurations that differ only in `[[group]]`: a group's upstreams changed, a priority swap, a rename, an equal-priority reorder, `upstreams = "default"`, a group added, and a group's upstreams removed. For each, `with_routes_from` gives the same routes as a new router of the second configuration (their `Debug` text). Every upstream and upstream group is the running router's own (`Arc::ptr_eq`), and the name index and `default` are the same.
+
+REQ: UPS-007, OPS-009, UPS-006.
