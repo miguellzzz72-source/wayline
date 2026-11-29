@@ -117,6 +117,43 @@ fn cache_policy(c: &wayline_config::CacheConfig, workers: usize) -> CachePolicy 
     }
 }
 
+/// REQ: UPS-007 (ADR-204) — what the router reads from `[[group]]`: each group's name, own
+/// upstream group and priority, in order (it builds a route for each group with `upstreams`).
+fn group_routes(cfg: &Config) -> Vec<(&str, Option<&str>, i32)> {
+    cfg.group
+        .iter()
+        .map(|g| (g.name.as_str(), g.upstreams.as_deref(), g.priority))
+        .collect()
+}
+
+/// REQ: UPS-007, OPS-009 (ADR-204) — the router a reload from `current` to `new` builds on, when
+/// `same_upstreams` (no `[[upstream]]`, `[[upstream_group]]`, `[[route]]` or `[[listen]]`
+/// change): the `running` one when the groups' routes are the same too, else the running
+/// upstreams and upstream groups (their health state, pools and bootstrap cache) with the
+/// routes built again from `new`. `None`: build a new router. Reload path only.
+fn reused_router(
+    current: &Config,
+    new: &Config,
+    running: &Arc<Router>,
+    same_upstreams: bool,
+) -> Result<Option<Arc<Router>>, Vec<String>> {
+    if !same_upstreams {
+        return Ok(None);
+    }
+    if group_routes(current) == group_routes(new) {
+        return Ok(Some(Arc::clone(running)));
+    }
+    let router = running.with_routes_from(new).map_err(|errs| {
+        errs.into_iter()
+            .map(|e| format!("upstreams: {e}"))
+            .collect::<Vec<_>>()
+    })?;
+    // The rest of the reload is built after this and can still fail (which it logs): this line
+    // says only that the groups changed and the routes were built.
+    info!("groups changed: the routes are built again over the running upstreams");
+    Ok(Some(Arc::new(router)))
+}
+
 /// Builds everything a reload can replace: upstreams/routes and policy (incl. local records).
 pub(crate) fn build_dynamic(
     cfg: &Config,
@@ -2038,8 +2075,9 @@ async fn reload(
         && current.upstream_group == new.upstream_group
         && current.route == new.route
         && current.listen == new.listen;
-    let reuse = same_upstreams.then(|| Arc::clone(&pipeline.current().router));
-    let (router, policy) = match build_dynamic(&new, reuse) {
+    let built = reused_router(current, &new, &pipeline.current().router, same_upstreams)
+        .and_then(|reuse| build_dynamic(&new, reuse));
+    let (router, policy) = match built {
         Ok(v) => v,
         Err(errs) => {
             for e in &errs {

@@ -1261,6 +1261,10 @@ upstreams = "privacy"
   to a group that uses another, so a family resolver's answers stay with the family group.
 - **Removing an upstream group** that a group (or a route) still uses is refused; pick other
   upstream servers for that group first.
+- **Changes apply on reload** (`SIGHUP`, the UI, or the cluster's next version): a group's
+  `upstreams` or `priority`, a new group with its own `upstreams`, or a renamed one. The
+  upstream servers keep their health and open connections (unless the same change edits
+  upstreams, upstream groups, routes, or listeners).
 - No cost on cached answers: the choice is made only when a question goes upstream.
 
 ### Example: a home with VLANs
@@ -3979,7 +3983,7 @@ Edit the config file, then send `SIGHUP` (`kill -HUP <pid>`; with Docker see [Re
   - **Otherwise the old listener is closed just before the new settings bind**, since two sockets can't share the address. While its open connections finish (up to the idle timeout, 10 s by default, or about 30 s for a client that stalls in a PROXY header, a TLS handshake, or a write), new connections to that address wait and are then reset; only between the close and the bind (well under a millisecond) are they refused. A drain longer than a second is logged. If the new settings can't bind, the previous ones are bound again at once (for doq and doh3, once the old endpoint lets its UDP port go: usually within a second, but a client still connected during the close can hold the port longer) and the address serves as before; if even that fails, the error says that nothing serves it.
   - Fix the cause and reload again.
 - Applied at the next restart (a warning names them): `[cache]`, `[telemetry]`, `[node]`. The cache is kept across reloads, so warm answers aren't lost.
-- Upstream health starts fresh after a reload and is re-learned within a few queries.
+- Upstream health starts fresh after a reload that changes `[[upstream]]`, `[[upstream_group]]`, `[[route]]`, or `[[listen]]`, and is re-learned within a few queries. Any other reload, a change of groups (their own `upstreams` or `priority`) included, keeps the running upstreams, with their health and open connections, and routes over them as the new configuration says.
 
 ### Reload in Docker
 Signal the process from the host (Linux):
