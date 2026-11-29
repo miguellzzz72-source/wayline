@@ -123,7 +123,13 @@ pub(crate) fn unpinned(file: &Config) -> Config {
     let Some((m, with_managed)) = m else {
         return crate::managed::effective(file);
     };
-    if !with_managed {
+    if with_managed {
+        note_carried_on_once(
+            data_dir(file),
+            (m.epoch, m.seq),
+            wayline_config::shared::ignored_on_replica(file),
+        );
+    } else {
         warn_ignored_once(wayline_config::shared::ignored_on_replica(file));
     }
     match merged(file, &m) {
@@ -173,6 +179,41 @@ fn warn_ignored_once(ignored: Vec<String>) {
         );
     }
     *last = ignored;
+}
+
+/// REQ: CLU-006 (ADR-051, ADR-205) — says, once per version and set of sections, that the primary
+/// whose data directory is `dir` carries on from the cluster version it applied as a replica
+/// (`version`), so the shared sections of its own configuration file (`ignored`) aren't used: it
+/// was silent, and a node that had been a replica seemed to ignore its own file. A reload (every
+/// change made through the UI or the API is one) would otherwise repeat it. Kept per data
+/// directory: one per node (tests run several).
+fn note_carried_on_once(dir: &Path, version: (u64, u64), ignored: Vec<String>) {
+    type Said = HashMap<PathBuf, ((u64, u64), Vec<String>)>;
+    static LAST: std::sync::LazyLock<std::sync::Mutex<Said>> =
+        std::sync::LazyLock::new(std::sync::Mutex::default);
+    let mut last = LAST
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let now = (version, ignored);
+    if last.get(dir) == Some(&now) {
+        return;
+    }
+    let ((epoch, seq), ignored) = &now;
+    if ignored.is_empty() {
+        info!(
+            epoch,
+            seq,
+            "this primary carries on from the cluster version it applied as a replica (ADR-051)"
+        );
+    } else {
+        warn!(
+            epoch,
+            seq,
+            sections = ?ignored,
+            "this primary carries on from the cluster version it applied as a replica: the shared sections of its own configuration file aren't used (ADR-051); change them through the UI or the API"
+        );
+    }
+    last.insert(dir.to_path_buf(), now);
 }
 
 fn merged(file: &Config, m: &ClusterManifest) -> Result<Config, String> {
@@ -2354,5 +2395,116 @@ mod tests {
     fn clu_003_blob_names_from_the_network_are_plain_file_names() {
         assert!(safe_name("subtree-0.fst") && safe_name("manifest.json"));
         assert!(!safe_name("../x") && !safe_name("a/b") && !safe_name(".hidden") && !safe_name(""));
+    }
+
+    /// What a test subscriber saw: each event's level and its fields, message included.
+    #[derive(Clone, Default)]
+    struct Logged(Arc<std::sync::Mutex<Vec<(tracing::Level, String)>>>);
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Logged {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            use std::fmt::Write as _;
+            #[derive(Default)]
+            struct Text(String);
+            impl tracing::field::Visit for Text {
+                fn record_debug(
+                    &mut self,
+                    field: &tracing::field::Field,
+                    value: &dyn std::fmt::Debug,
+                ) {
+                    let _ = write!(self.0, " {}={value:?}", field.name());
+                }
+            }
+            let mut t = Text::default();
+            event.record(&mut t);
+            if let Ok(mut v) = self.0.lock() {
+                v.push((*event.metadata().level(), t.0));
+            }
+        }
+    }
+
+    // REQ: CLU-006 (ADR-051, ADR-205; GitHub issue #121) — a node that has been a replica carries
+    // on from the cluster version it applied when it is the primary again, so the shared sections
+    // of its own configuration file aren't used. That was silent: the reload now says so, with
+    // the sections, once per version (every change made through the API is a reload).
+    #[test]
+    fn clu_006_a_primary_that_carries_on_from_the_cluster_version_says_so_once() {
+        use wayline_cluster::node::Identity;
+        use tracing_subscriber::layer::SubscriberExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let mut id = Identity::init(
+            dir.path(),
+            "home",
+            vec!["https://node.example.test:8443".into()],
+            "home",
+        )
+        .unwrap();
+        id.save_role(Role::Replica, 1).unwrap();
+        id.save_role(Role::Primary, 2).unwrap();
+        let toml = format!(
+            "[node]\ndata_dir = '{}'\n[[record]]\nname = \"own.example.test\"\ntype = \"A\"\nvalue = \"10.0.0.7\"\n",
+            dir.path().display()
+        );
+        let file = wayline_config::Loader::new()
+            .toml_str("t.toml", &toml)
+            .env(Vec::<(String, String)>::new())
+            .load()
+            .map_err(|e| format!("{e:?}"))
+            .unwrap()
+            .config;
+        // The version it applied as a replica: the cluster's shared sections, without that name.
+        let shared = serde_json::to_vec(&shared_part(&Config::default())).unwrap();
+        let blob = blob_ref("config.json", &shared);
+        BlobStore::open(dir.path())
+            .unwrap()
+            .put(&blob, &shared)
+            .unwrap();
+        let applied = |seq: u64| {
+            let m = ClusterManifest {
+                cluster_id: id.meta.cluster_id.clone(),
+                epoch: 1,
+                seq,
+                primary: "the-node-it-followed".into(),
+                config: blob.clone(),
+                authority: "api".into(),
+                schema: wayline_cluster::sync::SCHEMA,
+                ..ClusterManifest::default()
+            };
+            std::fs::write(
+                node::dir_of(dir.path()).join(APPLIED),
+                serde_json::to_vec_pretty(&m).unwrap(),
+            )
+            .unwrap();
+        };
+        applied(4_205);
+        let seen = Logged::default();
+        let sub = tracing_subscriber::registry().with(seen.clone());
+        tracing::subscriber::with_default(sub, || {
+            // Two reloads on that version, then one on the next.
+            let c = effective(&file);
+            assert!(c.record.is_empty(), "the cluster's version is in effect");
+            let _ = effective(&file);
+            applied(4_206);
+            let _ = effective(&file);
+        });
+        let lines: Vec<(tracing::Level, String)> = seen
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, t)| t.contains("carries on from the cluster version"))
+            .cloned()
+            .collect();
+        assert_eq!(lines.len(), 2, "once per version: {lines:?}");
+        assert_eq!(lines[0].0, tracing::Level::WARN, "{lines:?}");
+        assert!(
+            lines[0].1.contains("seq=4205") && lines[0].1.contains("\"record\""),
+            "it names the version and the sections: {lines:?}"
+        );
+        assert!(lines[1].1.contains("seq=4206"), "{lines:?}");
     }
 }
