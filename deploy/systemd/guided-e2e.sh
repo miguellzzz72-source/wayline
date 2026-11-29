@@ -5,6 +5,9 @@
 # terminal nothing is asked. Ends with portwait-test.sh (the wait for port 53, OPS-004).
 # Usage: deploy/systemd/guided-e2e.sh [path/to/wayline]   (default: target/debug/wayline)
 set -euo pipefail
+# The assertions below are English: keep the installer in its English catalog whatever the
+# machine running the test has in LANG (--lang in one run can still pick another language).
+export WAYLINE_LANG=en
 cd "$(dirname "$0")/../.."
 B=${1:-target/debug/wayline}
 E=$(mktemp -d)
@@ -94,6 +97,24 @@ echo "ok ops_004_zero_padded_answers_are_the_number_they_spell"
 printf '2\n\n\n\n\n\n\n\n\nn\n' | sh deploy/systemd/install.sh --interactive --config-only "$E/no.toml" > "$E/no.out" 2>&1
 [ -f "$E/no.toml" ] && fail "a config was written after 'no'"
 grep -q 'Nothing was installed' "$E/no.out" || fail "no 'Nothing was installed'"
+
+# REQ: OPS-004 — the installer's language: --lang zh-Hans gives the Simplified Chinese catalog
+# (prompts, summary, and the config's own comments); a zh_CN locale does too when neither --lang
+# nor WAYLINE_LANG says otherwise; a tag with no catalog yet is a placeholder and prints English.
+printf '2\n\n\n\n\n\n\n\n\n\ny\n' | sh deploy/systemd/install.sh --lang zh-Hans --interactive --config-only "$E/zh.toml" > "$E/zh.out" 2>&1 \
+  || { cat "$E/zh.out"; fail "zh-Hans: install.sh exited non-zero"; }
+[ -f "$E/zh.toml" ] || { cat "$E/zh.out"; fail "zh-Hans: no config written"; }
+"$B" config check "$E/zh.toml" > "$E/zh.check" 2>&1 || { cat "$E/zh.toml" "$E/zh.check"; fail "zh-Hans: config check"; }
+grep -q '欢迎使用 Wayline' "$E/zh.out" || { cat "$E/zh.out"; fail "zh-Hans: no Chinese welcome"; }
+grep -q '第一个管理员' "$E/zh.out" || { cat "$E/zh.out"; fail "zh-Hans: no Chinese summary"; }
+grep -q '由 install.sh（引导式设置）生成' "$E/zh.toml" || { cat "$E/zh.toml"; fail "zh-Hans: the config comments aren't Chinese"; }
+printf '\n' | env -u WAYLINE_LANG -u LC_ALL LANG=zh_CN.UTF-8 sh deploy/systemd/install.sh --interactive --config-only "$E/locale-zh.toml" > "$E/locale-zh.out" 2>&1 \
+  || { cat "$E/locale-zh.out"; fail "zh_CN locale: install.sh exited non-zero"; }
+grep -q '欢迎使用 Wayline' "$E/locale-zh.out" || { cat "$E/locale-zh.out"; fail "zh_CN locale: not Chinese"; }
+printf '\n' | sh deploy/systemd/install.sh --lang ja --interactive --config-only "$E/placeholder.toml" > "$E/placeholder.out" 2>&1 \
+  || { cat "$E/placeholder.out"; fail "placeholder language: install.sh exited non-zero"; }
+grep -q 'Welcome to Wayline' "$E/placeholder.out" || { cat "$E/placeholder.out"; fail "placeholder language: not English"; }
+if grep -q '欢迎' "$E/placeholder.out"; then cat "$E/placeholder.out"; fail "placeholder language: showed Chinese"; fi
 
 # Without a terminal (piped or automated) nothing is asked: the starter config.
 sh deploy/systemd/install.sh --config-only "$E/piped.toml" < /dev/null > "$E/piped.out" 2>&1

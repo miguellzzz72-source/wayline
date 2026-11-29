@@ -24,18 +24,21 @@ mkdir -p "$T/prefix/bin" "$T/units"
 cp "$BIN" "$T/prefix/bin/wayline"
 sed -n '/^# BEGIN update-units/,/^# END update-units/p' deploy/systemd/install.sh > "$T/block.sh"
 grep -q 'update_data_dir()' "$T/block.sh" || fail "the update-units block isn't in install.sh"
+# update_refusal and update_channel_refusal print the installer's messages: its catalogs come too.
+sed -n '/^# BEGIN i18n/,/^# END i18n/p' deploy/systemd/install.sh > "$T/i18n.sh"
+grep -q 'msg_en()' "$T/i18n.sh" || fail "the i18n block isn't in install.sh"
 # Runs the block's functions in `sh` (as install.sh does): `data <config>` prints the data
 # directory; `url <config>` the health check's URL; `render <data_dir> <dir> <channel> <url>`
 # writes the units into <dir>; `owned <dir>` and `refusal <data_dir>` (with PREFIX=$prefix).
 run() {
-  PREFIX="${P:-$T/prefix}" sh -c '. "$1"; shift; case "$1" in
+  PREFIX="${P:-$T/prefix}" UI_LANG=en sh -c '. "$1"; . "$2"; shift 2; case "$1" in
     data) update_data_dir "$2" ;;
     url) update_health_url "$2" ;;
     render) render_update_units deploy/systemd "$3" "$2" "$4" "$5" ;;
     owned) update_root_owned "$2" ;;
     refusal) update_refusal "$2" "$3" ;;
     chan) update_channel_refusal "$2" "$3" ;;
-  esac' sh "$T/block.sh" "$@"
+  esac' sh "$T/block.sh" "$T/i18n.sh" "$@"
 }
 URL='http://127.0.0.1:8053/readyz?startup=1'
 cfg() { # name [data_dir]
