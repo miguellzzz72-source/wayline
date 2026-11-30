@@ -5,6 +5,9 @@
 # terminal nothing is asked. Ends with portwait-test.sh (the wait for port 53, OPS-004).
 # Usage: deploy/systemd/guided-e2e.sh [path/to/wayline]   (default: target/debug/wayline)
 set -euo pipefail
+# The assertions below are English: keep the installer in its English catalog whatever the
+# machine running the test has in LANG (--lang in one run can still pick another language).
+export WAYLINE_LANG=en
 cd "$(dirname "$0")/../.."
 B=${1:-target/debug/wayline}
 E=$(mktemp -d)
@@ -36,15 +39,24 @@ cmp -s "$f" deploy/compose/wayline.toml || fail "Enter at the first question did
 # lists, listen [+ address], resolved, admin [+ user, password, again], days, detail, confirm.
 f=$(run guided-defaults '2\n\n\n\n\n\n\n\n\n\ny\n')
 grep -q 'url = "tls://1.1.1.1:853"' "$f" && grep -q 'name = "hagezi-pro"' "$f" || { cat "$f"; fail "guided defaults"; }
-for up in 1 2 3 4 5 6 7; do
+for up in 1 2 3 4 5 6 7 8; do
   run "up-$up" "2\n1\n$up\n\n\n\n\n\n\ny\n" >/dev/null
 done
-f=$(run custom-tls '2\n2\n8\ntls://192.0.2.53\ndns.example.net\n0\n2\n192.0.2.10\nn\n1\n30\n2\ny\n')
+# The mainland-China pair: one AliDNS server, pinned with its TLS name; one DNSPod server, its
+# DoT name (dot.pub) looked up through its own plain resolver; the group races the two.
+f=$(run up-alibaba-tencent '2\n1\n7\n\n\n\n\n\n\ny\n')
+grep -q 'name = "alibaba"' "$f" && grep -q 'url = "tls://223.5.5.5:853"' "$f" \
+  && grep -q 'tls_server_name = "dns.alidns.com"' "$f" || { cat "$f"; fail "Alibaba upstream"; }
+grep -q 'name = "tencent"' "$f" && grep -q 'url = "tls://dot.pub:853"' "$f" \
+  && grep -q 'bootstrap = \["119.29.29.29"\]' "$f" || { cat "$f"; fail "Tencent upstream"; }
+grep -q 'strategy = "fastest"' "$f" || { cat "$f"; fail "Alibaba and Tencent together"; }
+[ "$(grep -c '^\[\[upstream\]\]' "$f")" = 2 ] || { cat "$f"; fail "Alibaba and Tencent together: not one each"; }
+f=$(run custom-tls '2\n2\n9\ntls://192.0.2.53\ndns.example.net\n0\n2\n192.0.2.10\nn\n1\n30\n2\ny\n')
 grep -q 'tls_server_name = "dns.example.net"' "$f" || { cat "$f"; fail "custom TLS upstream"; }
 grep -q 'addr = "192.0.2.10:53"' "$f" || { cat "$f"; fail "listen address"; }
 grep -q '\[\[list\]\]' "$f" && fail "lists were written for 'none'"
 grep -q 'privacy_level = 2' "$f" && grep -q 'retention_days = 30' "$f" || { cat "$f"; fail "query log"; }
-f=$(run custom-plain '2\n\n8\n192.168.1.1\n1 2 3 4 5 6\n\n\n\n\n\ny\n')
+f=$(run custom-plain '2\n\n9\n192.168.1.1\n1 2 3 4 5 6\n\n\n\n\n\ny\n')
 grep -q 'url = "udp://192.168.1.1"' "$f" || { cat "$f"; fail "plain custom upstream"; }
 [ "$(grep -c '^\[\[list\]\]' "$f")" = 6 ] || { cat "$f"; fail "six lists"; }
 f=$(run ipv6-listen '2\n\n\n\n2\n2001:db8::53\n\n\n\n3\ny\n')
@@ -63,7 +75,7 @@ grep -q 'name = "hagezi-pro"' "$f" || { cat "$f"; fail "retries"; }
 # at the first question quietly meant "the recommended settings".
 # A run's answers, in order after the first (walk) one: builds, upstream [+ address], lists, listen,
 # resolved, admin, days, detail, confirm. Each padded answer is a number that is NOT the default
-# (02, 08, 030, 03; the default of the zero cases is 0 itself), and the run must not have asked
+# (02, 09, 030, 03; the default of the zero cases is 0 itself), and the run must not have asked
 # again: a reply that was refused and then fell back to the default would otherwise pass for
 # "read as the number".
 first_time() { # run-name: no question was asked a second time
@@ -73,8 +85,8 @@ f=$(run padded-walk '02\n02\n\n\n\n\n\n\n\ny\n')                 # the walk-thro
 grep -q 'written by install.sh (guided setup)' "$f" || { cat "$f"; fail "ops_004_zero_padded_answers: 02 at the first question didn't start the walk-through"; }
 grep -q 'Builds:      edge' "$E/padded-walk.out" || { cat "$E/padded-walk.out"; fail "ops_004_zero_padded_answers: 02 at the builds question isn't edge"; }
 first_time padded-walk
-f=$(run padded-upstream '2\n\n08\n192.168.1.1\n\n\n\n\n\n\ny\n')   # your own upstream
-grep -q 'url = "udp://192.168.1.1"' "$f" && grep -q 'name = "mine"' "$f" || { cat "$f"; fail "ops_004_zero_padded_answers: 08 isn't your own upstream"; }
+f=$(run padded-upstream '2\n\n09\n192.168.1.1\n\n\n\n\n\n\ny\n')   # your own upstream (9, with a leading zero)
+grep -q 'url = "udp://192.168.1.1"' "$f" && grep -q 'name = "mine"' "$f" || { cat "$f"; fail "ops_004_zero_padded_answers: 09 isn't your own upstream"; }
 first_time padded-upstream
 f=$(run padded-days '2\n\n\n\n\n\n\n030\n\ny\n')                  # 30 days (the default is 7)
 grep -qx 'retention_days = 30' "$f" || { cat "$f"; fail "ops_004_zero_padded_answers: 030 days isn't 30"; }
@@ -94,6 +106,51 @@ echo "ok ops_004_zero_padded_answers_are_the_number_they_spell"
 printf '2\n\n\n\n\n\n\n\n\nn\n' | sh deploy/systemd/install.sh --interactive --config-only "$E/no.toml" > "$E/no.out" 2>&1
 [ -f "$E/no.toml" ] && fail "a config was written after 'no'"
 grep -q 'Nothing was installed' "$E/no.out" || fail "no 'Nothing was installed'"
+
+# REQ: OPS-004 — the installer's language: --lang zh-Hans gives the Simplified Chinese catalog
+# (prompts, summary, and the config's own comments); a zh_CN locale does too when neither --lang
+# nor WAYLINE_LANG says otherwise; a tag with no catalog yet is a placeholder and prints English.
+# The two catalogs must hold the same keys, or a missing translation would silently show English.
+i18n_keys() { # en | zh_hans
+  sed -n '/^# BEGIN i18n/,/^# END i18n/p' deploy/systemd/install.sh \
+    | sed -n "/^msg_$1() {/,/^}/p" \
+    | sed -n 's/^    \([a-z0-9_]*\)).*/\1/p' | sort
+}
+i18n_keys en > "$E/i18n.en"
+i18n_keys zh_hans > "$E/i18n.zh"
+[ -s "$E/i18n.en" ] || fail "the i18n catalog keys couldn't be read (the block or its cases moved)"
+diff -u "$E/i18n.en" "$E/i18n.zh" > "$E/i18n.keys" 2>&1 \
+  || { cat "$E/i18n.keys"; fail "the English and zh-Hans catalogs have different keys"; }
+printf '2\n\n\n\n\n\n\n\n\n\ny\n' | sh deploy/systemd/install.sh --lang zh-Hans --interactive --config-only "$E/zh.toml" > "$E/zh.out" 2>&1 \
+  || { cat "$E/zh.out"; fail "zh-Hans: install.sh exited non-zero"; }
+[ -f "$E/zh.toml" ] || { cat "$E/zh.out"; fail "zh-Hans: no config written"; }
+"$B" config check "$E/zh.toml" > "$E/zh.check" 2>&1 || { cat "$E/zh.toml" "$E/zh.check"; fail "zh-Hans: config check"; }
+grep -q '欢迎使用 Wayline' "$E/zh.out" || { cat "$E/zh.out"; fail "zh-Hans: no Chinese welcome"; }
+grep -q '第一个管理员' "$E/zh.out" || { cat "$E/zh.out"; fail "zh-Hans: no Chinese summary"; }
+grep -q '由 install.sh（引导式设置）生成' "$E/zh.toml" || { cat "$E/zh.toml"; fail "zh-Hans: the config comments aren't Chinese"; }
+# The tag is case-insensitive (BCP 47), and WAYLINE_LANG alone selects the language too.
+printf '\n' | sh deploy/systemd/install.sh --lang zh-hans --interactive --config-only "$E/lower-zh.toml" > "$E/lower-zh.out" 2>&1 \
+  || { cat "$E/lower-zh.out"; fail "zh-hans: install.sh exited non-zero"; }
+grep -q '欢迎使用 Wayline' "$E/lower-zh.out" || { cat "$E/lower-zh.out"; fail "zh-hans: not Chinese"; }
+printf '\n' | WAYLINE_LANG=zh-Hans sh deploy/systemd/install.sh --interactive --config-only "$E/env-zh.toml" > "$E/env-zh.out" 2>&1 \
+  || { cat "$E/env-zh.out"; fail "WAYLINE_LANG: install.sh exited non-zero"; }
+grep -q '欢迎使用 Wayline' "$E/env-zh.out" || { cat "$E/env-zh.out"; fail "WAYLINE_LANG: not Chinese"; }
+printf '\n' | env -u WAYLINE_LANG -u LC_ALL -u LC_MESSAGES LANG=zh_CN.UTF-8 sh deploy/systemd/install.sh --interactive --config-only "$E/locale-zh.toml" > "$E/locale-zh.out" 2>&1 \
+  || { cat "$E/locale-zh.out"; fail "zh_CN locale: install.sh exited non-zero"; }
+grep -q '欢迎使用 Wayline' "$E/locale-zh.out" || { cat "$E/locale-zh.out"; fail "zh_CN locale: not Chinese"; }
+# A placeholder language falls back to English, and an explicit --lang beats the environment.
+printf '\n' | WAYLINE_LANG=zh-Hans sh deploy/systemd/install.sh --lang ja --interactive --config-only "$E/placeholder.toml" > "$E/placeholder.out" 2>&1 \
+  || { cat "$E/placeholder.out"; fail "placeholder language: install.sh exited non-zero"; }
+grep -q 'Welcome to Wayline' "$E/placeholder.out" || { cat "$E/placeholder.out"; fail "placeholder language: not English"; }
+if grep -q '欢迎' "$E/placeholder.out"; then cat "$E/placeholder.out"; fail "placeholder language: showed Chinese"; fi
+# --help follows the language, and an option-like value is refused rather than taken as a tag.
+sh deploy/systemd/install.sh --lang zh-Hans --help > "$E/help-zh.out" 2>&1 \
+  || { cat "$E/help-zh.out"; fail "zh-Hans --help: exited non-zero"; }
+grep -q '用法：sudo sh install.sh' "$E/help-zh.out" || { cat "$E/help-zh.out"; fail "zh-Hans --help: not Chinese"; }
+if sh deploy/systemd/install.sh --lang --help > "$E/lang-bad.out" 2>&1; then
+  cat "$E/lang-bad.out"; fail "--lang took --help as a language tag"
+fi
+grep -q 'unknown language --help' "$E/lang-bad.out" || { cat "$E/lang-bad.out"; fail "--lang --help: not refused as a language"; }
 
 # Without a terminal (piped or automated) nothing is asked: the starter config.
 sh deploy/systemd/install.sh --config-only "$E/piped.toml" < /dev/null > "$E/piped.out" 2>&1
