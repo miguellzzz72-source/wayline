@@ -26,8 +26,8 @@ use crate::proxy::Source;
 use crate::tls::CertStore;
 
 /// REQ: DNS-001 (RFC 7766 §6.2.3) — the idle timeout: how long a client has to send its next
-/// query, or to take an answer, before its connection is closed. The DoH listener's requests
-/// wait on their client for the same time (ADR-215).
+/// query, or to take an answer, before its connection is closed. The DoH listener's deadlines
+/// (a POST's body, room for an answer's next part) are the same time (ADR-215).
 pub(crate) const IDLE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Prepends the RFC 7766 two-byte length.

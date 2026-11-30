@@ -2072,18 +2072,18 @@ fn write_doh_metrics(w: &mut PromWriter, src: &Sources) {
         ),
         (
             "wayline_doh_bad_requests_total",
-            "DoH requests refused with a 4xx status (path, method, media type, message).",
+            "DoH requests refused with a 4xx status (path, method, media type, message, a POST body over the deadline).",
             dsum(|s| s.bad_requests.load(Relaxed)),
         ),
         // REQ: DNS-003, OBS-005 (ADR-215) — slow and silent DoH clients, like the TCP counters.
         (
             "wayline_doh_stalled_closed_total",
-            "DoH connections closed because a request waited on its client past the deadline (its body unfinished, or no room for its answer).",
+            "DoH connections closed because an answer waited past the deadline for room for its next part.",
             dsum(|s| s.stalled_closed.load(Relaxed)),
         ),
         (
             "wayline_doh_idle_closed_total",
-            "DoH connections closed after the idle limit with no request on them.",
+            "DoH connections closed after the idle limit with no open request on them.",
             dsum(|s| s.idle_closed.load(Relaxed)),
         ),
     ] {
