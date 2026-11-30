@@ -21,6 +21,7 @@
     <li><a href="#find">How a device finds its group</a></li>
     <li><a href="#vlans">A group per VLAN</a></li>
     <li><a href="#name">Name your devices</a></li>
+    <li><a href="#client-id-devices">Devices recognized by client ID</a></li>
     <li><a href="#router">Names from your router and mDNS</a></li>
     <li><a href="#identify">What is this device?</a></li>
     <li><a href="#local">Names on your network</a></li>
@@ -151,6 +152,18 @@ match = ["10.0.5.0/24"]       # no groups: its network's group, else "default"</
       </ul>
     </div>
   </div>
+</section>
+
+<section id="client-id-devices">
+  <h2>Devices recognized by client ID</h2>
+  <p>A device with a client ID in its <code>match</code> (<code>id:kids-phone</code>, from its DoT server name or its DoH path) is one device in the top clients, <b>Clients → Last hour</b> (with a <b>client ID</b> tag), the heatmap, the rhythm, anomalies and new devices, under its name, wherever its queries come from: behind a proxy or a tunnel, or on a phone that changes networks.</p>
+  <ul>
+    <li>Every query of such a device counts under it, also the ones recognized by its MAC or its address.</li>
+    <li>It is shown and asked for by its name, never by its ID; a client ID given where an address is taken is refused the same way whether or not a device has it, and <code>wayline config check</code> warns when a name is one of its IDs.</li>
+    <li>The query log keeps the address each query came from (often the proxy's): the views read from it (its day, the query log's client filter, the live view) can't follow such a device by name yet, and say so.</li>
+    <li>Whoever uses the ID is counted as the device: keep IDs like passwords. At query-log privacy level 2, no device is kept in the analytics, these included.</li>
+  </ul>
+  <p class="muted">Details: <a href="https://github.com/miguellzzz72-source/wayline/blob/main/docs/running.md#devices-recognized-by-client-id-in-the-per-device-views">Devices recognized by client ID in the per-device views</a> in the docs.</p>
 </section>
 
 <section id="router">
