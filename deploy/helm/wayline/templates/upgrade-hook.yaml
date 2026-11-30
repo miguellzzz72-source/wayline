@@ -30,9 +30,14 @@ spec:
   template:
     metadata:
       labels:
-        app.kubernetes.io/name: {{ include "wayline.name" . }}
+        {{- /* REQ: OPS-014 (GitHub issue #128) — no `app.kubernetes.io/name` (so not the shared
+        label helpers either): in `mode: scaled` the DNS Service selects every pod with the name
+        and instance, and a hook pod with both was a ready endpoint of it, without its ports, while
+        it ran. These labels match no Service or workload selector of the chart; the NetworkPolicy
+        rule that lets the hook into a limited API matches instance and component. */}}
         app.kubernetes.io/instance: {{ .Release.Name }}
         app.kubernetes.io/component: upgrade-hook
+        app.kubernetes.io/managed-by: {{ .Release.Service }}
     spec:
       restartPolicy: Never
       automountServiceAccountToken: false
