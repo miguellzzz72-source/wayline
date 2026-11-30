@@ -1065,30 +1065,48 @@ fn open_without_waiting(path: &str) -> std::io::Result<std::fs::File> {
 }
 
 /// REQ: OBS-010 (ADR-209) — why the Bot API refused a message, in its own words when it gives
-/// them (`chat not found`, `Too Many Requests: retry after 5`), bounded and on one line: control
-/// characters become spaces, and the Unicode bidirectional controls and isolates are left out, so
-/// the line reads in the order it was sent.
-fn telegram_error(status: http::StatusCode, body: &[u8]) -> String {
+/// them (`chat not found`, `Too Many Requests: retry after 5`), on one line. The description is
+/// cleaned first: control characters become spaces, and the Unicode bidirectional controls
+/// (U+061C, U+200E, U+200F, U+202A to U+202E, U+2066 to U+2069) and the line and paragraph
+/// separators (U+2028, U+2029) are left out, so the line reads in the order it was sent. Then the
+/// secret part of `token` (what the token file holds), should the description quote it, becomes
+/// `(token)`; then it is trimmed and cut to 200 characters. A description with nothing left gives
+/// the status alone (`HTTP 400 Bad Request`).
+fn telegram_error(status: http::StatusCode, body: &[u8], token: &str) -> String {
+    let key = token
+        .trim()
+        .split_once(':')
+        .map_or("", |(_, key)| key)
+        .trim();
     let said = serde_json::from_slice::<serde_json::Value>(body)
         .ok()
-        .and_then(|v| Some(v.get("description")?.as_str()?.trim().to_owned()))
-        .filter(|s| !s.is_empty());
-    match said {
-        Some(s) => {
-            let s: String = s
+        .and_then(|v| Some(v.get("description")?.as_str()?.to_owned()))
+        .map(|s| {
+            let cleaned: String = s
                 .chars()
-                .take(200)
                 .filter(|c| {
                     !matches!(
                         c,
-                        '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+                        '\u{061c}'
+                            | '\u{200e}'
+                            | '\u{200f}'
+                            | '\u{2028}'..='\u{202e}'
+                            | '\u{2066}'..='\u{2069}'
                     )
                 })
                 .map(|c| if c.is_control() { ' ' } else { c })
                 .collect();
-            // The code alone: Telegram's description starts with the reason phrase already.
-            format!("HTTP {}: {s}", status.as_u16())
-        }
+            let cleaned = if key.is_empty() {
+                cleaned
+            } else {
+                cleaned.replace(key, "(token)")
+            };
+            cleaned.trim().chars().take(200).collect::<String>()
+        })
+        .filter(|s| !s.is_empty());
+    match said {
+        // The code alone: Telegram's description starts with the reason phrase already.
+        Some(s) => format!("HTTP {}: {s}", status.as_u16()),
         None => format!("HTTP {status}"),
     }
 }
@@ -1131,6 +1149,8 @@ async fn deliver_with(
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     let (mut body, mut ct, headers) = render(d, token.as_deref(), rule, n, node);
     let mut url = d.url.to_string();
+    // Telegram's bot token, kept to leave it out of a refusal's text.
+    let mut bot_token = String::new();
     if d.kind == AlertKind::Telegram {
         let chat = d.chat_id.as_ref().ok_or("set chat_id")?;
         body = telegram_payload(chat.as_str(), &body)?;
@@ -1148,6 +1168,7 @@ async fn deliver_with(
             Err(_) => return Err("timed out reading `bot_token_file`".to_owned()),
         };
         url = telegram_url(telegram_api, &secret)?;
+        bot_token = secret;
         ct = "application/json";
     }
     if d.kind == AlertKind::Gotify {
@@ -1172,7 +1193,7 @@ async fn deliver_with(
     if resp.status().is_success() {
         Ok(())
     } else if d.kind == AlertKind::Telegram {
-        Err(telegram_error(resp.status(), resp.body()))
+        Err(telegram_error(resp.status(), resp.body(), &bot_token))
     } else {
         Err(format!("HTTP {}", resp.status()))
     }
@@ -1916,10 +1937,12 @@ mod tests {
     #[test]
     fn obs_010_telegram_error_says_why() {
         let bad = http::StatusCode::BAD_REQUEST;
+        let token = "123456:AA-b_C9";
         assert_eq!(
             telegram_error(
                 bad,
-                br#"{"ok":false,"error_code":400,"description":"Bad Request: chat not found"}"#
+                br#"{"ok":false,"error_code":400,"description":"Bad Request: chat not found"}"#,
+                token
             ),
             "HTTP 400: Bad Request: chat not found"
         );
@@ -1929,10 +1952,10 @@ mod tests {
             br#"{"description":7}"#,
             br#"{"description":" "}"#,
         ] {
-            assert_eq!(telegram_error(bad, body), "HTTP 400 Bad Request");
+            assert_eq!(telegram_error(bad, body, token), "HTTP 400 Bad Request");
         }
         let long = serde_json::json!({ "description": format!("a\r\n{}", "é".repeat(500)) });
-        let e = telegram_error(bad, long.to_string().as_bytes());
+        let e = telegram_error(bad, long.to_string().as_bytes(), token);
         assert!(e.chars().count() < 250 && !e.contains(['\r', '\n']), "{e}");
     }
 
@@ -1945,11 +1968,12 @@ mod tests {
         .unwrap()
     }
 
-    /// REQ: OBS-010 (ADR-209) — a message asks Telegram for no link preview, so a name in an alert
-    /// (a device's, a domain a device asked for) never makes Telegram fetch it. Checked on what a
-    /// local fake of the Bot API receives: the token in the path, the chat, the text and the option.
-    #[tokio::test]
-    async fn obs_010_telegram_asks_the_bot_api_for_no_link_preview() {
+    /// A local fake of the Bot API: its origin, and the one request it takes (the head and the
+    /// body), answered with `status` (`200 OK`) and the JSON `answer`.
+    async fn bot_api_fake(
+        status: &'static str,
+        answer: String,
+    ) -> (String, tokio::task::JoinHandle<(String, Vec<u8>)>) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let fake = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let api = format!("http://{}", fake.local_addr().unwrap());
@@ -1977,15 +2001,20 @@ mod tests {
                 assert!(n > 0, "the body ended early");
                 buf.extend_from_slice(&chunk[..n]);
             }
-            let ok = br#"{"ok":true,"result":{}}"#;
-            let answer = format!(
-                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
-                ok.len()
+            let head_out = format!(
+                "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                answer.len()
             );
+            s.write_all(head_out.as_bytes()).await.unwrap();
             s.write_all(answer.as_bytes()).await.unwrap();
-            s.write_all(ok).await.unwrap();
             (head, buf)
         });
+        (api, got)
+    }
+
+    /// A delivery of a firing `upstreams` alert to a Telegram destination whose token file holds
+    /// `123456:AA-b_C9`, sent to `api`.
+    async fn deliver_to_bot(api: &str) -> Result<(), String> {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("bot-token");
         std::fs::write(&file, "123456:AA-b_C9\n").unwrap();
@@ -2000,9 +2029,16 @@ mod tests {
             summary: "quad9 is down, see status.example".into(),
             firing: true,
         };
-        deliver_with(&client, &telegram_to(&file), "upstreams", &n, "pi", &api)
-            .await
-            .unwrap();
+        deliver_with(&client, &telegram_to(&file), "upstreams", &n, "pi", api).await
+    }
+
+    /// REQ: OBS-010 (ADR-209) — a message asks Telegram for no link preview, so a name in an alert
+    /// (a device's, a domain a device asked for) never makes Telegram fetch it. Checked on what a
+    /// local fake of the Bot API receives: the token in the path, the chat, the text and the option.
+    #[tokio::test]
+    async fn obs_010_telegram_asks_the_bot_api_for_no_link_preview() {
+        let (api, got) = bot_api_fake("200 OK", r#"{"ok":true,"result":{}}"#.to_owned()).await;
+        deliver_to_bot(&api).await.unwrap();
         let (head, body) = tokio::time::timeout(Duration::from_secs(10), got)
             .await
             .unwrap()
@@ -2022,6 +2058,54 @@ mod tests {
             v["text"],
             "upstreams: quad9\nquad9 is down, see status.example"
         );
+    }
+
+    /// REQ: OBS-010 (ADR-209) — a refusal never shows the bot token, even when Telegram's
+    /// description quotes it, whole or split by characters that are left out.
+    #[tokio::test]
+    async fn obs_010_telegram_refusal_never_shows_the_token() {
+        for said in [
+            "Unauthorized: bot123456:AA-b_C9 isn't valid",
+            "Unauthorized: AA\u{200e}-b_\u{2066}C9",
+        ] {
+            let answer = serde_json::json!({"ok": false, "error_code": 401, "description": said});
+            let (api, got) = bot_api_fake("401 Unauthorized", answer.to_string()).await;
+            let e = deliver_to_bot(&api).await.unwrap_err();
+            got.await.unwrap();
+            assert!(e.starts_with("HTTP 401: Unauthorized: "), "{e:?}");
+            assert!(!e.contains("AA-b_C9"), "{e:?}");
+        }
+    }
+
+    /// REQ: OBS-010 (ADR-209) — Telegram's description is cleaned first (the bidirectional controls,
+    /// the Arabic letter mark and the line and paragraph separators left out, control characters
+    /// turned into spaces), then trimmed, then cut to 200 characters: characters that are left out
+    /// don't push the text past the cut, and a description made only of them shows the status alone.
+    #[tokio::test]
+    async fn obs_010_telegram_refusal_is_cleaned_then_cut() {
+        let marks = "\u{200e}\u{2066}".repeat(150);
+        let cases = [
+            (
+                format!("{marks}chat not found"),
+                "HTTP 400: chat not found".to_owned(),
+            ),
+            (marks.clone(), "HTTP 400 Bad Request".to_owned()),
+            (
+                "chat\u{061c} not\u{2028} found\u{2029}".to_owned(),
+                "HTTP 400: chat not found".to_owned(),
+            ),
+            (
+                format!("{}{}", "\u{2066}".repeat(50), "é".repeat(300)),
+                format!("HTTP 400: {}", "é".repeat(200)),
+            ),
+        ];
+        for (said, shown) in cases {
+            let answer = serde_json::json!({"ok": false, "error_code": 400, "description": said});
+            let (api, got) = bot_api_fake("400 Bad Request", answer.to_string()).await;
+            let e = deliver_to_bot(&api).await.unwrap_err();
+            got.await.unwrap();
+            assert_eq!(e, shown);
+        }
     }
 
     /// An origin nothing listens on: a request to it fails at once, and nothing leaves the host.
@@ -2135,7 +2219,11 @@ mod tests {
             bidi.iter().collect::<String>()
         );
         let body = serde_json::json!({ "description": said }).to_string();
-        let e = telegram_error(http::StatusCode::BAD_REQUEST, body.as_bytes());
+        let e = telegram_error(
+            http::StatusCode::BAD_REQUEST,
+            body.as_bytes(),
+            "123456:AA-b_C9",
+        );
         assert!(!e.contains(bidi), "{e:?}");
         assert!(e.ends_with("Bad Request: chat not found"), "{e:?}");
     }
