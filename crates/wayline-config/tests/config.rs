@@ -1972,6 +1972,31 @@ fn t8_2_fritzbox_url_is_an_origin_and_subnets_are_fritzbox_only() {
     assert!(paths(&load_str(unifi).unwrap_err()).contains(&"router[0].client_subnets"));
 }
 
+/// REQ: T8.2 (ADR-208) — a FRITZ!Box signs in with a user and its password, or not at all.
+#[test]
+fn t8_2_fritzbox_signs_in_with_a_user_and_its_password_or_not_at_all() {
+    let source = |extra: &str| {
+        format!(
+            "[[router]]\nname = \"box\"\ntype = \"fritzbox\"\nurl = \"https://192.168.40.1:49443\"\nclient_subnets = [\"192.168.40.0/24\"]\n{extra}"
+        )
+    };
+    for ok in [
+        "",
+        "username = \"wayline\"\npassword_file = \"/etc/wayline-secrets/box/password\"\n",
+    ] {
+        assert!(load_str(&source(ok)).is_ok(), "{ok}");
+    }
+    for bad in [
+        "username = \"wayline\"\n",
+        "password_file = \"/etc/wayline-secrets/box/password\"\n",
+        "api_key_file = \"/etc/wayline-secrets/box/key\"\n",
+        "api_secret_file = \"/etc/wayline-secrets/box/secret\"\n",
+    ] {
+        let errs = load_str(&source(bad)).unwrap_err();
+        assert!(paths(&errs).contains(&"router[0]"), "{bad}: {errs:?}");
+    }
+}
+
 /// REQ: FLT-006 (ADR-207) — a FRITZ!Box client network wider than /16 or outside the private ranges
 /// is warned about at load, and still loads; a private network of /16 or narrower isn't.
 #[test]
