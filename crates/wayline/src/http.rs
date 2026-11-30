@@ -529,6 +529,27 @@ fn peer_maintenance_metrics(
     }
 }
 
+/// REQ: CLU-004 (ADR-174), CLU-009, OBS-005 — what this node refused, by reason: the federated
+/// reads (`wayline_federated_refused_total`) and the joins (`wayline_cluster_join_refused_total`).
+fn refusal_metrics(c: &wayline_cluster::net::Cluster, w: &mut PromWriter) {
+    crate::federated::render_metrics(w);
+    join_refusal_metrics(&c.join_refusals(), w);
+}
+
+/// REQ: CLU-009, OBS-005 — `wayline_cluster_join_refused_total{reason}`: the joins this node
+/// refused since it started, every reason (zeros included).
+fn join_refusal_metrics(counts: &[(&str, u64)], w: &mut PromWriter) {
+    let name = "wayline_cluster_join_refused_total";
+    w.family(
+        name,
+        "counter",
+        "Joins this node refused since it started, by reason: secret (the secret is no join token still valid and isn't the bootstrap secret; these don't count toward the joins accepted per minute), limit (the minute's accepted joins were all taken), request (too large, unreadable, asking for more than its join token allows, or a certificate request that can't be signed).",
+    );
+    for &(reason, n) in counts {
+        w.sample(name, &[("reason", reason)], n);
+    }
+}
+
 fn cluster_metrics(src: &Sources, w: &mut PromWriter) {
     if let Some(c) = &src.cluster {
         let now = std::time::SystemTime::now()
@@ -599,8 +620,8 @@ fn cluster_metrics(src: &Sources, w: &mut PromWriter) {
         election_metrics(c, w);
         rollout_metrics(src, w);
         git_metrics(src, w);
-        // REQ: CLU-004 (ADR-174) — the federated reads this node refused, by reason.
-        crate::federated::render_metrics(w);
+        // REQ: CLU-004 (ADR-174), CLU-009 — the federated reads and the joins this node refused.
+        refusal_metrics(c, w);
         w.family(
             "wayline_cluster_behind_seconds",
             "gauge",

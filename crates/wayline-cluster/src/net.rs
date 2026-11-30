@@ -713,6 +713,110 @@ pub enum BlobSource {
 /// Joins accepted per minute (T10.7): a rollout of a few dozen pods fits; a loop doesn't.
 const MAX_JOINS_PER_MINUTE: usize = 30;
 
+/// REQ: CLU-009, OBS-005 — why the cluster listener refused a join, as
+/// `wayline_cluster_join_refused_total` labels it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JoinRefusal {
+    /// Its secret is no join token still valid and isn't the bootstrap secret (`403`). It
+    /// doesn't count toward the joins accepted per minute.
+    Secret,
+    /// Its secret was accepted, but the minute's accepted joins (30) were all taken (`429`).
+    Limit,
+    /// Anything else: too large, unreadable, it asks for more than its join token allows, or
+    /// its certificate request can't be signed.
+    Request,
+}
+
+impl JoinRefusal {
+    /// Every reason, in the order [`Cluster::join_refusals`] gives them.
+    pub const ALL: [Self; 3] = [Self::Secret, Self::Limit, Self::Request];
+
+    /// The `reason` label.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Secret => "secret",
+            Self::Limit => "limit",
+            Self::Request => "request",
+        }
+    }
+
+    fn index(self) -> usize {
+        match self {
+            Self::Secret => 0,
+            Self::Limit => 1,
+            Self::Request => 2,
+        }
+    }
+}
+
+/// REQ: CLU-009, OBS-005 — one log line's gate: due the first time, then at most once a minute.
+/// The same gate as the DNS listeners' (`OncePerMinute` in `wayline-net`, private to that crate,
+/// which this one doesn't use). The caller brings the clock, so tests move it by hand.
+#[derive(Debug, Default)]
+struct OncePerMinute {
+    /// The clock at the last line, plus one: zero is "never".
+    last: AtomicU64,
+}
+
+impl OncePerMinute {
+    const EVERY_MS: u64 = 60_000;
+
+    /// Whether the line is due at `now_ms`: the first time, then once a minute has passed. Of
+    /// any number of threads that find it due together, exactly one is told so.
+    fn due(&self, now_ms: u64) -> bool {
+        let stamp = now_ms.saturating_add(1);
+        let last = self.last.load(Ordering::Acquire);
+        if last != 0 && stamp.saturating_sub(last) < Self::EVERY_MS {
+            return false;
+        }
+        self.last
+            .compare_exchange(last, stamp, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+}
+
+/// REQ: CLU-009, OBS-005 — the joins this node refused since it started, by reason, and each
+/// reason's log line: written for the first refusal, then at most once a minute, with the number
+/// refused since the last one. Atomics only.
+#[derive(Debug, Default)]
+struct JoinRefusals {
+    total: [AtomicU64; 3],
+    /// Refused since the reason's last line.
+    unlogged: [AtomicU64; 3],
+    lines: [OncePerMinute; 3],
+}
+
+impl JoinRefusals {
+    /// Counts one join refused for `why` at `now_ms` (the lines' clock). `Some(n)` when the
+    /// reason's line is due: `n` joins were refused for it since the last line, this one
+    /// included.
+    fn record(&self, why: JoinRefusal, now_ms: u64) -> Option<u64> {
+        let i = why.index();
+        self.total[i].fetch_add(1, Ordering::Relaxed);
+        self.unlogged[i].fetch_add(1, Ordering::Relaxed);
+        self.lines[i]
+            .due(now_ms)
+            .then(|| self.unlogged[i].swap(0, Ordering::Relaxed))
+    }
+
+    fn counts(&self) -> [(&'static str, u64); 3] {
+        JoinRefusal::ALL.map(|why| (why.label(), self.total[why.index()].load(Ordering::Relaxed)))
+    }
+}
+
+/// Milliseconds on a monotonic clock that starts with the first call: the clock of the join
+/// refusals' log lines (a wall clock set back would hold a line back).
+fn lines_ms() -> u64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    u64::try_from(
+        START
+            .get_or_init(std::time::Instant::now)
+            .elapsed()
+            .as_millis(),
+    )
+    .unwrap_or(u64::MAX)
+}
+
 /// Largest blob a replica accepts (FST shards of a few million names are ~5 MB).
 const MAX_BLOB: usize = 256 << 20;
 /// Blobs fetched at once.
@@ -738,6 +842,8 @@ pub struct Cluster {
     ephemeral: std::sync::atomic::AtomicBool,
     /// When recent joins were accepted (ms), for [`MAX_JOINS_PER_MINUTE`].
     joins: Mutex<std::collections::VecDeque<u64>>,
+    /// REQ: CLU-009, OBS-005 — the joins refused, by reason (`wayline_cluster_join_refused_total`).
+    join_refusals: JoinRefusals,
     /// The newest manifest received from a peer (verified by whoever applies it).
     incoming: watch::Sender<Option<Arc<Signed>>>,
     /// This node's own stream to the primary (or to the node it fell back to), while it's up.
@@ -831,6 +937,7 @@ impl Cluster {
             withheld: Mutex::new(std::collections::HashSet::new()),
             ephemeral: std::sync::atomic::AtomicBool::new(false),
             joins: Mutex::new(std::collections::VecDeque::new()),
+            join_refusals: JoinRefusals::default(),
             pending: Mutex::new(HashMap::new()),
             // T10.7 — not guessable from one process to the next.
             next_rpc: std::sync::atomic::AtomicU64::new(rand::random::<u64>() >> 1),
@@ -1409,9 +1516,43 @@ impl Cluster {
             .map(|_| ())
     }
 
+    /// REQ: CLU-009, OBS-005 — counts a join refused for `why` and logs it: the first one, then
+    /// at most one line a minute for each reason, with how many were refused since the last.
+    /// `detail` says why for [`JoinRefusal::Request`] (text this node wrote).
+    fn join_refused(&self, why: JoinRefusal, detail: &str) {
+        let Some(n) = self.join_refusals.record(why, lines_ms()) else {
+            return;
+        };
+        let reason = why.label();
+        match why {
+            JoinRefusal::Secret => warn!(
+                reason,
+                refused = n,
+                "cluster: refused {n} join(s) whose secret is no join token still valid and isn't the bootstrap secret, since the last such line (counted in wayline_cluster_join_refused_total; logged at most once a minute)"
+            ),
+            JoinRefusal::Limit => warn!(
+                reason,
+                refused = n,
+                "cluster: refused {n} join(s) because {MAX_JOINS_PER_MINUTE} joins were accepted in the last minute, since the last such line (counted in wayline_cluster_join_refused_total; logged at most once a minute)"
+            ),
+            JoinRefusal::Request => warn!(
+                reason,
+                refused = n,
+                "cluster: refused {n} join request(s) since the last such line, the latest: {detail} (counted in wayline_cluster_join_refused_total; logged at most once a minute)"
+            ),
+        }
+    }
+
+    /// REQ: CLU-009, OBS-005 — the joins this node refused since it started, by reason
+    /// (`(label, count)`, every reason), for `wayline_cluster_join_refused_total`.
+    pub fn join_refusals(&self) -> [(&'static str, u64); 3] {
+        self.join_refusals.counts()
+    }
+
     /// REQ: CLU-001, CLU-009 (T10.7) — whether another join may be accepted now: at most
     /// [`MAX_JOINS_PER_MINUTE`]. Every join is a new member with its own share of the shipped
-    /// query log's retention, and the bootstrap secret is in every resolver pod.
+    /// query log's retention, and the bootstrap secret is in every resolver pod. Only a join
+    /// whose secret was accepted asks ([`serve_join`]), so only accepted joins take a place.
     fn admit_join(&self, now_ms: u64) -> bool {
         let mut joins = self.joins.lock().unwrap_or_else(PoisonError::into_inner);
         while joins
@@ -2792,7 +2933,10 @@ async fn serve_ca(cluster: &Cluster, req: Request<Incoming>) -> Response<HttpBod
         return reply(StatusCode::PAYLOAD_TOO_LARGE, "request too large".into());
     };
     let nonce = String::from_utf8_lossy(&body.to_bytes()).into_owned();
-    let ca_pem = cluster.identity.reload().ca_pem;
+    // REQ: CLU-009 — the CA alone, as `ca.crt` holds it now (a CA rotation changes it), not this
+    // node's whole identity. The secret above is still read at every call, so a rotated
+    // Kubernetes Secret applies without a restart.
+    let ca_pem = cluster.identity.ca_pem_now();
     let Ok(fp) = crate::pki::fingerprint(&ca_pem) else {
         return reply(StatusCode::INTERNAL_SERVER_ERROR, "CA unreadable".into());
     };
@@ -2808,55 +2952,73 @@ async fn serve_ca(cluster: &Cluster, req: Request<Incoming>) -> Response<HttpBod
     )
 }
 
+/// `POST /cluster/v1/join` (CLU-009): a node joins with a join token or the bootstrap secret and
+/// gets its certificate.
+///
+/// REQ: CLU-009 (T10.7) — a join is checked before it counts toward the joins accepted per
+/// minute. The secret comes first ([`Identity::join_grant`], which doesn't read the CA key): a
+/// join it refuses gets `403` and takes none of the minute's [`MAX_JOINS_PER_MINUTE`] places.
+/// Only a join with an accepted secret takes one ([`Cluster::admit_join`], `429` past the limit),
+/// and only then is its certificate issued ([`Identity::issue_join`]).
+async fn serve_join(cluster: &Cluster, req: Request<Incoming>) -> Response<HttpBody> {
+    if !cluster.identity.holds_ca() {
+        return reply(
+            StatusCode::FORBIDDEN,
+            "this node can't issue certificates; join through the primary".into(),
+        );
+    }
+    let Ok(body) = Limited::new(req.into_body(), 64 * 1024).collect().await else {
+        cluster.join_refused(JoinRefusal::Request, "request too large");
+        return reply(StatusCode::PAYLOAD_TOO_LARGE, "request too large".into());
+    };
+    let Ok(jr) = serde_json::from_slice::<JoinRequest>(&body.to_bytes()) else {
+        cluster.join_refused(JoinRefusal::Request, "bad join request");
+        return reply(StatusCode::BAD_REQUEST, "bad join request".into());
+    };
+    let grant = match cluster
+        .identity
+        .join_grant(&jr, cluster.bootstrap_secret().as_deref())
+    {
+        Ok(grant) => grant,
+        Err(e) => {
+            cluster.join_refused(JoinRefusal::Secret, &e);
+            return reply(StatusCode::FORBIDDEN, e);
+        }
+    };
+    if !cluster.admit_join(now_ms()) {
+        cluster.join_refused(JoinRefusal::Limit, "");
+        return reply(
+            StatusCode::TOO_MANY_REQUESTS,
+            "too many nodes are joining; try again in a minute".into(),
+        );
+    }
+    match cluster.identity.issue_join(&jr, grant) {
+        Ok(resp) => {
+            info!(node = %resp.node_id, site = %jr.site, "a node joined the cluster");
+            cluster.event(
+                "joined",
+                &resp.node_id,
+                format!("site {}, version {}", jr.site, jr.version),
+            );
+            reply(
+                StatusCode::OK,
+                serde_json::to_string(&resp).unwrap_or_default(),
+            )
+        }
+        Err(e) => {
+            cluster.join_refused(JoinRefusal::Request, &e);
+            reply(StatusCode::FORBIDDEN, e)
+        }
+    }
+}
+
 async fn handle(
     cluster: Arc<Cluster>,
     peer: Option<String>,
     req: Request<Incoming>,
 ) -> Response<HttpBody> {
     match (req.method(), req.uri().path()) {
-        (&Method::POST, "/cluster/v1/join") => {
-            if !cluster.identity.holds_ca() {
-                return reply(
-                    StatusCode::FORBIDDEN,
-                    "this node can't issue certificates; join through the primary".into(),
-                );
-            }
-            let body = match Limited::new(req.into_body(), 64 * 1024).collect().await {
-                Ok(b) => b.to_bytes(),
-                Err(_) => return reply(StatusCode::PAYLOAD_TOO_LARGE, "request too large".into()),
-            };
-            let Ok(jr) = serde_json::from_slice::<JoinRequest>(&body) else {
-                return reply(StatusCode::BAD_REQUEST, "bad join request".into());
-            };
-            if !cluster.admit_join(now_ms()) {
-                warn!("join refused: more than {MAX_JOINS_PER_MINUTE} joins in a minute");
-                return reply(
-                    StatusCode::TOO_MANY_REQUESTS,
-                    "too many nodes are joining; try again in a minute".into(),
-                );
-            }
-            match cluster
-                .identity
-                .accept_join(&jr, cluster.bootstrap_secret().as_deref())
-            {
-                Ok(resp) => {
-                    info!(node = %resp.node_id, site = %jr.site, "a node joined the cluster");
-                    cluster.event(
-                        "joined",
-                        &resp.node_id,
-                        format!("site {}, version {}", jr.site, jr.version),
-                    );
-                    reply(
-                        StatusCode::OK,
-                        serde_json::to_string(&resp).unwrap_or_default(),
-                    )
-                }
-                Err(e) => {
-                    warn!("join refused: {e}");
-                    reply(StatusCode::FORBIDDEN, e)
-                }
-            }
-        }
+        (&Method::POST, "/cluster/v1/join") => serve_join(&cluster, req).await,
         // REQ: CLU-009 — a node joining with the bootstrap secret asks for the CA first, and
         // trusts it only if this node proves it knows the secret too.
         (&Method::POST, "/cluster/v1/ca") => serve_ca(&cluster, req).await,
@@ -3630,3 +3792,7 @@ mod tests;
 #[cfg(test)]
 #[path = "net_trust_tests.rs"]
 mod trust_tests;
+
+#[cfg(test)]
+#[path = "net_join_tests.rs"]
+mod join_tests;

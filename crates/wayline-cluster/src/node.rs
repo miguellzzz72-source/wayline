@@ -134,6 +134,15 @@ pub struct JoinRequest {
     pub ephemeral: bool,
 }
 
+/// REQ: CLU-009 — what a join request's secret allows, from [`Identity::join_grant`]: a join
+/// token's grants, or the bootstrap secret's (an ephemeral member). Only `join_grant` makes one,
+/// so [`Identity::issue_join`] never runs for a secret that wasn't checked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct JoinGrant {
+    /// The join token's grants; `None`: the bootstrap secret.
+    token: Option<TokenGrants>,
+}
+
 /// What it gets back.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JoinResponse {
@@ -554,6 +563,13 @@ impl Identity {
         std::fs::read_to_string(self.dir.join("ca-next.key")).ok()
     }
 
+    /// REQ: CLU-009 — the trusted CAs as `ca.crt` holds them now (a CA rotation changes it): that
+    /// one file, not the whole identity [`Self::reload`] reads (this node's key included). When
+    /// it can't be read, the bundle this identity was loaded with, as `reload` would give.
+    pub fn ca_pem_now(&self) -> String {
+        std::fs::read_to_string(self.dir.join("ca.crt")).unwrap_or_else(|_| self.ca_pem.clone())
+    }
+
     /// This identity as it is on disk now (another task may have updated `cluster.json`).
     #[must_use]
     pub fn reload(&self) -> Self {
@@ -828,30 +844,53 @@ impl Identity {
     }
 
     /// Checks a join request's secret against the stored tokens (constant time over the
-    /// hash) and issues the node's certificate.
+    /// hash) and issues the node's certificate: [`Self::join_grant`], then
+    /// [`Self::issue_join`].
     pub fn accept_join(
         &self,
         req: &JoinRequest,
         bootstrap: Option<&str>,
     ) -> Result<JoinResponse, String> {
-        let ca = self.ca()?;
-        let recs: Vec<TokenRecord> = std::fs::read(self.dir.join("tokens.json"))
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default();
+        let grant = self.join_grant(req, bootstrap)?;
+        self.issue_join(req, grant)
+    }
+
+    /// REQ: CLU-009 — the first part of a join: whether its secret is a join token still valid
+    /// (constant time over the hash) or the shared bootstrap secret, and what that allows. It
+    /// reads `tokens.json` and never the CA key, so the cluster listener checks a join with it
+    /// before the join counts toward the joins accepted per minute.
+    pub fn join_grant(
+        &self,
+        req: &JoinRequest,
+        bootstrap: Option<&str>,
+    ) -> Result<JoinGrant, String> {
         let h = Token::secret_hash(&req.secret);
         let t = now();
-        let token = recs
-            .iter()
-            .find(|r| r.exp > t && same(r.hash.as_bytes(), h.as_bytes()));
-        let by_token = token.is_some();
-        // REQ: CLU-009 — the shared bootstrap secret works like a token that never expires.
-        let by_bootstrap = !by_token
-            && bootstrap
-                .is_some_and(|b| !b.is_empty() && same(b.as_bytes(), req.secret.as_bytes()));
-        if !by_token && !by_bootstrap {
-            return Err("the join token is unknown or expired".into());
+        if let Some(r) = self
+            .token_records()
+            .into_iter()
+            .find(|r| r.exp > t && same(r.hash.as_bytes(), h.as_bytes()))
+        {
+            return Ok(JoinGrant {
+                token: Some(TokenGrants {
+                    eligible: r.eligible,
+                    witness: r.witness,
+                }),
+            });
         }
+        // REQ: CLU-009 — the shared bootstrap secret works like a token that never expires.
+        if bootstrap.is_some_and(|b| !b.is_empty() && same(b.as_bytes(), req.secret.as_bytes())) {
+            return Ok(JoinGrant { token: None });
+        }
+        Err("the join token is unknown or expired".into())
+    }
+
+    /// REQ: CLU-009 — the second part of a join, for a request whose secret
+    /// [`Self::join_grant`] accepted: decides what the node may be, and issues its certificate
+    /// with the cluster CA's key.
+    pub fn issue_join(&self, req: &JoinRequest, grant: JoinGrant) -> Result<JoinResponse, String> {
+        let ca = self.ca()?;
+        let by_bootstrap = grant.token.is_none();
         // REQ: CLU-001, CLU-009 (ADR-051, ADR-058) — standing is decided here, not claimed.
         // The bootstrap secret is in every resolver pod, so a join with it is an ephemeral
         // member whatever it asks for: eligibility (and with it the cluster key) and a
@@ -859,7 +898,7 @@ impl Identity {
         let ephemeral = req.ephemeral || by_bootstrap;
         // REQ: CLU-001 (review 05 q1) — and the token says whether it may bring an eligible
         // node or a witness; a plain token brings a plain member.
-        if let Some(r) = token.filter(|_| !ephemeral) {
+        if let Some(r) = grant.token.filter(|_| !ephemeral) {
             if req.eligible && !req.witness && !r.eligible {
                 return Err("this join token can't bring an eligible node: create one with `wayline cluster token create --eligible`".into());
             }
@@ -867,6 +906,7 @@ impl Identity {
                 return Err("this join token can't bring a witness: create one with `wayline cluster token create --witness`".into());
             }
         }
+        let t = now();
         let (node_id, cert_pem) =
             pki::issue(&ca, &req.csr_pem, &hosts(&req.advertise)).map_err(|e| e.to_string())?;
         let mut nodes = self.registry();
