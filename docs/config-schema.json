@@ -561,6 +561,22 @@
       "description": "One place alerts go.",
       "type": "object",
       "properties": {
+        "bot_token_file": {
+          "description": "REQ: OBS-010 (ADR-209) — `telegram`: a file holding the bot's token, so it stays out of the\nconfig and Git.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[^\\u0000-\\u001F\\u007F-\\u009F]*$"
+        },
+        "chat_id": {
+          "description": "`telegram`: the chat's ID (`-1001234567890`), or a public channel's `@name`.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[^\\u0000-\\u001F\\u007F-\\u009F]*$"
+        },
         "from": {
           "description": "REQ: OBS-010 (T9.4) — `email`: the sender address.",
           "type": [
@@ -606,12 +622,13 @@
           "pattern": "^[^\\u0000-\\u001F\\u007F-\\u009F]*$"
         },
         "type": {
-          "description": "`webhook` (JSON POST), `ntfy`, `gotify`, `slack` (Slack-compatible webhooks:\nSlack, Mattermost, Discord's `/slack` endpoint), or `email`.",
+          "description": "`webhook` (JSON POST), `ntfy`, `gotify`, `telegram`, `slack` (Slack-compatible webhooks:\nSlack, Mattermost, Discord's `/slack` endpoint), or `email`.",
           "$ref": "#/$defs/AlertKind"
         },
         "url": {
-          "description": "The webhook URL, the ntfy topic URL (`https://ntfy.sh/my-topic`), the Gotify server,\nor the mail server: `smtp://smtp.gmail.com:587` (STARTTLS), `smtps://host:465` (TLS),\nor `smtp+insecure://127.0.0.1:1025` (no encryption: a local mail catcher only).",
+          "description": "The webhook URL, the ntfy topic URL (`https://ntfy.sh/my-topic`), the Gotify server,\nor the mail server: `smtp://smtp.gmail.com:587` (STARTTLS), `smtps://host:465` (TLS),\nor `smtp+insecure://127.0.0.1:1025` (no encryption: a local mail catcher only).\nLeft out for `telegram`.",
           "type": "string",
+          "default": "",
           "pattern": "^[^\\u0000-\\u001F\\u007F-\\u009F]*$"
         },
         "username": {
@@ -626,8 +643,7 @@
       "additionalProperties": false,
       "required": [
         "name",
-        "type",
-        "url"
+        "type"
       ]
     },
     "AlertKind": {
@@ -639,6 +655,7 @@
             "webhook",
             "ntfy",
             "gotify",
+            "telegram",
             "slack"
           ]
         },
@@ -3270,16 +3287,16 @@
           "pattern": "^[^\\u0000-\\u001F\\u007F-\\u009F]*$"
         },
         "type": {
-          "description": "`unifi` (UniFi OS consoles and the Network application), `opnsense`, `mikrotik`\n(RouterOS v7, through its REST API), or `fritzbox` (in the configuration file only).",
+          "description": "`unifi` (UniFi OS consoles and the Network application), `opnsense`, `mikrotik`\n(RouterOS v7, through its REST API), or `fritzbox` (TR-064; one read without a sign-in is\nin the configuration file only).",
           "$ref": "#/$defs/RouterKind"
         },
         "url": {
-          "description": "The console or controller: `https://192.168.1.1` (UniFi OS), `https://controller:8443`\n(Network application), `https://opnsense.lan`, `https://192.168.88.1` (MikroTik, the\n`www-ssl` service).",
+          "description": "The console or controller: `https://192.168.1.1` (UniFi OS), `https://controller:8443`\n(Network application), `https://opnsense.lan`, `https://192.168.88.1` (MikroTik, the\n`www-ssl` service), `https://192.168.178.1:49443` (a FRITZ!Box signed in;\n`http://192.168.178.1:49000` without a sign-in).",
           "type": "string",
           "pattern": "^[^\\u0000-\\u001F\\u007F-\\u009F]*$"
         },
         "username": {
-          "description": "UniFi without an API key, or MikroTik: a local (read-only is enough) user and a file\nholding its password.",
+          "description": "UniFi without an API key, or MikroTik: a local (read-only is enough) user and a file\nholding its password. FRITZ!Box: a FRITZ!Box user and its password, to read the whole host\nlist at once (HTTP Digest); without them, one request a host.",
           "type": [
             "string",
             "null"

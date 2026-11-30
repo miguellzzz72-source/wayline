@@ -245,6 +245,8 @@ fn obs_005_render_includes_core_families() {
         "wayline_udp_received_total",
         "wayline_tcp_connections_total",
         "wayline_tcp_stalled_closed_total",
+        "wayline_doh_stalled_closed_total",
+        "wayline_doh_idle_closed_total",
     ] {
         assert!(
             text.contains(&format!("# TYPE {family} ")),

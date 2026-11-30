@@ -1282,12 +1282,14 @@ pub struct RouterConfig {
     /// Unique name (logs, the leases' source).
     pub name: SafeString,
     /// `unifi` (UniFi OS consoles and the Network application), `opnsense`, `mikrotik`
-    /// (RouterOS v7, through its REST API), or `fritzbox` (in the configuration file only).
+    /// (RouterOS v7, through its REST API), or `fritzbox` (TR-064; one read without a sign-in is
+    /// in the configuration file only).
     #[serde(rename = "type")]
     pub kind: RouterKind,
     /// The console or controller: `https://192.168.1.1` (UniFi OS), `https://controller:8443`
     /// (Network application), `https://opnsense.lan`, `https://192.168.88.1` (MikroTik, the
-    /// `www-ssl` service).
+    /// `www-ssl` service), `https://192.168.178.1:49443` (a FRITZ!Box signed in;
+    /// `http://192.168.178.1:49000` without a sign-in).
     pub url: SafeString,
     /// FRITZ!Box: IPv4 client networks whose Hosts entries this router may supply.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1302,7 +1304,8 @@ pub struct RouterConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_secret_file: Option<SafeString>,
     /// UniFi without an API key, or MikroTik: a local (read-only is enough) user and a file
-    /// holding its password.
+    /// holding its password. FRITZ!Box: a FRITZ!Box user and its password, to read the whole host
+    /// list at once (HTTP Digest); without them, one request a host.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub username: Option<SafeString>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1389,14 +1392,23 @@ impl Default for AlertsConfig {
 pub struct AlertDestination {
     /// Unique name, used in a rule's `to`.
     pub name: SafeString,
-    /// `webhook` (JSON POST), `ntfy`, `gotify`, `slack` (Slack-compatible webhooks:
+    /// `webhook` (JSON POST), `ntfy`, `gotify`, `telegram`, `slack` (Slack-compatible webhooks:
     /// Slack, Mattermost, Discord's `/slack` endpoint), or `email`.
     #[serde(rename = "type")]
     pub kind: AlertKind,
     /// The webhook URL, the ntfy topic URL (`https://ntfy.sh/my-topic`), the Gotify server,
     /// or the mail server: `smtp://smtp.gmail.com:587` (STARTTLS), `smtps://host:465` (TLS),
     /// or `smtp+insecure://127.0.0.1:1025` (no encryption: a local mail catcher only).
+    /// Left out for `telegram`.
+    #[serde(default)]
     pub url: SafeString,
+    /// REQ: OBS-010 (ADR-209) — `telegram`: a file holding the bot's token, so it stays out of the
+    /// config and Git.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bot_token_file: Option<SafeString>,
+    /// `telegram`: the chat's ID (`-1001234567890`), or a public channel's `@name`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chat_id: Option<SafeString>,
     /// A file holding the token (ntfy access token, Gotify application token), so it stays
     /// out of the config and Git.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1426,6 +1438,7 @@ pub enum AlertKind {
     Webhook,
     Ntfy,
     Gotify,
+    Telegram,
     Slack,
     /// REQ: OBS-010 (T9.4)
     Email,
