@@ -1114,29 +1114,33 @@ impl Cluster {
         let Some(m) = self.members().into_iter().find(|m| m.node_id == node_id) else {
             return;
         };
-        let mut nodes = self.identity.registry();
-        let known = nodes.iter().find(|n| n.node_id == node_id);
-        let rec = crate::node::NodeRecord {
-            node_id: m.node_id.clone(),
-            site: m.site.clone(),
-            // ADR-051, ADR-058 — eligibility was decided at join: a Hello can't raise it, so
-            // the key share never follows a peer's claim. REQ: CLU-005 (T10.7, ADR-143) — nor
-            // can a member the registry doesn't know (a resolver pod that left, or expired,
-            // and reconnected with its certificate) claim it back: it comes back as a plain
-            // ephemeral member, which expires again when it stops being heard from.
-            eligible: known.is_some_and(|n| n.eligible),
-            advertise: m.advertise.clone(),
-            joined: known.map_or_else(|| now_ms() / 1000, |n| n.joined),
-            // Set at join (ADR-056, CLU-009); Hello doesn't carry them.
-            witness: known.is_some_and(|n| n.witness),
-            ephemeral: known.is_none_or(|n| n.ephemeral),
-        };
-        if nodes.contains(&rec) {
-            return;
-        }
-        nodes.retain(|n| n.node_id != node_id);
-        nodes.push(rec);
-        if let Err(e) = self.identity.save_registry(&nodes) {
+        // REQ: CLU-001, CLU-009 — in one step with the registry's other writes (a join accepted
+        // meanwhile stays in it).
+        let stored = self.identity.update_registry(|nodes| {
+            let known = nodes.iter().find(|n| n.node_id == node_id);
+            let rec = crate::node::NodeRecord {
+                node_id: m.node_id.clone(),
+                site: m.site.clone(),
+                // ADR-051, ADR-058 — eligibility was decided at join: a Hello can't raise it, so
+                // the key share never follows a peer's claim. REQ: CLU-005 (T10.7, ADR-143) — nor
+                // can a member the registry doesn't know (a resolver pod that left, or expired,
+                // and reconnected with its certificate) claim it back: it comes back as a plain
+                // ephemeral member, which expires again when it stops being heard from.
+                eligible: known.is_some_and(|n| n.eligible),
+                advertise: m.advertise.clone(),
+                joined: known.map_or_else(|| now_ms() / 1000, |n| n.joined),
+                // Set at join (ADR-056, CLU-009); Hello doesn't carry them.
+                witness: known.is_some_and(|n| n.witness),
+                ephemeral: known.is_none_or(|n| n.ephemeral),
+            };
+            if nodes.contains(&rec) {
+                return false;
+            }
+            nodes.retain(|n| n.node_id != node_id);
+            nodes.push(rec);
+            true
+        });
+        if let Err(e) = stored {
             warn!("cluster: can't record {node_id} in the registry: {e}");
         }
     }
@@ -1313,28 +1317,31 @@ impl Cluster {
         let now = now_ms();
         let ttl_ms = u64::try_from(ttl.as_millis()).unwrap_or(u64::MAX);
         let members = self.members();
-        let mut nodes = self.identity.registry();
         let mut gone = Vec::new();
-        nodes.retain(|n| {
-            if !n.ephemeral {
-                return true;
-            }
-            // Last heard: from its stream, else when it joined, else when this node started.
-            let heard = members.iter().find(|m| m.node_id == n.node_id).map_or_else(
-                || (n.joined * 1000).max(self.started_ms),
-                |m| m.last_seen_ms,
-            );
-            let keep = members
-                .iter()
-                .any(|m| m.node_id == n.node_id && m.connected)
-                || now.saturating_sub(heard) < ttl_ms;
-            if !keep {
-                gone.push(n.node_id.clone());
-            }
-            keep
+        // REQ: CLU-001, CLU-009 — in one step with the registry's other writes (a join accepted
+        // meanwhile stays in it).
+        let _ = self.identity.update_registry(|nodes| {
+            nodes.retain(|n| {
+                if !n.ephemeral {
+                    return true;
+                }
+                // Last heard: from its stream, else when it joined, else when this node started.
+                let heard = members.iter().find(|m| m.node_id == n.node_id).map_or_else(
+                    || (n.joined * 1000).max(self.started_ms),
+                    |m| m.last_seen_ms,
+                );
+                let keep = members
+                    .iter()
+                    .any(|m| m.node_id == n.node_id && m.connected)
+                    || now.saturating_sub(heard) < ttl_ms;
+                if !keep {
+                    gone.push(n.node_id.clone());
+                }
+                keep
+            });
+            !gone.is_empty()
         });
         if !gone.is_empty() {
-            let _ = self.identity.save_registry(&nodes);
             let mut m = self.members.lock().unwrap_or_else(PoisonError::into_inner);
             for id in &gone {
                 m.remove(id);
@@ -1351,16 +1358,23 @@ impl Cluster {
         if !self.is_primary() {
             return Err("only the primary keeps the member list".into());
         }
-        let mut nodes = self.identity.registry();
-        match nodes.iter().find(|n| n.node_id == id) {
-            Some(n) if !n.ephemeral => {
-                return Err("only ephemeral members (resolver pods) leave this way".into());
-            }
-            Some(_) => {
-                nodes.retain(|n| n.node_id != id);
-                self.identity.save_registry(&nodes)?;
-            }
-            None => {}
+        // REQ: CLU-001, CLU-009 — in one step with the registry's other writes (a join accepted
+        // meanwhile stays in it).
+        let mut lasting = false;
+        self.identity
+            .update_registry(|nodes| match nodes.iter().find(|n| n.node_id == id) {
+                Some(n) if !n.ephemeral => {
+                    lasting = true;
+                    false
+                }
+                Some(_) => {
+                    nodes.retain(|n| n.node_id != id);
+                    true
+                }
+                None => false,
+            })?;
+        if lasting {
+            return Err("only ephemeral members (resolver pods) leave this way".into());
         }
         self.members
             .lock()
@@ -1426,7 +1440,7 @@ impl Cluster {
         if node == self.identity.meta.node_id {
             return Err(RemoveError::IsSelf);
         }
-        let mut nodes = self.identity.registry();
+        let nodes = self.identity.registry();
         let Some(rec) = nodes.iter().find(|n| n.node_id == node).cloned() else {
             return Err(RemoveError::Unknown);
         };
@@ -1469,9 +1483,13 @@ impl Cluster {
         self.identity
             .add_removed(node)
             .map_err(RemoveError::Store)?;
-        nodes.retain(|n| n.node_id != node);
+        // REQ: CLU-001, CLU-009 — in one step with the registry's other writes (a join accepted
+        // meanwhile stays in it).
         self.identity
-            .save_registry(&nodes)
+            .update_registry(|nodes| {
+                nodes.retain(|n| n.node_id != node);
+                true
+            })
             .map_err(RemoveError::Store)?;
         self.members
             .lock()

@@ -344,3 +344,104 @@ async fn clu_009_the_listener_counts_refused_joins_by_reason() {
         [("secret", 3), ("limit", 1), ("request", 2)]
     );
 }
+
+/// Runs `each` for every item of `items` on threads of their own, all started at the same
+/// moment; their results, in order.
+fn all_at_once<I: Sync, T: Send>(items: &[I], each: impl Fn(&I) -> T + Sync) -> Vec<T> {
+    let start = std::sync::Barrier::new(items.len());
+    let (start, each) = (&start, &each);
+    std::thread::scope(|s| {
+        let handles: Vec<_> = items
+            .iter()
+            .map(|item| {
+                s.spawn(move || {
+                    start.wait();
+                    each(item)
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    })
+}
+
+/// REQ: CLU-009 — joins accepted at the same time all stay in the member registry: four times,
+/// 16 joins accepted at once (resolver pods, with the bootstrap secret) leave all 64 in it. Then
+/// 16 of them leave at the same time as 16 new ones join: the 16 are gone, and every other
+/// member is still there.
+#[test]
+fn clu_009_joins_accepted_at_the_same_time_all_stay_in_the_registry() {
+    let dir = tempfile::tempdir().unwrap();
+    let id = Identity::init(
+        dir.path(),
+        "home",
+        vec!["https://127.0.0.1:8443".into()],
+        "k8s",
+    )
+    .unwrap();
+    let c = Cluster::new(id, "0.1.0");
+    let join_16 = || {
+        let reqs: Vec<JoinRequest> = (0..16).map(|_| join_request(SECRET)).collect();
+        all_at_once(&reqs, |req| {
+            c.identity.accept_join(req, Some(SECRET)).unwrap().node_id
+        })
+    };
+    let missing = |ids: &[String]| -> Vec<String> {
+        let registry: Vec<String> = c
+            .identity
+            .registry()
+            .into_iter()
+            .map(|n| n.node_id)
+            .collect();
+        ids.iter()
+            .filter(|n| !registry.contains(n))
+            .cloned()
+            .collect()
+    };
+    let mut joined = Vec::new();
+    for _ in 0..4 {
+        joined.extend(join_16());
+    }
+    let lost = missing(&joined);
+    assert!(
+        lost.is_empty(),
+        "{} of the {} joins accepted at the same time are missing from the registry",
+        lost.len(),
+        joined.len()
+    );
+
+    // 16 leave while 16 others join, all at once.
+    let leaving: Vec<String> = joined.drain(..16).collect();
+    let reqs: Vec<JoinRequest> = (0..16).map(|_| join_request(SECRET)).collect();
+    let work: Vec<(Option<&String>, Option<&JoinRequest>)> = leaving
+        .iter()
+        .map(|l| (Some(l), None))
+        .chain(reqs.iter().map(|r| (None, Some(r))))
+        .collect();
+    let new: Vec<String> = all_at_once(&work, |(leave, join)| match (leave, join) {
+        (Some(l), _) => {
+            c.remove_ephemeral(l).unwrap();
+            None
+        }
+        (None, Some(r)) => Some(c.identity.accept_join(r, Some(SECRET)).unwrap().node_id),
+        (None, None) => None,
+    })
+    .into_iter()
+    .flatten()
+    .collect();
+    joined.extend(new);
+    let registry: Vec<String> = c
+        .identity
+        .registry()
+        .into_iter()
+        .map(|n| n.node_id)
+        .collect();
+    let stayed: Vec<&String> = leaving.iter().filter(|l| registry.contains(l)).collect();
+    let lost = missing(&joined);
+    assert!(
+        stayed.is_empty() && lost.is_empty(),
+        "{} members that left are still listed; {} of the {} others are missing",
+        stayed.len(),
+        lost.len(),
+        joined.len()
+    );
+}

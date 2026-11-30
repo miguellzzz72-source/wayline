@@ -248,6 +248,21 @@ pub(crate) fn key_files_lock(dir: &Path) -> Arc<Mutex<()>> {
     Arc::clone(locks.entry(dir.to_owned()).or_default())
 }
 
+/// REQ: CLU-001, CLU-009 — the lock for the member registry (`nodes.json`) of the cluster
+/// directory `dir`. A change of the registry reads it, changes it and writes it back; two at once
+/// (joins accepted at the same time, a member recorded while another leaves) would each write
+/// back what they read, and one would lose the other's change. Every write holds this lock, and
+/// a change holds it from its read to its write ([`Identity::update_registry`]). Per directory and
+/// not in [`Identity`], for the reason [`key_files_lock`] gives.
+fn registry_lock(dir: &Path) -> Arc<Mutex<()>> {
+    static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
+    let mut locks = LOCKS
+        .get_or_init(Mutex::default)
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    Arc::clone(locks.entry(dir.to_owned()).or_default())
+}
+
 #[cfg(test)]
 thread_local! {
     /// A test seam: what to run inside [`Identity::adopt_trust`] on this thread, after the key
@@ -352,6 +367,31 @@ impl Identity {
 
     /// Replaces the registry (a promoted node takes over the one it last received).
     pub fn save_registry(&self, nodes: &[NodeRecord]) -> Result<(), String> {
+        let lock = registry_lock(&self.dir);
+        let _held = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        self.write_registry(nodes)
+    }
+
+    /// REQ: CLU-001, CLU-009 — changes the registry in one step: `change` gets the registry as it
+    /// is now and says whether to store what it made of it. No other write of this node's
+    /// registry runs in between (one lock per cluster directory), so joins accepted at the same
+    /// time all stay in it.
+    pub fn update_registry(
+        &self,
+        change: impl FnOnce(&mut Vec<NodeRecord>) -> bool,
+    ) -> Result<(), String> {
+        let lock = registry_lock(&self.dir);
+        let _held = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut nodes = self.registry();
+        if change(&mut nodes) {
+            self.write_registry(&nodes)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Writes `nodes.json`; the caller holds [`registry_lock`].
+    fn write_registry(&self, nodes: &[NodeRecord]) -> Result<(), String> {
         let b = serde_json::to_vec_pretty(nodes).map_err(|e| e.to_string())?;
         write(&self.dir.join("nodes.json"), &b, false).map_err(|e| e.to_string())
     }
@@ -909,9 +949,7 @@ impl Identity {
         let t = now();
         let (node_id, cert_pem) =
             pki::issue(&ca, &req.csr_pem, &hosts(&req.advertise)).map_err(|e| e.to_string())?;
-        let mut nodes = self.registry();
-        nodes.retain(|n| n.node_id != node_id);
-        nodes.push(NodeRecord {
+        let record = NodeRecord {
             node_id: node_id.clone(),
             site: req.site.clone(),
             eligible: req.eligible && !req.witness && !ephemeral,
@@ -919,8 +957,13 @@ impl Identity {
             joined: t,
             witness: req.witness && !ephemeral,
             ephemeral,
-        });
-        self.save_registry(&nodes)?;
+        };
+        // REQ: CLU-009 — in one step, so joins accepted at the same time all stay in it.
+        self.update_registry(|nodes| {
+            nodes.retain(|n| n.node_id != node_id);
+            nodes.push(record);
+            true
+        })?;
         let mut primary_urls = self.meta.advertise.clone();
         primary_urls.extend(self.meta.primary_urls.iter().cloned());
         Ok(JoinResponse {
