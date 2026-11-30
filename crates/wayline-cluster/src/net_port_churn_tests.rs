@@ -78,7 +78,7 @@ fn cpu_ticks() -> u64 {
 }
 
 /// What a TLS client sends first (a `ClientHello` offering `h2`), made once and sent as is.
-fn client_hello() -> Vec<u8> {
+pub(super) fn client_hello() -> Vec<u8> {
     let mut cfg = ClientConfig::builder_with_provider(provider())
         .with_safe_default_protocol_versions()
         .unwrap()

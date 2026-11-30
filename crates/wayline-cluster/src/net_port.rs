@@ -34,7 +34,7 @@ use super::{
     H2_MAX_PENDING_ACCEPT_RESET_STREAMS, HEARTBEAT, OncePerMinute, handle, lines_ms, peer_node_id,
     reply,
 };
-use crate::admission::{Admission, Place, Progress, Signal};
+use crate::admission::{Admission, Place, Signal};
 
 /// The production time limits, in seconds ([`Limits::scaled`] keeps their ratios).
 const CLIENT_HELLO_S: u32 = 5;
@@ -576,7 +576,8 @@ pub(super) async fn connection(
             return;
         }
     };
-    place.signal().advance(Progress::InTls);
+    // The two steps have their own time limits; the place's rank doesn't change with them
+    // (`admission.rs`: the address group holding the most places, then the oldest).
     let rest = start.into_stream(tls);
     // A handshake that has finished is looked at first: a member whose handshake ends as its
     // place is taken is served (it gives the place back anyway).
