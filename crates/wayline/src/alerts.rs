@@ -1065,7 +1065,9 @@ fn open_without_waiting(path: &str) -> std::io::Result<std::fs::File> {
 }
 
 /// REQ: OBS-010 (ADR-209) — why the Bot API refused a message, in its own words when it gives
-/// them (`chat not found`, `Too Many Requests: retry after 5`), bounded and on one line.
+/// them (`chat not found`, `Too Many Requests: retry after 5`), bounded and on one line: control
+/// characters become spaces, and the Unicode bidirectional controls and isolates are left out, so
+/// the line reads in the order it was sent.
 fn telegram_error(status: http::StatusCode, body: &[u8]) -> String {
     let said = serde_json::from_slice::<serde_json::Value>(body)
         .ok()
@@ -1076,6 +1078,12 @@ fn telegram_error(status: http::StatusCode, body: &[u8]) -> String {
             let s: String = s
                 .chars()
                 .take(200)
+                .filter(|c| {
+                    !matches!(
+                        c,
+                        '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+                    )
+                })
                 .map(|c| if c.is_control() { ' ' } else { c })
                 .collect();
             format!("HTTP {status}: {s}")
@@ -2110,6 +2118,25 @@ mod tests {
             e.starts_with("connect "),
             "read, then sent to a closed port: {e}"
         );
+    }
+
+    /// REQ: OBS-010 (ADR-209) — Telegram's description is shown without the Unicode bidirectional
+    /// controls and isolates (U+200E, U+200F, U+202A to U+202E, U+2066 to U+2069), which could make
+    /// the line on the Alerts page or in the log read in another order than it was sent.
+    #[test]
+    fn obs_010_telegram_error_leaves_out_bidirectional_controls() {
+        let bidi = [
+            '\u{200e}', '\u{200f}', '\u{202a}', '\u{202b}', '\u{202c}', '\u{202d}', '\u{202e}',
+            '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}',
+        ];
+        let said = format!(
+            "Bad Request: {}chat not found",
+            bidi.iter().collect::<String>()
+        );
+        let body = serde_json::json!({ "description": said }).to_string();
+        let e = telegram_error(http::StatusCode::BAD_REQUEST, body.as_bytes());
+        assert!(!e.contains(bidi), "{e:?}");
+        assert!(e.ends_with("Bad Request: chat not found"), "{e:?}");
     }
 
     /// REQ: OBS-010 — destination formats.
