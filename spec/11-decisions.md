@@ -4102,3 +4102,28 @@ REQ: T8.2, API-010, FLT-006, API-002, CLU-009.
 **Verification:** in `crates/wayline-net/tests/doh_h2_limits.rs`, a client that writes HTTP/2 frames by hand: `dns_003_h2_settings_advertise_the_listeners_own_limits` (the stream limit, windows, frame and header list sizes as the listener advertises them), `dns_003_h2_resets_past_the_bound_close_only_that_connection` (20 streams opened and reset at once keep the connection, 21 close it with `ENHANCE_YOUR_CALM`, another connection is answered), `dns_003_h2_protocol_error_resets_past_the_bound_close_the_connection` (1,024 malformed requests are reset and the connection stays, the next closes it); and `dns_003_h2_a_burst_of_200_streams_on_one_connection_is_answered` (200 queries in flight at once on one connection, all answered); in `crates/wayline-cluster/src/net_tests.rs`, `clu_001_h2_resets_past_the_bound_close_the_connection` (the same two reset bounds on the cluster listener, on a join-time connection).
 
 REQ: DNS-003, CLU-001.
+
+## ADR-215 — DoH requests have a deadline and idle connections close, like the DoT listener's (Proposed)
+
+**Context:** The `tcp` and `dot` listeners close a connection that sends nothing for 10 s, and one whose client stops taking its answers (RFC 7766 §6.2.3; "Slow and silent clients" in `docs/running.md`). The `doh` listener had no such limits: a POST's body was read without a deadline, an answer waited without one for its client to make room for it, and an HTTP/2 connection with no request on it stayed open for as long as its client answered PINGs. hyper has no per-request deadline for HTTP/2, and while an answer waits for flow-control room hyper doesn't poll its body again, so a deadline inside the body can't end that request.
+
+**Decision:**
+- Each `doh` connection, HTTP/2 or HTTP/1.1, has a watch: one timer per connection that looks every second, and a few atomic counters its requests update. A request counts as open from its headers until hyper has taken all of its answer, and as waiting on its client while its POST body is read and while hyper holds a part of its answer it has no room to send. Answers go to hyper in parts of at most 16 KiB, and the wait starts again with each part, so a client that keeps taking its answer, however slowly, isn't cut off.
+- A request that waits on its client for more than 10 s (the `tcp` listener's idle timeout, the same constant) ends its connection: the listener sends GOAWAY, gives the connection's other requests 10 s to finish, then closes it. hyper can't reset a single stream from outside it, so the connection goes; the client opens a new one, as after any GOAWAY.
+- A connection with no open request for 30 s is ended the same way, whether or not it answers PINGs. 30 s rather than DoT's 10 s: browsers keep one DoH connection between page loads, and a new one costs a TLS handshake. It is also the QUIC idle timeout of the `doq` and `doh3` listeners, and the HTTP/2 keep-alive interval, so an idle connection needs no PING. An HTTP/1.1 connection already closes after 10 s without a request (hyper's header read timeout, the listener's `handshake_timeout`).
+- A listener that stops also gives its connections 10 s, then closes them.
+- All of these are constants next to the listener, not keys.
+
+**Alternatives considered:**
+- *A timer per request* (a timeout around the body read, and a deadline inside the answer's body): it doesn't see an answer waiting for flow-control room, as hyper doesn't poll the body while it waits, and it adds a timer to every request. Not chosen.
+- *Resetting only the waiting stream:* hyper's server API has no way to do it. Not chosen.
+- *An idle limit of 10 s, as on DoT:* a browser would make a new connection after most pauses. Not chosen.
+
+**Consequences:**
+- What a request now does extra: one reference count taken and given back, and a few atomic adds and stores (no lock, allocation or timer). An answer over 16 KiB is handed to hyper in parts; DNS answers rarely are.
+- Per connection: one timer that fires every second.
+- Each limit holds to within a second.
+
+**Verification:** in `crates/wayline-net/src/doh_deadline_tests.rs` (the limits scaled down under `cfg(test)`: 1 s, 3 s, 1 s of grace, a 50 ms tick), with a client that writes HTTP/2 frames by hand: `dns_003_a_connection_whose_client_never_makes_room_for_its_answers_is_closed` (20 GETs, stream window 0, PINGs answered), `dns_003_large_answers_the_client_never_makes_room_for_close_the_connection` (60,000-byte answers), `dns_003_posts_whose_body_never_ends_close_the_connection` (4 POSTs of 65,000 bytes that never end), `dns_003_an_http1_post_whose_body_never_ends_closes_the_connection`, `dns_003_an_idle_connection_that_answers_pings_is_closed`: each ends its connection within the bound, the connection's state is dropped and the address's one place is free again; and `dns_003_a_slow_reader_that_keeps_taking_its_answer_gets_all_of_it`, `dns_003_a_connection_kept_between_requests_is_used_again`, and with the real limits, `dns_003_doh_connection_used_again_after_a_pause` in `crates/wayline-net/tests/tls.rs` and the 200-stream burst of ADR-212, are not cut off.
+
+REQ: DNS-003.
