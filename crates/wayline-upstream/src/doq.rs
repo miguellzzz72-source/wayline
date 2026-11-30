@@ -5,11 +5,12 @@
 //! other. 0-RTT stays off: an early query could be replayed (`spec/04` §2).
 //!
 //! REQ: UPS-002 (ADR-213) — a query that finds the connection it reused gone (closed or reset by
-//! the server, timed out, or its stream stopped before the query went out) is sent once more on
-//! a new connection, within the same attempt. A query on a connection it just opened is not
-//! (a server that refuses isn't asked twice), and neither is one whose stream the server reset:
-//! that is the server's answer to that query. A new connection's handshake runs in a task of
-//! its own, one at a time, so it outlives a query that runs out of time while waiting for it.
+//! the server, or timed out) is sent once more on a new connection, within the same attempt. A
+//! query on a connection it just opened is not (a server that refuses isn't asked twice);
+//! neither is one whose stream the server reset or stopped (its answer to that query), nor one
+//! on a connection the server closed for excessive load (it asked for relief). A new
+//! connection's handshake runs in a task of its own, one at a time and for at most
+//! `HANDSHAKE_LIMIT` (3 s), so it outlives a query that runs out of time while waiting for it.
 //!
 //! REQ: UPS-008 (ADR-213) — its connections are counted like the stream pool's: opens, connect
 //! time, retries, why each one ended, and whether one is open.
@@ -29,9 +30,16 @@ use crate::upstream::ExchangeError;
 /// A query's length prefix plus the largest DNS message.
 const MAX_RESPONSE: usize = 2 + 65_535;
 
-/// How long a handshake may take when `idle_timeout_ms` is 0 (QUIC then has no idle timeout,
-/// which is what otherwise ends a handshake that gets no reply): the default idle timeout.
-const HANDSHAKE_LIMIT_WITHOUT_IDLE: Duration = Duration::from_secs(30);
+/// How long a handshake (with the address lookup) may take: the stream pool's `conn::STALE`,
+/// the time after which it gives up on a connection that sends nothing back (3 s). Longer than
+/// any attempt (at most 1 s, or the 2 s budget for a last member), so a slow handshake still
+/// outlives the query that started it; short, so one begun during an outage doesn't keep the
+/// upstream silent while QUIC backs off its retransmissions after the path is back (the next
+/// query starts a new one).
+const HANDSHAKE_LIMIT: Duration = crate::conn::STALE;
+
+/// RFC 9250 §4.3 `DOQ_EXCESSIVE_LOAD`: the server closed the connection because of load.
+const DOQ_EXCESSIVE_LOAD: u32 = 0x4;
 
 /// Where to connect, resolved per connection (hostnames through bootstrap).
 pub(crate) type Resolve = Arc<
@@ -82,8 +90,6 @@ struct Opener {
     client: quinn::ClientConfig,
     name: Arc<str>,
     endpoints: Arc<Endpoints>,
-    /// How long the address lookup and the handshake may take together.
-    limit: Duration,
 }
 
 /// The connection in use, and the handshake in progress, if any.
@@ -103,15 +109,29 @@ impl std::fmt::Debug for Doq {
 
 /// How a query on one connection failed.
 enum Failed {
-    /// The connection is gone (closed, reset, timed out), or stopped taking the query: worth
-    /// one more try on a new connection when this one was reused.
+    /// The connection is gone (closed or reset by the server, timed out): worth one more try
+    /// on a new connection when this one was reused.
     Connection(ExchangeError),
-    /// Anything else, a stream the server reset included: final.
+    /// Anything else, a stream the server reset or stopped included: final.
     Other(ExchangeError),
 }
 
 fn io(e: &dyn std::fmt::Display) -> ExchangeError {
     ExchangeError::Io(std::io::Error::other(e.to_string()))
+}
+
+/// The connection ended under a query (`err` describes it): worth a new connection, unless the
+/// server closed it for excessive load (RFC 9250 §4.3), when sending every query that was on
+/// it again at once is the opposite of what it asked for.
+fn lost(e: &quinn::ConnectionError, err: ExchangeError) -> Failed {
+    match e {
+        quinn::ConnectionError::ApplicationClosed(c)
+            if c.error_code == quinn::VarInt::from_u32(DOQ_EXCESSIVE_LOAD) =>
+        {
+            Failed::Other(err)
+        }
+        _ => Failed::Connection(err),
+    }
 }
 
 impl Doq {
@@ -136,11 +156,6 @@ impl Doq {
                 client,
                 name: name.to_str().into(),
                 endpoints: Arc::default(),
-                limit: if idle.is_zero() {
-                    HANDSHAKE_LIMIT_WITHOUT_IDLE
-                } else {
-                    idle
-                },
             },
             slot: Mutex::default(),
             stats,
@@ -154,6 +169,20 @@ impl Doq {
         if let Some(c) = slot.conn.as_ref().filter(|c| c.close_reason().is_none()) {
             return Ok((c.clone(), true));
         }
+        // REQ: UPS-002 (ADR-213) — a handshake that ended while no query waited for it (they
+        // had all run out of time) answers nobody: a failure is dropped and a new handshake
+        // started, a connection that has closed since is dropped, and one still open is used
+        // like any kept connection (reused, so the retry covers it if it has gone meanwhile).
+        if let Some(opening) = slot.opening.as_mut().filter(|h| h.is_finished()) {
+            let done = opening.await;
+            slot.opening = None;
+            if let Ok(Ok(c)) = done
+                && c.close_reason().is_none()
+            {
+                slot.conn = Some(c.clone());
+                return Ok((c, true));
+            }
+        }
         // REQ: UPS-002 (ADR-213) — the handshake runs in a task of its own: if this query's
         // time runs out while it waits here, the handshake goes on, and the next query (in
         // line for the slot) waits for it instead of starting another.
@@ -165,8 +194,8 @@ impl Doq {
         Ok((conn, false))
     }
 
-    /// Starts a handshake in a task of its own. It ends with the handshake, after the limit,
-    /// or when the upstream is dropped.
+    /// Starts a handshake in a task of its own. It ends with the handshake, after
+    /// `HANDSHAKE_LIMIT`, or when the upstream is dropped.
     fn open(&self) -> JoinHandle<Result<quinn::Connection, ExchangeError>> {
         let opener = self.opener.clone();
         let stats = Arc::clone(&self.stats);
@@ -174,7 +203,7 @@ impl Doq {
         tokio::spawn(async move {
             let start = Instant::now();
             let done = tokio::select! {
-                r = tokio::time::timeout(opener.limit, opener.connect()) => Some(r),
+                r = tokio::time::timeout(HANDSHAKE_LIMIT, opener.connect()) => Some(r),
                 _ = gone.changed() => None,
             };
             let Some(r) = done else {
@@ -193,18 +222,6 @@ impl Doq {
         })
     }
 
-    /// Forgets `conn` if it is still the one in use, so the next query opens a new one.
-    async fn forget(&self, conn: &quinn::Connection) {
-        let mut slot = self.slot.lock().await;
-        if slot
-            .conn
-            .as_ref()
-            .is_some_and(|c| c.stable_id() == conn.stable_id())
-        {
-            slot.conn = None;
-        }
-    }
-
     /// One query (its ID already 0) and its answer.
     pub(crate) async fn exchange(&self, query: &[u8]) -> Result<Vec<u8>, ExchangeError> {
         let len = u16::try_from(query.len()).map_err(|_| ExchangeError::BadResponse)?;
@@ -217,11 +234,7 @@ impl Doq {
             match ask(&conn, &framed).await {
                 Ok(data) => break data,
                 Err(Failed::Connection(e)) => {
-                    // A closed connection is replaced by the next query anyway; one that only
-                    // stopped this stream is still open, so it's forgotten here.
-                    if conn.close_reason().is_none() {
-                        self.forget(&conn).await;
-                    }
+                    // The connection has closed, so the next `connection()` replaces it.
                     if !reused || retried {
                         return Err(e);
                     }
@@ -292,21 +305,16 @@ fn ended(e: &quinn::ConnectionError) -> Close {
 
 /// One query on `conn`, on a stream of its own: the framed query out, the framed answer back.
 async fn ask(conn: &quinn::Connection, framed: &[u8]) -> Result<Vec<u8>, Failed> {
-    let (mut send, mut recv) = conn
-        .open_bi()
-        .await
-        .map_err(|e| Failed::Connection(io(&e)))?;
-    send.write_all(framed).await.map_err(|e| match e {
-        quinn::WriteError::ConnectionLost(_) | quinn::WriteError::Stopped(_) => {
-            Failed::Connection(io(&e))
-        }
+    let (mut send, mut recv) = conn.open_bi().await.map_err(|e| lost(&e, io(&e)))?;
+    // A stream the server stopped (`STOP_SENDING`, RFC 9000 §3.5) is its refusal of this query,
+    // like a reset: final, and the connection stays in use.
+    send.write_all(framed).await.map_err(|e| match &e {
+        quinn::WriteError::ConnectionLost(c) => lost(c, io(&e)),
         _ => Failed::Other(io(&e)),
     })?;
     send.finish().map_err(|e| Failed::Other(io(&e)))?;
-    recv.read_to_end(MAX_RESPONSE).await.map_err(|e| match e {
-        quinn::ReadToEndError::Read(quinn::ReadError::ConnectionLost(_)) => {
-            Failed::Connection(io(&e))
-        }
+    recv.read_to_end(MAX_RESPONSE).await.map_err(|e| match &e {
+        quinn::ReadToEndError::Read(quinn::ReadError::ConnectionLost(c)) => lost(c, io(&e)),
         _ => Failed::Other(io(&e)),
     })
 }

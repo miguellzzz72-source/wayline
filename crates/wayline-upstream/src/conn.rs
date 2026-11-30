@@ -33,7 +33,7 @@ const BUSY_THRESHOLD: usize = 32;
 /// A connection that has had a query waiting this long with no answer at all in that time is
 /// dead (a silently dropped connection: no FIN, no reset). Longer than any attempt timeout, so a
 /// slow answer on a quiet connection isn't mistaken for one.
-const STALE: Duration = Duration::from_secs(3);
+pub(crate) const STALE: Duration = Duration::from_secs(3);
 
 /// How often a connection with queries waiting checks for staleness and drops the waiters that
 /// gave up.
