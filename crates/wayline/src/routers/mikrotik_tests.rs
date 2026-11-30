@@ -124,6 +124,27 @@ fn gaps(at: &[u64]) -> Vec<u64> {
     at.windows(2).map(|w| w[1] - w[0]).collect()
 }
 
+/// A lease answer: a JSON array of `rows`.
+fn answer(rows: &[serde_json::Value]) -> Vec<u8> {
+    serde_json::to_vec(rows).unwrap()
+}
+
+/// A lease bound now, as RouterOS gives a dynamic one (every value a string): at
+/// 10.0.(i / 250).(i % 250 + 1), with a MAC made from `i`.
+fn bound(i: usize) -> serde_json::Value {
+    let mac = format!("02:00:00:00:{:02X}:{:02X}", i / 256, i % 256);
+    serde_json::json!({
+        ".id": format!("*{i:X}"),
+        "address": "dhcp_pool0",
+        "active-address": format!("10.0.{}.{}", i / 250, i % 250 + 1),
+        "mac-address": mac,
+        "active-mac-address": mac,
+        "status": "bound",
+        "dynamic": "true",
+        "disabled": "false",
+    })
+}
+
 /// REQ: T8.2, FLT-006 (ADR-224) — every MikroTik read carries the password, and RouterOS logs each
 /// as a login, so a read the router refuses (HTTP 401) backs off whatever the router's own
 /// interval: on the routers' schedule (`simulate`, the decisions of `run` on a monotonic clock) it
@@ -264,4 +285,145 @@ fn t8_2_mikrotik_keeps_its_interval_while_another_router_fails() {
         names(round_order(&file, &failing)),
         ["udm", "opn", "c", "a", "b"]
     );
+}
+
+/// REQ: T8.2, FLT-006 (ADR-224) — a lease answer may have 4 MiB; one byte more fails the read
+/// after the router checked the password (so it backs off), and the router keeps its last list,
+/// as with any failed read.
+#[tokio::test]
+async fn t8_2_mikrotik_an_answer_over_4_mib_fails() {
+    // One lease whose comment fills the answer to `n` bytes: `[{"comment":"…"}]`.
+    let sized = |n: usize| format!("[{{\"comment\":\"{}\"}}]", "a".repeat(n - 16)).into_bytes();
+    assert_eq!(sized(4 << 20).len(), 4 << 20);
+    let at_cap = poll_fake(PASS, 200, sized(4 << 20)).await;
+    assert!(at_cap.result.is_ok(), "{:?}", at_cap.result.err());
+    let over = poll_fake(PASS, 200, sized((4 << 20) + 1)).await;
+    let failed = failure(&over);
+    assert_eq!(
+        failed.message,
+        format!(
+            "{}/rest/ip/dhcp-server/lease: the answer is larger than 4194304 bytes",
+            over.base
+        )
+    );
+    assert!(failed.in_entries && failed.sign_in, "{failed:?}");
+}
+
+/// REQ: T8.2, FLT-006 (ADR-224) — at most 4,096 lease rows of any status are read: a 4,097th
+/// fails the read before it is built (the rows are counted while they are parsed).
+#[tokio::test]
+async fn t8_2_mikrotik_more_than_4096_leases_fail_the_read() {
+    let rows = |n: usize| {
+        let mut s = String::from("[");
+        for i in 0..n {
+            if i > 0 {
+                s.push(',');
+            }
+            s.push_str("{\"status\":\"waiting\",\"dynamic\":\"true\"}");
+        }
+        s.push(']');
+        s.into_bytes()
+    };
+    let full = poll_fake(PASS, 200, rows(4_096)).await;
+    assert!(full.result.is_ok(), "{:?}", full.result.err());
+    let over = poll_fake(PASS, 200, rows(4_097)).await;
+    let failed = failure(&over);
+    assert_eq!(
+        failed.message,
+        format!(
+            "{}/rest/ip/dhcp-server/lease: more than 4096 leases",
+            over.base
+        )
+    );
+    assert!(failed.in_entries && failed.sign_in, "{failed:?}");
+}
+
+/// REQ: T8.2, FLT-006 (ADR-207, ADR-224) — at most 1,024 bound leases (they ride in every full
+/// member's answer to `devices.names`, against the cluster channel's 1 MiB frame): 1,024 are read,
+/// 1,025 fail the read, which keeps the last list.
+#[tokio::test]
+async fn t8_2_mikrotik_reads_1024_bound_leases_and_fails_on_1025() {
+    let leases = |n: usize| answer(&(0..n).map(bound).collect::<Vec<_>>());
+    let full = poll_fake(PASS, 200, leases(1_024)).await;
+    assert_eq!(full.result.as_ref().map(|p| p.now.len()).ok(), Some(1_024));
+    let over = poll_fake(PASS, 200, leases(1_025)).await;
+    let failed = failure(&over);
+    assert_eq!(
+        failed.message,
+        format!(
+            "{}/rest/ip/dhcp-server/lease: more than 1024 bound leases",
+            over.base
+        )
+    );
+    assert!(failed.in_entries && failed.sign_in, "{failed:?}");
+}
+
+/// REQ: T8.2 (ADR-207, ADR-224) — a name is at most 253 bytes (a DNS name's, as a FRITZ!Box's
+/// host names): a longer comment line falls back to the host name, a longer host name to no name.
+#[tokio::test]
+async fn t8_2_mikrotik_a_name_over_253_bytes_is_not_used() {
+    let lease = |i: usize, comment: Option<&str>, host: Option<&str>| {
+        let mut l = bound(i);
+        if let Some(c) = comment {
+            l["comment"] = c.into();
+        }
+        if let Some(h) = host {
+            l["host-name"] = h.into();
+        }
+        l
+    };
+    let (comment_fits, comment_over) = ("c".repeat(253), "c".repeat(254));
+    let (host_fits, host_over) = ("h".repeat(253), "h".repeat(254));
+    let long_first_line = format!("{comment_over}\nshort second line");
+    let rows = [
+        lease(0, Some(&comment_fits), Some("host-0")),
+        lease(1, Some(&comment_over), Some("host-1")),
+        lease(2, Some(&long_first_line), Some("host-2")),
+        lease(3, None, Some(&host_fits)),
+        lease(4, None, Some(&host_over)),
+        lease(5, Some(&comment_over), Some(&host_over)),
+    ];
+    let fake = poll_fake(PASS, 200, answer(&rows)).await;
+    let names: Vec<Option<String>> = fake.result.unwrap().now.into_iter().map(|d| d.2).collect();
+    assert_eq!(
+        names,
+        [
+            Some(comment_fits),
+            Some("host-1".to_owned()),
+            Some("host-2".to_owned()),
+            Some(host_fits),
+            None,
+            None
+        ]
+    );
+}
+
+/// REQ: T8.2, FLT-006 (ADR-224) — 1,024 leases shaped like a real answer (every field `.proplist`
+/// asks for, with realistic lengths: a 37-character comment and a 40-character host name) are well
+/// inside the 4 MiB answer, so the count of bound leases is the limit that binds. Prints the size.
+#[tokio::test]
+async fn t8_2_mikrotik_reads_1024_real_shaped_leases() {
+    let comment = |i: usize| format!("Living room smart speaker {i:04}, shelf");
+    let rows: Vec<serde_json::Value> = (0..1_024)
+        .map(|i| {
+            let mut l = bound(i);
+            l["comment"] = comment(i).into();
+            l["host-name"] = format!("Galaxy-S23-Ultra-von-Maximilian-{i:08}").into();
+            l["last-seen"] = "1m2s".into();
+            l
+        })
+        .collect();
+    let body = answer(&rows);
+    eprintln!(
+        "1,024 real-shaped leases: {} bytes of 4194304 ({} a row)",
+        body.len(),
+        body.len() / 1_024
+    );
+    assert!(body.len() < 1 << 20);
+    let fake = poll_fake(PASS, 200, body).await;
+    let polled = fake.result.unwrap();
+    assert_eq!(polled.now.len(), 1_024);
+    for (i, d) in polled.now.iter().enumerate() {
+        assert_eq!(d.2.as_deref(), Some(comment(i).as_str()));
+    }
 }
