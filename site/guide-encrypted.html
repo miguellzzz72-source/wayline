@@ -119,7 +119,7 @@ tls_server_name = "dns.google"</code></pre>
 name = "adguard-doq"
 url = "quic://94.140.14.14"                 # DNS over QUIC, port 853
 tls_server_name = "dns.adguard-dns.com"</code></pre>
-      <p>One QUIC connection per upstream with a stream per query. It reconnects when the connection closes and never uses 0-RTT. A query that finds the connection already closed by the server is sent once more on a new one, and a new connection's handshake goes on for the next query when the query that started it runs out of time. If a DoQ upstream fails after quiet spells, try a shorter <code>idle_timeout_ms</code> (for example <code>10000</code>): the server may forget idle connections sooner than 30 s.</p>
+      <p>One QUIC connection per upstream with a stream per query. It reconnects when the connection closes and never uses 0-RTT. A query that finds the connection already closed by the server is sent once more on a new one, and a new connection's handshake goes on (for up to 3 s) for the next query when the query that started it runs out of time. A stream the server resets or stops is its answer to that query and isn't sent again. DoQ connections are counted in the <code>wayline_upstream_connections_*</code> metrics; in one report, quiet DoQ upstreams failed far less often with <code>idle_timeout_ms = 600000</code> than with the default 30 s.</p>
     </div>
     <div class="panel" id="up-dnscrypt"><h3>DNSCrypt and DNS stamps</h3>
       <p>Paste an <code>sdns://</code> stamp (for example from the public list at dnscrypt.info) as the URL:</p>

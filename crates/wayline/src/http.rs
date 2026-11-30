@@ -1696,7 +1696,7 @@ fn render_upstream_connections(w: &mut PromWriter, router: &Router) {
     w.family(
         "wayline_upstream_connections",
         "gauge",
-        "Open pooled connections (TCP and DoT) and DoQ connections (one per upstream); DoH keeps one HTTP/2 connection outside the pool.",
+        "Open pooled connections (TCP and DoT) and DoQ connections (at most one in use per upstream); DoH keeps one HTTP/2 connection outside the pool.",
     );
     for (name, c) in &snaps {
         w.sample(
