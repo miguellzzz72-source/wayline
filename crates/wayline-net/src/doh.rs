@@ -37,6 +37,32 @@ pub(crate) const DNS_MESSAGE: &str = "application/dns-message";
 /// Largest DNS message.
 pub(crate) const MAX_MSG: usize = u16::MAX as usize;
 
+// REQ: DNS-003 (ADR-212) — the listener's HTTP/2 limits, set explicitly so a hyper or h2 update
+// can't move them. Each is the value the listener had before it set them (hyper 1.12's and h2
+// 0.4.20's defaults), so no client sees a change.
+
+/// Streams one connection may have open at once: a proxy sends up to this many of its clients'
+/// queries at a time on one connection.
+pub const H2_MAX_CONCURRENT_STREAMS: u32 = 200;
+/// Streams a client may open and reset before the listener has taken them up; one more and the
+/// connection is closed (GOAWAY `ENHANCE_YOUR_CALM`).
+pub const H2_MAX_PENDING_ACCEPT_RESET_STREAMS: usize = 20;
+/// Streams the listener may reset for a client's protocol errors in one connection's life; one
+/// more and the connection is closed (GOAWAY `ENHANCE_YOUR_CALM`).
+pub const H2_MAX_LOCAL_ERROR_RESET_STREAMS: usize = 1024;
+/// Largest header list a request may carry, a GET's `?dns=` included (a query is a few hundred
+/// bytes).
+pub const H2_MAX_HEADER_LIST_SIZE: u32 = 16 * 1024;
+/// Largest frame the listener accepts: the protocol's minimum; a POST of up to 64 KiB
+/// (`MAX_MSG`) comes in several.
+pub const H2_MAX_FRAME_SIZE: u32 = 16 * 1024;
+/// Request body a client may send on one stream before the listener has read it.
+pub const H2_STREAM_WINDOW: u32 = 1024 * 1024;
+/// Request body a client may send on the whole connection before the listener has read it.
+pub const H2_CONNECTION_WINDOW: u32 = 1024 * 1024;
+/// Answer bytes held for one stream whose client reads slowly.
+pub const H2_MAX_SEND_BUF_SIZE: usize = 400 * 1024;
+
 /// DoH listener settings.
 #[derive(Clone, Debug)]
 pub struct DohConfig {
@@ -319,9 +345,19 @@ async fn serve_conn<H: QueryHandler>(
     });
     let io = TokioIo::new(tls);
     if h2 {
+        // REQ: DNS-003 (ADR-212) — every HTTP/2 limit is the listener's own, not a library
+        // default.
         let conn = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
             .timer(hyper_util::rt::TokioTimer::new())
             .keep_alive_interval(Some(Duration::from_secs(30)))
+            .max_concurrent_streams(H2_MAX_CONCURRENT_STREAMS)
+            .max_pending_accept_reset_streams(H2_MAX_PENDING_ACCEPT_RESET_STREAMS)
+            .max_local_error_reset_streams(H2_MAX_LOCAL_ERROR_RESET_STREAMS)
+            .max_header_list_size(H2_MAX_HEADER_LIST_SIZE)
+            .max_frame_size(H2_MAX_FRAME_SIZE)
+            .initial_stream_window_size(H2_STREAM_WINDOW)
+            .initial_connection_window_size(H2_CONNECTION_WINDOW)
+            .max_send_buf_size(H2_MAX_SEND_BUF_SIZE)
             .serve_connection(io, svc);
         tokio::pin!(conn);
         tokio::select! {
