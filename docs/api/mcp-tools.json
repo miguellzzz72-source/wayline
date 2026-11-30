@@ -2054,6 +2054,34 @@
       "openWorldHint": false,
       "readOnlyHint": false
     },
+    "description": "Changes nothing (audited). Checks a saved filter list now: the node that downloads lists (in a cluster, the primary) downloads its saved source once, with the configured size limit and timeout (or reads its file or rules), and says what a refresh would do with it: outcome updated (new content), unchanged, held (it shrank too much and waits for a second look) or failed (why it was refused or didn't arrive). Returns ok, the rules, how many lines it couldn't use and why (never their text), the size, the time, and the node that ran it. The list's stored copy and state stay as they were. At most one check of a list every 10 seconds (429 with Retry-After). Use it on a list list_effectiveness shows failing; refreshing a list is an operator's action in the UI. Needs the config:write:lists scope.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "description": "The configured list, as list_effectiveness names it.",
+          "type": "string"
+        },
+        "reason": {
+          "description": "Why (required): goes into the audit log and is shown to whoever approves the plan.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "reason"
+      ],
+      "type": "object"
+    },
+    "name": "check_configured_list"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false,
+      "readOnlyHint": false
+    },
     "description": "Changes at once (audited, no plan). Marks device anomalies as seen, by their id from find_anomalies, so they stop counting as new; on every cluster node. With undo, takes the acknowledgement back. Nothing is blocked or unblocked either way. Needs the ops:anomalies scope.",
     "inputSchema": {
       "additionalProperties": false,

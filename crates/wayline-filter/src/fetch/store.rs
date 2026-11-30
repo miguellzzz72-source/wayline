@@ -40,6 +40,12 @@ pub struct ListMeta {
     /// REQ: FLT-004 (ADR-147) — the hash of a download held back for shrinking too much: the
     /// same content again is accepted.
     pub held_hash: Option<String>,
+    /// REQ: FLT-004 (ADR-206) — after a Refresh now that failed on a list that was healthy, when
+    /// (unix seconds) the schedule refreshes it again; only ever earlier than the
+    /// schedule would, and cleared by the next recorded refresh. Absent otherwise (and from the
+    /// files of older versions, which ignore it).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recheck_at: Option<u64>,
 }
 
 impl ListMeta {

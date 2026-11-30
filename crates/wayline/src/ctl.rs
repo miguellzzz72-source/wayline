@@ -145,8 +145,11 @@ pub(crate) enum CtlCommand {
         #[arg(long)]
         client: Option<String>,
     },
-    /// Filter lists, with download state, unique names, and hits.
-    Lists,
+    /// Filter lists, with download state, unique names, and hits; or check or refresh one now.
+    Lists {
+        #[command(subcommand)]
+        now: Option<ListsCmd>,
+    },
     Groups,
     Clients,
     Upstreams,
@@ -217,6 +220,58 @@ pub(crate) enum MaintenanceCmd {
     },
     /// Which nodes are in maintenance, until when, and why.
     Status,
+}
+
+/// REQ: FLT-004 (ADR-206) — `wayline ctl lists check|refresh <name>`.
+#[derive(Debug, Subcommand)]
+pub(crate) enum ListsCmd {
+    /// Check one list now, changing nothing: the node that downloads lists (in a cluster, the
+    /// primary) downloads its saved source once and says what a refresh would do with it.
+    Check {
+        /// The list, as `wayline ctl lists` names it.
+        name: String,
+    },
+    /// Refresh one list now, as its schedule would (a conditional request; stored and compiled
+    /// only when the content changed), on the node that downloads lists.
+    Refresh {
+        /// The list, as `wayline ctl lists` names it.
+        name: String,
+    },
+}
+
+/// REQ: FLT-004 (ADR-206) — one line for an answer of Check now or Refresh now. A list's lines
+/// and a server's messages reach the terminal without their control characters.
+fn list_now_line(v: &Value) -> String {
+    let mut out = format!(
+        "{} {}: {} on {} in {} ms: {}",
+        printable(&s(v, "op")),
+        printable(&s(v, "list")),
+        printable(&s(v, "outcome")),
+        printable(&s(v, "node")),
+        printable(&s(v, "elapsedMs")),
+        printable(&s(v, "detail"))
+    );
+    let error = s(v, "error");
+    if !error.is_empty() {
+        let _ = write!(out, "\n  {}", printable(&error));
+    }
+    for w in v["warnings"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+    {
+        let _ = write!(out, "\n  {}", printable(w.as_str().unwrap_or_default()));
+    }
+    out.push('\n');
+    out
+}
+
+/// `text` without control characters (each is shown as `?`), so it can't move the cursor or
+/// change the terminal.
+fn printable(text: &str) -> String {
+    text.chars()
+        .map(|c| if c.is_control() { '?' } else { c })
+        .collect()
 }
 
 /// REQ: CLU-014 — `wayline ctl drill`.
@@ -1061,7 +1116,29 @@ pub(crate) async fn run(
             .await?,
             Some(Box::new(|v: &Value| format!("{}\n", s(v, "summary")))),
         ),
-        CtlCommand::Lists => (
+        CtlCommand::Lists {
+            now: Some(ListsCmd::Check { name }),
+        } => (
+            api.call(
+                http::Method::POST,
+                &format!("lists/{}/check", path_segment(&name)),
+                None,
+            )
+            .await?,
+            Some(Box::new(list_now_line)),
+        ),
+        CtlCommand::Lists {
+            now: Some(ListsCmd::Refresh { name }),
+        } => (
+            api.call(
+                http::Method::POST,
+                &format!("lists/{}/refresh", path_segment(&name)),
+                None,
+            )
+            .await?,
+            Some(Box::new(list_now_line)),
+        ),
+        CtlCommand::Lists { now: None } => (
             api.get("lists").await?,
             Some(Box::new(|v: &Value| {
                 let rows: Vec<Vec<String>> = items(v)

@@ -2050,7 +2050,8 @@ test('api_002 lists and upstreams are edited from the UI', async () => {
   // REQ: API-002 (T9.12) — try the draft before saving it.
   await page.getByRole('button', { name: 'Test it' }).click();
   await expect(page.getByTestId('form-action-result')).toContainText('Works: 1 rules from 1 lines');
-  await page.getByRole('button', { name: 'Check' }).click();
+  // Exact: each list's row has a "Check now" button too (ADR-206).
+  await page.getByRole('button', { name: 'Check', exact: true }).click();
   await expect(page.getByTestId('entry-preview')).toBeVisible();
   await page.getByRole('button', { name: 'Apply' }).click();
   const row = lists.getByTestId('entry-row').filter({ hasText: 'ui-extra' });

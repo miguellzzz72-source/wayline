@@ -1861,11 +1861,7 @@ impl Backend for ApiBackend {
                     .as_ref()
                     .or(l.path.as_ref())
                     .map_or_else(|| "inline".to_owned(), ToString::to_string);
-                let state = match meta {
-                    Some(m) if m.last_error.is_some() && !m.has_content() => "failed",
-                    Some(m) if m.has_content() => "ok",
-                    _ => "pending",
-                };
+                let state = crate::lists::state_of(meta);
                 ListInfo {
                     name: l.name.to_string(),
                     kind: label(&l.kind),
@@ -2698,6 +2694,18 @@ impl Backend for ApiBackend {
     ) -> wayline_api::BoxFuture<Result<wayline_api::model::CheckResult, Problem>> {
         let cfg = self.src.config.load_full();
         Box::pin(async move { crate::checks::list(&cfg, body).await })
+    }
+
+    // REQ: FLT-004, API-002 (ADR-206) — Check now and Refresh now, with this node's fetcher.
+    fn list_now(
+        &self,
+        w: wayline_api::ListNowWrite,
+    ) -> wayline_api::BoxFuture<Result<wayline_api::model::ListNowResult, Problem>> {
+        Box::pin(crate::list_now::run(Arc::clone(&self.src), w))
+    }
+
+    fn list_now_deadline(&self) -> std::time::Duration {
+        crate::list_now::deadline(&self.src.config.load())
     }
 
     // REQ: OBS-024 (T13.1) — a candidate shared configuration against the one in effect, over
@@ -7452,6 +7460,11 @@ mod local_access_tests;
 #[cfg(test)]
 #[path = "api_backend_local_file_tests.rs"]
 mod local_file_tests;
+
+// REQ: FLT-004, API-002 (ADR-206) — Check now and Refresh now through the real routes.
+#[cfg(test)]
+#[path = "api_backend_list_now_tests.rs"]
+mod list_now_tests;
 
 // REQ: API-002, T8.2 (ADR-181) — routers made through the API, and their pasted keys.
 #[cfg(test)]

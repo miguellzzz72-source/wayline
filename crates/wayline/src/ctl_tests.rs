@@ -30,6 +30,54 @@ fn api_008_helpers() {
     );
 }
 
+/// REQ: FLT-004 (ADR-206) — `lists` alone lists them; `lists check <name>` and `lists refresh
+/// <name>` act on one, and their answer is one line with what went wrong and the lines below.
+#[test]
+fn flt_004_ctl_lists_check_and_refresh() {
+    use clap::Parser as _;
+    #[derive(clap::Parser, Debug)]
+    struct Cli {
+        #[command(subcommand)]
+        cmd: CtlCommand,
+    }
+    let parse = |args: &[&str]| Cli::try_parse_from(args).unwrap().cmd;
+    assert!(matches!(
+        parse(&["ctl", "lists"]),
+        CtlCommand::Lists { now: None }
+    ));
+    assert!(matches!(
+        parse(&["ctl", "lists", "check", "ads"]),
+        CtlCommand::Lists { now: Some(ListsCmd::Check { name }) } if name == "ads"
+    ));
+    assert!(matches!(
+        parse(&["ctl", "lists", "refresh", "ads"]),
+        CtlCommand::Lists { now: Some(ListsCmd::Refresh { name }) } if name == "ads"
+    ));
+    assert!(
+        Cli::try_parse_from(["ctl", "lists", "check"]).is_err(),
+        "a name is needed"
+    );
+    let line = list_now_line(&json!({
+        "op": "refresh", "list": "ads", "outcome": "failed", "node": "home", "elapsedMs": 12,
+        "detail": "nothing stored: the previous copy stays in use", "error": "HTTP 503",
+        "warnings": []
+    }));
+    assert_eq!(
+        line,
+        "refresh ads: failed on home in 12 ms: nothing stored: the previous copy stays in use\n  HTTP 503\n"
+    );
+    // A line of the list (or any text the server sends) can't drive the terminal.
+    let line = list_now_line(&json!({
+        "op": "check", "list": "ads\u{1b}[2J", "outcome": "failed", "node": "home", "elapsedMs": 3,
+        "detail": "", "error": "not a usable list\r\u{7}",
+        "warnings": ["line 1: a\u{1b}]0;title\u{7}b (not a rule)"]
+    }));
+    assert_eq!(
+        line,
+        "check ads?[2J: failed on home in 3 ms: \n  not a usable list??\n  line 1: a?]0;title?b (not a rule)\n"
+    );
+}
+
 /// REQ: OPS-010 — `--for` takes seconds or a unit; node names go into the path safely.
 #[test]
 fn ops_010_ctl_durations_and_node_paths() {

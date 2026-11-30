@@ -1331,6 +1331,74 @@ pub struct CheckResult {
     pub warnings: Vec<String>,
 }
 
+/// REQ: FLT-004, API-002 (ADR-206) — what Check now or Refresh now did with one configured list,
+/// on the node that downloads lists (this node, or in a cluster the primary).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+#[schema(example = json!({
+    "list": "hagezi-pro", "node": "home-dns", "op": "check", "ok": true, "outcome": "unchanged",
+    "detail": "227434 rules from 227512 lines (12 invalid, 0 unsupported), 5049934 bytes: the same as the stored copy",
+    "elapsedMs": 840, "bytes": 5_049_934, "lines": 227_512, "rules": 227_434, "invalidLines": 12,
+    "unsupportedLines": 0, "warnings": ["line 17: example..com (not a domain)"], "enabled": true
+}))]
+pub struct ListNowResult {
+    /// The list.
+    pub list: String,
+    /// The node that downloaded (or read) it: this node, or in a cluster the primary, where lists
+    /// are downloaded.
+    pub node: String,
+    /// `check` (changes nothing) or `refresh`.
+    pub op: String,
+    /// The list is current now: `outcome` is `updated` or `unchanged` (for a check: the source
+    /// answered with a list a refresh would take, with rules in it).
+    pub ok: bool,
+    /// What the refresh did, or for a check what a refresh would do now: `updated` (new content
+    /// stored, and the filter compiled again; a check: new content a refresh would store),
+    /// `unchanged` (the stored copy is current: a 304, or the same content), `held` (it lost more
+    /// lines than `[filter] max_shrink_percent` allows: kept for a second look, the previous copy
+    /// stays in use; ADR-147), or `failed` (nothing stored; the previous copy stays in use).
+    pub outcome: String,
+    /// What was seen, in words.
+    pub detail: String,
+    /// Why not: the server's, the file's, or the parser's own message where there is one (for a
+    /// held list, why it was held). An agent is told only that a download didn't arrive, and why
+    /// a body was refused without the text of its lines; for a list read from a local file,
+    /// anyone but an administrator gets the Lists page's generic reason (AGT-009, ADR-180).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    /// How long it took.
+    pub elapsed_ms: u64,
+    /// Check: the size of what the source answered. Refresh: the stored copy's. Absent when there
+    /// is none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bytes: Option<u64>,
+    /// Check: the lines of what the source answered. Refresh: the stored copy's.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lines: Option<u64>,
+    /// Check: the rules the compiler would use.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rules: Option<u64>,
+    /// Check: lines that are neither rules nor comments.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub invalid_lines: Option<u64>,
+    /// Check: rules of a kind DNS filtering doesn't do (cosmetic rules, modifiers it ignores).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unsupported_lines: Option<u64>,
+    /// Check: up to 10 lines it couldn't use, with why. An agent gets how many and why instead,
+    /// never text of the lines. For a list read from a local file, anyone but an administrator
+    /// gets that when the file works, and nothing (nor `detail` or the counts) when it doesn't
+    /// (AGT-009, ADR-180).
+    #[serde(default)]
+    pub warnings: Vec<String>,
+    /// The list is switched on. A list that is off is checked and refreshed too (its copy is kept
+    /// for when it's switched on) but isn't used for blocking.
+    pub enabled: bool,
+    /// Refresh: the list's state afterwards, as `GET /api/v1/lists` shows it (`ok`, `failed`,
+    /// `pending`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
+}
+
 /// REQ: OBS-010 (T9.6) — an alert that is firing now.
 #[derive(Debug, Clone, Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]

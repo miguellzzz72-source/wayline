@@ -283,9 +283,9 @@
       "id": "list-refresh",
       "title": "How lists stay current",
       "term": "List refresh",
-      "summary": "Lists are downloaded again on a schedule (daily by default); a failed download keeps the last good copy.",
-      "when": "A list shows an error or an old update time.",
-      "example": "A list maintainer's site is down: Wayline keeps blocking with yesterday's copy and retries later.",
+      "summary": "Lists are downloaded again on a schedule (daily by default); a failed download keeps the last good copy. Check now tests a list's download without changing anything; Refresh now gets that one list again at once.",
+      "when": "A list shows an error or an old update time, or is held after shrinking: Check now says whether it downloads now, Refresh now takes it.",
+      "example": "A list maintainer's site is down: Wayline keeps blocking with yesterday's copy and retries later. When the site is back, Refresh now clears the error without waiting for the retry.",
       "caution": "Each list is stored compressed in the data directory; very large lists take memory while compiling.",
       "docs": "filter-lists"
     },
