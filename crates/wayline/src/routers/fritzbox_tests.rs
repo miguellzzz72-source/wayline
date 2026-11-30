@@ -1013,7 +1013,13 @@ async fn t8_2_fritzbox_host_list_has_its_own_time_budget() {
     let (piece, mut was_asked, read) = poll_streamed();
     was_asked.recv().await.unwrap();
     let _ = piece.send(b"<List>\n".to_vec());
-    tokio::time::advance(Duration::from_secs(31)).await;
+    // Still waited for at 29 s.
+    tokio::time::advance(Duration::from_secs(29)).await;
+    for _ in 0..10 {
+        tokio::task::yield_now().await;
+    }
+    assert!(!read.is_finished(), "still read at 29 s");
+    tokio::time::advance(Duration::from_secs(2)).await;
     let failed = read.await.unwrap().unwrap_err();
     assert!(failed.in_entries, "{failed:?}");
     assert_eq!(

@@ -196,6 +196,10 @@ fn quoted(value: &str) -> String {
 
 /// The `Authorization` answering `challenge` for `method` `uri` (RFC 7616, MD5: the one
 /// algorithm FRITZ!OS offers; `qop=auth` when the box offers it, else RFC 2069's form).
+/// RFC 2069's form has no client nonce, so only the box's nonce varies the answer; it is what the
+/// protocol has for a box that offers no `qop=auth` (FRITZ!OS offers it), and either form can be
+/// guessed offline from a captured exchange, which is why the API takes a password only over
+/// `https://` (ADR-208).
 fn authorization(
     (user, password): &Login,
     method: &str,
