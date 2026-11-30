@@ -774,7 +774,7 @@ fn sinks(cfg: &Config, r: &mut Report<'_>) {
     }
 }
 
-// REQ: OBS-010 (ADR-205) — a Telegram destination has a chat and a token file and nothing else's;
+// REQ: OBS-010 (ADR-209) — a Telegram destination has a chat and a token file and nothing else's;
 // no other kind has them.
 fn telegram(d: &crate::schema::AlertDestination, p: &str, r: &mut Report<'_>) {
     if d.kind != crate::schema::AlertKind::Telegram {

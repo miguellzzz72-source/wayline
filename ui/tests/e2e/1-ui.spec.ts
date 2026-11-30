@@ -2331,7 +2331,7 @@ test('obs_010 alerts page: destinations, test, rules', async () => {
     await expect(dests.getByTestId('row-action-result')).toContainText('sent');
     expect(got.some((b) => b.includes('This is a test alert'))).toBe(true);
 
-    // ADR-205: a Telegram destination has no address; its row names the chat. Nothing is sent.
+    // ADR-209: a Telegram destination has no address; its row names the chat. Nothing is sent.
     await dests.getByRole('button', { name: 'Add destination' }).click();
     await page.getByRole('textbox', { name: 'Name', exact: true }).fill('ui-telegram');
     await page.getByLabel('Type', { exact: true }).selectOption('telegram');
