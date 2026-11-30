@@ -562,3 +562,36 @@ fn clu_009_removals_made_at_the_same_time_all_stay_on_the_list_of_removed_nodes(
     .collect();
     check(&members, &joined);
 }
+
+/// REQ: CLU-001, CLU-009 (T5.4c) — a join accepted after a CA rotation's switch is signed by the CA
+/// now in use: its certificate verifies against the bundle in the answer and against the new CA,
+/// and the answer's bundle is `ca.crt` as it is now.
+#[tokio::test(flavor = "multi_thread")]
+async fn clu_009_a_join_after_a_ca_switch_is_signed_by_the_ca_now_in_use() {
+    let dir = tempfile::tempdir().unwrap();
+    let (primary, url, _stop) = primary_on_loopback(dir.path()).await;
+    crate::rotation::start(&primary.identity, "next").unwrap();
+    let step = crate::rotation::step(&primary).unwrap_or_default();
+    assert!(step.contains("now signs"), "{step}");
+    let now = primary.identity.ca_pem_now();
+    let cas = pki::certs_of(&now);
+    assert_eq!(cas.len(), 2, "the new CA and the old one");
+
+    let (status, body) = post_join(&url, &join_request(SECRET)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let joined: crate::node::JoinResponse = serde_json::from_str(&body).unwrap();
+    assert_eq!(
+        pki::certs_of(&joined.ca_pem),
+        cas,
+        "the answer's bundle is ca.crt now"
+    );
+    assert_eq!(
+        pki::verify_issued(&joined.cert_pem, &cas[0]).map_err(|e| e.to_string()),
+        Ok(()),
+        "signed by the new CA"
+    );
+    assert_eq!(
+        pki::verify_issued(&joined.cert_pem, &joined.ca_pem).map_err(|e| e.to_string()),
+        Ok(())
+    );
+}

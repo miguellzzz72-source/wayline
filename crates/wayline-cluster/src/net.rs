@@ -3005,7 +3005,10 @@ async fn serve_join(cluster: &Cluster, req: Request<Incoming>) -> Response<HttpB
             "too many nodes are joining; try again in a minute".into(),
         );
     }
-    match cluster.identity.issue_join(&jr, grant) {
+    // REQ: CLU-001, CLU-009 (T5.4c) — issued by the identity as it is on disk now, as a renewal is
+    // (`renew::answer`): after a CA rotation's switch the new CA signs (its key is `ca.key`, it
+    // comes first in `ca.crt`), and the answer carries the bundle as `ca.crt` holds it now.
+    match cluster.identity.reload().issue_join(&jr, grant) {
         Ok(resp) => {
             info!(node = %resp.node_id, site = %jr.site, "a node joined the cluster");
             cluster.event(
