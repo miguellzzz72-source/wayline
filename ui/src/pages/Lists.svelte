@@ -8,10 +8,11 @@
   import HelpButton from '../lib/components/HelpButton.svelte';
   import ShareBar from '../lib/components/ShareBar.svelte';
   import { currentMode } from '../lib/mode.svelte';
+  import { can } from '../lib/session.svelte';
   import ConfigEditor, { type Field } from '../lib/components/ConfigEditor.svelte';
   import { tr } from '../lib/i18n';
   import T from '../lib/i18n/T.svelte';
-  const { t } = tr('lists');
+  const { t, tn } = tr('lists');
 
   // REQ: API-002 (T7.5) — add and change lists here.
   const listFields: Field[] = [
@@ -68,6 +69,49 @@
     shareLabel: t('share of the blocked names in the snapshot'),
     nothingYet: t("Nothing yet: it hasn't matched anything your devices asked for."),
   };
+  // REQ: FLT-004, API-002 (ADR-206) — Check now and Refresh now of one list (operators), on the
+  // node that downloads lists; the answer is shown under the list's row, once (no polling).
+  type NowOp = 'check' | 'refresh';
+  const writable = $derived(can('operator'));
+  let nowBusy = $state<Record<string, NowOp | undefined>>({});
+  let nowResult = $state<Record<string, S['ListNowResult'] | undefined>>({});
+  let nowError = $state<Record<string, unknown>>({});
+  async function runNow(name: string, op: NowOp) {
+    nowBusy[name] = op;
+    nowError[name] = null;
+    nowResult[name] = undefined;
+    try {
+      nowResult[name] = op === 'check' ? await api.listCheckNow(name) : await api.listRefreshNow(name);
+    } catch (e) {
+      nowError[name] = e;
+    } finally {
+      nowBusy[name] = undefined;
+    }
+    // The row's state, size and times after a refresh. If this read fails, the page's own reads
+    // (every 15 s) bring them; the answer above stays as it is.
+    if (op === 'refresh' && nowResult[name]) {
+      try {
+        lists = (await api.lists()).items;
+      } catch {
+        // see above
+      }
+    }
+  }
+  // What the answer means, in words; the server's own text (the error, the detail) is shown as it came.
+  function nowText(r: S['ListNowResult']): string {
+    const n = r.rules ?? 0;
+    if (r.op === 'check') {
+      if (r.ok && r.outcome === 'unchanged') return tn('Works: {n} rule, the same as the stored copy.', 'Works: {n} rules, the same as the stored copy.', n, { n: num(n) });
+      if (r.ok) return tn('Works: {n} rule, new since the stored copy (Refresh now takes it).', 'Works: {n} rules, new since the stored copy (Refresh now takes it).', n, { n: num(n) });
+      if (r.outcome === 'held') return t('It downloads, but a refresh would hold it for a second look:');
+      return t("Doesn't work:");
+    }
+    if (r.outcome === 'updated') return t('Refreshed: new content stored, and the filter is compiled again with it.');
+    if (r.outcome === 'unchanged') return t('Refreshed: the stored copy is current.');
+    if (r.outcome === 'held') return t('Held for a second look; the previous copy stays in use:');
+    return t('The refresh failed:');
+  }
+  const nowTone = (r: S['ListNowResult']) => (r.ok ? 'ok' : r.outcome === 'held' ? 'warn' : 'bad');
   // REQ: API-002 (T9.12) — download and parse the draft list before saving it.
   const tryList = {
     label: t('Test it'),
@@ -115,6 +159,13 @@
                   {#if l.error}<div class="small err" translate="no">{l.error}</div>{/if}
                   <!-- REQ: FLT-003 (review 02-08) — regex rules the snapshot leaves out. -->
                   {#if l.regexSkipped > 0}<div class="small warn-text" data-testid="list-regex-skipped">{#if l.regexSkipped === 1}<T ctx="lists" msg={'{n} regex rule left out (over the limit of <maxregexes/>, or too large to compile)'} params={{ n: num(l.regexSkipped) }} {maxregexes} />{:else}<T ctx="lists" msg={'{n} regex rules left out (over the limit of <maxregexes/>, or too large to compile)'} params={{ n: num(l.regexSkipped) }} {maxregexes} />{/if}</div>{/if}
+                  <!-- REQ: FLT-004 (ADR-206) — Check now and Refresh now, for operators. -->
+                  {#if writable}
+                    <div class="now-actions">
+                      <button class="small" data-testid="list-check-now" disabled={!!nowBusy[l.name]} aria-busy={nowBusy[l.name] === 'check'} aria-label={t('Check now: {list}', { list: l.name })} onclick={() => runNow(l.name, 'check')}>{t('Check now')}</button>
+                      <button class="small" data-testid="list-refresh-now" disabled={!!nowBusy[l.name]} aria-busy={nowBusy[l.name] === 'refresh'} aria-label={t('Refresh now: {list}', { list: l.name })} onclick={() => runNow(l.name, 'refresh')}>{t('Refresh now')}</button>
+                    </div>
+                  {/if}
                 </td>
                 <td><span class="badge {l.kind === 'allow' ? 'ok' : 'bad'}" translate="no">{l.kind}</span></td>
                 <td>
@@ -138,6 +189,26 @@
                 <td class="small">{ago(l.lastCheckedUnixSeconds)}</td>
                 <td class="small">{ago(l.lastChangedUnixSeconds)}</td>
               </tr>
+              {#if nowBusy[l.name] || nowResult[l.name] || nowError[l.name]}
+                <tr class="now-row" data-testid="list-now-result">
+                  <td colspan={advanced ? 10 : 8}>
+                    <div role="status" aria-live="polite">
+                      {#if nowBusy[l.name]}
+                        <p class="muted small" data-testid="list-now-busy">{nowBusy[l.name] === 'check' ? t('Checking…') : t('Refreshing…')}</p>
+                      {:else if nowResult[l.name]}
+                        {@const r = nowResult[l.name] as S['ListNowResult']}
+                        <div class="notice small {nowTone(r)}" data-testid="list-now-notice">
+                          <p>{nowText(r)}{#if r.error} <span translate="no" data-testid="list-now-error">{r.error}</span>{/if}</p>
+                          <p class="muted"><T ctx="lists" msg={'In {ms} ms, on <b>{node}</b>.'} params={{ ms: num(r.elapsedMs), node: r.node }}>{#snippet b(x: string)}<span class="mono" translate="no" data-testid="list-now-node">{x}</span>{/snippet}</T></p>
+                          {#if r.detail}<p class="muted" translate="no">{r.detail}</p>{/if}
+                          {#if r.warnings?.length}<p class="muted"><T ctx="lists" msg={"Lines it can't use: <span>{lines}</span>"} params={{ lines: r.warnings.slice(0, 3).join('; ') }}>{#snippet span(x: string)}<span translate="no" data-testid="list-now-warnings">{x}</span>{/snippet}</T></p>{/if}
+                        </div>
+                      {/if}
+                    </div>
+                    <ErrorNote error={nowError[l.name]} />
+                  </td>
+                </tr>
+              {/if}
             {/each}
           </tbody>
         </table>
@@ -209,6 +280,26 @@
   }
   tr.off {
     opacity: 0.6;
+  }
+  .now-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-block-start: 6px;
+  }
+  .now-actions button {
+    padding-block: 2px;
+    padding-inline: 8px;
+  }
+  .now-row td {
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+  .now-row .notice {
+    margin: 0;
+  }
+  .now-row .notice p {
+    margin-block: 2px;
   }
   .shadow-list {
     display: grid;

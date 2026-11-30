@@ -106,22 +106,28 @@ pub fn answer(cluster: &Cluster, peer: &str, body: &[u8]) -> Result<Vec<u8>, Str
         .election
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let (reply, ballot) = if let Some(el) = guard.as_mut() {
+    // REQ: CLU-005 (ADR-205) — whether this node's vote changed (a new epoch or candidate): a
+    // renewal only extends the lease the vote granted, and isn't another vote.
+    let vote_of = |b: &Ballot| (b.epoch, b.candidate.clone());
+    let (reply, ballot, voted) = if let Some(el) = guard.as_mut() {
+        let before = vote_of(&el.ballot);
         let (reply, outs) = el.on_ask(&ask, now);
         let changed = outs.contains(&Out::Persist);
-        (reply, changed.then(|| el.ballot.clone()))
+        let voted = vote_of(&el.ballot) != before;
+        (reply, changed.then(|| el.ballot.clone()), voted)
     } else {
         let mut b = load_ballot(cluster, now);
         let before = b.clone();
         let reply = b.decide(&ask, now, (0, 0));
-        (reply, (b != before).then_some(b))
+        let voted = vote_of(&b) != vote_of(&before);
+        (reply, (b != before).then_some(b), voted)
     };
     if let Some(b) = ballot {
         // Durable before the vote leaves this node.
         cluster.identity.save_ballot(&b)?;
     }
     drop(guard);
-    if reply.granted && !ask.pre {
+    if reply.granted && !ask.pre && voted {
         cluster.note_vote(&ask.candidate, ask.epoch);
     }
     serde_json::to_vec(&reply).map_err(|e| e.to_string())
@@ -257,9 +263,10 @@ fn step(cluster: &Cluster, id: &Identity, reply: Option<(String, Reply)>, now: u
     // REQ: CLU-005 (ADR-154) — and under the GitOps authority a node that isn't Git-managed
     // leaves the election to one that is, while one is up (it votes either way).
     // "A primary is up" is the election's own evidence, the lease this node granted that is still
-    // running: a member's `primary` flag comes from its Hello, and stays stale when a node is
-    // elected on a stream that was already open (CI hit it: the deference clock ran out while an
-    // emergency primary held the lease, and a node that isn't Git-managed won the handover).
+    // running: a member's `primary` flag comes from its Hellos, and a peer on an older build sends
+    // one only when a stream opens, so the flag stays stale when it is elected on a stream that
+    // was already open (CI hit it: the deference clock ran out while an emergency primary held the
+    // lease, and a node that isn't Git-managed won the handover).
     let lease_held = el.ballot.lease_held_by_other(&el.id, now);
     el.standing = !cluster.in_maintenance() && !cluster.defers_to_git_node(id, lease_held);
     if el.leading().is_some() {
@@ -419,5 +426,58 @@ mod tests {
         }
         // The reasons name the way out where there is one.
         assert!(refusals[0].is_some_and(|r| r.contains("promote")));
+    }
+
+    /// REQ: CLU-005 (ADR-205; GitHub issue #121) — the event log has a vote when this node's vote
+    /// changes (a new epoch or candidate), not each time the primary renews the lease that vote
+    /// gave it: renewals come every 5 s, and any event in between used to make each one another
+    /// "voted" line.
+    #[test]
+    fn clu_005_a_renewal_is_not_recorded_as_another_vote() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = Identity::init(
+            dir.path(),
+            "home",
+            vec!["https://127.0.0.1:1".into()],
+            "k8s",
+        )
+        .unwrap();
+        let mut nodes = id.registry();
+        nodes.push(crate::node::NodeRecord {
+            node_id: "node-c".into(),
+            site: "pi".into(),
+            eligible: true,
+            advertise: vec![],
+            joined: 1,
+            witness: false,
+            ephemeral: false,
+        });
+        id.save_registry(&nodes).unwrap();
+        let voter = Cluster::new(id, "0.1.0");
+        let ask = |epoch: u64| {
+            let body = serde_json::to_vec(&Ask {
+                epoch,
+                candidate: "node-c".into(),
+                round: epoch,
+                pre: false,
+                applied: (0, 0),
+            })
+            .unwrap();
+            let reply: Reply =
+                serde_json::from_slice(&answer(&voter, "node-c", &body).unwrap()).unwrap();
+            assert!(reply.granted, "epoch {epoch}: {reply:?}");
+        };
+        let recorded = || voter.events().iter().filter(|e| e.kind == "voted").count();
+        ask(2);
+        assert_eq!(recorded(), 1);
+        // The primary renews three times, with other events in between: the same vote.
+        for _ in 0..3 {
+            voter.event("sync_failed", "node-c", "version 7: something in between");
+            ask(2);
+        }
+        assert_eq!(recorded(), 1, "a renewal isn't another vote");
+        // A new epoch is a new vote.
+        ask(3);
+        assert_eq!(recorded(), 2);
     }
 }

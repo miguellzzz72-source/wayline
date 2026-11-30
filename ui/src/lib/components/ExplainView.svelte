@@ -39,6 +39,9 @@
   });
 
   // REQ: API-011 — the decision as a diagram: which way this query goes.
+  // REQ: API-011, FLT-013 (ADR-199) — the client group's own upstream servers (`source`) are not a route: the upstreams path, said
+  // as the Route card says it. Without `source` (an older server) a route is a route, as before.
+  const ownServers = $derived(x.route?.source === 'group_upstreams');
   const path = $derived<FlowPath>(
     x.outcome === 'refused'
       ? 'refused'
@@ -46,7 +49,7 @@
         ? 'blocked'
         : x.outcome === 'local' || x.outcome === 'special'
           ? 'local'
-          : x.route?.routed
+          : x.route?.routed && !ownServers
             ? 'route'
             : 'upstream',
   );
@@ -75,7 +78,7 @@
   </div>
 
   <section class="card" data-testid="explain-flow">
-    <FlowDiagram highlight={path} device={x.client.device ?? x.client.ip} name={x.name} {detail} />
+    <FlowDiagram highlight={path} device={x.client.device ?? x.client.ip} name={x.name} {detail} own={ownServers} />
   </section>
 
   <section class="card">
@@ -140,8 +143,12 @@
   {#if x.route}
     <section class="card">
       <h3>{t('Route')}</h3>
-      <p>
-        {#if x.route.routed}
+      <p data-testid="explain-route">
+        <!-- REQ: API-011, FLT-013 (ADR-199) — what chose the upstream group, as the server says it: the group's own upstream servers
+             are not a route (they don't forward private reverse lookups). -->
+        {#if x.route.source === 'group_upstreams'}
+          <T ctx="explainView" msg={"Upstream group <strong>{group}</strong> (the group's own upstream servers)"} params={{ group: x.route.group }} {strong} />
+        {:else if x.route.routed}
           <T ctx="explainView" msg={'Upstream group <strong>{group}</strong> (matched a route)'} params={{ group: x.route.group }} {strong} />
         {:else}
           <T ctx="explainView" msg={'Upstream group <strong>{group}</strong> (default)'} params={{ group: x.route.group }} {strong} />

@@ -1553,6 +1553,35 @@ test('api_011 names on my network: wizards, DNS, and the API', async () => {
   expect(await query('nas.home.arpa').catch(() => -1)).not.toBe(0);
 });
 
+// REQ: API-011, FLT-013 (ADR-199, GitHub issue #114) — when a client group's own upstream servers chose the upstream group, the
+// Explain flow's sentence and the Route card both say so, and the flow doesn't say "the server you chose for that domain". This
+// one-node test server has no such group, so the explanation is the real one with its route stubbed. Without `source` (an older
+// server), a route is shown as a route, as before.
+test('api_011 explain says when a group sends its questions to its own upstream servers', async () => {
+  await page.setViewportSize({ width: 1280, height: 800 });
+  let source: string | undefined = 'group_upstreams';
+  await page.route('**/api/v1/explain?**', async (route) => {
+    const body = await (await route.fetch()).json();
+    body.outcome = 'resolved';
+    delete body.block;
+    body.route = source ? { group: 'family', routed: true, source } : { group: 'family', routed: true };
+    await route.fulfill({ status: 200, contentType: 'application/json', json: body });
+  });
+  try {
+    await page.goto('/#/explain?name=www.example.org&client=127.0.0.1');
+    const flow = page.getByTestId('explain-flow').getByRole('img');
+    await expect(flow).toHaveAttribute('aria-label', /asks the group's own upstream servers.*\(upstream group family\)/);
+    await expect(page.getByTestId('explain-route')).toContainText("Upstream group family (the group's own upstream servers)");
+    await expect(flow).not.toHaveAttribute('aria-label', /server you chose/);
+    source = undefined;
+    await page.reload();
+    await expect(flow).toHaveAttribute('aria-label', /server you chose for that domain/);
+    await expect(page.getByTestId('explain-route')).toContainText('Upstream group family (matched a route)');
+  } finally {
+    await page.unroute('**/api/v1/explain?**');
+  }
+});
+
 // REQ: FLT-005 (T6.12, ADR-067) — a quick rule from "Why?": allow a blocked name for this
 // device for an hour; DNS stops blocking it at once, the Rules page shows it with its
 // countdown, and removing it blocks the name again. No list is recompiled.
@@ -2021,7 +2050,8 @@ test('api_002 lists and upstreams are edited from the UI', async () => {
   // REQ: API-002 (T9.12) — try the draft before saving it.
   await page.getByRole('button', { name: 'Test it' }).click();
   await expect(page.getByTestId('form-action-result')).toContainText('Works: 1 rules from 1 lines');
-  await page.getByRole('button', { name: 'Check' }).click();
+  // Exact: each list's row has a "Check now" button too (ADR-206).
+  await page.getByRole('button', { name: 'Check', exact: true }).click();
   await expect(page.getByTestId('entry-preview')).toBeVisible();
   await page.getByRole('button', { name: 'Apply' }).click();
   const row = lists.getByTestId('entry-row').filter({ hasText: 'ui-extra' });
@@ -4647,13 +4677,15 @@ test('flt_005_quick_rule_viewer_why_drawer_asks_no_device_list', async ({ browse
     await expect(vp.getByRole('button', { name: 'Why?' }).first()).toBeVisible({ timeout: 20_000 });
     const lists: string[] = [];
     vp.on('request', (r) => {
-      if (new URL(r.url()).pathname === '/api/v1/clients') lists.push(r.url());
+      // REQ: FLT-005, FLT-006 (issue #95) — nor for the address's identity, which only the form's MAC hint reads.
+      const path = new URL(r.url()).pathname;
+      if (path === '/api/v1/clients' || path.endsWith('/identity')) lists.push(r.url());
     });
     await vp.getByRole('button', { name: 'Why?' }).first().click();
     await expect(vp.getByText('Explains how this query would be handled now')).toBeVisible();
     await expect(vp.getByTestId('quick-rule-form')).toHaveCount(0); // a viewer makes no rules
     await vp.waitForTimeout(500); // a request the drawer would still make would have been made
-    expect(lists, 'a viewer is not asked for the list of devices').toEqual([]);
+    expect(lists, 'a viewer is not asked for the list of devices, nor for the identity').toEqual([]);
   } finally {
     await ctx.close();
   }
@@ -4774,8 +4806,9 @@ test('api_010 name this device offers its MAC address when the router knows it',
     await expect(page.getByTestId('mac-reason')).toHaveCount(0);
     // A made-up ("private") address is said to be one, and a MAC alone is said to leave some views out.
     await expect(page.getByTestId('mac-randomized')).toContainText('This is a private Wi-Fi address the device made up.');
-    await expect(page.getByTestId('mac-only-limits')).toContainText(
-      "With only a MAC address, this device isn't covered by its group's anomaly mutes, change previews and simulations, the Clients page's guess of what it is, or look-ups of its identity and rhythm by name.",
+    // REQ: FLT-006 (ADR-211) — the guess and the look-ups by name follow the MAC, so only these are left out.
+    await expect(page.getByTestId('mac-only-limits')).toHaveText(
+      "With only a MAC address, this device isn't covered by its group's anomaly mutes or by change previews and simulations.",
     );
     await page.getByLabel('Name', { exact: true }).fill('e2e-macdev');
     await expect(page.getByTestId('change-preview')).toContainText(`Queries from this device (${mac}, now at ${ip}) will show “e2e-macdev”`);

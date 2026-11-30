@@ -1,4 +1,4 @@
-.PHONY: check fmt clippy test deny build bench-smoke bench-full bench-transports image image-all bench-proto udp-scaling fuzz
+.PHONY: check fmt clippy test deny build bench-smoke bench-full bench-transports bench-dnssec image image-all bench-proto udp-scaling fuzz
 
 check: fmt clippy test deny
 
@@ -28,6 +28,11 @@ bench-full:
 # T9.13 — cache hits over UDP, TCP, DoT, and DoH (DoH needs h2load).
 bench-transports:
 	./bench/run.sh transports
+
+# REQ: NFR-001, DNS-011 — DNSSEC validated misses over the offline signed test root, with a delay
+# per upstream question (bench/README.md).
+bench-dnssec:
+	./bench/run.sh dnssec
 
 # REQ: OPS-001 — host-arch image, then the hardened smoke test (read-only, caps dropped, non-root).
 image:

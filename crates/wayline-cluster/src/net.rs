@@ -96,11 +96,25 @@ fn keeps_silent_peer(self_primary: bool, peer_primary: bool, voter_link: bool) -
     self_primary || peer_primary || voter_link
 }
 
+/// REQ: CLU-005 (ADR-205) — the rule behind [`Cluster::may_lead`], on plain facts: `registry` is
+/// what `me` keeps. Only a node that can lead counts as primary: one the registry lists as
+/// eligible and not a witness. A node whose registry lists no node but itself has none yet (it
+/// joined and hasn't applied a version, which brings the registry), so nothing can be checked:
+/// it takes the claim as it comes, as before.
+fn can_lead(registry: &[crate::node::NodeRecord], me: &str, node: &str) -> bool {
+    registry.iter().all(|n| n.node_id == me)
+        || registry
+            .iter()
+            .any(|n| n.node_id == node && n.eligible && !n.witness)
+}
+
 /// REQ: CLU-001 (ADR-173) — the node the last version this node applied names as the primary
 /// (`applied.json`, which replication writes next to the identity), if any. A member's `primary`
-/// flag comes from its Hello and stays as it was when the stream opened, so a node promoted on a
-/// stream that was already open still reads as a replica (see [`Cluster::defers_to_git_node`]);
-/// the version it publishes next names it, and a replica applies that one.
+/// flag comes from its Hellos: a node sends one when a stream opens and, from ADR-205 on, again
+/// on every open stream when its role or epoch changes. A peer on an older build sends one only
+/// when the stream opens, so a node promoted on a stream that was already open can still read as
+/// a replica there (see [`Cluster::defers_to_git_node`]); the version it publishes next names
+/// it, and a replica applies that one.
 fn applied_primary(id: &Identity) -> Option<String> {
     #[derive(Deserialize)]
     struct Applied {
@@ -414,6 +428,35 @@ struct MainLink {
     node: Option<String>,
 }
 
+/// REQ: CLU-001 (ADR-205) — the primary a verified version names (`ClusterManifest::primary`, the
+/// node that published it and serves its blobs) and the URLs the registry lists for it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct NamedPrimary {
+    node_id: String,
+    advertise: Vec<String>,
+}
+
+impl NamedPrimary {
+    /// The primary `m` names, with its URLs from the registry `m` carries, else from the
+    /// registry this node keeps (`registry`). `None` when `m` names none.
+    fn of(m: &ClusterManifest, registry: &[crate::node::NodeRecord]) -> Option<Self> {
+        if m.primary.is_empty() {
+            return None;
+        }
+        let advertise = m
+            .nodes
+            .iter()
+            .chain(registry)
+            .find(|n| n.node_id == m.primary && !n.advertise.is_empty())
+            .map(|n| n.advertise.clone())
+            .unwrap_or_default();
+        Some(Self {
+            node_id: m.primary.clone(),
+            advertise,
+        })
+    }
+}
+
 /// What this node knows about a peer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[allow(clippy::struct_excessive_bools)] // a record of independent flags
@@ -637,8 +680,19 @@ type PendingCalls = HashMap<
 /// Largest RPC answer (the frame limit, less framing).
 const MAX_RPC: usize = crate::wire::MAX_FRAME - 1024;
 
-/// The last heartbeat received on a stream, echoed back on the same stream.
-type EchoSlot = Arc<Mutex<Option<(u64, tokio::time::Instant)>>>;
+/// What one stream's reader and writer share, one per stream.
+#[derive(Debug, Default)]
+struct StreamSlot {
+    /// The last heartbeat received on the stream, echoed back on the same stream.
+    echo: Mutex<Option<(u64, tokio::time::Instant)>>,
+    /// REQ: CLU-001 (ADR-205) — the peer's Hello has been read on this stream: the next one on it
+    /// is a refresh of what the first said (a peer sends one again when its role or epoch
+    /// changes), not a new connection.
+    hello_read: std::sync::atomic::AtomicBool,
+}
+
+/// A stream's [`StreamSlot`] (the name is what it held first: the heartbeat to echo).
+type EchoSlot = Arc<StreamSlot>;
 
 /// Where the primary reads a blob it serves.
 #[derive(Debug, Clone)]
@@ -678,7 +732,8 @@ pub struct Cluster {
     /// The newest manifest received from a peer (verified by whoever applies it).
     incoming: watch::Sender<Option<Arc<Signed>>>,
     /// This node's own stream to the primary (or to the node it fell back to), while it's up.
-    /// Blobs are fetched over it only while it's to the primary ([`Cluster::fetch_urls`]).
+    /// Blobs are fetched over it only while it's to the primary, or to the primary a verified
+    /// version names ([`Cluster::fetch_urls_for`], ADR-205).
     connected: Mutex<Option<MainLink>>,
     /// Replication state, for the API and the Cluster page.
     sync: Mutex<SyncStatus>,
@@ -887,8 +942,8 @@ impl Cluster {
     /// Git-managed node for [`DEFER_MAX_MS`] with no primary up stands anyway, since that node
     /// may be up but unable to win. `lease_held`: a lease this node granted to a primary still
     /// runs, which is what "a primary is up" means here. A member's `primary` flag isn't used: it
-    /// comes from its Hello and stays as it was when the stream opened, true or false, after
-    /// the node is elected or fenced.
+    /// comes from its Hellos, and a peer on an older build sends one only when a stream opens, so
+    /// there it stays as it was, true or false, after the node is elected or fenced.
     pub fn defers_to_git_node(&self, id: &Identity, lease_held: bool) -> bool {
         let now = now_ms();
         let registry = id.registry();
@@ -1587,12 +1642,18 @@ impl Cluster {
     /// from joining. This node's own URLs are left out, and so are the URLs of nodes known not to
     /// be primary: a joining URL can belong to an old primary that is a replica now, and a node
     /// that moved to it would have to move again.
+    ///
+    /// REQ: CLU-005 (ADR-205) — only a node that can lead counts as primary ([`can_lead`]), and
+    /// the URLs a Hello advertises count here only from such a node, whether it says it is
+    /// primary or not.
     pub fn primary_urls(&self) -> Vec<String> {
         let own = &self.identity.meta.advertise;
+        let registry = self.identity.registry();
+        let me = &self.identity.meta.node_id;
         let mut members = self.members();
         let replicas: Vec<String> = members
             .iter()
-            .filter(|m| !m.primary)
+            .filter(|m| !m.primary && can_lead(&registry, me, &m.node_id))
             .flat_map(|m| m.advertise.iter().cloned())
             .collect();
         let mut out: Vec<String> = Vec::new();
@@ -1616,16 +1677,52 @@ impl Cluster {
         self.members().iter().any(|m| m.primary && m.connected)
     }
 
+    /// [`Self::fetch_urls_for`] with no version's primary to go by.
+    #[cfg(test)]
+    fn fetch_urls(&self) -> Vec<String> {
+        self.fetch_urls_for(None)
+    }
+
     /// REQ: CLU-001 (GitHub issue #43) — the URLs to fetch blobs from, in order. Only the
     /// primary serves them, so this node's own stream is first only while it's to the primary
     /// (it's the URL known to work from here); a stream to another replica is never used. Then
     /// every URL the primary is believed to be at ([`Self::primary_urls`]): its first advertised
     /// URL can be one only some nodes reach (an in-cluster Service name, unknown to a node
     /// outside Kubernetes), so each is tried in turn.
-    fn fetch_urls(&self) -> Vec<String> {
+    ///
+    /// REQ: CLU-001 (ADR-205) — for the blobs of a verified version whose primary is `named`,
+    /// the order is: this node's own stream when it's to that node, that node's URLs from the
+    /// version's registry, this node's own stream when it's to another node that said it's
+    /// primary, then [`Self::primary_urls`]. The version is signed, so it names the node that
+    /// serves its blobs even while this node's member table still says that node is a replica,
+    /// or still has another node as the primary (a node elsewhere serves only its own blobs).
+    fn fetch_urls_for(&self, named: Option<&NamedPrimary>) -> Vec<String> {
+        let own = &self.identity.meta.advertise;
+        let link = self
+            .connected
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let to_named = named.is_some_and(|n| {
+            link.as_ref()
+                .is_some_and(|l| l.node.as_deref() == Some(n.node_id.as_str()))
+        });
+        let link_url = link.map(|l| l.url);
         let mut out: Vec<String> = Vec::new();
-        if self.main_link_to_primary() {
-            out.extend(self.connected_primary());
+        if to_named {
+            out.extend(link_url.clone());
+        }
+        for u in named.iter().flat_map(|n| n.advertise.iter()) {
+            if !own.contains(u) && !out.contains(u) {
+                out.push(u.clone());
+            }
+        }
+        if !to_named
+            && self.main_link_to_primary()
+            && let Some(u) = link_url
+            && !out.contains(&u)
+        {
+            out.push(u);
         }
         for u in self.primary_urls() {
             if !out.contains(&u) {
@@ -1635,13 +1732,14 @@ impl Cluster {
         out
     }
 
-    /// A TLS connection to fetch blobs over: the first of [`Self::fetch_urls`] that answers
-    /// with a certificate of a node not known to be a replica.
+    /// A TLS connection to fetch blobs over: the first of [`Self::fetch_urls_for`] that answers
+    /// with a certificate of a node not known to be a replica, or of the node `named` (ADR-205).
     async fn connect_for_fetch(
         &self,
         cfg: &Arc<ClientConfig>,
+        named: Option<&NamedPrimary>,
     ) -> Result<tokio_rustls::client::TlsStream<TcpStream>, String> {
-        let urls = self.fetch_urls();
+        let urls = self.fetch_urls_for(named);
         if urls.is_empty() {
             return Err("not connected to the primary".into());
         }
@@ -1660,10 +1758,14 @@ impl Cluster {
                 .peer_certificates()
                 .and_then(|c| c.first())
                 .and_then(peer_node_id);
+            // REQ: CLU-001 (ADR-205) — the node the verified version names is its primary, whatever
+            // its last Hello here said.
             let replica = id.as_ref().is_some_and(|id| {
-                self.members()
-                    .iter()
-                    .any(|m| &m.node_id == id && !m.primary)
+                named.is_none_or(|n| &n.node_id != id)
+                    && self
+                        .members()
+                        .iter()
+                        .any(|m| &m.node_id == id && !m.primary)
             });
             if replica {
                 errors.push(format!("{url}: not the primary"));
@@ -1711,6 +1813,14 @@ impl Cluster {
             .iter()
             .find(|n| n.node_id == node)
             .is_some_and(crate::node::NodeRecord::voter)
+    }
+
+    /// REQ: CLU-005 (ADR-205, ADR-143) — whether `node` counts as the primary when its Hello says
+    /// it is: only a node that can lead counts as primary, that is a node the registry lists as
+    /// eligible and not a witness, as for votes. See [`can_lead`] for a node that has no registry
+    /// yet.
+    pub fn may_lead(&self, node: &str) -> bool {
+        can_lead(&self.identity.registry(), &self.identity.meta.node_id, node)
     }
 
     /// Fencing (ADR-051): a primary that hears of a higher epoch steps down at once.
@@ -1938,6 +2048,18 @@ impl Cluster {
     /// Fetches the blobs in `refs` that `store` lacks from the primary; returns how many were
     /// fetched. Each is checked against its hash before it's stored.
     pub async fn fetch(&self, refs: &[BlobRef], store: &BlobStore) -> Result<usize, String> {
+        self.fetch_from(refs, store, None).await
+    }
+
+    /// REQ: CLU-001 (ADR-205) — [`Self::fetch`] for a verified version whose primary is `named`:
+    /// from that node too ([`Self::fetch_urls_for`]). Integrity doesn't depend on where a blob
+    /// comes from: each is checked against the hash the signed version gives it.
+    async fn fetch_from(
+        &self,
+        refs: &[BlobRef],
+        store: &BlobStore,
+        named: Option<&NamedPrimary>,
+    ) -> Result<usize, String> {
         let mut missing: Vec<BlobRef> = refs.iter().filter(|b| !store.has(b)).cloned().collect();
         missing.sort_by(|a, b| a.hash.cmp(&b.hash));
         missing.dedup_by(|a, b| a.hash == b.hash);
@@ -1946,7 +2068,7 @@ impl Cluster {
         }
         // The current certificate and trusted CAs: they change with renewals and CA rotations.
         let tls = self
-            .connect_for_fetch(&client_config(&self.identity.reload())?)
+            .connect_for_fetch(&client_config(&self.identity.reload())?, named)
             .await?;
         let (send, conn) =
             hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(tls))
@@ -2074,15 +2196,16 @@ impl Cluster {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
-        let (echo_ms, echo_delay_ms) =
-            echo.lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .map_or((0, 0), |(ts, at)| {
-                    (
-                        ts,
-                        u32::try_from(at.elapsed().as_millis()).unwrap_or(u32::MAX),
-                    )
-                });
+        let (echo_ms, echo_delay_ms) = echo
+            .echo
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .map_or((0, 0), |(ts, at)| {
+                (
+                    ts,
+                    u32::try_from(at.elapsed().as_millis()).unwrap_or(u32::MAX),
+                )
+            });
         // T5.4c — what this node trusts, and who issued its certificate.
         let id = self.identity.reload();
         let trust_fp = crate::pki::trust_fp(&id.ca_pem);
@@ -2153,6 +2276,10 @@ impl Cluster {
         if peer.as_deref().is_some_and(|p| self.is_removed(p)) {
             return Err("this node was removed from the cluster".into());
         }
+        // REQ: CLU-005 (ADR-205) — whether a Hello's sender can lead, read before `members` is
+        // locked (the registry is a file).
+        let leads =
+            matches!(&f.body, Some(Body::Hello(h)) if h.primary && self.may_lead(&h.node_id));
         let mut members = self.members.lock().unwrap_or_else(PoisonError::into_inner);
         match f.body {
             Some(Body::Hello(h)) => {
@@ -2177,6 +2304,21 @@ impl Cluster {
                 *peer = Some(h.node_id.clone());
                 let detail = format!("{} at site {}, version {}", via, h.site, h.version);
                 let prev = members.get(&h.node_id).cloned();
+                // REQ: CLU-001 (ADR-205) — a second Hello on the same stream refreshes what the
+                // first said (role, epoch, URLs, eligibility): the stream keeps the time it came
+                // up, and it isn't another connection.
+                let refresh = echo.hello_read.swap(true, Ordering::AcqRel) && prev.is_some();
+                // REQ: CLU-005 (ADR-205, ADR-143) — only a node that can lead counts as primary.
+                if h.primary && !leads {
+                    debug!(
+                        from = %h.node_id,
+                        "cluster: a Hello says primary from a member that can't lead; it counts as a replica"
+                    );
+                }
+                let connected_ms = prev
+                    .as_ref()
+                    .filter(|_| refresh)
+                    .map_or_else(now_ms, |p| p.connected_ms);
                 members.insert(
                     h.node_id.clone(),
                     Member {
@@ -2185,7 +2327,7 @@ impl Cluster {
                         version: h.version,
                         advertise: h.advertise,
                         eligible: h.eligible,
-                        primary: h.primary,
+                        primary: h.primary && leads,
                         last_seen_ms: now_ms(),
                         epoch: h.epoch,
                         applied_seq: h.applied_seq,
@@ -2193,7 +2335,7 @@ impl Cluster {
                         queries_last_minute: prev.as_ref().map_or(0, |p| p.queries_last_minute),
                         via,
                         connected: true,
-                        connected_ms: now_ms(),
+                        connected_ms,
                         rtt_ms: prev.as_ref().and_then(|p| p.rtt_ms),
                         ready: prev.as_ref().is_some_and(|p| p.ready),
                         servfail_permille: prev.as_ref().map_or(0, |p| p.servfail_permille),
@@ -2235,7 +2377,16 @@ impl Cluster {
                     },
                 );
                 drop(members);
-                self.event("connected", &h.node_id, detail);
+                if refresh {
+                    debug!(
+                        peer = %h.node_id,
+                        primary = h.primary && leads,
+                        epoch = h.epoch,
+                        "cluster: a peer announced its role again"
+                    );
+                } else {
+                    self.event("connected", &h.node_id, detail);
+                }
                 self.observe_epoch(h.epoch, &h.node_id);
                 // ADR-051 — the primary keeps the registry current: nodes that joined before it
                 // existed, or whose URLs changed, are recorded from their (authenticated) Hello.
@@ -2246,7 +2397,7 @@ impl Cluster {
             }
             Some(Body::Heartbeat(mut hb)) => {
                 let id = peer.as_ref().ok_or("heartbeat before Hello")?;
-                *echo.lock().unwrap_or_else(PoisonError::into_inner) =
+                *echo.echo.lock().unwrap_or_else(PoisonError::into_inner) =
                     Some((hb.ts_ms, tokio::time::Instant::now()));
                 let now = now_ms();
                 let own = {
@@ -2496,13 +2647,18 @@ async fn read_loop(
     Ok(())
 }
 
-/// Sends our Hello, then heartbeats, until the receiver goes away.
+/// Sends our Hello, then heartbeats, until the receiver goes away. REQ: CLU-001 (ADR-205) — and
+/// the Hello again whenever this node's role or epoch changes: a stream stays open through an
+/// election, and a peer learns who is primary from Hellos only.
 async fn write_frames(
     cluster: Arc<Cluster>,
     mut tx: http_body_util::channel::Sender<Bytes>,
     echo: EchoSlot,
     peer: Option<String>,
 ) {
+    // Watched before the first Hello is made, so a change in between is announced too.
+    let mut roles = cluster.role_watch();
+    let mut announced = *roles.borrow_and_update();
     if tx
         .send_data(Bytes::from(wire::encode(&cluster.hello())))
         .await
@@ -2579,6 +2735,14 @@ async fn write_frames(
                     canaries.borrow_and_update();
                     pending = cluster.head_for(peer.as_deref());
                     continue;
+                }
+                // REQ: CLU-001 (ADR-205) — elected, fenced, or a new epoch: say so on this stream.
+                r = roles.changed() => {
+                    if r.is_err() { return; }
+                    let now = *roles.borrow_and_update();
+                    if now == announced { continue; }
+                    announced = now;
+                    cluster.hello()
                 }
                 Some(f) = outbox.recv() => f,
             }
@@ -3024,6 +3188,10 @@ pub async fn dial(cluster: Arc<Cluster>, mut stop: watch::Receiver<bool>) {
     };
     let mut generation = cluster.cert_generation();
     let mut backoff = Duration::from_secs(1);
+    // REQ: CLU-001 (ADR-205) — the primary URL that answered when this node last left a link: the
+    // next round tries it first. The candidates alone can list the node just left first again (a
+    // joining URL of a node that is a replica now), and the move would repeat every probe.
+    let mut answered: Option<String> = None;
     loop {
         // A renewed certificate is used from the next connection on (T5.4c).
         if cluster.cert_generation() != generation {
@@ -3034,8 +3202,13 @@ pub async fn dial(cluster: Arc<Cluster>, mut stop: watch::Receiver<bool>) {
             }
         }
         // The candidates change: a promotion names a new primary, the registry grows.
+        let mut candidates = cluster.candidate_urls();
+        if let Some(u) = answered.take() {
+            candidates.retain(|c| *c != u);
+            candidates.insert(0, u);
+        }
         let mut moved = false;
-        for url in cluster.candidate_urls() {
+        for url in candidates {
             let started = tokio::time::Instant::now();
             // REQ: CLU-001 (GitHub issue #4) — a stream to a node that isn't the primary (the
             // primary's URLs failed, a replica answered) is not the end of the search: while
@@ -3051,13 +3224,13 @@ pub async fn dial(cluster: Arc<Cluster>, mut stop: watch::Receiver<bool>) {
             tokio::pin!(stream);
             let back = primary_is_back(&cluster, &cfg, &url);
             tokio::pin!(back);
-            let mut asked = false;
+            let mut found: Option<String> = None;
             let r = loop {
                 tokio::select! {
                     _ = stop.changed() => return,
                     r = &mut stream => break r,
-                    () = &mut back, if !asked => {
-                        asked = true;
+                    u = &mut back, if found.is_none() => {
+                        found = Some(u);
                         switch.notify_one();
                     }
                 }
@@ -3066,8 +3239,15 @@ pub async fn dial(cluster: Arc<Cluster>, mut stop: watch::Receiver<bool>) {
                 Ok(()) => debug!(%url, "cluster stream closed"),
                 Err(e) => debug!(%url, "cluster stream: {e}"),
             }
-            if asked {
-                info!(%url, "cluster: the primary answers again; leaving this node to move back to it");
+            if let Some(next) = found {
+                // REQ: CLU-001 (ADR-205) — `leaving` is the link this node leaves; `next` is the
+                // primary URL that answered, tried first.
+                info!(
+                    leaving = %url,
+                    %next,
+                    "cluster: the primary answers again; leaving this link for the URL that answered"
+                );
+                answered = Some(next);
                 moved = true;
                 break;
             }
@@ -3076,7 +3256,7 @@ pub async fn dial(cluster: Arc<Cluster>, mut stop: watch::Receiver<bool>) {
             }
         }
         if moved {
-            // Not a failure: try the candidates again at once, the primary's URLs first.
+            // Not a failure: try the candidates again at once, the URL that answered first.
             backoff = Duration::from_secs(1);
             continue;
         }
@@ -3097,8 +3277,9 @@ pub async fn dial(cluster: Arc<Cluster>, mut stop: watch::Receiver<bool>) {
 /// resolves while the stream is to the primary, or on the primary itself. It looks on a jittered
 /// interval that doubles up to [`REPROBE_MAX`], at the primary's URLs only (not the stream's
 /// own): a completed TLS connection, which the cluster's certificate authority must have
-/// vouched for, is enough to try the primary again.
-async fn primary_is_back(cluster: &Cluster, cfg: &Arc<ClientConfig>, current: &str) {
+/// vouched for, is enough to try the primary again. REQ: CLU-001 (ADR-205) — it gives the URL
+/// that answered.
+async fn primary_is_back(cluster: &Cluster, cfg: &Arc<ClientConfig>, current: &str) -> String {
     let mut wait = REPROBE_MIN;
     loop {
         let jitter = 0.5 + f64::from(rand::random::<u16>()) / f64::from(u16::MAX) / 2.0;
@@ -3114,7 +3295,7 @@ async fn primary_is_back(cluster: &Cluster, cfg: &Arc<ClientConfig>, current: &s
             }
             let probe = tokio::time::timeout(PROBE_TIMEOUT, tls_connect(&url, Arc::clone(cfg)));
             if matches!(probe.await, Ok(Ok(_))) {
-                return;
+                return url;
             }
         }
     }
@@ -3308,6 +3489,7 @@ pub async fn follow_trust(cluster: Arc<Cluster>, mut stop: watch::Receiver<bool>
 /// `(epoch, seq)` (what's already applied). For each newer manifest whose signature verifies,
 /// fetches the missing blobs into `store` and calls `apply`; on success the new version is
 /// reported in heartbeats. A newer manifest arriving mid-sync supersedes the one in progress.
+#[allow(clippy::too_many_lines)] // one loop: verify, keep the order, fetch, apply, report
 pub async fn follow<F, Fut>(
     cluster: Arc<Cluster>,
     store: BlobStore,
@@ -3359,7 +3541,10 @@ pub async fn follow<F, Fut>(
                 .into_iter()
                 .cloned()
                 .collect();
-            let result = match cluster.fetch(&refs, &store).await {
+            // REQ: CLU-001 (ADR-205) — from the primary this version names, which may still be a
+            // replica in the member table (an older peer that was elected on an open stream).
+            let named = NamedPrimary::of(&m, &cluster.identity.registry());
+            let result = match cluster.fetch_from(&refs, &store, named.as_ref()).await {
                 Ok(n) => apply(m.clone()).await.map(|()| n),
                 Err(e) => Err(format!("fetching from the primary: {e}")),
             };

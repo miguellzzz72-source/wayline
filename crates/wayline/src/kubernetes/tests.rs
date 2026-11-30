@@ -738,6 +738,7 @@ fn event(ip: &str, ts_s: u64, i: u64) -> wayline_telemetry::QueryEvent {
         upstream: 1,
         attempts: 1,
         t_total_us: 900,
+        t_dnssec_us: 0,
         t_upstream_us: 800,
         resp_size: 64,
         answers: 1,

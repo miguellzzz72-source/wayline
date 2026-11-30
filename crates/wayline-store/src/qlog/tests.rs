@@ -60,6 +60,7 @@ fn ev(ts_us: u64, client: u8, status: Status, total_us: u32) -> QueryEvent {
         upstream: 2,
         attempts: 1,
         t_total_us: total_us,
+        t_dnssec_us: 0,
         t_upstream_us: total_us / 2,
         resp_size: 99,
         answers: 1,

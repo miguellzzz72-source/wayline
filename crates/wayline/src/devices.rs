@@ -253,6 +253,10 @@ pub(crate) struct Bindings {
 ///    has gone silent (`stale`) are not counted: they never veto fresh data (a stale row's own
 ///    address is still a tombstone here);
 /// 4. `unsure` is the number of tombstones plus shared addresses.
+///
+/// REQ: OBS-005 (ADR-210) — [`withheld_reason`] says why an address is a tombstone here, from the
+/// same inputs and in the same order (this node's connected lease first, then the members'
+/// tombstones): a change to the rules above changes it too (`flt_006_the_withheld_reason_agrees_with_the_table`).
 pub(crate) fn router_bindings(own: &Leases, peers: &PeerMacs) -> Bindings {
     let mut b = Bindings::default();
     // Per MAC: its first address, and whether it has been seen at another.
@@ -307,6 +311,47 @@ pub(crate) fn router_bindings(own: &Leases, peers: &PeerMacs) -> Bindings {
     b.unsure = b.tombstones.len() + shared.len();
     b.shared = shared;
     b
+}
+
+/// REQ: FLT-006, API-010, OBS-005 (ADR-210) — why no router's MAC identifies a device at `ip`, for
+/// the identity's `recognition.macWithheld`: what [`router_bindings`] makes of `own` and `peers` at
+/// this address, said in one word. In this order:
+/// 1. `router_macs_off`: `[clients] router_macs = false` and a router's row reaches this node for
+///    the address (this node's connected lease, a member's binding or a member's tombstone);
+/// 2. this node's connected lease decides when there is one: `router_stale` (this node's router's
+///    list is more than 15 minutes old: its last answer, `Lease::stale`), else `router_uncertain`
+///    (`unsure`), else `unusable_mac` (the MAC is
+///    empty, all zero, multicast or doesn't parse); a sure lease gives none (the address is bound
+///    here, or shared, and either way its MAC is given);
+/// 3. else `member_withheld`: a member withholds the address, or two members disagree about it.
+///
+/// `None` for an offline client's lease with nothing from the members, and for an address no router
+/// lists. Called only when no MAC is given for the address (a kernel entry, a binding, a shared
+/// MAC), for an API read: never on the query path.
+pub(crate) fn withheld_reason(
+    own: &Leases,
+    peers: &PeerMacs,
+    router_macs: bool,
+    ip: Ipv4Addr,
+) -> Option<&'static str> {
+    let mine = own.get(&ip).filter(|l| !l.offline);
+    if !router_macs {
+        let reaches =
+            mine.is_some() || peers.macs.contains_key(&ip) || peers.tombstones.contains(&ip);
+        return reaches.then_some("router_macs_off");
+    }
+    if let Some(l) = mine {
+        return if l.stale {
+            Some("router_stale")
+        } else if l.unsure {
+            Some("router_uncertain")
+        } else if usable_mac(&l.mac).is_none() {
+            Some("unusable_mac")
+        } else {
+            None
+        };
+    }
+    peers.tombstones.contains(&ip).then_some("member_withheld")
 }
 
 /// REQ: FLT-006 (ADR-183) — the MAC table: the kernel's entries first, then this node's routers',

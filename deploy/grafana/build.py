@@ -4,8 +4,8 @@
     python3 deploy/grafana/build.py           # writes deploy/grafana/wayline-dashboard.json
     python3 deploy/grafana/build.py --check   # fails if the committed file is stale
 
-Every query uses only metrics from `spec/06` §5 as exported by Wayline. Variables:
-datasource, job, instance.
+Every query uses only metrics Wayline exports (`spec/06` §5 lists the main ones,
+`docs/running.md` the rest). Variables: datasource, job, instance.
 """
 import json
 import pathlib
@@ -252,7 +252,8 @@ ts("Where time goes", 12, 12, 8,
    [(q(0.5, "wayline_stage_duration_seconds", "stage"), "p50 {{stage}}"),
     (q(0.95, "wayline_stage_duration_seconds", "stage"), "p95 {{stage}}"),
     (q(0.5, "wayline_query_duration_seconds", "path"), "p50 total {{path}}")],
-   "s", "Stage times (waiting for upstreams) against total answer times.", fill=0)
+   "s", "Stage times (waiting for upstreams, and within it the DNSSEC validation's own time after "
+   "a miss's answer arrived) against total answer times.", fill=0)
 advance(8)
 
 # ---- Upstreams (OBS-011)
@@ -349,6 +350,16 @@ ts("Encrypted DNS problems", 12, 12, 7,
     (f'sum(rate(wayline_proxy_protocol_rejected_total{{{SEL}}}[$__rate_interval]))', "PROXY headers refused"),
     (f'sum(rate(wayline_tcp_rejected_total{{{SEL}}}[$__rate_interval]))', "TCP connections refused")],
    "ops", "Clients that couldn't talk to the encrypted listeners: an expired or wrong certificate, a broken client, or a load balancer without PROXY protocol.", fill=0)
+advance(7)
+# REQ: DNS-020, DNS-003 (ADR-039, ADR-194) — listeners behind balancers and proxies: PROXY headers
+# that named no client (answered as the socket's peer), and what `doh` listeners behind listed
+# proxies refused.
+ts("PROXY headers without a client address", 0, 12, 7,
+   [(f'sum by (kind) (rate(wayline_proxy_protocol_no_address_total{{{SEL}}}[$__rate_interval]))', "{{kind}}")],
+   "ops", "Connections to listeners with proxy_protocol = true whose PROXY v2 header named no client address, by kind: local (the balancer's own health checks), unspec, unix. They keep the socket's address, so the settings for the balancer's address apply to them.", fill=0)
+ts("DoH refusals behind proxies", 12, 12, 7,
+   [(f'sum by (reason) (rate(wayline_doh_forwarded_refused_total{{{SEL}}}[$__rate_interval]))', "{{reason}}")],
+   "ops", "Refusals by doh listeners with trusted_proxies or x_forwarded_for: unlisted_peer (a connection from an address trusted_proxies doesn't list, closed at accept) and no_client_address (a PROXY header or an X-Forwarded-For that names no usable client). The log line names the reason and, for a missing client address, its kind, at most once a minute per listener and reason.", fill=0)
 advance(7)
 
 # ---- REQ: OBS-028 (T14.2) — the nodes side by side (the web UI's Cluster → Compare adds the

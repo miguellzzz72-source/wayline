@@ -11,7 +11,7 @@ use crate::{Proto, Status};
 /// Longest wire-format name (RFC 1035 §2.3.4).
 pub const MAX_NAME: usize = 255;
 /// Fixed part of a query record, including the length and kind bytes.
-const QUERY_HEADER: usize = 61;
+const QUERY_HEADER: usize = 65;
 /// Size of an upstream record.
 const UPSTREAM_LEN: usize = 19;
 /// Largest record.
@@ -99,6 +99,14 @@ pub struct QueryEvent {
     pub t_total_us: u32,
     /// Time spent waiting for upstreams (0 when none were asked).
     pub t_upstream_us: u32,
+    /// REQ: OBS-001, DNS-011 (ADR-202) — the DNSSEC validation's own time for this query's own
+    /// validated miss, within `t_upstream_us`: from when its question's answer arrived to its end
+    /// (the keys, the proofs, a retry, its own work), set by the task that ran the validation. 0
+    /// when the query wasn't validated here (a cache hit, validation off, CD, a negative trust
+    /// anchor, a query that took another's outcome), when the validator asked nothing (a zone
+    /// proven unsigned, validated NSEC ranges) or got no answer, or when the validation hadn't
+    /// finished by the answer.
+    pub t_dnssec_us: u32,
     pub resp_size: u16,
     pub answers: u16,
 }
@@ -375,6 +383,7 @@ pub fn encode_query(ev: &QueryEvent, name: &[u8], buf: &mut [u8; MAX_RECORD]) ->
     w.u8(ev.attempts);
     w.u32(ev.t_total_us);
     w.u32(ev.t_upstream_us);
+    w.u32(ev.t_dnssec_us);
     w.u16(ev.resp_size);
     w.u16(ev.answers);
     w.u8(u8::try_from(n).unwrap_or(0));
@@ -431,6 +440,7 @@ pub(crate) fn decode(buf: &[u8]) -> Option<Record> {
             let attempts = r.u8()?;
             let t_total_us = r.u32()?;
             let t_upstream_us = r.u32()?;
+            let t_dnssec_us = r.u32()?;
             let resp_size = r.u16()?;
             let answers = r.u16()?;
             let n = usize::from(r.u8()?);
@@ -455,6 +465,7 @@ pub(crate) fn decode(buf: &[u8]) -> Option<Record> {
                     attempts,
                     t_total_us,
                     t_upstream_us,
+                    t_dnssec_us,
                     resp_size,
                     answers,
                 },
