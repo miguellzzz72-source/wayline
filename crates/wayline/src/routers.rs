@@ -101,12 +101,21 @@ pub(crate) fn next_poll_secs(failing: bool, interval: u32, identifies: bool) -> 
     }
 }
 
+/// REQ: T8.2, FLT-006 (ADR-207, ADR-224) — the kinds that keep their own `interval_secs` and come
+/// last in a round ([`read_in_round`], [`round_order`]): a FRITZ!Box (one request per host) and a
+/// MikroTik router (each read is a RouterOS login the router logs). UniFi and OPNsense are read in
+/// every round.
+fn own_schedule(kind: RouterKind) -> bool {
+    matches!(kind, RouterKind::Fritzbox | RouterKind::Mikrotik)
+}
+
 /// REQ: T8.2, FLT-006 (ADR-207) — whether a router is read in this round. The rounds come every
 /// `interval` (the shortest `interval_secs`), or every 15 s while a router is failing, and a UniFi
 /// console or an OPNsense box is read in every round, as before. A FRITZ!Box answers one request
-/// per host (signed in, ADR-208, the whole list at once, on the same schedule), so it keeps its
+/// per host (signed in, ADR-208, the whole list at once, on the same schedule), and each read of a
+/// MikroTik router is a RouterOS login (ADR-224), so they keep their
 /// own `interval_secs` (at most [`IDENTIFY_POLL_MAX_S`] while the routers feed identification, as
-/// [`next_poll_secs`] has it): it is read when it hasn't been read
+/// [`next_poll_secs`] has it): one is read when it hasn't been read
 /// on this node yet (`last_read`: the monotonic second its last read started), or when the next
 /// round, `pace` seconds away, would come after it is due. So another router's failure or shorter
 /// interval doesn't make it read more often, and it is never read later than its own interval
@@ -126,9 +135,7 @@ pub(crate) fn read_in_round(
     pace: u32,
     identifies: bool,
 ) -> bool {
-    // REQ: T8.2, FLT-006 (ADR-224) — a MikroTik router that is failing backs off as a FRITZ!Box does.
-    let backs_off = r.kind == RouterKind::Fritzbox || (r.kind == RouterKind::Mikrotik && failing);
-    if !backs_off || (failing && backoff.failures == 0) {
+    if !own_schedule(r.kind) || (failing && backoff.failures == 0) {
         return true;
     }
     let Some(last) = last_read else {
@@ -166,23 +173,21 @@ pub(crate) fn entry_backoff_secs(failures: u32) -> u64 {
     15 << failures.saturating_sub(1).min(4)
 }
 
-/// REQ: T8.2, FLT-006 (ADR-207) — the order of a round: the other routers, in the file's order;
-/// then the FRITZ!Boxes whose last read failed; then the other FRITZ!Boxes. When a FRITZ!Box that
+/// REQ: T8.2, FLT-006 (ADR-207, ADR-224) — the order of a round: the other routers, in the file's
+/// order; then the FRITZ!Boxes and MikroTik routers ([`own_schedule`]) whose last read failed; then
+/// the other ones. When one of them that
 /// isn't failing decides whether to wait ([`read_in_round`]), every router whose read could still
-/// lengthen the next wait (one that recovers) has been read in this round: a box after it can only
-/// start failing, which shortens the wait. So it is never read later than its interval allows.
+/// lengthen the next wait (one that recovers) has been read in this round: a router after it can
+/// only start failing, which shortens the wait. So it is never read later than its interval allows.
 pub(crate) fn round_order<'a>(
     routers: &'a [RouterConfig],
     failing: &HashMap<String, bool>,
 ) -> Vec<&'a RouterConfig> {
     let failed = |r: &RouterConfig| failing.get(r.name.as_str()).copied().unwrap_or(false);
-    let mut order: Vec<&RouterConfig> = routers
-        .iter()
-        .filter(|r| r.kind != RouterKind::Fritzbox)
-        .collect();
-    let fritz = || routers.iter().filter(|r| r.kind == RouterKind::Fritzbox);
-    order.extend(fritz().filter(|r| failed(r)));
-    order.extend(fritz().filter(|r| !failed(r)));
+    let mut order: Vec<&RouterConfig> = routers.iter().filter(|r| !own_schedule(r.kind)).collect();
+    let own = || routers.iter().filter(|r| own_schedule(r.kind));
+    order.extend(own().filter(|r| failed(r)));
+    order.extend(own().filter(|r| !failed(r)));
     order
 }
 
@@ -1117,8 +1122,8 @@ pub(crate) async fn run(
                 warn!(router = %name, reason = %why, "router integration: not read on this node");
             }
         }
-        // REQ: T8.2, FLT-006 (ADR-207) — the FRITZ!Boxes come after the other routers, the failing
-        // ones first (`round_order`).
+        // REQ: T8.2, FLT-006 (ADR-207, ADR-224) — the FRITZ!Boxes and MikroTik routers come after
+        // the other routers, the failing ones first (`round_order`).
         for r in round_order(&routers, &failing) {
             if held.contains_key(r.name.as_str()) {
                 parts.remove(r.name.as_str());
@@ -1131,7 +1136,8 @@ pub(crate) async fn run(
             if !read_here(resolver_pod, r.kind) {
                 continue;
             }
-            // REQ: T8.2, FLT-006 (ADR-207) — a FRITZ!Box keeps its own `interval_secs`.
+            // REQ: T8.2, FLT-006 (ADR-207, ADR-224) — a FRITZ!Box or a MikroTik router keeps its own
+            // `interval_secs`.
             let identifies = feeds_identification(&sources);
             let pace = next_poll_secs(failing.values().any(|f| *f), interval, identifies);
             if !read_in_round(

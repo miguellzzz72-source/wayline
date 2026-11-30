@@ -3,11 +3,16 @@
 // machine.
 use super::fritzbox::Failed;
 use super::*;
-use crate::routers::tests::{Read, simulate};
+use crate::routers::tests::{Read, fritz, simulate};
 
 /// The RouterOS user and password the fake router takes.
 const USER: &str = "rest-reader";
 const PASS: &str = "ros-pass-0d1e";
+
+/// A router of `kind` named `name` at `url`, as the configuration file gives it.
+fn router_of(kind: &str, name: &str, url: &str) -> RouterConfig {
+    serde_json::from_value(serde_json::json!({"name": name, "type": kind, "url": url})).unwrap()
+}
 
 /// A MikroTik router at `url`, signed in as [`USER`] with the password in `password_file`.
 fn mikrotik(name: &str, url: &str, password_file: &str, interval_secs: u32) -> RouterConfig {
@@ -200,4 +205,63 @@ async fn t8_2_mikrotik_a_refused_sign_in_backs_off() {
         15,
         false
     ));
+}
+
+/// REQ: T8.2, FLT-006 (ADR-207, ADR-224) — a MikroTik router keeps its own `interval_secs` while
+/// the rounds come faster (another router failing: every 15 s; another router's shorter interval),
+/// is never read later than that interval allows, and is read at least every 600 s while the
+/// routers feed identification, as a FRITZ!Box is. A round reads UniFi and OPNsense first, then the
+/// FRITZ!Boxes and MikroTik routers, the failing ones first.
+#[test]
+fn t8_2_mikrotik_keeps_its_interval_while_another_router_fails() {
+    // The seconds within an hour at which `r` is read, with a round every `pace` seconds.
+    let reads = |r: &RouterConfig, pace: u32, identifies: bool| -> Vec<u64> {
+        let mut last = None;
+        let mut at = Vec::new();
+        for now in (0..=3_600_u64).step_by(usize::try_from(pace).unwrap()) {
+            if read_in_round(r, false, Backoff::default(), last, now, pace, identifies) {
+                last = Some(now);
+                at.push(now);
+            }
+        }
+        at
+    };
+    let mut mt = mikrotik("mt", "https://192.168.88.1", "/p", 300);
+    assert_eq!(gaps(&reads(&mt, 15, false)), vec![300; 12]);
+    assert_eq!(gaps(&reads(&mt, 30, false)), vec![300; 12]);
+    assert!(gaps(&reads(&mt, 200, false)).iter().all(|g| *g <= 300));
+    // A UniFi console that keeps failing makes the rounds come every 15 s, not this router.
+    let udm = router_of("unifi", "udm", "https://192.168.1.1");
+    let both = simulate(&[udm, mt.clone()], false, 3_600, &|name, _| {
+        if name == "udm" {
+            Read::FailsBefore
+        } else {
+            Read::Ok
+        }
+    });
+    assert_eq!(gaps(&both["mt"]), vec![300; 12], "{both:?}");
+    assert_eq!(both["udm"].len(), 241);
+    // Feeding identification: at least every 600 s, whatever its interval says.
+    mt.interval_secs = 3_600;
+    assert_eq!(gaps(&reads(&mt, 15, true)), vec![600; 6]);
+    assert_eq!(gaps(&reads(&mt, 15, false)), vec![3_600]);
+    // The order of a round.
+    let names =
+        |order: Vec<&RouterConfig>| order.iter().map(|r| r.name.to_string()).collect::<Vec<_>>();
+    let file = vec![
+        mikrotik("a", "https://192.168.88.1", "/p", 300),
+        router_of("unifi", "udm", "https://192.168.1.1"),
+        fritz("b", 300),
+        mikrotik("c", "https://192.168.89.1", "/p", 300),
+        router_of("opnsense", "opn", "https://opnsense.lan"),
+    ];
+    assert_eq!(
+        names(round_order(&file, &HashMap::new())),
+        ["udm", "opn", "a", "b", "c"]
+    );
+    let failing = HashMap::from([("c".to_owned(), true), ("a".to_owned(), false)]);
+    assert_eq!(
+        names(round_order(&file, &failing)),
+        ["udm", "opn", "c", "a", "b"]
+    );
 }
