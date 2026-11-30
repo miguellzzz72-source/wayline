@@ -743,6 +743,12 @@ fn tld(proof_ttl: u32) -> Tld {
         (n("v.t."), RData::NS(NS(n("ns.v.t.")))),
         (n("x.l.v.t."), RData::A(A::new(192, 0, 2, 40))),
         (n("back.v.t."), RData::CNAME(CNAME(n("www.s.t.")))),
+        // Three CNAMEs inside `v.t.` to an address: four unsigned owners one label below the apex
+        // (`cname-three-in-unsigned`).
+        (n("chain.v.t."), RData::CNAME(CNAME(n("hop1.v.t.")))),
+        (n("hop1.v.t."), RData::CNAME(CNAME(n("hop2.v.t.")))),
+        (n("hop2.v.t."), RData::CNAME(CNAME(n("edge.v.t.")))),
+        (n("edge.v.t."), RData::A(A::new(192, 0, 2, 42))),
         (n("www.u.t."), RData::A(A::new(192, 0, 2, 50))),
         (n("mtalk.u.t."), RData::CNAME(CNAME(n("x.l.v.t.")))),
     ] {
@@ -3964,10 +3970,13 @@ static DENIAL_SHAPES: [Shape; 6] = [
 /// CNAME chains, with the root's and `t.`'s keys cached (ADR-188): a signed chain to an address;
 /// the link-by-link cases, a signed chain to a NODATA (one link and two) and to an NXDOMAIN, a
 /// signed CNAME into a zone the library misjudges (`stale.s.t.`) and into an unsigned child of an
-/// NSEC zone (`dns.s.t.`, issue #115); a signed CNAME into an unsigned zone; and the chain-order
-/// cases, inside the unsigned `u.` and across the two unsigned zones `u.t.` and `v.t.`.
+/// NSEC zone (`dns.s.t.`, issue #115); a signed CNAME into an unsigned zone; the chain-order
+/// cases, inside the unsigned `u.` and across the two unsigned zones `u.t.` and `v.t.`; and three
+/// CNAMEs inside the unsigned `v.t.` to an address, four owners one label below its apex (the shape
+/// of issue #112's names: each owner costs the validation library an NS question at it, one at the
+/// apex, and the apex's DS).
 #[rustfmt::skip]
-static CNAME_SHAPES: [Shape; 9] = [
+static CNAME_SHAPES: [Shape; 10] = [
     //    label                    asked first  question                   verdict            questions
     shape("cname-secure",          TLD_KEYS,    ("alias.s.t", rtype::A),    Verdict::Secure,   5),
     shape("cname-nodata-links",    TLD_KEYS,    ("alias.s.t", rtype::AAAA), Verdict::Secure,   14),
@@ -3978,6 +3987,7 @@ static CNAME_SHAPES: [Shape; 9] = [
     shape("cname-into-unsigned",   TLD_KEYS,    ("out.s.t", rtype::A),      Verdict::Insecure, 10),
     shape("cname-order-u",         TLD_KEYS,    ("www.u", rtype::A),        Verdict::Insecure, 9),
     shape("cname-order-u.t",       TLD_KEYS,    ("mtalk.u.t", rtype::A),    Verdict::Insecure, 16),
+    shape("cname-three-in-unsigned", TLD_KEYS,  ("chain.v.t", rtype::A),    Verdict::Insecure, 15),
 ];
 
 /// Bogus answers (issue #107 changes this path): a forged signature in the root, on a cold
