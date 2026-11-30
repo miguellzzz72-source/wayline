@@ -488,3 +488,77 @@ fn clu_009_joins_accepted_at_the_same_time_all_stay_in_the_registry() {
         joined.len()
     );
 }
+
+/// REQ: CLU-001, CLU-009 (ADR-155) — removals made at the same time all stay on the list of
+/// removed nodes: 16 nodes removed at once are all on it and none is in the registry. Then 16
+/// more are removed while 16 others join, all at once: all 32 are on the list, none of them is
+/// in the registry, and the 16 that joined are.
+#[test]
+fn clu_009_removals_made_at_the_same_time_all_stay_on_the_list_of_removed_nodes() {
+    enum Work<'a> {
+        Remove(&'a str),
+        Join(&'a JoinRequest),
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let id = Identity::init(
+        dir.path(),
+        "home",
+        vec!["https://127.0.0.1:8443".into()],
+        "k8s",
+    )
+    .unwrap();
+    let c = Cluster::new(id, "0.1.0");
+    let members: Vec<String> = (0..32)
+        .map(|_| {
+            c.identity
+                .accept_join(&join_request(SECRET), Some(SECRET))
+                .unwrap()
+                .node_id
+        })
+        .collect();
+    let remove = |node: &str| {
+        c.remove_member(node, false, false, "test")
+            .map(|r| r.removed)
+    };
+    let check = |gone: &[String], joined: &[String]| {
+        let removed = c.identity.removed();
+        let registry: Vec<String> = c
+            .identity
+            .registry()
+            .into_iter()
+            .map(|n| n.node_id)
+            .collect();
+        let off_list = gone.iter().filter(|n| !removed.contains(n)).count();
+        let listed = gone.iter().filter(|n| registry.contains(n)).count();
+        let lost = joined.iter().filter(|n| !registry.contains(n)).count();
+        assert!(
+            off_list == 0 && listed == 0 && lost == 0,
+            "{off_list} of the {} nodes removed at the same time are missing from the list of \
+             removed nodes; {listed} are still in the registry; {lost} of the {} joins are missing",
+            gone.len(),
+            joined.len()
+        );
+    };
+
+    let first = all_at_once(&members[..16], |n| remove(n));
+    assert!(first.iter().all(|r| matches!(r, Ok(true))), "{first:?}");
+    check(&members[..16], &[]);
+
+    let reqs: Vec<JoinRequest> = (0..16).map(|_| join_request(SECRET)).collect();
+    let work: Vec<Work<'_>> = members[16..]
+        .iter()
+        .map(|n| Work::Remove(n))
+        .chain(reqs.iter().map(Work::Join))
+        .collect();
+    let joined: Vec<String> = all_at_once(&work, |w| match w {
+        Work::Remove(n) => {
+            assert_eq!(remove(n), Ok(true));
+            None
+        }
+        Work::Join(r) => Some(c.identity.accept_join(r, Some(SECRET)).unwrap().node_id),
+    })
+    .into_iter()
+    .flatten()
+    .collect();
+    check(&members, &joined);
+}

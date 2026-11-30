@@ -255,12 +255,27 @@ pub(crate) fn key_files_lock(dir: &Path) -> Arc<Mutex<()>> {
 /// a change holds it from its read to its write ([`Identity::update_registry`]). Per directory and
 /// not in [`Identity`], for the reason [`key_files_lock`] gives.
 fn registry_lock(dir: &Path) -> Arc<Mutex<()>> {
+    file_lock(dir, "nodes.json")
+}
+
+/// REQ: CLU-001, CLU-009 (ADR-155) — the lock for the list of removed nodes (`removed.json`) of the
+/// cluster directory `dir`, for the same reason as [`registry_lock`]: removals made at the same
+/// time each read the list, add their node and write it back. Every write holds it, and
+/// [`Identity::add_removed`] holds it from its read to its write.
+fn removed_lock(dir: &Path) -> Arc<Mutex<()>> {
+    file_lock(dir, "removed.json")
+}
+
+/// The lock for the file `file` of the cluster directory `dir`. No code takes one file's lock
+/// while it holds another's (each is held only around that file's own read and write), so they
+/// need no order.
+fn file_lock(dir: &Path, file: &str) -> Arc<Mutex<()>> {
     static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
     let mut locks = LOCKS
         .get_or_init(Mutex::default)
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
-    Arc::clone(locks.entry(dir.to_owned()).or_default())
+    Arc::clone(locks.entry(dir.join(file)).or_default())
 }
 
 #[cfg(test)]
@@ -409,13 +424,19 @@ impl Identity {
 
     /// Replaces the list of removed nodes (what the primary's manifest carries).
     pub fn save_removed(&self, ids: &[String]) -> Result<(), String> {
-        let b = serde_json::to_vec_pretty(ids).map_err(|e| e.to_string())?;
-        write(&self.dir.join("removed.json"), &b, false).map_err(|e| e.to_string())
+        let lock = removed_lock(&self.dir);
+        let _held = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        self.write_removed(ids)
     }
 
     /// Adds `node_id` to the removed nodes (the oldest entries go once there are
     /// [`MAX_REMOVED`]).
+    ///
+    /// REQ: CLU-001, CLU-009 (ADR-155) — in one step, from its read of the list to its write (one
+    /// lock per cluster directory), so removals made at the same time all stay on the list.
     pub fn add_removed(&self, node_id: &str) -> Result<(), String> {
+        let lock = removed_lock(&self.dir);
+        let _held = lock.lock().unwrap_or_else(PoisonError::into_inner);
         let mut ids = self.removed();
         if ids.iter().any(|n| n == node_id) {
             return Ok(());
@@ -424,7 +445,13 @@ impl Identity {
         if ids.len() > MAX_REMOVED {
             ids.drain(..ids.len() - MAX_REMOVED);
         }
-        self.save_removed(&ids)
+        self.write_removed(&ids)
+    }
+
+    /// Writes `removed.json`; the caller holds [`removed_lock`].
+    fn write_removed(&self, ids: &[String]) -> Result<(), String> {
+        let b = serde_json::to_vec_pretty(ids).map_err(|e| e.to_string())?;
+        write(&self.dir.join("removed.json"), &b, false).map_err(|e| e.to_string())
     }
 
     /// Stores the CA key received from the primary (eligible nodes, ADR-051), after checking it
