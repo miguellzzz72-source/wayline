@@ -12,7 +12,9 @@ use std::time::Duration;
 use quinn::crypto::rustls::QuicServerConfig;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use wayline_proto::{NameBuf, ResponseBuilder, parse_query, rcode, rtype, summarize};
-use wayline_upstream::{Endpoint, ExchangeError, Question, TlsOptions, Upstream, UpstreamOptions};
+use wayline_upstream::{
+    Close, Endpoint, ExchangeError, Question, TlsOptions, Upstream, UpstreamOptions,
+};
 use tokio::sync::Notify;
 
 struct Cert {
@@ -190,6 +192,12 @@ async fn wait_until(limit: Duration, mut f: impl FnMut() -> bool) -> bool {
     true
 }
 
+/// How many of `up`'s connections ended for `why`.
+fn closed(up: &Upstream, why: Close) -> u64 {
+    let i = Close::ALL.iter().position(|c| *c == why).unwrap();
+    up.connections().snapshot().closed[i]
+}
+
 /// REQ: UPS-002 — `quic://` upstreams answer over one connection (ID 0 on every query),
 /// verify the certificate, and reconnect when the server goes away.
 #[tokio::test]
@@ -360,4 +368,44 @@ async fn ups_002_doq_a_dropped_upstream_leaves_no_connection_or_handshake() {
         !wait_until(Duration::from_secs(1), completed).await,
         "no handshake completed after the upstream was dropped"
     );
+}
+
+/// REQ: UPS-008 (ADR-213) — DoQ connections are counted like DoT's: opens, failed opens,
+/// connect time, retries, closes by reason, and the open connection.
+#[tokio::test]
+async fn ups_008_doq_connections_are_counted() {
+    let c = cert();
+    let srv = doq_server(&c, Behave::CloseOnStream(2), None);
+    let up = upstream(&c, srv.addr);
+    assert!(ask(&up).await.is_ok());
+    assert!(ask(&up).await.is_ok(), "answered on a new connection");
+    assert!(
+        wait_until(Duration::from_secs(5), || closed(&up, Close::Server) == 1).await,
+        "the connection the server closed is counted"
+    );
+    let s = up.connections().snapshot();
+    assert_eq!((s.opened, s.open_failed, s.retried, s.live), (2, 0, 1, 1));
+    assert!(s.connect_us > 0);
+
+    // A handshake that fails is a failed open.
+    let ep = Endpoint::parse(&format!("quic://{}", srv.addr)).unwrap();
+    let wrong = Upstream::build(2, "doq", ep, &opts("other.test"), &trusted(&c)).unwrap();
+    assert!(ask(&wrong).await.is_err());
+    let s = wrong.connections().snapshot();
+    assert_eq!((s.opened, s.open_failed, s.live), (0, 1, 0));
+
+    // A connection unused for the idle timeout is closed as idle.
+    let srv = doq_server(&c, Behave::Answer, None);
+    let ep = Endpoint::parse(&format!("quic://{}", srv.addr)).unwrap();
+    let quick = UpstreamOptions {
+        idle_timeout: Duration::from_millis(300),
+        ..opts("dns.test")
+    };
+    let up = Upstream::build(3, "doq", ep, &quick, &trusted(&c)).unwrap();
+    assert!(ask(&up).await.is_ok());
+    assert!(
+        wait_until(Duration::from_secs(5), || closed(&up, Close::Idle) == 1).await,
+        "closed as idle"
+    );
+    assert_eq!(up.connections().snapshot().live, 0);
 }
