@@ -1495,6 +1495,31 @@ window = [{ days = ["weekdays"], start = "08:00", end = "15:00" }]
 - The Groups page shows each group's schedules and which are **on now**; the query log shows blocks as **schedule**.
 - **In the UI:** **Groups → Schedules** adds, changes, or removes schedules (windows one per line, like `weekdays 21:00-07:00`), and a group's editor picks the schedules it follows. Through the API: `PUT`/`DELETE /api/v1/schedules/{name}` with the same fields as `[[schedule]]` (agents need `config:write:groups`, and AI agents can plan one with the MCP tool `plan_set_schedule`).
 
+### Supported routers
+Wayline reads your router's client list so devices show up by name. For a device named by its MAC address, the list also lets the device keep its name, groups and rules when the router gives it another address. Three router types are supported:
+
+| | UniFi | OPNsense | FRITZ!Box |
+|---|---|---|---|
+| `type` | `unifi` | `opnsense` | `fritzbox` |
+| What it reads | the connected clients, plus the offline ones seen within `offline_days` (30 by default; 0 for none; at most 365) | the DHCP leases (Dnsmasq, Kea or ISC) | the active IPv4 hosts in your `client_subnets`: signed in, the whole host list at once (at most 1,024 hosts); without a sign-in, one TR-064 request per host the box lists, active or not (a box that lists more than 1,024 isn't read) |
+| Names | your UniFi alias, else the host name | the lease's host name (else its description) | the host name the box reports |
+| MAC addresses identify devices (`[clients] router_macs`, on by default) | yes, for the connected clients at their current address (an offline one only names its address) | yes | yes |
+| Sign-in | an API key (Network 9+), or a local read-only user | an API key and secret | optional: a user of the box (`username` and `password_file`) reads the whole host list at once; without one, the box must allow the host reads without credentials (turn on LAN access for applications (TR-064) on the box) |
+| Set up in | the web UI (**Clients → Discovered → Routers**) or the configuration file | the web UI or the configuration file | the web UI when it is signed in (a user and its password); a box without a sign-in is set up in the configuration file only |
+| Address | `https://` (plain `http://` works from the configuration file, with a warning); a self-signed console needs `tls_ca` and `tls_server_name` | `https://` (plain `http://` works from the configuration file, with a warning); a self-signed certificate needs `tls_ca` | `http://` or `https://` in the configuration file, scheme, host and port only (the example below uses port 49000); the web UI takes `https://` for a sign-in |
+| Several of them | one entry per console and site (`site`) | one entry per firewall | one entry per box, each with its own `client_subnets` |
+| In a cluster | one node reading it is enough; keep its key on the primary (and, for a failover, on the node that would take over) | the same | every node that serves DNS reads it itself, as there is no key to place; resolver pods don't, and get what it says from the primary |
+
+- Read every `interval_secs` (300 by default), and at least every 10 minutes while a device is named by its MAC. A router that doesn't answer keeps its last list and is asked again after 15 seconds (a FRITZ!Box that fails inside its host list, or after the password was sent, waits 15, 30, 60 and 120 seconds, then every 240). After 15 minutes without an answer, its list still names devices but no longer recognizes them by MAC.
+- A router's list recognizes devices at IPv4 addresses only for now (a device's IPv6 queries are recognized by MAC only through the kernel's NDP table). A router gives an address and a MAC: a host name never recognizes a device.
+- Names you give devices win, then the router's, then mDNS.
+- The configuration check warns about every router read over plain `http://`, whatever its type: keep the route to such a router private (your LAN or a VPN).
+- In a Mesh, point a FRITZ!Box entry at the Mesh Master.
+- Before going back to an earlier version, remove the FRITZ!Box entry: an older node doesn't start with it in its own file, and an older replica takes no further shared change until it is upgraded.
+- Not on the list? [Open an issue](https://github.com/miguellzzz72-source/wayline/issues) naming the router you use. A router type only reads the router's client list, so each one is small.
+
+The next section, [Names from your router](#names-from-your-router-unifi-opnsense-fritzbox), covers each type in full.
+
 ### Names from your router (UniFi, OPNsense, FRITZ!Box)
 Wayline doesn't hand out addresses: your router's DHCP does that, and Wayline can read its client list, so devices show up by name.
 
