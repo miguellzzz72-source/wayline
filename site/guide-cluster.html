@@ -89,7 +89,7 @@
         <li>The node continues from the last version it applied, and every node follows it.</li>
         <li>If the old primary comes back, it steps down by itself. Anything it changed in the meantime is listed under <b>Conflicts</b> (Cluster → Health), so you can make those changes again.</li>
       </ol>
-      <p class="muted">Promotion is refused while the primary is up, so a mistake can't split the cluster.</p>
+      <p class="muted">Promotion is refused while the primary is up, so a mistake can't split the cluster. To move the role back later, stop the current primary, wait until the Cluster page shows it as down (it has to be silent for about 15 seconds), then promote the node you want.</p>
     </div>
     <div class="panel" id="automatic"><h3>Automatic failover</h3>
       <p>Two nodes can't tell "the other node is down" from "the link between us is down", so automatic failover needs a third vote: a witness, or a third eligible node.</p>
@@ -145,6 +145,7 @@ wayline cluster set-failover auto</code></pre>
     <tbody>
       <tr><td>A node is <b>behind</b> on configuration</td><td>Look at Cluster → Health for its sync error. A node older than the primary keeps serving its last version once the primary uses settings it doesn't know: upgrade it.</td></tr>
       <tr><td>The <b>node_settings</b> check fails</td><td>That node's own file still sets shared sections (upstreams, lists, groups…). The primary's are used; remove them from the node's file.</td></tr>
+      <tr><td>Edits to the primary's config file don't apply after a failover, and its log says it <b>carries on from the cluster version</b></td><td>It was a replica, so it carries on from the version it applied then, and its file's shared sections aren't used. Make the change in the UI or the API, which apply on top; the entries that version has are read-only there for now. DNS isn't affected.</td></tr>
       <tr><td>The second node can't join</td><td>Make sure it can reach the first node's cluster port (8443 by default) at one of the <code>--advertise</code> URLs, and that the token hasn't expired (<code>wayline cluster token list</code>).</td></tr>
       <tr><td>Changes are refused with <b>503</b></td><td>There's no primary right now: promote one, or wait for automatic failover. DNS isn't affected.</td></tr>
       <tr><td>A node can't connect after a CA rotation</td><td>It was away for the whole rotation: join it again with a new token.</td></tr>
