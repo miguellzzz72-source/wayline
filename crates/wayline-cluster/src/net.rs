@@ -1453,6 +1453,9 @@ impl Cluster {
         if up && !force {
             return Err(RemoveError::Up);
         }
+        // The answer (voters after, automatic failover after) comes from the registry as read
+        // above. It is informational: with another removal at the same moment, it doesn't count
+        // that one. The writes below each change the files as they are when they run.
         let voters_after = nodes
             .iter()
             .filter(|n| n.node_id != node && n.voter())

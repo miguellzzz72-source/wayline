@@ -2653,8 +2653,9 @@ wayline cluster status
 - **Joins:** the first node accepts at most 30 joins a minute; a node past that is told to try
   again in a minute (`429`). A join's secret is checked before the join counts toward them: a
   join whose secret is neither a join token still valid nor the Helm chart's bootstrap secret is
-  refused (`403`) and doesn't count toward the 30. A join with a valid secret counts, also when
-  it's then refused (for example a token that can't bring what the node asks to be).
+  refused (`403`) and doesn't count toward the 30. A join with a valid secret takes one of the
+  30 places when one is free, also when it's then refused (for example a token that can't bring
+  what the node asks to be).
 - **State** lives in `<data_dir>/cluster/` (keys are readable only by their owner). Removing
   that directory takes a node out of the cluster.
 - **The Cluster page** (and `GET /api/v1/cluster`) answers "is the cluster healthy and
