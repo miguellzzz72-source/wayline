@@ -39,26 +39,50 @@ cmp -s "$f" deploy/compose/wayline.toml || fail "Enter at the first question did
 # lists, listen [+ address], resolved, admin [+ user, password, again], days, detail, confirm.
 f=$(run guided-defaults '2\n\n\n\n\n\n\n\n\n\ny\n')
 grep -q 'url = "tls://1.1.1.1:853"' "$f" && grep -q 'name = "hagezi-pro"' "$f" || { cat "$f"; fail "guided defaults"; }
-for up in 1 2 3 4 5 6 7 8; do
+for up in 1 2 3 4 5 6 7; do
   run "up-$up" "2\n1\n$up\n\n\n\n\n\n\ny\n" >/dev/null
 done
-# The mainland-China pair: one AliDNS server, pinned with its TLS name; one DNSPod server, its
+# The mainland-China pair (9): one AliDNS server, pinned with its TLS name; one DNSPod server, its
 # DoT name (dot.pub) looked up through its own plain resolver; the group races the two.
-f=$(run up-alibaba-tencent '2\n1\n7\n\n\n\n\n\n\ny\n')
+f=$(run up-alibaba-tencent '2\n1\n9\n\n\n\n\n\n\ny\n')
 grep -q 'name = "alibaba"' "$f" && grep -q 'url = "tls://223.5.5.5:853"' "$f" \
   && grep -q 'tls_server_name = "dns.alidns.com"' "$f" || { cat "$f"; fail "Alibaba upstream"; }
 grep -q 'name = "tencent"' "$f" && grep -q 'url = "tls://dot.pub:853"' "$f" \
   && grep -q 'bootstrap = \["119.29.29.29"\]' "$f" || { cat "$f"; fail "Tencent upstream"; }
 grep -q 'strategy = "fastest"' "$f" || { cat "$f"; fail "Alibaba and Tencent together"; }
 [ "$(grep -c '^\[\[upstream\]\]' "$f")" = 2 ] || { cat "$f"; fail "Alibaba and Tencent together: not one each"; }
-f=$(run custom-tls '2\n2\n9\ntls://192.0.2.53\ndns.example.net\n0\n2\n192.0.2.10\nn\n1\n30\n2\ny\n')
+f=$(run custom-tls '2\n2\n8\ntls://192.0.2.53\ndns.example.net\n0\n2\n192.0.2.10\nn\n1\n30\n2\ny\n')
 grep -q 'tls_server_name = "dns.example.net"' "$f" || { cat "$f"; fail "custom TLS upstream"; }
 grep -q 'addr = "192.0.2.10:53"' "$f" || { cat "$f"; fail "listen address"; }
 grep -q '\[\[list\]\]' "$f" && fail "lists were written for 'none'"
 grep -q 'privacy_level = 2' "$f" && grep -q 'retention_days = 30' "$f" || { cat "$f"; fail "query log"; }
-f=$(run custom-plain '2\n\n9\n192.168.1.1\n1 2 3 4 5 6\n\n\n\n\n\ny\n')
+f=$(run custom-plain '2\n\n8\n192.168.1.1\n1 2 3 4 5 6\n\n\n\n\n\ny\n')
 grep -q 'url = "udp://192.168.1.1"' "$f" || { cat "$f"; fail "plain custom upstream"; }
 [ "$(grep -c '^\[\[list\]\]' "$f")" = 6 ] || { cat "$f"; fail "six lists"; }
+# REQ: OPS-004 — the upstream menu keeps its numbers from one version to the next, so an answer
+# stream fed with --interactive gets the choice it was written for: 7 is plain Cloudflare and Quad9
+# and 8 your own server, as before; a choice added later takes the next number (9: AliDNS and
+# DNSPod). The menu says so in both languages.
+f=$(run menu-7 '2\n1\n7\n\n\n\n\n\n\ny\n')
+{ grep -q 'url = "udp://1.1.1.1"' "$f" && grep -q 'url = "udp://9.9.9.9"' "$f" \
+  && [ "$(grep -c '^\[\[upstream\]\]' "$f")" = 2 ]; } \
+  || { cat "$f"; fail "ops_004_upstream_menu_numbers_are_stable: 7 isn't plain Cloudflare and Quad9"; }
+f=$(run menu-8 '2\n1\n8\n192.0.2.53\n\n\n\n\n\n\ny\n')
+{ grep -q 'name = "mine"' "$f" && grep -q 'url = "udp://192.0.2.53"' "$f"; } \
+  || { cat "$f"; fail "ops_004_upstream_menu_numbers_are_stable: 8 isn't your own server"; }
+f=$(run menu-9 '2\n1\n9\n\n\n\n\n\n\ny\n')
+{ grep -q 'url = "tls://223.5.5.5:853"' "$f" && grep -q 'url = "tls://dot.pub:853"' "$f" \
+  && [ "$(grep -c '^\[\[upstream\]\]' "$f")" = 2 ]; } \
+  || { cat "$f"; fail "ops_004_upstream_menu_numbers_are_stable: 9 isn't AliDNS and DNSPod"; }
+for line in '   7) Cloudflare and Quad9, plain DNS' '   8) Your own server' '   9) Alibaba and Tencent'; do
+  grep -qF -- "$line" "$E/menu-9.out" || { cat "$E/menu-9.out"; fail "ops_004_upstream_menu_numbers_are_stable: the menu has no '$line'"; }
+done
+printf '2\n1\n9\n\n\n\n\n\n\nn\n' | sh deploy/systemd/install.sh --lang zh-Hans --interactive --config-only "$E/menu-zh.toml" > "$E/menu-zh.out" 2>&1 \
+  || { cat "$E/menu-zh.out"; fail "ops_004_upstream_menu_numbers_are_stable: zh-Hans: install.sh exited non-zero"; }
+for line in '   7) Cloudflare 和 Quad9，明文 DNS' '   8) 你自己的服务器' '   9) 阿里和腾讯'; do
+  grep -qF -- "$line" "$E/menu-zh.out" || { cat "$E/menu-zh.out"; fail "ops_004_upstream_menu_numbers_are_stable: the zh-Hans menu has no '$line'"; }
+done
+echo "ok ops_004_upstream_menu_numbers_are_stable"
 f=$(run ipv6-listen '2\n\n\n\n2\n2001:db8::53\n\n\n\n3\ny\n')
 grep -q 'addr = "\[2001:db8::53\]:53"' "$f" || { cat "$f"; fail "IPv6 listen address"; }
 # An admin made now: the config is the same; the summary names the user.
@@ -75,7 +99,7 @@ grep -q 'name = "hagezi-pro"' "$f" || { cat "$f"; fail "retries"; }
 # at the first question quietly meant "the recommended settings".
 # A run's answers, in order after the first (walk) one: builds, upstream [+ address], lists, listen,
 # resolved, admin, days, detail, confirm. Each padded answer is a number that is NOT the default
-# (02, 09, 030, 03; the default of the zero cases is 0 itself), and the run must not have asked
+# (02, 08, 030, 03; the default of the zero cases is 0 itself), and the run must not have asked
 # again: a reply that was refused and then fell back to the default would otherwise pass for
 # "read as the number".
 first_time() { # run-name: no question was asked a second time
@@ -85,8 +109,8 @@ f=$(run padded-walk '02\n02\n\n\n\n\n\n\n\ny\n')                 # the walk-thro
 grep -q 'written by install.sh (guided setup)' "$f" || { cat "$f"; fail "ops_004_zero_padded_answers: 02 at the first question didn't start the walk-through"; }
 grep -q 'Builds:      edge' "$E/padded-walk.out" || { cat "$E/padded-walk.out"; fail "ops_004_zero_padded_answers: 02 at the builds question isn't edge"; }
 first_time padded-walk
-f=$(run padded-upstream '2\n\n09\n192.168.1.1\n\n\n\n\n\n\ny\n')   # your own upstream (9, with a leading zero)
-grep -q 'url = "udp://192.168.1.1"' "$f" && grep -q 'name = "mine"' "$f" || { cat "$f"; fail "ops_004_zero_padded_answers: 09 isn't your own upstream"; }
+f=$(run padded-upstream '2\n\n08\n192.168.1.1\n\n\n\n\n\n\ny\n')   # your own upstream
+grep -q 'url = "udp://192.168.1.1"' "$f" && grep -q 'name = "mine"' "$f" || { cat "$f"; fail "ops_004_zero_padded_answers: 08 isn't your own upstream"; }
 first_time padded-upstream
 f=$(run padded-days '2\n\n\n\n\n\n\n030\n\ny\n')                  # 30 days (the default is 7)
 grep -qx 'retention_days = 30' "$f" || { cat "$f"; fail "ops_004_zero_padded_answers: 030 days isn't 30"; }
