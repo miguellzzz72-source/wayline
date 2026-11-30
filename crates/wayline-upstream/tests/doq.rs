@@ -6,8 +6,8 @@
 
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::time::{Duration, Instant};
 
 use quinn::crypto::rustls::QuicServerConfig;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
@@ -49,11 +49,21 @@ enum Behave {
     /// Closes the connection when it accepts the n-th stream of that connection (1-based);
     /// answers the streams before it.
     CloseOnStream(u32),
+    /// As `CloseOnStream`, on the first connection only; later ones answer every query.
+    CloseFirstOnStream(u32),
+    /// Closes the connection with `DOQ_EXCESSIVE_LOAD` (4, RFC 9250 §4.3) when it accepts the
+    /// n-th stream of that connection; answers the streams before it.
+    ExcessiveLoadOnStream(u32),
     /// Reads the n-th stream's query and resets the stream with `DOQ_UNSPECIFIED_ERROR` (5),
     /// RFC 9250 §4.3; answers the others.
     ResetStream(u32),
+    /// Stops (`STOP_SENDING`) and resets every stream with error 5 as it arrives; its stream
+    /// window is 8 bytes, so the client is still writing the query when the stop comes.
+    StopEveryStream,
     /// Refuses every connection attempt.
     Refuse,
+    /// Refuses the held first connection attempt once released; accepts later ones.
+    RefuseHeld,
 }
 
 /// What the test server saw.
@@ -88,7 +98,13 @@ fn doq_server(c: &Cert, behave: Behave, hold: Option<Arc<Notify>>) -> Server {
     .with_single_cert(vec![c.der.clone()], c.key.clone_key())
     .unwrap();
     tls.alpn_protocols = vec![b"doq".to_vec()];
-    let cfg = quinn::ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tls).unwrap()));
+    let mut cfg =
+        quinn::ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tls).unwrap()));
+    if behave == Behave::StopEveryStream {
+        let mut transport = quinn::TransportConfig::default();
+        transport.stream_receive_window(quinn::VarInt::from_u32(8));
+        cfg.transport_config(Arc::new(transport));
+    }
     let ep = quinn::Endpoint::server(cfg, "127.0.0.1:0".parse().unwrap()).unwrap();
     let addr = ep.local_addr().unwrap();
     let conns: Conns = Arc::default();
@@ -105,19 +121,35 @@ fn doq_server(c: &Cert, behave: Behave, hold: Option<Arc<Notify>>) -> Server {
             let gate = hold.take();
             let (kept, counts) = (Arc::clone(&kept), Arc::clone(&counts));
             tokio::spawn(async move {
+                let gated = gate.is_some();
                 if let Some(gate) = gate {
                     gate.notified().await;
                 }
+                if gated && behave == Behave::RefuseHeld {
+                    incoming.refuse();
+                    return;
+                }
                 let Ok(conn) = incoming.await else { return };
-                counts.conns.fetch_add(1, Ordering::SeqCst);
+                let no = counts.conns.fetch_add(1, Ordering::SeqCst) + 1;
                 kept.lock().unwrap().push(conn.clone());
                 let mut nth = 0;
                 while let Ok((mut send, mut recv)) = conn.accept_bi().await {
                     nth += 1;
                     counts.streams.fetch_add(1, Ordering::SeqCst);
-                    if behave == Behave::CloseOnStream(nth) {
-                        conn.close(quinn::VarInt::from_u32(0), b"going away");
+                    let close = match behave {
+                        Behave::CloseOnStream(n) => (n == nth).then_some(0),
+                        Behave::CloseFirstOnStream(n) => (n == nth && no == 1).then_some(0),
+                        Behave::ExcessiveLoadOnStream(n) => (n == nth).then_some(4),
+                        _ => None,
+                    };
+                    if let Some(code) = close {
+                        conn.close(quinn::VarInt::from_u32(code), b"going away");
                         return;
+                    }
+                    if behave == Behave::StopEveryStream {
+                        let _ = recv.stop(quinn::VarInt::from_u32(5));
+                        let _ = send.reset(quinn::VarInt::from_u32(5));
+                        continue;
                     }
                     let counts = Arc::clone(&counts);
                     tokio::spawn(async move {
@@ -174,6 +206,52 @@ fn trusted(c: &Cert) -> TlsOptions {
 fn upstream(c: &Cert, addr: SocketAddr) -> Upstream {
     let ep = Endpoint::parse(&format!("quic://{addr}")).unwrap();
     Upstream::build(1, "doq", ep, &opts("dns.test"), &trusted(c)).unwrap()
+}
+
+/// As [`upstream`], with this idle timeout.
+fn upstream_idle(c: &Cert, addr: SocketAddr, idle: Duration) -> Upstream {
+    let ep = Endpoint::parse(&format!("quic://{addr}")).unwrap();
+    let o = UpstreamOptions {
+        idle_timeout: idle,
+        ..opts("dns.test")
+    };
+    Upstream::build(1, "doq", ep, &o, &trusted(c)).unwrap()
+}
+
+/// A UDP relay to `to` on loopback that drops every datagram, both ways, while `down` is set.
+async fn udp_relay(to: SocketAddr, down: Arc<AtomicBool>) -> SocketAddr {
+    let front = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let back = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    back.connect(to).await.unwrap();
+    let addr = front.local_addr().unwrap();
+    let client = Arc::new(std::sync::Mutex::new(None::<SocketAddr>));
+    let (f, b, cl, d) = (
+        Arc::clone(&front),
+        Arc::clone(&back),
+        Arc::clone(&client),
+        Arc::clone(&down),
+    );
+    tokio::spawn(async move {
+        let mut buf = vec![0u8; 65_536];
+        while let Ok((n, from)) = f.recv_from(&mut buf).await {
+            *cl.lock().unwrap() = Some(from);
+            if !d.load(Ordering::SeqCst) {
+                let _ = b.send(&buf[..n]).await;
+            }
+        }
+    });
+    tokio::spawn(async move {
+        let mut buf = vec![0u8; 65_536];
+        while let Ok(n) = back.recv(&mut buf).await {
+            let to = *client.lock().unwrap();
+            if let Some(to) = to
+                && !down.load(Ordering::SeqCst)
+            {
+                let _ = front.send_to(&buf[..n], to).await;
+            }
+        }
+    });
+    addr
 }
 
 async fn ask(up: &Upstream) -> Result<Vec<u8>, ExchangeError> {
@@ -408,4 +486,150 @@ async fn ups_008_doq_connections_are_counted() {
         "closed as idle"
     );
     assert_eq!(up.connections().snapshot().live, 0);
+}
+
+/// REQ: UPS-002 (ADR-213) — a handshake that completed after every query waiting for it had
+/// run out of time, and whose connection has idled out since, is not handed to the next query:
+/// that query opens a new connection and is answered.
+#[tokio::test]
+async fn ups_002_doq_an_expired_unclaimed_handshake_does_not_fail_the_next_query() {
+    let c = cert();
+    let hold = Arc::new(Notify::new());
+    let srv = doq_server(&c, Behave::Answer, Some(Arc::clone(&hold)));
+    let up = upstream_idle(&c, srv.addr, Duration::from_millis(600));
+    let first = up.exchange(&question(), Duration::from_millis(100)).await;
+    assert!(matches!(first, Err(ExchangeError::Timeout)), "{first:?}");
+    hold.notify_one();
+    // Nobody waits for the handshake now: it completes, and the connection idles out unused.
+    assert!(wait_until(Duration::from_secs(5), || closed(&up, Close::Idle) == 1).await);
+    let second = ask(&up).await;
+    assert!(second.is_ok(), "{second:?}");
+    assert_eq!(
+        srv.seen.incoming.load(Ordering::SeqCst),
+        2,
+        "a new handshake for the next query"
+    );
+}
+
+/// REQ: UPS-002 (ADR-213) — a handshake that failed after every query waiting for it had run
+/// out of time is not the next query's answer: that query makes a handshake of its own.
+#[tokio::test]
+async fn ups_002_doq_a_failed_unclaimed_handshake_does_not_fail_the_next_query() {
+    let c = cert();
+    let hold = Arc::new(Notify::new());
+    let srv = doq_server(&c, Behave::RefuseHeld, Some(Arc::clone(&hold)));
+    let up = upstream(&c, srv.addr);
+    let first = up.exchange(&question(), Duration::from_millis(100)).await;
+    assert!(matches!(first, Err(ExchangeError::Timeout)), "{first:?}");
+    hold.notify_one();
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            up.connections().snapshot().open_failed == 1
+        })
+        .await,
+        "the held handshake was refused"
+    );
+    let second = ask(&up).await;
+    assert!(second.is_ok(), "{second:?}");
+    assert_eq!(srv.seen.incoming.load(Ordering::SeqCst), 2);
+}
+
+/// REQ: UPS-002 (ADR-213) — an open connection from a handshake nobody waited for is used like
+/// a kept one: if the server has closed it by the time the query arrives, the query is sent
+/// again on a new connection.
+#[tokio::test]
+async fn ups_002_doq_an_unclaimed_handshake_counts_as_a_reused_connection() {
+    let c = cert();
+    let hold = Arc::new(Notify::new());
+    let srv = doq_server(&c, Behave::CloseFirstOnStream(1), Some(Arc::clone(&hold)));
+    let up = upstream(&c, srv.addr);
+    let first = up.exchange(&question(), Duration::from_millis(100)).await;
+    assert!(matches!(first, Err(ExchangeError::Timeout)), "{first:?}");
+    hold.notify_one();
+    assert!(
+        wait_until(Duration::from_secs(5), || up
+            .connections()
+            .snapshot()
+            .opened
+            == 1)
+        .await,
+        "the held handshake completed"
+    );
+    let second = ask(&up).await;
+    assert!(second.is_ok(), "{second:?}");
+    assert_eq!(srv.seen.incoming.load(Ordering::SeqCst), 2);
+    assert_eq!(up.connections().snapshot().retried, 1);
+}
+
+/// REQ: UPS-002 (ADR-213) — a stream the server stops (`STOP_SENDING`) is its refusal of that
+/// query, like a reset: not retried, and the connection stays in use (one connection for 30
+/// queries, not one each).
+#[tokio::test]
+async fn ups_002_doq_a_stream_the_server_stopped_is_not_retried_and_keeps_the_connection() {
+    let c = cert();
+    let srv = doq_server(&c, Behave::StopEveryStream, None);
+    let up = upstream(&c, srv.addr);
+    for _ in 0..30 {
+        let err = ask(&up).await.unwrap_err();
+        assert!(err.to_string().contains("stopped"), "{err}");
+    }
+    assert_eq!(
+        srv.seen.incoming.load(Ordering::SeqCst),
+        1,
+        "one connection"
+    );
+    assert_eq!(
+        srv.seen.streams.load(Ordering::SeqCst),
+        30,
+        "each query sent once"
+    );
+    let s = up.connections().snapshot();
+    assert_eq!((s.opened, s.retried, s.live), (1, 0, 1));
+}
+
+/// REQ: UPS-002 (ADR-213) — a connection the server closes with `DOQ_EXCESSIVE_LOAD` (RFC 9250
+/// §4.3) is not answered by sending its queries again at once on a new connection.
+#[tokio::test]
+async fn ups_002_doq_a_connection_closed_for_excessive_load_is_not_retried() {
+    let c = cert();
+    let srv = doq_server(&c, Behave::ExcessiveLoadOnStream(2), None);
+    let up = upstream(&c, srv.addr);
+    assert!(ask(&up).await.is_ok());
+    assert!(ask(&up).await.is_err(), "not sent again");
+    assert_eq!(srv.seen.incoming.load(Ordering::SeqCst), 1);
+    assert_eq!(srv.seen.streams.load(Ordering::SeqCst), 2);
+    assert_eq!(up.connections().snapshot().retried, 0);
+}
+
+/// REQ: UPS-002 (ADR-213) — a handshake begun while the path is down is given up after a short
+/// bound, not kept while QUIC backs off its retransmissions: after the outage, the first
+/// answer comes within that bound and one more attempt, not seconds later.
+#[tokio::test]
+async fn ups_002_doq_answers_soon_after_an_outage_ends() {
+    let c = cert();
+    let srv = doq_server(&c, Behave::Answer, None);
+    let down = Arc::new(AtomicBool::new(true));
+    let relay = udp_relay(srv.addr, Arc::clone(&down)).await;
+    let up = upstream(&c, relay);
+    let attempt = Duration::from_millis(400);
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(8) {
+        assert!(up.exchange(&question(), attempt).await.is_err());
+    }
+    down.store(false, Ordering::SeqCst);
+    let back = Instant::now();
+    let answered = loop {
+        if up.exchange(&question(), attempt).await.is_ok() {
+            break back.elapsed();
+        }
+        assert!(
+            back.elapsed() < Duration::from_secs(10),
+            "no answer 10 s after the outage"
+        );
+    };
+    // The bound is 3 s; a query waits at most one attempt (0.4 s) more.
+    assert!(
+        answered < Duration::from_millis(4_500),
+        "first answer {answered:?} after the outage ended"
+    );
 }
