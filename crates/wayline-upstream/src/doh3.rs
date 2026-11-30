@@ -7,8 +7,8 @@
 //!
 //! REQ: UPS-002 (ADR-213) — a request that finds the connection it reused gone (closed or reset
 //! by the server, timed out) or closing (GOAWAY) is sent once more on a new connection, within
-//! the same attempt; not on a connection it just opened, and not when the server reset the
-//! request's stream.
+//! the same attempt; not on a connection it just opened, not when the server reset or stopped
+//! the request's stream, and not when it closed the connection for excessive load.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -54,14 +54,29 @@ enum Failed {
     /// The connection is gone, or the server is closing it: worth one more try on a new
     /// connection when this one was reused.
     Connection(ExchangeError),
-    /// Anything else, a request stream the server reset included: final.
+    /// Anything else, a request stream the server reset or stopped, or a connection closed for
+    /// excessive load, included: final.
     Other(ExchangeError),
 }
 
 fn failed(e: &h3::error::StreamError) -> Failed {
+    use h3::error::{Code, ConnectionError, StreamError};
+    use h3::quic::ConnectionErrorIncoming;
     match e {
-        h3::error::StreamError::ConnectionError { .. }
-        | h3::error::StreamError::RemoteClosing { .. } => Failed::Connection(io(e)),
+        // The server closed the connection because of load (`H3_EXCESSIVE_LOAD`, RFC 9114
+        // §8.1): sending every request that was on it again at once is the opposite of what it
+        // asked for.
+        StreamError::ConnectionError {
+            0:
+                ConnectionError::Remote {
+                    0: ConnectionErrorIncoming::ApplicationClose { error_code },
+                    ..
+                },
+            ..
+        } if *error_code == Code::H3_EXCESSIVE_LOAD.value() => Failed::Other(io(e)),
+        StreamError::ConnectionError { .. } | StreamError::RemoteClosing { .. } => {
+            Failed::Connection(io(e))
+        }
         _ => Failed::Other(io(e)),
     }
 }
@@ -104,13 +119,14 @@ impl Doh3 {
         })
     }
 
-    /// The open HTTP/3 session and `true` (reused), or a new one and `false`.
-    async fn sender(&self) -> Result<(quinn::Connection, Sender, bool), ExchangeError> {
+    /// The open HTTP/3 session and `true` (reused), or a new one and `false`, with its
+    /// connection's id (for [`Self::forget`]).
+    async fn sender(&self) -> Result<(Sender, usize, bool), ExchangeError> {
         let mut slot = self.session.lock().await;
         if let Some((c, s)) = slot.as_ref()
             && c.close_reason().is_none()
         {
-            return Ok((c.clone(), s.clone(), true));
+            return Ok((s.clone(), c.stable_id(), true));
         }
         let addr: SocketAddr = (self.resolve)().await?;
         let endpoint = self.endpoints.for_addr(addr).await?;
@@ -126,32 +142,29 @@ impl Doh3 {
         tokio::spawn(async move {
             let _ = std::future::poll_fn(|cx| driver.poll_close(cx)).await;
         });
-        *slot = Some((conn.clone(), send.clone()));
-        Ok((conn, send, false))
+        let id = conn.stable_id();
+        *slot = Some((conn, send.clone()));
+        Ok((send, id, false))
     }
 
-    /// Forgets `conn`'s session if it is still the one in use, so the next query opens a new
-    /// one.
-    async fn forget(&self, conn: &quinn::Connection) {
+    /// Forgets the session on connection `id` if it is still the one in use, so the next query
+    /// opens a new one.
+    async fn forget(&self, id: usize) {
         let mut slot = self.session.lock().await;
-        if slot
-            .as_ref()
-            .is_some_and(|(c, _)| c.stable_id() == conn.stable_id())
-        {
+        if slot.as_ref().is_some_and(|(c, _)| c.stable_id() == id) {
             *slot = None;
         }
     }
 
     /// One query (ID 0) and its answer.
     pub(crate) async fn exchange(&self, query: &[u8]) -> Result<Vec<u8>, ExchangeError> {
-        let body = Bytes::copy_from_slice(query);
         let mut retried = false;
         loop {
-            let (conn, send, reused) = self.sender().await?;
-            match self.request(send, body.clone()).await {
+            let (send, id, reused) = self.sender().await?;
+            match self.request(send, query).await {
                 Ok(answer) => return Ok(answer),
                 Err(Failed::Connection(e)) => {
-                    self.forget(&conn).await;
+                    self.forget(id).await;
                     if !reused || retried {
                         return Err(e);
                     }
@@ -169,8 +182,9 @@ impl Doh3 {
         }
     }
 
-    /// One request on `send`'s connection.
-    async fn request(&self, mut send: Sender, body: Bytes) -> Result<Vec<u8>, Failed> {
+    /// One request on `send`'s connection. The body is copied here, per attempt, so a query that
+    /// isn't retried makes one copy, as before the retry existed.
+    async fn request(&self, mut send: Sender, query: &[u8]) -> Result<Vec<u8>, Failed> {
         let mut req = http::Request::post(&self.uri)
             .header(http::header::CONTENT_TYPE, DNS_MESSAGE)
             .header(http::header::ACCEPT, DNS_MESSAGE);
@@ -179,7 +193,10 @@ impl Doh3 {
         }
         let req = req.body(()).map_err(|e| Failed::Other(io(&e)))?;
         let mut stream = send.send_request(req).await.map_err(|e| failed(&e))?;
-        stream.send_data(body).await.map_err(|e| failed(&e))?;
+        stream
+            .send_data(Bytes::copy_from_slice(query))
+            .await
+            .map_err(|e| failed(&e))?;
         stream.finish().await.map_err(|e| failed(&e))?;
         let resp = stream.recv_response().await.map_err(|e| failed(&e))?;
         if resp.status() != http::StatusCode::OK {
