@@ -3,7 +3,7 @@
 // machine.
 use super::fritzbox::Failed;
 use super::*;
-use crate::routers::tests::{Read, fritz, simulate};
+use crate::routers::tests::{Read, at, fritz, parts, simulate, view_of};
 
 /// The RouterOS user and password the fake router takes.
 const USER: &str = "rest-reader";
@@ -425,5 +425,39 @@ async fn t8_2_mikrotik_reads_1024_real_shaped_leases() {
     assert_eq!(polled.now.len(), 1_024);
     for (i, d) in polled.now.iter().enumerate() {
         assert_eq!(d.2.as_deref(), Some(comment(i).as_str()));
+    }
+}
+
+/// REQ: FLT-006 (ADR-183, ADR-224) — a bound lease reported without its `active-address` or its
+/// `active-mac-address` takes the lease's configured `address` or `mac-address`: where the device
+/// was given an address, not necessarily where it is now. It names that address, but a device
+/// there isn't identified by it (`unsure`), as UniFi's last-known address; a bound lease with both
+/// stays sure.
+#[tokio::test]
+async fn flt_006_a_mikrotik_lease_without_an_active_address_is_unsure() {
+    let rows = [
+        serde_json::json!({"address": "192.168.88.10", "active-address": "192.168.88.10",
+            "mac-address": "02:aa:00:00:00:01", "active-mac-address": "02:aa:00:00:00:01",
+            "comment": "Desk", "status": "bound", "dynamic": "false", "disabled": "false"}),
+        serde_json::json!({"address": "192.168.88.11", "mac-address": "02:aa:00:00:00:02",
+            "active-mac-address": "02:aa:00:00:00:02", "comment": "Phone", "status": "bound",
+            "dynamic": "false", "disabled": "false"}),
+        serde_json::json!({"address": "192.168.88.12", "active-address": "192.168.88.12",
+            "mac-address": "02:aa:00:00:00:03", "comment": "TV", "status": "bound",
+            "dynamic": "false", "disabled": "false"}),
+    ];
+    let fake = poll_fake(PASS, 200, answer(&rows)).await;
+    let v = view_of(&parts(vec![("mt", fake.result.unwrap())]), &[]);
+    assert_eq!(
+        at(&v, [192, 168, 88, 10]),
+        (Some("Desk".into()), false, true),
+        "a bound lease with its active address and MAC"
+    );
+    for (ip, name) in [(11, "Phone"), (12, "TV")] {
+        assert_eq!(
+            at(&v, [192, 168, 88, ip]),
+            (Some(name.into()), true, false),
+            "{name} names its address, and identifies nothing there"
+        );
     }
 }
