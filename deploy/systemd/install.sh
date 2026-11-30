@@ -124,6 +124,7 @@ msg_en() {
     prompt_yes_no) printf '%s' ' (y/n)' ;;
     retry_number_zero) printf '  Please type a number from 0 to %s.' "$2" ;;
     retry_number) printf '  Please type a number from 1 to %s.' "$2" ;;
+    retry_yes_no) printf '%s' '  Please answer y or n.' ;;
 
     uninstall_resolver_intro) printf "The install turned off systemd-resolved's stub listener so Wayline could use port 53,\nand pointed this machine's own lookups at Wayline. Without Wayline, they'd go nowhere." ;;
     ask_restore_resolver) printf "Restore systemd-resolved as this machine's resolver?" ;;
@@ -309,6 +310,7 @@ msg_zh_hans() {
     prompt_yes_no) printf '%s' '（y/n）' ;;
     retry_number_zero) printf '  请输入 0 到 %s 之间的编号。' "$2" ;;
     retry_number) printf '  请输入 1 到 %s 之间的编号。' "$2" ;;
+    retry_yes_no) printf '%s' '  请输入 y（是）或 n（否）。' ;;
 
     uninstall_resolver_intro) printf '安装时关闭了 systemd-resolved 的 stub 监听器，以便 Wayline 使用 53 端口，\n并把本机自身的查询指向了 Wayline。没有 Wayline，这些查询将无处可去。' ;;
     ask_restore_resolver) printf '要把 systemd-resolved 恢复为本机的解析器吗？' ;;
@@ -598,12 +600,60 @@ fi
 # systemd-resolved's stub listener is still asked below). --interactive asks even without a
 # terminal, reading the answers from stdin (for automation and tests).
 
+# BEGIN yes-no — REQ: OPS-004. deploy/systemd/guided-e2e.sh cuts this block out and runs it with the
+# i18n block and answers of its own, so keep it self-contained (it needs msg, msgf and UI_LANG).
 # One answer: REPLY is the reply, or the default for Enter, `skip`, or the end of input.
 read_reply() { # default
   if ! IFS= read -r REPLY; then REPLY=; echo; fi
   REPLY="$(printf '%s' "$REPLY" | tr -d '\r' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
   case "$REPLY" in ''|skip|s|S) REPLY="$1" ;; esac
 }
+
+yes_no() { # key default(y/n) → 0 for yes
+  msgf "$1"; msgf prompt_yes_no; msgf ask_default_suffix "$2"
+  if [ "$UI_LANG" = zh-Hans ]; then
+    _yn_key=$1; _yn_default=$2
+    if yes_no_zh "$2" yes_no_again; then return 0; else return 1; fi
+  fi
+  read_reply "$2"
+  case "$REPLY" in y|Y|yes|Yes|YES) return 0 ;; *) return 1 ;; esac
+}
+yes_no_again() { msgf "$_yn_key"; msgf prompt_yes_no; msgf ask_default_suffix "$_yn_default"; }
+
+# The answer to the [Y/n] question about systemd-resolved's stub listener (a re-run, or --yes, in a
+# terminal), which is on screen: sets DISABLE_STUB.
+stub_answer() {
+  if [ "$UI_LANG" = zh-Hans ]; then
+    if yes_no_zh y stub_again; then DISABLE_STUB=yes; else DISABLE_STUB=no; fi
+    return 0
+  fi
+  read -r answer
+  case "$answer" in n|N|no) DISABLE_STUB=no ;; *) DISABLE_STUB=yes ;; esac
+}
+stub_again() { msgf ask_disable_stub; }
+
+# REQ: OPS-004 (ADR-214) — in Chinese, a yes/no answer typed in Chinese or with an input method's
+# full-width letters means what it says, and anything else is asked again (three tries, then the
+# default). English keeps its rule above, unchanged. (The patterns are quoted: a quoted string is
+# read the same way in every locale's encoding.)
+yes_no_zh() { # default(y/n) ask-again-function → 0 for yes; the question is already on screen
+  _yn_tries=0
+  while :; do
+    read_reply "$1"
+    case "$REPLY" in
+      y|Y|yes|Yes|YES|'ｙ'|'Ｙ'|'是'|'是的'|'好'|'对') return 0 ;;
+      n|N|no|No|NO|'ｎ'|'Ｎ'|'否'|'不'|'不要') return 1 ;;
+    esac
+    _yn_tries=$((_yn_tries + 1))
+    if [ "$_yn_tries" -ge 3 ]; then
+      if [ "$1" = y ]; then return 0; else return 1; fi
+    fi
+    msg retry_yes_no
+    "$2"
+  done
+}
+# END yes-no
+
 ask() { # key default
   msgf "$1"; msgf ask_default_suffix "$2"
   read_reply "$2"
@@ -632,12 +682,6 @@ choose() { # prompt default max [allow-zero]
     if [ "$_tries" -ge 3 ]; then REPLY="$2"; return; fi
     if [ "${4:-}" = zero ]; then msg retry_number_zero "$3"; else msg retry_number "$3"; fi
   done
-}
-
-yes_no() { # key default(y/n) → 0 for yes
-  msgf "$1"; msgf prompt_yes_no; msgf ask_default_suffix "$2"
-  read_reply "$2"
-  case "$REPLY" in y|Y|yes|Yes|YES) return 0 ;; *) return 1 ;; esac
 }
 
 # The drop-in the install writes when it turns systemd-resolved's stub listener off; it also
@@ -1372,8 +1416,7 @@ if systemctl is-active --quiet systemd-resolved 2>/dev/null \
    && ! grep -qs '^DNSStubListener=no' /etc/systemd/resolved.conf /etc/systemd/resolved.conf.d/*.conf; then
   if [ "$DISABLE_STUB" = ask ] && [ -t 0 ]; then
     msgf ask_disable_stub
-    read -r answer
-    case "$answer" in n|N|no) DISABLE_STUB=no ;; *) DISABLE_STUB=yes ;; esac
+    stub_answer
   fi
   if [ "$DISABLE_STUB" = yes ]; then
     say_msg say_turning_off
