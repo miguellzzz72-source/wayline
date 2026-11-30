@@ -555,7 +555,7 @@ fn port_metrics(c: &wayline_cluster::net::Cluster, w: &mut PromWriter) {
     w.family(
         name,
         "counter",
-        "Connections the cluster port ended since this node started, by reason: handshake (its TLS handshake didn't finish in time), unauthenticated_lifetime (a connection without a member certificate reached its time limit: no request within 5 s of its TLS handshake, or 10 s since it), request_budget (such a connection made its 2 requests), unauthenticated_limit (such a connection was closed to make room for a newer one).",
+        "Connections the cluster port ended since this node started, by reason: handshake (its TLS handshake didn't finish in time), unauthenticated_lifetime (a connection without a member certificate reached its time limit: no request within 5 s of its TLS handshake, or 10 s since it), request_budget (such a connection made its 2 requests), unauthenticated_limit (a connection without a member certificate, or one whose TLS handshake isn't done, was closed for lack of room: to make room for a newer one, or a new one when no room could be made).",
     );
     for (reason, n) in c.port_ended() {
         w.sample(name, &[("reason", reason)], n);
