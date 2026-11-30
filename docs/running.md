@@ -2091,8 +2091,9 @@ negative_trust_anchors = ["corp.example"]   # internal zones that aren't signed
   (ADR-202). Which questions the validator asked, and how long each kind waited, is in
   `wayline_dnssec_questions_total{type}` and `wayline_dnssec_question_seconds_total{type}`:
   `question` (the query's own), `ns`, `ds`, `dnskey` and `soa` (the lookups the proof of its answer
-  needs: where the zone is cut, its keys, whether a name is a zone's apex), and `other` (the
-  questions of the link-by-link validation below). They count every validation, also one that ends
+  needs: where the zone is cut, its keys, whether a name is a zone's apex; a question of the
+  link-by-link validation below of one of those types counts there too), and `other` (any other
+  type: the link-by-link validation's CNAME and end questions). They count every validation, also one that ends
   after the client's wait, and each question once however many upstreams the group tries. With
   `WAYLINE_LOG=debug`, each validation also logs one line, `DNSSEC: questions`, with the name and
   type, the verdict, whether it is a bogus answer's second validation (`retry`), its questions by
@@ -3290,7 +3291,7 @@ Main metrics:
 | `wayline_queries_total{proto,status}` | queries by outcome: `cached`, `refreshed` (an expired answer given at once while it's refreshed), `forwarded`, `stale`, `local`, `special`, `blocked`, `refused`, `rate_limited`, `malformed`, `servfail`, `dropped` |
 | `wayline_query_duration_seconds{path}` | latency histogram per path (`cache`, `upstream`, `local`, `synthesized`) |
 | `wayline_stage_duration_seconds{stage}` | time spent waiting for upstreams, per query that waited (`stage="upstream"`); and, within it, the DNSSEC validation's own time for the query's own miss, after its answer arrived, per validated miss that finished before its answer (`stage="dnssec"`; one still running when its client's wait ends, and one that asked nothing, aren't counted here) |
-| `wayline_dnssec_questions_total{type}`, `wayline_dnssec_question_seconds_total{type}` | the DNSSEC validator's questions to the upstream group and the time they waited, by `type`: `question` (the query's own), `ns`, `ds`, `dnskey`, `soa` (the lookups the proof needs), `other` (link-by-link validation's); also those of a validation that ends after the client's wait. The seconds' rate over the questions' rate is the average wait per question |
+| `wayline_dnssec_questions_total{type}`, `wayline_dnssec_question_seconds_total{type}` | the DNSSEC validator's questions to the upstream group and the time they waited, by `type`: `question` (the query's own), `ns`, `ds`, `dnskey`, `soa` (the lookups the proof needs, and link-by-link questions of those types), `other` (any other type: link-by-link validation's CNAME and end questions); also those of a validation that ends after the client's wait. The seconds' rate over the questions' rate is the average wait per question |
 | `wayline_dnssec_question_cache_total{type,result}`, `wayline_dnssec_question_cache_entries`, `wayline_dnssec_question_cache_bytes` | the validator's question cache: its own NS, DS, DNSKEY and SOA questions by `type`, answered from it (`result="hit"`, also the outcome of the same question in flight) or sent upstream (`miss`); and the answers it keeps, and their bytes |
 | `wayline_responses_total{rcode}`, `wayline_queries_by_qtype_total{qtype}` | answers by RCODE; queries by type |
 | `wayline_cache_*` | hits, misses, stale answers served, prefetches, entries, bytes, evictions |

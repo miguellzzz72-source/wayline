@@ -5,11 +5,13 @@
 //! - What is kept is the answer as the group gave it. The validation library checks it again each
 //!   time it is served, so a bogus answer stays bogus; only when it was fetched changes.
 //! - An answer is kept only while every record in it holds: the smallest TTL of its records (for a
-//!   denial, also the SOA's negative TTL, RFC 2308), the earliest expiration of its signatures, and
-//!   [`KEEP_AT_MOST`]. One with a signature that has expired or isn't valid yet isn't kept. TTLs are
-//!   served lowered by the time the answer has been kept.
-//! - Questions asked while the same question is out wait for its outcome within their own budget; a
-//!   failure, or an answer that isn't kept, isn't shared (the waiter asks itself).
+//!   denial, also the SOA's negative TTL, RFC 2308), the smallest original TTL its signatures sign,
+//!   the earliest expiration of its signatures, and [`KEEP_AT_MOST`]. One with a signature that has
+//!   expired or isn't valid yet isn't kept. TTLs are served lowered by the time the answer has been
+//!   kept.
+//! - Questions asked while the same question is out wait for its answer within their own budget,
+//!   and take it whether it is kept or not; a failure isn't shared (the waiter asks itself, with its
+//!   whole budget).
 //! - Bounded by entries and bytes, and no answer over [`MAX_ANSWER`] bytes is kept. When full, the
 //!   expired answers go first, then the half that expires soonest (as ADR-203's memory of zones).
 //! - Which questions may be asked of it, and which entries a validation used, `dnssec.rs` decides:
@@ -87,6 +89,24 @@ pub(crate) struct Kept {
 }
 
 impl Kept {
+    /// `answer`, passed on to the questions waiting for it without being kept: no entry (id 0).
+    fn passing(answer: &Fetched<'_>) -> Self {
+        Self {
+            bytes: Arc::from(answer.bytes),
+            upstream_id: answer.by.0,
+            attempts: answer.by.1,
+            stored: answer.now,
+            until: answer.now,
+            id: 0,
+        }
+    }
+
+    /// Whether it is an entry of the cache (one a validation that ends in doubt drops), rather
+    /// than an answer passed on to a waiting question without being kept.
+    pub(crate) fn is_entry(&self) -> bool {
+        self.id != 0
+    }
+
     /// The answer as it is served at `now`: its TTLs lowered by the whole seconds it has been kept.
     pub(crate) fn bytes_at(&self, now: Instant) -> Vec<u8> {
         let mut out = self.bytes.to_vec();
@@ -118,25 +138,35 @@ fn lower_ttls(msg: &mut [u8], by: u32) {
     }
 }
 
+/// Whether `msg` is an answer to the question, as opposed to a failure: NOERROR or NXDOMAIN, not
+/// truncated.
+fn answered(msg: &[u8]) -> bool {
+    summarize(msg).is_ok_and(|s| {
+        (s.rcode == rcode::NOERROR || s.rcode == rcode::NXDOMAIN) && !s.header.flags.tc()
+    })
+}
+
 /// REQ: DNS-011 (ADR-217) — how long `msg`, an upstream group's answer, may be kept at `now` (Unix
 /// seconds, the low 32 bits as RRSIG times are, RFC 4034 §3.1.5): `None` when it isn't kept. Kept
 /// are NOERROR and NXDOMAIN answers that aren't truncated, hold at least one answer or authority
 /// record and at most [`MAX_ANSWER`] bytes; for the smallest TTL of their records (for a denial,
-/// also min(SOA TTL, SOA MINIMUM)), until the earliest expiration of their signatures, and at most
-/// [`KEEP_AT_MOST`]. An answer with a signature that has expired, or isn't valid yet, isn't kept;
-/// nor is one with nothing left to keep it for (0 s).
+/// also min(SOA TTL, SOA MINIMUM)) and the smallest original TTL their signatures sign (RFC 4035
+/// §5.3.3: the TTLs themselves aren't signed), until the earliest expiration of their signatures,
+/// and at most [`KEEP_AT_MOST`]. A TTL with its top bit set counts as 0 (RFC 2181 §8). An answer
+/// with a signature that has expired, or isn't valid yet, isn't kept; nor is one with nothing left
+/// to keep it for (0 s).
 pub(crate) fn keep_for(msg: &[u8], now: u32) -> Option<Duration> {
     if msg.len() > MAX_ANSWER {
         return None;
     }
     let s = summarize(msg).ok()?;
-    let answered = s.rcode == rcode::NOERROR || s.rcode == rcode::NXDOMAIN;
-    if !answered || s.header.flags.tc() || (s.header.ancount == 0 && s.header.nscount == 0) {
+    if !answered(msg) || (s.header.ancount == 0 && s.header.nscount == 0) {
         return None;
     }
-    let mut secs = s.min_ttl?;
+    let ttl = |t: u32| if t & 0x8000_0000 == 0 { t } else { 0 };
+    let mut secs = ttl(s.min_ttl?);
     if let Some(negative) = s.negative_ttl {
-        secs = secs.min(negative);
+        secs = secs.min(ttl(negative));
     }
     // `a` is before `b` in serial-number order (RFC 1982), as `bogus_reason` reads them.
     let before = |a: u32, b: u32| a != b && b.wrapping_sub(a) < 0x8000_0000;
@@ -145,18 +175,19 @@ pub(crate) fn keep_for(msg: &[u8], now: u32) -> Option<Duration> {
         if r.is_opt() {
             continue;
         }
-        secs = secs.min(r.ttl);
+        secs = secs.min(ttl(r.ttl));
         if r.rtype == rtype::RRSIG {
             let d = r.rdata(msg);
             if d.len() < 16 {
                 return None;
             }
+            let original = u32::from_be_bytes([d[4], d[5], d[6], d[7]]);
             let expiration = u32::from_be_bytes([d[8], d[9], d[10], d[11]]);
             let inception = u32::from_be_bytes([d[12], d[13], d[14], d[15]]);
             if !before(now, expiration) || before(now, inception) {
                 return None;
             }
-            secs = secs.min(expiration.wrapping_sub(now));
+            secs = secs.min(ttl(original)).min(expiration.wrapping_sub(now));
         }
     }
     let keep = Duration::from_secs(u64::from(secs)).min(KEEP_AT_MOST);
@@ -398,6 +429,15 @@ impl QuestionCache {
         }
     }
 
+    /// REQ: DNS-011 (ADR-217, ADR-184) — how much longer the answer kept for `key` holds at `now`;
+    /// `None` when none is kept.
+    pub(crate) fn remaining(&self, key: &Key, now: Instant) -> Option<Duration> {
+        match self.inner.lock().map.get(key) {
+            Some(Slot::Ready(k)) => Some(k.until.saturating_duration_since(now)),
+            _ => None,
+        }
+    }
+
     /// The kept answers, and their bytes (tests, metrics).
     pub(crate) fn size(&self) -> (usize, usize) {
         let g = self.inner.lock();
@@ -461,8 +501,18 @@ impl Leader {
     pub(crate) fn finish(mut self, answer: &Fetched<'_>) -> Option<Kept> {
         self.done = true;
         let kept = self.cache.settle(&self.key, self.id, Some(answer));
-        if let Some(k) = &kept {
-            self.tx.send_replace(Some(k.clone()));
+        // REQ: NFR-004 (ADR-217) — the questions waiting for this one take its answer, kept or
+        // not (one too large to keep, say, or with a TTL of 0): only a failure isn't shared, and
+        // they ask themselves. Its entry is gone by now, so the receivers left are theirs.
+        let passed = match &kept {
+            Some(k) => Some(k.clone()),
+            None if self.tx.receiver_count() > 0 && answered(answer.bytes) => {
+                Some(Kept::passing(answer))
+            }
+            None => None,
+        };
+        if let Some(k) = passed {
+            self.tx.send_replace(Some(k));
         }
         kept
     }
@@ -477,7 +527,8 @@ impl Drop for Leader {
 }
 
 /// REQ: DNS-011, NFR-004 (ADR-217) — what another validation's question for the same key gives,
-/// within `wait`: its kept answer; `None` when it failed, wasn't kept, or took longer.
+/// within `wait`: its answer, kept or passed on ([`Kept::is_entry`]); `None` when it failed or took
+/// longer.
 pub(crate) async fn shared(
     mut outcome: watch::Receiver<Option<Kept>>,
     wait: Duration,
@@ -540,9 +591,16 @@ mod tests {
         (rtype::SOA, ttl, rd)
     }
 
-    /// A signature over NS records, with TTL `ttl`, valid from `inception` to `expiration`.
+    /// A signature over NS records, with TTL `ttl`, valid from `inception` to `expiration`, that
+    /// signs an original TTL of an hour.
     fn rrsig(ttl: u32, expiration: u32, inception: u32) -> Rr {
-        let mut rd = vec![0, 2, 8, 2, 0, 0, 0x0e, 0x10];
+        rrsig_signing(3600, ttl, expiration, inception)
+    }
+
+    /// [`rrsig`], signing an original TTL of `original`.
+    fn rrsig_signing(original: u32, ttl: u32, expiration: u32, inception: u32) -> Rr {
+        let mut rd = vec![0, 2, 8, 2];
+        rd.extend(original.to_be_bytes());
         rd.extend(expiration.to_be_bytes());
         rd.extend(inception.to_be_bytes());
         rd.extend([0x12, 0x34, 0xC0, 12]);
@@ -691,6 +749,44 @@ mod tests {
         );
     }
 
+    /// REQ: DNS-011 (ADR-217) — the TTLs of an answer aren't signed, its signatures' original TTL
+    /// is (RFC 4035 §5.3.3): an answer is kept no longer than the smallest original TTL its
+    /// signatures sign, whatever TTLs its records carry; and a TTL with its top bit set counts as 0
+    /// (RFC 2181 §8), so such an answer isn't kept.
+    #[test]
+    fn dns_011_offline_question_cache_keeps_no_longer_than_the_signed_original_ttl() {
+        let s = |secs| Some(Duration::from_secs(secs));
+        let signed = |records: &[Rr]| msg(0, rtype::NS, [records, &[], &[]]);
+        assert_eq!(
+            keep_for(
+                &signed(&[ns(3600), rrsig_signing(60, 3600, NOW + 1000, NOW - 1000)]),
+                NOW
+            ),
+            s(60),
+            "the signed original TTL, below the records' TTLs"
+        );
+        assert_eq!(
+            keep_for(
+                &signed(&[ns(30), rrsig_signing(60, 3600, NOW + 1000, NOW - 1000)]),
+                NOW
+            ),
+            s(30),
+            "a record's TTL below it still counts"
+        );
+        for (what, m) in [
+            ("a record's TTL", signed(&[ns(0x8000_0000)])),
+            (
+                "a signature's original TTL",
+                signed(&[
+                    ns(600),
+                    rrsig_signing(0x8000_0001, 600, NOW + 1000, NOW - 1000),
+                ]),
+            ),
+        ] {
+            assert_eq!(keep_for(&m, NOW), None, "{what} with its top bit set: 0");
+        }
+    }
+
     /// REQ: DNS-011 (ADR-217) — only whole answers with records are kept: not a SERVFAIL, a
     /// truncated answer, or one without answer or authority records.
     #[test]
@@ -799,9 +895,9 @@ mod tests {
     }
 
     /// REQ: DNS-011, NFR-004 (ADR-217) — a question asked while the same one is out waits for its
-    /// outcome: the answer kept, given to it; a question that fails (its leader dropped without one)
-    /// or an answer that isn't kept gives nothing, and the waiter asks itself; a wait ends with its
-    /// own time.
+    /// outcome: the answer kept, given to it; an answer that isn't kept (a TTL of 0), given to it too,
+    /// without an entry; a question that fails (its leader dropped without one) or a failure (a
+    /// SERVFAIL) gives nothing, and the waiter asks itself; a wait ends with its own time.
     #[tokio::test]
     async fn dns_011_offline_question_cache_shares_a_question_in_flight() {
         let (c, _) = cache(16, 1 << 20);
@@ -828,8 +924,13 @@ mod tests {
         );
         assert!(hit(&c, "example.com", rtype::NS, t0), "and it is kept");
 
-        let empty = ns_answer(0);
-        for (name, outcome) in [("fails.example", "fails"), ("zero.example", "isn't kept")] {
+        let zero = ns_answer(0);
+        let servfail = msg(2, rtype::NS, [&[ns(60)], &[], &[]]);
+        for (name, outcome) in [
+            ("fails.example", "fails"),
+            ("zero.example", "isn't kept"),
+            ("servfail.example", "a SERVFAIL"),
+        ] {
             let k = key(name, rtype::NS);
             let Lookup::Lead(leader) = c.lookup(&k, t0) else {
                 panic!("{outcome}: the first asks");
@@ -838,15 +939,23 @@ mod tests {
                 panic!("{outcome}: the second waits");
             };
             let waiter = tokio::spawn(shared(rx, Duration::from_secs(5)));
-            if outcome == "fails" {
-                drop(leader);
-            } else {
-                assert!(leader.finish(&at(&empty, t0)).is_none());
+            match outcome {
+                "fails" => drop(leader),
+                "isn't kept" => assert!(leader.finish(&at(&zero, t0)).is_none()),
+                _ => assert!(leader.finish(&at(&servfail, t0)).is_none()),
             }
-            assert!(waiter.await.unwrap().is_none(), "{outcome}: nothing shared");
+            let got = waiter.await.unwrap();
+            if outcome == "isn't kept" {
+                assert!(
+                    got.is_some_and(|k| !k.is_entry() && k.bytes_at(t0) == zero),
+                    "{outcome}: the answer is given to the waiting question, without an entry"
+                );
+            } else {
+                assert!(got.is_none(), "{outcome}: nothing shared");
+            }
             assert!(
                 matches!(c.lookup(&k, t0), Lookup::Lead(_)),
-                "{outcome}: the next one asks"
+                "{outcome}: nothing kept, the next one asks"
             );
         }
 
