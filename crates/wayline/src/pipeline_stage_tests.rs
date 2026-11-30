@@ -510,6 +510,138 @@ fn validator_asked(seen: &Seen, name: &str) -> bool {
         .any(|(n, t, cd)| *n == wire.as_wire() && *t == rtype::A && *cd)
 }
 
+/// An answer to `name` A with the address 192.0.2.99, which no upstream of these tests gives: the
+/// answer planted in a question cache.
+fn planted_answer(name: &str) -> Vec<u8> {
+    let req = typed_query(name, rtype::A, 9, false);
+    let q = parse_query(&req).unwrap();
+    let mut out = [0u8; 512];
+    let mut reply = ResponseBuilder::new(&q, &mut out, rcode::NOERROR).unwrap();
+    reply.answer_a(600, Ipv4Addr::new(192, 0, 2, 99)).unwrap();
+    let size = reply.finish(None).unwrap();
+    out[..size].to_vec()
+}
+
+/// Whether `resp` holds the planted address.
+fn has_planted(resp: &[u8]) -> bool {
+    resp.windows(4).any(|w| w == [192, 0, 2, 99])
+}
+
+/// How many questions for `name` `qtype` `seen` holds.
+fn questions_for(seen: &Seen, name: &str, qtype: u16) -> usize {
+    let wire = NameBuf::from_presentation(name).unwrap();
+    seen.lock()
+        .unwrap()
+        .iter()
+        .filter(|(n, t, _)| *n == wire.as_wire() && *t == qtype)
+        .count()
+}
+
+/// REQ: DNS-011 (ADR-217) — the validator's question cache never answers a client: with an answer
+/// planted in it for each client question below (an SOA and an NS question with CD set, and two
+/// without), a client that sets CD gets the upstream's answer (it isn't validated, and the question
+/// cache is neither read nor filled), and a client that doesn't gets an answer whose question went
+/// to the upstream (the validation's own question is never answered from the cache).
+#[tokio::test]
+async fn dns_011_the_question_cache_never_answers_a_clients_question() {
+    let (up, seen) = recording_upstream().await;
+    let p = validating_pipeline(up, Duration::from_secs(2));
+    let state = p.state.load_full();
+    let group = state.router.group("default").unwrap();
+    let dnssec = p.dnssec.load_full().unwrap();
+    let questions = [
+        ("soa.cd.example", rtype::SOA, true),
+        ("ns.cd.example", rtype::NS, true),
+        ("soa.planted.example", rtype::SOA, false),
+        ("ns.planted.example", rtype::NS, false),
+    ];
+    for (name, qtype, _) in questions {
+        assert!(
+            dnssec
+                .validator
+                .remember_question_for_tests(group, name, qtype, &planted_answer(name)),
+            "{name} {qtype}: planted"
+        );
+    }
+    assert_eq!(dnssec.validator.question_cache_entries(), 4);
+    let mut got = Vec::new();
+    for ((name, qtype, cd), id) in questions.into_iter().zip(1u16..) {
+        let (resp, _) = answer(&p, &typed_query(name, qtype, id, cd)).await;
+        got.push((
+            name,
+            has_planted(&resp),
+            questions_for(&seen, name, qtype) > 0,
+        ));
+        if cd {
+            assert_eq!(
+                dnssec.validator.question_cache_entries(),
+                4,
+                "{name}: a client that sets CD neither reads nor fills the question cache"
+            );
+        }
+    }
+    assert_eq!(
+        got,
+        questions.map(|(name, _, _)| (name, false, true)),
+        "for each question: whether the answer is the planted one, and whether the upstream got it"
+    );
+}
+
+/// REQ: DNS-011, NFR-001 (ADR-217) — a reload starts the validator with an empty question cache,
+/// whatever it changes (the same setting, another mode, a negative trust anchor, a trust anchors
+/// file): the new validator keeps nothing, and the old one's answers leave the counts with it.
+#[tokio::test]
+async fn dns_011_reload_starts_the_validator_with_an_empty_question_cache() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let (up, _) = recording_upstream().await;
+    let dir = tempfile::tempdir().unwrap();
+    let anchors = dir.path().join("root.key");
+    // An Ed25519 key (algorithm 15) of 32 bytes of 0x11: it parses; nothing validates with it.
+    std::fs::write(
+        &anchors,
+        format!(". 3600 IN DNSKEY 257 3 15 {}ERE=\n", "ERER".repeat(10)),
+    )
+    .unwrap();
+    let file = format!("trust_anchors_file = \"{}\"\n", anchors.display());
+    let nta = "negative_trust_anchors = [\"corp.example\"]\n";
+    for (what, mode, extra) in [
+        ("the same setting", "permissive", ""),
+        ("another mode", "validate", ""),
+        ("a negative trust anchor", "permissive", nta),
+        ("a trust anchors file", "permissive", file.as_str()),
+    ] {
+        let p = validating_pipeline(up, Duration::from_secs(2));
+        {
+            let state = p.state.load_full();
+            let group = state.router.group("default").unwrap();
+            let dnssec = p.dnssec.load_full().unwrap();
+            assert!(dnssec.validator.remember_question_for_tests(
+                group,
+                "kept.example",
+                rtype::NS,
+                &planted_answer("kept.example")
+            ));
+            assert_eq!(dnssec.validator.question_cache_entries(), 1, "{what}");
+        }
+        assert_eq!(p.dnssec_stats.question_cache_entries.load(Relaxed), 1);
+        p.set_dnssec(&config(up, Some(mode), extra));
+        let dnssec = p.dnssec.load_full().unwrap();
+        assert_eq!(
+            dnssec.validator.question_cache_entries(),
+            0,
+            "{what}: the new validator's question cache is empty"
+        );
+        assert_eq!(
+            (
+                p.dnssec_stats.question_cache_entries.load(Relaxed),
+                p.dnssec_stats.question_cache_bytes.load(Relaxed)
+            ),
+            (0, 0),
+            "{what}: the old validator's answers left the counts"
+        );
+    }
+}
+
 /// REQ: DNS-011 — a negative trust anchor covers its own name and the names below it, label by
 /// label: under the anchor `corp.example.com`, the anchor and `www.corp.example.com` aren't
 /// validated, while the name whose first label is `x.corp`, under `example.com`, is.

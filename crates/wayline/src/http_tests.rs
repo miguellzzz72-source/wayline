@@ -486,6 +486,39 @@ fn obs_001_metrics_show_dnssec_question_families() {
     }
 }
 
+/// REQ: DNS-011, NFR-001, OBS-005 (ADR-217) — `/metrics` shows the DNSSEC validator's question
+/// cache: its answers (`hit`) and the questions it could have answered that went upstream (`miss`),
+/// for NS, DS, DNSKEY and SOA, and the answers it keeps and their bytes.
+#[test]
+fn dns_011_metrics_show_the_question_cache() {
+    use std::sync::atomic::Ordering::Relaxed;
+    use wayline_upstream::dnssec::QuestionKind;
+    let src = sources();
+    let s = &src.pipeline.dnssec_stats;
+    s.question_cache_hits[QuestionKind::Ds.index()].fetch_add(3, Relaxed);
+    s.question_cache_misses[QuestionKind::Ns.index()].fetch_add(2, Relaxed);
+    s.question_cache_entries.fetch_add(7, Relaxed);
+    s.question_cache_bytes.fetch_add(4096, Relaxed);
+    let text = render(&src);
+    let family = "wayline_dnssec_question_cache_total";
+    assert!(text.contains(&format!("# TYPE {family} counter")), "{text}");
+    let series = text
+        .lines()
+        .filter(|l| l.starts_with(&format!("{family}{{")))
+        .count();
+    assert_eq!(series, 8, "four types, hit and miss");
+    for line in [
+        "wayline_dnssec_question_cache_total{type=\"ds\",result=\"hit\"} 3",
+        "wayline_dnssec_question_cache_total{type=\"ns\",result=\"miss\"} 2",
+        "wayline_dnssec_question_cache_total{type=\"dnskey\",result=\"hit\"} 0",
+        "wayline_dnssec_question_cache_entries 7",
+        "wayline_dnssec_question_cache_bytes 4096",
+    ] {
+        assert!(text.lines().any(|l| l == line), "{line}: {text}");
+    }
+    assert!(text.contains("# TYPE wayline_dnssec_question_cache_entries gauge"));
+}
+
 /// REQ: OBS-002, OBS-005 — rings of threads that share a name (Tokio's workers) are one
 /// series each, summed: a label set never repeats within a scrape (Prometheus would keep
 /// only the first sample).

@@ -2060,13 +2060,21 @@ async fn dns_011_offline_unsigned_zone_denials_stay_insecure() {
 /// names (wildcard answers in `s.t.`, about two cache entries each) asked twice in turn: while
 /// their proofs fit, the second round costs one upstream question per name, the name's own; with
 /// more names than the cache holds, every name is validated from scratch again and its zone's
-/// keys are asked for again. The built-in bound holds the same names.
+/// keys are asked for again (since ADR-217 the question cache answers those, counted here with the
+/// upstream questions). The built-in bound holds the same names.
 #[tokio::test]
 async fn dns_011_offline_validation_cache_is_bounded() {
-    /// The upstream questions of each round, with a cache of `entries` (`None`: the built-in
-    /// bound).
+    /// The validator's questions of each round, with a cache of `entries` (`None`: the built-in
+    /// bound): those it asked upstream, and (ADR-217) those its question cache answered, such as the
+    /// zone's keys asked for again when their proofs are gone.
     async fn rounds(entries: Option<usize>, names: usize) -> [usize; 2] {
-        let (v, g, asked, _, _dir) = setup(true).await;
+        let (v, g, asked, stats, _dir) = setup(true).await;
+        let kept = || -> usize {
+            QuestionKind::ALL
+                .iter()
+                .map(|k| usize::try_from(stats.question_cache_of(*k, true)).unwrap())
+                .sum()
+        };
         let v = v.with_aggressive_nsec(false);
         let v = match entries {
             Some(n) => v.with_validation_cache_entries(n),
@@ -2075,7 +2083,7 @@ async fn dns_011_offline_validation_cache_is_bounded() {
         warm_tld(&v, &g).await;
         let mut out = [0; 2];
         for round in &mut out {
-            let before = asked.load(Ordering::Relaxed);
+            let before = asked.load(Ordering::Relaxed) + kept();
             for i in 0..names {
                 let r = v
                     .resolve(
@@ -2089,7 +2097,7 @@ async fn dns_011_offline_validation_cache_is_bounded() {
                     .unwrap();
                 assert_eq!(r.verdict, Verdict::Secure, "c{i}.w.s.t. A");
             }
-            *round = asked.load(Ordering::Relaxed) - before;
+            *round = asked.load(Ordering::Relaxed) + kept() - before;
         }
         out
     }
@@ -3867,6 +3875,10 @@ async fn dns_011_offline_answer_that_does_not_reach_its_question_is_kept_300_s_a
 // REQ: DNS-011, NFR-001 — what validated misses cost: the upstream questions of each shape below
 // (the question budget, `dns_011_offline_question_budget_*`) and how long they take with a delay
 // per upstream question (`dns_011_offline_validated_miss_timing`, run by `bench/run.sh dnssec`).
+// Since ADR-217 the validator keeps the group's answers to its own NS, DS, DNSKEY and SOA questions
+// (the question cache): a question that a shape's first questions, or an earlier step of its own
+// validation, asked already is answered from it and isn't counted here (the warm-up's keys included,
+// which the validation library used to fetch again for each record set they sign).
 
 /// Nothing asked first: a cold validator.
 const COLD: &[(&str, u16)] = &[];
@@ -3920,15 +3932,16 @@ const fn shape(
 /// Secure answers: on a cold validator (each key on the way down from the root is asked for), in
 /// the root and two zones below it; the same question again and another name of the zone, with its
 /// keys cached; a signed NXDOMAIN, and another one that the first one's NSEC records already prove
-/// (RFC 8198: nothing asked).
+/// (RFC 8198: nothing asked). ADR-217: with the zone's keys asked first, another name and a signed
+/// NXDOMAIN there ask only their own question (`s.t.`'s key set is kept; 2 → 1 and 4 → 1).
 #[rustfmt::skip]
 static SECURE_SHAPES: [Shape; 6] = [
     //    label                     asked first    question                  verdict          questions
     shape("secure-root-cold",       COLD,          ("a", rtype::A),          Verdict::Secure, 2),
     shape("secure-cold",            COLD,          ("www.s.t", rtype::A),    Verdict::Secure, 6),
     shape("secure-warm",            ZONE_KEYS,     ("www.s.t", rtype::A),    Verdict::Secure, 1),
-    shape("secure-zone-warm",       ZONE_KEYS,     ("own.w.s.t", rtype::A),  Verdict::Secure, 2),
-    shape("secure-nxdomain",        ZONE_KEYS,     ("nope.s.t", rtype::A),   Verdict::Secure, 4),
+    shape("secure-zone-warm",       ZONE_KEYS,     ("own.w.s.t", rtype::A),  Verdict::Secure, 1),
+    shape("secure-nxdomain",        ZONE_KEYS,     ("nope.s.t", rtype::A),   Verdict::Secure, 1),
     shape("secure-nxdomain-cached", ZONE_NXDOMAIN, ("nope2.s.t", rtype::A),  Verdict::Secure, 0),
 ];
 
@@ -3937,16 +3950,17 @@ static SECURE_SHAPES: [Shape; 6] = [
 /// `old.u.t.`, whose answer the validation library judges bogus, so that the unsigned-zone proof
 /// (ADR-098, ADR-184) decides it; and a name of `u.t.` once that proof is remembered (nothing asked:
 /// the pipeline fetches it unvalidated). ADR-203: a denial the library judges insecure proves its
-/// zone too, once: `insecure-zone-warm` (the zone's first denial) pays that proof's SOA and DS
-/// questions (7 → 9), and a second, deep name after a denial there asks nothing
-/// (`insecure-denial-proven`, a k + 7 question walk before).
+/// zone too, once: `insecure-zone-warm` (the zone's first denial) pays that proof's SOA question
+/// (ADR-217: its DS, and the NS and DS questions of the library's own walk, the first question's
+/// are), and a second, deep name after a denial there asks nothing (`insecure-denial-proven`, a
+/// k + 7 question walk before).
 #[rustfmt::skip]
 static INSECURE_SHAPES: [Shape; 6] = [
     //    label                     asked first  question                       verdict            questions
-    shape("insecure-cold",          COLD,        ("x.l.v.t", rtype::A),         Verdict::Insecure, 9),
-    shape("insecure-tld-warm",      TLD_KEYS,    ("x.l.v.t", rtype::A),         Verdict::Insecure, 7),
-    shape("insecure-zone-warm",     V_ZONE,      ("x.l.v.t", rtype::AAAA),      Verdict::Insecure, 9),
-    shape("insecure-proof",         TLD_KEYS,    ("old.u.t", rtype::A),         Verdict::Insecure, 11),
+    shape("insecure-cold",          COLD,        ("x.l.v.t", rtype::A),         Verdict::Insecure, 8),
+    shape("insecure-tld-warm",      TLD_KEYS,    ("x.l.v.t", rtype::A),         Verdict::Insecure, 5),
+    shape("insecure-zone-warm",     V_ZONE,      ("x.l.v.t", rtype::AAAA),      Verdict::Insecure, 2),
+    shape("insecure-proof",         TLD_KEYS,    ("old.u.t", rtype::A),         Verdict::Insecure, 5),
     shape("insecure-proven",        U_PROVEN,    ("www.u.t", rtype::A),         Verdict::Insecure, 0),
     shape("insecure-denial-proven", V_DENIED,    ("a.b.c.nope.nx.v.t", rtype::A), Verdict::Insecure, 0),
 ];
@@ -3954,17 +3968,18 @@ static INSECURE_SHAPES: [Shape; 6] = [
 /// NXDOMAIN in unsigned zones, 2, 5 and 10 labels below the zone's apex: in `u.` (delegated from the
 /// signed root without a DS) and in `v.t.` (inside `t.`'s NSEC3 Opt-Out span), with the root's and
 /// `t.`'s keys cached. ADR-203: each `v.t.` row is the zone's first denial, which also proves the
-/// zone unsigned (its SOA and DS questions: 9, 12, 17 → 11, 14, 19); `u.`, a top-level domain, is
-/// never proven.
+/// zone unsigned (its SOA question; ADR-217: its DS question is the library's walk's, kept); `u.`, a
+/// top-level domain, is never proven. ADR-217: the NS and DS questions the library's walk repeats
+/// within one denial, and the keys the warm-up asked for, are kept.
 #[rustfmt::skip]
 static DENIAL_SHAPES: [Shape; 6] = [
     //    label              asked first  question                                   verdict            questions
-    shape("nx-u-depth-2",    TLD_KEYS,    ("nope.nx.u", rtype::A),                   Verdict::Insecure, 9),
-    shape("nx-u-depth-5",    TLD_KEYS,    ("a.b.c.nope.nx.u", rtype::A),             Verdict::Insecure, 12),
-    shape("nx-u-depth-10",   TLD_KEYS,    ("a.b.c.d.e.f.g.h.nope.nx.u", rtype::A),   Verdict::Insecure, 17),
-    shape("nx-v.t-depth-2",  TLD_KEYS,    ("nope.nx.v.t", rtype::A),                 Verdict::Insecure, 11),
-    shape("nx-v.t-depth-5",  TLD_KEYS,    ("a.b.c.nope.nx.v.t", rtype::A),           Verdict::Insecure, 14),
-    shape("nx-v.t-depth-10", TLD_KEYS,    ("a.b.c.d.e.f.g.h.nope.nx.v.t", rtype::A), Verdict::Insecure, 19),
+    shape("nx-u-depth-2",    TLD_KEYS,    ("nope.nx.u", rtype::A),                   Verdict::Insecure, 5),
+    shape("nx-u-depth-5",    TLD_KEYS,    ("a.b.c.nope.nx.u", rtype::A),             Verdict::Insecure, 8),
+    shape("nx-u-depth-10",   TLD_KEYS,    ("a.b.c.d.e.f.g.h.nope.nx.u", rtype::A),   Verdict::Insecure, 13),
+    shape("nx-v.t-depth-2",  TLD_KEYS,    ("nope.nx.v.t", rtype::A),                 Verdict::Insecure, 6),
+    shape("nx-v.t-depth-5",  TLD_KEYS,    ("a.b.c.nope.nx.v.t", rtype::A),           Verdict::Insecure, 9),
+    shape("nx-v.t-depth-10", TLD_KEYS,    ("a.b.c.d.e.f.g.h.nope.nx.v.t", rtype::A), Verdict::Insecure, 14),
 ];
 
 /// CNAME chains, with the root's and `t.`'s keys cached (ADR-188): a signed chain to an address;
@@ -3974,34 +3989,37 @@ static DENIAL_SHAPES: [Shape; 6] = [
 /// cases, inside the unsigned `u.` and across the two unsigned zones `u.t.` and `v.t.`; and three
 /// CNAMEs inside the unsigned `v.t.` to an address, four owners one label below its apex (the shape
 /// of issue #112's names: each owner costs the validation library an NS question at it, one at the
-/// apex, and the apex's DS).
+/// apex, and the apex's DS). ADR-217: the apex's NS and DS, asked for each owner, and the keys a
+/// link's proof asks for again, are kept (`cname-three-in-unsigned` 15 → 7: the question, an NS
+/// question at each owner and at the apex, and the apex's DS).
 #[rustfmt::skip]
 static CNAME_SHAPES: [Shape; 10] = [
     //    label                    asked first  question                   verdict            questions
-    shape("cname-secure",          TLD_KEYS,    ("alias.s.t", rtype::A),    Verdict::Secure,   5),
-    shape("cname-nodata-links",    TLD_KEYS,    ("alias.s.t", rtype::AAAA), Verdict::Secure,   14),
-    shape("cname-two-links",       TLD_KEYS,    ("twice.s.t", rtype::AAAA), Verdict::Secure,   21),
-    shape("cname-nxdomain-links",  TLD_KEYS,    ("gone.s.t", rtype::A),     Verdict::Secure,   16),
-    shape("cname-misjudged-links", TLD_KEYS,    ("stale.s.t", rtype::A),    Verdict::Insecure, 23),
-    shape("cname-unsigned-child",  TLD_KEYS,    ("dns.s.t", rtype::A),      Verdict::Insecure, 22),
-    shape("cname-into-unsigned",   TLD_KEYS,    ("out.s.t", rtype::A),      Verdict::Insecure, 10),
-    shape("cname-order-u",         TLD_KEYS,    ("www.u", rtype::A),        Verdict::Insecure, 9),
-    shape("cname-order-u.t",       TLD_KEYS,    ("mtalk.u.t", rtype::A),    Verdict::Insecure, 16),
-    shape("cname-three-in-unsigned", TLD_KEYS,  ("chain.v.t", rtype::A),    Verdict::Insecure, 15),
+    shape("cname-secure",          TLD_KEYS,    ("alias.s.t", rtype::A),    Verdict::Secure,   3),
+    shape("cname-nodata-links",    TLD_KEYS,    ("alias.s.t", rtype::AAAA), Verdict::Secure,   7),
+    shape("cname-two-links",       TLD_KEYS,    ("twice.s.t", rtype::AAAA), Verdict::Secure,   9),
+    shape("cname-nxdomain-links",  TLD_KEYS,    ("gone.s.t", rtype::A),     Verdict::Secure,   7),
+    shape("cname-misjudged-links", TLD_KEYS,    ("stale.s.t", rtype::A),    Verdict::Insecure, 11),
+    shape("cname-unsigned-child",  TLD_KEYS,    ("dns.s.t", rtype::A),      Verdict::Insecure, 12),
+    shape("cname-into-unsigned",   TLD_KEYS,    ("out.s.t", rtype::A),      Verdict::Insecure, 7),
+    shape("cname-order-u",         TLD_KEYS,    ("www.u", rtype::A),        Verdict::Insecure, 5),
+    shape("cname-order-u.t",       TLD_KEYS,    ("mtalk.u.t", rtype::A),    Verdict::Insecure, 9),
+    shape("cname-three-in-unsigned", TLD_KEYS,  ("chain.v.t", rtype::A),    Verdict::Insecure, 7),
 ];
 
 /// Bogus answers (issue #107 changes this path): a forged signature in the root, on a cold
 /// validator; a forged CNAME signature in `s.t.`, with the root's and `t.`'s keys cached. Each is
 /// asked through a group of two members at the same fake upstream ([`members_of`]), so its count is
 /// the first validation's questions and those of the retry through the second member (ADR-201),
-/// which finds it bogus too: `bad. A` 2 + 2, `forged.s.t. A` 10 + 12. The retry's own validation
-/// cache starts cold (its keys are asked for again), and its unsigned-zone proof and link walk keep
-/// memories of failures apart from the first validation's.
+/// which finds it bogus too: `bad. A` 2 + 2. The retry's own validation cache and question cache
+/// (ADR-217) start cold (its keys are asked for again), and its unsigned-zone proof and link walk
+/// keep memories of failures apart from the first validation's. ADR-217: `forged.s.t. A` 22 → 15,
+/// the questions each validation repeats (a link's keys, the proof's DS) being kept within it.
 #[rustfmt::skip]
 static BOGUS_SHAPES: [Shape; 2] = [
     //    label              asked first  question                  verdict         questions
     shape("bogus-signature", COLD,        ("bad", rtype::A),        Verdict::Bogus, 4),
-    shape("bogus-cname",     TLD_KEYS,    ("forged.s.t", rtype::A), Verdict::Bogus, 22),
+    shape("bogus-cname",     TLD_KEYS,    ("forged.s.t", rtype::A), Verdict::Bogus, 15),
 ];
 
 /// REQ: DNS-011 (ADR-201) — the members of the group a shape is asked through: two for a bogus
@@ -4130,8 +4148,9 @@ fn question_counts(stats: &Stats) -> [u64; 6] {
 /// REQ: OBS-001, DNS-011 (ADR-216) — every validator question is counted by what it is for: for
 /// every shape of the question budget, the questions counted by kind during its own question add
 /// up to the upstream questions it asks. `insecure-tld-warm`'s split is pinned: its question; the
-/// NS questions at the name and at each ancestor down from it until `v.t.`, which has NS; `v.t.`'s
-/// DS; and `t.`'s key, once for each of the two signed record sets of that denial.
+/// NS questions at the name and at each ancestor down from it until `v.t.`, which has NS; and
+/// `v.t.`'s DS. (`t.`'s key, which that DS denial's two signed record sets need, is the warm-up's,
+/// kept in the question cache since ADR-217: two DNSKEY questions before.)
 #[tokio::test]
 async fn obs_001_offline_validation_counts_its_questions_by_type() {
     let budget = Duration::from_secs(5);
@@ -4163,7 +4182,7 @@ async fn obs_001_offline_validation_counts_its_questions_by_type() {
     );
     assert_eq!(
         split,
-        Some(vec![1, 3, 1, 2, 0, 0]),
+        Some(vec![1, 3, 1, 0, 0, 0]),
         "insecure-tld-warm by kind: question, ns, ds, dnskey, soa, other"
     );
 }
@@ -4223,7 +4242,7 @@ async fn obs_001_offline_a_question_without_an_answer_is_told_from_its_proofs() 
         asked(&relay) - before,
         "every question counted once: {by_kind:?}"
     );
-    let [question, ns, ds, dnskey, soa, other] = by_kind[..] else {
+    let [question, ns, ds, _, soa, other] = by_kind[..] else {
         panic!("six kinds: {by_kind:?}");
     };
     assert_eq!(
@@ -4231,7 +4250,294 @@ async fn obs_001_offline_a_question_without_an_answer_is_told_from_its_proofs() 
         (1, 0, 1, 1, 0),
         "the question it never got, then the proof's SOA and DS: {by_kind:?}"
     );
-    assert!(dnskey > 0, "the keys of t. for the DS denial: {by_kind:?}");
+    // The keys of t. that the DS denial needs: asked, or (ADR-217) the answer the first validation
+    // kept.
+    let keys =
+        by_kind[QuestionKind::Dnskey.index()] + stats.question_cache_of(QuestionKind::Dnskey, true);
+    assert!(keys > 0, "the keys of t. for the DS denial: {by_kind:?}");
+}
+
+// REQ: DNS-011, NFR-001, NFR-004 (ADR-217) — the validator's question cache: the group's answers to
+// the validator's own NS, DS, DNSKEY and SOA questions, kept for their TTL (15 minutes at most),
+// never for the validation's own question, dropped when a validation that used them ends in doubt,
+// and apart for a bogus answer's second validation.
+
+/// The questions a [`recorder`] got: each name and type, in order.
+type Seen = Arc<std::sync::Mutex<Vec<(Name, RecordType)>>>;
+
+/// A relay in front of `to` that passes every answer on as the server gives it, and records each
+/// question it answered.
+async fn recorder(to: std::net::SocketAddr, edit: Edit) -> (Member, Seen) {
+    let seen: Seen = Arc::default();
+    let log = Arc::clone(&seen);
+    let lag: Lag = Arc::new(move |m: &Message| {
+        if let Some(q) = m.queries.first() {
+            log.lock().unwrap().push((q.name().clone(), q.query_type()));
+        }
+        0
+    });
+    (member_lagged(to, edit, lag).await, seen)
+}
+
+/// How many of `seen`'s questions from the `from`-th on were `name` `rtype`.
+fn seen_from(seen: &Seen, from: usize, name: &str, rtype: RecordType) -> usize {
+    seen.lock().unwrap()[from..]
+        .iter()
+        .filter(|(n_, t)| *n_ == n(name) && *t == rtype)
+        .count()
+}
+
+/// The questions `seen` holds so far.
+fn seen_len(seen: &Seen) -> usize {
+    seen.lock().unwrap().len()
+}
+
+/// A fresh validator and a group of one member, a [`recorder`] in front of a fresh fake upstream
+/// that leaves its answers as `edit` does, with the keys of the root and `t.` validated through it
+/// (as [`warm_tld`]): the validator, its counters, the anchors' directory, the group and what the
+/// recorder saw.
+async fn recorded(edit: Edit) -> (Validator, Arc<Stats>, tempfile::TempDir, Arc<Group>, Seen) {
+    let z = Arc::new(zone());
+    let server = serve(Arc::clone(&z), Arc::new(AtomicUsize::new(0))).await;
+    let (m, seen) = recorder(server, edit).await;
+    let (v, stats, dir) = validator_of(&z);
+    let g = group_at(&[m.addr], Strategy::Failover);
+    warm_tld(&v, &g).await;
+    (v, stats, dir, g, seen)
+}
+
+/// `name` `qtype`'s verdict through `g`.
+async fn verdict_of(v: &Validator, g: &Arc<Group>, name: &str, qtype: u16) -> Verdict {
+    v.resolve(
+        g,
+        question(name, qtype),
+        Duration::from_secs(5),
+        true,
+        false,
+    )
+    .await
+    .unwrap()
+    .verdict
+}
+
+/// REQ: DNS-011, NFR-001 (ADR-217) — a second name in a zone asks again none of the validator's
+/// questions the first one asked: after `x.l.v.t. A`, `edge.v.t. A` asks the NS question at its own
+/// name, and not `v.t.`'s NS or DS (nor `t.`'s key for that DS denial); same verdicts.
+#[tokio::test]
+async fn dns_011_offline_validator_questions_are_asked_once_per_ttl() {
+    let (v, stats, _dir, g, seen) = recorded(as_served()).await;
+    assert_eq!(
+        verdict_of(&v, &g, "x.l.v.t", rtype::A).await,
+        Verdict::Insecure
+    );
+    let mark = seen_len(&seen);
+    assert_eq!(
+        verdict_of(&v, &g, "edge.v.t", rtype::A).await,
+        Verdict::Insecure
+    );
+    let asked = [
+        ("edge.v.t.", RecordType::NS),
+        ("v.t.", RecordType::NS),
+        ("v.t.", RecordType::DS),
+        ("t.", RecordType::DNSKEY),
+    ]
+    .map(|(name, t)| seen_from(&seen, mark, name, t));
+    assert_eq!(
+        asked,
+        [1, 0, 0, 0],
+        "the second name: its own NS question only; v.t.'s NS and DS (and t.'s keys) were kept: {:?}",
+        &seen.lock().unwrap()[mark..]
+    );
+    assert!(stats.question_cache_of(QuestionKind::Ns, true) > 0);
+    assert!(stats.question_cache_of(QuestionKind::Ds, true) > 0);
+}
+
+/// REQ: DNS-011 (ADR-217) — a client's own NS, DS, DNSKEY or SOA question always goes to the
+/// upstream group, also while the question cache holds that question's answer from an earlier
+/// validation's proof; so the member that answered it is the one the validation names (ADR-201).
+#[tokio::test]
+async fn dns_011_offline_question_cache_never_answers_the_validations_question() {
+    let (v, _stats, _dir, g, seen) = recorded(as_served()).await;
+    // Kept: t.'s key (from the warm-up), v.t.'s NS and DS and t.'s SOA... (from this proof).
+    assert_eq!(
+        verdict_of(&v, &g, "x.l.v.t", rtype::A).await,
+        Verdict::Insecure
+    );
+    for (name, qtype, rt) in [
+        ("t", rtype::DNSKEY, RecordType::DNSKEY),
+        ("v.t", rtype::NS, RecordType::NS),
+        ("v.t", rtype::DS, RecordType::DS),
+    ] {
+        let mark = seen_len(&seen);
+        let r = v
+            .resolve(
+                &g,
+                question(name, qtype),
+                Duration::from_secs(5),
+                true,
+                false,
+            )
+            .await
+            .unwrap();
+        assert!(
+            seen_from(&seen, mark, &format!("{name}."), rt) >= 1,
+            "{name} {rt}: the client's question went upstream: {:?}",
+            &seen.lock().unwrap()[mark..]
+        );
+        assert_eq!(
+            r.upstream_id, 1,
+            "{name} {rt}: named by the member that answered it"
+        );
+    }
+}
+
+/// The first answer to `s.t. DNSKEY` replaced by a key of another signer (unsigned, not the one the
+/// DS names): any record set `s.t.` signs is bogus with it. Every later answer as the server gives
+/// it.
+fn forges_the_zone_key_once() -> Edit {
+    let (_, wrong) = zone_signer(&n("s.t."));
+    let done = Arc::new(AtomicBool::new(false));
+    Arc::new(move |m: &mut Message| {
+        let key = m
+            .queries
+            .first()
+            .is_some_and(|q| *q.name() == n("s.t.") && q.query_type() == RecordType::DNSKEY);
+        if key && !done.swap(true, Ordering::Relaxed) {
+            let data = RData::DNSSEC(DNSSECRData::DNSKEY(wrong.clone()));
+            m.answers = vec![Record::from_rdata(n("s.t."), 3600, data)];
+        }
+        true
+    })
+}
+
+/// REQ: DNS-011 (ADR-217) — a poisoned answer in the question cache isn't served again once a
+/// validation used it and ended bogus: the first answer to `s.t.`'s key is forged (and kept), so
+/// `www.s.t. A` is bogus; that validation drops what it used, so `own.w.s.t. A`, signed by the same
+/// zone, asks for the key again, gets the real one, and is secure. (With the forged key still kept
+/// it would be bogus too.)
+#[tokio::test]
+async fn dns_011_offline_a_bogus_validation_drops_the_questions_it_used() {
+    let (v, _stats, _dir, g, seen) = recorded(forges_the_zone_key_once()).await;
+    assert_eq!(
+        verdict_of(&v, &g, "www.s.t", rtype::A).await,
+        Verdict::Bogus,
+        "signed by a key the DS doesn't name"
+    );
+    let mark = seen_len(&seen);
+    assert_eq!(
+        verdict_of(&v, &g, "own.w.s.t", rtype::A).await,
+        Verdict::Secure,
+        "the forged key was dropped, and the real one fetched"
+    );
+    assert_eq!(seen_from(&seen, mark, "s.t.", RecordType::DNSKEY), 1);
+}
+
+/// REQ: DNS-011, NFR-004 (ADR-217) — bogus stays bogus with the question cache cold and warm:
+/// `bad.` (a forged signature in the root) and `forged.s.t.` (a forged CNAME signature in `s.t.`),
+/// through a group of two members (so each is validated once more through the other, ADR-201),
+/// on a fresh validator, and again after the keys of the root, `t.` and `s.t.` and other names'
+/// proofs are kept; and asked twice.
+#[tokio::test]
+async fn dns_011_offline_bogus_stays_bogus_with_a_warm_question_cache() {
+    let z = Arc::new(zone());
+    let budget = Duration::from_secs(5);
+    for warm in [false, true] {
+        let (v, g, _, _, _dir) = setup_members(Arc::clone(&z), 2).await;
+        if warm {
+            for (name, qtype) in [
+                ("a", rtype::A),
+                ("x.t", rtype::A),
+                ("www.s.t", rtype::A),
+                ("alias.s.t", rtype::A),
+                ("x.l.v.t", rtype::A),
+            ] {
+                let r = v
+                    .resolve(&g, question(name, qtype), budget, true, false)
+                    .await;
+                assert!(
+                    r.is_ok_and(|r| matches!(r.verdict, Verdict::Secure | Verdict::Insecure)),
+                    "{name}"
+                );
+            }
+            assert!(v.question_cache_entries() > 0, "the question cache is warm");
+        }
+        for name in ["bad", "forged.s.t", "bad", "forged.s.t"] {
+            let r = v
+                .resolve(&g, question(name, rtype::A), budget, true, false)
+                .await
+                .unwrap();
+            assert_eq!(r.verdict, Verdict::Bogus, "{name}, warm: {warm}");
+        }
+    }
+}
+
+/// REQ: DNS-011, UPS-006 (ADR-217, ADR-201) — a bogus answer's second validation never reads what
+/// the group's question cache kept: `s.t.`'s key, kept by `own.w.s.t. A` through the first member,
+/// is asked of the second member again when `www.s.t. A` (stripped of its signature by the first
+/// member, so bogus) is validated once more through it, and served secure from there.
+#[tokio::test]
+async fn dns_011_offline_retry_never_reads_the_groups_question_cache() {
+    let z = Arc::new(zone());
+    let server = serve(Arc::clone(&z), Arc::new(AtomicUsize::new(0))).await;
+    let first = member(server, strips_www(), 0).await;
+    let (second, seen) = recorder(server, as_served()).await;
+    let (v, stats, _dir) = validator_of(&z);
+    let g = group_at(&[first.addr, second.addr], Strategy::Failover);
+    warm_tld(&v, &g).await;
+    assert_eq!(
+        verdict_of(&v, &g, "own.w.s.t", rtype::A).await,
+        Verdict::Secure
+    );
+    assert_eq!(seen_len(&seen), 0, "the second member wasn't asked yet");
+    let r = v
+        .resolve(
+            &g,
+            question("www.s.t", rtype::A),
+            Duration::from_secs(5),
+            true,
+            false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        (r.verdict, r.upstream_id, r.retried_from, retries(&stats)),
+        (Verdict::Secure, 2, 1, [1, 0, 0]),
+        "bogus at the first member, served secure from the second"
+    );
+    assert_eq!(
+        seen_from(&seen, 0, "s.t.", RecordType::DNSKEY),
+        1,
+        "the second validation asked for s.t.'s key itself: {:?}",
+        seen.lock().unwrap()
+    );
+}
+
+/// REQ: DNS-011, NFR-004 (ADR-217) — validations running at once share their questions: the A,
+/// AAAA and HTTPS questions of one name in `v.t.`, asked together, ask `edge.v.t.`'s NS, `v.t.`'s
+/// NS and `v.t.`'s DS once each (three times each without the question cache), with the same
+/// verdicts.
+#[tokio::test]
+async fn dns_011_offline_concurrent_validations_share_their_questions() {
+    let (v, _stats, _dir, g, seen) = recorded(as_served()).await;
+    let mark = seen_len(&seen);
+    let (a, aaaa, https) = tokio::join!(
+        verdict_of(&v, &g, "edge.v.t", rtype::A),
+        verdict_of(&v, &g, "edge.v.t", rtype::AAAA),
+        verdict_of(&v, &g, "edge.v.t", rtype::HTTPS),
+    );
+    assert_eq!([a, aaaa, https], [Verdict::Insecure; 3]);
+    let asked = [
+        ("edge.v.t.", RecordType::NS),
+        ("v.t.", RecordType::NS),
+        ("v.t.", RecordType::DS),
+    ]
+    .map(|(name, t)| seen_from(&seen, mark, name, t));
+    assert_eq!(
+        asked,
+        [1, 1, 1],
+        "each once: {:?}",
+        &seen.lock().unwrap()[mark..]
+    );
 }
 
 /// NFR-001 — a UDP relay in front of `to`: counts the questions in `asked`, and holds back each
