@@ -562,7 +562,7 @@
       "type": "object",
       "properties": {
         "bot_token_file": {
-          "description": "REQ: OBS-010 (ADR-205) — `telegram`: a file holding the bot's token, so it stays out of the\nconfig and Git.",
+          "description": "REQ: OBS-010 (ADR-209) — `telegram`: a file holding the bot's token, so it stays out of the\nconfig and Git.",
           "type": [
             "string",
             "null"
