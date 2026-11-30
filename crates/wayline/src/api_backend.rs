@@ -5583,8 +5583,8 @@ fn local_file_guard(w: &ManagedWrite, current: Option<&str>) -> Result<(), Probl
 }
 
 /// REQ: OBS-010, API-002 (ADR-179) — the credential-file fields an alert destination (as JSON)
-/// names.
-fn credential_fields(d: &serde_json::Value) -> Vec<&'static str> {
+/// names. (`pub(crate)` for `alerts`' test that every such field is guarded everywhere.)
+pub(crate) fn credential_fields(d: &serde_json::Value) -> Vec<&'static str> {
     ["token_file", "password_file", "bot_token_file"]
         .into_iter()
         .filter(|f| d.get(*f).is_some_and(|v| !v.is_null()))
@@ -5640,7 +5640,10 @@ fn router_guard(w: &ManagedWrite) -> Result<(), Problem> {
 /// names is in a folder meant for secrets ([`crate::secret_path`]): otherwise a 422 that names the
 /// field and the folders. The message is the same whatever is, or isn't, at that path. Blocking
 /// (the check may look at the filesystem; writes are planned on a blocking thread).
-fn credential_place(d: &wayline_config::AlertDestination, data_dir: &str) -> Result<(), Problem> {
+pub(crate) fn credential_place(
+    d: &wayline_config::AlertDestination,
+    data_dir: &str,
+) -> Result<(), Problem> {
     for (field, path) in [
         ("bot_token_file", &d.bot_token_file),
         ("token_file", &d.token_file),

@@ -464,6 +464,80 @@ name = \"pi\"
         assert_eq!(bytes(&back), bytes(&primary("")));
     }
 
+    // REQ: CLU-010, OBS-010 (ADR-209) — Telegram destinations add `chat_id` and `bot_token_file`
+    // (not written when unset) and let `url` be left out: alerts with no Telegram destination send
+    // the shared bytes the build before them sent, so a replica one version behind still reads them.
+    // `BEFORE` is that build's shared part of this configuration, every other kind's fields set.
+    #[test]
+    fn clu_010_alert_destinations_serialize_unchanged_without_telegram_fields() {
+        const BEFORE: &str = r#"{"alerts":{"destination":[{"name":"hook","type":"webhook","url":"https://hooks.example/alert"},{"name":"phone","token_file":"/run/secrets/ntfy-token","type":"ntfy","url":"https://ntfy.sh/my-home-dns"},{"name":"push","token_file":"/run/secrets/gotify-token","type":"gotify","url":"https://gotify.example"},{"name":"chat","type":"slack","url":"https://hooks.slack.example/services/x"},{"from":"dns@example.com","name":"inbox","password_file":"/run/secrets/smtp-password","tls_ca":"/etc/wayline/mail-ca.pem","to":["me@example.com","you@example.com"],"type":"email","url":"smtp://smtp.example.com:587","username":"dns@example.com"}],"interval_secs":45,"rule":[{"enabled":true,"for_secs":60,"name":"upstreams","to":["phone","inbox"],"when":"upstream_down"},{"enabled":false,"for_secs":120,"name":"servfail","threshold":7.5,"to":["hook","push","chat"],"when":"servfail_rate"}]}}"#;
+        let primary = load(
+            r#"
+[alerts]
+interval_secs = 45
+
+[[alerts.destination]]
+name = "hook"
+type = "webhook"
+url = "https://hooks.example/alert"
+
+[[alerts.destination]]
+name = "phone"
+type = "ntfy"
+url = "https://ntfy.sh/my-home-dns"
+token_file = "/run/secrets/ntfy-token"
+
+[[alerts.destination]]
+name = "push"
+type = "gotify"
+url = "https://gotify.example"
+token_file = "/run/secrets/gotify-token"
+
+[[alerts.destination]]
+name = "chat"
+type = "slack"
+url = "https://hooks.slack.example/services/x"
+
+[[alerts.destination]]
+name = "inbox"
+type = "email"
+url = "smtp://smtp.example.com:587"
+from = "dns@example.com"
+to = ["me@example.com", "you@example.com"]
+username = "dns@example.com"
+password_file = "/run/secrets/smtp-password"
+tls_ca = "/etc/wayline/mail-ca.pem"
+
+[[alerts.rule]]
+name = "upstreams"
+when = "upstream_down"
+to = ["phone", "inbox"]
+
+[[alerts.rule]]
+name = "servfail"
+when = "servfail_rate"
+threshold = 7.5
+for_secs = 120
+enabled = false
+to = ["hook", "push", "chat"]
+"#,
+        );
+        let shared = serde_json::to_string(&shared_part(&primary)).unwrap();
+        println!("clu_010 shared part: {shared}");
+        assert_eq!(shared, BEFORE, "the shared bytes changed");
+
+        // What that build sends, this one reads, and sends on unchanged.
+        let replica = with_shared(
+            &load("[node]\nname = \"pi\"\n"),
+            &serde_json::from_str(BEFORE).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            serde_json::to_string(&shared_part(&replica)).unwrap(),
+            BEFORE
+        );
+    }
+
     #[test]
     fn clu_006_local_sections_stay_and_shared_ones_come_from_the_primary() {
         let primary = load(

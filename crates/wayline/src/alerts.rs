@@ -1973,6 +1973,158 @@ mod tests {
         assert!(!s.stale(&third));
     }
 
+    /// REQ: OBS-010, API-002, OPS-011 (ADR-179, ADR-209) — every credential file an alert
+    /// destination of any kind can name is guarded at each place that lists them: the API's
+    /// administrator rule (`credential_fields`) and folder rule (`credential_place`), the check
+    /// before sending (`refused`), its fail-closed stand-in when that check can't run
+    /// (`Refusals::take`), and the support package's table, which keeps the destination's other
+    /// secrets out too. The table here is held to the configuration's schema, so a new kind or field
+    /// fails this test until it is placed in it.
+    #[test]
+    fn obs_010_every_alert_credential_field_is_guarded() {
+        use serde_json::Value;
+        use wayline_support::classify::{Class, class_of};
+
+        /// Every string under an `enum` or a `const` in `v`.
+        fn words(v: &Value, out: &mut Vec<String>) {
+            match v {
+                Value::Object(m) => {
+                    for (k, x) in m {
+                        match (k.as_str(), x) {
+                            ("enum", Value::Array(a)) => {
+                                out.extend(a.iter().filter_map(Value::as_str).map(str::to_owned));
+                            }
+                            ("const", Value::String(s)) => out.push(s.clone()),
+                            _ => words(x, out),
+                        }
+                    }
+                }
+                Value::Array(a) => a.iter().for_each(|x| words(x, out)),
+                _ => {}
+            }
+        }
+
+        // Each kind with the credential files it reads (the node sends what they hold).
+        let kinds: &[(&str, &[&str])] = &[
+            ("webhook", &[]),
+            ("ntfy", &["token_file"]),
+            ("gotify", &["token_file"]),
+            ("telegram", &["bot_token_file"]),
+            ("slack", &[]),
+            ("email", &["password_file"]),
+        ];
+        // A destination's other secrets, which the support package leaves out.
+        let secrets = ["chat_id", "username"];
+        // The rest of a destination.
+        let other = ["name", "type", "url", "from", "to", "tls_ca"];
+
+        let schema = serde_json::to_value(wayline_config::json_schema()).unwrap();
+        let defs = schema
+            .get("$defs")
+            .or_else(|| schema.get("definitions"))
+            .unwrap();
+        let mut in_schema = Vec::new();
+        words(&defs["AlertKind"], &mut in_schema);
+        in_schema.sort_unstable();
+        let mut here: Vec<&str> = kinds.iter().map(|(k, _)| *k).collect();
+        here.sort_unstable();
+        assert_eq!(
+            in_schema, here,
+            "every kind of destination is in this table"
+        );
+        let credentials: HashSet<&str> =
+            kinds.iter().flat_map(|(_, f)| f.iter().copied()).collect();
+        let mut in_schema: Vec<&str> = defs["AlertDestination"]["properties"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        in_schema.sort_unstable();
+        let mut here: Vec<&str> = credentials
+            .iter()
+            .copied()
+            .chain(secrets)
+            .chain(other)
+            .collect();
+        here.sort_unstable();
+        assert_eq!(
+            in_schema, here,
+            "every field of a destination is in this table, once"
+        );
+
+        let data_dir = "/var/lib/wayline-test";
+        let config = |d: Value| {
+            let mut cfg = Config::default();
+            cfg.node.data_dir = wayline_config::SafeString::new(data_dir).unwrap();
+            cfg.alerts.destination = vec![serde_json::from_value(d).unwrap()];
+            cfg
+        };
+        for (kind, files) in kinds {
+            // Without a credential file: none of the guards holds it.
+            let plain = serde_json::json!({ "name": "d", "type": kind });
+            assert!(
+                crate::api_backend::credential_fields(&plain).is_empty(),
+                "{kind}"
+            );
+            let cfg = config(plain);
+            assert!(refused(&cfg, &[]).is_empty(), "{kind}");
+            let mut s = Refusals::default();
+            s.take(&Arc::new(cfg), None);
+            assert_eq!(s.reason("d"), None, "{kind}");
+
+            for field in *files {
+                let at = format!("{kind}.{field}");
+                let mut d = serde_json::json!({ "name": "d", "type": kind });
+                d[*field] = "/etc/wayline/secret".into();
+                // The API: only an administrator sets it, and only in a folder for secrets.
+                assert!(
+                    crate::api_backend::credential_fields(&d).contains(field),
+                    "{at}: credential_fields"
+                );
+                let outside = serde_json::from_value(d.clone()).unwrap();
+                let p = crate::api_backend::credential_place(&outside, data_dir).unwrap_err();
+                assert!(
+                    p.detail.contains(&format!("`{field}`")),
+                    "{at}: credential_place: {}",
+                    p.detail
+                );
+                // Before sending: a file outside those folders isn't read or sent to.
+                let r = refused(&config(d.clone()), &[]);
+                assert!(
+                    r.get("d")
+                        .is_some_and(|why| why.contains(&format!("`{field}`"))),
+                    "{at}: refused: {r:?}"
+                );
+                // When that check can't run, it isn't sent either, wherever the file is.
+                d[*field] = "/run/secrets/secret".into();
+                let cfg = config(d);
+                assert!(
+                    refused(&cfg, &[]).is_empty(),
+                    "{at}: in a folder for secrets"
+                );
+                let mut s = Refusals::default();
+                s.take(&Arc::new(cfg), None);
+                assert_eq!(s.reason("d"), Some(UNCHECKED), "{at}: Refusals::take");
+                // The support package: a path, redacted, never shown as it is.
+                assert!(
+                    matches!(
+                        class_of(&format!("alerts.destination[].{field}")),
+                        Some(Class::Scan | Class::Secret)
+                    ),
+                    "{at}: the support package's table"
+                );
+            }
+        }
+        for field in secrets {
+            assert_eq!(
+                class_of(&format!("alerts.destination[].{field}")),
+                Some(Class::Secret),
+                "{field}: the support package's table"
+            );
+        }
+    }
+
     /// REQ: CLU-013 — `rollout_failed` goes out once per failed version; `cluster_pinned` fires
     /// while pinned (after its `for_secs`) and resolves when unpinned.
     #[test]
