@@ -307,6 +307,30 @@ grep -q '欢迎使用 Wayline' "$E/env.out" || { cat "$E/env.out"; fail "ops_004
 [ -f "$E/hostname.env" ] || { cat "$E/env.out"; fail "ops_004_wayline_lang_is_not_passed_on: the fake hostname wasn't run"; }
 ! grep -q '^WAYLINE_LANG=' "$E/hostname.env" || fail "ops_004_wayline_lang_is_not_passed_on: a program the installer ran got $(grep '^WAYLINE_LANG=' "$E/hostname.env")"
 echo "ok ops_004_wayline_lang_is_not_passed_on"
+# REQ: OPS-004 — --help is in the language of the last valid --lang on the command line, before or
+# after --help (else WAYLINE_LANG's); an invalid tag after --help is ignored, and anything else
+# after it is not read, as before.
+help_is() { # en|zh WAYLINE_LANG args...
+  local want=$1 env=$2 out
+  shift 2
+  out=$(WAYLINE_LANG="$env" sh deploy/systemd/install.sh "$@" 2>&1) \
+    || { printf '%s\n' "$out"; fail "ops_004_help_follows_lang_in_any_order: $* exited non-zero"; }
+  case "$want" in
+    zh) printf '%s\n' "$out" | grep -q '^用法：sudo sh install.sh' ;;
+    en) printf '%s\n' "$out" | grep -q '^# Options:' && ! printf '%s\n' "$out" | grep -q '用法' ;;
+  esac || { printf '%s\n' "$out" | head -n 3; fail "ops_004_help_follows_lang_in_any_order: WAYLINE_LANG=$env $* isn't the $want help"; }
+}
+help_is zh en --help --lang zh-Hans
+help_is zh en --lang zh-Hans --help
+help_is zh en -h --lang ZH-HANS
+help_is en en --help --lang zh-Hans --lang en
+help_is en en --lang zh-Hans --help --lang en
+help_is en en --help
+help_is en en --help --lang -x
+help_is en en --help --bogus
+help_is zh zh-Hans --help
+help_is en zh-Hans --help --lang en
+echo "ok ops_004_help_follows_lang_in_any_order"
 
 # Without a terminal (piped or automated) nothing is asked: the starter config.
 sh deploy/systemd/install.sh --config-only "$E/piped.toml" < /dev/null > "$E/piped.out" 2>&1

@@ -91,6 +91,9 @@ ui_lang_tag() { # tag → en, zh-Hans, or the tag itself (a placeholder, English
     *) printf '%s\n' "$1" ;;
   esac
 }
+ui_lang_valid() { # a --lang value: letters, digits, `.`, `_` and `-`, not first (spelled out, not ranges)
+  case "$1" in ''|-*|*[!abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-]*) return 1 ;; esac
+}
 ui_lang_locale() { # the process locale's language: one this installer has, else English
   _ui_locale="$(ui_lang_key "${LC_ALL:-${LC_MESSAGES:-${LANG:-}}}")"
   case "$_ui_locale" in
@@ -566,13 +569,19 @@ while [ $# -gt 0 ]; do
     --lang)
       shift
       { [ $# -gt 0 ] && [ -n "$1" ]; } || die_msg err_lang_missing
-      case "$1" in -*|*[!abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-]*) die_msg err_lang "$1" ;; esac
+      ui_lang_valid "$1" || die_msg err_lang "$1"
       UI_LANG="$(ui_lang_tag "$1")" ;;
     --config-only) shift; [ $# -gt 0 ] || die_msg err_config_only_file; CONFIG_ONLY=$1 ;;
     --uninstall) UNINSTALL=yes ;;
     --purge) PURGE=yes ;;
     --keep-resolver) RESTORE_RESOLVER=no ;;
     -h|--help)
+      # REQ: OPS-004 — in the language of the last valid --lang, before or after --help; nothing else
+      # after --help is read.
+      while [ $# -gt 1 ]; do
+        shift
+        if [ "$1" = --lang ] && [ $# -gt 1 ] && ui_lang_valid "$2"; then UI_LANG="$(ui_lang_tag "$2")"; fi
+      done
       if [ "$UI_LANG" = zh-Hans ]; then usage_zh_hans
       else sed -n '2,/^set -eu$/{/^#/p;}' "$0"; fi
       exit 0 ;;
