@@ -250,11 +250,11 @@ match = ["10.0.0.30", "id:fake-gamma-3"]
         );
         assert_eq!(n.name(&client_id::key("laptop")), Some("laptop"));
         assert_eq!(n.device("tv"), None, "no ID: its address is its key");
-        assert!(
+        assert_eq!(
             refs(&table(
                 "[[client]]\nname = \"tv\"\nmatch = [\"10.0.0.20\"]\n"
-            ))
-            .is_empty()
+            )),
+            Vec::new()
         );
     }
 

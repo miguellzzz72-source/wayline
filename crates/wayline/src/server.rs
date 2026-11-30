@@ -2063,7 +2063,7 @@ fn save_cache(cfg: &Config, cache: &Cache) {
 /// REQ: OPS-009 — validate the whole new config, then swap; on any error keep serving the
 /// running configuration.
 // Everything a reload swaps; grouping it would only rename the parameters.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)] // a reload's steps, one after another
 async fn reload(
     files: &[PathBuf],
     current: &mut Config,

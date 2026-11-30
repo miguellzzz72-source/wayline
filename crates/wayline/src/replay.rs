@@ -319,8 +319,11 @@ mod tests {
         }
     }
 
-    /// `client-refs.json` with these spans: (from, to, [(client_ref, key)]).
-    fn snapshot(data: &std::path::Path, spans: &[(u64, Option<u64>, Vec<(u32, [u8; 16])>)]) {
+    /// One saved span: from, to, and `(client_ref, key)` pairs.
+    type SavedSpan = (u64, Option<u64>, Vec<(u32, [u8; 16])>);
+
+    /// `client-refs.json` with these spans.
+    fn snapshot(data: &std::path::Path, spans: &[SavedSpan]) {
         let spans: Vec<serde_json::Value> = spans
             .iter()
             .map(|(from, to, refs)| {
