@@ -1164,10 +1164,13 @@ export interface paths {
          * @description Every node side by side over the same window: answered count, q/s, SERVFAIL share, slow
          *     share, from-cache share, upstream failure share (each with a Wilson 95 % interval), p50 and
          *     p99 (from the latency histograms), and per-node sparkline series. `findings` names a node
-         *     that deviates from the others (`odd`: robust z ≥ 3 against the others' median and MAD with
-         *     three or more nodes, non-overlapping intervals with two) with the time it started
-         *     (`oddSince`), and `note`s a node that only looks worse because it has the same bad count on a
-         *     much smaller base. Use it to answer "is something odd with that node?". Nodes that didn't
+         *     that deviates from the others (`odd`: robust z ≥ 3 against the others' median and MAD, with
+         *     three or more nodes) with the time it started (`oddSince`), and `note`s a node that only looks
+         *     worse because it has the same bad count on a much smaller base. With exactly two nodes that
+         *     have a base for a metric, a difference by more than chance (non-overlapping intervals and a
+         *     floored gap) is `differs`, with the same evidence and `oddSince`: clients pick their resolver,
+         *     so two nodes see different clients, and `differs` is not a fault. `slowMs` is the latency
+         *     objective's threshold. Use it to answer "is something odd with that node?". Nodes that didn't
          *     answer are in `missingNodes`. Example: `GET /api/v1/cluster/compare?from=-24h`.
          */
         get: operations["cluster_compare"];
@@ -6881,7 +6884,7 @@ export interface components {
         };
         /** @description REQ: OBS-028 — every node side by side over one window. */
         NodeCompare: {
-            /** @description `odd` findings first, then notes. */
+            /** @description `odd` findings first, then `differs`, then notes. */
             findings: components["schemas"]["NodeFinding"][];
             from: string;
             /** @description Nodes that didn't answer; the findings cover the rest. */
@@ -6911,8 +6914,10 @@ export interface components {
             detail: string;
             label: string;
             /**
-             * @description `odd` (it deviates from the others) or `note` (it looks worse only because its base is
-             *     smaller). Never an error: this is a lens, not a condition.
+             * @description `odd` (it deviates from the others), `differs` (two nodes, ADR-219: their shares or
+             *     latencies differ by more than chance, which with two nodes usually follows which clients
+             *     each node serves; not a fault), or `note` (it looks worse only because its base is smaller).
+             *     Never an error: this is a lens, not a condition.
              */
             level: string;
             /** @description `servfailPct`, `slowPct`, `fromCachePct`, `upstreamFailPct`, `p50Us`, or `p99Us`. */
