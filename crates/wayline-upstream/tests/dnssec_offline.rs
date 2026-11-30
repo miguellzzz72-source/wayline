@@ -4540,6 +4540,55 @@ async fn dns_011_offline_concurrent_validations_share_their_questions() {
     );
 }
 
+/// REQ: DNS-011, NFR-004 (ADR-217, ADR-098) — a lookup that runs out of time takes the questions
+/// it was asking with it, so the unsigned-zone proof that runs then asks them itself: the first
+/// answer to `v.t.`'s DS is held back 3 s, so `x.l.v.t. A`'s lookup (whose library walk asks that
+/// DS) runs out of its share of the deadline; the proof asks `v.t.`'s SOA and DS again, gets them
+/// at once, and proves the zone unsigned: insecure, fetched without validation, and remembered (the
+/// next name there asks nothing). The group's handle was made with a 5 s budget, so the held
+/// question is still being asked when the lookup gives up.
+#[tokio::test]
+async fn dns_011_offline_a_timed_out_lookup_does_not_hold_up_its_rescue() {
+    let z = Arc::new(zone());
+    let server = serve(Arc::clone(&z), Arc::new(AtomicUsize::new(0))).await;
+    let held = Arc::new(AtomicBool::new(false));
+    let first_ds: Lag = Arc::new(move |m: &Message| {
+        let ds = m
+            .queries
+            .first()
+            .is_some_and(|q| q.query_type() == RecordType::DS);
+        if ds && asks_for(m, "v.t.") && !held.swap(true, Ordering::Relaxed) {
+            3_000
+        } else {
+            0
+        }
+    });
+    let relay = member_lagged(server, as_served(), first_ds).await;
+    let (v, _stats, _dir) = validator_of(&z);
+    let g = group_at(&[relay.addr], Strategy::Failover);
+    warm_tld(&v, &g).await;
+    let r = v
+        .resolve(
+            &g,
+            question("x.l.v.t", rtype::A),
+            Duration::from_secs(1),
+            true,
+            false,
+        )
+        .await;
+    assert!(
+        matches!(&r, Ok(v) if v.verdict == Verdict::Insecure && v.bytes.is_empty()),
+        "the proof found v.t. unsigned after the lookup gave up: {:?}",
+        r.map(|v| v.verdict)
+    );
+    let before = asked(&relay);
+    assert_eq!(
+        verdict_of(&v, &g, "edge.v.t", rtype::A).await,
+        Verdict::Insecure
+    );
+    assert_eq!(asked(&relay), before, "v.t. remembered: nothing asked");
+}
+
 /// NFR-001 — a UDP relay in front of `to`: counts the questions in `asked`, and holds back each
 /// answer by `hop` milliseconds (read when its question arrives), each answer on its own, as a
 /// network round trip: questions asked at once are answered at once.
