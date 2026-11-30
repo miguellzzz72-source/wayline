@@ -974,7 +974,7 @@ fn telegram_payload(chat: &str, text: &str) -> Result<String, String> {
     Ok(serde_json::json!({"chat_id": chat, "text": text}).to_string())
 }
 
-/// REQ: OBS-010 (ADR-205) — the Bot API address for `token` (what the token file holds), which
+/// REQ: OBS-010 (ADR-209) — the Bot API address for `token` (what the token file holds), which
 /// goes in the path: anything but `<digits>:<letters, digits, - and _>` is refused, without
 /// repeating it.
 fn telegram_url(token: &str) -> Result<String, String> {
@@ -993,7 +993,7 @@ fn telegram_url(token: &str) -> Result<String, String> {
     Ok(format!("https://api.telegram.org/bot{token}/sendMessage"))
 }
 
-/// REQ: OBS-010 (ADR-205) — why the Bot API refused a message, in its own words when it gives
+/// REQ: OBS-010 (ADR-209) — why the Bot API refused a message, in its own words when it gives
 /// them (`chat not found`, `Too Many Requests: retry after 5`), bounded and on one line.
 fn telegram_error(status: http::StatusCode, body: &[u8]) -> String {
     let said = serde_json::from_slice::<serde_json::Value>(body)
@@ -1771,7 +1771,7 @@ mod tests {
         );
     }
 
-    /// REQ: OBS-010 (ADR-205) — the token goes in the path, so only a token's characters may, and
+    /// REQ: OBS-010 (ADR-209) — the token goes in the path, so only a token's characters may, and
     /// a refusal doesn't repeat what the file holds.
     #[test]
     fn obs_010_telegram_url_takes_only_a_bot_token() {
@@ -1799,7 +1799,7 @@ mod tests {
         }
     }
 
-    /// REQ: OBS-010 (ADR-205) — a refusal says why in Telegram's words, on one bounded line; a
+    /// REQ: OBS-010 (ADR-209) — a refusal says why in Telegram's words, on one bounded line; a
     /// body that isn't the Bot API's is left out.
     #[test]
     fn obs_010_telegram_error_says_why() {

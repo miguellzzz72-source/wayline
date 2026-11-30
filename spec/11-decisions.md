@@ -4068,7 +4068,7 @@ REQ: FLT-004, API-002, AGT-004, AGT-009, CLU-002, OBS-005.
 
 REQ: T8.2, API-010, FLT-006, API-002, CLU-009.
 
-## ADR-205 — Telegram alert destinations: `type = "telegram"` with `chat_id` and `bot_token_file`, sent to the Bot API's fixed address as plain text (Proposed)
+## ADR-209 — Telegram alert destinations: `type = "telegram"` with `chat_id` and `bot_token_file`, sent to the Bot API's fixed address as plain text (Proposed)
 **Context:** OBS-010, GitHub issue #129. Telegram's Bot API takes a message as `POST https://api.telegram.org/bot<token>/sendMessage` with `chat_id` and `text`. The `webhook` kind can't send that: its body is fixed, and the token would have to be in `url`, which is in the configuration, Git, and the Alerts page.
 
 **Decision:**

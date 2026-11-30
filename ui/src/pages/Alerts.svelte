@@ -45,7 +45,7 @@
     // the file is in a folder meant for secrets.
     { key: 'password_file', label: t('Password file (email)'), type: 'text', placeholder: '/run/secrets/smtp-password',
       help: t('A file on the node holding the password (a Gmail app password, for example). The password itself never goes through the UI. An administrator sets this. Use a file under /run/secrets, /etc/wayline-secrets or the data directory\'s secrets folder.') },
-    // REQ: OBS-010 (ADR-205)
+    // REQ: OBS-010 (ADR-209)
     { key: 'chat_id', label: t('Chat ID (Telegram)'), type: 'text', placeholder: '-1001234567890',
       help: t('A chat\'s ID (a group\'s starts with -), or a public channel\'s @name. Add the bot to it first, or start a private chat with the bot.') },
     { key: 'bot_token_file', label: t('Bot token file (Telegram)'), type: 'text', placeholder: '/run/secrets/telegram-bot-token',

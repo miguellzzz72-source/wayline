@@ -1396,7 +1396,7 @@ pub struct AlertDestination {
     /// Left out for `telegram`.
     #[serde(default)]
     pub url: SafeString,
-    /// REQ: OBS-010 (ADR-205) — `telegram`: a file holding the bot's token, so it stays out of the
+    /// REQ: OBS-010 (ADR-209) — `telegram`: a file holding the bot's token, so it stays out of the
     /// config and Git.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bot_token_file: Option<SafeString>,
