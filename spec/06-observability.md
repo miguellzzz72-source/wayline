@@ -185,7 +185,7 @@ A custom, append-only columnar segment format optimized for "filter by time, cli
 **Client naming:** sources merged in priority order: user-assigned name → DHCP lease (the router's, through the UniFi/OPNsense API; Wayline runs no DHCP server, ADR-091) → reverse PTR via the conditional-forwarding upstream → mDNS/NetBIOS (P2) → IP. MAC vendor lookup via a shipped OUI table.
 
 ## 8. Alerts (OBS-010)
-Rule examples: upstream breaker open > 1 min; node missing from cluster > 2 min; snapshot lag > 3 versions; NXDOMAIN storm; new client seen; device anomaly (OBS-013: rate spike, domain volume, drift, beaconing); list fetch failing for > 48 h; qlog disk > 90% of budget. Destinations: webhook, ntfy, Gotify, SMTP, Slack-compatible webhook. Alerts are evaluated on the primary only, using federated data.
+Rule examples: upstream breaker open > 1 min; node missing from cluster > 2 min; snapshot lag > 3 versions; NXDOMAIN storm; new client seen; device anomaly (OBS-013: rate spike, domain volume, drift, beaconing); list fetch failing for > 48 h; qlog disk > 90% of budget. Destinations: webhook, ntfy, Gotify, Telegram, SMTP, Slack-compatible webhook. Alerts are evaluated on the primary only, using federated data.
 
 ### 8.2 Service-level objectives (OBS-016, ADR-105)
 Two objectives over every node's answers (`[slo]`, on by default): **availability**, the share of responses (any RCODE) that aren't SERVFAIL (target 99.9%), and **latency**, the share of timed queries (all but `dropped`) answered within `latency_ms` (99% within 250 ms; the threshold must be a bucket bound of `wayline_query_duration_seconds`, so Prometheus computes the same SLI). Dropped queries have no answer and count for neither.

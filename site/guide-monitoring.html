@@ -146,7 +146,7 @@ window_days = 30             # 1 to 90</code></pre>
 
 <section id="alerts">
   <h2>Get alerts somewhere</h2>
-  <p>Alerts have two parts: <b>destinations</b> (where messages go: <code>email</code>, <code>ntfy</code>, <code>gotify</code>, <code>slack</code>, or <code>webhook</code>) and <b>rules</b> (what to watch, and which destinations to tell).</p>
+  <p>Alerts have two parts: <b>destinations</b> (where messages go: <code>email</code>, <code>ntfy</code>, <code>gotify</code>, <code>telegram</code>, <code>slack</code>, or <code>webhook</code>) and <b>rules</b> (what to watch, and which destinations to tell).</p>
   <div class="tabs">
     <div role="tablist" aria-label="Alert setup">
       <button role="tab" type="button">Web UI</button>
@@ -167,7 +167,7 @@ interval_secs = 30                       # how often rules are checked
 
 [[alerts.destination]]
 name = "phone"
-type = "ntfy"                            # webhook | ntfy | gotify | slack | email
+type = "ntfy"                            # webhook | ntfy | gotify | telegram | slack | email
 url = "https://ntfy.sh/my-home-dns"
 # token_file = "/run/secrets/ntfy-token" # an access token, kept out of the config
 
@@ -185,7 +185,7 @@ to = ["phone"]</code></pre>
         <li><code>POST /api/v1/alerts/destinations/{name}/test</code>: send a test message.</li>
       </ul>
       <p class="muted">Agent tokens need <code>config:write:alerts</code>. Only file paths for secrets go through the API.</p>
-      <p class="muted"><b>Credential files are set by an administrator:</b> a destination that names <code>token_file</code> or <code>password_file</code> is added or changed in the UI or the API only by an admin (not by an agent token), because the node sends what the file holds to the destination. The operator role still covers every other destination, deleting any, and <b>Send test</b>. Destinations in the config files aren't affected.</p>
+      <p class="muted"><b>Credential files are set by an administrator:</b> a destination that names <code>token_file</code>, <code>password_file</code> or <code>bot_token_file</code> is added or changed in the UI or the API only by an admin (not by an agent token), because the node sends what the file holds to the destination. The operator role still covers every other destination, deleting any, and <b>Send test</b>. Destinations in the config files aren't affected.</p>
       <p class="muted"><b>Where the file lives:</b> a path set in the UI or the API is under <code>/run/secrets/</code> (Docker and Compose secrets), <code>/etc/wayline-secrets/</code> (the Helm chart's <code>secretMounts</code>), or the data directory's <code>secrets/</code> folder; anything else is refused. After an upgrade, a destination made in the UI whose file is elsewhere stops sending (the log and the Alerts page say why) until an admin saves it with a file in one of those folders; then review the UI-made destinations that have a credential file. Paths in a node's own config files can be anywhere; a destination a node took from another (a replica, a promoted primary) is checked unless its own files define it the same way, so after a failover the new primary doesn't send to one whose file is elsewhere until the file moves into a folder or that node's files define it too. Prefer <code>https://</code> for a destination with a token: an <code>http://</code> host can be pointed elsewhere by anyone who may add local names.</p>
     </div>
   </div>
