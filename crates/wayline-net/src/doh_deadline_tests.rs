@@ -1,15 +1,15 @@
 //! REQ: DNS-003 (ADR-215) — DoH requests have a deadline and idle connections close, like the
 //! DoT listener's ("Slow and silent clients" in docs/running.md), end to end against a real
-//! listener with a test CA. A raw HTTP/2 client (frames written by hand) plays a client that
-//! never makes room for its answers, one that never finishes its POST, and one that stays idle
-//! while it answers every PING; and also clients that must not notice: a slow reader that keeps
-//! taking its answer, and a connection reused after a pause.
+//! listener with a test CA. A raw HTTP/2 client (frames written by hand) and hyper's client play
+//! clients that give no room for their answers, don't finish their POST, or stay idle while
+//! they answer every PING; and clients that must not notice: a slow reader that keeps taking its
+//! answer, and a connection used again after a pause.
 //!
-//! These unit tests run with the smaller limits `doh.rs` sets under `cfg(test)`: a request
-//! waits at most 1 s on its client, a connection with no request closes after 3 s, a connection
-//! the listener ends has 1 s for its other requests, and the watch looks every 50 ms. So a
-//! stalled request ends its connection after about 2.1 s, an idle one after about 3.1 s;
-//! [`BOUND`] leaves room for a loaded machine.
+//! These unit tests run with the smaller limits `doh.rs` sets under `cfg(test)`: a POST has 1 s
+//! for its body and an answer 1 s for room for its next part, a connection with no request
+//! closes after 3 s, a connection the listener ends has 1 s for its other requests, and the
+//! watch looks every 50 ms. So an answer with no room ends its connection after about 2.1 s, an
+//! idle one after about 3.1 s; [`BOUND`] leaves room for a loaded machine.
 
 use std::path::PathBuf;
 use std::sync::atomic::Ordering::Relaxed;
@@ -72,12 +72,27 @@ fn server(
     DohServer,
     Arc<impl Fn(&[u8], &RequestMeta, &mut [u8]) -> Response + Send + Sync + 'static>,
 ) {
+    server_after(len, Duration::ZERO)
+}
+
+/// [`server`] whose handler takes `delay` to answer (as an upstream would).
+#[allow(clippy::type_complexity)]
+fn server_after(
+    len: usize,
+    delay: Duration,
+) -> (
+    DohServer,
+    Arc<impl Fn(&[u8], &RequestMeta, &mut [u8]) -> Response + Send + Sync + 'static>,
+) {
     let store = CertStore::load(fixture("a.crt"), fixture("a.key")).unwrap();
     let mut cfg = DohConfig::new("127.0.0.1:0".parse().unwrap(), store);
     cfg.max_connections_per_address = 1;
     let handler = Arc::new(move |req: &[u8], _: &RequestMeta, _: &mut [u8]| {
         let a = answer_of(req, len);
-        Response::Deferred(Box::pin(async move { Some(a) }))
+        Response::Deferred(Box::pin(async move {
+            tokio::time::sleep(delay).await;
+            Some(a)
+        }))
     });
     let server = DohServer::bind(cfg, Arc::clone(&handler)).unwrap();
     (server, handler)
@@ -105,10 +120,41 @@ async fn connect(
         .await
 }
 
-type Client = hyper::client::conn::http2::SendRequest<http_body_util::Full<Bytes>>;
+/// A request body for hyper's client: whole (the bytes, or none), or 1,000 bytes of a POST
+/// that then never ends.
+#[derive(Debug)]
+enum TestBody {
+    Whole(Option<Bytes>),
+    /// Whether the 1,000 bytes are sent.
+    Unfinished(bool),
+}
 
-async fn client(addr: SocketAddr) -> Client {
-    let tls = connect(addr, b"h2").await.unwrap();
+impl Body for TestBody {
+    type Data = Bytes;
+    type Error = Infallible;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        _: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, Infallible>>> {
+        match self.get_mut() {
+            Self::Whole(b) => Poll::Ready(b.take().map(|b| Ok(Frame::data(b)))),
+            Self::Unfinished(true) => Poll::Pending,
+            Self::Unfinished(sent) => {
+                *sent = true;
+                Poll::Ready(Some(Ok(Frame::data(Bytes::from(vec![0u8; 1000])))))
+            }
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        matches!(self, Self::Whole(None))
+    }
+}
+
+type Client = hyper::client::conn::http2::SendRequest<TestBody>;
+
+async fn handshake(tls: tokio_rustls::client::TlsStream<TcpStream>) -> Client {
     let (send, conn) =
         hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(tls))
             .await
@@ -117,12 +163,25 @@ async fn client(addr: SocketAddr) -> Client {
     send
 }
 
+async fn client(addr: SocketAddr) -> Client {
+    handshake(connect(addr, b"h2").await.unwrap()).await
+}
+
+/// A POST of `TestBody::Unfinished`: its status, or the error if no answer came.
+async fn unfinished_post(mut c: Client) -> Result<u16, hyper::Error> {
+    let req = hyper::Request::post("https://dns.test/dns-query")
+        .header("content-type", "application/dns-message")
+        .body(TestBody::Unfinished(false))
+        .unwrap();
+    c.send_request(req).await.map(|r| r.status().as_u16())
+}
+
 async fn get(c: &mut Client, id: u16) -> (u16, usize) {
     let req = hyper::Request::get(format!(
         "https://dns.test/dns-query?dns={}",
         b64url(&query(id))
     ))
-    .body(http_body_util::Full::new(Bytes::new()))
+    .body(TestBody::Whole(None))
     .unwrap();
     let r = c.send_request(req).await.unwrap();
     let st = r.status().as_u16();
@@ -147,12 +206,7 @@ async fn released<T>(addr: SocketAddr, handler: &Arc<T>, owners: usize) {
     }
     let mut c = loop {
         if let Ok(tls) = connect(addr, b"h2").await {
-            let (send, conn) =
-                hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(tls))
-                    .await
-                    .unwrap();
-            tokio::spawn(conn);
-            break send;
+            break handshake(tls).await;
         }
         assert!(t.elapsed() < BOUND, "the address's place is still taken");
         tokio::time::sleep(Duration::from_millis(25)).await;
@@ -296,9 +350,9 @@ async fn closed_answering_pings(s: &mut Raw) -> (Vec<u32>, Duration) {
     (goaways, t.elapsed())
 }
 
-/// Scenario s08a: 20 GETs on a connection whose client never makes room for an answer (stream
-/// window 0) but answers every PING. The listener ends the connection (GOAWAY `NO_ERROR`, then
-/// a close once its grace is over), and everything the connection held is released.
+/// 20 GETs on a connection whose client gives no room for an answer (stream window 0) and
+/// answers every PING. The listener ends the connection (GOAWAY `NO_ERROR`, then a close once
+/// its grace is over), and the connection's state is released.
 #[tokio::test]
 async fn dns_003_a_connection_whose_client_never_makes_room_for_its_answers_is_closed() {
     let (server, handler) = server(100);
@@ -316,13 +370,16 @@ async fn dns_003_a_connection_whose_client_never_makes_room_for_its_answers_is_c
     );
     let (goaways, took) = closed_answering_pings(&mut s).await;
     assert!(goaways.contains(&NO_ERROR), "{goaways:?} after {took:?}");
+    // The answers wait the whole deadline, then the connection has its whole grace.
+    let at_least = (LIMITS.deadline + LIMITS.grace).saturating_sub(Duration::from_millis(200));
+    assert!(took >= at_least, "closed too soon: {took:?}");
     released(addr, &handler, owners).await;
     let stats = server.stats_handle();
     assert_eq!(stats.stalled_closed.load(Relaxed), 1); // ADR-215 counter
     server.shutdown().await;
 }
 
-/// Scenario s08b: the same with 60,000-byte answers, 4 streams.
+/// The same with 60,000-byte answers, 4 streams.
 #[tokio::test]
 async fn dns_003_large_answers_the_client_never_makes_room_for_close_the_connection() {
     let (server, handler) = server(60_000);
@@ -336,41 +393,50 @@ async fn dns_003_large_answers_the_client_never_makes_room_for_close_the_connect
     s.write_all(&gets).await.unwrap();
     let (goaways, took) = closed_answering_pings(&mut s).await;
     assert!(goaways.contains(&NO_ERROR), "{goaways:?} after {took:?}");
+    // The answers wait the whole deadline, then the connection has its whole grace.
+    let at_least = (LIMITS.deadline + LIMITS.grace).saturating_sub(Duration::from_millis(200));
+    assert!(took >= at_least, "closed too soon: {took:?}");
     released(addr, &handler, owners).await;
     server.shutdown().await;
 }
 
-/// Scenario s14: 4 POSTs of 65,000 body bytes each (within the windows the listener gives)
-/// that never end. The listener ends the connection and releases it.
+/// POSTs whose body doesn't all arrive within the deadline (1 s here) are answered 408, each on
+/// its own stream; a GET on the same connection meanwhile is answered, and so is one after them:
+/// the connection stays.
 #[tokio::test]
-async fn dns_003_posts_whose_body_never_ends_close_the_connection() {
-    let (server, handler) = server(100);
-    let addr = server.local_addr();
-    let owners = Arc::strong_count(&handler);
-    let mut s = raw(addr, 65_535).await;
-    let body = vec![0u8; 65_000];
-    for i in 0..4u32 {
-        let stream = 1 + 2 * i;
-        let mut out = frame(HEADERS, END_HEADERS, stream, &request(true, "/dns-query"));
-        for part in body.chunks(16_000) {
-            out.extend(frame(DATA, 0, stream, part));
+async fn dns_003_a_post_whose_body_never_ends_gets_408_and_its_connection_stays() {
+    let (server, _handler) = server(100);
+    let stats = server.stats_handle();
+    let mut c = client(server.local_addr()).await;
+    let t = Instant::now();
+    let posts: Vec<_> = (0..4)
+        .map(|_| tokio::spawn(unfinished_post(c.clone())))
+        .collect();
+    assert_eq!(get(&mut c, 1).await.0, 200, "a GET meanwhile");
+    for post in posts {
+        match timeout(BOUND, post)
+            .await
+            .expect("an answer within the bound")
+        {
+            Ok(Ok(st)) => assert_eq!(st, 408),
+            other => panic!("no answer to the POST after {:?}: {other:?}", t.elapsed()),
         }
-        s.write_all(&out).await.unwrap();
     }
+    let took = t.elapsed();
+    eprintln!("408s after {took:?}");
     assert!(
-        place_taken(addr).await,
-        "the held connection has the address's place"
+        took >= Duration::from_millis(900),
+        "not before the deadline: {took:?}"
     );
-    let (goaways, took) = closed_answering_pings(&mut s).await;
-    assert!(goaways.contains(&NO_ERROR), "{goaways:?} after {took:?}");
-    released(addr, &handler, owners).await;
+    assert_eq!(get(&mut c, 2).await.0, 200, "the connection stays");
+    assert_eq!(stats.accepted.load(Relaxed), 1, "one connection");
+    assert_eq!(stats.stalled_closed.load(Relaxed), 0);
     server.shutdown().await;
 }
 
-/// The HTTP/1.1 path of the same listener: a POST whose body never ends closes its connection
-/// too.
+/// The HTTP/1.1 path of the same listener: a POST whose body never ends is answered 408.
 #[tokio::test]
-async fn dns_003_an_http1_post_whose_body_never_ends_closes_the_connection() {
+async fn dns_003_an_http1_post_whose_body_never_ends_gets_408() {
     let (server, handler) = server(100);
     let addr = server.local_addr();
     let owners = Arc::strong_count(&handler);
@@ -379,13 +445,31 @@ async fn dns_003_an_http1_post_whose_body_never_ends_closes_the_connection() {
     req.extend_from_slice(&[0u8; 1_000]);
     s.write_all(&req).await.unwrap();
     let t = Instant::now();
-    let read = timeout(BOUND, async {
+    let head = timeout(BOUND, async {
+        let mut head = Vec::new();
         let mut buf = [0u8; 1024];
-        while matches!(s.read(&mut buf).await, Ok(n) if n > 0) {}
+        while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+            match s.read(&mut buf).await {
+                Ok(n) if n > 0 => head.extend_from_slice(&buf[..n]),
+                _ => break,
+            }
+        }
+        String::from_utf8_lossy(&head).into_owned()
     })
-    .await;
-    assert!(read.is_ok(), "still open after {:?}", t.elapsed());
-    eprintln!("HTTP/1.1 connection closed after {:?}", t.elapsed());
+    .await
+    .expect("an answer within the bound");
+    eprintln!("HTTP/1.1 answer after {:?}", t.elapsed());
+    assert!(
+        head.starts_with("HTTP/1.1 408"),
+        "{head:?} after {:?}",
+        t.elapsed()
+    );
+    assert!(
+        t.elapsed() >= Duration::from_millis(900),
+        "{:?}",
+        t.elapsed()
+    );
+    drop(s);
     released(addr, &handler, owners).await;
     server.shutdown().await;
 }
@@ -479,5 +563,108 @@ async fn dns_003_a_connection_kept_between_requests_is_used_again() {
     tokio::time::sleep(Duration::from_millis(1500)).await;
     assert_eq!(get(&mut c, 2).await.0, 200);
     assert_eq!(stats.accepted.load(Relaxed), 1, "the same connection");
+    server.shutdown().await;
+}
+
+/// The real limits are the DoT listener's contract (the tests above run with `SCALED`): 10 s,
+/// the TCP idle timeout, for a POST's body and for room for an answer's next part; 30 s idle;
+/// 10 s of grace; a 1 s tick. The scaled values keep the same order.
+#[test]
+fn dns_003_the_doh_limits_follow_the_dot_listeners() {
+    assert_eq!(REAL.deadline, crate::tcp::IDLE_TIMEOUT);
+    assert_eq!(REAL.deadline, Duration::from_secs(10));
+    assert_eq!(REAL.idle, Duration::from_secs(30));
+    assert_eq!(REAL.grace, Duration::from_secs(10));
+    assert_eq!(REAL.tick, Duration::from_secs(1));
+    for l in [REAL, SCALED] {
+        assert!(
+            l.tick < l.deadline && l.deadline < l.idle && l.grace <= l.deadline,
+            "{l:?}"
+        );
+    }
+    assert_eq!(ANSWER_PART, 16 * 1024);
+}
+
+/// A 60,000-byte answer whose client makes room for 1 byte once, and never again: the first part
+/// (16 KiB) is handed to the connection, the next one waits, and the deadline ends the
+/// connection (not the idle limit).
+#[tokio::test]
+async fn dns_003_an_answer_whose_next_part_gets_no_room_ends_its_connection() {
+    let (server, _handler) = server(60_000);
+    let stats = server.stats_handle();
+    let mut s = raw(server.local_addr(), 0).await;
+    let mut out = get_frame(1, 5);
+    out.extend(frame(WINDOW_UPDATE, 0, 1, &1u32.to_be_bytes()));
+    s.write_all(&out).await.unwrap();
+    let (goaways, took) = closed_answering_pings(&mut s).await;
+    assert!(goaways.contains(&NO_ERROR), "{goaways:?} after {took:?}");
+    assert_eq!(
+        (
+            stats.stalled_closed.load(Relaxed),
+            stats.idle_closed.load(Relaxed)
+        ),
+        (1, 0),
+        "ended by the deadline"
+    );
+    server.shutdown().await;
+}
+
+/// A listener that stops gives a connection whose answers wait for room its grace (1 s here),
+/// then closes it: the stop doesn't wait for the client.
+#[tokio::test]
+async fn dns_003_a_stopping_listener_gives_its_connections_the_grace() {
+    let (server, _handler) = server(100);
+    let mut s = raw(server.local_addr(), 0).await;
+    let mut gets = Vec::new();
+    for i in 0..5u16 {
+        gets.extend(get_frame(1 + 2 * u32::from(i), i));
+    }
+    s.write_all(&gets).await.unwrap();
+    let t = Instant::now();
+    timeout(BOUND, server.shutdown())
+        .await
+        .expect("the listener stops within the bound");
+    let took = t.elapsed();
+    eprintln!("stopped after {took:?}");
+    assert!(
+        took >= LIMITS.grace.saturating_sub(Duration::from_millis(200))
+            && took < LIMITS.deadline + LIMITS.grace,
+        "the grace, not the deadline: {took:?}"
+    );
+    drop(s);
+}
+
+/// A request open for longer than the idle limit (its answer takes 4 s; the limit is 3 s here)
+/// keeps its connection, and the idle limit then counts from when it closed.
+#[tokio::test]
+async fn dns_003_a_request_open_longer_than_the_idle_limit_keeps_its_connection() {
+    let (server, _handler) = server_after(100, Duration::from_secs(4));
+    let stats = server.stats_handle();
+    let mut s = raw(server.local_addr(), 65_535).await;
+    s.write_all(&get_frame(1, 8)).await.unwrap();
+    let t = Instant::now();
+    timeout(BOUND, async {
+        loop {
+            let f = read_frame(&mut s).await.expect("the connection stays open");
+            assert_ne!(f.kind, GOAWAY, "GOAWAY while a request is open: {f:?}");
+            if f.kind == PING && f.flags & ACK == 0 {
+                s.write_all(&frame(PING, ACK, 0, &f.payload)).await.unwrap();
+            }
+            if f.kind == DATA && f.stream == 1 && f.flags & END_STREAM != 0 {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("the answer arrives");
+    assert!(
+        t.elapsed() >= Duration::from_millis(3900),
+        "{:?}",
+        t.elapsed()
+    );
+    let (goaways, took) = closed_answering_pings(&mut s).await;
+    assert!(goaways.contains(&NO_ERROR), "{goaways:?} after {took:?}");
+    assert!(took >= Duration::from_secs(2), "closed too soon: {took:?}");
+    assert_eq!(stats.idle_closed.load(Relaxed), 1);
     server.shutdown().await;
 }

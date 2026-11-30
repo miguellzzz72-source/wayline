@@ -6,9 +6,10 @@
 //! `Cache-Control: max-age` = the smallest TTL in the answer (RFC 8484 §5.1). PROXY protocol
 //! v2 (DNS-020) is read before the TLS handshake when configured. Behind proxies the operator
 //! lists (`trusted_proxies`, `x_forwarded_for`; ADR-194) only they may connect, and nothing is
-//! answered without the client's address (`crate::forwarded`). A request that waits on its
-//! client past a deadline, or a connection with no request for the idle limit, ends its
-//! connection, as on the DoT listener (ADR-215; [`Watch`]).
+//! answered without the client's address (`crate::forwarded`). As on the DoT listener, a POST
+//! has a deadline for its body (else 408), and an answer that waits past the deadline for room
+//! for its next part, or a connection with no open request for the idle limit, ends its
+//! connection (ADR-215; [`Watch`]).
 
 use std::convert::Infallible;
 use std::io;
@@ -73,46 +74,55 @@ pub const H2_MAX_SEND_BUF_SIZE: usize = 400 * 1024;
 /// it is closed 20 s later, hyper's default).
 const H2_KEEP_ALIVE: Duration = Duration::from_secs(30);
 
-// REQ: DNS-003 (ADR-215) — how long a request may wait on its client, and a connection may stay
-// with no request on it: the contract of the `tcp` and `dot` listeners ("Slow and silent
-// clients" in docs/running.md), for HTTP/2 and HTTP/1.1. The unit tests use smaller values.
+/// REQ: DNS-003 (ADR-215) — the listener's time limits: the contract of the `tcp` and `dot`
+/// listeners ("Slow and silent clients" in docs/running.md), for HTTP/2 and HTTP/1.1.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Limits {
+    /// A POST has this long for its whole body (else 408, for that request only), and an answer
+    /// this long for room to hand its next part to the connection.
+    deadline: Duration,
+    /// A connection with no open request is ended after this long, even if it answers every PING.
+    idle: Duration,
+    /// A connection the listener ends (GOAWAY) has this long for its other requests.
+    grace: Duration,
+    /// How often a connection's watch looks: the limits above hold to within this.
+    tick: Duration,
+}
 
-/// A request may wait this long on its client, for the rest of its body or for room to send the
-/// next part of its answer: the time a TCP or DoT client has to send a query or take an answer.
-#[cfg(not(test))]
-const REQUEST_DEADLINE: Duration = crate::tcp::IDLE_TIMEOUT;
-/// A connection with no request on it closes after this long, even if it answers every PING:
-/// browsers keep one DoH connection between page loads; the QUIC idle timeout of the `doq` and
-/// `doh3` listeners, and the keep-alive interval, so an idle connection needs no PING.
-#[cfg(not(test))]
-const IDLE_CONNECTION: Duration = H2_KEEP_ALIVE;
-/// A connection the listener ends (GOAWAY) has this long for the requests already on it before
-/// it is closed: one request deadline.
-#[cfg(not(test))]
-const CLOSE_GRACE: Duration = crate::tcp::IDLE_TIMEOUT;
-/// How often a connection's watch looks: the limits above hold to within this.
-#[cfg(not(test))]
-const WATCH_TICK: Duration = Duration::from_secs(1);
+/// The listener's limits. The deadline is the time a TCP or DoT client has to send a query or
+/// take an answer. The idle limit is the QUIC idle timeout of the `doq` and `doh3` listeners and
+/// the keep-alive interval (so an idle connection needs no PING): browsers keep one DoH
+/// connection between page loads. The grace is one deadline.
+const REAL: Limits = Limits {
+    deadline: crate::tcp::IDLE_TIMEOUT,
+    idle: H2_KEEP_ALIVE,
+    grace: crate::tcp::IDLE_TIMEOUT,
+    tick: Duration::from_secs(1),
+};
+/// The unit tests' limits, scaled down so they run in seconds.
 #[cfg(test)]
-const REQUEST_DEADLINE: Duration = Duration::from_secs(1);
+const SCALED: Limits = Limits {
+    deadline: Duration::from_secs(1),
+    idle: Duration::from_secs(3),
+    grace: Duration::from_secs(1),
+    tick: Duration::from_millis(50),
+};
+#[cfg(not(test))]
+const LIMITS: Limits = REAL;
 #[cfg(test)]
-const IDLE_CONNECTION: Duration = Duration::from_secs(3);
-#[cfg(test)]
-const CLOSE_GRACE: Duration = Duration::from_secs(1);
-#[cfg(test)]
-const WATCH_TICK: Duration = Duration::from_millis(50);
+const LIMITS: Limits = SCALED;
 /// Largest part of an answer handed to hyper at a time (one frame of the default size): the
 /// wait for room starts again with each part, so a slow reader that keeps reading isn't cut.
 const ANSWER_PART: usize = 16 * 1024;
 /// `d` in watch ticks.
 #[allow(clippy::cast_possible_truncation)] // a few hundred at most
 const fn ticks(d: Duration) -> u64 {
-    (d.as_millis() / WATCH_TICK.as_millis()) as u64
+    (d.as_millis() / LIMITS.tick.as_millis()) as u64
 }
-const DEADLINE_TICKS: u64 = ticks(REQUEST_DEADLINE);
-const IDLE_TICKS: u64 = ticks(IDLE_CONNECTION);
-/// Counters of the requests waiting on their client, one per tick they started waiting in: the
-/// ticks of one deadline, the tick whose requests are checked, and the current one.
+const DEADLINE_TICKS: u64 = ticks(LIMITS.deadline);
+const IDLE_TICKS: u64 = ticks(LIMITS.idle);
+/// Counters of the answers waiting for room, one per tick they started waiting in: the ticks of
+/// one deadline, the tick whose answers are checked, and the current one.
 const SLOT_COUNT: u64 = DEADLINE_TICKS + 2;
 #[allow(clippy::cast_possible_truncation)] // a few dozen
 const SLOTS: usize = SLOT_COUNT as usize;
@@ -178,7 +188,8 @@ pub struct DohStats {
     pub rejected_per_address: AtomicU64,
     pub requests: AtomicU64,
     pub replies: AtomicU64,
-    /// Requests refused with a 4xx status (bad path, method, media type, or message).
+    /// Requests refused with a 4xx status (bad path, method, media type, or message; a POST
+    /// whose body took longer than the deadline, 408).
     pub bad_requests: AtomicU64,
     pub tls_failed: AtomicU64,
     pub proxy_rejected: AtomicU64,
@@ -192,8 +203,8 @@ pub struct DohStats {
     /// REQ: DNS-003, DNS-020 (ADR-194) — behind listed proxies: connections whose PROXY header,
     /// and requests whose `X-Forwarded-For`, name no usable client address. They are refused.
     pub no_client_address: AtomicU64,
-    /// REQ: DNS-003 (ADR-215) — connections ended because a request waited on its client past
-    /// the deadline (its body unfinished, or no room for its answer).
+    /// REQ: DNS-003 (ADR-215) — connections ended because an answer waited past the deadline
+    /// for room for its next part.
     pub stalled_closed: AtomicU64,
     /// REQ: DNS-003 (ADR-215) — connections ended after the idle limit with no request on them.
     pub idle_closed: AtomicU64,
@@ -414,8 +425,9 @@ async fn serve_http<H: QueryHandler>(
         let ctx = Arc::clone(&ctx);
         async move { Ok::<_, Infallible>(ctx.answer(req).await) }
     });
-    // REQ: DNS-003 (ADR-215) — the connection's watch: it ends the connection once a request
-    // has waited on its client past the deadline, or no request has been on it for the idle limit.
+    // REQ: DNS-003 (ADR-215) — the connection's watch: it ends the connection once an answer has
+    // waited past the deadline for room for its next part, or no request has been open on it for
+    // the idle limit.
     let ended = held.watch.ended();
     tokio::pin!(ended);
     if held.h2 {
@@ -438,13 +450,13 @@ async fn serve_http<H: QueryHandler>(
             _ = conn.as_mut() => {}
             _ = stop.changed() => {
                 conn.as_mut().graceful_shutdown();
-                let _ = timeout(CLOSE_GRACE, conn.as_mut()).await;
+                let _ = timeout(LIMITS.grace, conn.as_mut()).await;
             }
             why = ended.as_mut() => {
                 held.stats.ended(why);
                 // GOAWAY; the other requests get the grace, then the connection is dropped.
                 conn.as_mut().graceful_shutdown();
-                let _ = timeout(CLOSE_GRACE, conn.as_mut()).await;
+                let _ = timeout(LIMITS.grace, conn.as_mut()).await;
             }
         }
     } else {
@@ -457,18 +469,18 @@ async fn serve_http<H: QueryHandler>(
             _ = conn.as_mut() => {}
             _ = stop.changed() => {
                 conn.as_mut().graceful_shutdown();
-                let _ = timeout(CLOSE_GRACE, conn.as_mut()).await;
+                let _ = timeout(LIMITS.grace, conn.as_mut()).await;
             }
             why = ended.as_mut() => {
                 held.stats.ended(why);
                 conn.as_mut().graceful_shutdown();
-                let _ = timeout(CLOSE_GRACE, conn.as_mut()).await;
+                let _ = timeout(LIMITS.grace, conn.as_mut()).await;
             }
             // REQ: DNS-003 (ADR-194) — a refused request ends an HTTP/1.1 connection, so nothing
             // more of a stream the proxy and this listener might frame differently is read.
             () = held.closing.notified(), if cfg.x_forwarded_for => {
                 conn.as_mut().graceful_shutdown();
-                let _ = timeout(CLOSE_GRACE, conn.as_mut()).await;
+                let _ = timeout(LIMITS.grace, conn.as_mut()).await;
             }
         }
     }
@@ -613,14 +625,13 @@ impl<H: QueryHandler> Ctx<H> {
                 if !is_dns_message(ct) {
                     return status(StatusCode::UNSUPPORTED_MEDIA_TYPE);
                 }
-                // REQ: DNS-003 (ADR-215) — the request waits on its client for the rest of its
-                // body.
-                let waiting = Waiting::new(&self.watch);
-                let body = Limited::new(req.into_body(), MAX_MSG).collect().await;
-                drop(waiting);
-                match body {
-                    Ok(b) => b.to_bytes().to_vec(),
-                    Err(_) => return status(StatusCode::PAYLOAD_TOO_LARGE),
+                // REQ: DNS-003 (ADR-215) — the whole body within the deadline, or 408 for this
+                // request only: hyper then resets just its stream, and the connection goes on.
+                let body = Limited::new(req.into_body(), MAX_MSG).collect();
+                match timeout(LIMITS.deadline, body).await {
+                    Ok(Ok(b)) => b.to_bytes().to_vec(),
+                    Ok(Err(_)) => return status(StatusCode::PAYLOAD_TOO_LARGE),
+                    Err(_) => return status(StatusCode::REQUEST_TIMEOUT),
                 }
             }
             _ => {
@@ -697,9 +708,9 @@ impl<H: QueryHandler> Ctx<H> {
 /// REQ: DNS-003 (ADR-215) — why a connection's watch ended it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Ended {
-    /// A request waited on its client past `REQUEST_DEADLINE`.
+    /// An answer waited past the deadline for room for its next part.
     Stalled,
-    /// No request was on the connection for `IDLE_CONNECTION`.
+    /// No request was open on the connection for the idle limit.
     Idle,
 }
 
@@ -715,8 +726,8 @@ impl DohStats {
 }
 
 /// REQ: DNS-003 (ADR-215) — one connection's requests, as its watch sees them: counters that a
-/// request updates as it opens, waits on its client and closes, with no lock, allocation or
-/// timer. The watch itself is the connection's one timer ([`Watch::ended`]).
+/// request updates as it opens, as its answer waits for room, and as it closes, with no lock,
+/// allocation or timer. The watch itself is the connection's one timer ([`Watch::ended`]).
 #[derive(Debug)]
 struct Watch {
     /// The watch's ticks so far.
@@ -725,7 +736,8 @@ struct Watch {
     open: AtomicUsize,
     /// The tick in which a request last opened or closed.
     last_seen: AtomicU64,
-    /// Requests waiting on their client, by the tick they started waiting in, modulo `SLOTS`.
+    /// Answers waiting for room for their next part, by the tick they started waiting in,
+    /// modulo `SLOTS`.
     waiting: [AtomicUsize; SLOTS],
 }
 
@@ -745,7 +757,7 @@ impl Watch {
         self.tick.load(Ordering::Relaxed)
     }
 
-    /// The counter of the requests that started waiting in `tick`.
+    /// The counter of the answers that started waiting in `tick`.
     fn slot(tick: u64) -> usize {
         usize::try_from(tick % SLOT_COUNT).unwrap_or(0)
     }
@@ -757,7 +769,7 @@ impl Watch {
         Open(Arc::clone(self))
     }
 
-    /// A request starts waiting on its client; the counter it is in, for [`Watch::done`].
+    /// An answer starts waiting for room; the counter it is in, for [`Watch::done`].
     fn wait(&self) -> usize {
         let slot = Self::slot(self.now());
         self.waiting[slot].fetch_add(1, Ordering::Relaxed);
@@ -768,16 +780,16 @@ impl Watch {
         self.waiting[slot].fetch_sub(1, Ordering::Relaxed);
     }
 
-    /// Looks every `WATCH_TICK` until a request has waited on its client for
-    /// `REQUEST_DEADLINE`, or the connection has had no request for `IDLE_CONNECTION`.
+    /// Looks every tick until an answer has waited the deadline for room for its next part, or
+    /// the connection has had no open request for the idle limit (`LIMITS`).
     async fn ended(&self) -> Ended {
-        let mut every =
-            tokio::time::interval_at(tokio::time::Instant::now() + WATCH_TICK, WATCH_TICK);
+        let every = LIMITS.tick;
+        let mut every = tokio::time::interval_at(tokio::time::Instant::now() + every, every);
         every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             every.tick().await;
             let tick = self.tick.fetch_add(1, Ordering::Relaxed) + 1;
-            // Requests in this counter started waiting `DEADLINE_TICKS + 1` ticks ago, so they
+            // Answers in this counter started waiting `DEADLINE_TICKS + 1` ticks ago, so they
             // have waited at least the deadline. Older ones were looked at on earlier ticks, and
             // this counter is the next to be used again.
             if self.waiting[Self::slot(tick + 1)].load(Ordering::Relaxed) > 0 {
@@ -804,32 +816,9 @@ impl Drop for Open {
     }
 }
 
-/// REQ: DNS-003 (ADR-215) — a request waiting on its client (for the rest of its body) while
-/// this lives.
-#[derive(Debug)]
-struct Waiting<'a> {
-    watch: &'a Watch,
-    slot: usize,
-}
-
-impl<'a> Waiting<'a> {
-    fn new(watch: &'a Watch) -> Self {
-        Self {
-            watch,
-            slot: watch.wait(),
-        }
-    }
-}
-
-impl Drop for Waiting<'_> {
-    fn drop(&mut self) {
-        self.watch.done(self.slot);
-    }
-}
-
 /// REQ: DNS-003 (ADR-215) — an answer as hyper sends it, in parts of at most `ANSWER_PART`.
-/// While hyper holds it, its request is open. While hyper holds a part it has no room to send,
-/// the request waits on its client; hyper asks for each next part once the client has made room
+/// While hyper holds it, its request is open. While hyper holds a part it has no room to hand to
+/// the connection, the answer waits; hyper asks for each next part once the client has made room
 /// for the one before, and that starts the wait again.
 #[derive(Debug)]
 struct Answer {
