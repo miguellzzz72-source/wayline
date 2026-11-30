@@ -663,40 +663,119 @@ pub(crate) fn routeros_secs(s: &str) -> Option<u64> {
     (any && n.is_none()).then_some(total)
 }
 
-/// A RouterOS REST field: every value comes as a string.
-fn ros<'a>(l: &'a Value, k: &str) -> Option<&'a str> {
-    l.get(k).and_then(Value::as_str)
+/// REQ: T8.2, FLT-006 (ADR-224) — the most bytes of a MikroTik lease answer, as of a FRITZ!Box's
+/// host list (a lease row with every field `.proplist` asks for is about 320 bytes).
+const MIKROTIK_ANSWER_MAX: u64 = 4 << 20;
+/// The most lease rows, of any status, one answer may have: the next fails the read before it is
+/// built (they are counted while they are parsed).
+const MIKROTIK_ROWS_MAX: usize = 4_096;
+/// The most bound leases one read takes, ADR-207's budget for a FRITZ!Box's hosts: the rows ride
+/// in every full member's answer to `devices.names`, against the cluster channel's 1 MiB frame.
+/// More fails the read.
+const MIKROTIK_BOUND_MAX: usize = 1_024;
+/// The longest name kept, a DNS name's (as a FRITZ!Box's host names): a longer comment line falls
+/// back to the host name, a longer host name to no name.
+const MIKROTIK_NAME_MAX: usize = 253;
+
+/// REQ: T8.2, FLT-006 (ADR-224) — one row of a lease answer: the fields `.proplist` asks for, each
+/// a string, as RouterOS sends every value. Any other field is skipped unread.
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(default, rename_all = "kebab-case")]
+pub(crate) struct LeaseRow {
+    address: Option<String>,
+    active_address: Option<String>,
+    mac_address: Option<String>,
+    active_mac_address: Option<String>,
+    host_name: Option<String>,
+    comment: Option<String>,
+    status: Option<String>,
+    dynamic: Option<String>,
+    disabled: Option<String>,
+    last_seen: Option<String>,
+}
+
+/// REQ: T8.2, FLT-006 (ADR-224) — a lease answer's rows, parsed one at a time into [`LeaseRow`]s
+/// and counted: past [`MIKROTIK_ROWS_MAX`] the parse stops before the next row is built, and sets
+/// `over`.
+struct LeaseRows<'a> {
+    over: &'a std::cell::Cell<bool>,
+}
+
+impl<'de> serde::de::DeserializeSeed<'de> for LeaseRows<'_> {
+    type Value = Vec<LeaseRow>;
+
+    fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+        d.deserialize_seq(self)
+    }
+}
+
+impl<'de> serde::de::Visitor<'de> for LeaseRows<'_> {
+    type Value = Vec<LeaseRow>;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a list of leases")
+    }
+
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        let mut rows = Vec::new();
+        loop {
+            if rows.len() == MIKROTIK_ROWS_MAX {
+                if seq.next_element::<serde::de::IgnoredAny>()?.is_some() {
+                    self.over.set(true);
+                    return Err(serde::de::Error::custom("too many leases"));
+                }
+                return Ok(rows);
+            }
+            match seq.next_element()? {
+                Some(row) => rows.push(row),
+                None => return Ok(rows),
+            }
+        }
+    }
+}
+
+/// REQ: T8.2, FLT-006 (ADR-224) — the rows of a lease answer (a JSON array of objects), or why not:
+/// more than [`MIKROTIK_ROWS_MAX`] of them, or not a lease list (an error object, a page).
+pub(crate) fn mikrotik_rows(body: &[u8]) -> Result<Vec<LeaseRow>, String> {
+    let over = std::cell::Cell::new(false);
+    let mut de = serde_json::Deserializer::from_slice(body);
+    serde::de::DeserializeSeed::deserialize(LeaseRows { over: &over }, &mut de)
+        .and_then(|rows| de.end().map(|()| rows))
+        .map_err(|_| {
+            if over.get() {
+                format!("more than {MIKROTIK_ROWS_MAX} leases")
+            } else {
+                "the answer isn't a lease list".to_owned()
+            }
+        })
 }
 
 /// REQ: T8.2 (ADR-185) — MikroTik's DHCP leases (`GET /rest/ip/dhcp-server/lease`, a bare array):
 /// the bound ones are connected; the static ones that aren't bound, with a name, last seen within
 /// `max_age` seconds (`None`: none of them), are the offline devices it knows, most recently seen
 /// first, at most [`OFFLINE_MAX`]. Disabled leases are skipped. A lease is named by its comment
-/// (its first line), else the host name the device sent.
-pub(crate) fn mikrotik_leases(v: &Value, max_age: Option<u64>) -> Polled {
-    let rows = v.as_array().map_or(&[][..], Vec::as_slice);
+/// (its first line), else the host name the device sent, each at most [`MIKROTIK_NAME_MAX`]
+/// bytes. More than [`MIKROTIK_BOUND_MAX`] bound leases fail the read.
+pub(crate) fn mikrotik_leases(rows: &[LeaseRow], max_age: Option<u64>) -> Result<Polled, String> {
+    fn text(field: Option<&str>) -> Option<&str> {
+        field.map(str::trim).filter(|s| !s.is_empty())
+    }
     let mut now = Seen::new();
     let mut known: Vec<(u64, Device)> = Vec::new();
     for l in rows {
-        if ros(l, "disabled") == Some("true") {
+        if l.disabled.as_deref() == Some("true") {
             continue;
         }
-        let bound = ros(l, "status") == Some("bound");
-        let pick = |keys: &[&str]| {
-            keys.iter()
-                .filter_map(|k| ros(l, k))
-                .map(str::trim)
-                .find(|s| !s.is_empty())
-        };
+        let bound = l.status.as_deref() == Some("bound");
         // A bound lease's `active-*` fields are what the device has now; `address` may be a
         // pool's name on a dynamic lease.
         let (ip, mac) = if bound {
             (
-                pick(&["active-address", "address"]),
-                pick(&["active-mac-address", "mac-address"]),
+                text(l.active_address.as_deref()).or_else(|| text(l.address.as_deref())),
+                text(l.active_mac_address.as_deref()).or_else(|| text(l.mac_address.as_deref())),
             )
         } else {
-            (pick(&["address"]), pick(&["mac-address"]))
+            (text(l.address.as_deref()), text(l.mac_address.as_deref()))
         };
         let Some(ip) = ip.and_then(|s| s.parse::<Ipv4Addr>().ok()) else {
             continue;
@@ -707,26 +786,31 @@ pub(crate) fn mikrotik_leases(v: &Value, max_age: Option<u64>) -> Polled {
         if ip.is_unspecified() {
             continue;
         }
+        // REQ: T8.2 (ADR-207, ADR-224) — a name over 253 bytes isn't used.
         let name = [
-            ros(l, "comment").and_then(|c| c.lines().next()),
-            ros(l, "host-name"),
+            l.comment.as_deref().and_then(|c| c.lines().next()),
+            l.host_name.as_deref(),
         ]
         .into_iter()
         .flatten()
         .map(str::trim)
-        .find(|s| !s.is_empty())
+        .find(|s| !s.is_empty() && s.len() <= MIKROTIK_NAME_MAX)
         .map(str::to_owned);
         let dev = (mac.to_ascii_lowercase(), ip, name);
         if bound {
+            // REQ: T8.2, FLT-006 (ADR-207, ADR-224) — the frame budget.
+            if now.len() == MIKROTIK_BOUND_MAX {
+                return Err(format!("more than {MIKROTIK_BOUND_MAX} bound leases"));
+            }
             now.push(dev);
             continue;
         }
         let Some(max_age) = max_age else { continue };
-        if ros(l, "dynamic") == Some("true") || dev.2.is_none() {
+        if l.dynamic.as_deref() == Some("true") || dev.2.is_none() {
             continue;
         }
         // Never seen (`never`): it can't be judged and stays, last (the cap bounds those).
-        let ago = ros(l, "last-seen").and_then(routeros_secs);
+        let ago = l.last_seen.as_deref().and_then(routeros_secs);
         if ago.is_some_and(|a| a > max_age) {
             continue;
         }
@@ -734,7 +818,10 @@ pub(crate) fn mikrotik_leases(v: &Value, max_age: Option<u64>) -> Polled {
     }
     known.sort_by_key(|k| k.0);
     known.truncate(OFFLINE_MAX);
-    split_known(now, known.into_iter().map(|(_, d)| d).collect())
+    Ok(split_known(
+        now,
+        known.into_iter().map(|(_, d)| d).collect(),
+    ))
 }
 
 /// REQ: T8.2, FLT-006 (ADR-224) — the time one MikroTik read has: its request, the answer's head
@@ -801,7 +888,7 @@ async fn poll_mikrotik(
     .header("accept", "application/json")
     .body(Vec::new())
     .map_err(|e| Failed::before(e.to_string()))?;
-    let (status, body) = mikrotik_answer(client, req, &leases, MAX_ANSWER).await?;
+    let (status, body) = mikrotik_answer(client, req, &leases, MIKROTIK_ANSWER_MAX).await?;
     // REQ: T8.2, FLT-006 (ADR-224) — the router answered: every failure from here backs off.
     if status == http::StatusCode::UNAUTHORIZED || status == http::StatusCode::FORBIDDEN {
         return Err(Failed::after_sign_in(format!(
@@ -813,12 +900,14 @@ async fn poll_mikrotik(
             "{base}/rest: HTTP 404 (the REST API needs RouterOS v7.1 or later)"
         )));
     }
-    let v: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
-    if !status.is_success() || !v.is_array() {
+    if !status.is_success() {
         return Err(Failed::after_sign_in(format!("{leases}: HTTP {status}")));
     }
+    // REQ: T8.2, FLT-006 (ADR-224) — typed rows, counted while parsed, and the caps.
     let max_age = (c.offline_days > 0).then(|| u64::from(c.offline_days) * 86_400);
-    Ok(mikrotik_leases(&v, max_age))
+    mikrotik_rows(&body)
+        .and_then(|rows| mikrotik_leases(&rows, max_age))
+        .map_err(|e| Failed::after_sign_in(format!("{leases}: {e}")))
 }
 
 /// REQ: FLT-006 (ADR-183) — the addresses whose binding to a MAC can't be trusted to identify a
@@ -1563,7 +1652,8 @@ mod tests {
         let dev = |m: &str, ip: [u8; 4], n: &str| -> Device {
             (m.to_owned(), Ipv4Addr::from(ip), Some(n.to_owned()))
         };
-        let p = mikrotik_leases(&v, Some(30 * 86_400));
+        let rows = mikrotik_rows(&serde_json::to_vec(&v).unwrap()).unwrap();
+        let p = mikrotik_leases(&rows, Some(30 * 86_400)).unwrap();
         assert_eq!(
             p.now,
             vec![
@@ -1579,11 +1669,10 @@ mod tests {
             ]
         );
         // `offline_days = 0`: only the connected devices.
-        let p = mikrotik_leases(&v, None);
+        let p = mikrotik_leases(&rows, None).unwrap();
         assert_eq!((p.now.len(), p.offline.len()), (2, 0));
-        // Not a lease list (an error object): nothing.
-        let p = mikrotik_leases(&serde_json::json!({"error": 401}), Some(1));
-        assert_eq!((p.now.len(), p.offline.len()), (0, 0));
+        // Not a lease list (an error object): the read fails (ADR-224), and keeps the last list.
+        assert!(mikrotik_rows(br#"{"error": 401}"#).is_err());
     }
 
     /// REQ: T8.2 — OPNsense leases, whichever DHCP server answered.
