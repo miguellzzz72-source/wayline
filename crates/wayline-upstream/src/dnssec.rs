@@ -611,6 +611,30 @@ fn file_keys(text: &str) -> Vec<AnchorKey> {
     keys
 }
 
+/// REQ: DNS-011 (T9.8) — what `wayline config check` says about the trust anchors file at `path`:
+/// a warning when it holds keys of names other than the root, naming them (the file is for the
+/// root's keys). Nothing for a file without such keys, or one that can't be read or doesn't parse
+/// (the node logs those when it loads the file).
+pub fn trust_anchors_file_warnings(path: &str) -> Vec<String> {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let mut others: Vec<String> = file_keys(&text)
+        .into_iter()
+        .filter(|k| k.owner != ".")
+        .map(|k| k.owner)
+        .collect();
+    others.dedup();
+    if others.is_empty() {
+        return Vec::new();
+    }
+    let names: Vec<String> = others.iter().map(|o| format!("`{o}`")).collect();
+    vec![format!(
+        "`{path}` holds keys of names other than the root ({}); it is for the root's keys only",
+        names.join(", ")
+    )]
+}
+
 /// Validates forwarded answers (one per pipeline state).
 pub struct Validator {
     anchors: Arc<TrustAnchors>,
@@ -4441,6 +4465,51 @@ mod tests {
         assert_eq!(v.trust_anchor_keys(), built_in.trust_anchor_keys());
         let v = Validator::new(&[], stats).with_anchors_file(Some("/nonexistent/root.key"));
         assert_eq!(v.anchor_count(), 2);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// REQ: DNS-011 (T9.8) — `config check` warns when the trust anchors file holds keys of names
+    /// other than the root, and names them once each; a file of root keys only, one that doesn't
+    /// parse and one that can't be read get no warning.
+    #[test]
+    fn dns_011_config_check_warns_of_trust_anchors_of_other_names() {
+        // An Ed25519 key (algorithm 15) of 32 bytes of 0x11: it parses.
+        let line = |owner: &str| {
+            format!(
+                "{owner} 3600 IN DNSKEY 257 3 15 {}ERE=\n",
+                "ERER".repeat(10)
+            )
+        };
+        let dir = std::env::temp_dir().join(format!("tt-anchor-names-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = |name: &str, text: String| {
+            let p = dir.join(name);
+            std::fs::write(&p, text).unwrap();
+            p.to_str().unwrap().to_owned()
+        };
+        let root = file("root.key", line("."));
+        let mixed = file(
+            "mixed.key",
+            format!("{}{}{}", line("."), line("Example."), line("example.")),
+        );
+        let island = file("island.key", line("b.example."));
+        let junk = file("junk.key", "not a zone file".to_owned());
+        assert_eq!(trust_anchors_file_warnings(&root), Vec::<String>::new());
+        let w = trust_anchors_file_warnings(&mixed);
+        assert_eq!(w.len(), 1, "{w:?}");
+        assert!(
+            w[0].contains(&format!("`{mixed}`"))
+                && w[0].contains("(`example.`)")
+                && w[0].contains("names other than the root"),
+            "{w:?}"
+        );
+        let w = trust_anchors_file_warnings(&island);
+        assert!(w.len() == 1 && w[0].contains("`b.example.`"), "{w:?}");
+        assert_eq!(trust_anchors_file_warnings(&junk), Vec::<String>::new());
+        assert_eq!(
+            trust_anchors_file_warnings("/nonexistent/root.key"),
+            Vec::<String>::new()
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 

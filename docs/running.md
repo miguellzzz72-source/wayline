@@ -2216,7 +2216,7 @@ negative_trust_anchors = ["corp.example"]   # internal zones that aren't signed
   mode = "validate"
   trust_anchors_file = "/etc/wayline/root.key"
   ```
-  It replaces the built-in anchors; a file that can't be read or holds no key is logged and the built-in anchors stay. Automatic tracking of key changes (RFC 5011) isn't done (ADR-086).
+  It replaces the built-in anchors; a file that can't be read or holds no key is logged and the built-in anchors stay. The file is for the root's keys: `wayline config check` warns when it holds keys of other names, and names them. Automatic tracking of key changes (RFC 5011) isn't done (ADR-086).
 
 ## Clusters
 
