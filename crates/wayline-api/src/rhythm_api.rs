@@ -200,15 +200,17 @@ pub fn finish(mut rows: Vec<RhythmDomain>, bins: bool) -> Vec<RhythmDomain> {
 /// is (a time-sync loop every 2.5 s puts nearly everything in bin 3, 2.2–3.3 s), `period` says it
 /// in words, `knownPeriodic` that it was periodic while the device was learning (usual), and
 /// `regularHours` how long the beacon detector has found it regular (4 reports a new beacon).
-/// Every node's, summed by domain. `id` is an address, or a named device's name. Needs the
+/// Every node's, summed by domain. `id` is an address, or a named device's name: its first address
+/// key, or, for a device named only by its MAC, an address where that MAC is recognized as the
+/// device now (REQ: FLT-006, ADR-211; `client` says which; 404 when there is none). Needs the
 /// anomaly engine (`available: false`, `reason: disabled` without it), which runs only at
 /// query-log privacy level 0. `bins=false` leaves the bins out. Example:
 /// `GET /api/v1/clients/192.168.2.14/rhythm`.
 #[utoipa::path(get, path = "/api/v1/clients/{id}/rhythm", tag = "stats",
-    params(("id" = String, Path, description = "An address, or a named device's name."), RhythmParams),
+    params(("id" = String, Path, description = "An address, or a named device's name (its first address, or where its MAC is recognized now)."), RhythmParams),
     responses(
         (status = 200, body = ClientRhythm, description = "The device's rhythm per domain."),
-        (status = 404, body = Problem, description = "No named device by that name, and not an address."),
+        (status = 404, body = Problem, description = "No named device by that name and not an address, or a named device at no address now."),
         (status = 422, body = Problem, description = "`privacy_level`: the query log's privacy level hides devices and names.")))]
 pub(crate) async fn client_rhythm(
     State(b): State<Shared>,

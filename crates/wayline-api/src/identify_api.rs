@@ -39,13 +39,15 @@ pub(crate) async fn identities(State(b): State<Shared>) -> Json<Items<DeviceIden
 
 /// What one device looks like, and why (OBS-025).
 ///
-/// `id` is the device's address, or a named device's name (its first address). The answer
-/// carries the evidence: the signature's domains the device talked to and their weights, the
+/// `id` is the device's address, or a named device's name: its first address key (one seen in
+/// the last day first), or, for a device named only by its MAC, an address where that MAC is
+/// recognized as the device now (REQ: FLT-006, ADR-211; `client` says which; `not_seen` with the
+/// name when there is none). The answer carries the evidence: the signature's domains the device talked to and their weights, the
 /// MAC prefix and vendor, the announced name that matched, every name and domain seen, and a
 /// runner-up within 0.1 ("could also be …"). `available: false` with `reason`: `disabled`,
 /// `privacy_level`, or `not_seen` (no queries from it in the last day).
 #[utoipa::path(get, path = "/api/v1/clients/{id}/identity", tag = "config",
-    params(("id" = String, Path, description = "An address, or a named device's name.")),
+    params(("id" = String, Path, description = "An address, or a named device's name (its first address, or where its MAC is recognized now).")),
     responses(
         (status = 200, body = DeviceIdentity, description = "The identity and its evidence."),
         (status = 404, body = Problem, description = "No named device by that name, and not an address."),
@@ -55,9 +57,10 @@ pub(crate) async fn identity(
     ext: axum::http::Extensions,
     Path(id): Path<String>,
 ) -> Result<Json<DeviceIdentity>, Problem> {
-    // REQ: FLT-006, AGT-004 (ADR-183) — the MAC a device here could be named by, where it comes
-    // from and whether it is shared go only to a caller who may read the devices: a MAC is what
-    // `/api/v1/clients` shows in a device's keys. (MCP's `identify_device` reaches this route as
+    // REQ: FLT-006, AGT-004 (ADR-183, ADR-210) — the MAC a device here could be named by, where it
+    // comes from, whether it is shared, and why a router's MAC isn't offered go only to a caller
+    // who may read the devices: a MAC is what `/api/v1/clients` shows in a device's keys, and the
+    // reason says that a router lists the address. (MCP's `identify_device` reaches this route as
     // the caller, so it follows.)
     let shows_macs = crate::auth::routes::principal(&ext)
         .is_ok_and(|who| crate::auth::agent::may_read_clients(&who));
@@ -68,6 +71,7 @@ pub(crate) async fn identity(
         r.mac = None;
         r.mac_from = None;
         r.mac_shared = false;
+        r.mac_withheld = None;
     }
     Ok(Json(found))
 }

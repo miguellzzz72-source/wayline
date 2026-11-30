@@ -1010,8 +1010,10 @@ export interface paths {
         };
         /**
          * What one device looks like, and why (OBS-025).
-         * @description `id` is the device's address, or a named device's name (its first address). The answer
-         *     carries the evidence: the signature's domains the device talked to and their weights, the
+         * @description `id` is the device's address, or a named device's name: its first address key (one seen in
+         *     the last day first), or, for a device named only by its MAC, an address where that MAC is
+         *     recognized as the device now (REQ: FLT-006, ADR-211; `client` says which; `not_seen` with the
+         *     name when there is none). The answer carries the evidence: the signature's domains the device talked to and their weights, the
          *     MAC prefix and vendor, the announced name that matched, every name and domain seen, and a
          *     runner-up within 0.1 ("could also be …"). `available: false` with `reason`: `disabled`,
          *     `privacy_level`, or `not_seen` (no queries from it in the last day).
@@ -1041,7 +1043,9 @@ export interface paths {
          *     is (a time-sync loop every 2.5 s puts nearly everything in bin 3, 2.2–3.3 s), `period` says it
          *     in words, `knownPeriodic` that it was periodic while the device was learning (usual), and
          *     `regularHours` how long the beacon detector has found it regular (4 reports a new beacon).
-         *     Every node's, summed by domain. `id` is an address, or a named device's name. Needs the
+         *     Every node's, summed by domain. `id` is an address, or a named device's name: its first address
+         *     key, or, for a device named only by its MAC, an address where that MAC is recognized as the
+         *     device now (REQ: FLT-006, ADR-211; `client` says which; 404 when there is none). Needs the
          *     anomaly engine (`available: false`, `reason: disabled` without it), which runs only at
          *     query-log privacy level 0. `bins=false` leaves the bins out. Example:
          *     `GET /api/v1/clients/192.168.2.14/rhythm`.
@@ -4547,11 +4551,11 @@ export interface components {
          * @description REQ: FLT-006, API-010 (ADR-183) — how an address is recognized on the node that answered, and
          *     the MAC a device at that address could be named by. A device named by that MAC (`[[client]]
          *     match = ["aa:bb:cc:dd:ee:ff"]`) is recognized wherever the MAC is seen, and so are the rules
-         *     that name it. `mac`, `macFrom` and `macShared` go only to a caller who may read the devices
-         *     (`/api/v1/clients`: a person signed in with a session or an API token of any role, or an agent
-         *     token with `config:read` that isn't restricted to a group; not a display session); anyone else
-         *     gets the rest. The MAC may also be missing because the node's query-log privacy level hides
-         *     clients (2 and above leave out `recognition` altogether).
+         *     that name it. `mac`, `macFrom`, `macShared` and `macWithheld` go only to a caller who may read
+         *     the devices (`/api/v1/clients`: a person signed in with a session or an API token of any role,
+         *     or an agent token with `config:read` that isn't restricted to a group; not a display session);
+         *     anyone else gets the rest. The MAC may also be missing because the node's query-log privacy
+         *     level hides clients (2 and above leave out `recognition` altogether).
          */
         DeviceRecognition: {
             /**
@@ -4579,8 +4583,8 @@ export interface components {
             macFrom?: string | null;
             /**
              * @description True when the MAC is locally administered (a "private" Wi-Fi address the device made up):
-             *     it stays the same on a network unless the device is set to change it. Unlike `mac`, `macFrom`
-             *     and `macShared` it is shown, with `device` and `identifiedBy`, to every caller who may read
+             *     it stays the same on a network unless the device is set to change it. Unlike `mac`, `macFrom`,
+             *     `macShared` and `macWithheld` it is shown, with `device` and `identifiedBy`, to every caller who may read
              *     identities, including one who may not read MACs: one bit, which names no device and no MAC.
              */
             macRandomized?: boolean;
@@ -4592,6 +4596,7 @@ export interface components {
              *     the naming dialog doesn't offer it as one device's.
              */
             macShared?: boolean;
+            macWithheld?: components["schemas"]["MacWithheld"] | null;
         };
         /** @description REQ: OBS-034 — one device's window as lanes and events. */
         DeviceTimeline: {
@@ -6553,6 +6558,12 @@ export interface components {
             /** @description Send the browser here to also sign out at the provider. */
             logoutUrl?: string | null;
         };
+        /**
+         * @description REQ: FLT-006, API-010, OBS-005 (ADR-210) — the values `DeviceRecognition::mac_withheld` takes,
+         *     listed for the schema (the field is read as text, so a value added later doesn't fail a read).
+         * @enum {string}
+         */
+        MacWithheld: "router_stale" | "router_uncertain" | "unusable_mac" | "member_withheld" | "router_macs_off";
         /** @description `POST /api/v1/nodes/{id}/maintenance`. */
         MaintenanceRequest: {
             /**
@@ -10217,7 +10228,7 @@ export interface operations {
             query?: never;
             header?: never;
             path: {
-                /** @description An address, or a named device's name. */
+                /** @description An address, or a named device's name (its first address, or where its MAC is recognized now). */
                 id: string;
             };
             cookie?: never;
@@ -10252,7 +10263,7 @@ export interface operations {
             };
             header?: never;
             path: {
-                /** @description An address, or a named device's name. */
+                /** @description An address, or a named device's name (its first address, or where its MAC is recognized now). */
                 id: string;
             };
             cookie?: never;
@@ -10268,7 +10279,7 @@ export interface operations {
                     "application/json": components["schemas"]["ClientRhythm"];
                 };
             };
-            /** @description No named device by that name, and not an address. */
+            /** @description No named device by that name and not an address, or a named device at no address now. */
             404: {
                 headers: {
                     [name: string]: unknown;

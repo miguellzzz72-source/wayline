@@ -31,6 +31,17 @@
     car: m('car'),
     other: m('other'),
   };
+  /**
+   * REQ: FLT-006, API-010, OBS-005 (ADR-210) — why no MAC address is offered, by the identity's
+   * `recognition.macWithheld`. A value this build doesn't know shows nothing.
+   */
+  const WITHHELD: Record<string, Msg> = {
+    router_stale: m("Your router's list is more than 15 minutes old, so its MAC address for this device isn't offered until the next read."),
+    router_uncertain: m("Your router's list doesn't say for sure which device is at this address, so its MAC address isn't offered."),
+    unusable_mac: m('Your router lists this address without a MAC address that can recognize a device.'),
+    member_withheld: m("Another server's router list doesn't say for sure which device is at this address, or the servers' lists disagree."),
+    router_macs_off: m("Recognition by the routers' MAC addresses is off."),
+  };
 </script>
 
 <script lang="ts">
@@ -132,6 +143,11 @@
         ? t("Only this server sees this MAC address directly: other servers in your cluster, or one in Docker or Kubernetes, won't recognize the device by it.")
         : '',
   );
+  /** Why no MAC address is offered (ADR-210): the value comes from the server, read with `Object.hasOwn`. */
+  const withheld = $derived.by(() => {
+    const k = recognition?.macWithheld;
+    return !offerMac && k && Object.hasOwn(WITHHELD, k) ? tk(WITHHELD[k]) : '';
+  });
   /** Who the sentences below talk about. */
   const who = $derived(macChosen ? t('this device ({mac}, now at {ip})', { mac, ip }) : ip);
   /** An English article goes with the product's name: one message for each (REQ: API-012). */
@@ -502,10 +518,14 @@
             {/if}
             {#if macChosen && !matchFor().some((k) => !isMac(k) && !k.startsWith('id:'))}
               <p class="muted small" data-testid="mac-only-limits">
-                {t('With only a MAC address, this device isn\'t covered by its group\'s anomaly mutes, change previews and simulations, the Clients page\'s guess of what it is, or look-ups of its identity and rhythm by name.')}
+                <!-- REQ: FLT-006 (ADR-211) — the guess and the look-ups by name follow the MAC now; mutes and simulations don't. -->
+                {t('With only a MAC address, this device isn\'t covered by its group\'s anomaly mutes or by change previews and simulations.')}
               </p>
             {/if}
           </fieldset>
+        {:else if withheld}
+          <!-- REQ: FLT-006, API-010, OBS-005 (ADR-210) — a router lists the address, and its MAC isn't offered: why. -->
+          <p class="muted small" data-testid="mac-withheld">{withheld}</p>
         {/if}
         {#if newName.trim()}
           <ChangePreview

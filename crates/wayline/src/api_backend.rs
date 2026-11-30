@@ -147,8 +147,8 @@ pub(crate) fn device_name(src: &Sources, ip: [u8; 16]) -> Option<String> {
 /// Kubernetes workload's text. The MAC is the kernel's entry for the address, else (while
 /// `router_macs` is on) what [`crate::devices::router_bindings`], the function the MAC table is
 /// built with, says: this node's router's sure binding, else a member's; a MAC at two or more
-/// addresses is given with `mac_shared`, and an address this node withholds has none. No kernel
-/// read happens here: the table is the task's.
+/// addresses is given with `mac_shared`, and an address this node withholds has none, and says why
+/// (`mac_withheld`, ADR-210). No kernel read happens here: the table is the task's.
 pub(crate) fn recognize(src: &Sources, ip: IpAddr) -> DeviceRecognition {
     let ip = ip.to_canonical();
     let state = src.pipeline.current();
@@ -169,13 +169,17 @@ pub(crate) fn recognize(src: &Sources, ip: IpAddr) -> DeviceRecognition {
     // kernel MAC at two or more addresses (a MAC-translating extender) is shared: the kernel table
     // has no such rule for identification, and the dialog must not offer it as one device's.
     let table = src.pipeline.neighbors.table();
+    // REQ: OBS-005 (ADR-210) — the routers' views are loaded once, so the MAC and the reason come
+    // from the same view.
+    let own = src.pipeline.router_leases.load();
+    let peers = src.pipeline.peer_router_macs.load();
     let (mac, from, shared) = match table.get(ip) {
         Some(e) if e.from == wayline_policy::MacFrom::Kernel => (
             Some(e.mac),
             "neighbor",
             table.kernel_addresses_of(e.mac) >= 2,
         ),
-        _ => match router_mac_of(src, &state.policy.clients, ip) {
+        _ => match router_mac_of(&own, &peers, clients, ip) {
             Some((mac, from, shared)) => (Some(mac), from, shared),
             None => (None, "", false),
         },
@@ -185,8 +189,25 @@ pub(crate) fn recognize(src: &Sources, ip: IpAddr) -> DeviceRecognition {
         r.mac_from = Some(from.to_owned());
         r.mac_shared = shared;
         r.mac_randomized = mac[0] & 0x02 != 0;
+    } else {
+        // REQ: FLT-006, API-010, OBS-005 (ADR-210) — no MAC (no kernel entry, nothing the routers
+        // vouch for): why, when a router's row for the address reaches this node.
+        r.mac_withheld = withheld_reason(&own, &peers, clients, ip).map(str::to_owned);
     }
     r
+}
+
+/// REQ: FLT-006, API-010, OBS-005 (ADR-210) — why no router's MAC is offered for `ip`, from the
+/// views [`router_mac_of`] read (see [`crate::devices::withheld_reason`]); none for an IPv6 address
+/// (the routers' rows are IPv4 only).
+fn withheld_reason(
+    own: &crate::devices::Leases,
+    peers: &crate::devices::PeerMacs,
+    clients: &wayline_policy::ClientTable,
+    ip: IpAddr,
+) -> Option<&'static str> {
+    let IpAddr::V4(v4) = ip else { return None };
+    crate::devices::withheld_reason(own, peers, clients.router_macs(), v4)
 }
 
 /// REQ: FLT-006 (ADR-183) — what this node's routers, then other full members', say about `ip`, as
@@ -196,7 +217,8 @@ pub(crate) fn recognize(src: &Sources, ip: IpAddr) -> DeviceRecognition {
 /// this node withholds (an `unsure` lease, a MAC that can't identify, a member's tombstone) and
 /// every address with `router_macs` off or an IPv6 one have none.
 fn router_mac_of(
-    src: &Sources,
+    own: &crate::devices::Leases,
+    peers: &crate::devices::PeerMacs,
     clients: &wayline_policy::ClientTable,
     ip: IpAddr,
 ) -> Option<([u8; 6], &'static str, bool)> {
@@ -204,9 +226,7 @@ fn router_mac_of(
     if !clients.router_macs() {
         return None;
     }
-    let own = src.pipeline.router_leases.load();
-    let peers = src.pipeline.peer_router_macs.load();
-    let b = crate::devices::router_bindings(&own, &peers);
+    let b = crate::devices::router_bindings(own, peers);
     if let Some(mac) = b.own.get(&v4) {
         return Some((*mac, "router", false));
     }
@@ -694,7 +714,9 @@ impl ApiBackend {
                 .hint("Give a device's IP address, or the name it has on the Clients page.")
             })?;
         let snap = self.src.identify.snapshot();
-        let addrs = device_addresses(c);
+        // REQ: FLT-006, OBS-025 (ADR-211) — its address keys, else (a device named only by its
+        // MAC) where the MAC table recognizes it now; one the identifier has seen first, as before.
+        let addrs = device_lookup_addresses(&self.src, c);
         let addr = addrs
             .iter()
             .find(|a| snap.by_client.contains_key(*a))
@@ -1986,7 +2008,9 @@ impl Backend for ApiBackend {
                 let (effective, from) = effective_groups(clients, c);
                 info.effective_groups = effective;
                 from.clone_into(&mut info.groups_from);
-                info.identity = device_addresses(c)
+                // REQ: OBS-025, FLT-006 (ADR-211) — at its address keys, else (a device named only
+                // by its MAC) where the MAC table recognizes it now.
+                info.identity = device_lookup_addresses(&self.src, c)
                     .into_iter()
                     .find_map(|a| identities.get(&a).cloned());
                 info
@@ -2024,12 +2048,26 @@ impl Backend for ApiBackend {
                     ))
                     .hint("Give a device's IP address, or the name it has on the Clients page.")
                 })?;
-            device_addresses(c)
+            // REQ: OBS-031, FLT-006 (ADR-211) — its first address key, else (a device named only
+            // by its MAC) where the MAC table recognizes it now.
+            device_lookup_addresses(&self.src, c)
                 .iter()
                 .find_map(|a| a.parse::<IpAddr>().ok())
                 .ok_or_else(|| {
-                    Problem::not_found(format!("`{client}` has no single address"))
-                        .hint("Give one of the device's IP addresses.")
+                    let by_mac = c.match_keys.iter().any(|k| {
+                        matches!(
+                            wayline_config::MatchKey::parse(k),
+                            Ok(wayline_config::MatchKey::Mac(_))
+                        )
+                    });
+                    Problem::not_found(format!("`{client}` has no single address")).hint(
+                        if by_mac {
+                            "It isn't recognized at any address now (its MAC address isn't seen \
+                             there, or isn't vouched for): give one of the device's IP addresses."
+                        } else {
+                            "Give one of the device's IP addresses."
+                        },
+                    )
                 })?
         };
         let text = addr.to_string();
@@ -3624,6 +3662,60 @@ fn device_addresses(c: &wayline_config::ClientConfig) -> Vec<String> {
             wayline_telemetry::agg::client_text(o)
         })
         .collect()
+}
+
+/// REQ: FLT-006, OBS-025, OBS-031, CLU-002 (ADR-211) — the addresses a named device is looked up at
+/// for its identity and rhythm by name and the Clients page's guess. A device with single-address
+/// keys is looked up there alone, as [`device_addresses`] gives them (exactly as before). A device
+/// with none is looked up where the MAC table holds one of its MAC keys now (the kernel's entries,
+/// then the router bindings this node and the members vouch for), and only where the
+/// identification chain gives this very device: a withheld, shared or absent MAC, or a router's MAC
+/// with `router_macs` off, gives no address, and an address another key or source claims is never
+/// this device's. In the table's order (IPv4 first, then by address), as the query log shows them.
+/// No MAC is in the result. At query-log privacy level 2 and above, which hide clients, a device is
+/// never looked up by its MAC (as `recognition` is left out there): it keeps its address keys alone.
+/// For API reads, never the query path.
+fn device_lookup_addresses(src: &Sources, c: &wayline_config::ClientConfig) -> Vec<String> {
+    let addrs = device_addresses(c);
+    // REQ: FLT-006 (ADR-211, ADR-102) — the address a device has now is what level 2 hides.
+    if !addrs.is_empty() || src.config.load().telemetry.qlog.privacy_level >= 2 {
+        return addrs;
+    }
+    let macs: Vec<[u8; 6]> = c
+        .match_keys
+        .iter()
+        .filter_map(|k| match wayline_config::MatchKey::parse(k) {
+            // A MAC that can identify a device: not all zero, and unicast.
+            Ok(wayline_config::MatchKey::Mac(m)) if m != [0; 6] && m[0] & 1 == 0 => Some(m),
+            _ => None,
+        })
+        .collect();
+    if macs.is_empty() {
+        return Vec::new();
+    }
+    let state = src.pipeline.current();
+    let clients = &state.policy.clients;
+    let table = src.pipeline.neighbors.table();
+    let mut out: Vec<String> = Vec::new();
+    for mac in macs {
+        for ip in table.addresses_of(mac) {
+            let id = clients.identify(
+                ip,
+                None,
+                None,
+                &src.pipeline.neighbors,
+                &src.pipeline.workloads,
+            );
+            let this_one = clients
+                .client(id)
+                .is_some_and(|d| &*d.name == c.name.as_str());
+            let text = wayline_telemetry::agg::client_text(mapped(ip));
+            if this_one && !out.contains(&text) {
+                out.push(text);
+            }
+        }
+    }
+    out
 }
 
 /// The groups that apply to a configured device and where they come from (ADR-050): its
