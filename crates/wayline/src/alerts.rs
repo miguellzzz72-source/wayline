@@ -1981,6 +1981,7 @@ mod tests {
     /// secrets out too. The table here is held to the configuration's schema, so a new kind or field
     /// fails this test until it is placed in it.
     #[test]
+    #[allow(clippy::too_many_lines)] // one table, checked at every place that lists the fields
     fn obs_010_every_alert_credential_field_is_guarded() {
         use serde_json::Value;
         use wayline_support::classify::{Class, class_of};
