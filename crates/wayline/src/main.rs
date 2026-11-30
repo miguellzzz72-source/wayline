@@ -1881,6 +1881,12 @@ fn run_config(cmd: ConfigCommand) -> io::Result<ExitCode> {
                     for w in &report.warnings {
                         eprintln!("warning: {w}");
                     }
+                    // REQ: DNS-011 (T9.8) — and the trust anchors file, which is for the root's keys.
+                    if let Some(path) = cfg.config.dnssec.trust_anchors_file.as_deref() {
+                        for w in wayline_upstream::dnssec::trust_anchors_file_warnings(path) {
+                            eprintln!("warning: dnssec.trust_anchors_file: {w}");
+                        }
+                    }
                     if !report.errors.is_empty() {
                         for e in &report.errors {
                             eprintln!("error: {e}");
