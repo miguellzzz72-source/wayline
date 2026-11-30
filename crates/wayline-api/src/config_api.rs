@@ -791,8 +791,10 @@ async fn group_guard(
 /// `{"type": "ntfy", "url": "https://ntfy.sh/my-topic"}`, or for email
 /// `{"type": "email", "url": "smtp://smtp.gmail.com:587", "from": "me@gmail.com", "to":
 /// ["me@gmail.com"], "username": "me@gmail.com", "password_file": "/run/secrets/smtp"}`.
-/// Secrets stay in files on the node (`token_file`, `password_file`): only the path is sent.
-/// A destination that names either file, before or after the change, is added or changed only
+/// For Telegram: `{"type": "telegram", "chat_id": "-1001234567890", "bot_token_file":
+/// "/run/secrets/telegram-bot-token"}`.
+/// Secrets stay in files on the node (`token_file`, `password_file`, `bot_token_file`): only the
+/// path is sent. A destination that names such a file, before or after the change, is added or changed only
 /// by an administrator (an admin's sign-in or API token; agent tokens can't); without one, or to
 /// delete one, the operator role is enough. The file is an absolute path under `/run/secrets/`,
 /// `/etc/wayline-secrets/` or the data directory's `secrets/` folder (not
@@ -804,7 +806,7 @@ async fn group_guard(
     request_body = Object,
     responses(
         (status = 200, body = ConfigChange, description = "Applied (or, with dryRun, what would change)."),
-        (status = 403, body = Problem, description = "The destination names a credential file (`token_file`, `password_file`), before or after the change, and the caller isn't an administrator."),
+        (status = 403, body = Problem, description = "The destination names a credential file (`token_file`, `password_file`, `bot_token_file`), before or after the change, and the caller isn't an administrator."),
         (status = 412, body = Problem, description = "The configuration changed since the If-Match version: re-read it and retry."),
         (status = 422, body = Problem, description = "A field is wrong, or the configuration wouldn't be valid: problem+json says which."),
         (status = 409, body = Problem, description = "The Idempotency-Key was used for another request, or its first request is still running (`change_in_progress`, with `Retry-After`: retry shortly for its answer)."),
@@ -1247,9 +1249,10 @@ pub(crate) async fn put_schedule(
 ///
 /// The body has the same fields as `[[router]]` (the name comes from the path), e.g. a UniFi
 /// console: `{"type": "unifi", "url": "https://192.168.1.1", "api_key": "…",
-/// "tls_insecure_skip_verify": true}`. `type = "fritzbox"` is refused (configuration file only).
-/// The UniFi API key, the OPNsense key and secret, or a
-/// UniFi or MikroTik password are sent as `api_key`, `api_secret`, and `password`: Wayline writes
+/// "tls_insecure_skip_verify": true}`. `type = "fritzbox"` is taken only with a `username` and its
+/// `password` (one read without a sign-in is configuration file only). The UniFi API key, the
+/// OPNsense key and secret, or a UniFi, MikroTik or FRITZ!Box password are sent as `api_key`,
+/// `api_secret`, and `password`: Wayline writes
 /// each to a new file only it can read under `<data_dir>/secrets/` on this node and stores that
 /// file's path. The value itself is never stored, logged, or returned; with an `Idempotency-Key`,
 /// the record kept for a retry holds only a keyed hash of it, for a day (ADR-181). A pasted key goes only
@@ -1262,7 +1265,9 @@ pub(crate) async fn put_schedule(
 /// only: an administrator's own sign-in or an admin API token; agent tokens can't. The routers
 /// are read again within 5 seconds after the reads in progress end; a router the config files
 /// define is overridden until this one is deleted. A key left out with none of its own is
-/// refused (422) by the name to paste (`api_key`, `api_secret`, `password`).
+/// refused (422) by the name to paste (`api_key`, `api_secret`, `password`). A FRITZ!Box
+/// (`"type": "fritzbox"`, with `client_subnets`) signs in here: a `username` and its `password`;
+/// one read without a sign-in is a `[[router]]` entry in the config file (422).
 #[utoipa::path(put, path = "/api/v1/routers/{name}", tag = "config",
     params(("name" = String, Path, description = "The name."), DryRun),
     request_body = Object,

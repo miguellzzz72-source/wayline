@@ -354,7 +354,7 @@ fn fritzbox(
         if authority.is_empty() || authority.contains(['/', '?', '#', '@']) {
             report.err(
                 format!("{path}.url"),
-                "scheme, host and port only, e.g. http://192.168.178.1:49000 (no path, query or user)",
+                "scheme, host and port only, e.g. https://192.168.178.1:49443 (no path, query or user)",
             );
         }
     }
@@ -389,14 +389,17 @@ fn fritzbox(
         }
         networks.push((index, net));
     }
-    if router.username.is_some()
-        || router.password_file.is_some()
-        || router.api_key_file.is_some()
-        || router.api_secret_file.is_some()
-    {
+    // REQ: T8.2 (ADR-208) — a user and its password (the whole list, signed in), or neither.
+    if router.api_key_file.is_some() || router.api_secret_file.is_some() {
         report.err(
             path.to_owned(),
-            "FRITZ!Box Hosts polling does not use credentials",
+            "FRITZ!Box signs in with username and password_file, not an API key",
+        );
+    }
+    if router.username.is_some() != router.password_file.is_some() {
+        report.err(
+            path.to_owned(),
+            "FRITZ!Box needs username and password_file together (neither: read without sign-in)",
         );
     }
 }
@@ -782,6 +785,46 @@ fn sinks(cfg: &Config, r: &mut Report<'_>) {
     }
 }
 
+// REQ: OBS-010 (ADR-209) — a Telegram destination has a chat and a token file and nothing else's;
+// no other kind has them.
+fn telegram(d: &crate::schema::AlertDestination, p: &str, r: &mut Report<'_>) {
+    if d.kind != crate::schema::AlertKind::Telegram {
+        for (field, set) in [
+            ("chat_id", d.chat_id.is_some()),
+            ("bot_token_file", d.bot_token_file.is_some()),
+        ] {
+            if set {
+                r.err(format!("{p}.{field}"), "only for telegram destinations");
+            }
+        }
+        return;
+    }
+    if !d.url.is_empty() {
+        r.err(
+            format!("{p}.url"),
+            "leave it out: telegram always sends to api.telegram.org",
+        );
+    }
+    if d.token_file.is_some() {
+        r.err(format!("{p}.token_file"), "telegram reads bot_token_file");
+    }
+    if d.bot_token_file
+        .as_ref()
+        .is_none_or(|v| v.trim().is_empty())
+    {
+        r.err(
+            format!("{p}.bot_token_file"),
+            "a file holding the bot's token",
+        );
+    }
+    if d.chat_id.as_ref().is_none_or(|v| v.trim().is_empty()) {
+        r.err(
+            format!("{p}.chat_id"),
+            "the chat's ID, or a public channel's @name",
+        );
+    }
+}
+
 // REQ: OBS-010 (T7.12) — alerts: unique names, rules sent to destinations that exist,
 // http(s) URLs, a sane interval and threshold.
 fn alerts(cfg: &Config, r: &mut Report<'_>) {
@@ -796,6 +839,7 @@ fn alerts(cfg: &Config, r: &mut Report<'_>) {
             r.err(format!("{p}.name"), "must be unique and not empty");
         }
         let u = d.url.as_str();
+        telegram(d, &p, r);
         if d.kind == crate::schema::AlertKind::Email {
             // REQ: OBS-010 (T9.4)
             if !(u.starts_with("smtp://")
@@ -825,7 +869,9 @@ fn alerts(cfg: &Config, r: &mut Report<'_>) {
                     "a password is never sent unencrypted: use smtp:// or smtps://",
                 );
             }
-        } else if !(u.starts_with("https://") || u.starts_with("http://")) {
+        } else if d.kind != crate::schema::AlertKind::Telegram
+            && !(u.starts_with("https://") || u.starts_with("http://"))
+        {
             r.err(format!("{p}.url"), "use an http:// or https:// URL");
         }
     }

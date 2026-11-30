@@ -54,7 +54,12 @@
 
     <dt id="q-dhcp">Does it include a DHCP server?</dt>
     <dd>
-      <p>No, on purpose. DHCP stays on your router or another server. Wayline reads device names from your router's lease list (UniFi, OPNsense, and MikroTik) and from mDNS, so devices still show up by name. See <a href="#q-naming">how devices get their names</a>.</p>
+      <p>No, on purpose. DHCP stays on your router or another server. Wayline reads device names from your router's client list (UniFi, OPNsense, MikroTik or FRITZ!Box) and from mDNS, so devices still show up by name. See <a href="#q-naming">how devices get their names</a>.</p>
+    </dd>
+
+    <dt id="q-router-support">Does it work with my router?</dt>
+    <dd>
+      <p>For DNS, yes: Wayline works behind any router. Have the router's DHCP hand out Wayline's address as the DNS server, or set that address on the devices. To show devices by name, and to let a device you named by its MAC address keep its name and rules when its address changes, it can also read the client list of a <b>UniFi</b>, <b>OPNsense</b>, <b>MikroTik</b> or <b>FRITZ!Box</b> router. The <a href="guide-devices.html#supported-routers">supported routers table</a> says what each one gives and how it is set up. If yours isn't there, <a href="https://github.com/miguellzzz72-source/wayline/issues">open an issue</a> naming it. A router type only reads the router's client list, so each one is small.</p>
     </dd>
 
     <dt id="q-firewall">Is it a firewall or a network monitor?</dt>
@@ -193,7 +198,7 @@ upstream_group = "lan"</code></pre>
 
     <dt id="q-naming">How does it name my devices?</dt>
     <dd>
-      <p>In order: names you give them, then your router's DHCP leases (UniFi, OPNsense, and MikroTik, read through their APIs every few minutes), then the names devices announce over mDNS. <b>Clients → Discovered</b> lists everything found. See <a href="guide-devices.html">Groups, devices, and VLANs</a>.</p>
+      <p>In order: names you give them, then your router's client list (UniFi, OPNsense, MikroTik or FRITZ!Box, read every few minutes), then the names devices announce over mDNS. <b>Clients → Discovered</b> lists everything found. See <a href="guide-devices.html">Groups, devices, and VLANs</a>.</p>
       <p>Two things it doesn't do yet: look up a device's reverse (PTR) record to name it, and accept dynamic DNS updates (RFC 2136) from a DHCP server. Lease and mDNS names label devices in the interface and the query log; they are not served as DNS answers. If you need either, an issue describing your setup helps.</p>
     </dd>
 

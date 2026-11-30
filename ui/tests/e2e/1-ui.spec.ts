@@ -2306,8 +2306,8 @@ test('t8_2 a MikroTik router is added in the UI', async () => {
   await page.getByLabel('Name', { exact: true }).fill('mt-e2e');
   await page.getByLabel('Type', { exact: true }).selectOption('mikrotik');
   await page.getByLabel('Address', { exact: true }).fill('https://192.0.2.3');
-  await page.getByLabel('Username (MikroTik; UniFi without an API key)', { exact: true }).fill('wayline');
-  await page.getByLabel('Password (MikroTik; UniFi without an API key)', { exact: true }).fill('e2e-routeros-pass');
+  await page.getByLabel('Username (MikroTik, FRITZ!Box; UniFi instead of an API key)', { exact: true }).fill('wayline');
+  await page.getByLabel('Password (UniFi, MikroTik, FRITZ!Box)', { exact: true }).fill('e2e-routeros-pass');
   await page.getByLabel("Don't check the certificate", { exact: true }).check();
   await page.getByRole('button', { name: 'Check', exact: true }).click();
   await expect(page.getByTestId('entry-preview')).not.toContainText('e2e-routeros-pass');
@@ -2352,6 +2352,20 @@ test('obs_010 alerts page: destinations, test, rules', async () => {
     await row.getByRole('button', { name: 'Send test' }).click();
     await expect(dests.getByTestId('row-action-result')).toContainText('sent');
     expect(got.some((b) => b.includes('This is a test alert'))).toBe(true);
+
+    // ADR-209: a Telegram destination has no address; its row names the chat. Nothing is sent.
+    await dests.getByRole('button', { name: 'Add destination' }).click();
+    await page.getByRole('textbox', { name: 'Name', exact: true }).fill('ui-telegram');
+    await page.getByLabel('Type', { exact: true }).selectOption('telegram');
+    await page.getByRole('textbox', { name: 'Chat ID (Telegram)', exact: true }).fill('-1001234567890');
+    await page.getByRole('textbox', { name: 'Bot token file (Telegram)', exact: true }).fill('/run/secrets/telegram-bot-token');
+    await page.getByRole('button', { name: 'Check' }).click();
+    await expect(page.getByTestId('entry-preview')).toBeVisible();
+    await page.getByRole('button', { name: 'Apply' }).click();
+    const bot = dests.getByTestId('entry-row').filter({ hasText: 'ui-telegram' });
+    await expect(bot).toContainText('telegram: -1001234567890');
+    await bot.getByRole('button', { name: 'Remove' }).click();
+    await expect(bot).toHaveCount(0);
 
     const rules = page.getByTestId('editor-alert_rule');
     await rules.getByRole('button', { name: 'Add rule' }).click();

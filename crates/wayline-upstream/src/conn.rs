@@ -33,7 +33,7 @@ const BUSY_THRESHOLD: usize = 32;
 /// A connection that has had a query waiting this long with no answer at all in that time is
 /// dead (a silently dropped connection: no FIN, no reset). Longer than any attempt timeout, so a
 /// slow answer on a quiet connection isn't mistaken for one.
-const STALE: Duration = Duration::from_secs(3);
+pub(crate) const STALE: Duration = Duration::from_secs(3);
 
 /// How often a connection with queries waiting checks for staleness and drops the waiters that
 /// gave up.
@@ -42,7 +42,7 @@ const TICK: Duration = Duration::from_millis(500);
 /// Why a pooled connection ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Close {
-    /// Unused for the idle timeout.
+    /// Unused for the idle timeout (DoQ: QUIC's idle timeout, ours or the server's if shorter).
     Idle,
     /// The server closed it (or reset it).
     Server,
@@ -50,7 +50,7 @@ pub enum Close {
     Write,
     /// Queries waited with no answer at all for [`STALE`]: dropped silently somewhere.
     Unanswered,
-    /// The pool was dropped (a configuration change).
+    /// The pool (DoQ: the upstream) was dropped (a configuration change).
     Unused,
 }
 
@@ -81,14 +81,16 @@ impl Close {
 pub struct ConnStats {
     opened: AtomicU64,
     open_failed: AtomicU64,
-    /// Microseconds spent opening connections (TCP, and TLS if any), successful ones.
+    /// Microseconds spent opening connections (TCP, and TLS if any; or QUIC), successful ones.
     connect_us: AtomicU64,
     tls_full: AtomicU64,
     tls_resumed: AtomicU64,
     closed: [AtomicU64; 5],
-    /// Queries sent again on a fresh connection because the pooled one closed first.
+    /// Queries sent again on a fresh connection because the pooled one closed first (or, for
+    /// DoQ, the reused one was gone).
     retried: AtomicU64,
-    /// Live pooled connections (the pool's own count; DoH keeps one of its own).
+    /// Live pooled connections (the pool's own count, and DoQ's connection; DoH keeps one of
+    /// its own).
     live: AtomicU64,
 }
 
@@ -134,6 +136,32 @@ impl ConnStats {
     fn closed(&self, why: Close) {
         let i = Close::ALL.iter().position(|c| *c == why).unwrap_or(0);
         self.closed[i].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// REQ: UPS-002 (ADR-213) — a DoQ query sent again on a new connection because the one it
+    /// reused was gone.
+    pub(crate) fn retry(&self) {
+        self.retried.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// REQ: UPS-008 (ADR-213) — a DoQ connection opened in `took` (the address lookup and the
+    /// QUIC handshake), and open from now on.
+    pub(crate) fn quic_opened(&self, took: Duration) {
+        self.opened.fetch_add(1, Ordering::Relaxed);
+        let us = u64::try_from(took.as_micros()).unwrap_or(u64::MAX);
+        self.connect_us.fetch_add(us, Ordering::Relaxed);
+        self.live.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// REQ: UPS-008 (ADR-213) — a DoQ handshake that failed or ran out of time.
+    pub(crate) fn quic_open_failed(&self) {
+        self.open_failed.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// REQ: UPS-008 (ADR-213) — a DoQ connection that ended, and why.
+    pub(crate) fn quic_ended(&self, why: Close) {
+        self.live.fetch_sub(1, Ordering::Relaxed);
+        self.closed(why);
     }
 }
 

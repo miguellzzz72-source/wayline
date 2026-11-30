@@ -428,7 +428,8 @@ pub struct Upstream {
     /// REQ: UPS-009 (ADR-192), OBS-020 — whether queries carry the loop tag: decided once, when
     /// the upstream is built ([`UpstreamOptions::loop_tag`], never for a self-probe).
     loop_tag: bool,
-    /// REQ: UPS-008 — connections opened and closed (TCP, DoT, DoH, and UDP's TCP fallback).
+    /// REQ: UPS-008 — connections opened and closed (TCP, DoT, DoH, UDP's TCP fallback, and
+    /// (ADR-213) DoQ).
     conns: Arc<ConnStats>,
 }
 
@@ -711,6 +712,7 @@ impl Upstream {
                     cfg,
                     &server_name(&tls_name)?,
                     opts.idle_timeout,
+                    Arc::clone(&conns),
                 )?))
             }
         };
@@ -983,7 +985,7 @@ impl Upstream {
                 timed(tokio::time::timeout(timeout, doh.exchange(query)).await)?
             }
             Transport::Quic(doq) => {
-                timed(tokio::time::timeout(timeout, doq.exchange(query)).await)?
+                timed(tokio::time::timeout(timeout, doq.exchange(query, timeout)).await)?
             }
             Transport::H3(h3) => timed(tokio::time::timeout(timeout, h3.exchange(query)).await)?,
             Transport::DnsCrypt(d) => d.exchange(query, timeout).await?,
