@@ -30,12 +30,12 @@
       "openWorldHint": false,
       "readOnlyHint": true
     },
-    "description": "Read-only. The heaviest items in the current or previous hour, or over a window of hours (`from`, such as -24h or -7d): most queried domains, most blocked domains, names answered NXDOMAIN, most active clients, or most queried internal names (the Kubernetes cluster domain and reverse lookups of private addresses, which the domains and NXDOMAIN lists leave out). For clients, also the last hour whatever the clock hour (hour=rolling: 60-65 minutes, exact counts). Optionally for one client (domains only) or one client group (current, previous, or rolling hour only).",
+    "description": "Read-only. The heaviest items in the current or previous hour, or over a window of hours (`from`, such as -24h or -7d): most queried domains, most blocked domains, names answered NXDOMAIN, most active clients, or most queried internal names (the Kubernetes cluster domain and reverse lookups of private addresses, which the domains and NXDOMAIN lists leave out). For clients, also the last hour whatever the clock hour (hour=rolling: 60-65 minutes, exact counts). Optionally for one client (domains only) or one client group (current, previous, or rolling hour only). A device recognized by client ID (DoT/DoH) is one client row under its name (byClientId), whatever addresses its queries came from, and is given by that name as `client`; a client ID itself is never accepted.",
     "inputSchema": {
       "additionalProperties": false,
       "properties": {
         "client": {
-          "description": "A client IP: its top domains (kind=domains only).",
+          "description": "A client IP, or the name of a device recognized by client ID: its top domains (kind=domains only).",
           "type": "string"
         },
         "from": {
@@ -95,7 +95,7 @@
       "openWorldHint": false,
       "readOnlyHint": true
     },
-    "description": "Read-only. Search the query log, newest first: who asked for what, the answer, and timings. Filter by client, group, name (substring), status (blocked, cached, forwarded, local, ...), qtype, rcode, minimum latency, and time, or find the one query a trace ID names (from an exemplar or an exported trace). Each of name, client, status, qtype, and rcode can be turned around with its Not flag (name with nameNot: every query whose name does not contain the text; on a long log give a time range too). Pages with `cursor` (from the previous result's nextCursor). Needs the querylog:read scope; subject to the privacy level.",
+    "description": "Read-only. Search the query log, newest first: who asked for what, the answer, and timings. Filter by client, group, name (substring), status (blocked, cached, forwarded, local, ...), qtype, rcode, minimum latency, and time, or find the one query a trace ID names (from an exemplar or an exported trace). Each of name, client, status, qtype, and rcode can be turned around with its Not flag (name with nameNot: every query whose name does not contain the text; on a long log give a time range too). Pages with `cursor` (from the previous result's nextCursor). Needs the querylog:read scope; subject to the privacy level. The query log keeps the address each query came from: a device recognized by client ID (DoT/DoH), given by its name, is refused with the reason (client_id_device_unsupported) until it names such devices; search by the address its queries came from instead.",
     "inputSchema": {
       "additionalProperties": false,
       "properties": {
@@ -216,7 +216,7 @@
       "openWorldHint": false,
       "readOnlyHint": true
     },
-    "description": "Read-only. A device's profile: its identity, groups, top domains this hour, its rhythm (per tracked domain, how regularly it's queried: the dominant period such as 'every 2.5 s' and its share), and its most recent queries (with latency and status). Give a device name or IP. Recent queries need the querylog:read scope; without it that part is reported as not allowed.",
+    "description": "Read-only. A device's profile: its identity, groups, top domains this hour, its rhythm (per tracked domain, how regularly it's queried: the dominant period such as 'every 2.5 s' and its share), and its most recent queries (with latency and status). Give a device name or IP. Recent queries need the querylog:read scope; without it that part is reported as not allowed. A device recognized by client ID (DoT/DoH) is given by its name: its rhythm is its own, whatever addresses its queries came from; its recent queries are reported as not available yet (the query log keeps those addresses), and its IDs are never shown.",
     "inputSchema": {
       "additionalProperties": false,
       "properties": {
@@ -695,7 +695,7 @@
       "openWorldHint": false,
       "readOnlyHint": true
     },
-    "description": "Read-only. When things happen: queries per slot over a window, as parallel arrays (starts in Unix seconds UTC, values). kind network (the whole network, exact; grain hour back 400 days, or 15m or minute back 7 days), client (one device by IP address) or name (one domain name): hour grain, from each hour's top-100 list, so covered is false for hours where the key wasn't listed (unknown, not zero). measure blocked counts blocked queries (network and names). Use it to find bursts, polling devices, and daily rhythms. At most 10,080 values.",
+    "description": "Read-only. When things happen: queries per slot over a window, as parallel arrays (starts in Unix seconds UTC, values). kind network (the whole network, exact; grain hour back 400 days, or 15m or minute back 7 days), client (one device by IP address) or name (one domain name): hour grain, from each hour's top-100 list, so covered is false for hours where the key wasn't listed (unknown, not zero). measure blocked counts blocked queries (network and names). Use it to find bursts, polling devices, and daily rhythms. At most 10,080 values. A device recognized by client ID (DoT/DoH) is given by its name (kind client): its own hours, whatever addresses its queries came from.",
     "inputSchema": {
       "additionalProperties": false,
       "properties": {
@@ -709,7 +709,7 @@
           "type": "string"
         },
         "key": {
-          "description": "The device's IP address (client) or the name (name).",
+          "description": "The device's IP address, or the name of a device recognized by client ID (client); or the domain name (name).",
           "type": "string"
         },
         "kind": {
@@ -749,7 +749,7 @@
       "openWorldHint": false,
       "readOnlyHint": true
     },
-    "description": "Read-only. Where queries went: groups -> decision (status: cached, forwarded, blocked, ...) -> upstream -> response code, as nodes and links. Every link is an exact counter for that pair (no proportional split); a status whose count exceeds what leaves it has deadEnd answers (dropped queries get no response code). Network-wide from the time buckets (partial when some buckets predate the counts), or one device (client, its IP address) from the query log over at most the last 24 hours (truncated when the read stopped early; refused at privacy level 2+). Use it to see what share of a group's traffic is blocked, which upstream gives the SERVFAILs, or how one device's queries are answered.",
+    "description": "Read-only. Where queries went: groups -> decision (status: cached, forwarded, blocked, ...) -> upstream -> response code, as nodes and links. Every link is an exact counter for that pair (no proportional split); a status whose count exceeds what leaves it has deadEnd answers (dropped queries get no response code). Network-wide from the time buckets (partial when some buckets predate the counts), or one device (client, its IP address) from the query log over at most the last 24 hours (truncated when the read stopped early; refused at privacy level 2+; a device recognized by client ID is refused with the reason, as the query log keeps the addresses its queries came from). Use it to see what share of a group's traffic is blocked, which upstream gives the SERVFAILs, or how one device's queries are answered.",
     "inputSchema": {
       "additionalProperties": false,
       "properties": {
@@ -777,7 +777,7 @@
       "openWorldHint": false,
       "readOnlyHint": true
     },
-    "description": "Read-only. One device's day (or any window up to 7 days) from the query log: a lane per registrable domain (the top lanes by queries, the rest in 'other') with queries, blocked, and slow answers per bin (24 bins by default here: hours over a day), every query and the p99 answer time (ms) per bin, and events: domains first contacted, anomaly findings, and blocked bursts (10+ blocked in a bin), plus the change markers. Use it to answer 'when did this start, and what else did the device do?'. Needs querylog:read; refused at privacy level 2, no domain names at level 1.",
+    "description": "Read-only. One device's day (or any window up to 7 days) from the query log: a lane per registrable domain (the top lanes by queries, the rest in 'other') with queries, blocked, and slow answers per bin (24 bins by default here: hours over a day), every query and the p99 answer time (ms) per bin, and events: domains first contacted, anomaly findings, and blocked bursts (10+ blocked in a bin), plus the change markers. Use it to answer 'when did this start, and what else did the device do?'. Needs querylog:read; refused at privacy level 2, no domain names at level 1. A device recognized by client ID (DoT/DoH), given by its name, is refused with the reason (client_id_device_unsupported) until the query log names such devices; its activity_heatmap and rhythm (get_client_profile) are its own.",
     "inputSchema": {
       "additionalProperties": false,
       "properties": {

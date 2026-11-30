@@ -448,8 +448,25 @@ fn build_targets(src: &Sources, spec: &DrillTargets) -> Result<Targets, Problem>
         }
         DrillTargets::Clients { clients } => {
             let workloads = src.pipeline.workloads.snapshot();
+            let ids = crate::client_ids::Names::of(&src.pipeline.current().policy.clients);
             for c in clients {
                 let c = c.trim();
+                // REQ: CLU-014, API-010 (ADR-218, conditions 2, 8 and 9) — an ID names nothing; a
+                // device recognized by client ID can't be a target: a drill holds queries back by
+                // the address they come from, which says nothing about such a device.
+                if crate::client_ids::is_id_value(c) {
+                    return Err(crate::client_ids::id_value_refused());
+                }
+                if let Some((_, name)) = ids.device(c) {
+                    return Err(Problem::new(
+                        Code::DrillTargets,
+                        format!(
+                            "`targets.clients`: `{name}` is recognized by client ID, and a drill \
+                             holds queries back by address"
+                        ),
+                    )
+                    .hint("Use the address its queries come from, or a group."));
+                }
                 if let Ok(ip) = c.parse::<IpAddr>() {
                     t.ips.insert(ip.to_canonical());
                 } else if workloads.by_text(c).is_some() {
@@ -497,15 +514,22 @@ fn baseline(src: &Sources, t: &Targets, at_ms: u64) -> (Vec<[u8; 16]>, Vec<[u8; 
     let targets = base
         .iter()
         .filter(|k| {
-            if wayline_telemetry::workload::is_key(k) {
-                let text = workloads.key_name(k);
-                return t.all
-                    || text.is_some_and(|w| t.workloads.contains(w))
-                    || (t.group.is_some()
-                        && workloads
-                            .by_key(k)
-                            .and_then(|w| w.group.as_deref())
-                            .is_some_and(|g| t.group.as_deref() == Some(g)));
+            use wayline_telemetry::client_id::{Synthetic, synthetic};
+            match synthetic(k) {
+                Some(Synthetic::Workload) => {
+                    let text = workloads.key_name(k);
+                    return t.all
+                        || text.is_some_and(|w| t.workloads.contains(w))
+                        || (t.group.is_some()
+                            && workloads
+                                .by_key(k)
+                                .and_then(|w| w.group.as_deref())
+                                .is_some_and(|g| t.group.as_deref() == Some(g)));
+                }
+                // REQ: CLU-014, OBS-001 (ADR-218, condition 8) — a client-ID device's key or the
+                // forged value is never a drill target: a drill holds queries back by address.
+                Some(Synthetic::Device | Synthetic::Forged) => return false,
+                None => {}
             }
             let ip = key_ip(k);
             let (name, groups) = crate::pipeline::name_and_groups(&src.pipeline, ip);

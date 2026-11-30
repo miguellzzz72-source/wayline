@@ -845,6 +845,16 @@
               }
             }
           },
+          "422": {
+            "description": "`client_id_device_unsupported`: a `client` condition names a device recognized by client ID (the query log keeps the addresses its queries came from); `client_id_given`: a client ID was given.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
           "503": {
             "description": "The query log is off.",
             "content": {
@@ -2306,7 +2316,7 @@
           "config"
         ],
         "summary": "What one device looks like, and why (OBS-025).",
-        "description": "`id` is the device's address, or a named device's name: its first address key (one seen in\nthe last day first), or, for a device named only by its MAC, an address where that MAC is\nrecognized as the device now (REQ: FLT-006, ADR-211; `client` says which; `not_seen` with the\nname when there is none). The answer carries the evidence: the signature's domains the device talked to and their weights, the\nMAC prefix and vendor, the announced name that matched, every name and domain seen, and a\nrunner-up within 0.1 (\"could also be …\"). `available: false` with `reason`: `disabled`,\n`privacy_level`, or `not_seen` (no queries from it in the last day).",
+        "description": "`id` is the device's address, or a named device's name: its first address key (one seen in\nthe last day first), or, for a device named only by its MAC, an address where that MAC is\nrecognized as the device now (REQ: FLT-006, ADR-211; `client` says which; `not_seen` with the\nname when there is none). The answer carries the evidence: the signature's domains the device talked to and their weights, the\nMAC prefix and vendor, the announced name that matched, every name and domain seen, and a\nrunner-up within 0.1 (\"could also be …\"). `available: false` with `reason`: `disabled`,\n`privacy_level`, `not_seen` (no queries from it in the last day), or `client_id` (a device\nrecognized by client ID, given by its name: it isn't classified; REQ: API-010, ADR-218).",
         "operationId": "identity",
         "parameters": [
           {
@@ -2339,6 +2349,16 @@
                 }
               }
             }
+          },
+          "422": {
+            "description": "`client_id_given`: a client ID was given (a device is given by its name).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
           }
         }
       }
@@ -2349,7 +2369,7 @@
           "stats"
         ],
         "summary": "How a device's queries are spaced (OBS-031).",
-        "description": "For each registrable domain the anomaly engine tracks for the device (up to 16 per node),\nthe gaps between its queries as counts in 24 log-spaced bins (`binsS`: under 1 s, then\n1–1.5 s, 1.5–2.2 s, … up to 7,290 s and longer): `hour` (this hour) and `recent` (each hour's\nclose halves it and adds that hour). `dominantBin` and `dominantSharePct` say how regular it\nis (a time-sync loop every 2.5 s puts nearly everything in bin 3, 2.2–3.3 s), `period` says it\nin words, `knownPeriodic` that it was periodic while the device was learning (usual), and\n`regularHours` how long the beacon detector has found it regular (4 reports a new beacon).\nEvery node's, summed by domain. `id` is an address, or a named device's name: its first address\nkey, or, for a device named only by its MAC, an address where that MAC is recognized as the\ndevice now (REQ: FLT-006, ADR-211; `client` says which; 404 when there is none). Needs the\nanomaly engine (`available: false`, `reason: disabled` without it), which runs only at\nquery-log privacy level 0. `bins=false` leaves the bins out. Example:\n`GET /api/v1/clients/192.168.2.14/rhythm`.",
+        "description": "For each registrable domain the anomaly engine tracks for the device (up to 16 per node),\nthe gaps between its queries as counts in 24 log-spaced bins (`binsS`: under 1 s, then\n1–1.5 s, 1.5–2.2 s, … up to 7,290 s and longer): `hour` (this hour) and `recent` (each hour's\nclose halves it and adds that hour). `dominantBin` and `dominantSharePct` say how regular it\nis (a time-sync loop every 2.5 s puts nearly everything in bin 3, 2.2–3.3 s), `period` says it\nin words, `knownPeriodic` that it was periodic while the device was learning (usual), and\n`regularHours` how long the beacon detector has found it regular (4 reports a new beacon).\nEvery node's, summed by domain. `id` is an address, or a named device's name: its first address\nkey, or, for a device named only by its MAC, an address where that MAC is recognized as the\ndevice now (REQ: FLT-006, ADR-211; `client` says which; 404 when there is none). A device\nrecognized by client ID is given by its name and read under its own key, whatever addresses its\nqueries came from (REQ: API-010, ADR-218; `client` is its name). Needs the\nanomaly engine (`available: false`, `reason: disabled` without it), which runs only at\nquery-log privacy level 0. `bins=false` leaves the bins out. Example:\n`GET /api/v1/clients/192.168.2.14/rhythm`.",
         "operationId": "client_rhythm",
         "parameters": [
           {
@@ -2393,7 +2413,7 @@
             }
           },
           "422": {
-            "description": "`privacy_level`: the query log's privacy level hides devices and names.",
+            "description": "`privacy_level`: the query log's privacy level hides devices and names; `client_id_given`: a client ID was given (a device is given by its name).",
             "content": {
               "application/json": {
                 "schema": {
@@ -2486,7 +2506,7 @@
             }
           },
           "422": {
-            "description": "`privacy_level`: the query log's privacy level hides devices.",
+            "description": "`privacy_level`: the query log's privacy level hides devices; `client_id_device_unsupported`: a device recognized by client ID (the query log keeps the addresses its queries came from); `client_id_given`: a client ID was given (a device is given by its name).",
             "content": {
               "application/json": {
                 "schema": {
@@ -6050,6 +6070,16 @@
               }
             }
           },
+          "422": {
+            "description": "`client_id_device_unsupported`: `client` names a device recognized by client ID (the query log keeps the addresses its queries came from); `client_id_given`: a client ID was given.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
           "503": {
             "description": "The query log is off.",
             "content": {
@@ -6218,6 +6248,16 @@
           },
           "400": {
             "description": "Invalid request: problem+json says which parameter and how to fix it.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "`client_id_device_unsupported`: `client` names a device recognized by client ID (the stream shows the addresses its queries came from); `client_id_given`: a client ID was given.",
             "content": {
               "application/json": {
                 "schema": {
@@ -7628,7 +7668,7 @@
             }
           },
           "422": {
-            "description": "`privacy_level`: the privacy level hides devices.",
+            "description": "`privacy_level`: the privacy level hides devices; `client_id_device_unsupported`: a device recognized by client ID (its flow is read from the query log, which keeps the addresses its queries came from); `client_id_given`: a client ID was given.",
             "content": {
               "application/json": {
                 "schema": {
@@ -7691,7 +7731,7 @@
           {
             "name": "kind",
             "in": "query",
-            "description": "`network` (default), `client` (with `key` an address), or `name` (with `key` a name).",
+            "description": "`network` (default), `client` (with `key` an address, or the name of a device recognized\nby client ID), or `name` (with `key` a name).",
             "required": false,
             "schema": {
               "type": "string"
@@ -7700,7 +7740,7 @@
           {
             "name": "key",
             "in": "query",
-            "description": "The device's address or the name.",
+            "description": "The device's address (or, for a device recognized by client ID, its name: the answer's\n`key` is that name), or the name.",
             "required": false,
             "schema": {
               "type": "string"
@@ -7747,7 +7787,7 @@
             }
           },
           "422": {
-            "description": "`heatmap_window`: the window is too long for the grain, or a device or a name with a finer grain than hours; `privacy_level`: the privacy level hides names or devices.",
+            "description": "`heatmap_window`: the window is too long for the grain, or a device or a name with a finer grain than hours; `privacy_level`: the privacy level hides names or devices; `client_id_given`: a client ID was given (a device is given by its name).",
             "content": {
               "application/json": {
                 "schema": {
@@ -8251,7 +8291,7 @@
           "stats"
         ],
         "summary": "Top domains, blocked domains, NXDOMAIN names, or clients.",
-        "description": "Ranked by a Space-Saving sketch per hour: `count` is an upper bound and `errorBound` how\nfar it may be over. Example: `GET /api/v1/stats/top?kind=blocked&limit=10`. With\n`kind=domains&client=192.168.1.20`, one client's top domains (recently active clients only).\nWith `kind=clients&hour=rolling`, the clients of the last hour (60–65 minutes, whole\n5-minute slots) rather than of the clock hour, with exact counts (`errorBound` 0); with\n`group`, the clients whose settings come from that group.\nWith `from=-24h`, the hours the window overlaps, summed per key (stored hours and the\ncurrent one).",
+        "description": "Ranked by a Space-Saving sketch per hour: `count` is an upper bound and `errorBound` how\nfar it may be over. Example: `GET /api/v1/stats/top?kind=blocked&limit=10`. With\n`kind=domains&client=192.168.1.20`, one client's top domains (recently active clients only).\nWith `kind=clients&hour=rolling`, the clients of the last hour (60–65 minutes, whole\n5-minute slots) rather than of the clock hour, with exact counts (`errorBound` 0); with\n`group`, the clients whose settings come from that group.\nWith `from=-24h`, the hours the window overlaps, summed per key (stored hours and the\ncurrent one). A device recognized by client ID is one client row under its name\n(`byClientId`), whatever addresses its queries came from, and is given by that name as\n`client` (REQ: OBS-001, API-010; ADR-218).",
         "operationId": "stats_top",
         "parameters": [
           {
@@ -8285,7 +8325,7 @@
           {
             "name": "client",
             "in": "query",
-            "description": "Only this client's domains (an IP address; `kind=domains` only).",
+            "description": "Only this client's domains (an IP address, or the name of a device recognized by client\nID; `kind=domains` only). A client ID itself is refused (`client_id_given`).",
             "required": false,
             "schema": {
               "type": "string"
@@ -8341,6 +8381,16 @@
           },
           "400": {
             "description": "Invalid request: problem+json says which parameter and how to fix it.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "`client_id_given`: a client ID was given as `client` (a device recognized by client ID is given by its name).",
             "content": {
               "application/json": {
                 "schema": {
@@ -12482,7 +12532,9 @@
           "update_invalid",
           "update_channel",
           "update_in_progress",
-          "update_failed_recently"
+          "update_failed_recently",
+          "client_id_given",
+          "client_id_device_unsupported"
         ]
       },
       "ConfigChange": {
@@ -12806,7 +12858,7 @@
               "string",
               "null"
             ],
-            "description": "`disabled`, `privacy_level`, or `not_seen` (no queries from it in the last day)."
+            "description": "`disabled`, `privacy_level`, `not_seen` (no queries from it in the last day), or\n`client_id` (a device recognized by client ID, given by its name: it isn't classified;\nADR-218)."
           },
           "recognition": {
             "oneOf": [
@@ -15610,7 +15662,7 @@
                     "string",
                     "null"
                   ],
-                  "description": "`disabled`, `privacy_level`, or `not_seen` (no queries from it in the last day)."
+                  "description": "`disabled`, `privacy_level`, `not_seen` (no queries from it in the last day), or\n`client_id` (a device recognized by client ID, given by its name: it isn't classified;\nADR-218)."
                 },
                 "recognition": {
                   "oneOf": [
@@ -17014,6 +17066,10 @@
                 "errorBound"
               ],
               "properties": {
+                "byClientId": {
+                  "type": "boolean",
+                  "description": "For clients (REQ: OBS-001, API-010; ADR-218): a device recognized by client ID, counted\nunder its name whatever address its queries came from. `key` is then the device's name\n(give it as `client`); the query log, which keeps those addresses, can't be searched by it\nyet."
+                },
                 "byStatus": {
                   "oneOf": [
                     {
@@ -21568,6 +21624,10 @@
           "errorBound"
         ],
         "properties": {
+          "byClientId": {
+            "type": "boolean",
+            "description": "For clients (REQ: OBS-001, API-010; ADR-218): a device recognized by client ID, counted\nunder its name whatever address its queries came from. `key` is then the device's name\n(give it as `client`); the query log, which keeps those addresses, can't be searched by it\nyet."
+          },
           "byStatus": {
             "oneOf": [
               {

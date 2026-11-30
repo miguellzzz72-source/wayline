@@ -538,14 +538,21 @@ pub(crate) fn name_and_groups(
 
 /// REQ: CLU-014 — a device's group for a drill report (a workload's from its labels).
 pub(crate) fn group_of(p: &Pipeline, ip: std::net::IpAddr) -> Option<String> {
-    if let std::net::IpAddr::V6(v6) = ip
-        && wayline_telemetry::workload::is_key(&v6.octets())
-    {
-        return p
-            .workloads
-            .snapshot()
-            .by_key(&v6.octets())
-            .and_then(|w| w.group.as_deref().map(str::to_owned));
+    use wayline_telemetry::client_id::{Synthetic, synthetic};
+    if let std::net::IpAddr::V6(v6) = ip {
+        match synthetic(&v6.octets()) {
+            Some(Synthetic::Workload) => {
+                return p
+                    .workloads
+                    .snapshot()
+                    .by_key(&v6.octets())
+                    .and_then(|w| w.group.as_deref().map(str::to_owned));
+            }
+            // REQ: CLU-014, OBS-001 (ADR-218, condition 8) — a client-ID device's key or the
+            // forged value is no address: no group is read from it (no MAC lookup either).
+            Some(Synthetic::Device | Synthetic::Forged) => return None,
+            None => {}
+        }
     }
     name_and_groups(p, ip).1.first().map(ToString::to_string)
 }
@@ -729,10 +736,14 @@ impl Pipeline {
         router: Arc<Router>,
         policy: Policy,
     ) -> Arc<Self> {
+        let telemetry = Hub::new(settings.ring_bytes);
+        // REQ: OBS-001 (ADR-218) — the analytics key the devices recognized by client ID from this
+        // process's first query on (a span from time 0: everything this process counts).
+        telemetry.switch_client_ids(0, crate::client_ids::refs(&policy.clients));
         Arc::new(Self {
             inflight: Arc::new(Semaphore::new(settings.max_inflight.max(1))),
             metrics: Arc::new(Metrics::new(wayline_net::default_workers() * 2 + 4)),
-            telemetry: Hub::new(settings.ring_bytes),
+            telemetry,
             settings,
             cache,
             state: ArcSwap::from_pointee(Dynamic { router, policy }),
@@ -942,6 +953,14 @@ impl Pipeline {
                 agg.exported
                     .reupstream(&upstreams(&current.router), &upstreams(&router));
             }
+            // REQ: OBS-001 (ADR-218) — the devices recognized by client ID by the new list from
+            // now on; a query from before still counts by the list it was identified with (the
+            // drainer keeps the previous span, and near the switch keeps the address where the
+            // two lists disagree).
+            self.telemetry.switch_client_ids(
+                self.telemetry.ts_us(std::time::Instant::now()),
+                crate::client_ids::refs(&policy.clients),
+            );
             let old = self.state.swap(Arc::new(Dynamic { router, policy }));
             if let Some(s) = schedules {
                 self.schedules.store(Arc::new(s));

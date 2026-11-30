@@ -133,12 +133,12 @@ pub fn tools() -> Vec<Tool> {
         },
         Tool {
             name: "top_items",
-            description: "Read-only. The heaviest items in the current or previous hour, or over a window of hours (`from`, such as -24h or -7d): most queried domains, most blocked domains, names answered NXDOMAIN, most active clients, or most queried internal names (the Kubernetes cluster domain and reverse lookups of private addresses, which the domains and NXDOMAIN lists leave out). For clients, also the last hour whatever the clock hour (hour=rolling: 60-65 minutes, exact counts). Optionally for one client (domains only) or one client group (current, previous, or rolling hour only).",
+            description: "Read-only. The heaviest items in the current or previous hour, or over a window of hours (`from`, such as -24h or -7d): most queried domains, most blocked domains, names answered NXDOMAIN, most active clients, or most queried internal names (the Kubernetes cluster domain and reverse lookups of private addresses, which the domains and NXDOMAIN lists leave out). For clients, also the last hour whatever the clock hour (hour=rolling: 60-65 minutes, exact counts). Optionally for one client (domains only) or one client group (current, previous, or rolling hour only). A device recognized by client ID (DoT/DoH) is one client row under its name (byClientId), whatever addresses its queries came from, and is given by that name as `client`; a client ID itself is never accepted.",
             input_schema: || {
                 json!({"type": "object", "properties": {
                 "kind": {"type": "string", "enum": ["domains", "blocked", "nxdomain", "clients", "internal"], "description": "Which list."},
                 "hour": {"type": "string", "enum": ["current", "previous", "rolling"], "description": "Which hour (default current). `rolling` is the last hour (60-65 minutes) whatever the clock hour, for kind=clients only."},
-                "client": {"type": "string", "description": "A client IP: its top domains (kind=domains only)."},
+                "client": {"type": "string", "description": "A client IP, or the name of a device recognized by client ID: its top domains (kind=domains only)."},
                 "group": {"type": "string", "description": "A client group's top items."},
                 "from": {"type": "string", "description": "A window instead of one hour: relative (-24h, -7d) or RFC 3339. Every hour it overlaps counts whole. Not with hour, client, or group."},
                 "to": {"type": "string", "description": "The window's end (default now). Only with from."},
@@ -174,7 +174,7 @@ pub fn tools() -> Vec<Tool> {
         },
         Tool {
             name: "search_queries",
-            description: "Read-only. Search the query log, newest first: who asked for what, the answer, and timings. Filter by client, group, name (substring), status (blocked, cached, forwarded, local, ...), qtype, rcode, minimum latency, and time, or find the one query a trace ID names (from an exemplar or an exported trace). Each of name, client, status, qtype, and rcode can be turned around with its Not flag (name with nameNot: every query whose name does not contain the text; on a long log give a time range too). Pages with `cursor` (from the previous result's nextCursor). Needs the querylog:read scope; subject to the privacy level.",
+            description: "Read-only. Search the query log, newest first: who asked for what, the answer, and timings. Filter by client, group, name (substring), status (blocked, cached, forwarded, local, ...), qtype, rcode, minimum latency, and time, or find the one query a trace ID names (from an exemplar or an exported trace). Each of name, client, status, qtype, and rcode can be turned around with its Not flag (name with nameNot: every query whose name does not contain the text; on a long log give a time range too). Pages with `cursor` (from the previous result's nextCursor). Needs the querylog:read scope; subject to the privacy level. The query log keeps the address each query came from: a device recognized by client ID (DoT/DoH), given by its name, is refused with the reason (client_id_device_unsupported) until it names such devices; search by the address its queries came from instead.",
             input_schema: || {
                 json!({"type": "object", "properties": {
                 "name": {"type": "string", "description": "Part of the queried name."},
@@ -252,7 +252,7 @@ pub fn tools() -> Vec<Tool> {
         },
         Tool {
             name: "get_client_profile",
-            description: "Read-only. A device's profile: its identity, groups, top domains this hour, its rhythm (per tracked domain, how regularly it's queried: the dominant period such as 'every 2.5 s' and its share), and its most recent queries (with latency and status). Give a device name or IP. Recent queries need the querylog:read scope; without it that part is reported as not allowed.",
+            description: "Read-only. A device's profile: its identity, groups, top domains this hour, its rhythm (per tracked domain, how regularly it's queried: the dominant period such as 'every 2.5 s' and its share), and its most recent queries (with latency and status). Give a device name or IP. Recent queries need the querylog:read scope; without it that part is reported as not allowed. A device recognized by client ID (DoT/DoH) is given by its name: its rhythm is its own, whatever addresses its queries came from; its recent queries are reported as not available yet (the query log keeps those addresses), and its IDs are never shown.",
             input_schema: || {
                 json!({"type": "object", "properties": {
                 "client": {"type": "string", "description": "Device name (as in the device list) or IP."},
@@ -580,11 +580,11 @@ pub fn tools() -> Vec<Tool> {
         // REQ: OBS-029 (ADR-129)
         Tool {
             name: "activity_heatmap",
-            description: "Read-only. When things happen: queries per slot over a window, as parallel arrays (starts in Unix seconds UTC, values). kind network (the whole network, exact; grain hour back 400 days, or 15m or minute back 7 days), client (one device by IP address) or name (one domain name): hour grain, from each hour's top-100 list, so covered is false for hours where the key wasn't listed (unknown, not zero). measure blocked counts blocked queries (network and names). Use it to find bursts, polling devices, and daily rhythms. At most 10,080 values.",
+            description: "Read-only. When things happen: queries per slot over a window, as parallel arrays (starts in Unix seconds UTC, values). kind network (the whole network, exact; grain hour back 400 days, or 15m or minute back 7 days), client (one device by IP address) or name (one domain name): hour grain, from each hour's top-100 list, so covered is false for hours where the key wasn't listed (unknown, not zero). measure blocked counts blocked queries (network and names). Use it to find bursts, polling devices, and daily rhythms. At most 10,080 values. A device recognized by client ID (DoT/DoH) is given by its name (kind client): its own hours, whatever addresses its queries came from.",
             input_schema: || {
                 json!({"type": "object", "properties": {
                 "kind": {"type": "string", "enum": ["network", "client", "name"], "description": "What to count (default network)."},
-                "key": {"type": "string", "description": "The device's IP address (client) or the name (name)."},
+                "key": {"type": "string", "description": "The device's IP address, or the name of a device recognized by client ID (client); or the domain name (name)."},
                 "window": {"type": "string", "description": "Start: relative like -7d or RFC 3339 (default -7d)."},
                 "grain": {"type": "string", "enum": ["hour", "15m", "minute"], "description": "Slot size (default hour; client and name: hour only)."},
                 "measure": {"type": "string", "enum": ["queries", "blocked"], "description": "Default queries."},
@@ -612,7 +612,7 @@ pub fn tools() -> Vec<Tool> {
         // REQ: OBS-032 (ADR-132)
         Tool {
             name: "query_flow",
-            description: "Read-only. Where queries went: groups -> decision (status: cached, forwarded, blocked, ...) -> upstream -> response code, as nodes and links. Every link is an exact counter for that pair (no proportional split); a status whose count exceeds what leaves it has deadEnd answers (dropped queries get no response code). Network-wide from the time buckets (partial when some buckets predate the counts), or one device (client, its IP address) from the query log over at most the last 24 hours (truncated when the read stopped early; refused at privacy level 2+). Use it to see what share of a group's traffic is blocked, which upstream gives the SERVFAILs, or how one device's queries are answered.",
+            description: "Read-only. Where queries went: groups -> decision (status: cached, forwarded, blocked, ...) -> upstream -> response code, as nodes and links. Every link is an exact counter for that pair (no proportional split); a status whose count exceeds what leaves it has deadEnd answers (dropped queries get no response code). Network-wide from the time buckets (partial when some buckets predate the counts), or one device (client, its IP address) from the query log over at most the last 24 hours (truncated when the read stopped early; refused at privacy level 2+; a device recognized by client ID is refused with the reason, as the query log keeps the addresses its queries came from). Use it to see what share of a group's traffic is blocked, which upstream gives the SERVFAILs, or how one device's queries are answered.",
             input_schema: || {
                 json!({"type": "object", "properties": {
                 "window": {"type": "string", "description": "Start: relative like -6h or RFC 3339 (default -1h; a device -24h)."},
@@ -634,7 +634,7 @@ pub fn tools() -> Vec<Tool> {
         // REQ: OBS-034 (ADR-134)
         Tool {
             name: "device_timeline",
-            description: "Read-only. One device's day (or any window up to 7 days) from the query log: a lane per registrable domain (the top lanes by queries, the rest in 'other') with queries, blocked, and slow answers per bin (24 bins by default here: hours over a day), every query and the p99 answer time (ms) per bin, and events: domains first contacted, anomaly findings, and blocked bursts (10+ blocked in a bin), plus the change markers. Use it to answer 'when did this start, and what else did the device do?'. Needs querylog:read; refused at privacy level 2, no domain names at level 1.",
+            description: "Read-only. One device's day (or any window up to 7 days) from the query log: a lane per registrable domain (the top lanes by queries, the rest in 'other') with queries, blocked, and slow answers per bin (24 bins by default here: hours over a day), every query and the p99 answer time (ms) per bin, and events: domains first contacted, anomaly findings, and blocked bursts (10+ blocked in a bin), plus the change markers. Use it to answer 'when did this start, and what else did the device do?'. Needs querylog:read; refused at privacy level 2, no domain names at level 1. A device recognized by client ID (DoT/DoH), given by its name, is refused with the reason (client_id_device_unsupported) until the query log names such devices; its activity_heatmap and rhythm (get_client_profile) are its own.",
             input_schema: || {
                 json!({"type": "object", "properties": {
                 "client": {"type": "string", "description": "The device's IP address."},
@@ -2756,18 +2756,39 @@ impl Mcp {
             && let Some(Value::Array(items)) =
                 out.get("devices").and_then(|d| d.get("items")).cloned()
         {
-            let found = items.into_iter().find(|d| {
+            // REQ: API-010 (ADR-218, condition 2) — an ID never finds a device here.
+            let by_id_value = crate::client_ids::is_id_value(&c);
+            let mut found = items.into_iter().find(|d| {
                 d.get("name")
                     .and_then(Value::as_str)
                     .is_some_and(|n| n.eq_ignore_ascii_case(&c))
-                    || d.get("match")
-                        .and_then(Value::as_array)
-                        .is_some_and(|m| m.iter().any(|x| x.as_str() == Some(c.as_str())))
+                    || (!by_id_value
+                        && d.get("match")
+                            .and_then(Value::as_array)
+                            .is_some_and(|m| m.iter().any(|x| x.as_str() == Some(c.as_str()))))
             });
             out.remove("devices");
+            // REQ: OBS-001, API-010 (ADR-218, conditions 1 and 9) — a device recognized by client
+            // ID: its IDs stay in the configuration views (never in a profile), and its queries are
+            // asked for by its name, which the query log refuses with the reason (it keeps the
+            // addresses they came from).
+            let mut by_client_id = false;
+            if let Some(m) = found
+                .as_mut()
+                .and_then(|d| d.get_mut("match"))
+                .and_then(Value::as_array_mut)
+            {
+                let before = m.len();
+                m.retain(|x| !x.as_str().is_some_and(crate::client_ids::is_id_value));
+                by_client_id = m.len() != before;
+            }
             // The query log filters by address: the IP given, or the device's first one; a
-            // Kubernetes workload (`ns/kind/name`) by its name (FLT-017).
-            let ip = if c.parse::<std::net::IpAddr>().is_ok() || c.split('/').count() == 3 {
+            // Kubernetes workload (`ns/kind/name`) by its name (FLT-017); a device recognized by
+            // client ID by its name (which the query log refuses, with the reason).
+            let ip = if by_client_id
+                || c.parse::<std::net::IpAddr>().is_ok()
+                || c.split('/').count() == 3
+            {
                 Some(c.clone())
             } else {
                 found

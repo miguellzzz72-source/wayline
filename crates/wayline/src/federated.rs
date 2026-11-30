@@ -1867,6 +1867,11 @@ impl Backend for Federated {
     fn workload(&self, client: &str) -> Option<(String, String)> {
         self.local.workload(client)
     }
+    // REQ: API-010, OBS-012 (ADR-218) — the device list is the cluster's shared configuration, so a
+    // device's key is the same on every node: this node's answer is everyone's.
+    fn client_id_device(&self, client: &str) -> Option<(IpAddr, String)> {
+        self.local.client_id_device(client)
+    }
     fn kubernetes_status(&self) -> wayline_api::model::KubernetesStatus {
         self.local.kubernetes_status()
     }
@@ -5181,6 +5186,7 @@ mod bridge_tests {
                         error_bound: 0,
                         groups: Vec::new(),
                         by_status: None,
+                        by_client_id: false,
                     }]),
                     Read::BlockingState
                     | Read::BlockingPause { .. }
