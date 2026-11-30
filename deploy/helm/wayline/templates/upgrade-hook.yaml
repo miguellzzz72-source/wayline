@@ -30,14 +30,21 @@ spec:
   template:
     metadata:
       labels:
-        {{- /* REQ: OPS-014 (GitHub issue #128) — `app.kubernetes.io/name` is `<name>-upgrade-hook`,
-        not the chart's own name (so not the shared label helpers either): in `mode: scaled` the
-        DNS Service selects every pod with the chart's name and the instance, and a hook pod with
-        both was a ready endpoint of it, without its ports, while it ran. The name is cut to 49
-        characters before the suffix, so the value stays within a label value's 63. These labels
-        match no selector of the chart except the NetworkPolicy rule that lets the hook into a
-        limited API (instance and component). */}}
-        app.kubernetes.io/name: {{ printf "%s-upgrade-hook" (include "wayline.name" . | trunc 49 | trimSuffix "-") }}
+        {{- /* REQ: OPS-014 (GitHub issue #128) — `app.kubernetes.io/name` is never the chart's own
+        name (so not the shared label helpers either): in `mode: scaled` the DNS Service selects
+        every pod with the chart's name and the instance, and a hook pod with both was a ready
+        endpoint of it, without its ports, while it ran. It is `<name>-upgrade-hook`, the name cut
+        to 49 characters first so the value stays within a label value's 63. Where that would equal
+        the chart's name (a nameOverride ending in `-upgrade-hook`) or not be a valid label value (a
+        nameOverride such as `-`), it is `upgrade-hook`, which can't equal the name then either.
+        These labels match no selector of the chart except the NetworkPolicy rule that lets the
+        hook into a limited API (instance and component). */}}
+        {{- $chartName := include "wayline.name" . }}
+        {{- $hookName := printf "%s-upgrade-hook" ($chartName | trunc 49 | trimSuffix "-") }}
+        {{- if or (eq $hookName $chartName) (not (regexMatch "^[A-Za-z0-9]([-A-Za-z0-9_.]*[A-Za-z0-9])?$" $hookName)) }}
+        {{- $hookName = "upgrade-hook" }}
+        {{- end }}
+        app.kubernetes.io/name: {{ $hookName }}
         app.kubernetes.io/instance: {{ .Release.Name }}
         app.kubernetes.io/component: upgrade-hook
         app.kubernetes.io/managed-by: {{ .Release.Service }}

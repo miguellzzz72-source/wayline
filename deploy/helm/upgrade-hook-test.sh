@@ -228,21 +228,31 @@ for d in docs:
 }
 sel_on=("${on[@]}" --set service.dns.alsoServe.api=true --set service.dns.alsoServe.cluster=true
   --set networkPolicy.enabled=true --set 'networkPolicy.apiFrom={192.168.1.0/24}' --set serviceMonitor.enabled=true)
-# A nameOverride of 63 characters (the most wayline.name keeps) with a dash at the 49th: the hook's
-# name label value must still be a valid one (at most 63 characters, no dash at either end).
+# Names that test the hook's name label value (valid: at most 63 characters, an alphanumeric at
+# both ends; and never the chart's name): a nameOverride of 63 characters (the most wayline.name
+# keeps) with a dash at the 49th; 62 and 61 characters ending in `-upgrade-hook` (cut to 49 and
+# suffixed, they give the name itself back); `-` (empty once trimmed); and a fullnameOverride.
 long=$(printf 'n%.0s' $(seq 48))-$(printf 'x%.0s' $(seq 14))
 [ "${#long}" -eq 63 ] || bad "ops_014 the long nameOverride has ${#long} characters, not 63"
+hook62=$(printf 'f%.0s' $(seq 49))-upgrade-hook
+hook61=$(printf 'f%.0s' $(seq 48))-upgrade-hook
+[ "${#hook62}" -eq 62 ] && [ "${#hook61}" -eq 61 ] || bad "ops_014 the -upgrade-hook names have ${#hook62} and ${#hook61} characters"
 # The resolver pods' anti-affinity, with matchExpressions on purpose: the walk must find a
 # pod-template selector and evaluate its expressions.
 spread='{"podAntiAffinity":{"preferredDuringSchedulingIgnoredDuringExecution":[{"weight":100,"podAffinityTerm":{"topologyKey":"kubernetes.io/hostname","labelSelector":{"matchExpressions":[{"key":"app.kubernetes.io/component","operator":"In","values":["resolver"]}]}}}]}}'
 # The rule that lets the hook into a limited API (release "up"), the one selector meant to pick it.
 hookrule='^NetworkPolicy/[^ ]+ spec\.ingress\[[0-9]+\]\.from\[[0-9]+\]\.podSelector:api/TCP \{"matchLabels":\{"app\.kubernetes\.io/component":"upgrade-hook","app\.kubernetes\.io/instance":"up"\}\} '
-# Every mode values.schema.json allows: allInOne (the default) and scaled; and scaled with the long name.
-for cfg in allInOne scaled scaled-long-name; do
+# Every mode values.schema.json allows: allInOne (the default) and scaled; then scaled (where the
+# DNS Service selects by name and instance) with each of the names above.
+for cfg in allInOne scaled scaled-long-name scaled-name-ends-in-hook-62 scaled-name-ends-in-hook-61 scaled-name-dash scaled-fullname; do
   case $cfg in
     allInOne) args=(--set mode=allInOne) ;;
     scaled) args=(--set mode=scaled --set-json "resolvers.affinity=$spread") ;;
     scaled-long-name) args=(--set mode=scaled --set "nameOverride=$long") ;;
+    scaled-name-ends-in-hook-62) args=(--set mode=scaled --set "nameOverride=$hook62") ;;
+    scaled-name-ends-in-hook-61) args=(--set mode=scaled --set "nameOverride=$hook61") ;;
+    scaled-name-dash) args=(--set mode=scaled --set nameOverride=-) ;;
+    scaled-fullname) args=(--set mode=scaled --set fullnameOverride=tt-dns) ;;
   esac
   if ! sel=$(selections "${sel_on[@]}" "${args[@]}" 2>&1); then
     bad "ops_014 selectors ($cfg): $sel"
@@ -250,7 +260,7 @@ for cfg in allInOne scaled scaled-long-name; do
   fi
   [ "${SHOW:-}" = 1 ] && sed "s/^/  [$cfg] /" <<<"$sel"
   grep -q 'UNSUPPORTED' <<<"$sel" && bad "ops_014 a selector the check can't read ($cfg): $(grep UNSUPPORTED <<<"$sel")"
-  # The recommended name key stays, with a value no selector of the chart uses.
+  # The recommended name key stays, with a valid value that is never the chart's name.
   hn=$(grep '^hook-name ' <<<"$sel" || true)
   if grep -Eq '^hook-name value=[^ ]+ chart=[^ ]+ valid=yes$' <<<"$hn" && ! grep -Eq '^hook-name value=([^ ]+) chart=\1 ' <<<"$hn"; then
     ok "ops_014 the hook pod's name label is a valid value other than the chart's name ($cfg: ${hn#hook-name })"
