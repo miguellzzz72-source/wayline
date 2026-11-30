@@ -752,6 +752,7 @@ const DO_AND_AD: Shape = (true, true, true, false);
 const NEITHER: Shape = (false, true, false, false);
 const CD_AND_DO: Shape = (false, true, true, true);
 const AD_AND_CD: Shape = (true, true, false, true);
+const CD_ONLY: Shape = (false, true, false, true);
 
 /// A query for `name` `qtype` of `shape`.
 fn shaped_query(name: &str, qtype: u16, id: u16, shape: Shape) -> Vec<u8> {
@@ -830,8 +831,9 @@ fn asked_bits(asked: &Asked, name: &str, qtype: u16) -> Vec<(bool, bool, bool)> 
 
 /// REQ: DNS-011 (ADR-222) — with validation off, every query forwarded asks the upstream for the AD
 /// bit (RFC 6840 §5.7), and the upstream's AD bit reaches each client that set DO or AD (§5.8),
-/// with or without an OPT record, in front of an upstream that sets AD only when the query has DO
-/// or AD. Only that bit of the client's header depends on it; CD and DO are passed on as before.
+/// with or without an OPT record, and with CD too, in front of an upstream that sets AD only when
+/// the query has DO or AD. A client that set neither (with or without CD) gets no AD. Only that bit
+/// of the client's header depends on it; CD and DO are passed on as before.
 #[tokio::test]
 async fn dns_011_dnssec_off_asks_the_upstream_for_ad() {
     let shapes = [
@@ -841,6 +843,8 @@ async fn dns_011_dnssec_off_asks_the_upstream_for_ad() {
         ("DO and AD", DO_AND_AD),
         ("neither", NEITHER),
         ("CD and DO", CD_AND_DO),
+        ("AD and CD", AD_AND_CD),
+        ("CD only", CD_ONLY),
     ];
     let mut got = Vec::new();
     for (id, (what, shape)) in (1u16..).zip(shapes) {
@@ -866,6 +870,16 @@ async fn dns_011_dnssec_off_asks_the_upstream_for_ad() {
                 "CD and DO",
                 vec![(true, true, true)],
                 [WITH_AD[0], WITH_AD[1] | cd]
+            ),
+            (
+                "AD and CD",
+                vec![(true, false, true)],
+                [WITH_AD[0], WITH_AD[1] | cd]
+            ),
+            (
+                "CD only",
+                vec![(true, false, true)],
+                [NO_AD[0], NO_AD[1] | cd]
             ),
         ],
         "for each client: the (AD, DO, CD) bits of the query the upstream got, and the flag bytes \
