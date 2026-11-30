@@ -2172,7 +2172,11 @@ mod tests {
     fn clu_009_resolver_pod_does_not_read_a_fritzbox() {
         assert!(!read_here(true, RouterKind::Fritzbox));
         assert!(read_here(false, RouterKind::Fritzbox));
-        for kind in [RouterKind::Unifi, RouterKind::Opnsense, RouterKind::Mikrotik] {
+        for kind in [
+            RouterKind::Unifi,
+            RouterKind::Opnsense,
+            RouterKind::Mikrotik,
+        ] {
             assert!(read_here(true, kind), "{kind:?} on a resolver pod");
             assert!(read_here(false, kind), "{kind:?} on a full member");
         }
