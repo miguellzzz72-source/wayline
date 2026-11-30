@@ -3,17 +3,33 @@
 
 #![allow(clippy::expect_used)] // test helpers
 
-use std::net::UdpSocket;
+use std::net::{TcpListener, UdpSocket};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-fn free_port() -> u16 {
-    let s = UdpSocket::bind("127.0.0.1:0").expect("bind");
-    s.local_addr().expect("addr").port()
+/// Held together so they differ.
+fn free_udp_ports<const N: usize>() -> [u16; N] {
+    let held: [UdpSocket; N] =
+        std::array::from_fn(|_| UdpSocket::bind("127.0.0.1:0").expect("bind"));
+    held.map(|s| s.local_addr().expect("addr").port())
+}
+
+/// Held together so they differ.
+fn free_tcp_ports<const N: usize>() -> [u16; N] {
+    let held: [TcpListener; N] =
+        std::array::from_fn(|_| TcpListener::bind("127.0.0.1:0").expect("bind"));
+    held.map(|l| l.local_addr().expect("addr").port())
+}
+
+fn tail(log: &std::path::Path) -> String {
+    let text = std::fs::read_to_string(log).unwrap_or_default();
+    let tail: Vec<&str> = text.lines().rev().take(20).collect();
+    format!("the node's log, last lines first:\n{}", tail.join("\n"))
 }
 
 fn config(dir: &std::path::Path, data: &std::path::Path, name: &str) -> std::path::PathBuf {
-    let (dns, api, metrics) = (free_port(), free_port(), free_port());
+    let [dns] = free_udp_ports();
+    let [api, metrics] = free_tcp_ports();
     let path = dir.join(format!("{name}.toml"));
     std::fs::write(
         &path,
@@ -91,20 +107,28 @@ fn clu_008_second_process_on_a_data_dir_is_refused() {
         .expect("port")
         .parse()
         .expect("port");
-    let first = Kill(
+    let first_log = tmp.path().join("first.log");
+    let mut first = Kill(
         Command::new(bin)
             .args(["run", "-c"])
             .arg(&first_cfg)
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(std::fs::File::create(&first_log).expect("log file"))
             .spawn()
             .expect("start first"),
     );
     let start = Instant::now();
     while !answers(first_port) {
+        let exited = first.0.try_wait().expect("try_wait");
+        assert!(
+            exited.is_none(),
+            "first exited during start-up: {exited:?}; {}",
+            tail(&first_log)
+        );
         assert!(
             start.elapsed() < Duration::from_secs(30),
-            "first never answered"
+            "first never answered; {}",
+            tail(&first_log)
         );
         std::thread::sleep(Duration::from_millis(200));
     }
