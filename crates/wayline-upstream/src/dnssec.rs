@@ -563,9 +563,60 @@ impl GroupHandle {
 /// group; the least recently used go first.
 const VALIDATION_CACHE_ENTRIES: usize = 8_192;
 
+/// REQ: DNS-011, DNS-009 (T9.8) — one trust anchor: its owner (lowercase, with the trailing dot),
+/// its DNSKEY algorithm number and its public key.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct AnchorKey {
+    pub owner: String,
+    pub algorithm: u8,
+    pub key: Vec<u8>,
+}
+
+/// The root keys of `anchors`, as [`AnchorKey`]s.
+fn root_keys(anchors: &TrustAnchors) -> Vec<AnchorKey> {
+    use hickory_net::proto::dnssec::PublicKey as _;
+    (0..anchors.len())
+        .filter_map(|i| anchors.get(i))
+        .map(|k| AnchorKey {
+            owner: ".".to_owned(),
+            algorithm: u8::from(k.algorithm()),
+            key: k.public_bytes().to_vec(),
+        })
+        .collect()
+}
+
+/// The DNSKEY records of a trust anchors file's `text` (the root's and any other name's), as
+/// [`AnchorKey`]s in order; none when it doesn't parse.
+fn file_keys(text: &str) -> Vec<AnchorKey> {
+    use hickory_net::proto::dnssec::PublicKey as _;
+    use hickory_net::proto::serialize::txt::trust_anchor::{Entry, Parser};
+    let Ok(entries) = Parser::new(text).parse() else {
+        return Vec::new();
+    };
+    let mut keys: Vec<AnchorKey> = entries
+        .iter()
+        .filter_map(|e| {
+            if let Entry::DNSKEY(r) = e {
+                Some(AnchorKey {
+                    owner: r.name().to_ascii().to_ascii_lowercase(),
+                    algorithm: u8::from(r.data().public_key().algorithm()),
+                    key: r.data().public_key().public_bytes().to_vec(),
+                })
+            } else {
+                None
+            }
+        })
+        .collect();
+    keys.sort();
+    keys
+}
+
 /// Validates forwarded answers (one per pipeline state).
 pub struct Validator {
     anchors: Arc<TrustAnchors>,
+    /// REQ: DNS-011, DNS-009 (T9.8) — the trust anchors in use ([`AnchorKey`]), to tell a reload
+    /// that changes them.
+    anchor_keys: Vec<AnchorKey>,
     /// REQ: DNS-011 — negative trust anchors, as names (matched by label).
     nta: Vec<NameBuf>,
     /// One validating handle (and validation cache) per upstream group, by its address.
@@ -612,8 +663,10 @@ impl Validator {
     /// (logged): the names they were meant for are validated. `stats` survive configuration
     /// reloads.
     pub fn new(nta: &[String], stats: Arc<Stats>) -> Self {
+        let anchors = TrustAnchors::default();
         Self {
-            anchors: Arc::new(TrustAnchors::default()),
+            anchor_keys: root_keys(&anchors),
+            anchors: Arc::new(anchors),
             nta: nta
                 .iter()
                 .filter_map(|s| match NameBuf::from_presentation(s) {
@@ -654,10 +707,18 @@ impl Validator {
         let Some(path) = path else {
             return self;
         };
-        match TrustAnchors::from_file(std::path::Path::new(path)) {
-            Ok(a) if !a.is_empty() => {
+        let read = std::fs::read_to_string(path)
+            .map_err(|e| e.to_string())
+            .and_then(|text| {
+                text.parse::<TrustAnchors>()
+                    .map(|a| (a, text))
+                    .map_err(|e| e.to_string())
+            });
+        match read {
+            Ok((a, text)) if !a.is_empty() => {
                 tracing::info!(path, keys = a.len(), "DNSSEC: trust anchors from file");
                 self.anchors = Arc::new(a);
+                self.anchor_keys = file_keys(&text);
             }
             Ok(_) => {
                 tracing::warn!(
@@ -675,6 +736,12 @@ impl Validator {
     /// Root trust anchors in use (tests, metrics).
     pub fn anchor_count(&self) -> usize {
         self.anchors.len()
+    }
+
+    /// REQ: DNS-011, DNS-009 (T9.8) — the trust anchors in use: the built-in root keys, or every key
+    /// of the trust anchors file that replaced them, in order.
+    pub fn trust_anchor_keys(&self) -> &[AnchorKey] {
+        &self.anchor_keys
     }
 
     /// Test support (`tests/`): takes every free slot of the unsigned-zone proofs but `leave`,
@@ -4354,12 +4421,24 @@ mod tests {
         )
         .unwrap();
         let stats = Arc::new(Stats::default());
+        let built_in = Validator::new(&[], Arc::clone(&stats));
         let v = Validator::new(&[], Arc::clone(&stats)).with_anchors_file(good.to_str());
         assert_eq!(v.anchor_count(), 1);
+        // REQ: DNS-011, DNS-009 — the anchors in use, as a reload compares them.
+        assert_eq!(
+            v.trust_anchor_keys(),
+            [AnchorKey {
+                owner: ".".to_owned(),
+                algorithm: 8,
+                key: ksk2024.clone(),
+            }]
+        );
+        assert_eq!(built_in.trust_anchor_keys().len(), 2);
         let bad = dir.join("bad.key");
         std::fs::write(&bad, "not a zone file").unwrap();
         let v = Validator::new(&[], Arc::clone(&stats)).with_anchors_file(bad.to_str());
         assert_eq!(v.anchor_count(), 2, "the built-in anchors stay");
+        assert_eq!(v.trust_anchor_keys(), built_in.trust_anchor_keys());
         let v = Validator::new(&[], stats).with_anchors_file(Some("/nonexistent/root.key"));
         assert_eq!(v.anchor_count(), 2);
         let _ = std::fs::remove_dir_all(dir);

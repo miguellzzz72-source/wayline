@@ -994,6 +994,84 @@ async fn dns_011_a_dnssec_change_drops_what_was_cached_under_the_old_setting() {
     assert!(!cached(&p, "second.example"), "validate to off");
 }
 
+/// A trust anchors file's line for an Ed25519 key (algorithm 15) of 32 bytes of 0x11 (`one`) or
+/// 0x22: it parses; nothing validates with it.
+fn anchor_line(one: bool) -> String {
+    let key = if one {
+        format!("{}ERE=", "ERER".repeat(10))
+    } else {
+        format!("{}IiI=", "IiIi".repeat(10))
+    };
+    format!(". 3600 IN DNSKEY 257 3 15 {key}\n")
+}
+
+/// Whether `name`, answered to a client that sets CD (so cached without validation), is still
+/// cached after `p` reloads `cfg`.
+async fn kept_across(
+    p: &Arc<Pipeline>,
+    name: &str,
+    id: u16,
+    cfg: &wayline_config::Config,
+) -> bool {
+    let _ = answer(p, &typed_query(name, rtype::A, id, true)).await;
+    assert!(cached(p, name), "{name}: cached first");
+    p.set_dnssec(cfg);
+    cached(p, name)
+}
+
+/// REQ: DNS-011, DNS-009 — a reload that changes the trust anchors flushes the answer cache like a
+/// change of mode: a trust anchors file set in place of the built-in anchors, the key in it
+/// changed, and the file left out again; the same file with the same key, and the built-in anchors
+/// again, drop nothing.
+#[tokio::test]
+async fn dns_011_a_change_of_trust_anchors_drops_the_cache() {
+    let (up, _) = ad_upstream(rtype::A).await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("root.key");
+    std::fs::write(&path, anchor_line(true)).unwrap();
+    let file = format!("trust_anchors_file = \"{}\"\n", path.display());
+    let p = pipeline_in_mode(up, Duration::from_secs(2), Some("validate"), "");
+    let with_file = config(up, Some("validate"), &file);
+    let built_in = config(up, Some("validate"), "");
+    let mut got = vec![(
+        "a file",
+        kept_across(&p, "one.example", 1, &with_file).await,
+    )];
+    assert_eq!(
+        p.dnssec.load_full().unwrap().validator.anchor_count(),
+        1,
+        "the file's key is in use"
+    );
+    got.push((
+        "the same file",
+        kept_across(&p, "two.example", 2, &with_file).await,
+    ));
+    std::fs::write(&path, anchor_line(false)).unwrap();
+    got.push((
+        "another key in it",
+        kept_across(&p, "three.example", 3, &with_file).await,
+    ));
+    got.push((
+        "no file",
+        kept_across(&p, "four.example", 4, &built_in).await,
+    ));
+    got.push((
+        "no file again",
+        kept_across(&p, "five.example", 5, &built_in).await,
+    ));
+    assert_eq!(
+        got,
+        [
+            ("a file", false),
+            ("the same file", true),
+            ("another key in it", false),
+            ("no file", false),
+            ("no file again", true),
+        ],
+        "for each reload: whether the answer cached before it is still cached"
+    );
+}
+
 /// An upstream on 127.0.0.1 that answers as [`ad_upstream`] does (with AD), wakes `received` at
 /// each question, and holds every answer until `release` has permits.
 async fn held_upstream() -> (SocketAddr, Arc<tokio::sync::Notify>, Arc<Semaphore>) {

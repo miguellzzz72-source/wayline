@@ -850,15 +850,18 @@ impl Pipeline {
     }
 
     /// REQ: DNS-011, DNS-009 (ADR-098) — after the DNSSEC setting changed from `before` to `after`
-    /// (`None`: off), what was cached under the old one doesn't outlive it: a change of mode drops
-    /// the whole cache, and the negative trust anchors added or removed drop the names under them
-    /// (one pass for all of them). Before it drops anything it moves the epoch on, so that a miss
-    /// still out under the old setting doesn't cache its answer afterwards. Run on a reload, off
-    /// the query path; at start the cache is still empty.
+    /// (`None`: off), what was cached under the old one doesn't outlive it: a change of mode, or of
+    /// the trust anchors (the anchors file, or the keys in it), drops the whole cache, and the
+    /// negative trust anchors added or removed drop the names under them (one pass for all of
+    /// them). Before it drops anything it moves the epoch on, so that a miss still out under the
+    /// old setting doesn't cache its answer afterwards. Run on a reload, off the query path; at
+    /// start the cache is still empty.
     fn drop_cached_under(&self, before: Option<&Dnssec>, after: Option<&Dnssec>) {
         use std::sync::atomic::Ordering;
         let mode = |d: Option<&Dnssec>| d.map(|d| d.permissive);
-        if mode(before) != mode(after) {
+        let anchors_changed = before.map(|d| d.validator.trust_anchor_keys())
+            != after.map(|d| d.validator.trust_anchor_keys());
+        if mode(before) != mode(after) || anchors_changed {
             self.dnssec_epoch.fetch_add(1, Ordering::Release);
             self.cache.flush_all();
             return;
