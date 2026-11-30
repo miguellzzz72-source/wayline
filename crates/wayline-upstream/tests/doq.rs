@@ -178,6 +178,18 @@ async fn ask(up: &Upstream) -> Result<Vec<u8>, ExchangeError> {
     up.exchange(&question(), Duration::from_secs(2)).await
 }
 
+/// Waits (at most `limit`) until `f` holds.
+async fn wait_until(limit: Duration, mut f: impl FnMut() -> bool) -> bool {
+    let deadline = tokio::time::Instant::now() + limit;
+    while !f() {
+        if tokio::time::Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    true
+}
+
 /// REQ: UPS-002 — `quic://` upstreams answer over one connection (ID 0 on every query),
 /// verify the certificate, and reconnect when the server goes away.
 #[tokio::test]
@@ -296,4 +308,56 @@ async fn ups_002_doq_a_stream_reset_by_the_peer_is_not_retried() {
     assert_eq!(up.connections().snapshot().retried, 0);
     assert!(ask(&up).await.is_ok(), "the connection still answers");
     assert_eq!(srv.seen.conns.load(Ordering::SeqCst), 1);
+}
+
+/// REQ: UPS-002 (ADR-213) — a handshake goes on when the query that started it runs out of
+/// time, and the next queries take it instead of starting their own.
+#[tokio::test]
+async fn ups_002_doq_a_handshake_outlives_a_timed_out_query() {
+    let c = cert();
+    let hold = Arc::new(Notify::new());
+    let srv = doq_server(&c, Behave::Answer, Some(Arc::clone(&hold)));
+    let up = upstream(&c, srv.addr);
+    // The server holds the first handshake: the query's time runs out.
+    let first = up.exchange(&question(), Duration::from_millis(100)).await;
+    assert!(matches!(first, Err(ExchangeError::Timeout)), "{first:?}");
+    hold.notify_one();
+    let (a, b, d) = tokio::join!(ask(&up), ask(&up), ask(&up));
+    assert!(a.is_ok() && b.is_ok() && d.is_ok(), "{a:?} {b:?} {d:?}");
+    assert_eq!(
+        srv.seen.incoming.load(Ordering::SeqCst),
+        1,
+        "one handshake for all four queries"
+    );
+}
+
+/// REQ: UPS-002 (ADR-213) — a dropped upstream (a reload) leaves nothing behind: its
+/// connection is closed, and a handshake in progress is abandoned.
+#[tokio::test]
+async fn ups_002_doq_a_dropped_upstream_leaves_no_connection_or_handshake() {
+    let c = cert();
+    let srv = doq_server(&c, Behave::Answer, None);
+    let up = upstream(&c, srv.addr);
+    assert!(ask(&up).await.is_ok());
+    let conn = srv.conns.lock().unwrap()[0].clone();
+    drop(up);
+    let why = tokio::time::timeout(Duration::from_secs(5), conn.closed()).await;
+    assert!(
+        matches!(why, Ok(quinn::ConnectionError::ApplicationClosed(_))),
+        "the client closed it: {why:?}"
+    );
+
+    let hold = Arc::new(Notify::new());
+    let srv = doq_server(&c, Behave::Answer, Some(Arc::clone(&hold)));
+    let up = upstream(&c, srv.addr);
+    let first = up.exchange(&question(), Duration::from_millis(100)).await;
+    assert!(first.is_err());
+    drop(up);
+    hold.notify_one();
+    // An abandoned handshake never completes; one that went on would within milliseconds.
+    let completed = || srv.seen.conns.load(Ordering::SeqCst) > 0;
+    assert!(
+        !wait_until(Duration::from_secs(1), completed).await,
+        "no handshake completed after the upstream was dropped"
+    );
 }

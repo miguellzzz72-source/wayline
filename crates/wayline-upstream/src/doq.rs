@@ -8,7 +8,8 @@
 //! the server, timed out, or its stream stopped before the query went out) is sent once more on
 //! a new connection, within the same attempt. A query on a connection it just opened is not
 //! (a server that refuses isn't asked twice), and neither is one whose stream the server reset:
-//! that is the server's answer to that query.
+//! that is the server's answer to that query. A new connection's handshake runs in a task of
+//! its own, one at a time, so it outlives a query that runs out of time while waiting for it.
 
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
@@ -16,13 +17,18 @@ use std::time::Duration;
 
 use quinn::crypto::rustls::QuicClientConfig;
 use rustls::pki_types::ServerName;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, watch};
+use tokio::task::JoinHandle;
 
 use crate::conn::ConnStats;
 use crate::upstream::ExchangeError;
 
 /// A query's length prefix plus the largest DNS message.
 const MAX_RESPONSE: usize = 2 + 65_535;
+
+/// How long a handshake may take when `idle_timeout_ms` is 0 (QUIC then has no idle timeout,
+/// which is what otherwise ends a handshake that gets no reply): the default idle timeout.
+const HANDSHAKE_LIMIT_WITHOUT_IDLE: Duration = Duration::from_secs(30);
 
 /// Where to connect, resolved per connection (hostnames through bootstrap).
 pub(crate) type Resolve = Arc<
@@ -57,19 +63,36 @@ impl Endpoints {
 }
 
 pub(crate) struct Doq {
-    resolve: Resolve,
-    client: quinn::ClientConfig,
-    name: String,
-    endpoints: Endpoints,
-    conn: Mutex<Option<quinn::Connection>>,
+    opener: Opener,
+    slot: Mutex<Slot>,
     /// REQ: UPS-008 — the upstream's connection counters.
     stats: Arc<ConnStats>,
+    /// Dropped with the upstream (a reload): a handshake still running stops.
+    gone: watch::Sender<()>,
+}
+
+/// What a handshake needs, cloned into the task that runs it.
+#[derive(Clone)]
+struct Opener {
+    resolve: Resolve,
+    client: quinn::ClientConfig,
+    name: Arc<str>,
+    endpoints: Arc<Endpoints>,
+    /// How long the address lookup and the handshake may take together.
+    limit: Duration,
+}
+
+/// The connection in use, and the handshake in progress, if any.
+#[derive(Default)]
+struct Slot {
+    conn: Option<quinn::Connection>,
+    opening: Option<JoinHandle<Result<quinn::Connection, ExchangeError>>>,
 }
 
 impl std::fmt::Debug for Doq {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Doq")
-            .field("name", &self.name)
+            .field("name", &self.opener.name)
             .finish_non_exhaustive()
     }
 }
@@ -104,40 +127,66 @@ impl Doq {
             .keep_alive_interval(None);
         client.transport_config(Arc::new(transport));
         Ok(Self {
-            resolve,
-            client,
-            name: name.to_str().into_owned(),
-            endpoints: Endpoints::default(),
-            conn: Mutex::new(None),
+            opener: Opener {
+                resolve,
+                client,
+                name: name.to_str().into(),
+                endpoints: Arc::default(),
+                limit: if idle.is_zero() {
+                    HANDSHAKE_LIMIT_WITHOUT_IDLE
+                } else {
+                    idle
+                },
+            },
+            slot: Mutex::default(),
             stats,
+            gone: watch::Sender::new(()),
         })
     }
 
     /// The open connection and `true` (reused), or a new one and `false`.
     async fn connection(&self) -> Result<(quinn::Connection, bool), ExchangeError> {
-        let mut slot = self.conn.lock().await;
-        if let Some(c) = slot.as_ref().filter(|c| c.close_reason().is_none()) {
+        let mut slot = self.slot.lock().await;
+        if let Some(c) = slot.conn.as_ref().filter(|c| c.close_reason().is_none()) {
             return Ok((c.clone(), true));
         }
-        let addr = (self.resolve)().await?;
-        let endpoint = self.endpoints.for_addr(addr).await?;
-        let conn = endpoint
-            .connect_with(self.client.clone(), addr, &self.name)
-            .map_err(|e| io(&e))?
-            .await
-            .map_err(|e| io(&e))?;
-        *slot = Some(conn.clone());
+        // REQ: UPS-002 (ADR-213) — the handshake runs in a task of its own: if this query's
+        // time runs out while it waits here, the handshake goes on, and the next query (in
+        // line for the slot) waits for it instead of starting another.
+        let opening = slot.opening.get_or_insert_with(|| self.open());
+        let done = opening.await;
+        slot.opening = None;
+        let conn = done.map_err(|e| io(&e))??;
+        slot.conn = Some(conn.clone());
         Ok((conn, false))
+    }
+
+    /// Starts a handshake in a task of its own. It ends with the handshake, after the limit,
+    /// or when the upstream is dropped.
+    fn open(&self) -> JoinHandle<Result<quinn::Connection, ExchangeError>> {
+        let opener = self.opener.clone();
+        let mut gone = self.gone.subscribe();
+        tokio::spawn(async move {
+            let done = tokio::select! {
+                r = tokio::time::timeout(opener.limit, opener.connect()) => Some(r),
+                _ = gone.changed() => None,
+            };
+            let Some(r) = done else {
+                return Err(io(&"the upstream was removed"));
+            };
+            r.unwrap_or(Err(ExchangeError::Timeout))
+        })
     }
 
     /// Forgets `conn` if it is still the one in use, so the next query opens a new one.
     async fn forget(&self, conn: &quinn::Connection) {
-        let mut slot = self.conn.lock().await;
+        let mut slot = self.slot.lock().await;
         if slot
+            .conn
             .as_ref()
             .is_some_and(|c| c.stable_id() == conn.stable_id())
         {
-            *slot = None;
+            slot.conn = None;
         }
     }
 
@@ -168,7 +217,7 @@ impl Doq {
                     retried = true;
                     self.stats.retry();
                     tracing::debug!(
-                        server = %self.name,
+                        server = %self.opener.name,
                         error = %e,
                         "DoQ: the reused connection was gone; sending the query again on a new connection"
                     );
@@ -183,6 +232,19 @@ impl Doq {
             return Err(ExchangeError::BadResponse);
         }
         Ok(msg.to_vec())
+    }
+}
+
+impl Opener {
+    /// Looks up the address and makes the connection (the QUIC and TLS handshake).
+    async fn connect(&self) -> Result<quinn::Connection, ExchangeError> {
+        let addr = (self.resolve)().await?;
+        let endpoint = self.endpoints.for_addr(addr).await?;
+        endpoint
+            .connect_with(self.client.clone(), addr, &self.name)
+            .map_err(|e| io(&e))?
+            .await
+            .map_err(|e| io(&e))
     }
 }
 
