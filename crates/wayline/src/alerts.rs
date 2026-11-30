@@ -1004,6 +1004,66 @@ fn telegram_url(api: &str, token: &str) -> Result<String, String> {
     Ok(format!("{api}/bot{token}/sendMessage"))
 }
 
+/// REQ: OBS-010 (ADR-209) — the most `bot_token_file` may hold, in bytes (a bot token is about 46).
+const BOT_TOKEN_FILE_MAX: u64 = 4096;
+
+/// REQ: OBS-010 (ADR-209) — what `bot_token_file` at `path` holds. It must be a regular file of
+/// at most [`BOT_TOKEN_FILE_MAX`] bytes, checked before it is opened, so a FIFO or a device is
+/// refused and never opened. The open never waits (what the name points at may change after the
+/// check), the file is checked again as opened, and at most one byte more than the limit is read.
+/// Blocking: the delivery calls it on a blocking thread. The errors name the path, never what the
+/// file holds.
+fn read_bot_token(path: &str) -> Result<String, String> {
+    use std::io::Read as _;
+    let not_regular = || format!("{path}: not a regular file (`bot_token_file` must name one)");
+    let too_big = || {
+        format!(
+            "{path}: larger than {BOT_TOKEN_FILE_MAX} bytes (`bot_token_file` holds only the bot's token)"
+        )
+    };
+    let meta = std::fs::metadata(path).map_err(|e| format!("{path}: {e}"))?;
+    if !meta.is_file() {
+        return Err(not_regular());
+    }
+    if meta.len() > BOT_TOKEN_FILE_MAX {
+        return Err(too_big());
+    }
+    let file = open_without_waiting(path).map_err(|e| format!("{path}: {e}"))?;
+    if !file
+        .metadata()
+        .map_err(|e| format!("{path}: {e}"))?
+        .is_file()
+    {
+        return Err(not_regular());
+    }
+    let mut held = Vec::new();
+    file.take(BOT_TOKEN_FILE_MAX + 1)
+        .read_to_end(&mut held)
+        .map_err(|e| format!("{path}: {e}"))?;
+    if !u64::try_from(held.len()).is_ok_and(|n| n <= BOT_TOKEN_FILE_MAX) {
+        return Err(too_big());
+    }
+    String::from_utf8(held).map_err(|_| format!("{path}: not UTF-8 text"))
+}
+
+/// Opens `path` to read without waiting: a FIFO put there after the check opens at once (and is
+/// refused as not a regular file) instead of blocking until a writer comes.
+#[cfg(unix)]
+fn open_without_waiting(path: &str) -> std::io::Result<std::fs::File> {
+    use rustix::fs::{Mode, OFlags};
+    let fd = rustix::fs::open(
+        path,
+        OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOCTTY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    Ok(std::fs::File::from(fd))
+}
+
+#[cfg(not(unix))]
+fn open_without_waiting(path: &str) -> std::io::Result<std::fs::File> {
+    std::fs::File::open(path)
+}
+
 /// REQ: OBS-010 (ADR-209) — why the Bot API refused a message, in its own words when it gives
 /// them (`chat not found`, `Too Many Requests: retry after 5`), bounded and on one line.
 fn telegram_error(status: http::StatusCode, body: &[u8]) -> String {
@@ -1058,14 +1118,26 @@ async fn deliver_with(
         ),
         _ => None,
     };
+    // The delivery's 10 s: Telegram's token read and the request share them.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     let (mut body, mut ct, headers) = render(d, token.as_deref(), rule, n, node);
     let mut url = d.url.to_string();
     if d.kind == AlertKind::Telegram {
         let chat = d.chat_id.as_ref().ok_or("set chat_id")?;
         body = telegram_payload(chat.as_str(), &body)?;
-        let path = d.bot_token_file.as_ref().ok_or("set bot_token_file")?;
-        let secret = std::fs::read_to_string(path.as_str())
-            .map_err(|e| format!("{}: {e}", path.as_str()))?;
+        let path = d
+            .bot_token_file
+            .as_ref()
+            .ok_or("set bot_token_file")?
+            .to_string();
+        // REQ: OBS-010 (ADR-209) — read on a blocking thread, never on a runtime worker, and
+        // within the delivery's time.
+        let read = tokio::task::spawn_blocking(move || read_bot_token(&path));
+        let secret = match tokio::time::timeout_at(deadline, read).await {
+            Ok(Ok(held)) => held?,
+            Ok(Err(_)) => return Err("reading `bot_token_file` failed".to_owned()),
+            Err(_) => return Err("timed out reading `bot_token_file`".to_owned()),
+        };
         url = telegram_url(telegram_api, &secret)?;
         ct = "application/json";
     }
@@ -1083,7 +1155,7 @@ async fn deliver_with(
         req = req.header(k, v);
     }
     let req = req.body(body.into_bytes()).map_err(|e| e.to_string())?;
-    let resp = tokio::time::timeout(Duration::from_secs(10), client.request(req, 64 * 1024))
+    let resp = tokio::time::timeout_at(deadline, client.request(req, 64 * 1024))
         .await
         .map_err(|_| "timed out".to_owned())?
         // The client's errors name the host, never the path or the query (which hold a token).
@@ -1940,6 +2012,103 @@ mod tests {
         assert_eq!(
             v["text"],
             "upstreams: quad9\nquad9 is down, see status.example"
+        );
+    }
+
+    /// An origin nothing listens on: a request to it fails at once, and nothing leaves the host.
+    fn closed_api() -> String {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        format!("http://{}", l.local_addr().unwrap())
+    }
+
+    /// REQ: OBS-010 (ADR-209) — `bot_token_file` must name a regular file: a FIFO, a device or a
+    /// folder is refused before it is opened, at once and saying why (a FIFO with no writer would
+    /// otherwise hold the delivery, and a thread, until one came). Bounded: a delivery that waits
+    /// fails the test instead of hanging it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn obs_010_a_telegram_token_file_must_be_a_regular_file() {
+        use rustix::fs::{CWD, FileType, Mode};
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("fifo");
+        rustix::fs::mknodat(CWD, &fifo, FileType::Fifo, Mode::from_raw_mode(0o600), 0).unwrap();
+        let api = closed_api();
+        let mut wrong = Vec::new();
+        for path in [
+            fifo.clone(),
+            std::path::PathBuf::from("/dev/null"),
+            dir.path().to_owned(),
+        ] {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let (d, api) = (telegram_to(&path), api.clone());
+            drop(std::thread::spawn(move || {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                let client = wayline_filter::fetch::Client::new(
+                    Arc::new(wayline_filter::fetch::SystemResolver),
+                    &[],
+                )
+                .unwrap();
+                let n = Notice {
+                    rule: 0,
+                    subject: "test".into(),
+                    summary: "a test".into(),
+                    firing: true,
+                };
+                let _ = tx.send(rt.block_on(deliver_with(&client, &d, "Test", &n, "pi", &api)));
+            }));
+            match rx.recv_timeout(Duration::from_secs(5)) {
+                Err(_) => {
+                    // Stuck on the FIFO: a writer lets that read end, and the test fails.
+                    if path == fifo {
+                        drop(std::fs::OpenOptions::new().write(true).open(&fifo));
+                    }
+                    wrong.push(format!("{}: the delivery waited 5 s", path.display()));
+                }
+                Ok(Ok(())) => wrong.push(format!("{}: sent", path.display())),
+                Ok(Err(e)) if !e.contains("regular file") => {
+                    wrong.push(format!("{}: {e}", path.display()));
+                }
+                Ok(Err(_)) => {}
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// REQ: OBS-010 (ADR-209) — at most 4 KiB is read from `bot_token_file` (a bot token is about 46
+    /// bytes): a larger file is refused before anything is sent, and the error doesn't repeat what
+    /// it holds; a file of exactly 4 KiB is read and sent.
+    #[tokio::test]
+    async fn obs_010_a_telegram_token_file_over_4_kib_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let client = wayline_filter::fetch::Client::new(
+            Arc::new(wayline_filter::fetch::SystemResolver),
+            &[],
+        )
+        .unwrap();
+        let n = Notice {
+            rule: 0,
+            subject: "test".into(),
+            summary: "a test".into(),
+            firing: true,
+        };
+        let api = closed_api();
+        let big = dir.path().join("big");
+        std::fs::write(&big, format!("123456:{}", "A".repeat(5000))).unwrap();
+        let e = deliver_with(&client, &telegram_to(&big), "Test", &n, "pi", &api)
+            .await
+            .unwrap_err();
+        assert!(e.contains("4096") && !e.contains("AAAA"), "{e}");
+        let fits = dir.path().join("fits");
+        std::fs::write(&fits, format!("123456:{}", "A".repeat(4096 - 7))).unwrap();
+        let e = deliver_with(&client, &telegram_to(&fits), "Test", &n, "pi", &api)
+            .await
+            .unwrap_err();
+        assert!(
+            e.starts_with("connect "),
+            "read, then sent to a closed port: {e}"
         );
     }
 
