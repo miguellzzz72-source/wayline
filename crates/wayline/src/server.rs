@@ -117,6 +117,43 @@ fn cache_policy(c: &wayline_config::CacheConfig, workers: usize) -> CachePolicy 
     }
 }
 
+/// REQ: UPS-007 (ADR-204) — what the router reads from `[[group]]`: each group's name, own
+/// upstream group and priority, in order (it builds a route for each group with `upstreams`).
+fn group_routes(cfg: &Config) -> Vec<(&str, Option<&str>, i32)> {
+    cfg.group
+        .iter()
+        .map(|g| (g.name.as_str(), g.upstreams.as_deref(), g.priority))
+        .collect()
+}
+
+/// REQ: UPS-007, OPS-009 (ADR-204) — the router a reload from `current` to `new` builds on, when
+/// `same_upstreams` (no `[[upstream]]`, `[[upstream_group]]`, `[[route]]` or `[[listen]]`
+/// change): the `running` one when the groups' routes are the same too, else the running
+/// upstreams and upstream groups (their health state, pools and bootstrap cache) with the
+/// routes built again from `new`. `None`: build a new router. Reload path only.
+fn reused_router(
+    current: &Config,
+    new: &Config,
+    running: &Arc<Router>,
+    same_upstreams: bool,
+) -> Result<Option<Arc<Router>>, Vec<String>> {
+    if !same_upstreams {
+        return Ok(None);
+    }
+    if group_routes(current) == group_routes(new) {
+        return Ok(Some(Arc::clone(running)));
+    }
+    let router = running.with_routes_from(new).map_err(|errs| {
+        errs.into_iter()
+            .map(|e| format!("upstreams: {e}"))
+            .collect::<Vec<_>>()
+    })?;
+    // The rest of the reload is built after this and can still fail (which it logs): this line
+    // says only that the groups changed and the routes were built.
+    info!("groups changed: the routes are built again over the running upstreams");
+    Ok(Some(Arc::new(router)))
+}
+
 /// Builds everything a reload can replace: upstreams/routes and policy (incl. local records).
 pub(crate) fn build_dynamic(
     cfg: &Config,
@@ -544,6 +581,16 @@ enum Stream {
 }
 
 impl Stream {
+    /// The address it's bound to (the port the OS chose, for port 0).
+    fn local_addr(&self) -> SocketAddr {
+        match self {
+            Self::Tcp(s, _) => s.local_addr(),
+            Self::Doh(s, _) => s.local_addr(),
+            Self::Doq(s, _) => s.local_addr(),
+            Self::Doh3(s, _) => s.local_addr(),
+        }
+    }
+
     async fn shutdown(self) {
         match self {
             Self::Tcp(s, watch) => {
@@ -628,24 +675,140 @@ pub(crate) fn watch_cert(store: Arc<CertStore>) -> JoinHandle<()> {
     })
 }
 
+/// REQ: OPS-004 — a listener that can't bind: `Udp 0.0.0.0:53: Address already in use (os error
+/// 98)`, as before (scripts and log searches match it), then on the same line what to do, when
+/// the cause is certain enough to say. `own_port`: this server holds that port itself (see
+/// `Listeners::holds_port_of`). Start-up and reload only, never the query path.
+fn bind_error(l: &Listener, e: &io::Error, own_port: bool) -> io::Error {
+    let kind = e.kind();
+    let msg = match bind_hint(l, kind, own_port) {
+        Some(hint) => format!("{:?} {}: {e}; {hint}", l.proto, l.addr),
+        None => format!("{:?} {}: {e}", l.proto, l.addr),
+    };
+    io::Error::new(kind, msg)
+}
+
+/// REQ: OPS-009 (ADR-200) — one error for every listener `Listeners::apply` could not bind,
+/// in `[[listen]]` order: the first one's kind, and each one's text (`bind_error`'s, and what
+/// became of a listener it replaced), joined by ` | ` on one line. A single failure is its own
+/// error, as it always was (scripts and log searches match it).
+fn failures(mut errors: Vec<io::Error>) -> io::Result<()> {
+    if errors.len() <= 1 {
+        return errors.pop().map_or(Ok(()), Err);
+    }
+    let kind = errors.first().map_or(io::ErrorKind::Other, io::Error::kind);
+    let each: Vec<String> = errors.iter().map(ToString::to_string).collect();
+    Err(io::Error::new(
+        kind,
+        format!(
+            "{} listeners could not bind: {}",
+            errors.len(),
+            each.join(" | ")
+        ),
+    ))
+}
+
+fn bind_hint(l: &Listener, kind: io::ErrorKind, own_port: bool) -> Option<String> {
+    let port = l.addr.port();
+    // The way the importers' notes name a docs section.
+    let docs = "`docs/running.md`, Port 53 already in use";
+    match kind {
+        // On Linux a program listening on any one address of the machine blocks the wildcard
+        // address on that port (systemd-resolved's stub, a dnsmasq such as libvirt's, ...).
+        // `sudo`: without it, `ss -p` doesn't name another user's process.
+        io::ErrorKind::AddrInUse if !own_port => {
+            let ss = if l.proto.is_tcp_based() {
+                "sudo ss -ltnp"
+            } else {
+                "sudo ss -lunp"
+            };
+            Some(if l.addr.ip().is_unspecified() {
+                let any = if l.addr.is_ipv4() { "0.0.0.0" } else { "[::]" };
+                format!(
+                    "another program on this machine already uses port {port} (for {any}, one that \
+                     listens on a single address of the machine is enough): {ss} 'sport = :{port}' \
+                     shows which; to run beside it, set [[listen]] to this machine's own address \
+                     ({docs})"
+                )
+            } else {
+                format!(
+                    "another program on this machine already uses port {port} on this address or \
+                     on all of them: {ss} 'sport = :{port}' shows which ({docs})"
+                )
+            })
+        }
+        // Plain UDP and TCP only: a TLS listener's refusal can come from its certificate files.
+        io::ErrorKind::PermissionDenied
+            if port < 1024 && matches!(l.proto, ListenProto::Udp | ListenProto::Tcp) =>
+        {
+            Some(format!(
+                "ports below 1024 need root or the CAP_NET_BIND_SERVICE capability, or the host \
+                 setting net.ipv4.ip_unprivileged_port_start at {port} or lower (`docs/running.md`, \
+                 Container image)"
+            ))
+        }
+        _ => None,
+    }
+}
+
+/// REQ: OPS-004 — whether this server's listener `held` (its protocol and bound address) takes
+/// the port `l` wants: the same transport (UDP or TCP), the same port, and addresses that
+/// overlap (the same one, or either a wildcard). Plain UDP and TCP on IPv6 are V6ONLY, so the
+/// families stay apart for them; DoQ and DoH3 are bound by quinn without it, so on `[::]` (with
+/// the usual `net.ipv6.bindv6only = 0`) either side being one of those takes the IPv4 port too.
+fn takes_port(held: ListenProto, at: SocketAddr, l: &Listener) -> bool {
+    let dual = |p: ListenProto, a: SocketAddr| {
+        matches!(p, ListenProto::Doq | ListenProto::Doh3) && a.is_ipv6() && a.ip().is_unspecified()
+    };
+    held.is_tcp_based() == l.proto.is_tcp_based()
+        && at.port() == l.addr.port()
+        && (at.is_ipv4() == l.addr.is_ipv4() || dual(held, at) || dual(l.proto, l.addr))
+        && (at.ip().is_unspecified() || l.addr.ip().is_unspecified() || at.ip() == l.addr.ip())
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests only: the address whose next bind right after a same-address close fails, as if
+    /// another program took the port in that moment (which a test can't time).
+    static FAIL_NEXT_BIND_AFTER_CLOSE: std::cell::Cell<Option<SocketAddr>> =
+        const { std::cell::Cell::new(None) };
+}
+
 impl Listeners {
     /// Makes the running set match `listen`: binds additions first, then closes removals, so a
     /// changed address never leaves a gap (`spec/08` §5). A stream listener whose settings
     /// changed on the same address is closed just before its replacement binds.
+    ///
+    /// REQ: OPS-009 (ADR-200) — a listener that can't bind stops nothing else: every entry is
+    /// tried, and the removals are made, except those `remove_unlisted` keeps so that DNS keeps
+    /// answering. A replacement's new certificate files are read before the old listener is
+    /// closed: if they can't be, the old one is left as it is. A replaced listener whose
+    /// successor fails at the socket is bound again with its previous settings and kept (if
+    /// even that fails, the error says that nothing serves the address). The error names every
+    /// listener that failed, with its reason, in `listen` order (`failures`).
     async fn apply(&mut self, listen: &[Listener]) -> io::Result<()> {
+        let alt = alt_svc(listen);
+        // Each failed listener, whether this server's own listener held its port, its error.
+        let mut failed: Vec<(&Listener, bool, io::Error)> = Vec::new();
+        // Listeners kept with their previous settings, although `listen` has others for them.
+        let mut put_back: Vec<Listener> = Vec::new();
         for l in listen {
-            let ctx =
-                |e: io::Error| io::Error::new(e.kind(), format!("{:?} {}: {e}", l.proto, l.addr));
             match l.proto {
                 ListenProto::Udp if !self.udp.iter().any(|(a, _)| *a == l.addr) => {
-                    let listener = UdpListener::spawn(
+                    match UdpListener::spawn(
                         &UdpConfig::new(l.addr, self.workers),
                         &self.handler,
                         &self.rt,
-                    )
-                    .map_err(ctx)?;
-                    info!(addr = %listener.local_addr(), workers = self.workers, "listening (udp)");
-                    self.udp.push((l.addr, listener));
+                    ) {
+                        Ok(listener) => {
+                            info!(addr = %listener.local_addr(), workers = self.workers, "listening (udp)");
+                            self.udp.push((l.addr, listener));
+                        }
+                        Err(e) => {
+                            let own = self.holds_port_of(l);
+                            failed.push((l, own, bind_error(l, &e, own)));
+                        }
+                    }
                 }
                 ListenProto::Tcp
                 | ListenProto::Dot
@@ -654,19 +817,70 @@ impl Listeners {
                 | ListenProto::Doh3
                     if !self.streams.iter().any(|(c, _)| c == l) =>
                 {
-                    // Same protocol and address with other settings: replace it.
-                    if let Some(i) = self
+                    // Same protocol and address with other settings: replace it. The two can't
+                    // share the address, so the old one goes first.
+                    let same = self
                         .streams
                         .iter()
-                        .position(|(c, _)| c.proto == l.proto && c.addr == l.addr)
-                    {
-                        let (_, old) = self.streams.remove(i);
+                        .position(|(c, _)| c.proto == l.proto && c.addr == l.addr);
+                    // REQ: OPS-009 (ADR-200) — the new certificate and key are read before
+                    // anything is closed: if they can't be, the old listener stays as it is (no
+                    // gap, no drain), and a later reload only reads them again. A listener that
+                    // holds the port this one needs is kept as for any other failure (`own`).
+                    let store = match Self::load_tls(l) {
+                        Ok(store) => store,
+                        Err(e) => {
+                            let own = self.holds_port_of(l);
+                            let mut err = bind_error(l, &e, own);
+                            if let Some((c, _)) = same.and_then(|i| self.streams.get(i)) {
+                                warn!(addr = %c.addr, proto = ?c.proto, "the listener's new certificate files could not be read: it keeps its previous settings");
+                                err = io::Error::new(
+                                    err.kind(),
+                                    format!(
+                                        "{err}; the {:?} {} listener keeps its previous settings",
+                                        c.proto, c.addr
+                                    ),
+                                );
+                                put_back.push(c.clone());
+                            }
+                            failed.push((l, own, err));
+                            continue;
+                        }
+                    };
+                    let mut previous = None;
+                    if let Some(i) = same {
+                        let (c, old) = self.streams.remove(i);
+                        let draining = std::time::Instant::now();
                         old.shutdown().await;
+                        // REQ: OPS-009 (ADR-200) — new connections wait while it drains.
+                        let drained = draining.elapsed();
+                        if drained > Duration::from_secs(1) {
+                            let ms = u64::try_from(drained.as_millis()).unwrap_or(u64::MAX);
+                            info!(addr = %c.addr, proto = ?c.proto, ms, "the replaced listener's open connections took this long to finish");
+                        }
+                        previous = Some(c);
                     }
-                    let stream = self
-                        .bind_stream(l, alt_svc(listen).as_deref())
-                        .map_err(ctx)?;
-                    self.streams.push((l.clone(), stream));
+                    match self
+                        .bind_after_close(l, store, alt.as_deref(), previous.is_some())
+                        .await
+                    {
+                        Ok(stream) => self.streams.push((l.clone(), stream)),
+                        Err(e) => {
+                            let own = self.holds_port_of(l);
+                            // REQ: OPS-009 (ADR-200) — after a same-address close, a QUIC port
+                            // still in use is this server's own endpoint letting it go: no hint
+                            // about another program.
+                            let quic = matches!(l.proto, ListenProto::Doq | ListenProto::Doh3);
+                            let own_hint = own || (quic && previous.is_some());
+                            let mut err = bind_error(l, &e, own_hint);
+                            if let Some(c) = previous {
+                                err = self
+                                    .bind_previous(c, &err, alt.as_deref(), &mut put_back)
+                                    .await;
+                            }
+                            failed.push((l, own, err));
+                        }
+                    }
                 }
                 ListenProto::Udp
                 | ListenProto::Tcp
@@ -676,33 +890,225 @@ impl Listeners {
                 | ListenProto::Doh3 => {}
             }
         }
-        let (kept, gone): (Vec<_>, Vec<_>) = self.udp.drain(..).partition(|(a, _)| {
-            listen
+        self.remove_unlisted(listen, &mut failed, &put_back);
+        failures(failed.into_iter().map(|(_, _, e)| e).collect())
+    }
+
+    /// REQ: OPS-009 (ADR-200) — closes the listeners `listen` no longer has, except, so that DNS
+    /// keeps answering:
+    /// - those kept with their previous settings (`put_back`);
+    /// - one that holds the port of an addition that failed on it (`own`): closing it would
+    ///   leave that port with nothing serving it. For a port in use (a move between the wildcard
+    ///   address and one address on the same port, or another protocol on one port) a restart
+    ///   applies the change; any other failure there (a typo in the address, a certificate file)
+    ///   needs fixing first;
+    /// - every one of a protocol with a listener that could not be bound in this reload (the
+    ///   owner's decision, AGENTS.md rule 3): a failed move keeps its old address serving, also
+    ///   when the protocol has other listeners. Each `ListenProto` is its own kind (a client of
+    ///   one can't use another).
+    ///
+    /// Each kept listener is named in a warning and, unless it holds a port in use, on the error
+    /// of the failure it is kept for.
+    fn remove_unlisted(
+        &mut self,
+        listen: &[Listener],
+        failed: &mut [(&Listener, bool, io::Error)],
+        put_back: &[Listener],
+    ) {
+        // Why a removed listener of `proto` bound on `at` stays: the failure it is kept for (an
+        // index into `failed`), and whether it holds that failure's port.
+        let kept_for = |proto: ListenProto, at: SocketAddr| {
+            failed
                 .iter()
-                .any(|l| l.proto == ListenProto::Udp && l.addr == *a)
-        });
-        self.udp = kept;
-        for (addr, l) in gone {
-            info!(%addr, "closing udp listener");
-            l.shutdown();
+                .position(|(f, own, _)| *own && takes_port(proto, at, f))
+                .map(|i| (i, true))
+                .or_else(|| {
+                    failed
+                        .iter()
+                        .position(|(f, _, _)| f.proto == proto)
+                        .map(|i| (i, false))
+                })
+        };
+        // (failure, protocol, bound address, holds the failure's port)
+        let mut kept: Vec<(usize, ListenProto, SocketAddr, bool)> = Vec::new();
+        let (mut udp, mut udp_gone) = (Vec::new(), Vec::new());
+        for (addr, u) in self.udp.drain(..) {
+            if listen
+                .iter()
+                .any(|l| l.proto == ListenProto::Udp && l.addr == addr)
+            {
+                udp.push((addr, u));
+            } else if let Some((i, holder)) = kept_for(ListenProto::Udp, u.local_addr()) {
+                kept.push((i, ListenProto::Udp, u.local_addr(), holder));
+                udp.push((addr, u));
+            } else {
+                udp_gone.push((addr, u));
+            }
         }
-        let (kept, gone): (Vec<_>, Vec<_>) = self
-            .streams
-            .drain(..)
-            .partition(|(c, _)| listen.contains(c));
-        self.streams = kept;
-        for (c, s) in gone {
+        let (mut streams, mut closing) = (Vec::new(), Vec::new());
+        for (c, s) in self.streams.drain(..) {
+            if listen.contains(&c) || put_back.contains(&c) {
+                streams.push((c, s));
+            } else if let Some((i, holder)) = kept_for(c.proto, s.local_addr()) {
+                kept.push((i, c.proto, s.local_addr(), holder));
+                streams.push((c, s));
+            } else {
+                closing.push((c, s));
+            }
+        }
+        for (addr, u) in udp_gone {
+            info!(%addr, "closing udp listener");
+            u.shutdown();
+        }
+        for (c, s) in closing {
             info!(addr = %c.addr, proto = ?c.proto, "closing listener");
             tokio::spawn(s.shutdown()); // drains its connections in the background
         }
-        Ok(())
+        self.udp = udp;
+        self.streams = streams;
+        for (i, proto, at, holder) in kept {
+            let Some((f, _, err)) = failed.get_mut(i) else {
+                continue;
+            };
+            let why = if holder && err.kind() == io::ErrorKind::AddrInUse {
+                warn!(%at, ?proto, "keeping the listener: {:?} {} needs its port and could not bind (a restart applies the change)", f.proto, f.addr);
+                continue;
+            } else if holder {
+                warn!(%at, ?proto, "kept: {:?} {} could not bind, and this listener holds its port; fix the cause and reload", f.proto, f.addr);
+                format!("it holds the port {:?} {} needs", f.proto, f.addr)
+            } else {
+                warn!(%at, ?proto, "kept: {:?} {} could not bind, and a reload closes no {proto:?} listener while one of them can't be bound; fix the cause and reload", f.proto, f.addr);
+                format!("a {proto:?} listener could not be bound in this reload")
+            };
+            *err = io::Error::new(
+                err.kind(),
+                format!("{err}; {proto:?} {at} is kept: {why} (fix the cause and reload)"),
+            );
+        }
     }
 
-    fn bind_stream(&self, l: &Listener, alt_svc: Option<&str>) -> io::Result<Stream> {
-        let store = match &l.tls {
-            Some(t) => Some(CertStore::load(t.cert.as_str(), t.key.as_str())?),
-            None => None,
+    /// REQ: OPS-009 (ADR-200) — binds `l` with its files read (`store`). After a
+    /// listener of this server on the same address was just closed (`after_close`), a QUIC
+    /// listener (`doq`, `doh3`) that finds the port in use tries again for up to a second (20
+    /// times 50 ms): quinn lets the UDP socket go only once the old endpoint's driver task has
+    /// ended, a moment after its `shutdown` returns. Reload only; a TCP socket is free at once.
+    async fn bind_after_close(
+        &self,
+        l: &Listener,
+        store: Option<Arc<CertStore>>,
+        alt_svc: Option<&str>,
+        after_close: bool,
+    ) -> io::Result<Stream> {
+        #[cfg(test)]
+        if after_close && FAIL_NEXT_BIND_AFTER_CLOSE.with(|f| f.get() == Some(l.addr)) {
+            FAIL_NEXT_BIND_AFTER_CLOSE.with(|f| f.set(None));
+            return Err(io::Error::new(
+                io::ErrorKind::AddrInUse,
+                "taken in that moment (test)",
+            ));
+        }
+        let quic = matches!(l.proto, ListenProto::Doq | ListenProto::Doh3);
+        let mut tries = 0;
+        loop {
+            match self.bind_stream_with(l, store.clone(), alt_svc) {
+                Err(e)
+                    if after_close
+                        && quic
+                        && tries < 20
+                        && e.kind() == io::ErrorKind::AddrInUse =>
+                {
+                    tries += 1;
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                bound => return bound,
+            }
+        }
+    }
+
+    /// REQ: OPS-009 (ADR-200) — binds `previous` again after its successor on the same address
+    /// failed with `err`, and records it in `put_back` so the removals keep it: `err` with what
+    /// became of the address. Reload only.
+    async fn bind_previous(
+        &mut self,
+        previous: Listener,
+        err: &io::Error,
+        alt_svc: Option<&str>,
+        put_back: &mut Vec<Listener>,
+    ) -> io::Error {
+        let (proto, addr) = (previous.proto, previous.addr);
+        let bound = match Self::load_tls(&previous) {
+            Ok(store) => self.bind_after_close(&previous, store, alt_svc, true).await,
+            Err(e) => Err(e),
         };
+        let msg = match bound {
+            Ok(s) => {
+                warn!(addr = %s.local_addr(), ?proto, "the listener's new settings could not bind: it serves again with its previous ones");
+                self.streams.push((previous.clone(), s));
+                put_back.push(previous);
+                format!("{err}; the previous {proto:?} {addr} listener was bound again and serves")
+            }
+            Err(e) => format!(
+                "{err}; the previous {proto:?} {addr} listener could not be bound again either ({e}): nothing serves {proto:?} {addr}"
+            ),
+        };
+        io::Error::new(err.kind(), msg)
+    }
+
+    /// REQ: OPS-009 (ADR-200) — what serves, for the log after a reload: each listener's
+    /// protocol and bound address (UDP, then the others in the order they were bound).
+    fn bound(&self) -> String {
+        let all: Vec<String> = self
+            .udp
+            .iter()
+            .map(|(_, u)| format!("Udp {}", u.local_addr()))
+            .chain(
+                self.streams
+                    .iter()
+                    .map(|(c, s)| format!("{:?} {}", c.proto, s.local_addr())),
+            )
+            .collect();
+        if all.is_empty() {
+            "none".to_owned()
+        } else {
+            all.join(", ")
+        }
+    }
+
+    /// REQ: OPS-004 — whether one of this server's own listeners takes `l`'s port (`takes_port`).
+    /// `apply` binds additions before it closes removals, so a reload that moves a listener
+    /// between the wildcard address and one address on the same port finds the port busy with
+    /// its own listener: the hint about another program would be wrong there. Start-up and
+    /// reload only.
+    fn holds_port_of(&self, l: &Listener) -> bool {
+        self.udp
+            .iter()
+            .any(|(_, u)| takes_port(ListenProto::Udp, u.local_addr(), l))
+            || self
+                .streams
+                .iter()
+                .any(|(c, s)| takes_port(c.proto, s.local_addr(), l))
+    }
+
+    /// REQ: OPS-009 (ADR-200) — `l`'s certificate and key, read and checked as its bind will use
+    /// them (the TLS server configuration it builds from them), or none without TLS.
+    fn load_tls(l: &Listener) -> io::Result<Option<Arc<CertStore>>> {
+        match &l.tls {
+            Some(t) => {
+                let store = CertStore::load(t.cert.as_str(), t.key.as_str())?;
+                store.server_config(&[])?;
+                Ok(Some(store))
+            }
+            None => Ok(None),
+        }
+    }
+
+    /// Binds `l` with its TLS files already read (`load_tls`).
+    fn bind_stream_with(
+        &self,
+        l: &Listener,
+        store: Option<Arc<CertStore>>,
+        alt_svc: Option<&str>,
+    ) -> io::Result<Stream> {
         let handler = Arc::clone(&self.handler);
         match (l.proto, store) {
             (ListenProto::Doh, Some(store)) => {
@@ -718,8 +1124,29 @@ impl Listeners {
                 if let Some(n) = l.max_connections_per_address {
                     cfg.max_connections_per_address = n as usize;
                 }
+                // REQ: DNS-003, DNS-020 (ADR-194)
+                cfg.trusted_proxies = l
+                    .trusted_proxies
+                    .iter()
+                    .map(|n| wayline_net::forwarded::Network {
+                        addr: n.addr,
+                        prefix: n.prefix,
+                    })
+                    .collect();
+                cfg.x_forwarded_for = l.x_forwarded_for;
+                let behind = cfg.behind_listed_proxies();
                 let s = DohServer::bind(cfg, handler)?;
-                info!(addr = %s.local_addr(), proxy_protocol = l.proxy_protocol, "listening (doh)");
+                if behind {
+                    info!(
+                        addr = %s.local_addr(),
+                        proxy_protocol = l.proxy_protocol,
+                        x_forwarded_for = l.x_forwarded_for,
+                        trusted_proxies = l.trusted_proxies.len(),
+                        "listening (doh)"
+                    );
+                } else {
+                    info!(addr = %s.local_addr(), proxy_protocol = l.proxy_protocol, "listening (doh)");
+                }
                 Ok(Stream::Doh(s, watch_cert(store)))
             }
             (ListenProto::Doh3, Some(store)) => {
@@ -1227,6 +1654,13 @@ pub(crate) async fn serve(files: Vec<PathBuf>, cfg: Config) -> io::Result<()> {
         crate::maintenance::now_ms(),
     ));
     let (own_files, files_unread) = files_at_start(&files, &cfg);
+    // REQ: API-002, API-010, CLU-003 (GitHub issue #113) — what the API's entries were merged
+    // onto (none while the files couldn't be read: the running configuration stands in for them).
+    let managed_base = if files_unread {
+        None
+    } else {
+        crate::replication::managed_base(&own_files).map(Arc::new)
+    };
     let sources = Arc::new(http::Sources {
         metrics: Arc::clone(&pipeline.metrics),
         cache: Arc::clone(&cache),
@@ -1248,6 +1682,7 @@ pub(crate) async fn serve(files: Vec<PathBuf>, cfg: Config) -> io::Result<()> {
         qlog: qlog_stats,
         config: ArcSwap::from_pointee(cfg.clone()),
         file_config: ArcSwap::from_pointee(own_files),
+        managed_base: ArcSwapOption::new(managed_base),
         files_unread: std::sync::atomic::AtomicBool::new(files_unread),
         config_files: files.clone(),
         update: Arc::new(std::sync::Mutex::new(crate::updates::initial(
@@ -1521,10 +1956,18 @@ fn cache_dump_path(cfg: &Config) -> PathBuf {
 }
 
 /// What the cached answers depend on besides the question: upstreams and routes (a "view"
-/// is a position in them). A dump taken under other routing isn't loaded.
+/// is a position in them), and the DNSSEC setting they were cached under (REQ: DNS-011: its mode
+/// and negative trust anchors). A dump taken under other routing or another DNSSEC setting
+/// isn't loaded.
 fn cache_fingerprint(cfg: &Config) -> u64 {
-    let b =
-        serde_json::to_vec(&(&cfg.upstream, &cfg.upstream_group, &cfg.route)).unwrap_or_default();
+    let b = serde_json::to_vec(&(
+        &cfg.upstream,
+        &cfg.upstream_group,
+        &cfg.route,
+        &cfg.dnssec.mode,
+        &cfg.dnssec.negative_trust_anchors,
+    ))
+    .unwrap_or_default();
     let h = blake3::hash(&b);
     u64::from_le_bytes(h.as_bytes()[..8].try_into().unwrap_or([0; 8]))
 }
@@ -1640,8 +2083,9 @@ async fn reload(
         && current.upstream_group == new.upstream_group
         && current.route == new.route
         && current.listen == new.listen;
-    let reuse = same_upstreams.then(|| Arc::clone(&pipeline.current().router));
-    let (router, policy) = match build_dynamic(&new, reuse) {
+    let built = reused_router(current, &new, &pipeline.current().router, same_upstreams)
+        .and_then(|reuse| build_dynamic(&new, reuse));
+    let (router, policy) = match built {
         Ok(v) => v,
         Err(errs) => {
             for e in &errs {
@@ -1652,8 +2096,16 @@ async fn reload(
         }
     };
     set_client_metrics(&new, pipeline);
-    if let Err(e) = listeners.apply(&new.listen).await {
-        error!("reload: {e}; listeners unchanged where binding failed");
+    // REQ: OPS-009 (ADR-200) — a listener that can't bind stops no other change; the log names
+    // each one that failed, then everything that serves.
+    let bound = listeners.apply(&new.listen).await;
+    if let Err(e) = &bound {
+        error!(
+            "reload: {e}; the other listener changes were applied, except where this line or a line above says a listener was kept"
+        );
+    }
+    if bound.is_err() || current.listen != new.listen {
+        info!(listening = %listeners.bound(), "DNS listeners after the reload");
     }
     if !same_upstreams {
         health.abort();
@@ -1705,8 +2157,9 @@ async fn reload(
         .set_privacy(new.telemetry.qlog.privacy_level);
     config_marker(sources, current, &new);
     // REQ: OBS-010 (ADR-179) — the files before the configuration made from them, so whoever
-    // reads the new configuration also reads its files (the alert check compares the two).
-    sources.file_config.store(Arc::new(file));
+    // reads the new configuration also reads its files (the alert check compares the two); and
+    // (REQ: API-002, CLU-003) what the API's entries were merged onto, for the write checks.
+    sources.store_files(file);
     sources
         .files_unread
         .store(false, std::sync::atomic::Ordering::Release);
@@ -1805,6 +2258,24 @@ mod tests {
 
     use super::*;
     use crate::pipeline::{Handler, Policy};
+
+    /// REQ: DNS-009, DNS-011 — a cache dump is loaded only under the DNSSEC setting it was taken
+    /// under: the mode and the negative trust anchors are part of its fingerprint, and equal
+    /// settings give equal fingerprints (other DNSSEC keys don't count).
+    #[test]
+    fn dns_009_the_cache_fingerprint_covers_the_dnssec_setting() {
+        let of = |t: &str| cache_fingerprint(&toml::from_str::<Config>(t).unwrap());
+        let validate = "[dnssec]\nmode = \"validate\"\n";
+        let nta = "[dnssec]\nmode = \"validate\"\nnegative_trust_anchors = [\"corp.example\"]\n";
+        assert_ne!(of(""), of(validate), "off and validate");
+        assert_ne!(of(validate), of(nta), "a negative trust anchor more");
+        assert_eq!(of(validate), of(validate), "equal settings");
+        assert_eq!(
+            of(validate),
+            of("[dnssec]\nmode = \"validate\"\naggressive_nsec = false\n"),
+            "another DNSSEC key"
+        );
+    }
 
     // REQ: OBS-037 — `cluster.local` is internal only with Kubernetes on; `[telemetry]
     // internal_names` adds suffixes; private reverse lookups always are; validation refuses a
@@ -2197,4 +2668,1047 @@ mod tests {
             }
         ));
     }
+
+    /// The DNS listeners as `serve` makes them (one UDP worker here), on an open pipeline.
+    fn ops_listeners() -> Listeners {
+        let p = build_pipeline(
+            &Config::default(),
+            Arc::new(Cache::new(wayline_cache::CachePolicy::default())),
+            Arc::new(Router::default()),
+            Policy::open(),
+        );
+        Listeners {
+            udp: Vec::new(),
+            streams: Vec::new(),
+            workers: 1,
+            handler: Arc::new(Handler(p)),
+            rt: tokio::runtime::Handle::current(),
+        }
+    }
+
+    fn listener(proto: ListenProto, addr: SocketAddr) -> Listener {
+        Listener {
+            proto,
+            addr,
+            path: None,
+            tls: None,
+            proxy_protocol: false,
+            trusted_proxies: Vec::new(),
+            x_forwarded_for: false,
+            max_connections: None,
+            max_connections_per_address: None,
+        }
+    }
+
+    /// The error `apply` (start-up and reload) gives when `l` can't bind.
+    async fn bind_failure(ls: &mut Listeners, l: Listener) -> io::Error {
+        match ls.apply(std::slice::from_ref(&l)).await {
+            Ok(()) => panic!("{:?} {} bound", l.proto, l.addr),
+            Err(e) => e,
+        }
+    }
+
+    // REQ: OPS-004 — another program holds the port on one address of the machine (127.0.0.1, a
+    // port the OS picks), which on Linux is enough to block the wildcard address. Binding 0.0.0.0
+    // on that port through the server's own listener code fails with the old text, unchanged and
+    // first (scripts and log searches match it), then on the same line a hint that names the
+    // failed port, how to see who holds it, and `[[listen]]`. UDP and TCP.
+    #[tokio::test]
+    async fn ops_004_busy_port_error_says_what_to_do() {
+        let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let tcp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let cases = [
+            (
+                ListenProto::Udp,
+                udp.local_addr().unwrap().port(),
+                "sudo ss -lunp",
+            ),
+            (
+                ListenProto::Tcp,
+                tcp.local_addr().unwrap().port(),
+                "sudo ss -ltnp",
+            ),
+        ];
+        for (proto, port, ss) in cases {
+            let wild = SocketAddr::from(([0, 0, 0, 0], port));
+            // The OS's own words for it, from a plain socket on the same address: the old text.
+            let os = if proto == ListenProto::Udp {
+                std::net::UdpSocket::bind(wild).map(drop)
+            } else {
+                std::net::TcpListener::bind(wild).map(drop)
+            }
+            .unwrap_err();
+            assert_eq!(os.kind(), io::ErrorKind::AddrInUse, "{proto:?}: {os}");
+            let mut ls = ops_listeners();
+            let e = bind_failure(&mut ls, listener(proto, wild)).await;
+            assert_eq!(
+                e.kind(),
+                io::ErrorKind::AddrInUse,
+                "{proto:?}: the kind is kept"
+            );
+            let msg = e.to_string();
+            let old = format!("{proto:?} {wild}: {os}");
+            assert!(
+                msg.starts_with(&format!("{old}; ")),
+                "{proto:?}: the old text first, unchanged, then the hint: {msg}"
+            );
+            for want in [
+                format!("already uses port {port}"),
+                format!("{ss} 'sport = :{port}'"),
+                "[[listen]]".to_owned(),
+                "this machine's own address".to_owned(),
+                "(`docs/running.md`, Port 53 already in use)".to_owned(),
+            ] {
+                assert!(msg.contains(&want), "{proto:?}: no `{want}` in: {msg}");
+            }
+            assert!(!msg.contains('\n'), "{proto:?}: one line: {msg}");
+            assert!(ls.udp.is_empty() && ls.streams.is_empty());
+        }
+    }
+
+    // REQ: OPS-004 — a reload binds new listeners before it closes old ones, so moving a TCP
+    // listener from the wildcard address to one address on the same port finds the port held by
+    // this server's own listener. A hint there would blame another program and suggest the very
+    // change that failed: the message stays the old text, and the old listener keeps serving.
+    #[tokio::test]
+    async fn ops_004_busy_port_held_by_this_server_has_no_hint() {
+        let mut ls = ops_listeners();
+        ls.apply(&[listener(ListenProto::Tcp, "0.0.0.0:0".parse().unwrap())])
+            .await
+            .unwrap();
+        let port = match &ls.streams[..] {
+            [(_, Stream::Tcp(s, _))] => s.local_addr().port(),
+            _ => panic!("one TCP listener"),
+        };
+        let one = SocketAddr::from(([127, 0, 0, 1], port));
+        let os = std::net::TcpListener::bind(one).unwrap_err();
+        assert_eq!(os.kind(), io::ErrorKind::AddrInUse, "{os}");
+        let e = bind_failure(&mut ls, listener(ListenProto::Tcp, one)).await;
+        assert_eq!(e.kind(), io::ErrorKind::AddrInUse);
+        assert_eq!(e.to_string(), format!("Tcp {one}: {os}"));
+        assert_eq!(ls.streams.len(), 1, "the wildcard listener still serves");
+        for (_, s) in ls.streams.drain(..) {
+            s.shutdown().await;
+        }
+    }
+
+    // REQ: OPS-004 — with `[[listen]]` on two addresses, this server holding the port on the
+    // first says nothing about the second: another program that holds the second still gets
+    // the hint. Every address in 127.0.0.0/8 is local on Linux, so 127.0.0.2 always exists.
+    #[tokio::test]
+    async fn ops_004_busy_port_on_another_address_still_hints() {
+        let udp = std::net::UdpSocket::bind("127.0.0.2:0").unwrap();
+        let tcp = std::net::TcpListener::bind("127.0.0.2:0").unwrap();
+        let cases = [
+            (ListenProto::Udp, udp.local_addr().unwrap().port()),
+            (ListenProto::Tcp, tcp.local_addr().unwrap().port()),
+        ];
+        for (proto, port) in cases {
+            let mine = SocketAddr::from(([127, 0, 0, 1], port));
+            let theirs = SocketAddr::from(([127, 0, 0, 2], port));
+            let os = if proto == ListenProto::Udp {
+                std::net::UdpSocket::bind(theirs).map(drop)
+            } else {
+                std::net::TcpListener::bind(theirs).map(drop)
+            }
+            .unwrap_err();
+            let mut ls = ops_listeners();
+            let e = ls
+                .apply(&[listener(proto, mine), listener(proto, theirs)])
+                .await
+                .unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::AddrInUse, "{proto:?}: {e}");
+            let msg = e.to_string();
+            assert!(
+                msg.starts_with(&format!("{proto:?} {theirs}: {os}; ")),
+                "{proto:?}: the old text, then the hint: {msg}"
+            );
+            assert!(
+                msg.contains(&format!("already uses port {port} on this address")),
+                "{proto:?}: {msg}"
+            );
+            assert_eq!(
+                ls.udp.len() + ls.streams.len(),
+                1,
+                "{proto:?}: the first address is bound"
+            );
+            for (_, u) in ls.udp.drain(..) {
+                u.shutdown();
+            }
+            for (_, s) in ls.streams.drain(..) {
+                s.shutdown().await;
+            }
+        }
+    }
+
+    // REQ: OPS-004 — any other failure keeps exactly the old text: a link-local IPv6 address
+    // without an interface (the OS refuses it on any machine), and a DoT listener whose
+    // certificate files don't exist (on port 853, below 1024, but nothing was bound).
+    #[tokio::test]
+    async fn ops_004_other_bind_errors_have_no_hint() {
+        let mut ls = ops_listeners();
+        let link_local: SocketAddr = "[fe80::1]:0".parse().unwrap();
+        let os = std::net::UdpSocket::bind(link_local).unwrap_err();
+        let e = bind_failure(&mut ls, listener(ListenProto::Udp, link_local)).await;
+        assert_ne!(e.kind(), io::ErrorKind::AddrInUse, "{e}");
+        assert_eq!(e.kind(), os.kind(), "{e}");
+        assert_eq!(e.to_string(), format!("Udp {link_local}: {os}"));
+
+        let mut dot = listener(ListenProto::Dot, "127.0.0.1:853".parse().unwrap());
+        dot.tls = Some(wayline_config::TlsFiles {
+            cert: "ops_004_no_such_dir/cert.pem".into(),
+            key: "ops_004_no_such_dir/key.pem".into(),
+        });
+        let msg = bind_failure(&mut ls, dot).await.to_string();
+        assert!(msg.starts_with("Dot 127.0.0.1:853: "), "{msg}");
+        for hint in [
+            "already uses port",
+            "ss -l",
+            "[[listen]]",
+            "CAP_NET_BIND_SERVICE",
+            "docs/running.md",
+        ] {
+            assert!(!msg.contains(hint), "`{hint}` in: {msg}");
+        }
+        assert!(ls.udp.is_empty() && ls.streams.is_empty());
+    }
+
+    // REQ: OPS-004 — each hint only where it is exact. A port below 1024 refused to plain UDP or
+    // TCP: the capability or the sysctl, with the port; not above 1023, and not for a TLS
+    // listener (its certificate files can be what was refused). A busy port: the `ss` line for
+    // the listener's transport and port; `[[listen]]` advice only for a wildcard address; none
+    // when this server holds the port itself. A real refusal can't be made deterministically (as
+    // root, or with the sysctl lowered, every port binds), so this calls what `apply` calls.
+    #[test]
+    fn ops_004_bind_hints_only_where_exact() {
+        let msg = |proto, addr: &str, kind: io::ErrorKind, own| {
+            let l = listener(proto, addr.parse().unwrap());
+            bind_error(&l, &io::Error::from(kind), own).to_string()
+        };
+        let denied = io::ErrorKind::PermissionDenied;
+        let busy = io::ErrorKind::AddrInUse;
+        for (proto, addr) in [
+            (ListenProto::Udp, "0.0.0.0:53"),
+            (ListenProto::Tcp, "[::]:53"),
+        ] {
+            let m = msg(proto, addr, denied, false);
+            let old = format!("{proto:?} {addr}: {}", io::Error::from(denied));
+            assert!(m.starts_with(&format!("{old}; ")), "{m}");
+            for want in [
+                "CAP_NET_BIND_SERVICE",
+                "net.ipv4.ip_unprivileged_port_start at 53 or lower",
+            ] {
+                assert!(m.contains(want), "no `{want}` in: {m}");
+            }
+        }
+        for (proto, addr, kind) in [
+            (ListenProto::Udp, "0.0.0.0:5353", denied),
+            (ListenProto::Dot, "0.0.0.0:853", denied),
+            (ListenProto::Doh, "[::]:443", denied),
+            (
+                ListenProto::Udp,
+                "192.0.2.1:53",
+                io::ErrorKind::AddrNotAvailable,
+            ),
+            (ListenProto::Tcp, "0.0.0.0:53", io::ErrorKind::Other),
+        ] {
+            let want = format!("{proto:?} {addr}: {}", io::Error::from(kind));
+            assert_eq!(msg(proto, addr, kind, false), want);
+        }
+        let m = msg(ListenProto::Udp, "192.168.1.5:53", busy, false);
+        assert!(m.contains("sudo ss -lunp 'sport = :53'"), "{m}");
+        assert!(!m.contains("[[listen]]"), "already one address: {m}");
+        let m = msg(ListenProto::Doq, "[::]:853", busy, false);
+        for want in ["sudo ss -lunp 'sport = :853'", "for [::]", "[[listen]]"] {
+            assert!(m.contains(want), "no `{want}` in: {m}");
+        }
+        let m = msg(ListenProto::Dot, "0.0.0.0:853", busy, false);
+        assert!(m.contains("sudo ss -ltnp 'sport = :853'"), "{m}");
+        let m = msg(ListenProto::Tcp, "127.0.0.1:53", busy, true);
+        assert_eq!(m, format!("Tcp 127.0.0.1:53: {}", io::Error::from(busy)));
+        let m = msg(ListenProto::Udp, "0.0.0.0:53", denied, false);
+        assert!(m.ends_with("(`docs/running.md`, Container image)"), "{m}");
+    }
+
+    /// Whether this server's `held` listener on `at` takes the port `want` asks for.
+    fn takes(held: ListenProto, at: &str, want: ListenProto, addr: &str) -> bool {
+        takes_port(
+            held,
+            at.parse().unwrap(),
+            &listener(want, addr.parse().unwrap()),
+        )
+    }
+
+    // REQ: OPS-004 — this server's own listener takes a port only where the addresses overlap:
+    // the same address, or either one a wildcard. Another address on the same port is someone
+    // else's, so its failure keeps the hint. Transport and port must match; plain UDP and TCP
+    // on IPv6 are V6ONLY, so IPv4 and IPv6 stay apart for them.
+    #[test]
+    fn ops_004_own_port_needs_overlapping_addresses() {
+        use ListenProto::{Dot, Tcp, Udp};
+        for (held, at, want, addr) in [
+            (Tcp, "0.0.0.0:53", Tcp, "192.168.1.2:53"),
+            (Tcp, "192.168.1.2:53", Tcp, "0.0.0.0:53"),
+            (Tcp, "192.168.1.2:53", Dot, "192.168.1.2:53"),
+            (Udp, "[::]:53", Udp, "[fd00::2]:53"),
+        ] {
+            assert!(takes(held, at, want, addr), "{held:?} {at} takes {addr}");
+        }
+        for (held, at, want, addr) in [
+            (Tcp, "192.168.1.2:53", Tcp, "10.8.0.1:53"),
+            (Udp, "127.0.0.1:53", Udp, "127.0.0.2:53"),
+            (Tcp, "0.0.0.0:53", Udp, "0.0.0.0:53"),
+            (Tcp, "0.0.0.0:53", Tcp, "0.0.0.0:5353"),
+            (Tcp, "[::]:53", Tcp, "0.0.0.0:53"),
+            (Udp, "0.0.0.0:53", Udp, "[::]:53"),
+        ] {
+            assert!(!takes(held, at, want, addr), "{held:?} {at} leaves {addr}");
+        }
+    }
+
+    // REQ: OPS-004 — DoQ and DoH3 bind through quinn without V6ONLY, so one on `[::]` is
+    // dual-stack and takes the IPv4 port too (a config with DoQ on both `[::]:853` and
+    // `0.0.0.0:853` fails on its own socket, and the hint about another program would be
+    // wrong). Either side counts; plain UDP and TCP on `[::]` don't. A pure rule: binding a
+    // real `[::]` socket depends on the machine having IPv6.
+    #[test]
+    fn ops_004_quic_on_the_ipv6_wildcard_takes_both_families() {
+        use ListenProto::{Doh3, Doq, Tcp, Udp};
+        for (held, at, want, addr) in [
+            (Doq, "[::]:853", Doq, "0.0.0.0:853"),
+            (Doh3, "[::]:443", Udp, "192.168.1.2:443"),
+            (Udp, "0.0.0.0:853", Doq, "[::]:853"),
+            (Doq, "0.0.0.0:853", Doh3, "[::]:853"),
+        ] {
+            assert!(takes(held, at, want, addr), "{held:?} {at} takes {addr}");
+        }
+        for (held, at, want, addr) in [
+            (Udp, "[::]:853", Doq, "0.0.0.0:853"),
+            (Doq, "[fd00::2]:853", Doq, "0.0.0.0:853"),
+            (Doq, "[::]:853", Tcp, "0.0.0.0:853"),
+        ] {
+            assert!(!takes(held, at, want, addr), "{held:?} {at} leaves {addr}");
+        }
+    }
+
+    /// `localhost A` asked at `url` (`udp://`, `tcp://` or `tls://`, any certificate), by a
+    /// client of its own: the answer's rcode.
+    async fn ops_009_ask(url: &str) -> u16 {
+        ops_009_ask_with(&ops_009_client(url)).await
+    }
+
+    /// A client for `url` that keeps one connection (`tcp://`, `tls://`) for its queries.
+    fn ops_009_client(url: &str) -> wayline_upstream::Upstream {
+        let ep = wayline_upstream::Endpoint::parse(url).unwrap();
+        let opts = wayline_upstream::UpstreamOptions {
+            timeout: Duration::from_secs(5),
+            pool_size: 1,
+            tls_insecure_skip_verify: true,
+            loop_tag: false,
+            ..wayline_upstream::UpstreamOptions::default()
+        };
+        wayline_upstream::Upstream::build(
+            0,
+            "probe",
+            ep,
+            &opts,
+            &wayline_upstream::TlsOptions::default(),
+        )
+        .unwrap()
+    }
+
+    /// `localhost A` asked through `up`: the answer's rcode.
+    async fn ops_009_ask_with(up: &wayline_upstream::Upstream) -> u16 {
+        let q = wayline_upstream::Question {
+            name: NameBuf::from_presentation("localhost").unwrap(),
+            qtype: rtype::A,
+            qclass: 1,
+            dnssec_ok: false,
+            checking_disabled: false,
+            client_subnet: 0,
+        };
+        let answer = up.exchange(&q, Duration::from_secs(5)).await.unwrap();
+        wayline_proto::summarize(&answer).unwrap().rcode
+    }
+
+    /// A DoT listener on `at` with the certificate files `cert` and `key`.
+    fn ops_009_dot(at: SocketAddr, cert: &str, key: &str) -> Listener {
+        let mut l = listener(ListenProto::Dot, at);
+        l.tls = Some(wayline_config::TlsFiles {
+            cert: wayline_config::SafeString::new(cert).unwrap(),
+            key: wayline_config::SafeString::new(key).unwrap(),
+        });
+        l
+    }
+
+    /// The test certificate and key of `wayline-net`.
+    fn ops_009_fixture(name: &str) -> String {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../wayline-net/testdata")
+            .join(name)
+            .to_string_lossy()
+            .into_owned()
+    }
+
+    /// A TCP port free on 127.0.0.1 a moment ago (the OS's pick for a socket closed again), for
+    /// a listener that must keep its address across a reload.
+    fn ops_009_free_port() -> SocketAddr {
+        std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+    }
+
+    async fn ops_009_close(ls: &mut Listeners) {
+        for (_, u) in ls.udp.drain(..) {
+            u.shutdown();
+        }
+        for (_, s) in ls.streams.drain(..) {
+            s.shutdown().await;
+        }
+    }
+
+    // REQ: OPS-009 (ADR-200) — a listener that can't bind (another program holds its port)
+    // stops nothing after it: the next `[[listen]]` entry is bound and answers, and the error
+    // names the one that failed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ops_009_a_failed_listener_does_not_stop_the_next() {
+        let busy = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let taken = busy.local_addr().unwrap();
+        let mut ls = ops_listeners();
+        let e = ls
+            .apply(&[
+                listener(ListenProto::Udp, taken),
+                listener(ListenProto::Udp, "127.0.0.1:0".parse().unwrap()),
+            ])
+            .await
+            .unwrap_err();
+        assert_eq!(ls.udp.len(), 1, "the second listener is bound: {e}");
+        assert_eq!(e.kind(), io::ErrorKind::AddrInUse, "{e}");
+        assert!(e.to_string().starts_with(&format!("Udp {taken}: ")), "{e}");
+        let at = ls.udp[0].1.local_addr();
+        assert_ne!(at, taken);
+        assert_eq!(
+            ops_009_ask(&format!("udp://{at}")).await,
+            wayline_proto::rcode::NOERROR,
+            "and it answers"
+        );
+        ops_009_close(&mut ls).await;
+    }
+
+    // REQ: OPS-009 (ADR-200) — the removals are made when an addition failed: of a UDP and a
+    // TCP listener, the reload keeps the UDP one, removes the TCP one, and adds UDP on a port
+    // another program holds. The TCP listener, of another protocol than the failed one, is
+    // closed all the same (UDP still has its listener, so nothing of it is kept back).
+    #[tokio::test]
+    async fn ops_009_removals_happen_after_a_failed_addition() {
+        let busy = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let taken = busy.local_addr().unwrap();
+        let any: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let mut ls = ops_listeners();
+        ls.apply(&[
+            listener(ListenProto::Udp, any),
+            listener(ListenProto::Tcp, any),
+        ])
+        .await
+        .unwrap();
+        assert_eq!((ls.udp.len(), ls.streams.len()), (1, 1));
+        let e = ls
+            .apply(&[
+                listener(ListenProto::Udp, any),
+                listener(ListenProto::Udp, taken),
+            ])
+            .await
+            .unwrap_err();
+        assert!(ls.streams.is_empty(), "the TCP listener is closed: {e}");
+        assert_eq!(ls.udp.len(), 1, "the UDP listener stays");
+        assert_eq!(
+            e.to_string(),
+            bind_error(
+                &listener(ListenProto::Udp, taken),
+                &std::net::UdpSocket::bind(taken).unwrap_err(),
+                false
+            )
+            .to_string(),
+            "the failure alone, as before"
+        );
+        ops_009_close(&mut ls).await;
+    }
+
+    /// What `apply` has done to a same-address replacement when its successor's bind fails with
+    /// a socket error (another program took the port in that moment, which a test can't time):
+    /// the old listener is closed. Its settings, and the error the successor would have had.
+    async fn ops_009_closed_for_a_successor(ls: &mut Listeners) -> (Listener, io::Error) {
+        let (c, old) = ls.streams.remove(0);
+        old.shutdown().await;
+        let err = io::Error::new(
+            io::ErrorKind::AddrInUse,
+            format!("{:?} {}: taken in that moment", c.proto, c.addr),
+        );
+        (c, err)
+    }
+
+    // REQ: OPS-009 (ADR-200) — a DoT listener whose successor on the same address failed with a
+    // socket error after the old one closed (the two can't share the address) is bound again
+    // with its previous settings and kept through the removals, so the address still answers,
+    // and the error says so. (Missing files never get this far: see the next tests.)
+    #[tokio::test]
+    async fn ops_009_a_failed_replacement_puts_the_old_listener_back() {
+        let at = ops_009_free_port();
+        let old = ops_009_dot(at, &ops_009_fixture("a.crt"), &ops_009_fixture("a.key"));
+        let mut ls = ops_listeners();
+        ls.apply(std::slice::from_ref(&old)).await.unwrap();
+        assert_eq!(
+            ops_009_ask(&format!("tls://{at}")).await,
+            wayline_proto::rcode::NOERROR
+        );
+        let (c, err) = ops_009_closed_for_a_successor(&mut ls).await;
+        let mut put_back = Vec::new();
+        let e = ls.bind_previous(c, &err, None, &mut put_back).await;
+        assert_eq!(
+            put_back,
+            std::slice::from_ref(&old),
+            "kept through the removals: {e}"
+        );
+        match &ls.streams[..] {
+            [(c, s)] => {
+                assert_eq!(c, &old, "with its previous settings: {e}");
+                assert_eq!(s.local_addr(), at);
+            }
+            other => panic!("{} listeners: {e}", other.len()),
+        }
+        assert_eq!(
+            ops_009_ask(&format!("tls://{at}")).await,
+            wayline_proto::rcode::NOERROR,
+            "the address still answers"
+        );
+        let msg = e.to_string();
+        assert_eq!(e.kind(), io::ErrorKind::AddrInUse);
+        assert_eq!(
+            msg,
+            format!(
+                "Dot {at}: taken in that moment; the previous Dot {at} listener was bound again and serves"
+            )
+        );
+        ops_009_close(&mut ls).await;
+    }
+
+    // REQ: OPS-009 (ADR-200) — when even the previous settings can't be bound again (here their
+    // certificate files are gone), nothing serves the address, and the error says so.
+    #[tokio::test]
+    async fn ops_009_a_replacement_that_cannot_be_put_back_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let (cert, key) = (dir.path().join("a.crt"), dir.path().join("a.key"));
+        std::fs::copy(ops_009_fixture("a.crt"), &cert).unwrap();
+        std::fs::copy(ops_009_fixture("a.key"), &key).unwrap();
+        let at = ops_009_free_port();
+        let old = ops_009_dot(at, &cert.to_string_lossy(), &key.to_string_lossy());
+        let mut ls = ops_listeners();
+        ls.apply(std::slice::from_ref(&old)).await.unwrap();
+        std::fs::remove_file(&cert).unwrap();
+        let (c, err) = ops_009_closed_for_a_successor(&mut ls).await;
+        let mut put_back = Vec::new();
+        let msg = ls
+            .bind_previous(c, &err, None, &mut put_back)
+            .await
+            .to_string();
+        assert!(
+            msg.starts_with(&format!(
+                "Dot {at}: taken in that moment; the previous Dot {at} listener could not be bound again either ("
+            )) && msg.ends_with(&format!("): nothing serves Dot {at}")),
+            "{msg}"
+        );
+        assert!(ls.streams.is_empty() && put_back.is_empty());
+    }
+
+    // REQ: OPS-009 (ADR-200) — one error names every listener that failed, each with its
+    // reason, in `[[listen]]` order and on one line; a listener between them is bound.
+    #[tokio::test]
+    async fn ops_009_the_error_names_every_failed_listener() {
+        let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let tcp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let (u, t) = (udp.local_addr().unwrap(), tcp.local_addr().unwrap());
+        let mut ls = ops_listeners();
+        let e = ls
+            .apply(&[
+                listener(ListenProto::Udp, u),
+                listener(ListenProto::Tcp, "127.0.0.1:0".parse().unwrap()),
+                listener(ListenProto::Tcp, t),
+            ])
+            .await
+            .unwrap_err();
+        let msg = e.to_string();
+        assert!(msg.starts_with("2 listeners could not bind: "), "{msg}");
+        let first = msg.find(&format!("Udp {u}: ")).unwrap_or(usize::MAX);
+        let second = msg.find(&format!(" | Tcp {t}: ")).unwrap_or(usize::MAX);
+        assert!(first < second && second < msg.len(), "{msg}");
+        assert_eq!(
+            msg.matches("already uses port").count(),
+            2,
+            "each with its reason: {msg}"
+        );
+        assert!(!msg.contains('\n'), "{msg}");
+        assert_eq!(e.kind(), io::ErrorKind::AddrInUse);
+        assert_eq!(ls.streams.len(), 1, "the listener between them is bound");
+        ops_009_close(&mut ls).await;
+    }
+
+    // REQ: OPS-009 (ADR-200), OPS-004 — a running listener that holds the port a failed
+    // addition needed (this server's TCP listener on the wildcard address, and the same port
+    // on one address) is kept, so the port still serves, while the other removals are made.
+    #[tokio::test]
+    async fn ops_009_a_listener_holding_a_failed_ones_port_keeps_serving() {
+        let mut ls = ops_listeners();
+        ls.apply(&[
+            listener(ListenProto::Tcp, "0.0.0.0:0".parse().unwrap()),
+            listener(ListenProto::Udp, "127.0.0.1:0".parse().unwrap()),
+        ])
+        .await
+        .unwrap();
+        let wild = match &ls.streams[..] {
+            [(_, s)] => s.local_addr(),
+            _ => panic!("one TCP listener"),
+        };
+        let one = SocketAddr::from(([127, 0, 0, 1], wild.port()));
+        let e = ls
+            .apply(&[listener(ListenProto::Tcp, one)])
+            .await
+            .unwrap_err();
+        assert!(ls.udp.is_empty(), "the UDP listener is closed: {e}");
+        match &ls.streams[..] {
+            [(_, s)] => assert_eq!(s.local_addr(), wild, "the wildcard one still serves"),
+            other => panic!("{} listeners: {e}", other.len()),
+        }
+        assert!(e.to_string().starts_with(&format!("Tcp {one}: ")), "{e}");
+        ops_009_close(&mut ls).await;
+    }
+
+    // REQ: OPS-009 (ADR-200) — what the reload logs after `apply`: every listener that serves,
+    // by protocol and bound address (the port the OS chose for port 0), and `none` without one.
+    #[tokio::test]
+    async fn ops_009_bound_lists_what_serves() {
+        let mut ls = ops_listeners();
+        assert_eq!(ls.bound(), "none");
+        let any: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        ls.apply(&[
+            listener(ListenProto::Udp, any),
+            listener(ListenProto::Tcp, any),
+        ])
+        .await
+        .unwrap();
+        let (u, t) = (ls.udp[0].1.local_addr(), ls.streams[0].1.local_addr());
+        assert_ne!(u.port(), 0);
+        assert_eq!(ls.bound(), format!("Udp {u}, Tcp {t}"));
+        ops_009_close(&mut ls).await;
+    }
+
+    // REQ: OPS-009 (ADR-200) — a failed move never leaves a protocol with no listener: the UDP
+    // and the TCP listener both move to a port another program holds, both moves fail, and the
+    // old listeners are kept (each was the last of its kind), keep answering, and the error says
+    // so for each.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ops_009_a_failed_move_keeps_the_last_listener_of_its_kind() {
+        let busy_udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let busy_tcp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let (u, t) = (
+            busy_udp.local_addr().unwrap(),
+            busy_tcp.local_addr().unwrap(),
+        );
+        let any: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let mut ls = ops_listeners();
+        ls.apply(&[
+            listener(ListenProto::Udp, any),
+            listener(ListenProto::Tcp, any),
+        ])
+        .await
+        .unwrap();
+        let (old_u, old_t) = (ls.udp[0].1.local_addr(), ls.streams[0].1.local_addr());
+        let e = ls
+            .apply(&[listener(ListenProto::Udp, u), listener(ListenProto::Tcp, t)])
+            .await
+            .unwrap_err();
+        let kept: Vec<SocketAddr> = ls
+            .udp
+            .iter()
+            .map(|(_, l)| l.local_addr())
+            .chain(ls.streams.iter().map(|(_, s)| s.local_addr()))
+            .collect();
+        assert_eq!(kept, [old_u, old_t], "both old listeners serve: {e}");
+        let msg = e.to_string();
+        assert!(msg.starts_with("2 listeners could not bind: "), "{msg}");
+        for (proto, new, old) in [("Udp", u, old_u), ("Tcp", t, old_t)] {
+            assert!(msg.contains(&format!("{proto} {new}: ")), "{msg}");
+            assert!(
+                msg.contains(&format!(
+                    "; {proto} {old} is kept: a {proto} listener could not be bound in this reload (fix the cause and reload)"
+                )),
+                "{msg}"
+            );
+        }
+        assert!(!msg.contains('\n'), "{msg}");
+        for url in [format!("udp://{old_u}"), format!("tcp://{old_t}")] {
+            assert_eq!(
+                ops_009_ask(&url).await,
+                wayline_proto::rcode::NOERROR,
+                "{url}"
+            );
+        }
+        ops_009_close(&mut ls).await;
+    }
+
+    // REQ: OPS-009 (ADR-200) — the three ways a move most likely fails, each with
+    // the old wildcard UDP listener kept and answering: a typo in a specific address (one this
+    // host doesn't own), a port another program holds, and the other address family where it
+    // can't bind (an IPv6 address the host doesn't own: no IPv6 setup needed).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ops_009_a_move_that_cannot_bind_keeps_dns_answering() {
+        let busy = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let taken = busy.local_addr().unwrap();
+        let cases: [(&str, SocketAddr); 3] = [
+            ("a typo", SocketAddr::from(([192, 0, 2, 1], taken.port()))),
+            ("a busy port", taken),
+            (
+                "the other family",
+                SocketAddr::from(([0x2001, 0xdb8, 0, 0, 0, 0, 0, 1], taken.port())),
+            ),
+        ];
+        for (why, to) in cases {
+            let mut ls = ops_listeners();
+            ls.apply(&[listener(ListenProto::Udp, "0.0.0.0:0".parse().unwrap())])
+                .await
+                .unwrap();
+            let old = ls.udp[0].1.local_addr();
+            let e = ls
+                .apply(&[listener(ListenProto::Udp, to)])
+                .await
+                .unwrap_err();
+            let now: Vec<SocketAddr> = ls.udp.iter().map(|(_, l)| l.local_addr()).collect();
+            assert_eq!(now, [old], "{why}: {e}");
+            assert!(
+                e.to_string().starts_with(&format!("Udp {to}: ")),
+                "{why}: {e}"
+            );
+            assert_eq!(
+                ops_009_ask(&format!("udp://127.0.0.1:{}", old.port())).await,
+                wayline_proto::rcode::NOERROR,
+                "{why}"
+            );
+            ops_009_close(&mut ls).await;
+        }
+    }
+
+    /// A TLS listener of `proto` on `at` with the certificate files `cert` and `key`.
+    fn ops_009_tls(proto: ListenProto, at: SocketAddr, cert: &str, key: &str) -> Listener {
+        Listener {
+            proto,
+            ..ops_009_dot(at, cert, key)
+        }
+    }
+
+    // REQ: OPS-009 (ADR-200) — a same-address replacement whose new certificate
+    // files can't be read never closes the old listener: the files are loaded before anything
+    // is closed. A connection opened before the reload still gets its answers after it, and a
+    // second reload with the same settings doesn't close and bind the listener again either.
+    #[tokio::test]
+    async fn ops_009_a_replacement_with_missing_files_never_closes_the_old() {
+        let at = ops_009_free_port();
+        let old = ops_009_dot(at, &ops_009_fixture("a.crt"), &ops_009_fixture("a.key"));
+        let new = ops_009_dot(
+            at,
+            "ops_009_no_such_dir/cert.pem",
+            "ops_009_no_such_dir/key.pem",
+        );
+        let mut ls = ops_listeners();
+        ls.apply(std::slice::from_ref(&old)).await.unwrap();
+        let stats = match &ls.streams[..] {
+            [(_, Stream::Tcp(s, _))] => s.stats_handle(),
+            _ => panic!("one DoT listener"),
+        };
+        let up = ops_009_client(&format!("tls://{at}"));
+        assert_eq!(ops_009_ask_with(&up).await, wayline_proto::rcode::NOERROR);
+        for round in 1..=2 {
+            let e = ls.apply(std::slice::from_ref(&new)).await.unwrap_err();
+            match &ls.streams[..] {
+                [(c, Stream::Tcp(s, _))] => {
+                    assert_eq!(c, &old, "round {round}: the previous settings");
+                    assert!(
+                        Arc::ptr_eq(&s.stats_handle(), &stats),
+                        "round {round}: never closed and bound again: {e}"
+                    );
+                }
+                other => panic!("round {round}: {} listeners: {e}", other.len()),
+            }
+            let msg = e.to_string();
+            assert!(msg.starts_with(&format!("Dot {at}: ")), "{msg}");
+            assert!(
+                msg.ends_with(&format!(
+                    "; the Dot {at} listener keeps its previous settings"
+                )),
+                "{msg}"
+            );
+            assert_eq!(
+                ops_009_ask_with(&up).await,
+                wayline_proto::rcode::NOERROR,
+                "round {round}: the connection opened before still answers"
+            );
+        }
+        assert_eq!(
+            stats.accepted.load(std::sync::atomic::Ordering::Relaxed),
+            1,
+            "one connection, opened before the reloads"
+        );
+        ops_009_close(&mut ls).await;
+    }
+
+    // REQ: OPS-009 (ADR-200) — a valid same-address replacement of a QUIC listener
+    // (DoQ and DoH3; only `max_connections` changes) binds and serves its new settings: the old
+    // endpoint lets its UDP port go before the new one binds.
+    #[tokio::test]
+    async fn ops_009_a_doq_replacement_on_the_same_address_serves() {
+        for proto in [ListenProto::Doq, ListenProto::Doh3] {
+            let at = std::net::UdpSocket::bind("127.0.0.1:0")
+                .unwrap()
+                .local_addr()
+                .unwrap();
+            let old = ops_009_tls(
+                proto,
+                at,
+                &ops_009_fixture("a.crt"),
+                &ops_009_fixture("a.key"),
+            );
+            let new = Listener {
+                max_connections: Some(77),
+                ..old.clone()
+            };
+            let mut ls = ops_listeners();
+            ls.apply(std::slice::from_ref(&old)).await.unwrap();
+            let replaced = ls.apply(std::slice::from_ref(&new)).await;
+            match &ls.streams[..] {
+                [(c, s)] => {
+                    assert_eq!(c, &new, "{proto:?}: the new settings: {replaced:?}");
+                    assert_eq!(s.local_addr(), at, "{proto:?}");
+                }
+                other => panic!("{proto:?}: {} listeners: {replaced:?}", other.len()),
+            }
+            assert!(replaced.is_ok(), "{proto:?}: {replaced:?}");
+            ops_009_close(&mut ls).await;
+        }
+    }
+
+    /// The bound addresses of `ls`'s UDP listeners, then of its other listeners.
+    fn ops_009_bound(ls: &Listeners) -> (Vec<SocketAddr>, Vec<SocketAddr>) {
+        (
+            ls.udp.iter().map(|(_, u)| u.local_addr()).collect(),
+            ls.streams.iter().map(|(_, s)| s.local_addr()).collect(),
+        )
+    }
+
+    // REQ: OPS-009 (ADR-200) — a protocol with a listener that could not be bound in a reload
+    // keeps all of its listeners that the reload would have closed: of two UDP listeners, the
+    // first moves to a port another program holds and the second stays as it is. UDP still has
+    // a listener (the second), and the first's old address is kept all the same, and answers.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ops_009_a_failed_move_of_one_of_two_keeps_its_old_address() {
+        let busy = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let taken = busy.local_addr().unwrap();
+        let one: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let two: SocketAddr = "127.0.0.2:0".parse().unwrap();
+        let mut ls = ops_listeners();
+        ls.apply(&[
+            listener(ListenProto::Udp, one),
+            listener(ListenProto::Udp, two),
+        ])
+        .await
+        .unwrap();
+        let (before, _) = ops_009_bound(&ls);
+        let e = ls
+            .apply(&[
+                listener(ListenProto::Udp, taken),
+                listener(ListenProto::Udp, two),
+            ])
+            .await
+            .unwrap_err();
+        let (now, _) = ops_009_bound(&ls);
+        assert_eq!(now.len(), 2, "{now:?}: {e}");
+        assert!(
+            now.contains(&before[0]),
+            "the first's old address: {now:?}: {e}"
+        );
+        assert!(
+            e.to_string()
+                .contains(&format!("; Udp {} is kept: ", before[0])),
+            "{e}"
+        );
+        assert_eq!(
+            ops_009_ask(&format!("udp://{}", before[0])).await,
+            wayline_proto::rcode::NOERROR
+        );
+        ops_009_close(&mut ls).await;
+    }
+
+    // REQ: OPS-009 (ADR-200) — the documented setup with an address per family
+    // (`docs/running.md`: "list every address that should answer, IPv6 ones included"): UDP and
+    // TCP each on an IPv4 and an IPv6 address. The IPv4 address is changed to one this host
+    // doesn't have (a typo): the old IPv4 address keeps answering for both protocols, and the
+    // IPv6 listeners stay. They are on `::1` where the host has it, else a second loopback
+    // address stands in (no IPv6 setup needed; a documentation address can't be bound).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ops_009_a_dual_stack_typo_keeps_the_old_ipv4_address() {
+        let has_v6 = std::net::UdpSocket::bind("[::1]:0").is_ok()
+            && std::net::TcpListener::bind("[::1]:0").is_ok();
+        let v6: SocketAddr = if has_v6 { "[::1]:0" } else { "127.0.0.2:0" }
+            .parse()
+            .unwrap();
+        let v4: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let mut ls = ops_listeners();
+        ls.apply(&[
+            listener(ListenProto::Udp, v4),
+            listener(ListenProto::Udp, v6),
+            listener(ListenProto::Tcp, v4),
+            listener(ListenProto::Tcp, v6),
+        ])
+        .await
+        .unwrap();
+        let (udp, tcp) = ops_009_bound(&ls);
+        let typo = |port: u16| SocketAddr::from(([192, 0, 2, 1], port));
+        let e = ls
+            .apply(&[
+                listener(ListenProto::Udp, typo(udp[0].port())),
+                listener(ListenProto::Udp, v6),
+                listener(ListenProto::Tcp, typo(tcp[0].port())),
+                listener(ListenProto::Tcp, v6),
+            ])
+            .await
+            .unwrap_err();
+        let (udp_now, tcp_now) = ops_009_bound(&ls);
+        assert!(
+            udp_now.contains(&udp[0]) && udp_now.contains(&udp[1]),
+            "{udp_now:?}: {e}"
+        );
+        assert!(
+            tcp_now.contains(&tcp[0]) && tcp_now.contains(&tcp[1]),
+            "{tcp_now:?}: {e}"
+        );
+        for url in [format!("udp://{}", udp[0]), format!("tcp://{}", tcp[0])] {
+            assert_eq!(
+                ops_009_ask(&url).await,
+                wayline_proto::rcode::NOERROR,
+                "{url}"
+            );
+        }
+        ops_009_close(&mut ls).await;
+    }
+
+    // REQ: OPS-009 (ADR-200), OPS-004 — a typo on the same port as the old wildcard listener
+    // (`0.0.0.0` to an address this host doesn't have): the wildcard holds that port, so it is
+    // kept and answers, and the error says it is kept and to fix the cause, not that a restart
+    // applies the change (it wouldn't: the address doesn't exist).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ops_009_a_typo_on_the_same_port_keeps_the_old_and_says_fix_it() {
+        let mut ls = ops_listeners();
+        ls.apply(&[listener(ListenProto::Udp, "0.0.0.0:0".parse().unwrap())])
+            .await
+            .unwrap();
+        let (before, _) = ops_009_bound(&ls);
+        let old = before[0];
+        let typo = SocketAddr::from(([192, 0, 2, 1], old.port()));
+        let e = ls
+            .apply(&[listener(ListenProto::Udp, typo)])
+            .await
+            .unwrap_err();
+        assert_eq!(ops_009_bound(&ls).0, [old], "{e}");
+        let msg = e.to_string();
+        assert!(msg.starts_with(&format!("Udp {typo}: ")), "{msg}");
+        assert!(
+            msg.contains(&format!("; Udp {old} is kept: "))
+                && msg.ends_with(" (fix the cause and reload)"),
+            "{msg}"
+        );
+        assert!(!msg.contains("a restart applies"), "{msg}");
+        assert_eq!(
+            ops_009_ask(&format!("udp://127.0.0.1:{}", old.port())).await,
+            wayline_proto::rcode::NOERROR
+        );
+        ops_009_close(&mut ls).await;
+    }
+
+    // REQ: OPS-009 (ADR-200) — of two DoT listeners, the wildcard one moves to one address on the
+    // same port, with a new certificate path that is missing. It holds the port the failed one
+    // needs, so it is kept as that port's holder (as for a socket failure) and serves; the error
+    // says so.
+    #[tokio::test]
+    async fn ops_009_a_moved_dot_listener_with_missing_files_keeps_the_old() {
+        let (crt, key) = (ops_009_fixture("a.crt"), ops_009_fixture("a.key"));
+        let port = ops_009_free_port().port();
+        let wild = ops_009_dot(SocketAddr::from(([0, 0, 0, 0], port)), &crt, &key);
+        let other = ops_009_dot("127.0.0.2:0".parse().unwrap(), &crt, &key);
+        let moved = ops_009_dot(
+            SocketAddr::from(([127, 0, 0, 1], port)),
+            "ops_009_no_such_dir/cert.pem",
+            "ops_009_no_such_dir/key.pem",
+        );
+        let mut ls = ops_listeners();
+        ls.apply(&[wild.clone(), other.clone()]).await.unwrap();
+        let e = ls.apply(&[moved, other]).await.unwrap_err();
+        let (_, now) = ops_009_bound(&ls);
+        let wild_at = SocketAddr::from(([0, 0, 0, 0], port));
+        assert!(now.contains(&wild_at), "{now:?}: {e}");
+        assert!(
+            e.to_string()
+                .contains(&format!("; Dot {wild_at} is kept: it holds the port")),
+            "{e}"
+        );
+        assert_eq!(
+            ops_009_ask(&format!("tls://127.0.0.1:{port}")).await,
+            wayline_proto::rcode::NOERROR
+        );
+        ops_009_close(&mut ls).await;
+    }
+
+    // REQ: OPS-009 (ADR-200) — `apply` itself puts a replaced listener back: a DoT listener's
+    // valid new settings (only `max_connections` changes) fail at the socket right after the old
+    // one closed (made to fail here, as when another program takes the port in that moment).
+    // The previous settings serve again, kept through the removals, and the error says so.
+    #[tokio::test]
+    async fn ops_009_a_failed_successor_is_put_back_by_apply() {
+        let at = ops_009_free_port();
+        let old = ops_009_dot(at, &ops_009_fixture("a.crt"), &ops_009_fixture("a.key"));
+        let new = Listener {
+            max_connections: Some(7),
+            ..old.clone()
+        };
+        let mut ls = ops_listeners();
+        ls.apply(std::slice::from_ref(&old)).await.unwrap();
+        FAIL_NEXT_BIND_AFTER_CLOSE.with(|f| f.set(Some(at)));
+        let e = ls.apply(std::slice::from_ref(&new)).await.unwrap_err();
+        assert_eq!(FAIL_NEXT_BIND_AFTER_CLOSE.with(std::cell::Cell::get), None);
+        match &ls.streams[..] {
+            [(c, s)] => {
+                assert_eq!(c, &old, "the previous settings: {e}");
+                assert_eq!(s.local_addr(), at);
+            }
+            other => panic!("{} listeners: {e}", other.len()),
+        }
+        let msg = e.to_string();
+        assert!(
+            msg.starts_with(&format!("Dot {at}: taken in that moment (test)")),
+            "{msg}"
+        );
+        assert!(
+            msg.ends_with(&format!(
+                "; the previous Dot {at} listener was bound again and serves"
+            )),
+            "{msg}"
+        );
+        assert_eq!(
+            ops_009_ask(&format!("tls://{at}")).await,
+            wayline_proto::rcode::NOERROR,
+            "the address still answers"
+        );
+        ops_009_close(&mut ls).await;
+    }
 }
+
+#[cfg(test)]
+#[path = "server_doh_tests.rs"]
+mod doh_tests;

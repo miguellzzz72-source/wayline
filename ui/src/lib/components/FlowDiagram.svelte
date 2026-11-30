@@ -7,12 +7,15 @@
   import { tr } from '../i18n';
   const { t } = tr('flowDiagram');
 
+  // REQ: API-011, FLT-013 (ADR-199) — `own`: the upstream servers are the client group's own (an explanation whose route `source`
+  // is `group_upstreams`): the `upstream` path then says so, and not "a public DNS server".
   let {
     highlight,
     device = t('A device'),
     name = t('a name'),
     detail = '',
-  }: { highlight: FlowPath; device?: string; name?: string; detail?: string } = $props();
+    own = false,
+  }: { highlight: FlowPath; device?: string; name?: string; detail?: string; own?: boolean } = $props();
 
   const outs: { id: FlowPath; label: string; sub: string }[] = [
     { id: 'cache', label: t('From memory'), sub: t('cache') },
@@ -23,8 +26,12 @@
   ];
 
   /** REQ: API-012 — the sentence of each path, whole, with and without the caller's detail. */
-  function say(h: FlowPath, p: { device: string; name: string; detail: string }): string {
+  function say(h: FlowPath, p: { device: string; name: string; detail: string }, ownServers: boolean): string {
     const d = !!p.detail;
+    if (h === 'upstream' && ownServers)
+      return d
+        ? t("{device} asks for {name}; Wayline asks the group's own upstream servers and remembers the answer ({detail}).", p)
+        : t("{device} asks for {name}; Wayline asks the group's own upstream servers and remembers the answer.", p);
     if (h === 'cache')
       return d
         ? t('{device} asks for {name}; Wayline answers from memory, because it was asked recently ({detail}).', p)
@@ -42,7 +49,7 @@
       ? t('{device} asks for {name}; Wayline refuses, because the device may not use this server ({detail}).', p)
       : t('{device} asks for {name}; Wayline refuses, because the device may not use this server.', p);
   }
-  const text = $derived(say(highlight, { device, name, detail }));
+  const text = $derived(say(highlight, { device, name, detail }, own));
   const y = (i: number) => 20 + i * 40;
 </script>
 

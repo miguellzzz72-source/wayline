@@ -66,17 +66,24 @@ pub(crate) fn body<T>(b: Result<Json<T>, JsonRejection>) -> Result<T, Problem> {
         .map_err(|e| Problem::invalid(format!("request body: {}", e.body_text())))
 }
 
-/// REQ: API-004 (issue #63, ADR-175) — how often the hint about a proxy on this machine may be
-/// logged: at most once in this long, however many requests carry the header.
+/// REQ: API-004 (issue #63, ADR-175, ADR-034) — how often a hint about a proxy may be logged: at
+/// most once in this long, however many requests carry the header. The same for the hint about a
+/// walk that stopped at an entry that isn't a bare address: a proxy that can't be changed (a managed
+/// balancer that writes ports, say) must not fill the log.
 const PROXY_HINT_EVERY_MS: u64 = 10 * 60 * 1000;
 
 /// REQ: API-004 (issue #63, ADR-175) — remembers when the hint about a same-host reverse proxy was
 /// last logged, so a busy proxy doesn't fill the log (the same shape as the federated reads' refusal
-/// line: one `AtomicU64`, no lock, no new dependency).
+/// line: one `AtomicU64`, no lock, no new dependency). The hint about a walk that stopped at an
+/// entry that isn't a bare address has a stamp of its own on the same clock, so neither hint takes
+/// the other's ten minutes. (The DoH listeners' `OncePerMinute` is the same gate, but private to
+/// `wayline-net`, which this crate doesn't use.)
 #[derive(Debug)]
 pub(crate) struct ProxyHint {
     /// The clock (milliseconds since `since`) of the last line, plus one: zero is "never".
     last: AtomicU64,
+    /// The same for the walk's hint (ADR-034).
+    walk_last: AtomicU64,
     /// The clock's origin: monotonic, from when this was made.
     #[cfg_attr(test, allow(dead_code))]
     since: Instant,
@@ -90,6 +97,7 @@ impl ProxyHint {
     pub(crate) fn new() -> Self {
         Self {
             last: AtomicU64::new(0),
+            walk_last: AtomicU64::new(0),
             since: Instant::now(),
             #[cfg(test)]
             skew_ms: AtomicU64::new(0),
@@ -110,14 +118,12 @@ impl ProxyHint {
     /// Whether the line is due at `now_ms`: the first time, then once the interval has passed.
     /// Of any number of threads that find it due together, exactly one is told so.
     fn due(&self, now_ms: u64) -> bool {
-        let stamp = now_ms.saturating_add(1);
-        let last = self.last.load(Ordering::Acquire);
-        if last != 0 && stamp.saturating_sub(last) < PROXY_HINT_EVERY_MS {
-            return false;
-        }
-        self.last
-            .compare_exchange(last, stamp, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
+        once_in(&self.last, now_ms, PROXY_HINT_EVERY_MS)
+    }
+
+    /// The same for the walk's hint, on a stamp of its own.
+    fn walk_due(&self, now_ms: u64) -> bool {
+        once_in(&self.walk_last, now_ms, PROXY_HINT_EVERY_MS)
     }
 
     /// Moves the clock on (tests).
@@ -126,6 +132,19 @@ impl ProxyHint {
         let ms = u64::try_from(by.as_millis()).unwrap_or(u64::MAX);
         self.skew_ms.fetch_add(ms, Ordering::Relaxed);
     }
+}
+
+/// The gate behind both hints: true the first time, then once `every_ms` has passed since the stamp
+/// in `last` (the clock plus one; zero is "never"). Of any number of threads that find it due
+/// together, exactly one is told so.
+fn once_in(last: &AtomicU64, now_ms: u64, every_ms: u64) -> bool {
+    let stamp = now_ms.saturating_add(1);
+    let seen = last.load(Ordering::Acquire);
+    if seen != 0 && stamp.saturating_sub(seen) < every_ms {
+        return false;
+    }
+    last.compare_exchange(seen, stamp, Ordering::AcqRel, Ordering::Acquire)
+        .is_ok()
 }
 
 /// `ip` is this machine: `127.0.0.0/8`, `::1`, or either as an IPv4-mapped address.
@@ -158,8 +177,10 @@ fn forwarded_by(headers: &HeaderMap) -> Option<ForwardedBy> {
 
 /// The client's address. Behind a trusted proxy (`[api] trusted_proxies`: an ingress, a
 /// reverse proxy) it's the rightmost `X-Forwarded-For` entry that isn't itself a trusted
-/// proxy; entries further left are client-supplied and can be forged. Used for lockouts,
-/// break-glass networks, and audit entries.
+/// proxy; entries further left are client-supplied and can be forged. An entry that isn't a
+/// bare address stops the walk, and the client is then the peer. Used for sign-in lockouts,
+/// break-glass networks, display-token networks, audit entries, and the client address the
+/// MCP server passes on to its in-process requests (`OnBehalfOf`, which this returns first).
 pub(crate) fn remote(auth: &Auth, req_ext: &axum::http::Extensions, headers: &HeaderMap) -> IpAddr {
     if let Some(o) = req_ext.get::<OnBehalfOf>() {
         return o.0;
@@ -203,17 +224,42 @@ pub(crate) fn remote(auth: &Auth, req_ext: &axum::http::Extensions, headers: &He
         }
         return peer;
     }
-    headers
-        .get_all("x-forwarded-for")
-        .iter()
-        .filter_map(|v| v.to_str().ok())
-        .flat_map(|v| v.split(','))
-        .filter_map(|s| s.trim().parse::<IpAddr>().ok())
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-        .find(|ip| !trusted(*ip))
-        .unwrap_or(peer)
+    // REQ: API-004 (ADR-034) — the raw entries from the right, all field lines in order, each
+    // line's bytes split per entry: a listed proxy's entry is skipped, and the first other bare
+    // address is the client. An entry that isn't a bare IPv4 or IPv6 address (a port, brackets,
+    // a zone id, a token, an empty entry, an entry that isn't text) ends the walk with the peer,
+    // as with no header: the entries to its left are the client's own. Bytes left of the entry
+    // that decides are never read.
+    // The hop that wrote the entry being read: the peer for the rightmost entry, then each
+    // listed proxy skipped (a proxy appends the address it was reached from).
+    let mut by = peer;
+    for line in headers.get_all("x-forwarded-for").iter().rev() {
+        for entry in line.as_bytes().rsplit(|b| *b == b',') {
+            let ip = std::str::from_utf8(entry.trim_ascii())
+                .ok()
+                .and_then(|s| s.parse::<IpAddr>().ok());
+            match ip {
+                Some(ip) if trusted(ip) => by = ip,
+                Some(ip) => return ip,
+                None => {
+                    // REQ: API-004 (ADR-034) — the walk stops here, and the operator can fix it
+                    // only at the proxy: say so at most once in ten minutes, naming the listed proxy
+                    // that wrote the entry, never the entry (its sender wrote it).
+                    if auth.proxy_hint.walk_due(auth.proxy_hint.now_ms()) {
+                        tracing::info!(
+                            "an `X-Forwarded-For` entry written by the listed proxy {by} isn't a bare \
+                             IP address (it has a port, brackets, a zone, a word, is empty, or isn't \
+                             text), so requests through it are taken as coming from {peer}, not from \
+                             their clients: make that proxy write bare addresses (see the Users and \
+                             sign-in guide in docs/running.md; logged at most once in ten minutes)"
+                        );
+                    }
+                    return peer;
+                }
+            }
+        }
+    }
+    peer
 }
 
 fn cookie<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {

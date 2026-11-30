@@ -45,6 +45,8 @@ pub(crate) fn validate(cfg: &Config, errors: &mut Vec<ConfigError>) -> Vec<Strin
     let upstreams = upstreams(cfg, &mut r);
     let groups = groups(cfg, &upstreams, &mut r);
     routes(cfg, &groups, &mut r);
+    // REQ: DNS-019, UPS-007 (ADR-199)
+    group_private_reverse(cfg, &mut r);
     lists(cfg, &mut r);
     clients(cfg, &mut r);
     rules(cfg, &mut r);
@@ -238,6 +240,7 @@ fn rewrites(cfg: &Config, r: &mut Report<'_>) {
 // REQ: T8.2 — router integrations: unique names, http(s) URLs, the credentials each kind needs.
 fn routers(cfg: &Config, r: &mut Report<'_>) {
     let mut names = HashSet::new();
+    let mut fritz_networks: Vec<(usize, crate::Cidr)> = Vec::new();
     for (i, x) in cfg.router.iter().enumerate() {
         let p = format!("router[{i}]");
         if x.name.is_empty() || !names.insert(x.name.as_str()) {
@@ -270,10 +273,13 @@ fn routers(cfg: &Config, r: &mut Report<'_>) {
                         "MikroTik needs username and password_file (a read-only RouterOS user)",
                     );
                 }
-                if x.url.starts_with("http://") {
-                    r.warn(format!("{p}.url: http:// sends the RouterOS password unencrypted (enable the www-ssl service and use https://)"));
-                }
             }
+            crate::RouterKind::Fritzbox => {
+                fritzbox(x, i, &p, &mut fritz_networks, r);
+            }
+        }
+        if x.kind != crate::RouterKind::Fritzbox && !x.client_subnets.is_empty() {
+            r.err(format!("{p}.client_subnets"), "only for type fritzbox");
         }
         if x.interval_secs < 30 {
             r.err(format!("{p}.interval_secs"), "at least 30 seconds");
@@ -283,6 +289,10 @@ fn routers(cfg: &Config, r: &mut Report<'_>) {
                 format!("{p}.offline_days"),
                 "at most 365 days (0: only the connected clients)",
             );
+        }
+        // REQ: FLT-006 (ADR-207) — like an unchecked certificate: anything on the path can answer.
+        if x.url.starts_with("http://") {
+            r.warn(format!("{p}.url: plain http:// isn't authenticated (prefer https:// with tls_ca; keep the route to the router private)"));
         }
         if x.tls_insecure_skip_verify {
             r.warn(format!("{p}.tls_insecure_skip_verify: the router's certificate isn't checked (prefer tls_ca, with tls_server_name if the certificate doesn't name the address)"));
@@ -311,6 +321,83 @@ fn routers(cfg: &Config, r: &mut Report<'_>) {
                 );
             }
         }
+    }
+}
+
+/// REQ: FLT-006 (ADR-207) — why a FRITZ!Box client network is warned about: wider than /16, or
+/// outside the private ranges (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16). From /16 on, the first
+/// 16 bits decide that for every address of the network.
+fn wide_or_public(net: &crate::Cidr) -> Option<&'static str> {
+    let std::net::IpAddr::V4(addr) = net.addr else {
+        return None;
+    };
+    if net.prefix < 16 {
+        Some("is wider than /16")
+    } else if !addr.is_private() {
+        Some("is outside the private ranges (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16)")
+    } else {
+        None
+    }
+}
+
+// REQ: FLT-006 — match a routed query only against its configured FRITZ!Box network.
+fn fritzbox(
+    router: &crate::RouterConfig,
+    index: usize,
+    path: &str,
+    networks: &mut Vec<(usize, crate::Cidr)>,
+    report: &mut Report<'_>,
+) {
+    // The TR-064 paths are appended to the URL, so it is an origin and nothing else.
+    if let Some((_, rest)) = router.url.split_once("://") {
+        let authority = rest.strip_suffix('/').unwrap_or(rest);
+        if authority.is_empty() || authority.contains(['/', '?', '#', '@']) {
+            report.err(
+                format!("{path}.url"),
+                "scheme, host and port only, e.g. http://192.168.178.1:49000 (no path, query or user)",
+            );
+        }
+    }
+    let subnets = format!("{path}.client_subnets");
+    if router.client_subnets.is_empty() {
+        report.err(subnets.clone(), "one or more IPv4 client networks");
+    }
+    for subnet in &router.client_subnets {
+        let Some(net) = crate::Cidr::parse(subnet.as_str())
+            .ok()
+            .filter(|net| net.addr.is_ipv4())
+        else {
+            report.err(subnets.clone(), "expected an IPv4 client network");
+            continue;
+        };
+        if networks.iter().any(|(other, previous)| {
+            *other != index && (previous.contains(net.addr) || net.contains(previous.addr))
+        }) {
+            report.err(
+                subnets.clone(),
+                "must not overlap another FRITZ!Box's networks",
+            );
+        }
+        // REQ: FLT-006 (ADR-207) — the box's list names, and can identify, devices at every
+        // address of its networks: one wider than /16 or outside the private ranges is warned
+        // about (never refused).
+        if let Some(why) = wide_or_public(&net) {
+            report.warn(format!(
+                "{subnets}: `{}` {why}; this box's list names, and can identify, devices at every address in it (list only the networks behind this box)",
+                subnet.as_str()
+            ));
+        }
+        networks.push((index, net));
+    }
+    if router.username.is_some()
+        || router.password_file.is_some()
+        || router.api_key_file.is_some()
+        || router.api_secret_file.is_some()
+    {
+        report.err(
+            path.to_owned(),
+            "FRITZ!Box Hosts polling does not use credentials",
+        );
     }
 }
 
@@ -1349,6 +1436,7 @@ fn listeners(cfg: &Config, r: &mut Report<'_>) {
                 "only valid for tcp, dot, and doh listeners",
             );
         }
+        behind_proxies(l, &p, r);
         if l.proto == crate::ListenProto::Udp {
             if l.max_connections.is_some() {
                 r.err(
@@ -1365,6 +1453,74 @@ fn listeners(cfg: &Config, r: &mut Report<'_>) {
         }
         if l.max_connections == Some(0) {
             r.err(format!("{p}.max_connections"), "must be at least 1");
+        }
+    }
+}
+
+/// REQ: DNS-003, DNS-020 (ADR-194) — a `doh` listener behind proxies the operator lists:
+/// `trusted_proxies` goes with one source of client addresses (`proxy_protocol` or
+/// `x_forwarded_for`), `x_forwarded_for` needs the list, and the list names proxies, not
+/// everyone.
+fn behind_proxies(l: &crate::schema::Listener, p: &str, r: &mut Report<'_>) {
+    let doh = l.proto == crate::ListenProto::Doh;
+    if l.x_forwarded_for {
+        if !doh {
+            r.err(
+                format!("{p}.x_forwarded_for"),
+                "only valid for doh listeners",
+            );
+        } else if l.proxy_protocol {
+            r.err(
+                format!("{p}.x_forwarded_for"),
+                "set `proxy_protocol` or `x_forwarded_for`, not both",
+            );
+        } else if l.trusted_proxies.is_empty() {
+            r.err(
+                format!("{p}.trusted_proxies"),
+                "required with `x_forwarded_for`: list your proxies' addresses, e.g. [\"10.0.5.20/32\"]",
+            );
+        } else if l.max_connections_per_address.is_none() {
+            r.warn(format!(
+                "{p}.max_connections_per_address: with `x_forwarded_for` every connection is the proxy's; the default 32 may refuse it: raise it or set 0"
+            ));
+        }
+    }
+    if l.trusted_proxies.is_empty() {
+        return;
+    }
+    if !doh || !(l.proxy_protocol || l.x_forwarded_for) {
+        r.err(
+            format!("{p}.trusted_proxies"),
+            "only valid on a doh listener with `proxy_protocol` or `x_forwarded_for`",
+        );
+    }
+    let loopback = |ip: std::net::IpAddr| ip.to_canonical().is_loopback();
+    for (j, n) in l.trusted_proxies.iter().enumerate() {
+        let host = if n.addr.is_ipv4() { 32 } else { 128 };
+        if n.prefix == 0 {
+            r.err(
+                format!("{p}.trusted_proxies[{j}]"),
+                format!("`{n}` trusts every address: list only your proxies"),
+            );
+            continue;
+        }
+        if n.prefix < host {
+            r.warn(format!(
+                "{p}.trusted_proxies[{j}]: `{n}` is a network, not one proxy: every machine in it can name any client; list only your proxies"
+            ));
+        }
+        // A loopback listener's peers are this host in the listener's own family: `127.0.0.0/8`
+        // for an IPv4 one, `::1` for an IPv6 one.
+        let sees_this_host = if l.addr.ip().to_canonical().is_ipv4() {
+            let a = n.addr.to_canonical();
+            (a.is_ipv4() && a.is_loopback()) || n.contains(std::net::Ipv4Addr::LOCALHOST.into())
+        } else {
+            n.contains(std::net::Ipv6Addr::LOCALHOST.into())
+        };
+        if loopback(l.addr.ip()) && !sees_this_host {
+            r.warn(format!(
+                "{p}.trusted_proxies[{j}]: a loopback listener only sees this host; `{n}` never connects"
+            ));
         }
     }
 }
@@ -1401,6 +1557,80 @@ fn relay(u: &crate::schema::Upstream, scheme: &str, p: &str, r: &mut Report<'_>)
         r.err(
             format!("{p}.relay"),
             "a relay stamp (sdns://…) or ip:port, e.g. 203.0.113.7:443",
+        );
+    }
+}
+
+/// REQ: UPS-009 (ADR-192) — why `ip` is this node, as far as the configuration can tell: a
+/// loopback or unspecified address, or one a `[[listen]]` entry uses. The machine's other
+/// addresses aren't in the configuration, and validation doesn't read them from the host.
+fn this_node(cfg: &Config, ip: std::net::IpAddr) -> Option<&'static str> {
+    let ip = ip.to_canonical();
+    if ip.is_loopback() {
+        Some("a loopback address")
+    } else if ip.is_unspecified() {
+        Some("the unspecified address")
+    } else if cfg.listen.iter().any(|l| l.addr.ip().to_canonical() == ip) {
+        Some("an address a [[listen]] entry uses")
+    } else {
+        None
+    }
+}
+
+/// The host of an upstream URL's `host[:port][/path]` part, as written (without brackets).
+fn url_host(rest: &str) -> &str {
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    if let Some(v6) = authority.strip_prefix('[') {
+        return v6.split(']').next().unwrap_or_default();
+    }
+    match authority.split_once(':') {
+        Some((host, port)) if !port.contains(':') => host,
+        _ => authority,
+    }
+}
+
+/// REQ: UPS-009 (ADR-192) — `loop_tag = false` only where it does something, and never toward
+/// this node: there it doesn't fix a loop, it hides it, and the queries go round. Refused on a
+/// `recursive://` upstream (it asks authoritative servers without the option either way), and
+/// when the URL's host or a `bootstrap` server is this node as far as the configuration can
+/// tell ([`this_node`], or the name `localhost`). A host name other than `localhost`, a DNS
+/// stamp's address, the machine's other addresses, and a resolver that forwards back to this
+/// node can't be known here.
+fn loop_tag(cfg: &Config, u: &crate::schema::Upstream, scheme: &str, p: &str, r: &mut Report<'_>) {
+    if u.loop_tag {
+        return;
+    }
+    if scheme == "recursive" {
+        r.err(
+            format!("{p}.loop_tag"),
+            "only for upstreams that forward: a recursive:// upstream never sends the option",
+        );
+        return;
+    }
+    let mut why = None;
+    if matches!(scheme, "udp" | "tcp" | "tls" | "https" | "h3" | "quic") {
+        let host = url_host(&u.url.as_str()[scheme.len() + 3..]);
+        let name = host.trim_end_matches('.').to_ascii_lowercase();
+        why = if name == "localhost" || name.ends_with(".localhost") {
+            Some(format!("the url's host `{host}` is this node (localhost)"))
+        } else {
+            host.parse()
+                .ok()
+                .and_then(|ip| this_node(cfg, ip))
+                .map(|w| format!("the url's host `{host}` is this node ({w})"))
+        };
+    }
+    if why.is_none() {
+        why = u.bootstrap.iter().find_map(|ip| {
+            this_node(cfg, *ip).map(|w| format!("the bootstrap server `{ip}` is this node ({w})"))
+        });
+    }
+    if let Some(why) = why {
+        r.err(
+            format!("{p}.loop_tag"),
+            format!(
+                "can't be false toward this node: {why}, and without the option its queries would come back and go round undetected (point the upstream at another resolver, or leave loop_tag on)"
+            ),
         );
     }
 }
@@ -1463,6 +1693,8 @@ fn upstreams<'c>(cfg: &'c Config, r: &mut Report<'_>) -> HashSet<&'c str> {
                     r.err(format!("{p}.proxy"), "only for tcp://, tls://, and https:// upstreams, or udp:// through a socks5:// proxy (use tcp:// with an HTTP proxy or Tor)");
                 }
                 relay(u, s, &p, r);
+                // REQ: UPS-009 (ADR-192)
+                loop_tag(cfg, u, s, &p, r);
                 // REQ: DNS-012 (T7.15)
                 if s != "recursive" && u.recursive != crate::schema::RecursiveConfig::default() {
                     r.err(
@@ -1615,6 +1847,127 @@ fn routes(cfg: &Config, groups: &HashSet<&str>, r: &mut Report<'_>) {
             }
         }
     }
+}
+
+/// REQ: DNS-019, UPS-007 (ADR-199) — a client group whose own `upstreams` are all at private
+/// addresses (a router or an office resolver, which may know this network's reverse names) isn't
+/// sent its devices' reverse lookups of private addresses: only a `[[route]]` forwards those
+/// (ADR-014). Say so, with the route that sends them there as before and the web UI's way, unless
+/// a route already forwards some of them. With `[dnssec] mode = "validate"`, also say that such a
+/// route can't carry a negative trust anchor (only a route's `match_suffix` does), so a route for
+/// the reverse zone with `dnssec_nta = true` is the one to use there.
+fn group_private_reverse(cfg: &Config, r: &mut Report<'_>) {
+    if !cfg.special.private_ptr_nxdomain {
+        return;
+    }
+    let validate = if cfg.dnssec.mode == crate::DnssecMode::Validate {
+        ". With [dnssec] mode = \"validate\", use a route for your reverse zone instead (match_suffix = [\"168.192.in-addr.arpa\"], with match_group) and dnssec_nta = true, or list the zone under [dnssec] negative_trust_anchors: a route without match_suffix can't carry a trust anchor, so your resolver's answers for these names would be validated"
+    } else {
+        ""
+    };
+    for (i, g) in cfg.group.iter().enumerate() {
+        let Some(target) = g.upstreams.as_deref() else {
+            continue;
+        };
+        let Some(members) = cfg
+            .upstream_group
+            .iter()
+            .find(|x| x.name.as_str() == target)
+            .map(|x| &x.members)
+        else {
+            continue; // an unknown upstream group is an error of its own
+        };
+        let private = !members.is_empty()
+            && members.iter().all(|m| {
+                cfg.upstream
+                    .iter()
+                    .find(|u| u.name.as_str() == m.as_str())
+                    .is_some_and(at_private_address)
+            });
+        let name = g.name.as_str();
+        if !private
+            || cfg
+                .route
+                .iter()
+                .any(|route| forwards_private_reverse(route, name))
+        {
+            continue;
+        }
+        r.warn(format!(
+            "group[{i}].upstreams: every server of upstream group `{target}` is at a private address, but this group's reverse lookups of private addresses are answered here (NXDOMAIN) and not sent to them: only a [[route]] forwards those. To send them there, add a [[route]] with match_group = [{}], match_qtype = [\"PTR\"] and upstream_group = {}, or, in the web UI, send your reverse zone (for example 168.192.in-addr.arpa) to these servers with Send a domain to another server (that forwards it for every device, not only this group's){validate}",
+            toml_quoted(name),
+            toml_quoted(target),
+        ));
+    }
+}
+
+/// REQ: DNS-019 (ADR-199) — `s` as a TOML basic string, for a sample a user copies into the
+/// configuration: a quotation mark and a backslash escaped, a control character as `\uXXXX`, and
+/// every other character as it is (TOML takes them as they are).
+fn toml_quoted(s: &str) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            c if c.is_control() => {
+                // Every control character (`Cc`) is below U+00A0: four hex digits.
+                let _ = write!(out, "\\u{:04X}", u32::from(c));
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// REQ: DNS-019, UPS-007 (ADR-199) — whether an upstream's URL host is an address in a private,
+/// shared, link-local or unique local range: `10/8`, `172.16/12`, `192.168/16`, `100.64/10`,
+/// `169.254/16`, `fc00::/7`, `fe80::/10` (an IPv4 address also in its mapped IPv6 form).
+/// Loopback isn't counted (a resolver on this host is usually a recursive one, which keeps these
+/// names local itself), nor is a host name, a DNS stamp, a plugin or `recursive://`: validation
+/// can't tell where those answer from.
+fn at_private_address(u: &crate::schema::Upstream) -> bool {
+    let Some((scheme, rest)) = u.url.as_str().split_once("://") else {
+        return false;
+    };
+    if !matches!(scheme, "udp" | "tcp" | "tls" | "https" | "h3" | "quic") {
+        return false;
+    }
+    match url_host(rest)
+        .parse::<std::net::IpAddr>()
+        .map(|ip| ip.to_canonical())
+    {
+        Ok(std::net::IpAddr::V4(v4)) => {
+            let [a, b, ..] = v4.octets();
+            v4.is_private() || v4.is_link_local() || (a == 100 && (64..=127).contains(&b))
+        }
+        Ok(std::net::IpAddr::V6(v6)) => v6.is_unique_local() || v6.is_unicast_link_local(),
+        Err(_) => false,
+    }
+}
+
+/// REQ: DNS-019, UPS-007 (ADR-199) — whether `route` forwards some of the private reverse lookups
+/// of the devices of client group `group`: it names that group or no group, it takes PTR
+/// questions (or every type), and it has no suffix or one that covers private reverse names
+/// (`.`, `arpa`, `in-addr.arpa`, `ip6.arpa`, or a name below the last two).
+fn forwards_private_reverse(route: &crate::schema::Route, group: &str) -> bool {
+    let for_group =
+        route.match_group.is_empty() || route.match_group.iter().any(|g| g.as_str() == group);
+    let ptr = route.match_qtype.is_empty()
+        || route.match_qtype.iter().any(|t| {
+            t.as_str().eq_ignore_ascii_case("PTR") || t.as_str().eq_ignore_ascii_case("TYPE12")
+        });
+    let reverse = route.match_suffix.is_empty()
+        || route.match_suffix.iter().any(|s| {
+            let s = s.as_str().trim_end_matches('.').to_ascii_lowercase();
+            matches!(s.as_str(), "" | "arpa" | "in-addr.arpa" | "ip6.arpa")
+                || s.ends_with(".in-addr.arpa")
+                || s.ends_with(".ip6.arpa")
+        });
+    for_group && ptr && reverse
 }
 
 /// Most lists one snapshot can hold: list-ID bitsets are 1024 bits wide (`spec/05` §3.1).

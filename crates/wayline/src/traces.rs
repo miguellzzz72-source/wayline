@@ -552,6 +552,7 @@ mod tests {
             upstream: 1,
             attempts: 1,
             t_total_us: total_us,
+            t_dnssec_us: 0,
             t_upstream_us: upstream_us,
             resp_size: 64,
             answers: 1,

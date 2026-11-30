@@ -509,6 +509,37 @@ impl Backend for Fake {
             impact: "would promote".into(),
         })
     }
+    // REQ: FLT-004 (ADR-206) — `missing` isn't configured, `busy` was checked a moment ago, and
+    // any other list's download failed with a page of a secret in it.
+    fn list_now(
+        &self,
+        w: crate::ListNowWrite,
+    ) -> BoxFuture<Result<crate::model::ListNowResult, Problem>> {
+        self.seen.lock().unwrap().push(format!(
+            "list_now {} refresh={} by={} admin={}",
+            w.name, w.refresh, w.by, w.by_admin
+        ));
+        let r = match w.name.as_str() {
+            "missing" => Err(Problem::not_found("no list `missing` is configured")),
+            "busy" => Err(Problem::new(
+                crate::problem::Code::RateLimited,
+                "`busy` was checked or refreshed 3 s ago",
+            )
+            .retry_after(7)),
+            _ => Ok(crate::model::ListNowResult {
+                list: w.name.clone(),
+                node: "test".into(),
+                op: if w.refresh { "refresh" } else { "check" }.into(),
+                outcome: "failed".into(),
+                detail: "not downloaded".into(),
+                error: Some("connection refused (127.0.0.1:9)".into()),
+                warnings: vec!["line 2: token=hunter2 (not a rule)".into()],
+                enabled: true,
+                ..crate::model::ListNowResult::default()
+            }),
+        };
+        Box::pin(async move { r })
+    }
     fn check_list(
         &self,
         _: serde_json::Value,
@@ -1653,8 +1684,8 @@ async fn api_001_openapi_is_served_and_documents_every_route() {
     // 113 with CLU-001's /cluster/nodes/{id}.
     // 114 with OBS-038's /anomaly-mutes/{name}; 116 with OPS-011's /system/support-package and
     // /system/support-package/{id}/map; 117 with T8.2's router routes; 118 with OPS-014's
-    // /nodes/{id}/update.
-    assert_eq!(paths.len(), 118);
+    // /nodes/{id}/update; 120 with FLT-004's /lists/{name}/check and /lists/{name}/refresh.
+    assert_eq!(paths.len(), 120);
     for (path, ops) in paths {
         for (method, op) in ops.as_object().unwrap() {
             // AGT-001: every operation has a summary and a description for agents.
@@ -2065,6 +2096,8 @@ async fn obs_008_live_tail_streams_server_sent_events() {
         .await
         .unwrap();
     let text = String::from_utf8(body.to_vec()).unwrap();
+    // Firefox needs a byte before it reports the stream open; the first event is that hello.
+    assert!(text.starts_with(": connected\n\n"), "{text}");
     assert!(text.contains("event: query\n"), "{text}");
     assert!(text.contains("id: 1791072000000000\n"), "{text}");
     assert!(text.contains("\"name\":\"ads.example.com\""), "{text}");
@@ -2328,6 +2361,177 @@ async fn agt_009_list_check_samples_are_for_operators() {
     let text = v["warnings"].to_string();
     assert!(
         !text.contains("hunter2") && text.contains("2 line(s)") && text.contains("not a rule"),
+        "{v}"
+    );
+}
+
+/// A user of `role` and an API token of theirs (`read` for a viewer, `write` for an operator).
+fn user_token(app: &TestApp, name: &str, role: auth::Role) -> String {
+    let u = app
+        .auth
+        .create_user(name, "a long enough password", role, false, NOW)
+        .unwrap();
+    let (id, secret) = (auth::crypto::random_id(), auth::crypto::random_secret());
+    let scope = if role == auth::Role::Viewer {
+        "read"
+    } else {
+        "write"
+    };
+    app.auth
+        .state()
+        .create_token(
+            &id,
+            u.id,
+            "tests",
+            &auth::crypto::secret_hash(&secret),
+            scope,
+            None,
+            NOW,
+        )
+        .unwrap();
+    format!("tt_{id}_{secret}")
+}
+
+// REQ: FLT-004, API-002, AGT-004, AGT-009 (ADR-206) — Check now and Refresh now of a configured list
+// over HTTP: an operator's, audited, with who asked; an unknown list is 404; the per-list limit's
+// 429 keeps its Retry-After; a viewer and an agent without `config:write:lists` get 403; an agent
+// with it gets how many lines couldn't be used and why, not their text, and for a check no reason
+// why the download failed.
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // one flow: operator, viewer, admin, the limit, agents, MCP
+async fn flt_004_check_now_and_refresh_now_over_http() {
+    let (app, fake) = app();
+    let operator = user_token(&app, "olga", auth::Role::Operator);
+    let viewer = user_token(&app, "vic", auth::Role::Viewer);
+    let call = |bearer: &str, uri: &str| {
+        Request::post(uri.to_owned())
+            .header("authorization", format!("Bearer {bearer}"))
+            .header("x-wayline-reason", "the list shows failed")
+            .body(Body::empty())
+            .unwrap()
+    };
+    for op in ["check", "refresh"] {
+        let uri = format!("/api/v1/lists/ads/{op}");
+        let (s, _, v) = send(&app, call(&operator, &uri)).await;
+        assert_eq!(s, StatusCode::OK, "{op}: {v}");
+        assert_eq!(
+            (v["op"].as_str(), v["node"].as_str()),
+            (Some(op), Some("test"))
+        );
+        assert!(
+            v["warnings"].to_string().contains("hunter2"),
+            "an operator sees the lines: {v}"
+        );
+        assert!(
+            v["error"].as_str().unwrap().contains("connection refused"),
+            "{v}"
+        );
+        let audit = app
+            .auth
+            .state()
+            .audit_page(None, 10, Some(&format!("list.{op}")), None)
+            .unwrap();
+        assert_eq!(audit.len(), 1, "{op}: {audit:?}");
+        assert_eq!(audit[0].target, "ads");
+        assert_eq!(audit[0].reason.as_deref(), Some("the list shows failed"));
+        let (s, _, _) = send(&app, call(&viewer, &uri)).await;
+        assert_eq!(s, StatusCode::FORBIDDEN, "{op}: a viewer can't");
+    }
+    assert!(
+        fake.seen
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|l| l == "list_now ads refresh=true by=token:tests (owner: olga) admin=false"),
+        "{:?}",
+        fake.seen.lock().unwrap()
+    );
+    // An administrator's token: the node is told (ADR-180: a local file's lines and errors).
+    let (s, _, _) = send(&app, call(&app.bearer, "/api/v1/lists/ads/check")).await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(
+        fake.seen
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|l| l.starts_with("list_now ads refresh=false") && l.ends_with("admin=true")),
+        "{:?}",
+        fake.seen.lock().unwrap()
+    );
+    let (s, _, v) = send(&app, call(&operator, "/api/v1/lists/missing/check")).await;
+    assert_eq!(
+        (s, v["code"].as_str()),
+        (StatusCode::NOT_FOUND, Some("not_found")),
+        "{v}"
+    );
+    let (s, h, v) = send(&app, call(&operator, "/api/v1/lists/busy/refresh")).await;
+    assert_eq!(
+        (s, v["code"].as_str()),
+        (StatusCode::TOO_MANY_REQUESTS, Some("rate_limited")),
+        "{v}"
+    );
+    assert_eq!(h["retry-after"], "7");
+
+    // Agents: `config:write:lists`, as the pre-save check of a list.
+    let reader = agent_token(&app, "reader", &["config:read"]).await;
+    let (s, _, v) = send(&app, call(&reader, "/api/v1/lists/ads/check")).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{v}");
+    let lister = agent_token(&app, "lister", &["config:write:lists"]).await;
+    let (s, _, v) = send(&app, call(&lister, "/api/v1/lists/ads/check")).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let text = v.to_string();
+    assert!(
+        !text.contains("hunter2") && text.contains("1 line(s)") && text.contains("not a rule"),
+        "counts and why, not the lines: {v}"
+    );
+    assert!(
+        !text.contains("connection refused")
+            && v["error"].as_str().unwrap().contains("unreachable"),
+        "{v}"
+    );
+    // Refresh now is an operator's button: an agent token is refused, whatever it holds.
+    let all = agent_token(&app, "all-scopes", &["config:write:*", "ops:cache"]).await;
+    let refreshes = || {
+        fake.seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|l| l.starts_with("list_now ads refresh=true"))
+            .count()
+    };
+    let before = refreshes();
+    for token in [&lister, &all] {
+        let (s, _, v) = send(&app, call(token, "/api/v1/lists/ads/refresh")).await;
+        assert_eq!(
+            (s, v["code"].as_str()),
+            (StatusCode::FORBIDDEN, Some("forbidden")),
+            "{v}"
+        );
+    }
+    assert_eq!(refreshes(), before, "the node wasn't asked");
+    // The audit log keeps why the download failed.
+    let audit = app
+        .auth
+        .state()
+        .audit_page(None, 10, Some("list.check"), None)
+        .unwrap();
+    assert!(audit[0].detail.contains("connection refused"), "{audit:?}");
+
+    // The MCP tool: the agent's call reaches the same route.
+    let req = Request::post("/mcp")
+        .header("authorization", format!("Bearer {lister}"))
+        .header("content-type", "application/json")
+        .body(Body::from(
+            serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {"name": "check_configured_list", "arguments": {"name": "ads", "reason": "it shows failed"}}})
+            .to_string(),
+        ))
+        .unwrap();
+    let (s, _, v) = send(&app, req).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let text = v.to_string();
+    assert!(
+        text.contains("unreachable") && !text.contains("hunter2"),
         "{v}"
     );
 }
@@ -3895,6 +4099,20 @@ impl Backend for PinnedBackend {
         Box::pin(async {
             Err(
                 Problem::new(crate::problem::Code::ClusterPinned, "the cluster is pinned")
+                    .hint("Unpin to publish changes (Cluster page, or DELETE /api/v1/cluster/pin). Held back since the pin: router: changed.")
+                    .diff(serde_json::Value::Array(pin_ops())),
+            )
+        })
+    }
+    fn write_client(
+        &self,
+        w: crate::ClientWrite,
+    ) -> BoxFuture<Result<crate::model::ClientChange, Problem>> {
+        let _ = w;
+        Box::pin(async {
+            Err(
+                Problem::new(crate::problem::Code::ClusterPinned, "the cluster is pinned")
+                    .hint("Unpin to publish changes (Cluster page, or DELETE /api/v1/cluster/pin). Held back since the pin: router: changed.")
                     .diff(serde_json::Value::Array(pin_ops())),
             )
         })
@@ -3983,6 +4201,98 @@ async fn api_002_a_pin_diff_names_no_router_key_file() {
     for h in hidden {
         assert!(text.contains(h), "the admin sees {h}: {text}");
     }
+}
+
+/// REQ: CLU-013, AGT-004 (ADR-191) — the `409 cluster_pinned` a write gets on a pinned primary carries
+/// the diff of the shared configuration the pin holds back (every device in it) only to a caller
+/// that may read every device: a person gets it, for a device and for any other kind; an agent
+/// limited to a group, or one without `querylog:read`, gets the 409 with its detail and hint, and no
+/// diff.
+#[tokio::test]
+async fn agt_004_a_pinned_refusal_carries_its_diff_only_to_whoever_may_read_every_device() {
+    let app = app_over(Arc::new(PinnedBackend {
+        inner: Fake::default(),
+    }));
+    let operator = bearer_for(&app, "olga", auth::Role::Operator, "write");
+    let (s, _, v) = send(
+        &app,
+        app.signed_in(
+            "POST",
+            "/api/v1/tokens",
+            serde_json::json!({"name": "kids-helper", "kind": "agent", "group": "kids",
+                "scopes": ["querylog:read", "config:write:clients"]}),
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    let group_agent = v["token"].as_str().unwrap().to_owned();
+    let no_log_agent = agent_token(
+        &app,
+        "upstreams-helper",
+        &["config:write:clients", "config:write:upstreams"],
+    )
+    .await;
+    let put = |bearer: &str, uri: &str, body: &serde_json::Value| {
+        Request::builder()
+            .method("PUT")
+            .uri(uri)
+            .header("authorization", format!("Bearer {bearer}"))
+            .header("x-wayline-reason", "a write on a pinned cluster")
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap()
+    };
+    let device = serde_json::json!({"match": ["192.168.1.9"], "groups": ["kids"]});
+    let upstream = serde_json::json!({"url": "udp://9.9.9.9"});
+    let mut wrong = Vec::new();
+    for (who, bearer, uri, body, with_diff) in [
+        (
+            "an operator, a device",
+            &operator,
+            "/api/v1/clients/tablet",
+            &device,
+            true,
+        ),
+        (
+            "an operator, an upstream",
+            &operator,
+            "/api/v1/upstreams/up",
+            &upstream,
+            true,
+        ),
+        (
+            "a group agent, a device",
+            &group_agent,
+            "/api/v1/clients/tablet",
+            &device,
+            false,
+        ),
+        (
+            "an agent without querylog:read, a device",
+            &no_log_agent,
+            "/api/v1/clients/tablet",
+            &device,
+            false,
+        ),
+        (
+            "an agent without querylog:read, an upstream",
+            &no_log_agent,
+            "/api/v1/upstreams/up",
+            &upstream,
+            false,
+        ),
+    ] {
+        let (s, _, v) = send(&app, put(bearer, uri, body)).await;
+        let has_diff = v.get("diff").is_some_and(|d| !d.is_null());
+        let detail = v["detail"].as_str().is_some_and(|d| d.contains("pinned"));
+        let hint = v["hint"]
+            .as_str()
+            .is_some_and(|h| h.contains("Held back since the pin"));
+        if s != StatusCode::CONFLICT || has_diff != with_diff || !detail || !hint {
+            wrong.push(format!("{who}: {s} {v}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
 // ---- Review round 2.
@@ -4278,25 +4588,149 @@ async fn api_002_a_change_whose_task_fails_answers_a_fixed_500() {
     );
 }
 
+/// A backend whose device writes are refused as a delete is when something else made through the
+/// API names the device, with a fuller hint that names another device.
+struct NamesItBackend {
+    inner: Fake,
+}
+
+impl Backend for NamesItBackend {
+    fake_reads!();
+    fn write_client(
+        &self,
+        w: crate::ClientWrite,
+    ) -> BoxFuture<Result<crate::model::ClientChange, Problem>> {
+        let _ = w;
+        Box::pin(async {
+            Err(Problem::new(
+                crate::problem::Code::InvalidConfig,
+                "rule[0].devices[0]: `tv` isn't a named device (`[[client]]`), an IP, or a CIDR",
+            )
+            .hint("Something else made through the API names this device (the reasons say what): change or remove that first.")
+            .fuller_hint("Something else made through the API names this device (the reasons say what): change or remove that first. The devices made through the API that the reasons name: `other-tv`."))
+        })
+    }
+}
+
+/// REQ: AGT-004, API-010 (ADR-191) — a caller that may not read every device, whose refused delete's
+/// `detail` doesn't give the reasons, isn't pointed at them by the hint either: it gets the hint
+/// that something else made through the API names the device, without "(the reasons say what)". A
+/// person gets the reasons and the fuller hint as they are.
+#[tokio::test]
+async fn agt_004_a_restricted_caller_is_not_pointed_at_reasons_it_does_not_get() {
+    let app = app_over(Arc::new(NamesItBackend {
+        inner: Fake::default(),
+    }));
+    let operator = bearer_for(&app, "olga", auth::Role::Operator, "write");
+    let agent = agent_token(&app, "clients-helper", &["config:write:clients"]).await;
+    let delete = |bearer: &str| {
+        Request::builder()
+            .method("DELETE")
+            .uri("/api/v1/clients/tv")
+            .header("authorization", format!("Bearer {bearer}"))
+            .header("x-wayline-reason", "a delete that something else needs")
+            .body(Body::empty())
+            .unwrap()
+    };
+    let mut wrong = Vec::new();
+    let (s, _, v) = send(&app, delete(&agent)).await;
+    if s != StatusCode::UNPROCESSABLE_ENTITY
+        || v["detail"]
+            != "this change conflicts with another device, which this answer doesn't name; the hint says what to do"
+        || v["hint"]
+            != "Something else made through the API names this device: change or remove that first."
+    {
+        wrong.push(format!("the agent: {s} {v}"));
+    }
+    let (s, _, v) = send(&app, delete(&operator)).await;
+    if s != StatusCode::UNPROCESSABLE_ENTITY
+        || !v["detail"].as_str().is_some_and(|d| d.contains("rule[0]"))
+        || !v["hint"].as_str().is_some_and(|h| h.contains("`other-tv`"))
+    {
+        wrong.push(format!("the operator: {s} {v}"));
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// REQ: AGT-003 (ADR-181, ADR-191) — the stored form of an Idempotency-Key is whose it is, then the
+/// key: a person's `{user_id}:{key}` from any session or token (trimmed; an empty key is left to
+/// `write`, which drops it while it is too short), an agent token's `token:{id}:{key}`, an MCP OAuth
+/// agent's under its OAuth identity, and an agent's empty key is no key.
+#[test]
+fn agt_003_an_idempotency_key_is_stored_per_caller() {
+    use crate::auth::{AgentGrant, Principal, Role, Via};
+    let person = |via| Principal {
+        user_id: 12,
+        username: "olga".into(),
+        role: Role::Operator,
+        via,
+        agent: None,
+        display: None,
+    };
+    let agent = |id: &str| Principal {
+        agent: Some(AgentGrant {
+            token_name: "helper".into(),
+            scopes: std::collections::BTreeSet::new(),
+            group: None,
+            rate_per_minute: None,
+            client: None,
+        }),
+        ..person(Via::Token { id: id.into() })
+    };
+    let key = crate::config_api::idempotency_key;
+    let session = Via::Session {
+        id_hash: vec![1, 2, 3],
+        csrf: "c".into(),
+    };
+    assert_eq!(key(&person(session), " k-1 ").as_deref(), Some("12:k-1"));
+    assert_eq!(key(&person(Via::Basic), "k-1").as_deref(), Some("12:k-1"));
+    assert_eq!(
+        key(
+            &person(Via::Token {
+                id: "AbCd_EfGh-IjKlMn".into()
+            }),
+            "k-1"
+        )
+        .as_deref(),
+        Some("12:k-1")
+    );
+    assert_eq!(key(&person(Via::Basic), "").as_deref(), Some("12:"));
+    assert_eq!(
+        key(&agent("AbCd_EfGh-IjKlMn"), " k-1 ").as_deref(),
+        Some("token:AbCd_EfGh-IjKlMn:k-1")
+    );
+    assert_eq!(
+        key(&agent("oauth:mcp-client:sub-7"), "k-1").as_deref(),
+        Some("token:oauth:mcp-client:sub-7:k-1")
+    );
+    assert_eq!(key(&agent("AbCd_EfGh-IjKlMn"), "  "), None);
+}
+
 // ---- Review round 3.
 
 /// REQ: AGT-007, AGT-003 (ADR-181) — review round 3 (F3): an MCP `apply_plan` that finds the node
 /// busy (every place for a change taken: 503) or the plan's first apply still running (409
 /// `change_in_progress`) doesn't spend the plan: it is `ready` again and the agent is told to
-/// apply it again. Once the node is free, the plan is applied.
+/// apply it again. Once the node is free, the plan is applied. Each call has 30 s to answer, so a
+/// held key that no longer holds the apply fails the test instead of leaving it waiting.
 #[tokio::test]
 async fn agt_007_a_busy_apply_leaves_the_plan_to_apply_again() {
+    let within = std::time::Duration::from_secs(30);
     let backend = Arc::new(GatedBackend::new(false));
     let app = app_over(Arc::clone(&backend) as Shared);
     let agent = agent_token(&app, "planner", &["config:write:records"]).await;
-    let made = mcp_call(
-        &app,
-        &agent,
-        "plan_set_local_name",
-        serde_json::json!({"name": "nas.home.arpa", "records": [{"type": "A", "value": "192.168.1.10"}],
-            "reason": "a test of a busy apply"}),
+    let made = tokio::time::timeout(
+        within,
+        mcp_call(
+            &app,
+            &agent,
+            "plan_set_local_name",
+            serde_json::json!({"name": "nas.home.arpa", "records": [{"type": "A", "value": "192.168.1.10"}],
+                "reason": "a test of a busy apply"}),
+        ),
     )
-    .await;
+    .await
+    .expect("the plan is made within 30 s");
     assert_eq!(made["result"]["isError"], false, "{made}");
     let id = made["result"]["structuredContent"]["planId"]
         .as_str()
@@ -4325,17 +4759,39 @@ async fn agt_007_a_busy_apply_leaves_the_plan_to_apply_again() {
     };
     // Every place taken.
     let all = app.auth.write_gate().take_every_place().unwrap();
-    busy(&apply().await, "503");
+    let v = tokio::time::timeout(within, apply())
+        .await
+        .expect("the busy apply answers within 30 s");
+    busy(&v, "503");
     drop(all);
-    // The plan's first apply still running (its Idempotency-Key is the plan's ID).
-    let root = app.auth.state().user_by_name("root").unwrap().unwrap();
-    let key = format!("{}:{id}", root.id);
+    // The plan's first apply still running: its Idempotency-Key is the plan's ID, stored as the
+    // write path stores the agent's keys (`config_api::idempotency_key`, from its principal).
+    let principal = app
+        .auth
+        .authenticate(
+            &auth::Presented {
+                session: None,
+                bearer: Some(&agent),
+                basic: None,
+                https: false,
+                remote: None,
+            },
+            auth_now(),
+        )
+        .unwrap()
+        .unwrap();
+    let key = crate::config_api::idempotency_key(&principal, &id).unwrap();
     app.auth.write_gate().hold_key(&key, true);
-    busy(&apply().await, "409");
+    let v = tokio::time::timeout(within, apply())
+        .await
+        .expect("the held apply answers within 30 s");
+    busy(&v, "409");
     app.auth.write_gate().hold_key(&key, false);
     // Free: applied.
     backend.gate.add_permits(1);
-    let v = apply().await;
+    let v = tokio::time::timeout(within, apply())
+        .await
+        .expect("the free apply answers within 30 s");
     assert_eq!(v["result"]["isError"], false, "{v}");
     assert_eq!(v["result"]["structuredContent"]["state"], "applied", "{v}");
 }

@@ -31,6 +31,17 @@
     car: m('car'),
     other: m('other'),
   };
+  /**
+   * REQ: FLT-006, API-010, OBS-005 (ADR-210) — why no MAC address is offered, by the identity's
+   * `recognition.macWithheld`. A value this build doesn't know shows nothing.
+   */
+  const WITHHELD: Record<string, Msg> = {
+    router_stale: m("Your router's list is more than 15 minutes old, so its MAC address for this device isn't offered until the next read."),
+    router_uncertain: m("Your router's list doesn't say for sure which device is at this address, so its MAC address isn't offered."),
+    unusable_mac: m('Your router lists this address without a MAC address that can recognize a device.'),
+    member_withheld: m("Another server's router list doesn't say for sure which device is at this address, or the servers' lists disagree."),
+    router_macs_off: m("Recognition by the routers' MAC addresses is off."),
+  };
 </script>
 
 <script lang="ts">
@@ -52,12 +63,15 @@
     name = null,
     onchanged,
     display,
+    chip = true,
   }: {
     ip: string;
     name?: string | null;
     onchanged?: (name: string) => void;
     /** What to show in place of the name (a pod's workload for its full pod name); the name is still the device's. */
     display?: string;
+    /** False: no chip and no menu, only the dialogs, opened with `nameDevice()` (the quick rule form's MAC hint). */
+    chip?: boolean;
   } = $props();
 
   let open = $state(false);
@@ -129,6 +143,11 @@
         ? t("Only this server sees this MAC address directly: other servers in your cluster, or one in Docker or Kubernetes, won't recognize the device by it.")
         : '',
   );
+  /** Why no MAC address is offered (ADR-210): the value comes from the server, read with `Object.hasOwn`. */
+  const withheld = $derived.by(() => {
+    const k = recognition?.macWithheld;
+    return !offerMac && k && Object.hasOwn(WITHHELD, k) ? tk(WITHHELD[k]) : '';
+  });
   /** Who the sentences below talk about. */
   const who = $derived(macChosen ? t('this device ({mac}, now at {ip})', { mac, ip }) : ip);
   /** An English article goes with the product's name: one message for each (REQ: API-012). */
@@ -249,6 +268,14 @@
     }
   }
 
+  /**
+   * REQ: FLT-005, FLT-006 (ADR-183, GitHub issue #95) — "Name this device…" for this address, as the menu opens it: for a
+   * place that links to the dialog without showing a chip (the quick rule form, whose own form must not hold this one's).
+   */
+  export function nameDevice() {
+    void edit('name');
+  }
+
   /** The form's fields from the device edited (the one that has the MAC, when the MAC is chosen), or what it started with. */
   function fill() {
     const t = target;
@@ -327,6 +354,7 @@
 
 <svelte:window onclick={outside} onkeydown={key} />
 
+{#if chip}
 <span class="chip" bind:this={root}>
   <button
     class="link chip-button"
@@ -353,6 +381,7 @@
     </span>
   {/if}
 </span>
+{/if}
 
 {#if editing === 'workload' && workload}
   <Drawer title={t('Put the workload in a group')} onclose={() => (editing = null)}>
@@ -489,10 +518,14 @@
             {/if}
             {#if macChosen && !matchFor().some((k) => !isMac(k) && !k.startsWith('id:'))}
               <p class="muted small" data-testid="mac-only-limits">
-                {t('With only a MAC address, this device isn\'t covered by its group\'s anomaly mutes, change previews and simulations, the Clients page\'s guess of what it is, or look-ups of its identity and rhythm by name.')}
+                <!-- REQ: FLT-006 (ADR-211) — the guess and the look-ups by name follow the MAC now; mutes and simulations don't. -->
+                {t('With only a MAC address, this device isn\'t covered by its group\'s anomaly mutes or by change previews and simulations.')}
               </p>
             {/if}
           </fieldset>
+        {:else if withheld}
+          <!-- REQ: FLT-006, API-010, OBS-005 (ADR-210) — a router lists the address, and its MAC isn't offered: why. -->
+          <p class="muted small" data-testid="mac-withheld">{withheld}</p>
         {/if}
         {#if newName.trim()}
           <ChangePreview

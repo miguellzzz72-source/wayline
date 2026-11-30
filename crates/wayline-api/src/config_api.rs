@@ -637,27 +637,137 @@ pub(crate) async fn backup_download(
     }
 }
 
+/// REQ: API-010, AGT-004 (ADR-191; GitHub issue #113) — the plain hint of a device refusal made
+/// while the stored entries already didn't apply before the change (`api_backend` puts it there).
+pub const STORED_ENTRIES_DONT_APPLY_HINT: &str = "The devices and settings made through the API don't apply now, before this change (the reasons say why): fix that first. A device made through the API that isn't in effect can be deleted (DELETE /api/v1/clients/{name}).";
+
+/// REQ: API-010, AGT-004 (ADR-191; GitHub issue #113) — how the warning starts that a delete of a
+/// stored device is accepted with while the stored entries still don't apply after it; the merge's
+/// reasons follow it after a colon (`api_backend` writes it).
+pub const STORED_ENTRIES_STILL_DONT_APPLY: &str =
+    "the devices and settings made through the API still don't apply";
+
+/// REQ: AGT-004, API-010 (ADR-191) — [`STORED_ENTRIES_DONT_APPLY_HINT`] as a caller that may not read
+/// every device gets it: without the pointer to the reasons, which it doesn't get.
+pub const STORED_ENTRIES_DONT_APPLY_HINT_WITHHELD: &str = "The devices and settings made through the API don't apply now, before this change: that has to be fixed first. A device made through the API that isn't in effect can be deleted (DELETE /api/v1/clients/{name}).";
+
+/// REQ: AGT-004, API-010 (ADR-191) — the `detail` of a device refusal made while the stored entries
+/// already didn't apply, for a caller that may not read every device, in place of reasons that can
+/// name devices it can't read. An operator making the change in the UI is shown them.
+pub const DONT_APPLY_DETAIL: &str = "the devices and settings made through the API don't apply now, before this change; an operator sees why when making the change in the UI";
+
+/// REQ: AGT-004, API-010 (ADR-191) — the `detail` of a device refusal whose fuller hint names another
+/// device (a match key or name it holds), for a caller that may not read every device. It is true
+/// whether or not that caller can list the other device.
+pub const CONFLICT_DETAIL: &str = "this change conflicts with another device, which this answer doesn't name; the hint says what to do";
+
+/// REQ: API-010, AGT-004 (ADR-191) — the plain hint of a device delete refused because something
+/// else made through the API names the device (`api_backend` puts it there).
+pub const SOMETHING_ELSE_NAMES_IT_HINT: &str = "Something else made through the API names this device (the reasons say what): change or remove that first.";
+
+/// REQ: AGT-004, API-010 (ADR-191) — [`SOMETHING_ELSE_NAMES_IT_HINT`] for a caller that may not read
+/// every device and whose `detail` is [`CONFLICT_DETAIL`]: without the pointer to the reasons.
+pub const SOMETHING_ELSE_NAMES_IT_HINT_WITHHELD: &str =
+    "Something else made through the API names this device: change or remove that first.";
+
+/// REQ: AGT-004, API-010 (ADR-191) — how the impact of a delete accepted while the stored entries
+/// still don't apply points at the warnings (`api_backend` writes it); dropped from the impact for a
+/// caller whose warning is cut back.
+pub const SEE_THE_WARNINGS: &str = " (the warnings say why)";
+
+/// REQ: CLU-004 (ADR-174) — the device in effect named `name`, as the device list shows it: a
+/// federated read (every node is asked), off the runtime's worker.
+async fn device_in_effect(
+    backend: &Arc<dyn Backend>,
+    name: &str,
+) -> Result<Option<crate::model::ClientInfo>, Problem> {
+    let (backend, name) = (Arc::clone(backend), name.to_owned());
+    blocking(move || Ok(backend.clients().into_iter().find(|c| c.name == name))).await
+}
+
+/// REQ: AGT-004, API-010 (ADR-064, ADR-191; GitHub issue #113) — what a caller that may not read
+/// every device (`simulate_api::may_read_every_device`, the rule of the fuller hints) is shown of
+/// a device delete's answer `c`. Its `before` is the stored row the delete removes, which isn't
+/// always the device in effect of that name: a device of the config files, or of the version a
+/// promoted primary builds on, can hide it, and no list shows such a row. The caller is shown the
+/// device that was in effect of that name before the write (`in_effect`, looked up then: after a
+/// saved delete it is gone) as the device list showed it, and any other row by its name and
+/// `source` only, with no match keys, no groups and no recent queries; a lookup that failed shows
+/// it by its name only. The warning a delete gets while the stored entries still don't apply is
+/// cut back to its first words, as its reasons can name devices the caller can't read, and the
+/// impact then no longer points at the warnings for why. The audit entry keeps the whole answer.
+fn shown_before(
+    mut c: serde_json::Value,
+    in_effect: &Result<Option<crate::model::ClientInfo>, Problem>,
+) -> serde_json::Value {
+    let mut cut = false;
+    if let Some(ws) = c["warnings"].as_array_mut() {
+        for w in ws.iter_mut() {
+            if w.as_str()
+                .is_some_and(|s| s.starts_with(&format!("{STORED_ENTRIES_STILL_DONT_APPLY}:")))
+            {
+                *w = serde_json::json!(STORED_ENTRIES_STILL_DONT_APPLY);
+                cut = true;
+            }
+        }
+    }
+    if cut
+        && let Some(impact) = c["impact"]
+            .as_str()
+            .map(|s| s.replace(SEE_THE_WARNINGS, ""))
+    {
+        c["impact"] = serde_json::json!(impact);
+    }
+    if c["before"].is_null() {
+        return c;
+    }
+    let (listed, row, source) = {
+        let before = &c["before"];
+        (
+            matches!(in_effect, Ok(Some(d))
+                if before["match"] == serde_json::json!(d.matches)
+                    && before["groups"] == serde_json::json!(d.groups)),
+            before["name"].as_str().unwrap_or_default().to_owned(),
+            before["source"].as_str().unwrap_or("api").to_owned(),
+        )
+    };
+    if !listed {
+        let only_its_name = crate::model::ClientInfo {
+            name: row,
+            matches: Vec::new(),
+            groups: Vec::new(),
+            source,
+            effective_groups: Vec::new(),
+            groups_from: String::new(),
+            kind: None,
+            identity: None,
+        };
+        c["before"] = serde_json::to_value(only_its_name).unwrap_or_default();
+        c["recentQueries"] = serde_json::json!(0);
+    }
+    c
+}
+
+/// The device in effect of a name before a write, as [`group_guard`] looked it up.
+struct Looked(Option<crate::model::ClientInfo>);
+
 /// REQ: AGT-004 — an agent restricted to a group changes only that group's devices, and
-/// only into that group (ADR-064).
+/// only into that group (ADR-064). Returns the device in effect of that name it looked up, for
+/// such an agent (`None` for any other caller: it looks up nothing).
 async fn group_guard(
     p: &crate::auth::Principal,
     backend: &Arc<dyn Backend>,
     name: &str,
     op: &Op,
-) -> Result<(), Problem> {
+) -> Result<Option<Looked>, Problem> {
     let Some(g) = p.agent.as_ref().and_then(|a| a.group.as_deref()) else {
-        return Ok(());
+        return Ok(None);
     };
     let refuse = |why: String| {
         Err(Problem::new(Code::Forbidden, why)
             .hint(format!("This token is restricted to group `{g}`.")))
     };
-    // REQ: CLU-004 (ADR-174) — the device list is a federated read (every node is asked): off the
-    // runtime's worker.
-    let existing = {
-        let (backend, name) = (Arc::clone(backend), name.to_owned());
-        blocking(move || Ok(backend.clients().into_iter().find(|c| c.name == name))).await?
-    };
+    let existing = device_in_effect(backend, name).await?;
     if let Some(c) = &existing
         && !c.groups.iter().any(|x| x == g)
     {
@@ -668,7 +778,7 @@ async fn group_guard(
             "devices you change must be in group `{g}` (set \"groups\": [\"{g}\"])"
         )),
         Op::Client(None) if existing.is_none() => refuse(format!("`{name}` isn't in group `{g}`")),
-        Op::Client(_) => Ok(()),
+        Op::Client(_) => Ok(Some(Looked(existing))),
         Op::Managed(..) => refuse(
             "restricted tokens can't change local names, forwarded domains, quick rules, upstreams, lists, or groups".into(),
         ),
@@ -932,18 +1042,8 @@ pub(crate) async fn check_list(
     // REQ: AGT-009 — the sample lines are the fetched content: operators see them in the UI;
     // an agent gets how many and why (the node would otherwise read any URL it can reach on
     // the agent's behalf). The shape `line N: <text> (<reason>)` is `checks::list`'s.
-    if p.agent.is_some() && !r.warnings.is_empty() {
-        let reasons: std::collections::BTreeSet<&str> = r
-            .warnings
-            .iter()
-            .filter_map(|w| w.rsplit_once(" ("))
-            .map(|(_, reason)| reason.trim_end_matches(')'))
-            .collect();
-        r.warnings = vec![format!(
-            "{} line(s) couldn't be used ({}); an operator can see them in the UI",
-            r.warnings.len(),
-            reasons.into_iter().collect::<Vec<_>>().join(", ")
-        )];
+    if p.agent.is_some() {
+        r.warnings = unusable_summary(&r.warnings, "an operator");
     }
     let actor = auth.actor(&p, remote(&auth, &ext, &headers), reason(&headers));
     auth.record(
@@ -957,6 +1057,147 @@ pub(crate) async fn check_list(
         r.error = Some("unreachable (an operator can see why in the UI)".into());
     }
     Ok(Json(r))
+}
+
+/// REQ: AGT-009, FLT-004 (ADR-180, ADR-206) — sample lines of a list (`line N: <text> (<reason>)`)
+/// as how many and why, without their text, for a caller who may not read the list's content;
+/// `who` is who can see them (`an operator`, `an administrator`). The summary carries no text of
+/// the lines: each reason is reduced to one of the parser's fixed phrases ([`reason_kind`]). A
+/// summary that the node which ran the check made already is kept; any other entry is dropped.
+pub fn unusable_summary(warnings: &[String], who: &str) -> Vec<String> {
+    let (lines, other): (Vec<&String>, Vec<&String>) =
+        warnings.iter().partition(|w| w.starts_with("line "));
+    let mut out = Vec::new();
+    if !lines.is_empty() {
+        let reasons: std::collections::BTreeSet<&str> =
+            lines.iter().map(|w| reason_kind(w)).collect();
+        out.push(format!(
+            "{} line(s) couldn't be used ({}); {who} can see them in the UI",
+            lines.len(),
+            reasons.into_iter().collect::<Vec<_>>().join(", ")
+        ));
+    }
+    out.extend(other.into_iter().filter(|w| is_summary(w)).cloned());
+    out
+}
+
+/// Whether `w` is a summary [`unusable_summary`] wrote (made of fixed phrases and counts only).
+fn is_summary(w: &str) -> bool {
+    let Some((count, rest)) = w.split_once(" line(s) couldn't be used (") else {
+        return false;
+    };
+    let Some((reasons, tail)) = rest.split_once("); ") else {
+        return false;
+    };
+    // What is left once every fixed phrase is taken out (the longest first) is the separators.
+    let mut kinds: Vec<&str> = REASON_KINDS.iter().map(|(_, kind)| *kind).collect();
+    kinds.push(UNUSABLE);
+    kinds.sort_by_key(|k| std::cmp::Reverse(k.len()));
+    let rest = kinds
+        .into_iter()
+        .fold(reasons.to_owned(), |s, kind| s.replace(kind, ""));
+    !count.is_empty()
+        && count.bytes().all(|b| b.is_ascii_digit())
+        && rest.chars().all(|c| c == ',' || c == ' ')
+        && [
+            "an operator can see them in the UI",
+            "an administrator can see them in the UI",
+        ]
+        .contains(&tail)
+}
+
+/// What a line the parser couldn't use is called when nothing more is known.
+const UNUSABLE: &str = "not a rule";
+
+/// The parser's reasons for a line it couldn't use, by a phrase they contain, and what each is
+/// called without the line's text. Several reasons quote the line (its name, a query type, an
+/// option, a modifier, a regex's error), so only these fixed phrases are ever shown for them.
+/// The first match counts: the reasons that start by naming what they are about, and then quote
+/// the line (which can hold any of the other phrases), come first.
+const REASON_KINDS: &[(&str, &str)] = &[
+    ("$denyallow `", "an invalid $denyallow value"),
+    ("$dnsrewrite `", "an unsupported $dnsrewrite"),
+    (
+        "Pi-hole regex option",
+        "an unsupported Pi-hole regex option",
+    ),
+    ("regex: ", "an invalid regex"),
+    ("invalid character in name", "invalid character in name"),
+    (
+        "label longer than 63 characters",
+        "label longer than 63 characters",
+    ),
+    (
+        "name longer than 253 characters",
+        "name longer than 253 characters",
+    ),
+    ("empty label", "empty label"),
+    ("empty name", "empty name"),
+    ("IP address, not a name", "IP address, not a name"),
+    ("IP address without a name", "IP address without a name"),
+    (
+        "response IP filtering",
+        "IP address rule (response IP filtering)",
+    ),
+    (
+        "DNS filtering sees names only",
+        "URL rule (DNS filtering sees names only)",
+    ),
+    ("URL path rule", "URL path rule"),
+    ("wildcard inside a name", "wildcard inside a name"),
+    (
+        "cosmetic or HTML filtering rule",
+        "cosmetic or HTML filtering rule",
+    ),
+    ("unexpected whitespace", "unexpected whitespace"),
+    ("rule without a name", "rule without a name"),
+    (
+        "$denyallow only applies to blocking rules",
+        "$denyallow only applies to blocking rules",
+    ),
+    (
+        "$denyallow values can't be negated",
+        "$denyallow values can't be negated",
+    ),
+    ("empty $client value", "empty $client value"),
+    ("unknown query type", "unknown query type"),
+    ("takes no value", "a modifier that takes no value has one"),
+    ("needs a value", "a modifier without its value"),
+    ("empty modifier", "empty modifier"),
+    ("modifier $", "an unsupported modifier"),
+    ("empty regex", "empty regex"),
+    (
+        "regex longer than 1024 characters",
+        "regex longer than 1024 characters",
+    ),
+];
+
+/// REQ: AGT-009, FLT-004 (ADR-180, ADR-206) — what a sample line (`line N: <text> (<reason>)`),
+/// or a reason alone, was refused for, as a fixed phrase that holds nothing of the line. The
+/// reason is read from the end of the sample (after its last ` (`, then the whole sample); one
+/// the table doesn't know is [`UNUSABLE`].
+pub fn reason_kind(sample: &str) -> &'static str {
+    let tail = sample
+        .rsplit_once(" (")
+        .map_or(sample, |(_, r)| r.trim_end_matches(')'));
+    [tail, sample]
+        .into_iter()
+        .find_map(|s| {
+            REASON_KINDS
+                .iter()
+                .find(|(needle, _)| s.contains(needle))
+                .map(|(_, kind)| *kind)
+        })
+        .unwrap_or(UNUSABLE)
+}
+
+/// REQ: AGT-009, FLT-004 (ADR-180, ADR-206) — a check's error without the text of the line it
+/// quotes: a refused body's `(first: <reason>)` keeps only the reason's fixed phrase.
+pub fn error_without_text(error: &str) -> String {
+    match error.split_once(" (first: ") {
+        Some((head, reason)) => format!("{head} (first: {})", reason_kind(reason)),
+        None => error.to_owned(),
+    }
 }
 
 /// Add or change a schedule (FLT-010, T9.7).
@@ -1006,7 +1247,8 @@ pub(crate) async fn put_schedule(
 ///
 /// The body has the same fields as `[[router]]` (the name comes from the path), e.g. a UniFi
 /// console: `{"type": "unifi", "url": "https://192.168.1.1", "api_key": "…",
-/// "tls_insecure_skip_verify": true}`. The UniFi API key, the OPNsense key and secret, or a
+/// "tls_insecure_skip_verify": true}`. `type = "fritzbox"` is refused (configuration file only).
+/// The UniFi API key, the OPNsense key and secret, or a
 /// UniFi or MikroTik password are sent as `api_key`, `api_secret`, and `password`: Wayline writes
 /// each to a new file only it can read under `<data_dir>/secrets/` on this node and stores that
 /// file's path. The value itself is never stored, logged, or returned; with an `Idempotency-Key`,
@@ -1028,7 +1270,7 @@ pub(crate) async fn put_schedule(
         (status = 200, body = ConfigChange, description = "Applied (or, with dryRun, what would change)."),
         (status = 403, body = Problem, description = "Not an administrator (agent tokens never are)."),
         (status = 412, body = Problem, description = "The configuration changed since the If-Match version: re-read it and retry."),
-        (status = 422, body = Problem, description = "A field is wrong (the URL, missing credentials, a key file named, a pasted key for an http:// address or, with an unchecked certificate, for a host name, the key not entered again for a new address, a node whose data_dir isn't a plain absolute path), or the configuration wouldn't be valid."),
+        (status = 422, body = Problem, description = "A field is wrong (the URL, missing credentials, `type` `fritzbox`, a key file named, a pasted key for an http:// address or, with an unchecked certificate, for a host name, the key not entered again for a new address, a node whose data_dir isn't a plain absolute path), or the configuration wouldn't be valid."),
         (status = 409, body = Problem, description = "The Idempotency-Key was used for another request, or its first request is still running (`change_in_progress`, with `Retry-After`: retry shortly for its answer)."),
         (status = 503, body = Problem, description = "Too many configuration changes are running at once (`Retry-After`: retry shortly)."),
     ))]
@@ -1701,16 +1943,19 @@ fn json_of<T: serde::Serialize>(v: &T) -> String {
 ///
 /// Names devices across every view: the query log, live tail, charts, and history (names
 /// are resolved when read, so earlier queries are relabelled too). To rename, send the new
-/// `name` in the body. Devices defined in the config files are read-only here (409). Needs
-/// the operator role (or a `write` token).
+/// `name` in the body. Devices defined in the config files are read-only here (409), and so,
+/// on a primary promoted from replica, are those of the cluster version it builds on. The
+/// change is checked against the configuration the node applies (ADR-040, ADR-191): those
+/// files or that version, every device and setting made through the API, and the change.
+/// Needs the operator role (or a `write` token).
 #[utoipa::path(put, path = "/api/v1/clients/{name}", tag = "config",
     params(("name" = String, Path, description = "The device's current name (or the name for a new one)."), DryRun),
     request_body = ClientInput,
     responses(
         (status = 200, body = ClientChange, description = "Applied (or, with dryRun, what would change)."),
-        (status = 409, body = Problem, description = "Defined in the config files, or an Idempotency-Key reused for another request; or the Idempotency-Key's first request is still running (`change_in_progress`, with `Retry-After`: retry shortly for its answer)."),
+        (status = 409, body = Problem, description = "Defined in the config files (or in the cluster version a promoted primary builds on), or an Idempotency-Key reused for another request; or the Idempotency-Key's first request is still running (`change_in_progress`, with `Retry-After`: retry shortly for its answer)."),
         (status = 412, body = Problem, description = "If-Match: the config changed since that version."),
-        (status = 422, body = Problem, description = "The resulting configuration is invalid (e.g. an unknown group)."),
+        (status = 422, body = Problem, description = "The resulting configuration is invalid (e.g. an unknown group, or a match key another device has: the hint names that device to whoever may read every device); nothing is stored."),
         (status = 503, body = Problem, description = "Too many configuration changes are running at once (`Retry-After`: retry shortly)."),
     ))]
 pub(crate) async fn put_client(
@@ -1742,15 +1987,20 @@ pub(crate) async fn put_client(
 /// Delete a device named through the API.
 ///
 /// Its queries, past and future, go back to showing the address, and it leaves its groups
-/// (the `default` group applies). Devices from the config files can't be deleted here (409).
-/// Needs the operator role (or a `write` token).
+/// (the `default` group applies). Devices from the config files can't be deleted here (409),
+/// nor, on a primary promoted from replica, those of the cluster version it builds on. A device
+/// stored through the API that isn't in effect (the files or that version have a device of its
+/// name, or the devices and settings made through the API don't apply) is removed too, even
+/// while they still don't apply after it (`warnings` then say why, ADR-191). Needs the operator
+/// role (or a `write` token).
 #[utoipa::path(delete, path = "/api/v1/clients/{name}", tag = "config",
     params(("name" = String, Path, description = "The device's name."), DryRun),
     responses(
-        (status = 200, body = ClientChange, description = "The result."),
+        (status = 200, body = ClientChange, description = "The result: removed (or, with dryRun, what would change)."),
         (status = 404, body = Problem, description = "No device by that name was created through the API."),
-        (status = 409, body = Problem, description = "Defined in the config files; or the Idempotency-Key's first request is still running (`change_in_progress`, with `Retry-After`: retry shortly for its answer)."),
+        (status = 409, body = Problem, description = "Defined in the config files (or in the cluster version a promoted primary builds on); or the Idempotency-Key's first request is still running (`change_in_progress`, with `Retry-After`: retry shortly for its answer)."),
         (status = 412, body = Problem, description = "The configuration changed since the If-Match version: re-read it and retry."),
+        (status = 422, body = Problem, description = "Without it the configuration would be invalid (e.g. a quick rule still names it); nothing is stored."),
         (status = 503, body = Problem, description = "Too many configuration changes are running at once (`Retry-After`: retry shortly)."),
     ))]
 pub(crate) async fn delete_client(
@@ -2050,7 +2300,7 @@ impl WriteGate {
             .ok()
     }
 
-    /// Tests: `key` (`<user ID>:<Idempotency-Key>`) as if its first request were running, or no
+    /// Tests: `key` (as `idempotency_key` stores it) as if its first request were running, or no
     /// longer.
     #[cfg(test)]
     pub(crate) fn hold_key(&self, key: &str, held: bool) {
@@ -2080,6 +2330,18 @@ impl Drop for KeyHeld {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(&self.key);
+    }
+}
+
+/// REQ: AGT-003 (ADR-181, ADR-191) — the stored form of an Idempotency-Key `raw` sent by `p`: whose
+/// it is, then the key. An agent's keys are its own (`plans::owner_key`: its token): its principal
+/// carries its owner's user, and an empty key is no key. A person's keys are `{user_id}:{key}`,
+/// shared by their sessions and API tokens. `write` drops what is too short to be a key.
+pub(crate) fn idempotency_key(p: &crate::auth::Principal, raw: &str) -> Option<String> {
+    let k = raw.trim();
+    match &p.agent {
+        Some(_) => (!k.is_empty()).then(|| format!("{}:{k}", crate::plans::owner_key(p))),
+        None => Some(format!("{}:{k}", p.user_id)),
     }
 }
 
@@ -2155,19 +2417,33 @@ async fn write(
     }
     // `simulate=auto` from a token that can't read the log: no simulation, not an error.
     let simulate = simulate.filter(|_| crate::simulate_api::agent_may_simulate(&p, None).is_ok());
-    if let Err(e) = group_guard(&p, &backend, &name, &op).await {
-        return e.into_response();
-    }
+    let looked = match group_guard(&p, &backend, &name, &op).await {
+        Ok(l) => l,
+        Err(e) => return e.into_response(),
+    };
+    // REQ: AGT-004, API-010 (ADR-064, ADR-191) — a caller that may not read every device is shown
+    // of a device write's answer only what it can read anyway. For a delete's `before` that is the
+    // device in effect of that name before the write (`shown_before`), looked up now: the lookup
+    // `group_guard` made, or the same one. A lookup that fails shows the row by its name only.
+    let restricted = matches!(op, Op::Client(_)) && !crate::simulate_api::may_read_every_device(&p);
+    let in_effect = if restricted && matches!(op, Op::Client(None)) {
+        Some(match looked {
+            Some(Looked(existing)) => Ok(existing),
+            None => device_in_effect(&backend, &name).await,
+        })
+    } else {
+        None
+    };
     let expect = match expected_version(&headers) {
         Ok(v) => v,
         Err(e) => return e.into_response(),
     };
     // REQ: AGT-003 — a retried request gets the first response; another request with the
-    // same key is refused.
+    // same key is refused (`idempotency_key`).
     let key = headers
         .get(IDEMPOTENCY_KEY)
         .and_then(|v| v.to_str().ok())
-        .map(|k| format!("{}:{}", p.user_id, k.trim()))
+        .and_then(|k| idempotency_key(&p, k))
         .filter(|k| !dry_run && k.len() > 2);
     let now = backend.now_unix_seconds();
     let held = match &key {
@@ -2235,8 +2511,29 @@ async fn write(
                     .await
                     .map(|c| serde_json::to_value(c).unwrap_or_default()),
             };
-            let result = result.map_err(|e| {
+            let result = result.map_err(|mut e| {
+                // REQ: AGT-004, API-010 (ADR-191) — a device refusal whose reasons can name devices
+                // that caller can't read gives it a `detail` without them, saying what is true:
+                // made while the stored entries already didn't apply (that state, and a hint without
+                // the pointer to the reasons), or with a fuller hint (a conflict with another
+                // device; the plain hint, which `sanitize_problem` keeps, says what to do).
+                if restricted && e.hint.as_deref() == Some(STORED_ENTRIES_DONT_APPLY_HINT) {
+                    DONT_APPLY_DETAIL.clone_into(&mut e.detail);
+                    e.hint = Some(STORED_ENTRIES_DONT_APPLY_HINT_WITHHELD.to_owned());
+                } else if restricted && e.fuller_hint.is_some() {
+                    CONFLICT_DETAIL.clone_into(&mut e.detail);
+                    // A hint that points at the reasons, which this caller now doesn't get.
+                    if e.hint.as_deref() == Some(SOMETHING_ELSE_NAMES_IT_HINT) {
+                        e.hint = Some(SOMETHING_ELSE_NAMES_IT_HINT_WITHHELD.to_owned());
+                    }
+                }
                 let mut e = crate::simulate_api::sanitize_problem(&p, e);
+                // REQ: CLU-013, AGT-004 (ADR-191) — the diff a `409 cluster_pinned` carries is the
+                // shared configuration the pin holds back, every device in it: only for a caller that
+                // may read every device. The detail and the hint's sentences stay.
+                if !crate::simulate_api::may_read_every_device(&p) {
+                    e.diff = None;
+                }
                 // REQ: API-002, T8.2 (ADR-181) — security F3: the diff of a `409 cluster_pinned`
                 // shows a router's key files and username to an administrator only.
                 if !admin
@@ -2249,19 +2546,24 @@ async fn write(
                 }
                 e
             });
+            // REQ: AGT-004, API-010 (ADR-064, ADR-191) — the audit entry records the whole answer;
+            // a caller that may not read every device is shown of a device delete's answer only
+            // what it can read anyway (`shown_before`, with the device in effect looked up above).
+            let audited = result.as_ref().ok().map(|c| {
+                serde_json::json!({ "before": c["before"], "after": c["after"], "configVersion": c["configVersion"] })
+            });
+            let result = match (result, &in_effect) {
+                (Ok(c), Some(in_effect)) => Ok(shown_before(c, in_effect)),
+                (other, _) => other,
+            };
             let (status, text) = match &result {
                 Ok(c) => (StatusCode::OK, c.to_string()),
                 Err(e) => (e.code_status(), json_of(e)),
             };
-            if let Ok(c) = &result
+            if let (Ok(c), Some(detail)) = (&result, &audited)
                 && c["applied"].as_bool() == Some(true)
             {
-                auth.record(
-                    &actor,
-                    &action,
-                    &name,
-                    &serde_json::json!({ "before": c["before"], "after": c["after"], "configVersion": c["configVersion"] }),
-                );
+                auth.record(&actor, &action, &name, detail);
             }
             if let Some(k) = &key
                 && status.is_success()
@@ -2327,6 +2629,68 @@ fn replay(r: &Replay) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// REQ: AGT-009, FLT-004 (ADR-180, ADR-206) — the summary of the lines a check couldn't use,
+    /// and a check's error, carry no text of the lines: every reason, those that quote the line
+    /// too, is reduced to a fixed phrase; a summary made already is kept, anything else dropped.
+    #[test]
+    fn agt_009_summaries_and_errors_carry_no_text_of_the_lines() {
+        let samples = [
+            "line 1: 0.0.0.0 secret_a!.example (`secret_a!.example`: invalid character in name)",
+            "line 2: /secret_b[/ (regex: unclosed character class)",
+            "line 3: ||c.example^$secret_c (modifier $secret_c is not supported)",
+            "line 4: d.example;querytype=SECRET_D (unknown query type `SECRET_D`)",
+            "line 5: ||e.example^$dnsrewrite=secret_e ($dnsrewrite `secret_e`: only addresses, CNAMEs, and rcodes are supported)",
+            "line 6: secret_f (something the parser doesn't say (secret_f))",
+            "line 7: ##.secret_g (cosmetic or HTML filtering rule)",
+        ]
+        .map(String::from);
+        let out = unusable_summary(&samples, "an operator");
+        let text = out.join(" ");
+        for secret in [
+            "secret_a", "secret_b", "secret_c", "SECRET_D", "secret_e", "secret_f", "secret_g",
+        ] {
+            assert!(!text.contains(secret), "{secret}: {text}");
+        }
+        assert_eq!(
+            text,
+            "7 line(s) couldn't be used (an invalid regex, an unsupported $dnsrewrite, an \
+             unsupported modifier, cosmetic or HTML filtering rule, invalid character in name, not \
+             a rule, unknown query type); an operator can see them in the UI"
+        );
+        assert_eq!(unusable_summary(&out, "an administrator"), out, "kept");
+        let other = ["9 line(s) couldn't be used (secret_h); an operator can see them in the UI"];
+        assert!(
+            unusable_summary(&other.map(String::from), "an operator").is_empty(),
+            "anything else is dropped"
+        );
+        assert_eq!(
+            error_without_text(
+                "not a usable list: 0 rules, 3 invalid lines (first: `secret_i!.example`: invalid character in name)"
+            ),
+            "not a usable list: 0 rules, 3 invalid lines (first: invalid character in name)"
+        );
+        assert_eq!(error_without_text("empty response"), "empty response");
+        // A reason that names what it is about and then quotes the line gets its own phrase,
+        // whatever the quoted part holds.
+        for (reason, kind) in [
+            (
+                "$denyallow `a!b`: invalid character in name",
+                "an invalid $denyallow value",
+            ),
+            (
+                "$dnsrewrite `unknown query type`: only addresses, CNAMEs, and rcodes are supported",
+                "an unsupported $dnsrewrite",
+            ),
+            (
+                "Pi-hole regex option `;empty name` is not supported",
+                "an unsupported Pi-hole regex option",
+            ),
+            ("regex: empty label in a class", "an invalid regex"),
+        ] {
+            assert_eq!(reason_kind(reason), kind, "{reason}");
+        }
+    }
 
     #[test]
     fn agt_001_if_match_forms() {

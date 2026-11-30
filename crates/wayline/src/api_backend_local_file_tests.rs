@@ -197,10 +197,9 @@ async fn flt_004_a_local_list_error_is_generic_below_admin() {
         matches!(&outcome, Outcome::Failed(e) if e.contains(&mark)),
         "the parser's reason quotes the line: {outcome:?}"
     );
-    n.src.lists.store(Some(Arc::new(crate::lists::ListsShared {
-        fetcher,
-        compiled: std::sync::Mutex::new(None),
-    })));
+    n.src
+        .lists
+        .store(Some(Arc::new(crate::lists::ListsShared::detached(fetcher))));
     for (who, creds) in [
         ("viewer", &n.viewer),
         ("operator", &n.operator),
@@ -926,10 +925,9 @@ async fn flt_004_a_list_file_named_like_a_url_is_still_a_local_file() {
             Outcome::Failed(_)
         ));
     }
-    n.src.lists.store(Some(Arc::new(crate::lists::ListsShared {
-        fetcher,
-        compiled: std::sync::Mutex::new(None),
-    })));
+    n.src
+        .lists
+        .store(Some(Arc::new(crate::lists::ListsShared::detached(fetcher))));
     let (_, v) = n.send("GET", "/api/v1/lists", &n.viewer, None).await;
     for name in ["plain", "urlish"] {
         let e = error_of(&v, name).unwrap_or_default();

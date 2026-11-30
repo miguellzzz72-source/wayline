@@ -23,7 +23,7 @@ use parking_lot::Mutex;
 use wayline_proto::{NameBuf, Query};
 
 pub use entry::{Client, Uncacheable};
-pub use singleflight::{Flight, FlightGuard, Singleflight};
+pub use singleflight::{Flight, FlightGuard, Outcome, Singleflight, Waiter};
 
 /// One cached answer, as [`Cache::inspect`] reports it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -457,16 +457,34 @@ impl Cache {
         resp: &[u8],
         now: Instant,
     ) -> Result<(), Uncacheable> {
+        self.insert_if(key, q, resp, now, || true).map(|_| ())
+    }
+
+    /// REQ: DNS-011, DNS-009 — [`Self::insert`], if `still` holds when the entry's shard is
+    /// locked: it is checked under that lock, so a flush that the caller orders after the change
+    /// `still` looks for (as [`Self::flush_all`] and [`Self::flush_subtrees`] take each shard lock)
+    /// either sees the entry or makes `still` false. Whether the entry went in.
+    pub fn insert_if(
+        &self,
+        key: &CacheKey,
+        q: &Query<'_>,
+        resp: &[u8],
+        now: Instant,
+        still: impl FnOnce() -> bool,
+    ) -> Result<bool, Uncacheable> {
         let prepared = entry::prepare(q, resp, Some(&self.policy), now);
         let mut guard = self.shard(key).lock();
         let shard = &mut *guard;
         match prepared {
             Ok(e) => {
+                if !still() {
+                    return Ok(false);
+                }
                 let w = e.weight();
                 shard.fifo.insert_at(*key, e, w, entry::tenths(now));
                 shard.stats.inserts += 1;
                 shard.peak = shard.peak.max(shard.fifo.weight());
-                Ok(())
+                Ok(true)
             }
             Err(why) => {
                 shard.stats.uncacheable += 1;
@@ -596,6 +614,25 @@ impl Cache {
                 } else {
                     e.name() == name.as_wire()
                 };
+                removed += usize::from(hit);
+                !hit
+            });
+        }
+        removed
+    }
+
+    /// REQ: DNS-011, DNS-009 — removes every entry at or below any of `names`, in one pass over
+    /// the cache (one shard lock at a time). Returns the count.
+    pub fn flush_subtrees(&self, names: &[NameBuf]) -> usize {
+        if names.is_empty() {
+            return 0;
+        }
+        let mut removed = 0;
+        for s in &self.shards {
+            s.0.lock().fifo.retain(|_, e| {
+                let mut n = NameBuf::default();
+                let hit = wayline_proto::read_name_uncompressed(e.name(), 0, &mut n)
+                    .is_ok_and(|_| names.iter().any(|a| n.is_subdomain_of(a)));
                 removed += usize::from(hit);
                 !hit
             });

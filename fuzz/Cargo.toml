@@ -22,6 +22,13 @@ regex-syntax = "0.8"
 wayline-store = { path = "../crates/wayline-store" }
 wayline-telemetry = { path = "../crates/wayline-telemetry" }
 wayline-support = { path = "../crates/wayline-support" }
+# ADR-194: the `X-Forwarded-For` walk (already in the lockfile through wayline-filter).
+wayline-net = { path = "../crates/wayline-net" }
+# The cluster frame decoder (`cluster_frames`).
+wayline-cluster = { path = "../crates/wayline-cluster" }
+# A current-thread runtime for the PROXY v2 reader (`proxy_header`); already in the lockfile
+# through wayline-net.
+tokio = { version = "1.54.1", features = ["rt"] }
 
 [[bin]]
 name = "parse_query"
@@ -75,6 +82,34 @@ bench = false
 [[bin]]
 name = "anomaly_observe"
 path = "fuzz_targets/anomaly_observe.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "forwarded_for"
+path = "fuzz_targets/forwarded_for.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "cluster_frames"
+path = "fuzz_targets/cluster_frames.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "cache_dump"
+path = "fuzz_targets/cache_dump.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "proxy_header"
+path = "fuzz_targets/proxy_header.rs"
 test = false
 doc = false
 bench = false

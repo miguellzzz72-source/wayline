@@ -1,5 +1,7 @@
 //! OPS-005 acceptance tests: unknown keys error with path; env overrides apply.
 
+use std::fmt::Write as _;
+
 use wayline_config::{ByteSize, Config, ConfigError, Loader, Role, Strategy, TelemetryMode};
 
 const EXAMPLE: &str = include_str!("../../../docs/examples/wayline.toml");
@@ -1195,7 +1197,7 @@ fn t8_2_routers_are_validated() {
 }
 
 /// REQ: T8.2 (ADR-185) — a MikroTik router needs a username and a password file; over plain
-/// http it loads, with a warning that the password travels unencrypted.
+/// http it loads, with the warning every plain-http router gets (FLT-006, ADR-207).
 #[test]
 fn t8_2_mikrotik_router_is_validated() {
     const MT: &str =
@@ -1223,7 +1225,7 @@ fn t8_2_mikrotik_router_is_validated() {
     ))
     .unwrap();
     assert!(
-        plain.warnings.iter().any(|w| w.contains("www-ssl")),
+        plain.warnings.iter().any(|w| w.contains("plain http://")),
         "{:?}",
         plain.warnings
     );
@@ -1364,6 +1366,142 @@ stub_servers = ["10.0.0.53"]
     ] {
         assert!(p.contains(&want), "{want} missing from {p:?}");
     }
+}
+
+/// The listeners of the `loop_tag` tests: an IPv4 and an IPv6 address of this node.
+const LOOP_TAG_LISTENERS: &str = "[[listen]]
+proto = \"udp\"
+addr = \"192.168.1.5:53\"
+[[listen]]
+proto = \"tcp\"
+addr = \"[fd00::5]:5300\"
+";
+
+/// REQ: UPS-009 (ADR-192) — `loop_tag = false` is refused toward this node, as far as the
+/// configuration can tell: a loopback or unspecified address (IPv4, IPv6, or IPv4-mapped), the
+/// name `localhost`, or an address a `[[listen]]` entry uses (on any port), in the URL or among
+/// the `bootstrap` servers. Accepted: a public address, a LAN address no listener uses, a host
+/// name with public bootstrap servers, and loopback with the switch left on.
+#[test]
+fn ups_009_loop_tag_off_is_refused_toward_this_node() {
+    let refused = [
+        ("udp://127.0.0.1", ""),
+        ("udp://127.0.0.53:5353", ""),
+        ("tcp://[::1]:53", ""),
+        ("udp://0.0.0.0", ""),
+        ("udp://[::]:53", ""),
+        ("udp://[::ffff:127.0.0.1]", ""),
+        ("udp://localhost:5300", ""),
+        ("https://LocalHost./dns-query", ""),
+        ("tls://resolver.localhost", ""),
+        ("udp://192.168.1.5:5353", ""),
+        ("tcp://[fd00::5]", ""),
+        ("tls://dns.example", "bootstrap = [\"127.0.0.1\"]\n"),
+        (
+            "tls://dns.example",
+            "bootstrap = [\"9.9.9.9\", \"192.168.1.5\"]\n",
+        ),
+        ("https://dns.example/dns-query", "bootstrap = [\"::\"]\n"),
+    ];
+    let mut upstreams = String::new();
+    for (i, (url, extra)) in refused.iter().enumerate() {
+        write!(
+            upstreams,
+            "[[upstream]]\nname = \"u{i}\"\nurl = \"{url}\"\nloop_tag = false\n{extra}"
+        )
+        .unwrap();
+    }
+    let errs = load_str(&format!("{LOOP_TAG_LISTENERS}{upstreams}"))
+        .err()
+        .unwrap_or_default();
+    for (i, (url, extra)) in refused.iter().enumerate() {
+        let want = format!("upstream[{i}].loop_tag");
+        let e = errs.iter().find(|e| e.path == want);
+        assert!(
+            e.is_some_and(|e| e.message.contains("this node")),
+            "{url} {extra}: {want} not refused; errors: {errs:?}"
+        );
+    }
+    assert_eq!(errs.len(), refused.len(), "nothing else: {errs:?}");
+
+    let accepted = load_str(&format!(
+        "{LOOP_TAG_LISTENERS}[[upstream]]
+name = \"public\"
+url = \"udp://198.51.100.53\"
+loop_tag = false
+[[upstream]]
+name = \"lan\"
+url = \"udp://192.168.1.9\"
+loop_tag = false
+[[upstream]]
+name = \"named\"
+url = \"tls://dns.example\"
+bootstrap = [\"9.9.9.9\"]
+loop_tag = false
+[[upstream]]
+name = \"system-bootstrap\"
+url = \"https://dns.example/dns-query\"
+loop_tag = false
+[[upstream]]
+name = \"loopback-tagged\"
+url = \"udp://127.0.0.1:5335\"
+"
+    ));
+    assert!(accepted.is_ok(), "{:?}", accepted.err());
+}
+
+/// REQ: UPS-009 (ADR-192) — `loop_tag = false` only where it changes what is sent: refused on a
+/// `recursive://` upstream, stub zones included, which asks authoritative servers without the
+/// option either way; accepted on the kinds that send the query's bytes on (DNS stamps and
+/// plugins).
+#[test]
+fn ups_009_loop_tag_off_is_refused_where_it_does_nothing() {
+    let errs = load_str(
+        r#"
+[[upstream]]
+name = "root"
+url = "recursive://"
+loop_tag = false
+[[upstream]]
+name = "stub"
+url = "recursive://"
+loop_tag = false
+[upstream.recursive]
+stub_zone = "corp.example"
+stub_servers = ["10.0.0.53"]
+"#,
+    )
+    .err()
+    .unwrap_or_default();
+    for want in ["upstream[0].loop_tag", "upstream[1].loop_tag"] {
+        assert!(
+            errs.iter()
+                .any(|e| e.path == want && e.message.contains("recursive://")),
+            "{want} not refused; errors: {errs:?}"
+        );
+    }
+    assert_eq!(errs.len(), 2, "nothing else: {errs:?}");
+
+    let accepted = load_str(
+        r#"
+[[upstream]]
+name = "stamp"
+url = "sdns://AQMAAAAAAAAAETk0LjE0MC4xNC4xNDo1NDQzINErR_JS3PLCu_iZEIbq95zkSV2LFsigxDIuUso_OQhzIjIuZG5zY3J5cHQuZGVmYXVsdC5uczEuYWRndWFyZC5jb20"
+loop_tag = false
+[[upstream]]
+name = "socket"
+url = "unix:///run/magicdns.sock"
+loop_tag = false
+[[upstream]]
+name = "program"
+url = "exec:///usr/local/bin/consul-dns-plugin"
+loop_tag = false
+[[upstream]]
+name = "root"
+url = "recursive://"
+"#,
+    );
+    assert!(accepted.is_ok(), "{:?}", accepted.err());
 }
 
 /// REQ: OBS-038 (ADR-161) — anomaly mutes: a device or group and a kind each, names that exist
@@ -1644,4 +1782,581 @@ fn dns_019_resolver_arpa_default_on_and_not_written() {
     let errs = load_str("[special]\nresolver_arpas = false\n").unwrap_err();
     assert_eq!(errs.len(), 1, "{errs:?}");
     assert!(load_str("[special]\nresolver_arpa = \"no\"\n").is_err());
+}
+
+/// REQ: DNS-019, UPS-007 (ADR-199, GitHub issue #114) — `config check` warns about a client group
+/// whose own `upstreams` are all at private addresses (a router or an internal resolver, which
+/// may know the network's reverse names): its devices' reverse lookups of private addresses are
+/// answered here, not sent there, unless a `[[route]]` says so. The warning names the route that
+/// sends them there as before, and that route, or any route that forwards some of the group's
+/// private reverse lookups, quiets it. Public, named or mixed upstreams, a group without its own,
+/// and `private_ptr_nxdomain = false` get no warning.
+#[test]
+fn dns_019_config_check_hints_at_a_groups_private_upstreams() {
+    const BASE: &str = "[[upstream]]\nname = \"router\"\nurl = \"udp://192.168.1.1\"\n\
+        [[upstream]]\nname = \"corp\"\nurl = \"udp://[fd00::53]:53\"\n\
+        [[upstream]]\nname = \"public\"\nurl = \"udp://9.9.9.9\"\n\
+        [[upstream]]\nname = \"named\"\nurl = \"https://dns.example/dns-query\"\n\
+        [[upstream_group]]\nname = \"default\"\nmembers = [\"public\"]\n\
+        [[upstream_group]]\nname = \"office\"\nmembers = [\"router\", \"corp\"]\n\
+        [[upstream_group]]\nname = \"mixed\"\nmembers = [\"router\", \"public\"]\n\
+        [[upstream_group]]\nname = \"elsewhere\"\nmembers = [\"named\"]\n";
+    let hints = |extra: &str| -> Vec<String> {
+        load_str(&format!("{BASE}{extra}"))
+            .unwrap()
+            .warnings
+            .into_iter()
+            .filter(|w| w.contains("reverse lookups"))
+            .collect()
+    };
+    let office = "[[group]]\nname = \"Office\"\nupstreams = \"office\"\n";
+    let warned = hints(office);
+    assert_eq!(warned.len(), 1, "{warned:?}");
+    let w = &warned[0];
+    assert!(w.starts_with("group[0].upstreams:"), "{w}");
+    for part in [
+        "`office`",
+        "private address",
+        "answered here",
+        "[[route]]",
+        "match_group = [\"Office\"]",
+        "match_qtype = [\"PTR\"]",
+        "upstream_group = \"office\"",
+    ] {
+        assert!(w.contains(part), "{part}: {w}");
+    }
+    // The route it names, and other routes that forward some of the group's private reverse
+    // lookups, quiet it.
+    for route in [
+        "[[route]]\nmatch_group = [\"Office\"]\nmatch_qtype = [\"PTR\"]\nupstream_group = \"office\"\n",
+        "[[route]]\nmatch_suffix = [\"168.192.in-addr.arpa\"]\nmatch_group = [\"Office\"]\nupstream_group = \"office\"\n",
+        "[[route]]\nmatch_suffix = [\"1.168.192.IN-ADDR.ARPA.\"]\nupstream_group = \"office\"\n",
+        "[[route]]\nmatch_suffix = [\"ip6.arpa\"]\nupstream_group = \"office\"\n",
+        "[[route]]\nmatch_suffix = [\"arpa\"]\nupstream_group = \"office\"\n",
+        "[[route]]\nmatch_suffix = [\".\"]\nupstream_group = \"default\"\n",
+        "[[route]]\nmatch_qtype = [\"ptr\"]\nupstream_group = \"default\"\n",
+        "[[route]]\nmatch_group = [\"Office\"]\nupstream_group = \"office\"\n",
+    ] {
+        assert_eq!(
+            hints(&format!("{office}{route}")),
+            Vec::<String>::new(),
+            "{route}"
+        );
+    }
+    // Routes that forward none of them leave it.
+    for route in [
+        "[[route]]\nmatch_suffix = [\"home.arpa\"]\nupstream_group = \"office\"\n",
+        "[[route]]\nmatch_group = [\"Other\"]\nmatch_qtype = [\"PTR\"]\nupstream_group = \"office\"\n",
+        "[[route]]\nmatch_group = [\"Office\"]\nmatch_qtype = [\"TXT\"]\nupstream_group = \"office\"\n",
+    ] {
+        assert_eq!(hints(&format!("{office}{route}")).len(), 1, "{route}");
+    }
+    // No warning.
+    for quiet in [
+        "[[group]]\nname = \"Kids\"\nupstreams = \"mixed\"\n".to_owned(),
+        "[[group]]\nname = \"Kids\"\nupstreams = \"elsewhere\"\n".to_owned(),
+        "[[group]]\nname = \"Kids\"\nupstreams = \"default\"\n".to_owned(),
+        "[[group]]\nname = \"Kids\"\n".to_owned(),
+        format!("{office}[special]\nprivate_ptr_nxdomain = false\n"),
+    ] {
+        assert_eq!(hints(&quiet), Vec::<String>::new(), "{quiet}");
+    }
+}
+
+/// REQ: DNS-019, UPS-007, DNS-011 (ADR-199) — the hint also names the web UI's way (Send a domain
+/// to another server with the reverse zone, which forwards it for every device). With `[dnssec]
+/// mode = "validate"` it adds that a route for the reverse zone with `dnssec_nta = true` (or a
+/// negative trust anchor) is the one to use, since a route without `match_suffix` can't carry a
+/// trust anchor and the answers of the group's own resolver would be validated; in the other modes
+/// it doesn't.
+#[test]
+fn dns_019_config_check_hint_names_the_trust_anchor_in_validate_mode() {
+    const BASE: &str = "[[upstream]]\nname = \"router\"\nurl = \"udp://192.168.1.1\"\n\
+        [[upstream]]\nname = \"public\"\nurl = \"udp://9.9.9.9\"\n\
+        [[upstream_group]]\nname = \"default\"\nmembers = [\"public\"]\n\
+        [[upstream_group]]\nname = \"office\"\nmembers = [\"router\"]\n\
+        [[group]]\nname = \"Office\"\nupstreams = \"office\"\n";
+    for (extra, validate) in [
+        ("", false),
+        ("[dnssec]\nmode = \"permissive\"\n", false),
+        ("[dnssec]\nmode = \"validate\"\n", true),
+    ] {
+        let warned: Vec<String> = load_str(&format!("{BASE}{extra}"))
+            .unwrap()
+            .warnings
+            .into_iter()
+            .filter(|w| w.contains("reverse lookups"))
+            .collect();
+        assert_eq!(warned.len(), 1, "{extra:?}: {warned:?}");
+        let w = &warned[0];
+        for part in [
+            "match_qtype = [\"PTR\"]",
+            "Send a domain to another server",
+            "168.192.in-addr.arpa",
+            "every device",
+        ] {
+            assert!(w.contains(part), "{part} ({extra:?}): {w}");
+        }
+        for part in [
+            "mode = \"validate\"",
+            "match_suffix",
+            "dnssec_nta = true",
+            "negative_trust_anchors",
+            "trust anchor",
+        ] {
+            assert_eq!(w.contains(part), validate, "{part} ({extra:?}): {w}");
+        }
+    }
+}
+
+/// REQ: DNS-019, UPS-007 (ADR-199) — the hint's sample route writes the group and its upstream
+/// group as TOML strings that read back as those names, whatever they hold (a quote, a backslash,
+/// a combining mark).
+#[test]
+fn dns_019_config_check_hint_quotes_names_as_toml() {
+    // A combining acute accent, written as an escape so the source stays in one Unicode form.
+    let mark = '\u{301}';
+    let config = format!(
+        r#"[[upstream]]
+name = "router"
+url = "udp://10.0.0.1"
+[[upstream]]
+name = "public"
+url = "udp://9.9.9.9"
+[[upstream_group]]
+name = "default"
+members = ["public"]
+[[upstream_group]]
+name = "of\"fice\\"
+members = ["router"]
+[[group]]
+name = "Bob's \"den\" \\ cafe{mark}"
+upstreams = "of\"fice\\"
+"#
+    );
+    let warnings = load_str(&config).unwrap().warnings;
+    let w = warnings
+        .iter()
+        .find(|w| w.contains("reverse lookups"))
+        .unwrap_or_else(|| panic!("no hint: {warnings:?}"));
+    let between = |from: &str, to: &str| -> String {
+        let start = w.find(from).unwrap_or_else(|| panic!("{from}: {w}")) + from.len();
+        let len = w[start..].find(to).unwrap_or_else(|| panic!("{to}: {w}"));
+        w[start..start + len].to_owned()
+    };
+    let read = |value: &str| -> String {
+        let t: toml::Table =
+            toml::from_str(&format!("v = {value}")).unwrap_or_else(|e| panic!("{value}: {e}"));
+        t["v"].as_str().unwrap().to_owned()
+    };
+    assert_eq!(
+        read(&between("match_group = [", "], match_qtype")),
+        "Bob's \"den\" \\ cafe\u{301}"
+    );
+    assert_eq!(
+        read(&between("upstream_group = ", ", or, in the web UI")),
+        "of\"fice\\"
+    );
+}
+
+#[test]
+fn t8_2_fritzbox_requires_distinct_ipv4_client_networks() {
+    let source = |name: &str, subnets: &str| {
+        format!(
+            "[[router]]\nname = \"{name}\"\ntype = \"fritzbox\"\nurl = \"http://{name}:49000\"\nclient_subnets = {subnets}\n"
+        )
+    };
+    let first = source("site-a", r#"["192.168.40.0/24"]"#);
+    let valid = first.clone() + &source("site-b", r#"["192.168.50.0/24"]"#);
+    let loaded = load_str(&valid).unwrap();
+    assert_eq!(loaded.config.router.len(), 2);
+    assert!(
+        loaded
+            .warnings
+            .iter()
+            .any(|w| w.starts_with("router[1].url: plain http://")),
+        "{:?}",
+        loaded.warnings
+    );
+    for subnets in ["[]", r#"["192.168.40.128/25"]"#, r#"["fd00::/64"]"#] {
+        let config = first.clone() + &source("site-b", subnets);
+        assert!(paths(&load_str(&config).unwrap_err()).contains(&"router[1].client_subnets"));
+    }
+}
+
+#[test]
+fn t8_2_fritzbox_url_is_an_origin_and_subnets_are_fritzbox_only() {
+    let source = |url: &str| {
+        format!(
+            "[[router]]\nname = \"box\"\ntype = \"fritzbox\"\nurl = \"{url}\"\nclient_subnets = [\"192.168.40.0/24\"]\n"
+        )
+    };
+    for url in ["http://192.168.40.1:49000", "http://[fd00::1]:49000/"] {
+        assert!(load_str(&source(url)).is_ok(), "{url}");
+    }
+    for url in [
+        "http://192.168.40.1:49000/tr064",
+        "http://admin:pw@192.168.40.1:49000",
+        "http://192.168.40.1:49000?a=1",
+        "http://",
+    ] {
+        let errs = load_str(&source(url)).unwrap_err();
+        assert!(paths(&errs).contains(&"router[0].url"), "{url}: {errs:?}");
+    }
+    let unifi = "[[router]]\nname = \"udm\"\ntype = \"unifi\"\nurl = \"https://192.168.1.1\"\napi_key_file = \"/run/secrets/k\"\nclient_subnets = [\"192.168.40.0/24\"]\n";
+    assert!(paths(&load_str(unifi).unwrap_err()).contains(&"router[0].client_subnets"));
+}
+
+/// REQ: FLT-006 (ADR-207) — a FRITZ!Box client network wider than /16 or outside the private ranges
+/// is warned about at load, and still loads; a private network of /16 or narrower isn't.
+#[test]
+fn t8_2_fritzbox_wide_or_public_client_networks_are_warned() {
+    let warned = |subnets: &str| -> Vec<String> {
+        let config = format!(
+            "[[router]]\nname = \"box\"\ntype = \"fritzbox\"\nurl = \"http://192.168.40.1:49000\"\nclient_subnets = {subnets}\n"
+        );
+        load_str(&config)
+            .unwrap_or_else(|e| panic!("{subnets}: {e:?}"))
+            .warnings
+            .into_iter()
+            .filter(|w| w.starts_with("router[0].client_subnets:"))
+            .collect()
+    };
+    for quiet in [
+        r#"["192.168.40.0/24"]"#,
+        r#"["10.20.0.0/16"]"#,
+        r#"["172.16.5.0/24", "192.168.0.0/16"]"#,
+    ] {
+        assert_eq!(warned(quiet), Vec::<String>::new(), "{quiet}");
+    }
+    for (subnets, why) in [
+        (r#"["10.0.0.0/8"]"#, "wider than /16"),
+        (r#"["0.0.0.0/0"]"#, "wider than /16"),
+        (r#"["192.168.0.0/15"]"#, "wider than /16"),
+        (r#"["203.0.113.0/24"]"#, "outside the private ranges"),
+        (r#"["100.64.0.0/24"]"#, "outside the private ranges"),
+        (r#"["172.32.0.0/24"]"#, "outside the private ranges"),
+    ] {
+        let w = warned(subnets);
+        assert_eq!(w.len(), 1, "{subnets}: {w:?}");
+        assert!(w[0].contains(why), "{subnets}: {w:?}");
+        assert!(
+            w[0].contains("list only the networks behind this box"),
+            "{w:?}"
+        );
+    }
+    // One warning for each network that needs one.
+    assert_eq!(
+        warned(r#"["192.168.40.0/24", "198.51.100.0/24", "10.0.0.0/12"]"#).len(),
+        2
+    );
+}
+
+/// A TLS `doh` listener on all addresses, for the ADR-194 tests to add keys to.
+const DOH_TLS: &str = "[[listen]]\nproto = \"doh\"\naddr = \"0.0.0.0:443\"\ntls = { cert = \"/etc/wayline/tls.crt\", key = \"/etc/wayline/tls.key\" }\n";
+
+/// The errors at `path`, as text.
+fn errors_at(errs: &[ConfigError], path: &str) -> Vec<String> {
+    errs.iter()
+        .filter(|e| e.path == path)
+        .map(|e| e.message.clone())
+        .collect()
+}
+
+/// The warnings about listeners (a configuration without upstreams also warns about those).
+fn listen_warnings(l: &wayline_config::Loaded) -> Vec<&str> {
+    l.warnings
+        .iter()
+        .map(String::as_str)
+        .filter(|w| w.starts_with("listen["))
+        .collect()
+}
+
+/// REQ: DNS-003 (ADR-194) — `x_forwarded_for` is for `doh` listeners only, and needs the list
+/// of the proxies it believes; with them it loads and is read back.
+#[test]
+fn dns_003_x_forwarded_for_needs_trusted_proxies() {
+    let ok = load_str(&format!(
+        "{DOH_TLS}x_forwarded_for = true\ntrusted_proxies = [\"10.0.5.20/32\", \"10.0.5.21\"]\nmax_connections_per_address = 0\n"
+    ))
+    .unwrap();
+    assert!(listen_warnings(&ok).is_empty(), "{:?}", ok.warnings);
+    let written = serde_json::to_value(&ok.config.listen[0]).unwrap();
+    assert_eq!(written["x_forwarded_for"], true);
+    assert_eq!(
+        written["trusted_proxies"],
+        serde_json::json!(["10.0.5.20/32", "10.0.5.21/32"])
+    );
+
+    let errs = load_str(&format!("{DOH_TLS}x_forwarded_for = true\n")).unwrap_err();
+    assert_eq!(paths(&errs), ["listen[0].trusted_proxies"], "{errs:?}");
+    assert!(
+        errs[0]
+            .message
+            .contains("required with `x_forwarded_for`: list your proxies' addresses"),
+        "{errs:?}"
+    );
+
+    for (proto, tls) in [
+        ("tcp", ""),
+        ("udp", ""),
+        ("dot", "tls = { cert = \"/c\", key = \"/k\" }\n"),
+        ("doh3", "tls = { cert = \"/c\", key = \"/k\" }\n"),
+        ("doq", "tls = { cert = \"/c\", key = \"/k\" }\n"),
+    ] {
+        let errs = load_str(&format!(
+            "[[listen]]\nproto = \"{proto}\"\naddr = \"0.0.0.0:853\"\n{tls}x_forwarded_for = true\ntrusted_proxies = [\"10.0.5.20/32\"]\n"
+        ))
+        .unwrap_err();
+        assert_eq!(
+            errors_at(&errs, "listen[0].x_forwarded_for"),
+            ["only valid for doh listeners"],
+            "{proto}: {errs:?}"
+        );
+    }
+}
+
+/// REQ: DNS-003, DNS-020 (ADR-194) — one source of client addresses per listener.
+#[test]
+fn dns_003_proxy_protocol_and_x_forwarded_for_are_exclusive() {
+    let errs = load_str(&format!(
+        "{DOH_TLS}proxy_protocol = true\nx_forwarded_for = true\ntrusted_proxies = [\"10.0.5.20/32\"]\n"
+    ))
+    .unwrap_err();
+    assert_eq!(
+        errors_at(&errs, "listen[0].x_forwarded_for"),
+        ["set `proxy_protocol` or `x_forwarded_for`, not both"],
+        "{errs:?}"
+    );
+    assert_eq!(errs.len(), 1, "{errs:?}");
+}
+
+/// REQ: DNS-003, DNS-020 (ADR-194) — `trusted_proxies` is for a `doh` listener that takes the
+/// client's address from them (PROXY protocol or `X-Forwarded-For`).
+#[test]
+fn dns_003_trusted_proxies_only_with_a_forwarded_source() {
+    let why = "only valid on a doh listener with `proxy_protocol` or `x_forwarded_for`";
+    for toml in [
+        format!("{DOH_TLS}trusted_proxies = [\"10.0.5.20/32\"]\n"),
+        "[[listen]]\nproto = \"tcp\"\naddr = \"0.0.0.0:53\"\nproxy_protocol = true\ntrusted_proxies = [\"10.0.5.20/32\"]\n".to_owned(),
+        "[[listen]]\nproto = \"dot\"\naddr = \"0.0.0.0:853\"\ntls = { cert = \"/c\", key = \"/k\" }\nproxy_protocol = true\ntrusted_proxies = [\"10.0.5.20/32\"]\n".to_owned(),
+    ] {
+        let errs = load_str(&toml).unwrap_err();
+        assert_eq!(
+            errors_at(&errs, "listen[0].trusted_proxies"),
+            [why],
+            "{toml}: {errs:?}"
+        );
+    }
+    let ok = load_str(&format!(
+        "{DOH_TLS}proxy_protocol = true\ntrusted_proxies = [\"10.0.5.20/32\"]\n"
+    ))
+    .unwrap();
+    assert!(listen_warnings(&ok).is_empty(), "{:?}", ok.warnings);
+    assert!(ok.config.listen[0].proxy_protocol);
+}
+
+/// REQ: DNS-003 (ADR-194) — a prefix of 0 trusts everyone and is refused; a network wider than
+/// one host, a proxy a loopback listener can never see, and the per-address limit left at its
+/// default behind `X-Forwarded-For` are warnings.
+#[test]
+fn dns_003_trusted_proxies_refuses_everyone_and_warns_on_networks() {
+    let errs = load_str(&format!(
+        "{DOH_TLS}proxy_protocol = true\ntrusted_proxies = [\"0.0.0.0/0\", \"10.0.5.20/32\", \"::/0\"]\n"
+    ))
+    .unwrap_err();
+    assert_eq!(
+        errors_at(&errs, "listen[0].trusted_proxies[0]"),
+        ["`0.0.0.0/0` trusts every address: list only your proxies"],
+        "{errs:?}"
+    );
+    assert_eq!(
+        errors_at(&errs, "listen[0].trusted_proxies[2]"),
+        ["`::/0` trusts every address: list only your proxies"],
+        "{errs:?}"
+    );
+    assert_eq!(errs.len(), 2, "{errs:?}");
+
+    let wide = load_str(&format!(
+        "{DOH_TLS}proxy_protocol = true\ntrusted_proxies = [\"10.0.0.0/24\", \"10.0.5.20/32\", \"2001:db8::/64\", \"2001:db8::5\"]\n"
+    ))
+    .unwrap();
+    assert_eq!(
+        listen_warnings(&wide),
+        [
+            "listen[0].trusted_proxies[0]: `10.0.0.0/24` is a network, not one proxy: every machine in it can name any client; list only your proxies",
+            "listen[0].trusted_proxies[2]: `2001:db8::/64` is a network, not one proxy: every machine in it can name any client; list only your proxies",
+        ],
+    );
+
+    let local = load_str(
+        "[[listen]]\nproto = \"doh\"\naddr = \"127.0.0.1:9443\"\ntls = { cert = \"/c\", key = \"/k\" }\nproxy_protocol = true\ntrusted_proxies = [\"10.0.5.20/32\", \"127.0.0.1/32\", \"127.0.0.2\"]\n",
+    )
+    .unwrap();
+    assert_eq!(
+        listen_warnings(&local),
+        [
+            "listen[0].trusted_proxies[0]: a loopback listener only sees this host; `10.0.5.20/32` never connects"
+        ],
+    );
+
+    let limit = load_str(&format!(
+        "{DOH_TLS}x_forwarded_for = true\ntrusted_proxies = [\"10.0.5.20/32\"]\n"
+    ))
+    .unwrap();
+    assert_eq!(
+        listen_warnings(&limit),
+        [
+            "listen[0].max_connections_per_address: with `x_forwarded_for` every connection is the proxy's; the default 32 may refuse it: raise it or set 0"
+        ],
+    );
+    let raised = load_str(&format!(
+        "{DOH_TLS}x_forwarded_for = true\ntrusted_proxies = [\"10.0.5.20/32\"]\nmax_connections_per_address = 256\n"
+    ))
+    .unwrap();
+    assert!(listen_warnings(&raised).is_empty(), "{:?}", raised.warnings);
+}
+
+/// REQ: DNS-003 (ADR-194) — neither key lifts the certificate a `doh` listener needs: without
+/// `tls` it is refused with the same message as before.
+#[test]
+fn dns_003_forwarding_keys_keep_the_tls_requirement() {
+    let errs = load_str(
+        "[[listen]]\nproto = \"doh\"\naddr = \"127.0.0.1:8053\"\nx_forwarded_for = true\ntrusted_proxies = [\"127.0.0.1/32\"]\nmax_connections_per_address = 0\n",
+    )
+    .unwrap_err();
+    assert_eq!(
+        errors_at(&errs, "listen[0].tls"),
+        ["required for dot, doh, doh3, and doq listeners"],
+        "{errs:?}"
+    );
+    assert_eq!(errs.len(), 1, "{errs:?}");
+}
+
+/// REQ: DNS-003 (ADR-194) — a loopback listener's peers are this host in the listener's own
+/// family: an IPv4 one never sees `::1`, an IPv6 one never sees `127.0.0.1`, and an entry it can
+/// never see is a warning.
+#[test]
+fn dns_003_a_loopback_listener_warns_about_the_other_family() {
+    let warns = |addr: &str, list: &str| -> Vec<String> {
+        let loaded = load_str(&format!(
+            "[[listen]]\nproto = \"doh\"\naddr = \"{addr}\"\ntls = {{ cert = \"/c\", key = \"/k\" }}\nproxy_protocol = true\ntrusted_proxies = [{list}]\n"
+        ))
+        .unwrap();
+        listen_warnings(&loaded)
+            .iter()
+            .map(|w| (*w).to_owned())
+            .collect()
+    };
+    assert_eq!(
+        warns("127.0.0.1:9443", "\"::1/128\""),
+        [
+            "listen[0].trusted_proxies[0]: a loopback listener only sees this host; `::1/128` never connects"
+        ]
+    );
+    assert_eq!(
+        warns("[::1]:9443", "\"127.0.0.1/32\""),
+        [
+            "listen[0].trusted_proxies[0]: a loopback listener only sees this host; `127.0.0.1/32` never connects"
+        ]
+    );
+    for (addr, list) in [
+        ("127.0.0.1:9443", "\"127.0.0.2\""),
+        ("[::1]:9443", "\"::1\""),
+    ] {
+        assert_eq!(warns(addr, list), Vec::<String>::new(), "{addr} {list}");
+    }
+}
+
+/// REQ: DNS-003 (ADR-194) — `trusted_proxies` takes networks or addresses only: a host name is
+/// refused with the network type's own message.
+#[test]
+fn dns_003_trusted_proxies_entries_are_networks() {
+    let errs = load_str(&format!(
+        "{DOH_TLS}proxy_protocol = true\ntrusted_proxies = [\"proxy.example\"]\n"
+    ))
+    .unwrap_err();
+    assert!(
+        errs.iter()
+            .any(|e| e.path.starts_with("listen[0].trusted_proxies")
+                && e.message.contains("`proxy.example` is not an IP network")),
+        "{errs:?}"
+    );
+}
+
+/// REQ: DNS-003, CLU-010 (ADR-194, ADR-187) — the new keys are written only when set: every
+/// listener without them serializes as before (the defaults, and a `doh` listener that sets
+/// them to their defaults), and set ones read back.
+#[test]
+fn dns_003_new_listener_keys_not_written_at_default() {
+    // Sorted, whatever order the map keeps.
+    let keys = |v: &serde_json::Value| -> Vec<String> {
+        let mut k: Vec<String> = v.as_object().unwrap().keys().cloned().collect();
+        k.sort();
+        k
+    };
+    for l in serde_json::to_value(Config::default()).unwrap()["listen"]
+        .as_array()
+        .unwrap()
+    {
+        assert_eq!(keys(l), ["addr", "proto", "proxy_protocol"], "{l}");
+    }
+    let plain = load_str(DOH_TLS).unwrap().config;
+    let written = serde_json::to_value(&plain.listen[0]).unwrap();
+    assert_eq!(
+        keys(&written),
+        ["addr", "proto", "proxy_protocol", "tls"],
+        "{written}"
+    );
+    let defaults = load_str(&format!(
+        "{DOH_TLS}x_forwarded_for = false\ntrusted_proxies = []\n"
+    ))
+    .unwrap()
+    .config;
+    assert_eq!(serde_json::to_value(&defaults.listen[0]).unwrap(), written);
+    assert_eq!(defaults, plain);
+
+    let set = load_str(&format!(
+        "{DOH_TLS}x_forwarded_for = true\ntrusted_proxies = [\"10.0.5.20/32\"]\nmax_connections_per_address = 0\n"
+    ))
+    .unwrap()
+    .config;
+    let text = serde_json::to_value(&set.listen[0]).unwrap();
+    assert_eq!(
+        keys(&text),
+        [
+            "addr",
+            "max_connections_per_address",
+            "proto",
+            "proxy_protocol",
+            "tls",
+            "trusted_proxies",
+            "x_forwarded_for"
+        ]
+    );
+    let back: wayline_config::Listener = serde_json::from_value(text).unwrap();
+    assert_eq!(back, set.listen[0]);
+}
+
+/// REQ: CLU-003, CLU-006 (ADR-194) — listener settings never leave a node: the shared part of a
+/// configuration with the new keys is the same bytes as without them.
+#[test]
+fn clu_003_listener_keys_never_shared() {
+    let with = load_str(&format!(
+        "{DOH_TLS}x_forwarded_for = true\ntrusted_proxies = [\"10.0.5.20/32\"]\nmax_connections_per_address = 0\n"
+    ))
+    .unwrap()
+    .config;
+    let without = load_str(DOH_TLS).unwrap().config;
+    let shared = wayline_config::shared::shared_part(&with);
+    assert!(shared.get("listen").is_none(), "{shared}");
+    let text = serde_json::to_string(&shared).unwrap();
+    assert!(
+        !text.contains("x_forwarded_for") && !text.contains("trusted_proxies"),
+        "{text}"
+    );
+    assert_eq!(
+        text,
+        serde_json::to_string(&wayline_config::shared::shared_part(&without)).unwrap()
+    );
 }

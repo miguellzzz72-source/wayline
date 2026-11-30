@@ -13,7 +13,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use arc_swap::{ArcSwap, ArcSwapOption};
-use wayline_cache::{Cache, CacheKey, Client, Flight, Lookup, Singleflight};
+use wayline_cache::{
+    Cache, CacheKey, Client, Flight, Lookup, Outcome as FlightOutcome, Singleflight,
+};
 use wayline_config::BlockMode;
 use wayline_config::{Cidr, RateLimitAction, SpecialConfig};
 use wayline_filter::matcher::{ClientCtx, Decision, ListMask, Matcher, Scratch};
@@ -33,6 +35,14 @@ use tokio::sync::Semaphore;
 /// REQ: DNS-019, UPS-007 (ADR-187) — the labels of `resolver.arpa`.
 const RESOLVER_ARPA_LABELS: usize = 2;
 
+/// How long past the query budget a client waits for its resolution's answer. A query waiting
+/// on another's upstream request is wanted for as long (REQ: DNS-006, ADR-197).
+const CLIENT_GRACE: Duration = Duration::from_millis(100);
+
+/// REQ: DNS-006 (ADR-197) — no shortened try (a leader's second try, or a follower of a leader
+/// that went away) starts with less time left than this: the waiting queries take the failure.
+const MIN_TRY: Duration = Duration::from_millis(100);
+
 /// REQ: DNS-019, UPS-007 (ADR-187) — whether a name in `resolver.arpa` is answered here, given the
 /// label count of the suffix that chose its route (`Selection::suffix_labels`; `None` without an
 /// upstream group). It is forwarded only by a route for `resolver.arpa` or a name below it: a
@@ -42,6 +52,19 @@ const RESOLVER_ARPA_LABELS: usize = 2;
 /// simulation decide with this one function.
 pub(crate) fn resolver_arpa_answered_here(suffix_labels: Option<usize>) -> bool {
     suffix_labels.is_none_or(|n| n < RESOLVER_ARPA_LABELS)
+}
+
+/// REQ: DNS-019, DNS-017, UPS-007 (ADR-014, ADR-199) — whether a reverse lookup of a private
+/// address (RFC 6303) is answered here (NXDOMAIN), given the router's selection for it (`None`
+/// without an upstream group). Only an explicit `[[route]]` forwards it, with or without a suffix:
+/// one for a reverse zone, `arpa` or `.`, a `match_group` or a `match_qtype` route. The default
+/// group and a client group's own `[[group]] upstreams` (often a public family or privacy
+/// resolver) don't: the name describes this network. The pipeline, explain and the change
+/// simulation decide with this one function.
+pub(crate) fn private_ptr_answered_here(
+    selection: Option<&wayline_upstream::Selection<'_>>,
+) -> bool {
+    !selection.is_some_and(|s| s.routed && !s.by_group_upstreams)
 }
 
 /// Settings derived from config.
@@ -220,6 +243,39 @@ impl ScheduleNow {
                 .iter()
                 .map(|s| (wayline_policy::quick_ref(&s.name), s.name.clone()))
                 .collect(),
+        }
+    }
+
+    /// REQ: FLT-010 — a schedule follows its group across a reload that renumbers the groups
+    /// (`old` and `new`: the group names by index, before and after): each group's entries
+    /// move to its name's new index, and a new group has none until the ticker's next pass.
+    pub(crate) fn regroup(&self, old: &[&str], new: &[&str]) -> Self {
+        let at = |name: &str| old.iter().position(|n| *n == name);
+        let block_all: Vec<_> = new
+            .iter()
+            .map(|n| at(n).and_then(|i| self.block_all.get(i).cloned().flatten()))
+            .collect();
+        let extras: Vec<Vec<String>> = new
+            .iter()
+            .map(|n| {
+                at(n)
+                    .and_then(|i| self.extras.get(i).cloned())
+                    .unwrap_or_default()
+            })
+            .collect();
+        Self {
+            block_all: if block_all.iter().any(Option::is_some) {
+                block_all
+            } else {
+                Vec::new()
+            },
+            extras: if extras.iter().any(|e| !e.is_empty()) {
+                extras
+            } else {
+                Vec::new()
+            },
+            scheduled: self.scheduled.clone(),
+            names: self.names.clone(),
         }
     }
 }
@@ -550,7 +606,8 @@ impl Refresh {
             return;
         };
         rt.spawn(async move {
-            let _ = pipe.resolve_shared(req, key, view, permit).await;
+            let deadline = pipe.wanted_until(Instant::now());
+            let _ = pipe.resolve_shared(req, key, view, deadline, permit).await;
         });
     }
 }
@@ -616,6 +673,10 @@ pub(crate) struct Pipeline {
     rt: Option<tokio::runtime::Handle>,
     /// DNSSEC validation (DNS-011), when `[dnssec] mode` isn't `off`; replaced on reload.
     dnssec: ArcSwapOption<Dnssec>,
+    /// REQ: DNS-011, DNS-009 — counts the changes of the DNSSEC setting that dropped cached
+    /// answers ([`Self::drop_cached_under`]); a miss caches its answer only if it is unchanged
+    /// since the miss began ([`Self::cache_if_current`]).
+    dnssec_epoch: std::sync::atomic::AtomicU64,
     /// Validation counters, kept across reloads.
     pub(crate) dnssec_stats: Arc<wayline_upstream::dnssec::Stats>,
     /// REQ: OBS-019 (T11.4) — per-upstream answer quality (EDE codes, DNSSEC verdicts, second
@@ -631,6 +692,9 @@ pub(crate) struct Dnssec {
     validator: wayline_upstream::dnssec::Validator,
     /// Serve bogus answers anyway (counted).
     permissive: bool,
+    /// REQ: DNS-011, DNS-009 — the negative trust anchors (configured, and of `dnssec_nta`
+    /// routes) as names, to tell what a change of them leaves cached ([`Pipeline::set_dnssec`]).
+    nta: Vec<NameBuf>,
 }
 
 /// Largest response we build for a deferred answer (TCP may carry up to 64 KiB).
@@ -691,6 +755,7 @@ impl Pipeline {
             loops: std::sync::atomic::AtomicU64::new(0),
             rt: tokio::runtime::Handle::try_current().ok(),
             dnssec: ArcSwapOption::empty(),
+            dnssec_epoch: std::sync::atomic::AtomicU64::new(0),
             dnssec_stats: Arc::default(),
             quality: Arc::default(),
             checker: ArcSwapOption::empty(),
@@ -745,9 +810,11 @@ impl Pipeline {
     /// REQ: DNS-011 — turns DNSSEC validation on or off for `cfg` (at start and on reload).
     pub(crate) fn set_dnssec(&self, cfg: &wayline_config::Config) {
         use wayline_config::DnssecMode;
+        let before = self.dnssec.load_full();
         let permissive = match cfg.dnssec.mode {
             DnssecMode::Off => {
                 self.dnssec.store(None);
+                self.drop_cached_under(before.as_deref(), None);
                 return;
             }
             DnssecMode::Validate => false,
@@ -769,10 +836,54 @@ impl Pipeline {
             wayline_upstream::dnssec::Validator::new(&nta, Arc::clone(&self.dnssec_stats))
                 .with_anchors_file(cfg.dnssec.trust_anchors_file.as_deref())
                 .with_aggressive_nsec(cfg.dnssec.aggressive_nsec);
-        self.dnssec.store(Some(Arc::new(Dnssec {
+        let after = Arc::new(Dnssec {
             validator,
             permissive,
-        })));
+            nta: nta
+                .iter()
+                .filter_map(|s| NameBuf::from_presentation(s).ok())
+                .filter(|n| !n.is_root())
+                .collect(),
+        });
+        self.dnssec.store(Some(Arc::clone(&after)));
+        self.drop_cached_under(before.as_deref(), Some(after.as_ref()));
+    }
+
+    /// REQ: DNS-011, DNS-009 (ADR-098) — after the DNSSEC setting changed from `before` to `after`
+    /// (`None`: off), what was cached under the old one doesn't outlive it: a change of mode drops
+    /// the whole cache, and the negative trust anchors added or removed drop the names under them
+    /// (one pass for all of them). Before it drops anything it moves the epoch on, so that a miss
+    /// still out under the old setting doesn't cache its answer afterwards. Run on a reload, off
+    /// the query path; at start the cache is still empty.
+    fn drop_cached_under(&self, before: Option<&Dnssec>, after: Option<&Dnssec>) {
+        use std::sync::atomic::Ordering;
+        let mode = |d: Option<&Dnssec>| d.map(|d| d.permissive);
+        if mode(before) != mode(after) {
+            self.dnssec_epoch.fetch_add(1, Ordering::Release);
+            self.cache.flush_all();
+            return;
+        }
+        let (Some(before), Some(after)) = (before, after) else {
+            return;
+        };
+        let removed = before.nta.iter().filter(|n| !after.nta.contains(n));
+        let added = after.nta.iter().filter(|n| !before.nta.contains(n));
+        let changed: Vec<NameBuf> = removed.chain(added).copied().collect();
+        if !changed.is_empty() {
+            self.dnssec_epoch.fetch_add(1, Ordering::Release);
+            let _ = self.cache.flush_subtrees(&changed);
+        }
+    }
+
+    /// REQ: DNS-011, DNS-009 (ADR-098) — caches `answer` for `key`, unless the DNSSEC setting
+    /// changed since the miss began at `epoch` ([`Self::drop_cached_under`]): an answer fetched
+    /// under the old setting is served, and not cached. The epoch is read under the entry's shard
+    /// lock, which the flush that follows a change takes too, so the two can't cross.
+    fn cache_if_current(&self, epoch: u64, key: &CacheKey, q: &Query<'_>, answer: &[u8]) {
+        use std::sync::atomic::Ordering;
+        let _ = self.cache.insert_if(key, q, answer, Instant::now(), || {
+            self.dnssec_epoch.load(Ordering::Acquire) == epoch
+        });
     }
 
     /// Explains what this pipeline would do with a query, and why (FLT-013).
@@ -798,7 +909,46 @@ impl Pipeline {
     /// Swaps in new routing/policy (OPS-009). In-flight queries finish with the state they
     /// started with; new queries see the new state immediately.
     pub(crate) fn reload(&self, router: Arc<Router>, policy: Policy) {
-        retire(self.state.swap(Arc::new(Dynamic { router, policy })));
+        // REQ: OBS-005 (issue #108) — the exported per-group counters move to their group's new
+        // index, by name, in one step with the swap: under the aggregates' lock, which a scrape
+        // holds while it reads them with the group table, so it sees both before or both after.
+        // Events already on their way (in the rings, up to one drain; held for a Kubernetes
+        // workload, up to `WORKLOAD_HOLD`; from queries that started before the swap and still
+        // wait for an upstream) carry the old index and count under its new owner: a handful
+        // of queries per reload, not a group's total. Nothing changes on the query path.
+        fn names(p: &Policy) -> Vec<&str> {
+            p.clients.groups().iter().map(|g| &*g.name).collect()
+        }
+        fn upstreams(r: &Router) -> Vec<(u16, &str)> {
+            r.upstreams()
+                .iter()
+                .map(|u| (u.id, u.name.as_str()))
+                .collect()
+        }
+        let old = {
+            let mut agg = self.telemetry.aggregates();
+            let current = self.state.load_full();
+            let groups = (names(&current.policy), names(&policy));
+            agg.exported.regroup(&groups.0, &groups.1);
+            // REQ: FLT-010 — a schedule follows its group across a reload: the schedule state is
+            // by group index too (the ticker recomputes it every 15 s), so it moves with the
+            // names, before the masks below are rebuilt from it.
+            let schedules =
+                (groups.0 != groups.1).then(|| self.schedules.load().regroup(&groups.0, &groups.1));
+            drop(groups);
+            // The same for the upstream histograms, by upstream ID (an upstream's place in the
+            // configuration), when the reload builds a new router.
+            if !Arc::ptr_eq(&current.router, &router) {
+                agg.exported
+                    .reupstream(&upstreams(&current.router), &upstreams(&router));
+            }
+            let old = self.state.swap(Arc::new(Dynamic { router, policy }));
+            if let Some(s) = schedules {
+                self.schedules.store(Arc::new(s));
+            }
+            old
+        };
+        retire(old);
         // Group/client changes re-derive the per-client list masks for the current snapshot.
         self.set_filter(None);
     }
@@ -1134,8 +1284,9 @@ impl Pipeline {
             Internal::Miss(key, view) => (key, view),
         };
         let permit = Arc::clone(&self.inflight).try_acquire_owned().ok()?;
+        let deadline = self.wanted_until(Instant::now());
         let (a, _) = Arc::clone(self)
-            .resolve_shared(req, key, view, permit)
+            .resolve_shared(req, key, view, deadline, permit)
             .await?;
         Some(a.to_vec())
     }
@@ -1667,8 +1818,9 @@ impl Pipeline {
         let question = Question::from_query(&q);
         // REQ: FLT-005, UPS-007 — routes can match the client's groups.
         let selection = st.router.select(&question, groups);
-        // Private reverse lookups stay local unless a route explicitly forwards them (RFC 6303).
-        if special == Some(Special::PrivatePtr) && !selection.is_some_and(|s| s.routed) {
+        // REQ: DNS-019, DNS-017 (ADR-014, ADR-199) — private reverse lookups stay local unless
+        // an explicit `[[route]]` forwards them (RFC 6303); a group's own upstreams don't.
+        if special == Some(Special::PrivatePtr) && private_ptr_answered_here(selection.as_ref()) {
             return self.simple(&q, out, rcode::NXDOMAIN, None, meta);
         }
         // REQ: DNS-019, UPS-007 (ADR-187) — RFC 9462 §6.4: `resolver.arpa` is a locally served
@@ -2144,11 +2296,13 @@ impl Pipeline {
         Response::Deferred(Box::pin(async move {
             let waited = Instant::now();
             let mut answer = Arc::clone(&this)
-                .resolve_for_client(req.clone(), key, view, stale_ok, transport)
+                .resolve_for_client(req.clone(), key, view, stale_ok, transport, waited)
                 .await
-                .map(|(bytes, status, upstream)| {
+                .map(|(bytes, status, upstream, t_dnssec_us)| {
                     // REQ: OBS-001 (review 04-07) — the upstream that answered.
                     oc.upstream = upstream;
+                    // REQ: OBS-001 (ADR-202) — the time the validation of this miss took.
+                    oc.t_dnssec_us = t_dnssec_us;
                     this.deferred_cname_block(&req, who, transport, bytes, status)
                 });
             // REQ: DNS-016 (T7.21) — no AAAA: made from the name's A records.
@@ -2184,7 +2338,9 @@ impl Pipeline {
     }
 
     /// The deferred stage: resolve upstream (shared via singleflight), then build the client's
-    /// response from the answer, from stale data, or as SERVFAIL with an EDE.
+    /// response from the answer, from stale data, or as SERVFAIL with an EDE. `since` is when
+    /// the client started waiting. With the response: its status, the upstream that answered,
+    /// and this miss's DNSSEC validation's own time (ADR-202; 0 when none finished here).
     async fn resolve_for_client(
         self: Arc<Self>,
         req: Vec<u8>,
@@ -2192,7 +2348,8 @@ impl Pipeline {
         view: u16,
         stale_ok: bool,
         transport: Transport,
-    ) -> Option<(Vec<u8>, Status, u16)> {
+        since: Instant,
+    ) -> Option<(Vec<u8>, Status, u16, u32)> {
         let q = parse_query(&req).ok()?;
         // REQ: NFR-002 (T10.2) — the client's response buffer is allocated once the answer is
         // in, sized to it. Allocated here, a 64 KiB buffer per query waiting upstream added up
@@ -2212,15 +2369,17 @@ impl Pipeline {
                     &mut full(),
                     transport,
                 )
-                .map(|(b, s)| (b, s, 0));
+                .map(|(b, s)| (b, s, 0, 0));
         };
         // Run the resolution as its own task so that, if we give up waiting and serve stale,
         // it still completes and refreshes the cache (RFC 8767 §5).
-        let task = tokio::spawn(Arc::clone(&self).resolve_shared(req.clone(), key, view, permit));
+        let deadline = self.wanted_until(since);
+        let shared = Arc::clone(&self).resolve_shared(req.clone(), key, view, deadline, permit);
+        let (task, stage) = self.spawn_resolution(shared);
         let wait = if stale_ok {
             self.settings.stale_answer_timeout
         } else {
-            self.settings.budget + Duration::from_millis(100)
+            self.settings.budget + CLIENT_GRACE
         };
         // REQ: DNS-007 — a zero wait answers from the expired entry at once (the spawned
         // resolution carries on and refreshes it); a zero-length timer would still let an
@@ -2233,7 +2392,8 @@ impl Pipeline {
                 _ => None,
             }
         };
-        let fallen = |r: Option<(Vec<u8>, Status)>| r.map(|(b, s)| (b, s, 0));
+        let (validating, t_dnssec) = stage.as_deref().map_or((false, 0), ValidationStage::read);
+        let fallen = |r: Option<(Vec<u8>, Status)>| r.map(|(b, s)| (b, s, 0, t_dnssec));
         match answer {
             // REQ: DNS-011 — validation failed: SERVFAIL with EDE 6 (or why: T9.8), never a
             // stale answer.
@@ -2258,7 +2418,7 @@ impl Pipeline {
                     Some(len) => {
                         let len = self.finish(&q, &mut out, len, transport);
                         out.truncate(len);
-                        Some((out, Status::Forwarded, upstream))
+                        Some((out, Status::Forwarded, upstream, t_dnssec))
                     }
                     None => fallen(self.fallback(
                         &q,
@@ -2291,42 +2451,122 @@ impl Pipeline {
                     } else {
                         s
                     };
-                    (b, s, 0)
+                    (b, s, 0, t_dnssec)
                 }),
             None => fallen(self.fallback(
                 &q,
                 key,
                 stale_ok,
                 ede::NO_REACHABLE_AUTHORITY,
-                "no upstream answered",
+                late_text(validating),
                 &mut full(),
                 transport,
             )),
         }
     }
 
+    /// REQ: OBS-001, DNS-013 (ADR-202) — a client miss's resolution, `shared`, in a task of its
+    /// own, with the slot the task records its DNSSEC validation in; with validation off (the
+    /// default), no slot (nothing to record, nothing allocated).
+    fn spawn_resolution<F>(
+        &self,
+        shared: F,
+    ) -> (
+        tokio::task::JoinHandle<F::Output>,
+        Option<Arc<ValidationStage>>,
+    )
+    where
+        F: std::future::Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
+        if self.dnssec.load().is_none() {
+            return (tokio::spawn(shared), None);
+        }
+        let stage = Arc::new(ValidationStage::default());
+        let task = tokio::spawn(VALIDATION.scope(Arc::clone(&stage), shared));
+        (task, Some(stage))
+    }
+
+    /// REQ: DNS-006 (ADR-197) — when a query that starts waiting at `since` stops being
+    /// wanted: the query budget, plus the grace its client waits beyond it.
+    fn wanted_until(&self, since: Instant) -> Instant {
+        since
+            .checked_add(self.settings.budget.saturating_add(CLIENT_GRACE))
+            .unwrap_or(since)
+    }
+
     /// Resolves `req` upstream once per (key, name), inserting the answer into the cache.
+    /// `deadline` is when the query it answers stops being wanted ([`Self::wanted_until`]).
+    ///
+    /// REQ: DNS-006 (ADR-197) — a waiting query takes its leader's outcome, or resolves within
+    /// the budget of the query it answers:
+    /// - a follower takes the leader's answer, or its failure;
+    /// - a leader whose own try fails tries once more for its followers, within the time left
+    ///   until the latest of their deadlines; queries that join meanwhile take that try's
+    ///   outcome. So a request makes at most two tries, however many queries join it;
+    /// - only a leader that goes away without an outcome (cancelled with its caller) leaves its
+    ///   followers to resolve on their own, each within its own time;
+    /// - a shortened try starts only with [`MIN_TRY`] left, and runs as [`Self::cut_short`]
+    ///   says.
     async fn resolve_shared(
         self: Arc<Self>,
         req: Vec<u8>,
         key: CacheKey,
         view: u16,
+        deadline: Instant,
         _permit: tokio::sync::OwnedSemaphorePermit,
     ) -> Option<(Arc<[u8]>, u16)> {
         let q = parse_query(&req).ok()?;
-        let guard = match self.flights.join(key, q.qname.as_wire()) {
+        let guard = match self.flights.join(key, q.qname.as_wire(), deadline) {
             Flight::Leader(g) => g,
-            Flight::Follower(rx) => {
-                if let Some(a) = Flight::wait(rx).await {
-                    return Some(a);
-                }
-                // The leader gave up; resolve without coalescing.
-                return self.resolve_upstream(&q, key, view).await;
+            Flight::Follower(waiter) => {
+                return match waiter.wait().await {
+                    FlightOutcome::Answered(answer, upstream) => Some((answer, upstream)),
+                    FlightOutcome::Failed => None,
+                    FlightOutcome::Abandoned => {
+                        let left = deadline.saturating_duration_since(Instant::now());
+                        if left < MIN_TRY {
+                            return None;
+                        }
+                        self.cut_short(left, &q, key, view).await
+                    }
+                };
             }
         };
-        let (answer, upstream) = self.resolve_upstream(&q, key, view).await?;
-        guard.complete(Arc::clone(&answer), upstream);
-        Some((answer, upstream))
+        if let Some((answer, upstream)) = self.resolve_upstream(&q, key, view).await {
+            guard.complete(Arc::clone(&answer), upstream);
+            return Some((answer, upstream));
+        }
+        // REQ: DNS-006 (ADR-197) — no answer: once more for the queries waiting, if one still
+        // has time, and then the outcome is theirs too.
+        if let Some(left) = guard.retry_within(Instant::now(), MIN_TRY)
+            && let Some((answer, upstream)) = self.cut_short(left, &q, key, view).await
+        {
+            guard.complete(Arc::clone(&answer), upstream);
+            return Some((answer, upstream));
+        }
+        guard.fail();
+        None
+    }
+
+    /// REQ: DNS-006, DNS-011 (ADR-197) — [`Self::resolve_upstream`] ended after `left`: it runs
+    /// with the configured budget and is cut from outside, so nothing it shares with other
+    /// queries learns the shorter time (the DNSSEC validator keeps the budget of each group's
+    /// first lookup for every later one; an attempt's timeout feeds its upstream's latency
+    /// average and breaker; a failed unsigned-zone proof is remembered for a minute). A try cut
+    /// short emits no upstream event, and its queries still out are dropped rather than left to
+    /// finish.
+    async fn cut_short(
+        &self,
+        left: Duration,
+        q: &Query<'_>,
+        key: CacheKey,
+        view: u16,
+    ) -> Option<(Arc<[u8]>, u16)> {
+        tokio::time::timeout(left, self.resolve_upstream(q, key, view))
+            .await
+            .ok()
+            .flatten()
     }
 
     /// The answer and the ID of the upstream that gave it (REQ: OBS-001, review 04-07).
@@ -2344,14 +2584,19 @@ impl Pipeline {
         // The view chosen at selection time (by qname, qtype, and client groups) names the group.
         let group = Arc::clone(st.router.group_by_view(view)?);
         let started = Instant::now();
+        // REQ: DNS-011, DNS-009 (ADR-098) — the epoch first, then the setting: a reload stores the
+        // new setting before it moves the epoch on, so a miss never pairs the new epoch with the
+        // old setting.
+        let epoch = self.dnssec_epoch.load(std::sync::atomic::Ordering::Acquire);
         // REQ: DNS-011 — validate unless the client set CD or the name is under a negative
-        // trust anchor.
-        if let Some(d) = self.dnssec.load_full()
+        // trust anchor (matched by label).
+        let dnssec = self.dnssec.load_full();
+        if let Some(d) = &dnssec
             && !q.header.flags.cd()
-            && d.validator.covers(&q.qname.display().to_string())
+            && d.validator.covers(&q.qname)
         {
             return self
-                .resolve_validated(&st, q, key, &group, &question, &d, started)
+                .resolve_validated(&st, q, key, &group, &question, d, (started, epoch))
                 .await;
         }
         let result = group.resolve(question, self.settings.budget).await;
@@ -2367,14 +2612,22 @@ impl Pipeline {
             ok: result.is_ok(),
             attempts,
         });
-        let answer = result.ok()?;
-        let _ = self.cache.insert(&key, q, &answer.bytes, Instant::now());
+        let mut answer = result.ok()?;
+        // REQ: DNS-011 (ADR-098) — with DNSSEC validation on, an answer not validated here (a
+        // client that set CD, a name under a negative trust anchor) never carries AD, whatever the
+        // upstream set; with it off, the upstream's AD is kept for clients that ask.
+        if dnssec.is_some() {
+            without_ad(&mut answer.bytes);
+        }
+        self.cache_if_current(epoch, &key, q, &answer.bytes);
         self.after_upstream(&st, &group, &question, &answer.bytes, upstream);
         Some((answer.bytes.into(), upstream))
     }
 
     /// One upstream answer, DNSSEC-validated (DNS-011). Bogus answers come back as an empty
     /// marker (SERVFAIL + EDE 6) and are never cached; in permissive mode they're served.
+    /// `begun`: when the miss began, and the DNSSEC epoch it began under
+    /// ([`Self::cache_if_current`]).
     #[allow(clippy::too_many_arguments)]
     async fn resolve_validated(
         &self,
@@ -2384,13 +2637,15 @@ impl Pipeline {
         group: &Arc<wayline_upstream::Group>,
         question: &Question,
         d: &Dnssec,
-        started: Instant,
+        begun: (Instant, u64),
     ) -> Option<(Arc<[u8]>, u16)> {
         use wayline_upstream::dnssec::Verdict;
+        let (started, epoch) = begun;
         let client_do = q.edns.is_some_and(|e| e.dnssec_ok);
-        let result = d
+        ValidationStage::started();
+        let (result, answered_at) = d
             .validator
-            .resolve(
+            .resolve_timed(
                 group,
                 *question,
                 self.settings.budget,
@@ -2398,19 +2653,29 @@ impl Pipeline {
                 q.header.flags.ad(),
             )
             .await;
+        // REQ: OBS-001 (ADR-202) — one clock read ends both times: the upstream
+        // event's, from `started`, and the validation's own, from when its question's answer
+        // arrived (the validator read the clock then); 0 when it asked nothing or got no answer.
+        let ended = Instant::now();
+        let took_us = micros(ended.saturating_duration_since(started));
+        ValidationStage::done(
+            answered_at.map_or(0, |at| micros(ended.saturating_duration_since(at))),
+        );
         let (upstream, attempts) = result
             .as_ref()
             .map_or((0, 0), |v| (v.upstream_id, v.attempts));
         self.telemetry.emit_upstream(&UpstreamEvent {
             ts_us: self.telemetry.ts_us(started),
             upstream,
-            latency_us: micros(started.elapsed()),
+            latency_us: took_us,
             ok: result.is_ok(),
             attempts,
         });
         let v = result.ok()?;
-        // REQ: OBS-019 (T11.4) — the verdict, per upstream.
-        self.quality.note_dnssec(upstream, v.verdict);
+        // REQ: OBS-019 (T11.4, ADR-201) — the verdict, per upstream; a bogus answer validated
+        // again at another member counts for the member that gave it.
+        self.quality
+            .note_validation(upstream, v.verdict, v.retried_from);
         // REQ: DNS-011 (ADR-098) — which names fail, while trying validation out.
         if v.verdict == Verdict::Bogus && d.permissive {
             tracing::info!(
@@ -2426,12 +2691,16 @@ impl Pipeline {
         if v.bytes.is_empty() && v.verdict != Verdict::Secure {
             // Nothing validated to serve (permissive, validation couldn't finish, or a zone
             // proven unsigned, T10.9): fetch it unvalidated.
-            let a = group.resolve(*question, self.settings.budget).await.ok()?;
-            let _ = self.cache.insert(&key, q, &a.bytes, Instant::now());
+            let mut a = group.resolve(*question, self.settings.budget).await.ok()?;
+            // REQ: DNS-011 (ADR-098) — an answer fetched without validation never carries AD,
+            // whatever the upstream set: only answers validated here do. Cleared before it is
+            // cached, so the answer served now and the ones served from the cache agree.
+            without_ad(&mut a.bytes);
+            self.cache_if_current(epoch, &key, q, &a.bytes);
             self.after_upstream(st, group, question, &a.bytes, a.upstream_id);
             return Some((a.bytes.into(), a.upstream_id));
         }
-        let _ = self.cache.insert(&key, q, &v.bytes, Instant::now());
+        self.cache_if_current(epoch, &key, q, &v.bytes);
         self.after_upstream(st, group, question, &v.bytes, upstream);
         Some((v.bytes.into(), upstream))
     }
@@ -2530,6 +2799,9 @@ pub(crate) struct Outcome {
     pub(crate) rule: Option<Rule>,
     /// REQ: OBS-001 (review 04-07) — the upstream that answered a forwarded query (0: none).
     pub(crate) upstream: u16,
+    /// REQ: OBS-001 (ADR-202) — this miss's own DNSSEC validation's own time, after its question's
+    /// answer arrived (0: none here).
+    pub(crate) t_dnssec_us: u32,
 }
 
 fn rule_of(a: &wayline_filter::matcher::Attribution, allow: bool) -> Rule {
@@ -2571,6 +2843,78 @@ fn micros(d: Duration) -> u32 {
     u32::try_from(d.as_micros()).unwrap_or(u32::MAX)
 }
 
+/// REQ: DNS-011 (ADR-098) — `msg` with its header's AD bit cleared.
+fn without_ad(msg: &mut [u8]) {
+    let flags = wayline_proto::header::flags(msg).with(wayline_proto::FlagBit::Ad, false);
+    wayline_proto::header::set_flags(msg, flags);
+}
+
+/// REQ: DNS-013 (ADR-202) — EDE 22's text when a client's wait ends without an answer: late
+/// because its miss's validation still runs, or because no upstream answered.
+fn late_text(validating: bool) -> &'static str {
+    if validating {
+        "validation still running"
+    } else {
+        "no upstream answered"
+    }
+}
+
+tokio::task_local! {
+    /// REQ: OBS-001, DNS-013 (ADR-202) — the DNSSEC stage of the resolution a client's miss
+    /// spawned ([`Pipeline::resolve_for_client`]): the task records it, and the client reads it
+    /// when its wait ends. Resolutions no client waits on (prefetches) have none.
+    static VALIDATION: Arc<ValidationStage>;
+}
+
+/// REQ: OBS-001, DNS-013 (ADR-202) — whether a resolution's validation is running, and what it
+/// took once done.
+#[derive(Debug, Default)]
+struct ValidationStage {
+    /// [`Self::RUNNING`] while the validator runs, [`Self::DONE`] after (0: not validated).
+    state: std::sync::atomic::AtomicU8,
+    /// The validation's own time, in microseconds (read once done).
+    took_us: std::sync::atomic::AtomicU32,
+}
+
+impl ValidationStage {
+    const RUNNING: u8 = 1;
+    const DONE: u8 = 2;
+
+    /// Whether the validation is still running, and what it took once done (else 0).
+    fn read(&self) -> (bool, u32) {
+        use std::sync::atomic::Ordering;
+        match self.state.load(Ordering::Acquire) {
+            Self::DONE => (false, self.took_us.load(Ordering::Relaxed)),
+            Self::RUNNING => (true, 0),
+            _ => (false, 0),
+        }
+    }
+
+    /// The running resolution's validation starts (outside a client's resolution: nothing).
+    ///
+    /// REQ: DNS-013 (ADR-202) — only from "not validated": a second try (ADR-197)
+    /// follows a first one whose validation ended without an answer, and the slot keeps saying so
+    /// (the client is told "no upstream answered", not "validation still running").
+    fn started() {
+        use std::sync::atomic::Ordering;
+        let _ = VALIDATION.try_with(|s| {
+            let _ =
+                s.state
+                    .compare_exchange(0, Self::RUNNING, Ordering::Relaxed, Ordering::Relaxed);
+        });
+    }
+
+    /// The running resolution's validation ended; its own time was `took_us` (a second try's
+    /// replaces the first's).
+    fn done(took_us: u32) {
+        use std::sync::atomic::Ordering;
+        let _ = VALIDATION.try_with(|s| {
+            s.took_us.store(took_us, Ordering::Relaxed);
+            s.state.store(Self::DONE, Ordering::Release);
+        });
+    }
+}
+
 impl Pipeline {
     /// REQ: OBS-001, OBS-002 — the query's event, into this thread's ring. Wait-free and
     /// allocation-free (after the thread's first event); reads the name from the request.
@@ -2607,6 +2951,7 @@ impl Pipeline {
             attempts: 0,
             t_total_us: micros(start.elapsed()),
             t_upstream_us: micros(t_upstream),
+            t_dnssec_us: oc.t_dnssec_us,
             resp_size: resp.map_or(0, |r| u16::try_from(r.len()).unwrap_or(u16::MAX)),
             answers: u16::from_be_bytes([hdr(6), hdr(7)]),
         };
@@ -2735,6 +3080,7 @@ impl QueryHandler for Handler {
             group: 0,
             rule: None,
             upstream: 0,
+            t_dnssec_us: 0,
         };
         let resp = self.0.handle_sync(req, meta, out, start, &mut oc);
         // REQ: OBS-002 — counters on the hot path: lock-free, allocation-free. Deferred answers
@@ -3129,6 +3475,129 @@ groups = ["kids"]
         assert!(
             !blocked(&ask("10.0.1.5:1000", "game.example.com")),
             "only for its own group"
+        );
+    }
+
+    /// REQ: FLT-010 (T7.10) — a schedule follows its group across a reload that renumbers the
+    /// groups, before the schedule ticker's next pass: a block-everything schedule stays with
+    /// its group, and so does a list a schedule turns on. The schedule state is computed once,
+    /// at fixed instants; the reload reads no clock.
+    #[test]
+    #[allow(clippy::too_many_lines)] // two reloads, each checked from three groups
+    fn flt_010_a_reload_that_renumbers_groups_keeps_each_schedule_with_its_group() {
+        let schedules = r#"
+[[list]]
+name = "games"
+rules = ["||game.example.com^"]
+
+[[schedule]]
+name = "bedtime"
+action = "block_all"
+tz = "UTC"
+window = [{ days = ["daily"], start = "21:00", end = "07:00" }]
+
+[[schedule]]
+name = "weekend-games"
+action = "enable_lists"
+lists = ["games"]
+tz = "UTC"
+window = [{ days = ["weekends"], start = "12:00", end = "18:00" }]
+"#;
+        let groups = r#"
+[[group]]
+name = "default"
+schedules = ["weekend-games"]
+
+[[group]]
+name = "kids"
+networks = ["10.0.1.0/24"]
+schedules = ["bedtime"]
+"#;
+        // The same groups, with one added in front: `default` moves from 0 to 1, `kids` to 2.
+        let renumbered =
+            format!("[[group]]\nname = \"aaa\"\nnetworks = [\"10.0.2.0/24\"]\n{groups}");
+        let load = |groups: &str| -> wayline_config::Config {
+            wayline_config::Loader::new()
+                .toml_str("t.toml", format!("{schedules}{groups}"))
+                .env(Vec::<(String, String)>::new())
+                .load()
+                .unwrap()
+                .config
+        };
+        let policy = |cfg: &wayline_config::Config| {
+            let clients = Arc::new(ClientTable::from_config(cfg));
+            Policy {
+                quick: Arc::new(wayline_policy::QuickRules::from_config(cfg, &clients)),
+                clients,
+                ..Policy::open()
+            }
+        };
+        let (before, after) = (load(groups), load(&renumbered));
+        let p = Pipeline::new(
+            Settings::default(),
+            Arc::new(Cache::new(CachePolicy::default())),
+            Arc::new(Router::default()),
+            policy(&before),
+        );
+        install_lists(&p, &[("games", "||game.example.com^\n")]);
+        // The ticker's pass at `now` for `cfg`'s groups (as numbered now).
+        let tick = |cfg: &wayline_config::Config, now: i64| {
+            let clients = Arc::clone(&p.current().policy.clients);
+            p.schedules.store(Arc::new(ScheduleNow::compute(
+                cfg,
+                &wayline_config::schedule::compile(cfg),
+                clients.groups(),
+                now,
+            )));
+            p.set_filter(None);
+        };
+        let ask = |peer: &str, name: &str| {
+            let mut out = [0u8; 4096];
+            let meta = RequestMeta {
+                peer: peer.parse().unwrap(),
+                local: None,
+                transport: Transport::Udp,
+                client_id: None,
+            };
+            match Handler(Arc::clone(&p)).handle(&query(name, rtype::A, true), &meta, &mut out) {
+                Response::Ready(len) => out[..len].to_vec(),
+                _ => Vec::new(),
+            }
+        };
+        let blocked =
+            |r: &[u8]| summarize(r).is_ok_and(|s| s.rcode == rcode::NOERROR && s.answers == 1);
+        let (kid, other, new) = ("10.0.1.5:1000", "10.0.0.9:1000", "10.0.2.5:1000");
+        // Monday 2026-10-05 22:00 UTC: bedtime is on for `kids`.
+        let monday_2200: i64 = 1_791_237_600;
+        tick(&before, monday_2200);
+        assert!(blocked(&ask(kid, "www.example.org")), "bedtime blocks kids");
+        assert!(!blocked(&ask(other, "www.example.org")));
+        p.reload(Arc::new(Router::default()), policy(&after));
+        assert!(
+            blocked(&ask(kid, "www.example.org")),
+            "bedtime still blocks kids after the reload"
+        );
+        assert!(
+            !blocked(&ask(other, "www.example.org")),
+            "and not default, now at kids' old index"
+        );
+        assert!(!blocked(&ask(new, "www.example.org")), "nor the new group");
+        // Saturday 13:00 UTC: the weekend games list is on for `default` (index 1 now); a
+        // reload back to the first table puts `default` at 0 and `kids` at 1.
+        tick(&after, monday_2200 + 4 * 86_400 + 15 * 3600);
+        assert!(
+            blocked(&ask(other, "game.example.com")),
+            "games on for default"
+        );
+        assert!(!blocked(&ask(new, "game.example.com")));
+        p.reload(Arc::new(Router::default()), policy(&before));
+        assert!(
+            blocked(&ask(other, "game.example.com")),
+            "the games list stays with default after the reload"
+        );
+        assert!(
+            !blocked(&ask(kid, "game.example.com")),
+            "and not kids, now at default's old index"
         );
     }
 
@@ -4815,6 +5284,299 @@ groups = ["kids"]
         );
     }
 
+    /// The device of the private-reverse tests below that is in the group `kids`, and one in no
+    /// group of its own.
+    const PTR_TABLET: &str = "192.168.1.20";
+    const PTR_OTHER: &str = "192.168.1.30";
+    /// A reverse name in `fd00::/8` (a unique local address).
+    const ULA_PTR: &str =
+        "1.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.d.f.ip6.arpa";
+
+    /// Where one question of the private-reverse tests went: answered here with this response
+    /// code, or forwarded to the one counting upstream it reached (its index), which answered.
+    #[derive(Debug, PartialEq)]
+    enum PtrWent {
+        Here(u16),
+        To(usize),
+        Elsewhere,
+    }
+    const NX: PtrWent = PtrWent::Here(rcode::NXDOMAIN);
+    const TO_PUBLIC: PtrWent = PtrWent::To(0);
+    const TO_FAMILY: PtrWent = PtrWent::To(1);
+    const TO_ROUTER: PtrWent = PtrWent::To(2);
+
+    /// The configuration of the private-reverse tests: three counting upstreams (`public` in
+    /// `default`, `family` in `family`, `router` in `lan`), the tablet in `kids`, and `extra`.
+    fn ptr_config(addrs: [std::net::SocketAddr; 3], extra: &str) -> String {
+        let [public, family, router] = addrs;
+        format!(
+            "[[upstream]]\nname = \"public\"\nurl = \"udp://{public}\"\n\
+             [[upstream]]\nname = \"family\"\nurl = \"udp://{family}\"\n\
+             [[upstream]]\nname = \"router\"\nurl = \"udp://{router}\"\n\
+             [[upstream_group]]\nname = \"default\"\nmembers = [\"public\"]\n\
+             [[upstream_group]]\nname = \"family\"\nmembers = [\"family\"]\n\
+             [[upstream_group]]\nname = \"lan\"\nmembers = [\"router\"]\n\
+             [[client]]\nname = \"tablet\"\nmatch = [\"{PTR_TABLET}\"]\ngroups = [\"kids\"]\n\
+             {extra}"
+        )
+    }
+
+    /// Asks each question of `asks` (from, name, type, where it should go) of a pipeline of its
+    /// own over `cfg` (so no answer comes from a cache), and lists every question that went
+    /// elsewhere.
+    async fn ptr_wrong(
+        what: &str,
+        cfg: &str,
+        counts: &[Arc<std::sync::atomic::AtomicUsize>],
+        asks: &[(&str, &str, u16, PtrWent)],
+    ) -> Vec<String> {
+        use std::sync::atomic::Ordering;
+        let mut wrong = Vec::new();
+        for (peer, name, qtype, want) in asks {
+            let config = wayline_config::Loader::new()
+                .toml_str("t.toml", cfg)
+                .env(Vec::<(String, String)>::new())
+                .load()
+                .unwrap()
+                .config;
+            let (local, report) = wayline_policy::LocalData::from_config(&config);
+            assert!(report.errors.is_empty(), "{:?}", report.errors);
+            let p = Pipeline::new(
+                Settings::default(),
+                Arc::new(Cache::new(CachePolicy::default())),
+                Arc::new(Router::from_config(&config).unwrap()),
+                Policy::from_config(&config, local),
+            );
+            let before: Vec<usize> = counts.iter().map(|c| c.load(Ordering::SeqCst)).collect();
+            let meta = RequestMeta {
+                peer: format!("{peer}:1000").parse().unwrap(),
+                local: None,
+                transport: Transport::Udp,
+                client_id: None,
+            };
+            let mut out = [0u8; 4096];
+            let got =
+                match Handler(Arc::clone(&p)).handle(&query(name, *qtype, true), &meta, &mut out) {
+                    Response::Ready(len) => PtrWent::Here(summarize(&out[..len]).unwrap().rcode),
+                    Response::Deferred(answer) => {
+                        let answered = answer.await.is_some();
+                        let asked: Vec<usize> = counts
+                            .iter()
+                            .zip(&before)
+                            .enumerate()
+                            .filter(|(_, (c, b))| c.load(Ordering::SeqCst) > **b)
+                            .map(|(i, _)| i)
+                            .collect();
+                        match (answered, asked.as_slice()) {
+                            (true, [i]) => PtrWent::To(*i),
+                            _ => PtrWent::Elsewhere,
+                        }
+                    }
+                    Response::Drop | Response::Close => PtrWent::Elsewhere,
+                };
+            if got != *want {
+                wrong.push(format!(
+                    "{what}: {name} type {qtype} from {peer}: {got:?}, expected {want:?}"
+                ));
+            }
+        }
+        wrong
+    }
+
+    /// REQ: DNS-019, DNS-017, UPS-007 (ADR-014, ADR-199, GitHub issue #114) — a reverse lookup of
+    /// a private address from a device whose group has its own `upstreams` is answered here
+    /// (NXDOMAIN) and never reaches that upstream group: only an explicit `[[route]]` forwards it
+    /// (ADR-014). The group's upstreams still get the device's other names, its public reverse
+    /// lookups included; a device in no such group is unchanged; and `[special]
+    /// private_ptr_nxdomain = false` still forwards them, to the group's own upstreams.
+    #[tokio::test]
+    async fn dns_019_private_ptr_stays_local_for_a_groups_own_upstreams() {
+        let (public, at_public) = counting_upstream().await;
+        let (family, at_family) = counting_upstream().await;
+        let (router, at_router) = counting_upstream().await;
+        let counts = [at_public, at_family, at_router];
+        let own = "[[group]]\nname = \"kids\"\nupstreams = \"family\"\n";
+        let cfg = ptr_config([public, family, router], own);
+        let mut wrong = ptr_wrong(
+            "the group's own upstreams",
+            &cfg,
+            &counts,
+            &[
+                (PTR_TABLET, "20.1.168.192.in-addr.arpa", rtype::PTR, NX),
+                (PTR_TABLET, "5.0.0.10.in-addr.arpa", rtype::PTR, NX),
+                (PTR_TABLET, ULA_PTR, rtype::PTR, NX),
+                (PTR_TABLET, "www.example", rtype::A, TO_FAMILY),
+                (PTR_TABLET, "8.8.8.8.in-addr.arpa", rtype::PTR, TO_FAMILY),
+                (PTR_OTHER, "20.1.168.192.in-addr.arpa", rtype::PTR, NX),
+                (PTR_OTHER, "8.8.8.8.in-addr.arpa", rtype::PTR, TO_PUBLIC),
+            ],
+        )
+        .await;
+        // The switch off: every reverse lookup is forwarded, the tablet's to its group's own.
+        let off = ptr_config(
+            [public, family, router],
+            &format!("{own}[special]\nprivate_ptr_nxdomain = false\n"),
+        );
+        wrong.extend(
+            ptr_wrong(
+                "private_ptr_nxdomain = false",
+                &off,
+                &counts,
+                &[
+                    (
+                        PTR_TABLET,
+                        "20.1.168.192.in-addr.arpa",
+                        rtype::PTR,
+                        TO_FAMILY,
+                    ),
+                    (
+                        PTR_OTHER,
+                        "20.1.168.192.in-addr.arpa",
+                        rtype::PTR,
+                        TO_PUBLIC,
+                    ),
+                ],
+            )
+            .await,
+        );
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// REQ: DNS-019, DNS-017, UPS-007 (ADR-014, ADR-199, GitHub issue #114) — a `[[route]]` for a
+    /// reverse zone forwards that zone's private reverse lookups beside a group's own `upstreams`:
+    /// one with `match_group` for that group's devices only (to the group's own resolver, say),
+    /// one without for every device (to the router). The group's other private reverse lookups
+    /// stay here.
+    #[tokio::test]
+    async fn dns_019_private_ptr_follows_a_reverse_route_for_the_group() {
+        let (public, at_public) = counting_upstream().await;
+        let (family, at_family) = counting_upstream().await;
+        let (router, at_router) = counting_upstream().await;
+        let counts = [at_public, at_family, at_router];
+        let own = "[[group]]\nname = \"kids\"\nupstreams = \"family\"\n";
+        let for_kids = ptr_config(
+            [public, family, router],
+            &format!(
+                "{own}[[route]]\nmatch_suffix = [\"168.192.in-addr.arpa\"]\nmatch_group = [\"kids\"]\nupstream_group = \"family\"\n"
+            ),
+        );
+        let mut wrong = ptr_wrong(
+            "a reverse route for the group, to its own upstreams",
+            &for_kids,
+            &counts,
+            &[
+                (
+                    PTR_TABLET,
+                    "20.1.168.192.in-addr.arpa",
+                    rtype::PTR,
+                    TO_FAMILY,
+                ),
+                (PTR_TABLET, "5.0.0.10.in-addr.arpa", rtype::PTR, NX),
+                (PTR_OTHER, "20.1.168.192.in-addr.arpa", rtype::PTR, NX),
+                (PTR_TABLET, "www.example", rtype::A, TO_FAMILY),
+            ],
+        )
+        .await;
+        let for_everyone = ptr_config(
+            [public, family, router],
+            &format!(
+                "{own}[[route]]\nmatch_suffix = [\"168.192.in-addr.arpa\"]\nupstream_group = \"lan\"\n"
+            ),
+        );
+        wrong.extend(
+            ptr_wrong(
+                "a reverse route for every device, to the router",
+                &for_everyone,
+                &counts,
+                &[
+                    (
+                        PTR_TABLET,
+                        "20.1.168.192.in-addr.arpa",
+                        rtype::PTR,
+                        TO_ROUTER,
+                    ),
+                    (
+                        PTR_OTHER,
+                        "20.1.168.192.in-addr.arpa",
+                        rtype::PTR,
+                        TO_ROUTER,
+                    ),
+                    (PTR_TABLET, "5.0.0.10.in-addr.arpa", rtype::PTR, NX),
+                ],
+            )
+            .await,
+        );
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// REQ: DNS-019, DNS-017, UPS-007 (ADR-014, ADR-199, GitHub issue #114) — a `[[route]]` with
+    /// `match_qtype = ["PTR"]` is an explicit route, so it forwards private reverse lookups: with
+    /// `match_group` and the group's own upstream group (what `config check` suggests, and what
+    /// keeps a group's old behaviour), that group's PTR questions go there, while another type of
+    /// question for a private reverse name (the zone's SOA) stays here; without `match_group`,
+    /// every device's PTR questions go to its upstream group, ahead of a group's own upstreams.
+    #[tokio::test]
+    async fn dns_019_private_ptr_follows_a_match_qtype_ptr_route() {
+        let (public, at_public) = counting_upstream().await;
+        let (family, at_family) = counting_upstream().await;
+        let (router, at_router) = counting_upstream().await;
+        let counts = [at_public, at_family, at_router];
+        let own = "[[group]]\nname = \"kids\"\nupstreams = \"family\"\n";
+        let kept = ptr_config(
+            [public, family, router],
+            &format!(
+                "{own}[[route]]\nmatch_group = [\"kids\"]\nmatch_qtype = [\"PTR\"]\nupstream_group = \"family\"\n"
+            ),
+        );
+        let mut wrong = ptr_wrong(
+            "the group's PTR questions, to its own upstreams",
+            &kept,
+            &counts,
+            &[
+                (
+                    PTR_TABLET,
+                    "20.1.168.192.in-addr.arpa",
+                    rtype::PTR,
+                    TO_FAMILY,
+                ),
+                (PTR_TABLET, "5.0.0.10.in-addr.arpa", rtype::PTR, TO_FAMILY),
+                (PTR_TABLET, ULA_PTR, rtype::PTR, TO_FAMILY),
+                (PTR_TABLET, "168.192.in-addr.arpa", rtype::SOA, NX),
+                (PTR_OTHER, "20.1.168.192.in-addr.arpa", rtype::PTR, NX),
+                (PTR_TABLET, "www.example", rtype::A, TO_FAMILY),
+            ],
+        )
+        .await;
+        let every = ptr_config(
+            [public, family, router],
+            &format!("{own}[[route]]\nmatch_qtype = [\"PTR\"]\nupstream_group = \"lan\"\n"),
+        );
+        wrong.extend(
+            ptr_wrong(
+                "every PTR question, to the router",
+                &every,
+                &counts,
+                &[
+                    (
+                        PTR_OTHER,
+                        "20.1.168.192.in-addr.arpa",
+                        rtype::PTR,
+                        TO_ROUTER,
+                    ),
+                    (
+                        PTR_TABLET,
+                        "20.1.168.192.in-addr.arpa",
+                        rtype::PTR,
+                        TO_ROUTER,
+                    ),
+                    (PTR_TABLET, "www.example", rtype::A, TO_FAMILY),
+                ],
+            )
+            .await,
+        );
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
     /// REQ: DNS-019 (ADR-187, GitHub issue #77) — RFC 9462 §6.4: `resolver.arpa` is a locally
     /// served zone. `_dns.resolver.arpa` (SVCB and A) and the apex get NOERROR with no records and
     /// no AD, from a validating client too, and the upstream isn't asked. Before, it was forwarded,
@@ -5481,6 +6243,7 @@ members = [\"u\"]
             upstream: 0,
             attempts: 0,
             t_total_us: 10,
+            t_dnssec_us: 0,
             t_upstream_us: 0,
             resp_size: 60,
             answers: 1,
@@ -5740,6 +6503,14 @@ members = [\"u\"]
 }
 
 #[cfg(test)]
+#[path = "pipeline_flight_tests.rs"]
+mod flight_tests;
+
+#[cfg(test)]
+#[path = "pipeline_stage_tests.rs"]
+mod stage_tests;
+
+#[cfg(test)]
 mod policy_tests {
     use wayline_cache::CachePolicy;
     use wayline_config::{Cidr, RateLimitConfig};
@@ -5967,6 +6738,7 @@ value = "192.168.5.100"
                 group: 0,
                 rule: None,
                 upstream: 0,
+                t_dnssec_us: 0,
             };
             let req = raw.unwrap_or(&buf[..len]);
             let _ = p.handle_sync(req, &meta, &mut out, Instant::now(), &mut oc);

@@ -265,6 +265,22 @@ impl Quality {
         }
     }
 
+    /// REQ: OBS-019 (ADR-201) — a validated question's verdicts: the one it ends with, for the
+    /// member that answered (`upstream`), and, when that answer replaced a bogus one asked again
+    /// at another member, the bogus verdict for the member that gave it (`retried_from`, 0: none).
+    /// A retry that was bogus too ends with the first member's verdict, so only that one counts.
+    pub(crate) fn note_validation(
+        &self,
+        upstream: u16,
+        verdict: wayline_upstream::dnssec::Verdict,
+        retried_from: u16,
+    ) {
+        self.note_dnssec(upstream, verdict);
+        if retried_from != 0 {
+            self.note_dnssec(retried_from, wayline_upstream::dnssec::Verdict::Bogus);
+        }
+    }
+
     fn note_check(&self, upstream: u16, result: Agreement, keep: usize, d: Option<Disagreement>) {
         lock(&self.checks).entry(upstream).or_default()[result as usize] += 1;
         if let Some(d) = d {
@@ -606,6 +622,37 @@ mod tests {
         assert_eq!(v.recent.len(), 3, "kept at most 3");
         assert_eq!(v.recent[0].name, "n4.example", "newest first");
         assert_eq!(v.recent[0].upstream, "family-dns");
+    }
+
+    /// REQ: OBS-019 (ADR-201) — a question validated once more at another member
+    /// counts the bogus verdict for the member that gave it and the served one for the member that
+    /// answered; a retry that was bogus too counts once, for the first member.
+    #[test]
+    fn obs_019_a_retried_question_counts_each_members_verdict() {
+        use wayline_upstream::dnssec::Verdict;
+        let q = Quality::default();
+        q.note_validation(2, Verdict::Secure, 1);
+        assert_eq!(
+            q.dnssec_counts(1),
+            [0, 0, 1, 0],
+            "bogus, for the member that gave it"
+        );
+        assert_eq!(
+            q.dnssec_counts(2),
+            [1, 0, 0, 0],
+            "secure, for the member that answered"
+        );
+        q.note_validation(1, Verdict::Bogus, 0);
+        assert_eq!(
+            q.dnssec_counts(1),
+            [0, 0, 2, 0],
+            "bogus there too: the first member's, once"
+        );
+        assert_eq!(
+            q.dnssec_counts(2),
+            [1, 0, 0, 0],
+            "nothing for the second member"
+        );
     }
 
     // REQ: OBS-019 — one forwarded answer in `sample_every` is sampled; off by default.

@@ -24,6 +24,9 @@ struct Route {
     client_groups: Vec<String>,
     qtypes: Vec<u16>,
     target: usize,
+    /// REQ: DNS-019, UPS-007 (ADR-199) — made from a client group's own `[[group]] upstreams`
+    /// (ADR-096), not written as a `[[route]]`.
+    from_group: bool,
 }
 
 /// The selected group plus a cache view ID that keeps answers from different groups apart.
@@ -31,8 +34,13 @@ struct Route {
 pub struct Selection<'a> {
     pub group: &'a Arc<Group>,
     pub view: u16,
-    /// True if an explicit `[[route]]` matched (not just the default group).
+    /// True if a route chose the group: an explicit `[[route]]`, or a client group's own
+    /// `[[group]] upstreams` (`by_group_upstreams` says which). False for the default group.
     pub routed: bool,
+    /// REQ: DNS-019, UPS-007 (ADR-199) — the route that chose the group was made from a client
+    /// group's own `[[group]] upstreams`, not written as a `[[route]]`. Such a route matches
+    /// every name but, unlike an explicit one, doesn't forward a private reverse lookup.
+    pub by_group_upstreams: bool,
     /// REQ: DNS-019, UPS-007 (ADR-187) — the label count of the suffix that chose the route
     /// (`resolver.arpa`: 2). 0 for the default group and for a route without a suffix (a
     /// `[[group]] upstreams`, `match_group` or `match_qtype` route, or one for `.`), which matches
@@ -301,12 +309,17 @@ fn build_upstreams<'c>(
             _ if ep.protocol == Protocol::Recursive => None,
             // The proxy resolves the name (REQ: UPS-010).
             (Host::Name(_), true) if proxy.is_some() => None,
-            (Host::Name(_), false) => Some(Arc::new(Bootstrap::new(
-                u.bootstrap
-                    .iter()
-                    .map(|ip| SocketAddr::new(*ip, 53))
-                    .collect(),
-            ))),
+            // REQ: UPS-009 (ADR-192) — the upstream's own bootstrap servers follow its `loop_tag`;
+            // the system resolvers below are shared by every upstream without its own, and keep it.
+            (Host::Name(_), false) => Some(Arc::new(
+                Bootstrap::new(
+                    u.bootstrap
+                        .iter()
+                        .map(|ip| SocketAddr::new(*ip, 53))
+                        .collect(),
+                )
+                .with_loop_tag(u.loop_tag),
+            )),
             (Host::Name(_), true) => {
                 let bs =
                     system_bootstrap.get_or_insert_with(|| Arc::new(Bootstrap::system(&listen)));
@@ -374,6 +387,8 @@ fn build_upstreams<'c>(
             }
             .with_ipv6(u.recursive.ipv6),
             self_probe: false,
+            // REQ: UPS-009 (ADR-192)
+            loop_tag: u.loop_tag,
         };
         match Upstream::build(id, u.name.as_str(), ep, &opts, tls) {
             Ok(up) => {
@@ -418,51 +433,7 @@ impl Router {
             by_name.insert(g.name.to_string(), groups.len());
             groups.push(Arc::new(Group::new(g.name.as_str(), members, strategy)));
         }
-        let mut routes = Vec::new();
-        for (i, r) in cfg.route.iter().enumerate() {
-            let Some(&target) = by_name.get(r.upstream_group.as_str()) else {
-                continue;
-            };
-            let mut suffixes = Vec::new();
-            for s in &r.match_suffix {
-                match NameBuf::from_presentation(s) {
-                    Ok(n) => suffixes.push(n),
-                    Err(e) => errors.push(format!("route[{i}]: invalid suffix `{s}`: {e}")),
-                }
-            }
-            let mut qtypes = Vec::new();
-            for t in &r.match_qtype {
-                match parse_qtype(t) {
-                    Some(v) => qtypes.push(v),
-                    None => errors.push(format!("route[{i}]: unknown qtype `{t}`")),
-                }
-            }
-            routes.push(Route {
-                suffixes,
-                client_groups: r.match_group.iter().map(ToString::to_string).collect(),
-                qtypes,
-                target,
-            });
-        }
-        // REQ: UPS-007 (T9.25) — `[[group]] upstreams`: a route for the group's clients, after
-        // the explicit ones (so they win ties), highest priority first (a device in several
-        // groups goes where its primary group says).
-        let mut own: Vec<_> = cfg
-            .group
-            .iter()
-            .enumerate()
-            .filter_map(|(i, g)| {
-                let target = *by_name.get(g.upstreams.as_deref()?)?;
-                Some((std::cmp::Reverse(g.priority), i, g.name.to_string(), target))
-            })
-            .collect();
-        own.sort();
-        routes.extend(own.into_iter().map(|(_, _, name, target)| Route {
-            suffixes: Vec::new(),
-            client_groups: vec![name],
-            qtypes: Vec::new(),
-            target,
-        }));
+        let routes = routes(cfg, &by_name, &mut errors);
         let default = by_name.get("default").copied();
         if errors.is_empty() {
             Ok(Self {
@@ -477,6 +448,83 @@ impl Router {
         }
     }
 
+    /// REQ: UPS-007, OPS-009 (ADR-204) — this router's upstreams and upstream groups (the same
+    /// handles: their health state, pooled connections, bootstrap cache and the groups' strategy
+    /// state go on) with the routes of `cfg`. For a reload whose `[[upstream]]`,
+    /// `[[upstream_group]]` and `[[route]]` are this router's and whose `[[group]]` routes (a
+    /// group's `upstreams` or `priority`) changed. Reload path only: the query path never builds
+    /// routes.
+    pub fn with_routes_from(&self, cfg: &Config) -> Result<Self, Vec<String>> {
+        let mut errors = Vec::new();
+        let routes = routes(cfg, &self.by_name, &mut errors);
+        if errors.is_empty() {
+            Ok(Self {
+                groups: self.groups.clone(),
+                by_name: self.by_name.clone(),
+                routes,
+                default: self.default,
+                upstreams: self.upstreams.clone(),
+            })
+        } else {
+            Err(errors)
+        }
+    }
+}
+
+/// The routes of `cfg` over the upstream groups `by_name` (name to index): the `[[route]]`
+/// entries, then one per `[[group]]` with `upstreams`.
+fn routes(cfg: &Config, by_name: &HashMap<String, usize>, errors: &mut Vec<String>) -> Vec<Route> {
+    let mut routes = Vec::new();
+    for (i, r) in cfg.route.iter().enumerate() {
+        let Some(&target) = by_name.get(r.upstream_group.as_str()) else {
+            continue;
+        };
+        let mut suffixes = Vec::new();
+        for s in &r.match_suffix {
+            match NameBuf::from_presentation(s) {
+                Ok(n) => suffixes.push(n),
+                Err(e) => errors.push(format!("route[{i}]: invalid suffix `{s}`: {e}")),
+            }
+        }
+        let mut qtypes = Vec::new();
+        for t in &r.match_qtype {
+            match parse_qtype(t) {
+                Some(v) => qtypes.push(v),
+                None => errors.push(format!("route[{i}]: unknown qtype `{t}`")),
+            }
+        }
+        routes.push(Route {
+            suffixes,
+            client_groups: r.match_group.iter().map(ToString::to_string).collect(),
+            qtypes,
+            target,
+            from_group: false,
+        });
+    }
+    // REQ: UPS-007 (T9.25) — `[[group]] upstreams`: a route for the group's clients, after
+    // the explicit ones (so they win ties), highest priority first (a device in several
+    // groups goes where its primary group says).
+    let mut own: Vec<_> = cfg
+        .group
+        .iter()
+        .enumerate()
+        .filter_map(|(i, g)| {
+            let target = *by_name.get(g.upstreams.as_deref()?)?;
+            Some((std::cmp::Reverse(g.priority), i, g.name.to_string(), target))
+        })
+        .collect();
+    own.sort();
+    routes.extend(own.into_iter().map(|(_, _, name, target)| Route {
+        suffixes: Vec::new(),
+        client_groups: vec![name],
+        qtypes: Vec::new(),
+        target,
+        from_group: true,
+    }));
+    routes
+}
+
+impl Router {
     /// Builds a router directly (tests, embedding).
     pub fn from_groups(groups: Vec<Arc<Group>>) -> Self {
         let by_name: HashMap<_, _> = groups
@@ -509,7 +557,10 @@ impl Router {
         q: &Question,
         client_groups: &[S],
     ) -> Option<Selection<'_>> {
-        let mut best: Option<(usize, usize)> = None; // (suffix label count, target)
+        // (suffix label count, target, made from a group's own upstreams). The explicit routes
+        // come first and a later route wins only with a longer suffix, so a group's own route
+        // chooses only when no explicit route matches (ADR-096, ADR-199).
+        let mut best: Option<(usize, usize, bool)> = None;
         for r in &self.routes {
             if !r.qtypes.is_empty() && !r.qtypes.contains(&q.qtype) {
                 continue;
@@ -532,17 +583,18 @@ impl Router {
                     .max()
             };
             if let Some(d) = depth
-                && best.is_none_or(|(bd, _)| d > bd)
+                && best.is_none_or(|(bd, _, _)| d > bd)
             {
-                best = Some((d, r.target));
+                best = Some((d, r.target, r.from_group));
             }
         }
-        let idx = best.map(|(_, t)| t).or(self.default)?;
+        let idx = best.map(|(_, t, _)| t).or(self.default)?;
         Some(Selection {
             group: &self.groups[idx],
             view: u16::try_from(idx).unwrap_or(u16::MAX),
             routed: best.is_some(),
-            suffix_labels: best.map_or(0, |(d, _)| d),
+            by_group_upstreams: best.is_some_and(|(_, _, g)| g),
+            suffix_labels: best.map_or(0, |(d, _, _)| d),
         })
     }
 
@@ -562,4 +614,207 @@ impl Router {
 /// Parses `A`, `aaaa`, `PTR`, ..., or `TYPE65`.
 pub fn parse_qtype(s: &str) -> Option<u16> {
     wayline_proto::rtype::from_name(s)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::{IpAddr, Ipv4Addr};
+
+    use wayline_proto::{ResponseBuilder, parse_query, rcode, rtype};
+    use tokio::net::UdpSocket;
+    use tokio::sync::mpsc::unbounded_channel;
+
+    use super::*;
+
+    /// REQ: UPS-009 (ADR-192) — an upstream's own `bootstrap` servers follow its `loop_tag`: with
+    /// `false`, the lookups of its host name carry no loop-detection option either; at the default
+    /// they carry this node's tag. The system resolvers (for a hostname upstream without
+    /// `bootstrap`) are shared by every such upstream and always carry it.
+    #[tokio::test]
+    async fn ups_009_bootstrap_follows_the_upstreams_loop_tag() {
+        // The tag of this test binary (the first call wins; `upstream.rs`'s tests set the same).
+        crate::set_node_tag(0x5EED);
+        let cfg = wayline_config::Loader::new()
+            .toml_str(
+                "t.toml",
+                r#"[[upstream]]
+name = "plain"
+url = "tls://dns.example"
+bootstrap = ["192.0.2.53"]
+loop_tag = false
+
+[[upstream]]
+name = "tagged"
+url = "tls://dns.example"
+bootstrap = ["192.0.2.53"]
+
+[[upstream_group]]
+name = "default"
+members = ["plain", "tagged"]
+"#,
+            )
+            .env(Vec::<(String, String)>::new())
+            .load()
+            .map_err(|e| format!("{e:?}"))
+            .unwrap()
+            .config;
+        let router = Router::from_config(&cfg).unwrap();
+        let tags = |name: &str| {
+            router
+                .upstreams()
+                .iter()
+                .find(|u| u.name == name)
+                .and_then(|u| u.bootstrap())
+                .map(|b| b.loop_tag())
+        };
+        assert_eq!(tags("plain"), Some(false), "its own bootstrap follows it");
+        assert_eq!(tags("tagged"), Some(true), "at the default");
+        assert!(
+            Bootstrap::system(&[]).loop_tag(),
+            "the shared system bootstrap keeps the tag"
+        );
+
+        // What a lookup through such servers sends: a bootstrap server on a port of its own
+        // records the loop tag of each query (the A, then the AAAA lookup of a name).
+        let s = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let server = s.local_addr().unwrap();
+        let (tx, mut seen) = unbounded_channel();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 1500];
+            while let Ok((n, from)) = s.recv_from(&mut buf).await {
+                let mut out = [0u8; 512];
+                let (tag, len) = {
+                    let q = parse_query(&buf[..n]).unwrap();
+                    let tag = q.edns.and_then(|e| e.loop_tag()).map(<[u8]>::to_vec);
+                    let mut b = ResponseBuilder::new(&q, &mut out, rcode::NOERROR).unwrap();
+                    if q.qtype == rtype::A {
+                        b.answer_a(300, Ipv4Addr::new(192, 0, 2, 7)).unwrap();
+                    }
+                    (tag, b.finish(None).unwrap())
+                };
+                let _ = tx.send(tag);
+                let _ = s.send_to(&out[..len], from).await;
+            }
+        });
+        // A bounded wait for each recorded query: a lookup that never leaves fails, not hangs.
+        let mut next = async || {
+            tokio::time::timeout(Duration::from_secs(2), seen.recv())
+                .await
+                .expect("the bootstrap server received a query in time")
+                .unwrap()
+        };
+        let ip = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 7));
+        let plain = Bootstrap::new(vec![server]).with_loop_tag(false);
+        assert_eq!(plain.resolve("plain.example").await.unwrap(), [ip]);
+        assert_eq!(next().await, None, "the A lookup, untagged");
+        assert_eq!(next().await, None, "the AAAA lookup, untagged");
+        let tagged = Bootstrap::new(vec![server]);
+        assert_eq!(tagged.resolve("tagged.example").await.unwrap(), [ip]);
+        let ours = Some(0x5EED_u64.to_be_bytes().to_vec());
+        assert_eq!(next().await, ours, "the A lookup, tagged");
+        assert_eq!(next().await, ours, "the AAAA lookup, tagged");
+    }
+
+    /// Two upstreams, `default` and two other upstream groups, a `[[route]]`, then `groups`.
+    fn with_groups(groups: &str) -> wayline_config::Config {
+        let toml = format!(
+            "[[upstream]]\nname = \"a\"\nurl = \"udp://192.0.2.1:53\"\n\
+             [[upstream]]\nname = \"b\"\nurl = \"udp://192.0.2.2:53\"\n\
+             [[upstream_group]]\nname = \"default\"\nmembers = [\"a\"]\n\
+             [[upstream_group]]\nname = \"via-a\"\nmembers = [\"a\"]\n\
+             [[upstream_group]]\nname = \"via-b\"\nmembers = [\"b\"]\n\
+             [[route]]\nmatch_suffix = [\"home.arpa\"]\nupstream_group = \"via-a\"\n\
+             {groups}"
+        );
+        wayline_config::Loader::new()
+            .toml_str("t.toml", toml)
+            .env(Vec::<(String, String)>::new())
+            .load()
+            .map_err(|e| format!("{e:?}"))
+            .unwrap()
+            .config
+    }
+
+    /// REQ: UPS-007, OPS-009 (ADR-204) — for two configurations that differ only in `[[group]]`,
+    /// a running router's routes built again from the second (`with_routes_from`) are the routes
+    /// a new router of the second has, over the running router's own upstreams and upstream
+    /// groups (the same handles), with its name index and `default`: a group's upstreams
+    /// changed, a priority swap, a rename, an equal-priority reorder, a group whose upstreams are
+    /// `default`, a group added, and a group's upstreams removed.
+    #[test]
+    fn ups_007_routes_from_a_running_router_match_a_new_build() {
+        let g = |name: &str, upstreams: Option<&str>, priority: i32| {
+            let upstreams = upstreams
+                .map(|u| format!("upstreams = \"{u}\"\n"))
+                .unwrap_or_default();
+            format!("[[group]]\nname = \"{name}\"\n{upstreams}priority = {priority}\n")
+        };
+        let cases = [
+            (
+                "a group's upstreams changed",
+                g("Kids", Some("via-a"), 0),
+                g("Kids", Some("via-b"), 0),
+            ),
+            (
+                "a priority swap",
+                g("G1", Some("via-a"), 10) + &g("G2", Some("via-b"), 0),
+                g("G1", Some("via-a"), 0) + &g("G2", Some("via-b"), 10),
+            ),
+            (
+                "a rename",
+                g("Kids", Some("via-b"), 0),
+                g("Teens", Some("via-b"), 0),
+            ),
+            (
+                "an equal-priority reorder",
+                g("G1", Some("via-a"), 5) + &g("G2", Some("via-b"), 5),
+                g("G2", Some("via-b"), 5) + &g("G1", Some("via-a"), 5),
+            ),
+            (
+                "upstreams = \"default\"",
+                g("Kids", Some("via-b"), 0),
+                g("Kids", Some("default"), 0),
+            ),
+            ("a group added", String::new(), g("Kids", Some("via-b"), 0)),
+            (
+                "a group's upstreams removed",
+                g("Kids", Some("via-b"), 0),
+                g("Kids", None, 0),
+            ),
+        ];
+        for (what, before, after) in cases {
+            let (before, after) = (with_groups(&before), with_groups(&after));
+            let running = Router::from_config(&before).unwrap();
+            let fresh = Router::from_config(&after).unwrap();
+            let rebuilt = running.with_routes_from(&after).unwrap();
+            let routes_of = |r: &Router| format!("{:?}", r.routes);
+            assert_eq!(routes_of(&rebuilt), routes_of(&fresh), "{what}");
+            assert_ne!(
+                routes_of(&rebuilt),
+                routes_of(&running),
+                "{what}: the routes changed"
+            );
+            assert_eq!(rebuilt.default, running.default, "{what}");
+            assert_eq!(rebuilt.default, fresh.default, "{what}");
+            assert_eq!(rebuilt.by_name, running.by_name, "{what}");
+            assert_eq!(rebuilt.upstreams.len(), running.upstreams.len(), "{what}");
+            assert!(
+                rebuilt
+                    .upstreams
+                    .iter()
+                    .zip(&running.upstreams)
+                    .all(|(n, o)| Arc::ptr_eq(n, o)),
+                "{what}: the same upstreams"
+            );
+            assert_eq!(rebuilt.groups.len(), running.groups.len(), "{what}");
+            assert!(
+                rebuilt
+                    .groups
+                    .iter()
+                    .zip(&running.groups)
+                    .all(|(n, o)| Arc::ptr_eq(n, o)),
+                "{what}: the same upstream groups"
+            );
+        }
+    }
 }

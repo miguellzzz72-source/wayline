@@ -76,11 +76,45 @@ fn build_fetcher(cfg: &Config) -> Result<Arc<Fetcher>, String> {
     )))
 }
 
-/// What `/metrics` reads: fetch state and the last compile.
+/// What `/metrics` reads: fetch state and the last compile. REQ: FLT-004 (ADR-206) — and what
+/// Check now and Refresh now use: the fetcher, the compiler's signal, and their limits.
 #[derive(Debug)]
 pub(crate) struct ListsShared {
     pub(crate) fetcher: Arc<Fetcher>,
     pub(crate) compiled: Mutex<Option<Compiled>>,
+    /// Tells the compiler that stored content changed (Refresh now's `Updated`; the fetch loop
+    /// holds the other sender).
+    pub(crate) changed: watch::Sender<u64>,
+    /// One check and one refresh per list every 10 s, two at once.
+    pub(crate) limits: crate::list_now::Limits,
+}
+
+impl ListsShared {
+    /// The shared state of `fetcher`, whose stored changes go to `changed`.
+    pub(crate) fn new(fetcher: Arc<Fetcher>, changed: watch::Sender<u64>) -> Self {
+        Self {
+            fetcher,
+            compiled: Mutex::new(None),
+            changed,
+            limits: crate::list_now::Limits::default(),
+        }
+    }
+
+    /// The shared state of a fetcher no compiler listens to (tests).
+    #[cfg(test)]
+    pub(crate) fn detached(fetcher: Arc<Fetcher>) -> Self {
+        Self::new(fetcher, watch::channel(0).0)
+    }
+}
+
+/// REQ: FLT-004 — a list's state as `GET /api/v1/lists` shows it: `failed` (no copy, and the
+/// last attempt failed), `ok` (a copy serves), or `pending` (never downloaded yet).
+pub(crate) fn state_of(meta: Option<&wayline_filter::fetch::ListMeta>) -> &'static str {
+    match meta {
+        Some(m) if m.last_error.is_some() && !m.has_content() => "failed",
+        Some(m) if m.has_content() => "ok",
+        _ => "pending",
+    }
 }
 
 /// The newest snapshot on disk.
@@ -146,10 +180,7 @@ impl Lists {
         let (compile_tx, compile_rx) = watch::channel(Arc::new(compile_specs(
             &wayline_config::services::expand(cfg),
         )));
-        let shared = Arc::new(ListsShared {
-            fetcher: Arc::clone(&fetcher),
-            compiled: Mutex::new(None),
-        });
+        let shared = Arc::new(ListsShared::new(Arc::clone(&fetcher), changed_tx.clone()));
         let settings = CompileSettings::from_config(cfg);
         let tasks = vec![
             tokio::spawn(Arc::clone(&fetcher).run(specs_rx, changed_tx)),

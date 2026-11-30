@@ -424,6 +424,22 @@ pub struct Listener {
     /// Accept PROXY protocol v2 (TCP-based listeners only).
     #[serde(default)]
     pub proxy_protocol: bool,
+    /// REQ: DNS-003, DNS-020 (ADR-194) — `doh` only, with `proxy_protocol` or `x_forwarded_for`:
+    /// the proxies in front of this listener (e.g. `["10.0.5.20/32"]`). Only they may connect;
+    /// any other address is closed at once. A connection or request that then names no usable
+    /// client (a PROXY `LOCAL` or address-less header, a missing or unreadable `X-Forwarded-For`,
+    /// an unspecified or loopback address) is refused, never answered as the proxy. With
+    /// `x_forwarded_for`, these are also the hops skipped. List only your proxies, never a whole
+    /// network: each address listed can name any client. Default: none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trusted_proxies: Vec<Cidr>,
+    /// REQ: DNS-003 (ADR-194) — `doh` only, with `trusted_proxies`, not with `proxy_protocol`: the
+    /// client's address is the rightmost `X-Forwarded-For` entry that isn't in `trusted_proxies`
+    /// (as for `[api] trusted_proxies`). `X-Real-IP` and `Forwarded` are never read. Such a
+    /// listener sends no `Alt-Svc` and takes client IDs from the URL path only (the SNI is the
+    /// proxy's). Default: false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub x_forwarded_for: bool,
     /// Connections open at once on this listener (default 1,024); more are refused. Not for
     /// `udp`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -444,6 +460,8 @@ impl Listener {
             path: None,
             tls: None,
             proxy_protocol: false,
+            trusted_proxies: Vec::new(),
+            x_forwarded_for: false,
             max_connections: None,
             max_connections_per_address: None,
         }
@@ -554,6 +572,21 @@ pub struct Upstream {
     /// (IPv4) or /56 (IPv6), for public clients only, with answers cached per subnet.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ecs: Option<SafeString>,
+    /// REQ: UPS-009 (ADR-192) — send the loop-detection EDNS option (code 65429, with this node's
+    /// random tag) in every query forwarded to this upstream and to its own `bootstrap` servers,
+    /// so a query that comes back to this node is dropped instead of going round. On by default.
+    /// `false` leaves it out, for a resolver that drops every query carrying an EDNS option it
+    /// doesn't know. It doesn't fix a loop, it hides one: keep it on for any upstream that can
+    /// send queries back to this node. `false` is refused on a `recursive://` upstream (which
+    /// never sends the option) and toward this node, as far as the configuration tells: a
+    /// loopback or unspecified address, `localhost` or a name under it, or a `[[listen]]`
+    /// address on any port, in the URL or in `bootstrap`. Validation reads no host, so it
+    /// doesn't see the machine's other addresses or names, a DNS stamp's address, or a resolver
+    /// that forwards back. Not written while it is on. Don't write this key until every node
+    /// runs this version: an older node refuses it in its own file, and in a shared
+    /// configuration (where only `false` is written) it stops converging.
+    #[serde(default = "default_true", skip_serializing_if = "is_default_loop_tag")]
+    pub loop_tag: bool,
     /// Free-form labels.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub labels: Vec<SafeString>,
@@ -569,6 +602,13 @@ pub struct Upstream {
     /// node can reach, like a Kubernetes cluster's `CoreDNS`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub node_only: bool,
+}
+
+// REQ: UPS-009, CLU-010 (ADR-192) — not written while it is on, so a node that doesn't know the
+// key (a rolling upgrade; `[[upstream]]` refuses unknown fields) still reads the shared config.
+#[allow(clippy::trivially_copy_pass_by_ref)] // serde's `skip_serializing_if` takes a reference
+const fn is_default_loop_tag(on: &bool) -> bool {
+    *on
 }
 
 /// Options for a `recursive://` upstream (`spec/03` §6).
@@ -650,7 +690,11 @@ pub struct UpstreamGroup {
     pub members: Vec<SafeString>,
     #[serde(default)]
     pub strategy: Strategy,
-    /// How many members to race (strategy `parallel` only).
+    /// How many members to race at once (strategy `parallel` only): the healthy ones with the
+    /// lowest response time. Between 2 and the number of members. The others start one at a
+    /// time, after a hedge delay (about 3 × the last started member's usual time + 10 ms, at
+    /// least 20 ms) or as soon as an attempt fails. Set it to the number of members to ask
+    /// every member at once.
     #[serde(default = "default_parallel_fanout")]
     pub parallel_fanout: u8,
     /// REQ: CLU-006, FLT-017 — keep this group on this node only (like `upstream.node_only`).
@@ -1237,14 +1281,17 @@ const fn default_zone_negative_ttl() -> u32 {
 pub struct RouterConfig {
     /// Unique name (logs, the leases' source).
     pub name: SafeString,
-    /// `unifi` (UniFi OS consoles and the Network application), `opnsense`, or `mikrotik`
-    /// (RouterOS v7, through its REST API).
+    /// `unifi` (UniFi OS consoles and the Network application), `opnsense`, `mikrotik`
+    /// (RouterOS v7, through its REST API), or `fritzbox` (in the configuration file only).
     #[serde(rename = "type")]
     pub kind: RouterKind,
     /// The console or controller: `https://192.168.1.1` (UniFi OS), `https://controller:8443`
     /// (Network application), `https://opnsense.lan`, `https://192.168.88.1` (MikroTik, the
     /// `www-ssl` service).
     pub url: SafeString,
+    /// FRITZ!Box: IPv4 client networks whose Hosts entries this router may supply.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub client_subnets: Vec<SafeString>,
     /// UniFi: the site (default `default`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub site: Option<SafeString>,
@@ -1310,6 +1357,7 @@ pub enum RouterKind {
     Opnsense,
     /// REQ: T8.2 (ADR-185) — MikroTik RouterOS v7: the DHCP server's leases over the REST API.
     Mikrotik,
+    Fritzbox,
 }
 
 /// REQ: OBS-010 (T7.12, `spec/06` §8) — alerts: rules checked on the primary (or a standalone
@@ -1976,7 +2024,7 @@ impl Default for SupportConfig {
 
 /// REQ: OPS-012 (ADR-163, GitHub issue #7) — the watchdog. A thread outside the runtime checks
 /// every 5 s that the runtime runs a task and that this node's own UDP listener answers; when
-/// neither has passed for `stall_secs` it writes a dump under `<data_dir>/watchdog/` and, with
+/// either one hasn't passed for `stall_secs` it writes a dump under `<data_dir>/watchdog/` and, with
 /// `action = "restart"`, exits (status 70) so the supervisor (systemd, Compose, Kubernetes)
 /// starts the node again. Restart-only. Node-local.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -2043,7 +2091,8 @@ pub struct SpecialConfig {
     /// `localhost` and `*.localhost` → `127.0.0.1` / `::1` (RFC 6761 §6.3).
     pub localhost: bool,
     /// Reverse lookups for private addresses → NXDOMAIN instead of asking public upstreams,
-    /// unless a local record or route covers them (Pi-hole "bogus-priv").
+    /// unless a local record or an explicit `[[route]]` covers them; a group's own `upstreams`
+    /// don't (Pi-hole "bogus-priv"; ADR-014, ADR-199).
     pub private_ptr_nxdomain: bool,
     /// CHAOS-class `version.bind`, `id.server`, ... → REFUSED.
     pub refuse_chaos: bool,

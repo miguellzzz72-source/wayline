@@ -343,7 +343,7 @@ pub fn tools() -> Vec<Tool> {
         // REQ: OBS-025 (T13.3)
         Tool {
             name: "identify_device",
-            description: "Read-only. What kind of device an address is: a guess from its MAC vendor, the names it announces, and the domains it talks to, scored against Wayline's catalog (e.g. \"Roku player, likely\"), with the evidence (matched domains, vendor, name), a runner-up when close, and suggestedGroup when a group's device_classes asks for that kind. A device's configured kind wins (source override). Give an IP or a named device. For an IP it also says how that address is recognized now (`recognition`: the configured device and how, `identifiedBy`), and, with config:read (not restricted to a group), the MAC address a device there could be named by (`mac`, where it comes from in `macFrom`: neighbor, router or peer, `macShared` when the router reports it at several addresses and `macRandomized` for a made-up Wi-Fi address). Needs analytics:read.",
+            description: "Read-only. What kind of device an address is: a guess from its MAC vendor, the names it announces, and the domains it talks to, scored against Wayline's catalog (e.g. \"Roku player, likely\"), with the evidence (matched domains, vendor, name), a runner-up when close, and suggestedGroup when a group's device_classes asks for that kind. A device's configured kind wins (source override). Give an IP or a named device (one named only by its MAC is looked up where that MAC is recognized now; `client` says the address). For an IP it also says how that address is recognized now (`recognition`: the configured device and how, `identifiedBy`), and, with config:read (not restricted to a group), the MAC address a device there could be named by (`mac`, where it comes from in `macFrom`: neighbor, router or peer, `macShared` when the router reports it at several addresses and `macRandomized` for a made-up Wi-Fi address), or, when no MAC is offered though a router lists the address, why in `macWithheld`: router_stale, router_uncertain, unusable_mac, member_withheld or router_macs_off. Needs analytics:read.",
             input_schema: || {
                 json!({"type": "object", "properties": {
                 "client": {"type": "string", "description": "The device's IP, or its name."}
@@ -1652,6 +1652,33 @@ pub fn write_tools() -> Vec<WriteTool> {
                     path: "/api/v1/checks/list".into(),
                     summary: format!("Check the list {what}"),
                     body: Some(l),
+                    merge: None,
+                })
+            },
+        },
+        // REQ: FLT-004, API-002 (ADR-206) — Check now of a configured list: nothing changes, but
+        // the node that downloads lists reaches out for it, so it needs the scope that saves a list
+        // and is audited, as check_list. Refresh now has no tool: it is an operator's button, and
+        // agent tokens are refused.
+        WriteTool {
+            name: "check_configured_list",
+            description: "Changes nothing (audited). Checks a saved filter list now: the node that downloads lists (in a cluster, the primary) downloads its saved source once, with the configured size limit and timeout (or reads its file or rules), and says what a refresh would do with it: outcome updated (new content), unchanged, held (it shrank too much and waits for a second look) or failed (why it was refused or didn't arrive). Returns ok, the rules, how many lines it couldn't use and why (never their text), the size, the time, and the node that ran it. The list's stored copy and state stay as they were. At most one check of a list every 10 seconds (429 with Retry-After). Use it on a list list_effectiveness shows failing; refreshing a list is an operator's action in the UI. Needs the config:write:lists scope.",
+            input_schema: || {
+                json!({"type": "object", "properties": {
+                "name": {"type": "string", "description": "The configured list, as list_effectiveness names it."},
+                "reason": reason_schema()
+            }, "required": ["name", "reason"], "additionalProperties": false})
+            },
+            effect: Effect::Immediate,
+            destructive: false,
+            write: |a| {
+                let name = s(a, "name")
+                    .ok_or("`name` (a configured list, from list_effectiveness) is required")?;
+                Ok(Write {
+                    method: "POST",
+                    path: format!("/api/v1/lists/{}/check", enc(&name)),
+                    summary: format!("Check the list {name} now"),
+                    body: None,
                     merge: None,
                 })
             },
@@ -3190,6 +3217,35 @@ mod tests {
         assert_eq!(g.body.unwrap()["block_mode"], "nxdomain");
         assert_eq!(g.merge, Some(("group", "kids".to_owned())));
         assert!((find("pause_blocking").write)(&json!({})).is_err());
+    }
+
+    // REQ: FLT-004, API-002 (ADR-206) — Check now of a configured list is a tool that changes
+    // nothing (a name and a reason); its name stays in its path segment. Refresh now is no tool.
+    #[test]
+    fn flt_004_check_now_is_a_tool_and_refresh_now_is_not() {
+        let t = write_tools();
+        let tool = t
+            .iter()
+            .find(|x| x.name == "check_configured_list")
+            .unwrap();
+        let w = (tool.write)(&json!({"name": "hagezi-pro", "reason": "it shows failed"})).unwrap();
+        assert_eq!(
+            (w.method, w.path.as_str()),
+            ("POST", "/api/v1/lists/hagezi-pro/check")
+        );
+        assert!(w.body.is_none());
+        assert!((tool.write)(&json!({"reason": "r"})).is_err());
+        let w = (tool.write)(&json!({"name": "../users", "reason": "r"})).unwrap();
+        assert_eq!(w.path, "/api/v1/lists/..%2Fusers/check");
+        assert!(!tool.destructive && matches!(tool.effect, Effect::Immediate));
+        assert!(
+            (tool.input_schema)()["required"] == json!(["name", "reason"]),
+            "a reason is required"
+        );
+        assert!(
+            t.iter().all(|x| !x.name.contains("refresh")),
+            "Refresh now is an operator's button"
+        );
     }
 }
 

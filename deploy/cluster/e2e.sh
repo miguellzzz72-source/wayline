@@ -21,7 +21,8 @@
 # OBS-033): a forwarded change is a marker on both nodes with one sequence, a note made on the
 # replica is in the primary's read, and the stopped replica is listed as missing there.
 # (OPS-011, ADR-172): a cluster support package from the primary holds both nodes' parts, redacted on their
-# own nodes, and refuses keepMap.
+# own nodes, and refuses keepMap. (T32.1, FLT-004, ADR-206): Check now and Refresh now made on the
+# replica run on the primary, which downloads the lists.
 # Usage: deploy/cluster/e2e.sh [path/to/wayline]   (default: target/debug/wayline)
 set -euo pipefail
 B=${1:-target/debug/wayline}
@@ -412,6 +413,35 @@ for _ in $(seq 50); do [ "$(q 25302 fwd.e2e.test)" = 10.0.0.1 ] && break; sleep 
 [ "$(q 25302 fwd.e2e.test)" = 10.0.0.1 ] || fail "the forwarded record didn't come back to the replica"
 get '/api/v1/audit' | grep -q 'admin via r' || fail "the primary's audit log doesn't name the user and entry node"
 echo "ok"
+
+# REQ: FLT-004, CLU-002 (ADR-206) — lists are downloaded on the primary, so Check now and Refresh now
+# made on the replica run there: the answer names the primary, its limit (one check and one refresh of
+# a list every 10 s) answers the replica with Retry-After, a list the cluster doesn't have (the
+# replica's own, replaced) is 404, and the primary's audit log names the user and the entry node.
+echo "== Check now and Refresh now on the replica run on the primary (FLT-004)"
+plabel=$(curl -sf -b "$E/rjar" "$RAPI/api/v1/cluster" \
+  | field 'next((n.get("pod") or n.get("site") or n["nodeId"]) for n in d["nodes"] if n.get("role") == "primary")') \
+  || fail "the replica's cluster view names no primary"
+lnow() { # op list -> HTTP status; the body in lnow.json, the headers in lnow.h
+  curl -s -D "$E/lnow.h" -o "$E/lnow.json" -w '%{http_code}' -b "$E/rjar" -X POST -H "x-csrf-token: $CSRF" \
+    "$RAPI/api/v1/lists/$2/$1"
+}
+code=$(lnow check p-block)
+[ "$code" = 200 ] || fail "Check now on the replica answered $code: $(cat "$E/lnow.json")"
+got=$(field 'd["node"] + " " + d["outcome"] + " " + str(d["ok"])' < "$E/lnow.json")
+[ "$got" = "$plabel unchanged True" ] || fail "Check now on the replica: '$got', not '$plabel unchanged True': $(cat "$E/lnow.json")"
+code=$(lnow check p-block)
+[ "$code" = 429 ] && grep -qi '^retry-after: [0-9]' "$E/lnow.h" \
+  || fail "a second check of the list within 10 s answered $code without Retry-After: $(cat "$E/lnow.h" "$E/lnow.json")"
+code=$(lnow refresh r-block)
+[ "$code" = 404 ] || fail "Refresh now of the replica's own (replaced) list answered $code, not 404: $(cat "$E/lnow.json")"
+code=$(lnow refresh p-block)
+[ "$code" = 200 ] || fail "Refresh now on the replica right after a check answered $code: $(cat "$E/lnow.json")"
+got=$(field 'd["node"] + " " + d["outcome"] + " " + d["state"]' < "$E/lnow.json")
+[ "$got" = "$plabel unchanged ok" ] || fail "Refresh now on the replica: '$got', not '$plabel unchanged ok': $(cat "$E/lnow.json")"
+get '/api/v1/audit?action=list.refresh' | grep -q 'admin via r' \
+  || fail "the primary's audit log doesn't name the user and entry node of the refresh"
+echo "ok (both ran on $plabel)"
 
 # REQ: OPS-011 (ADR-172) — one support package for the cluster: the primary makes a key and asks the
 # replica for its part over the cluster stream; each node redacts its own data; the package holds both,
