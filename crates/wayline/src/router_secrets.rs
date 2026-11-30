@@ -195,6 +195,10 @@ pub(crate) fn paste_wording(errs: Vec<String>) -> Vec<String> {
                 "MikroTik needs a RouterOS user: a username and its password (`password`)",
             )
             .replace(
+                "MikroTik signs in with username and password_file, not an API key",
+                "MikroTik signs in with a username and its password (`password`), not an API key",
+            )
+            .replace(
                 "FRITZ!Box signs in with username and password_file, not an API key",
                 "FRITZ!Box signs in with a username and its password (`password`), not an API key",
             )

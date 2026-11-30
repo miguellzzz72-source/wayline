@@ -273,6 +273,7 @@ fn routers(cfg: &Config, r: &mut Report<'_>) {
                         "MikroTik needs username and password_file (a read-only RouterOS user)",
                     );
                 }
+                mikrotik(x, &p, r);
             }
             crate::RouterKind::Fritzbox => {
                 fritzbox(x, i, &p, &mut fritz_networks, r);
@@ -340,6 +341,39 @@ fn wide_or_public(net: &crate::Cidr) -> Option<&'static str> {
     }
 }
 
+/// Whether `url` is an origin: a scheme, a host and a port (a trailing `/` allowed), with no path,
+/// query, fragment or user. A URL without `://` is the generic check's (`routers`).
+fn origin_only(url: &str) -> bool {
+    url.split_once("://").is_none_or(|(_, rest)| {
+        let authority = rest.strip_suffix('/').unwrap_or(rest);
+        !authority.is_empty() && !authority.contains(['/', '?', '#', '@'])
+    })
+}
+
+/// REQ: T8.2 (ADR-224) — a MikroTik router: the REST path is appended to its URL, so the URL is an
+/// origin (a user in it would also be sent and shown in its errors); it signs in with a RouterOS
+/// user and its password, never an API key; HTTP Basic ends a username at its first `:`.
+fn mikrotik(router: &crate::RouterConfig, path: &str, report: &mut Report<'_>) {
+    if !origin_only(router.url.as_str()) {
+        report.err(
+            format!("{path}.url"),
+            "scheme, host and port only, e.g. https://192.168.88.1 (no path, query or user)",
+        );
+    }
+    if router.api_key_file.is_some() || router.api_secret_file.is_some() {
+        report.err(
+            path.to_owned(),
+            "MikroTik signs in with username and password_file, not an API key",
+        );
+    }
+    if router.username.as_deref().is_some_and(|u| u.contains(':')) {
+        report.err(
+            format!("{path}.username"),
+            "no `:` (HTTP Basic ends the username at the first `:`)",
+        );
+    }
+}
+
 // REQ: FLT-006 — match a routed query only against its configured FRITZ!Box network.
 fn fritzbox(
     router: &crate::RouterConfig,
@@ -349,14 +383,11 @@ fn fritzbox(
     report: &mut Report<'_>,
 ) {
     // The TR-064 paths are appended to the URL, so it is an origin and nothing else.
-    if let Some((_, rest)) = router.url.split_once("://") {
-        let authority = rest.strip_suffix('/').unwrap_or(rest);
-        if authority.is_empty() || authority.contains(['/', '?', '#', '@']) {
-            report.err(
-                format!("{path}.url"),
-                "scheme, host and port only, e.g. https://192.168.178.1:49443 (no path, query or user)",
-            );
-        }
+    if !origin_only(router.url.as_str()) {
+        report.err(
+            format!("{path}.url"),
+            "scheme, host and port only, e.g. https://192.168.178.1:49443 (no path, query or user)",
+        );
     }
     let subnets = format!("{path}.client_subnets");
     if router.client_subnets.is_empty() {
