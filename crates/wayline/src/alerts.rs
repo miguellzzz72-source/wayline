@@ -1086,7 +1086,8 @@ fn telegram_error(status: http::StatusCode, body: &[u8]) -> String {
                 })
                 .map(|c| if c.is_control() { ' ' } else { c })
                 .collect();
-            format!("HTTP {status}: {s}")
+            // The code alone: Telegram's description starts with the reason phrase already.
+            format!("HTTP {}: {s}", status.as_u16())
         }
         None => format!("HTTP {status}"),
     }
@@ -1920,7 +1921,7 @@ mod tests {
                 bad,
                 br#"{"ok":false,"error_code":400,"description":"Bad Request: chat not found"}"#
             ),
-            "HTTP 400 Bad Request: Bad Request: chat not found"
+            "HTTP 400: Bad Request: chat not found"
         );
         for body in [
             &b""[..],
