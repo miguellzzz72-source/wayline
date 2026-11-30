@@ -2308,6 +2308,11 @@ mode = "ship"
   link. Once the target has checked and stored the whole file, the node deletes its copy.
 - The target keeps shipped logs under `<data_dir>/qlog-nodes/<node-id>/`, with its own
   retention. Its query-log search includes them, and each row shows the node it came from.
+- A query-log search scoped to one node (`scope=node:<name or ID>`, or `node:local`) reads that
+  node's rows wherever they are: its buffer on the node, and what it delivered on the node that
+  keeps it (every other node is asked for what the node delivered to it; a node too old to know
+  that read is listed in `missingNodes`). On the target itself, it reads only the target's own
+  rows, not the logs others shipped to it.
 - Every row lives in one place at a time: the sender's buffer until it's delivered, then the
   target. So cluster-wide searches never count a row twice, and recent rows are searchable
   from the sender through the cluster until they're delivered.
@@ -2693,7 +2698,7 @@ wayline cluster status
 - **A node that deviates is outlined**, with one line saying how and since when. With three or more nodes, a node is odd when it sits at least 3 robust standard deviations (from the median and MAD of the *other* nodes, with a floor) away from them and its own 95 % interval leaves their median out. With two nodes, it's odd when the two 95 % intervals don't overlap by a clear margin, and the worse one is marked. **Since** is when its excess over the others began.
 - **A grey note** says when a node only looks worse: the same number of failures as the others on a much smaller base, such as a Pi with a tenth of the traffic.
 - **Nodes only look alike when clients are split evenly between them**, which a resolver can't control: a different mix of clients (a test page, one busy app) changes a node's shares while nothing is wrong with it.
-- **Each finding links to the query log** for that node and window (from when it started, else the window's start), with the answers behind it: SERVFAIL answers, answers slower than the latency objective's threshold, answers that weren't from the cache, answers slower than the other node's p50 or p99. The link for upstream failures is approximate: the share counts exchanges with upstreams, and the log counts answers (`servfail` and `stale` ones). The log shows the node as **Only node …** and the end as **Until …**, each with a × to remove it. For SERVFAIL and slow answers, **Who is behind it?** reads that node's clients and names from the error budget's attribution (Analyze → Budget) for the window, when you ask.
+- **Each finding links to the query log** for that node and window (from when it started, else the window's start), with the answers behind it: SERVFAIL answers, answers slower than the latency objective's threshold, answers that weren't from the cache, answers slower than the other node's p50 or p99. The link for upstream failures is approximate: the share counts exchanges with upstreams, and the log counts answers (`servfail` and `stale` ones). The log shows the node as **Only node …** and the end as **Until …**, each with a × to remove it; for a node in ship mode it includes what the node already delivered to another node. For SERVFAIL and slow answers, **Who is behind it?** reads that node's clients and names from the error budget's attribution (Analyze → Budget) for the window, when you ask.
 - **Table** shows the same numbers with their 95 % intervals, such as `0.04 % (0.02–0.06 %)`: a wide interval means few answers. **Open in dashboard** opens the dashboard for that node alone. On a phone, pick one measure at a time.
 - The tab says **1 odd** from any tab of the Cluster page, in plain colours. It's a lens, not an alarm: it doesn't change the health icon or alert. Nodes that don't answer are listed and the rest compared; one node alone has nothing to compare.
 - `GET /api/v1/cluster/compare?from=-24h` and the MCP tool `compare_nodes` return the numbers and the findings. Grafana's **Nodes** row has the SERVFAIL and slow shares by node and a table that highlights a node with little traffic.

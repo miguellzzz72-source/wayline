@@ -295,6 +295,33 @@ pub trait Backend: Send + Sync + 'static {
         to_us: u64,
         limit: usize,
     ) -> Result<QueryPage, Problem>;
+    /// REQ: OBS-028, CLU-007 (ADR-219) — `GET /queries?scope=node:<…>`: one node's rows, wherever
+    /// they are kept, with `missingNodes` filled in. `None` where reads aren't federated: the scoped
+    /// read answers then.
+    fn node_queries(
+        &self,
+        scope: &str,
+        q: &QueryParams,
+        from_us: u64,
+        to_us: u64,
+        limit: usize,
+    ) -> Option<Result<QueryPage, Problem>> {
+        let _ = (scope, q, from_us, to_us, limit);
+        None
+    }
+    /// REQ: OBS-028, CLU-007 (ADR-219) — the query-log rows `node` (a node ID) shipped to this node
+    /// in ship mode, and no others: an empty page when it shipped nothing here.
+    fn shipped_queries(
+        &self,
+        node: &str,
+        q: &QueryParams,
+        from_us: u64,
+        to_us: u64,
+        limit: usize,
+    ) -> Result<QueryPage, Problem> {
+        let _ = (node, q, from_us, to_us, limit);
+        Ok(QueryPage::default())
+    }
     fn explain(&self, p: &ExplainParams) -> Result<Explanation, Problem>;
     /// Configured lists; `GET /api/v1/lists` fills each one's `hits` from
     /// [`Backend::list_hits`].
@@ -1925,6 +1952,10 @@ async fn queries(
     State(b): State<Shared>,
     Query(p): Query<QueryParams>,
 ) -> Result<Json<QueryPage>, Problem> {
+    // REQ: OBS-028, CLU-007 (ADR-219) — a node's scope is read by the whole backend, which finds the
+    // node's rows wherever they are kept (the parts a node in ship mode delivered are on another node).
+    let whole = Arc::clone(&b);
+    let node_scope = p.scope.clone().filter(|s| s.starts_with("node:"));
     let b = pick(&b, p.scope.as_deref())?;
     let now = b.now_unix_seconds();
     let from = time_param(p.from.as_deref(), 0, now, "from")?;
@@ -1963,7 +1994,15 @@ async fn queries(
         None => (from.saturating_mul(1_000_000), to.saturating_mul(1_000_000)),
     };
     let bk = Arc::clone(&b);
-    let mut page = blocking(move || bk.queries(&p, from_us, to_us, limit)).await?;
+    let (mut page, by_node) = blocking(move || {
+        if let Some(s) = node_scope.as_deref()
+            && let Some(page) = whole.node_queries(s, &p, from_us, to_us, limit)
+        {
+            return Ok((page?, true));
+        }
+        Ok((bk.queries(&p, from_us, to_us, limit)?, false))
+    })
+    .await?;
     if let Some(id) = trace {
         page.items.retain(|r| {
             wayline_telemetry::event::trace_id(r.ts_unix_micros, &r.client, &r.qtype, &r.name)
@@ -1971,7 +2010,10 @@ async fn queries(
         });
         page.next_cursor = None;
     }
-    page.missing_nodes = b.missing_nodes();
+    // A node's read names the nodes it missed itself.
+    if !by_node {
+        page.missing_nodes = b.missing_nodes();
+    }
     Ok(Json(page))
 }
 
