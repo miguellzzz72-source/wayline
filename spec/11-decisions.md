@@ -4085,7 +4085,7 @@ REQ: T8.2, API-010, FLT-006, API-002, CLU-009.
 | --- | --- | --- |
 | Streams open at once on one connection | 200 | a proxy multiplexes its clients' queries; 200 in flight on one connection keep working |
 | Streams the client opened and reset that wait at once to be taken up | 20 | a 21st closes the connection; the count drops as the listener takes them up |
-| Requests the listener refuses or resets in one connection's life: malformed ones, and ones over the stream limit (a 431 for headers over the header list isn't counted) | 1,024 | one more closes the connection |
+| Requests the listener refuses or resets in one connection's life: malformed ones, and ones over the stream limit (a 431 for headers over the header list isn't counted) | 1,024 | the 1,025th closes the connection |
 | Header list | 16 KiB | a GET's `?dns=` query is a few hundred bytes |
 | Frame size | 16 KiB | the protocol's minimum; a POST of up to 64 KiB comes in several frames |
 | Stream and connection windows | 1 MiB each | request body read ahead of the listener |
