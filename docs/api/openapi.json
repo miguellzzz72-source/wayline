@@ -18330,6 +18330,7 @@
           "from",
           "to",
           "step",
+          "slowMs",
           "nodes",
           "findings",
           "partial"
@@ -18362,6 +18363,12 @@
           "partial": {
             "type": "boolean",
             "description": "Some node had answers without latency counts (an older build's): its percentiles are\nmissing."
+          },
+          "slowMs": {
+            "type": "integer",
+            "format": "int32",
+            "description": "REQ: OBS-028 (ADR-219) — the latency objective's threshold (`[slo] latency_ms`): an answer\nslower than this is slow. The slow share's link to the query log asks for these.",
+            "minimum": 0
           },
           "step": {
             "type": "string",

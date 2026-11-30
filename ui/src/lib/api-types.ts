@@ -6896,6 +6896,12 @@ export interface components {
              *     missing.
              */
             partial: boolean;
+            /**
+             * Format: int32
+             * @description REQ: OBS-028 (ADR-219) — the latency objective's threshold (`[slo] latency_ms`): an answer
+             *     slower than this is slow. The slow share's link to the query log asks for these.
+             */
+            slowMs: number;
             /** @description `minute` or `hour`. */
             step: string;
             to: string;

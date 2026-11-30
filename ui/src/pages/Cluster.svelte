@@ -50,7 +50,7 @@
   $effect(() => poll(load, 5000));
 
   // REQ: OBS-028 (ADR-128) — the node comparison, read on every tab so its tab can say when a
-  // node is odd (ADR-121); the window is remembered in this browser.
+  // node is odd (ADR-121, without the warning colours: ADR-219); the window is remembered in this browser.
   let compareWin = $state(rememberedWindow());
   let compare = $state<S['NodeCompare'] | null>(null);
   let compareError = $state<unknown>(null);
@@ -260,7 +260,8 @@
     { id: 'health', label: tabWords.health, count: problems || null, alert: problems > 0 },
     { id: 'rollouts', label: tabWords.rollouts, count: own(stageWord, stage) ?? null, alert: stage === 'pinned' },
     { id: 'events', label: tabWords.events, count: recentProblems || null, alert: recentProblems > 0 },
-    { id: 'compare', label: tabWords.compare, count: oddNodes ? t('{n} odd', { n: oddNodes }) : null, alert: oddNodes > 0 },
+    // REQ: OBS-028 (ADR-219, GitHub issue #131) — the count, never in warning colours: a lens, not a condition.
+    { id: 'compare', label: tabWords.compare, count: oddNodes ? t('{n} odd', { n: oddNodes }) : null, alert: false },
     // REQ: CLU-014 — failover drills.
     { id: 'drills', label: tabWords.drills, count: drilling ? tabWords.running : null },
   ]);
