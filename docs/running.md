@@ -2093,13 +2093,14 @@ negative_trust_anchors = ["corp.example"]   # internal zones that aren't signed
   `question` (the query's own), `ns`, `ds`, `dnskey` and `soa` (the lookups the proof of its answer
   needs: where the zone is cut, its keys, whether a name is a zone's apex; a question of the
   link-by-link validation below of one of those types counts there too), and `other` (any other
-  type: the link-by-link validation's CNAME and end questions). They count every validation, also one that ends
-  after the client's wait, and each question once however many upstreams the group tries. With
-  `WAYLINE_LOG=debug`, each validation also logs one line, `DNSSEC: questions`, with the name and
-  type, the verdict, whether it is a bogus answer's second validation (`retry`), its questions by
-  kind with the milliseconds each kind waited (`by_kind`, such as `question 1/310ms ns 5/1490ms
-  ds 1/12ms +3 kept`, where `+3 kept` are answers from the question cache below, also counted in
-  `kept`), and its own time after the question's answer arrived (`own_ms`) (ADR-216).
+  type: the link-by-link validation's CNAME and end questions). They count every validation, also
+  one that ends after the client's wait, and each question once however many upstreams the group
+  tries. With `WAYLINE_LOG=debug`, each validation also logs one line, `DNSSEC: questions`, with
+  the name and type, the verdict, whether it is a bogus answer's second validation (`retry`), its
+  questions by kind with the milliseconds each kind waited (`by_kind`, such as `question 1/310ms
+  ns 5/1490ms ds 1/12ms +3 kept`, where `+3 kept` are answers from the question cache below, or
+  from the same question in flight, also counted in `kept`), and its own time after the question's
+  answer arrived (`own_ms`) (ADR-216).
 - **A bogus answer from one upstream:** in a group with more than one upstream, an answer that
   ends bogus is validated once more through the other members, before it is refused (or, in
   `permissive`, served), within the same deadline, when another member's breaker is closed.

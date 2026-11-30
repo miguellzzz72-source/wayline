@@ -4589,15 +4589,17 @@ async fn dns_011_offline_a_timed_out_lookup_does_not_hold_up_its_rescue() {
     assert_eq!(asked(&relay), before, "v.t. remembered: nothing asked");
 }
 
-/// REQ: DNS-011 (ADR-217, ADR-184) — a kept answer is used more than a second after it was kept,
-/// with its TTLs lowered: `s.t.`'s key set, kept by `www.s.t. A`, validates `own.w.s.t. A` 1.2 s
-/// later without being asked again (secure); and `v.t.`'s DS denial, kept by `x.l.v.t. A` with the
-/// 3 s TTL of `t.`'s denials here, proves `v.t.` unsigned for the zone's first denial 1.2 s later,
-/// remembered only for what is left of those 3 s (about 1.8 s), not for 3 s more: 3.6 s after it was
-/// kept, a name in `v.t.` is validated again.
+/// REQ: DNS-011 (ADR-217, ADR-184) — a kept answer is used long after it was kept, with its TTLs
+/// lowered: `s.t.`'s key set, kept by `www.s.t. A`, validates `own.w.s.t. A` 20 s later without
+/// being asked again (secure); and `v.t.`'s DS denial, kept by `x.l.v.t. A` with the 60 s TTL of
+/// `t.`'s denials here, proves `v.t.` unsigned for the zone's first denial 20 s later, remembered
+/// only for what is left of those 60 s (40 s), not for 60 s more: 50 s after that, a name in `v.t.`
+/// is validated again. The time passes on the test's clock of the question cache and the zone
+/// memory (`age_kept_answers_and_zones`), so nothing sleeps; the validation library's own cache,
+/// on the real clock, still holds the denial's first validation when the kept answer is used.
 #[tokio::test]
 async fn dns_011_offline_a_kept_answer_served_later_still_validates() {
-    let z = Arc::new(zone_with(3));
+    let z = Arc::new(zone_with(60));
     let server = serve(Arc::clone(&z), Arc::new(AtomicUsize::new(0))).await;
     let (relay, seen) = recorder(server, as_served()).await;
     let (v, _stats, _dir) = validator_of(&z);
@@ -4611,8 +4613,7 @@ async fn dns_011_offline_a_kept_answer_served_later_still_validates() {
         verdict_of(&v, &g, "x.l.v.t", rtype::A).await,
         Verdict::Insecure
     );
-    let kept = std::time::Instant::now();
-    tokio::time::sleep(Duration::from_millis(1_200)).await;
+    v.age_kept_answers_and_zones(Duration::from_secs(20));
     let mark = seen_len(&seen);
     assert_eq!(
         verdict_of(&v, &g, "own.w.s.t", rtype::A).await,
@@ -4645,10 +4646,7 @@ async fn dns_011_offline_a_kept_answer_served_later_still_validates() {
         under.bytes.is_empty(),
         "v.t. remembered right after the proof"
     );
-    tokio::time::sleep(
-        (kept + Duration::from_millis(3_600)).saturating_duration_since(std::time::Instant::now()),
-    )
-    .await;
+    v.age_kept_answers_and_zones(Duration::from_secs(50));
     let mark = seen_len(&seen);
     assert_eq!(
         verdict_of(&v, &g, "b.nope.nx.v.t", rtype::A).await,
@@ -4657,6 +4655,94 @@ async fn dns_011_offline_a_kept_answer_served_later_still_validates() {
     assert!(
         seen_len(&seen) > mark,
         "v.t. remembered no longer than its DS denial held: validated again"
+    );
+}
+
+/// REQ: DNS-011, NFR-004 (ADR-217) — a question that waited for the same question of another
+/// validation, which then failed, asks with its whole budget: the group's handle was made with a
+/// 1 s budget; `x.l.v.t. A`'s validation asks `v.t.`'s DS first, and gets SERVFAIL 800 ms later;
+/// `edge.v.t. A`'s, started meanwhile, waited for that question, and then asks it itself, answered
+/// 400 ms later: within its 1 s, so the validation library proves the answer insecure itself. The
+/// unsigned-zone proof's slots are taken meanwhile, so that is the only way the answer can be
+/// insecure: with only the 200 ms its wait left it, its question would fail too, and nothing would
+/// show the answer insecure.
+#[tokio::test]
+async fn dns_011_offline_a_waiting_question_whose_leader_failed_asks_with_its_whole_budget() {
+    let z = Arc::new(zone());
+    let server = serve(Arc::clone(&z), Arc::new(AtomicUsize::new(0))).await;
+    let is_ds = |m: &Message| {
+        asks_for(m, "v.t.")
+            && m.queries
+                .first()
+                .is_some_and(|q| q.query_type() == RecordType::DS)
+    };
+    let held = Arc::new(AtomicBool::new(false));
+    let failed = Arc::new(AtomicBool::new(false));
+    let asked_ds = Arc::new(tokio::sync::Notify::new());
+    // When each answer to `v.t. DS` came back to the relay.
+    let ds_at = Arc::new(std::sync::Mutex::new(Vec::<std::time::Instant>::new()));
+    let lag: Lag = {
+        let (asked_ds, ds_at) = (Arc::clone(&asked_ds), Arc::clone(&ds_at));
+        Arc::new(move |m: &Message| {
+            if !is_ds(m) {
+                return 0;
+            }
+            ds_at.lock().unwrap().push(std::time::Instant::now());
+            if held.swap(true, Ordering::Relaxed) {
+                400
+            } else {
+                asked_ds.notify_one();
+                800
+            }
+        })
+    };
+    let servfail_once: Edit = Arc::new(move |m: &mut Message| {
+        if is_ds(&*m) && !failed.swap(true, Ordering::Relaxed) {
+            m.metadata.response_code = ResponseCode::ServFail;
+            m.answers.clear();
+            m.authorities.clear();
+        }
+        true
+    });
+    let relay = member_lagged(server, servfail_once, lag).await;
+    let (v, _stats, _dir) = validator_of(&z);
+    let g = group_at(&[relay.addr], Strategy::Failover);
+    // The first question through the group makes its handle, with this question's budget.
+    let r = v
+        .resolve(
+            &g,
+            question("x.t", rtype::A),
+            Duration::from_secs(1),
+            true,
+            false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(r.verdict, Verdict::Secure, "x.t. A, signed");
+    let budget = Duration::from_secs(5);
+    let slots = v.hold_proof_slots(0);
+    let (first, waiting) = tokio::join!(
+        v.resolve(&g, question("x.l.v.t", rtype::A), budget, true, false),
+        async {
+            asked_ds.notified().await;
+            v.resolve(&g, question("edge.v.t", rtype::A), budget, true, false)
+                .await
+        }
+    );
+    drop(slots);
+    let at = ds_at.lock().unwrap().clone();
+    let after: Vec<Duration> = at.iter().map(|t| t.duration_since(at[0])).collect();
+    assert!(
+        after
+            .get(1)
+            .is_some_and(|d| *d >= Duration::from_millis(700)),
+        "the second validation waited for the first one's DS question: {after:?}"
+    );
+    assert!(
+        matches!(&waiting, Ok(r) if r.verdict == Verdict::Insecure && !r.bytes.is_empty()),
+        "proven insecure by the library, with its whole budget: {:?} (the first: {:?})",
+        waiting.as_ref().map(|r| (r.verdict, r.bytes.len())),
+        first.as_ref().map(|r| (r.verdict, r.bytes.len())),
     );
 }
 
