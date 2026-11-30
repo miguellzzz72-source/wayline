@@ -185,13 +185,23 @@ impl Client {
 
     /// A client that also trusts the certificates in the PEM file at `path` (a self-signed
     /// router console, a private CA).
-    ///
-    /// REQ: T8.2 (ADR-208) — a server certificate that is one of these, byte for byte, is
-    /// accepted even where the chain check refuses it: a FRITZ!Box's self-signed certificate is
-    /// marked as a CA, and webpki won't take a CA as the server's own (`CaUsedAsEndEntity`).
-    /// An exact copy pins that one certificate; it must still name the server, and the handshake
-    /// signature is still checked.
     pub fn with_ca_file(resolver: Arc<dyn Resolve>, path: &str) -> Result<Self, String> {
+        use rustls::pki_types::pem::PemObject;
+        let roots = CertificateDer::pem_file_iter(path)
+            .map_err(|e| format!("{path}: {e}"))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("{path}: {e}"))?;
+        Self::new(resolver, &roots)
+    }
+
+    /// REQ: T8.2 (ADR-208) — a router console's client: [`Client::with_ca_file`], and a server
+    /// certificate that is one of the file's, byte for byte, is accepted even where the chain
+    /// check refuses it: a FRITZ!Box's self-signed certificate is marked as a CA, and webpki won't
+    /// take a CA as the server's own (`CaUsedAsEndEntity`). An exact copy pins that one
+    /// certificate, whatever its dates, key usage or CA flag; it must still name the server, and
+    /// the handshake signature is still checked. For routers only: every other client built from
+    /// a CA file uses [`Client::with_ca_file`], whose chain check is whole.
+    pub fn with_pinned_ca_file(resolver: Arc<dyn Resolve>, path: &str) -> Result<Self, String> {
         use rustls::pki_types::pem::PemObject;
         let pins = CertificateDer::pem_file_iter(path)
             .map_err(|e| format!("{path}: {e}"))?

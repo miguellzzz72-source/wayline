@@ -763,6 +763,29 @@ fn unauthenticated(r: &RouterConfig) -> Option<(&'static str, &'static str)> {
     }
 }
 
+/// REQ: T8.2 — the client a router is read with: its certificate unchecked
+/// (`tls_insecure_skip_verify`), or checked against the built-in roots and `tls_ca`, where an
+/// exact copy of a certificate in `tls_ca` is the console's own (ADR-208: a FRITZ!Box's is marked
+/// as a CA); and against `tls_server_name` when the console's certificate names something other
+/// than `url`'s host.
+fn client_for(
+    r: &RouterConfig,
+    resolver: Arc<dyn wayline_filter::fetch::Resolve>,
+) -> Result<wayline_filter::fetch::Client, String> {
+    let client = if r.tls_insecure_skip_verify {
+        wayline_filter::fetch::Client::insecure(resolver)
+    } else if let Some(p) = &r.tls_ca {
+        wayline_filter::fetch::Client::with_pinned_ca_file(resolver, p.as_str())
+    } else {
+        wayline_filter::fetch::Client::new(resolver, &[])
+    }?;
+    Ok(client.with_server_name(
+        r.tls_server_name
+            .as_ref()
+            .map(wayline_config::SafeString::as_str),
+    ))
+}
+
 /// Polls every `[[router]]` until `stop`. `resolver_pod`: a Helm resolver pod, which has the
 /// routers' settings but not their key files (ADR-120), logs its failures as info; the
 /// controller, which serves the names in the UI, warns.
@@ -877,16 +900,9 @@ pub(crate) async fn run(
                 continue;
             }
             read_at.insert(r.name.to_string(), mono());
-            let client = if r.tls_insecure_skip_verify {
-                wayline_filter::fetch::Client::insecure(Arc::clone(&resolver))
-            } else if let Some(p) = &r.tls_ca {
-                wayline_filter::fetch::Client::with_ca_file(Arc::clone(&resolver), p.as_str())
-            } else {
-                wayline_filter::fetch::Client::new(Arc::clone(&resolver), &[])
-            };
             // Like a failed poll, a TLS setting that can't load (a node without the CA file, ADR-120)
             // is logged once until it works.
-            let client = match client {
+            let client = match client_for(r, Arc::clone(&resolver)) {
                 Ok(c) => c,
                 Err(e) => {
                     if !failing.get(r.name.as_str()).copied().unwrap_or(false) {
@@ -900,12 +916,6 @@ pub(crate) async fn run(
                     continue;
                 }
             };
-            // REQ: T8.2 — a console whose certificate names something other than `url`'s host.
-            let client = client.with_server_name(
-                r.tls_server_name
-                    .as_ref()
-                    .map(wayline_config::SafeString::as_str),
-            );
             // REQ: T8.2, FLT-006 (ADR-207) — a FRITZ!Box read that failed in its host entries, and
             // how many host entries a read left out (over the size limits).
             let mut in_entries = false;
@@ -1969,5 +1979,94 @@ mod tests {
                 "{kind}"
             );
         }
+    }
+
+    /// A self-signed certificate marked as a CA, naming `fritz.box` (a FRITZ!Box's kind), as PEM,
+    /// and a TLS acceptor that presents it.
+    fn ca_marked_certificate() -> (String, tokio_rustls::TlsAcceptor) {
+        let mut params = rcgen::CertificateParams::new(vec!["fritz.box".to_owned()]).unwrap();
+        params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let key = rcgen::KeyPair::generate().unwrap();
+        let cert = params.self_signed(&key).unwrap();
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let tls = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![cert.der().clone()],
+                rustls::pki_types::PrivateKeyDer::Pkcs8(key.serialize_der().into()),
+            )
+            .unwrap();
+        (cert.pem(), tokio_rustls::TlsAcceptor::from(Arc::new(tls)))
+    }
+
+    /// REQ: T8.2 (ADR-208) — a router's client accepts a server certificate that is an exact
+    /// copy of the one in its `tls_ca` file even where the chain check refuses it (a CA as the
+    /// server's own, as a FRITZ!Box sends), and refuses another certificate; every other client
+    /// built from a CA file (`Client::with_ca_file`: the Kubernetes API, `wayline ctl`) keeps the
+    /// chain check alone and refuses it. Loopback only.
+    #[tokio::test]
+    async fn t8_2_only_router_clients_accept_a_pinned_copy() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let (pem, acceptor) = ca_marked_certificate();
+        let (other_pem, _) = ca_marked_certificate();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            loop {
+                let (tcp, _) = listener.accept().await.unwrap();
+                let acceptor = acceptor.clone();
+                tokio::spawn(async move {
+                    // A handshake the client refuses ends here.
+                    let Ok(mut tls) = acceptor.accept(tcp).await else {
+                        return;
+                    };
+                    let mut request = [0u8; 1024];
+                    let _ = tls.read(&mut request).await;
+                    let _ = tls
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello")
+                        .await;
+                    let _ = tls.shutdown().await;
+                });
+            }
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let (ca, other) = (dir.path().join("box.pem"), dir.path().join("other.pem"));
+        std::fs::write(&ca, &pem).unwrap();
+        std::fs::write(&other, &other_pem).unwrap();
+        let with_ca = |file: &std::path::Path| -> RouterConfig {
+            serde_json::from_value(serde_json::json!({
+                "name": "box",
+                "type": "fritzbox",
+                "url": format!("https://{addr}"),
+                "client_subnets": ["192.168.40.0/24"],
+                "tls_ca": file.to_str().unwrap(),
+                "tls_server_name": "fritz.box",
+            }))
+            .unwrap()
+        };
+        let resolver: Arc<dyn wayline_filter::fetch::Resolve> =
+            Arc::new(wayline_filter::fetch::SystemResolver);
+        let get = || {
+            http::Request::get(format!("https://{addr}/"))
+                .body(Vec::new())
+                .unwrap()
+        };
+        let router_client = client_for(&with_ca(&ca), Arc::clone(&resolver)).unwrap();
+        let answer = router_client.request(get(), 1024).await.unwrap();
+        assert_eq!(answer.body(), b"hello");
+        let elsewhere = client_for(&with_ca(&other), Arc::clone(&resolver)).unwrap();
+        let e = elsewhere.request(get(), 1024).await.unwrap_err();
+        assert!(e.message.contains("TLS"), "{}", e.message);
+        let chain_only = wayline_filter::fetch::Client::with_ca_file(
+            Arc::clone(&resolver),
+            ca.to_str().unwrap(),
+        )
+        .unwrap()
+        .with_server_name(Some("fritz.box"));
+        let e = chain_only.request(get(), 1024).await.unwrap_err();
+        assert!(e.message.contains("TLS"), "{}", e.message);
+        server.abort();
     }
 }
