@@ -697,6 +697,29 @@ async fn t8_2_fritzbox_reads_1024_real_shaped_rows() {
     assert_eq!(failed.message, "host list: invalid TR-064 host count");
 }
 
+/// REQ: T8.2, FLT-006 (ADR-208) — AVM documents the host list's root as `List`; a root named
+/// otherwise is still a host list when its `Item` rows carry an address (`IPAddress` or
+/// `MACAddress`), so a box that names it differently is read. An error document is not one (it
+/// fails and keeps the last list), and an empty `List` is an empty list.
+#[tokio::test]
+async fn t8_2_fritzbox_a_host_list_under_another_root_is_read() {
+    let other = real_shaped_list(3)
+        .replace("<List>", "<HostList>")
+        .replace("</List>", "</HostList>");
+    let (polled, left_out) = poll_signed_in("secret", other.into_bytes()).await.unwrap();
+    assert_eq!((polled.now.len(), left_out), (3, 0));
+    let failed = poll_signed_in("secret", b"<Error>bad sid</Error>".to_vec())
+        .await
+        .unwrap_err();
+    assert!(failed.in_entries && !failed.sign_in, "{failed:?}");
+    assert_eq!(
+        failed.message,
+        "host list: TR-064 answer is not a host list"
+    );
+    let (polled, left_out) = poll_signed_in("secret", b"<List/>".to_vec()).await.unwrap();
+    assert_eq!((polled.now.len(), left_out), (0, 0));
+}
+
 #[test]
 fn flt_006_fritzbox_uses_only_active_hosts_in_the_configured_network() {
     let doc = xml("<rows>
