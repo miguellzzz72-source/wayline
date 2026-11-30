@@ -25,6 +25,11 @@ use crate::handler::{ClientId, QueryHandler, RequestMeta, Response, Transport};
 use crate::proxy::Source;
 use crate::tls::CertStore;
 
+/// REQ: DNS-001 (RFC 7766 §6.2.3) — the idle timeout: how long a client has to send its next
+/// query, or to take an answer, before its connection is closed. The DoH listener's deadlines
+/// (a POST's body, room for an answer's next part) are the same time (ADR-215).
+pub(crate) const IDLE_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// Prepends the RFC 7766 two-byte length.
 fn framed(msg: &[u8]) -> Option<Vec<u8>> {
     let len = u16::try_from(msg.len()).ok()?;
@@ -59,7 +64,7 @@ impl TcpConfig {
     pub fn new(addr: SocketAddr) -> Self {
         Self {
             addr,
-            idle_timeout: Duration::from_secs(10),
+            idle_timeout: IDLE_TIMEOUT,
             max_inflight: 64,
             max_connections: 1024,
             max_connections_per_address: crate::peer_limit::DEFAULT_PER_ADDRESS,

@@ -807,3 +807,68 @@ fn nfr_007_store_write_latency_and_segment_count() {
     drop(b);
     assert_eq!(again.segments.load(Relaxed), on_disk);
 }
+
+/// The events of the segment written before a zstd update: 500 rows in `FIXED_HOUR`, 50 names,
+/// 20 clients, every 10th blocked (enough rows that zstd compresses each section, rather than
+/// storing it raw).
+fn zstd_fixture_events() -> Vec<(QueryEvent, Vec<u8>)> {
+    (0..500u64)
+        .map(|i| {
+            let status = if i % 10 == 0 {
+                Status::Blocked
+            } else {
+                Status::Forwarded
+            };
+            let client = u8::try_from(i % 20).unwrap() + 1;
+            let total = u32::try_from(i * 13 % 5000).unwrap();
+            (
+                ev(FIXED_HOUR * HOUR_US + i * 7_200_000, client, status, total),
+                wire(&format!("www.site{}.example", i % 50)),
+            )
+        })
+        .collect()
+}
+
+/// Writes [`zstd_fixture_events`] to `dir` as the writer does (privacy 0, node 7), keeping the
+/// fixed hour however old it is.
+fn write_zstd_fixture_events(dir: &Path) {
+    let mut s = settings(dir, 0);
+    s.retention_days = u32::MAX;
+    let mut b = Builder::spawn(s).unwrap();
+    for (e, name) in zstd_fixture_events() {
+        b.push(&e, &name);
+    }
+    drop(b);
+}
+
+/// [`zstd_fixture_events`] as the writer wrote them with zstd 1.5.7 (zstd-sys 2.1.3, the
+/// `zstd` crate 0.14.4), before the update to zstd 1.6.0: the file at
+/// `segment_path(dir, FIXED_HOUR, 7, 0)`. Never regenerate it: it stands for the data on disk
+/// from that build.
+const SEGMENT_FROM_ZSTD_1_5_7: &[u8] = include_bytes!("../../testdata/qlog-zstd-1.5.7.seg");
+
+// REQ: OBS-003, NFR-005 — a query-log segment written before a zstd update reads back exactly
+// the rows the current build writes for the same events, in a full search and in a filtered one
+// (which reads only some of each block's sections).
+#[test]
+fn obs_003_segments_written_before_a_zstd_update_read_the_same() {
+    let old = tempfile::tempdir().unwrap();
+    let path = segment_path(old.path(), FIXED_HOUR, 7, 0);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, SEGMENT_FROM_ZSTD_1_5_7).unwrap();
+    let (_, rows) = reader::read_all(SEGMENT_FROM_ZSTD_1_5_7).unwrap();
+    assert_eq!(rows, 500);
+
+    let now = tempfile::tempdir().unwrap();
+    write_zstd_fixture_events(now.path());
+    let every = all(old.path(), &Filter::default());
+    assert_eq!(every.len(), 500);
+    assert_eq!(every, all(now.path(), &Filter::default()));
+    let blocked = Filter {
+        status: vec![Status::Blocked],
+        ..Filter::default()
+    };
+    let some = all(old.path(), &blocked);
+    assert_eq!(some.len(), 50);
+    assert_eq!(some, all(now.path(), &blocked));
+}

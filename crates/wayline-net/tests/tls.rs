@@ -440,3 +440,31 @@ async fn dns_004_doh_advertises_http3() {
     assert_eq!(h["alt-svc"], "h3=\":443\"; ma=86400");
     server.shutdown().await;
 }
+
+/// REQ: DNS-003 (ADR-215) — with the listener's real limits, an HTTP/2 connection kept between
+/// requests, as a browser keeps one, is used again after a 5 s pause: the idle limit (30 s) is
+/// well above it, and the request deadline (10 s) doesn't count a pause with no request.
+#[tokio::test]
+async fn dns_003_doh_connection_used_again_after_a_pause() {
+    let (server, seen) = doh_server(false);
+    let stats = server.stats_handle();
+    let mut c = h2(server.local_addr(), "dns.test", b"").await;
+    let get = |id: u16| {
+        hyper::Request::get(format!(
+            "https://dns.test/dns-query?dns={}",
+            b64url(&query(id))
+        ))
+        .body(Full::new(Bytes::new()))
+        .unwrap()
+    };
+    assert_eq!(send(&mut c, get(1)).await.0, 200);
+    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+    assert_eq!(send(&mut c, get(2)).await.0, 200);
+    assert_eq!(seen.lock().unwrap().len(), 2);
+    assert_eq!(
+        stats.accepted.load(std::sync::atomic::Ordering::Relaxed),
+        1,
+        "the same connection"
+    );
+    server.shutdown().await;
+}
