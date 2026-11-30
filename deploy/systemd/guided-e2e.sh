@@ -295,6 +295,18 @@ printf '2\n\n\n\n\n是\n\n\n\n是\n' | sh deploy/systemd/install.sh --lang zh-Ha
 { [ -f "$E/yn-walk-yes.toml" ] && grep -q 'resolved：  若它占用 53 端口' "$E/yn-walk-yes.out"; } \
   || { cat "$E/yn-walk-yes.out"; fail "ops_004_yes_no_answers_mean_what_they_say: walk-through: 是 at step 5 read the wrong way"; }
 echo "ok ops_004_yes_no_answers_mean_what_they_say"
+# REQ: OPS-004 — WAYLINE_LANG is the installer's: it is read, then left out of the environment of
+# everything the installer runs (the binary would warn about an unknown WAYLINE_ variable). A fake
+# `hostname`, which the walk-through runs for "one address only", records what it gets.
+mkdir -p "$E/envbin"
+printf '#!/bin/sh\nenv > "%s/hostname.env"\necho 192.0.2.9\n' "$E" > "$E/envbin/hostname"
+chmod +x "$E/envbin/hostname"
+printf '2\n\n\n\n2\n\n\n\n\n\nn\n' | PATH="$E/envbin:$PATH" WAYLINE_LANG=zh-Hans sh deploy/systemd/install.sh --interactive --config-only "$E/env.toml" > "$E/env.out" 2>&1 \
+  || { cat "$E/env.out"; fail "ops_004_wayline_lang_is_not_passed_on: install.sh exited non-zero"; }
+grep -q '欢迎使用 Wayline' "$E/env.out" || { cat "$E/env.out"; fail "ops_004_wayline_lang_is_not_passed_on: WAYLINE_LANG=zh-Hans wasn't read"; }
+[ -f "$E/hostname.env" ] || { cat "$E/env.out"; fail "ops_004_wayline_lang_is_not_passed_on: the fake hostname wasn't run"; }
+! grep -q '^WAYLINE_LANG=' "$E/hostname.env" || fail "ops_004_wayline_lang_is_not_passed_on: a program the installer ran got $(grep '^WAYLINE_LANG=' "$E/hostname.env")"
+echo "ok ops_004_wayline_lang_is_not_passed_on"
 
 # Without a terminal (piped or automated) nothing is asked: the starter config.
 sh deploy/systemd/install.sh --config-only "$E/piped.toml" < /dev/null > "$E/piped.out" 2>&1
