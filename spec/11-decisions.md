@@ -1656,7 +1656,7 @@ Wayline serves no DHCP (ADR-091), but the router integrations (ADR-080, ADR-166,
 - UniFi's connected clients;
 - OPNsense's DHCP lease rows.
 
-Each gives an IPv4 address and a MAC, and every node shares what its routers report (ADR-125). Until now these were for display only.
+Each gives an IPv4 address and a MAC, and every node shares what its routers report (ADR-125). Until now these were for display only. (Later decisions add sources under the same rules: a FRITZ!Box's active hosts, ADR-207, and MikroTik's bound leases, ADR-224.)
 
 ADR-021 deferred host-name matching (FLT-006), and it stays deferred: this ADR doesn't build it, and FLT-006's "hostname" item is not delivered by this change (ADR-021 remains the reference; `spec/01` is not edited). What it delivers is identification by MAC from the routers' lists. ADR-067 says a quick rule's devices may be given "by name, IP, or MAC, as `[[client]]` keys"; the code takes a device name, an IP or a CIDR. API-010 says naming creates a client object with "its IP, and the MAC when known": the dialog now offers the MAC and can store it **without** the IP, which is where this ADR records the difference from API-010's sentence (an IP key would name whoever holds the address next).
 
