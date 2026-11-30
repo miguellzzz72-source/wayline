@@ -7,7 +7,7 @@
 //!   An API key (`X-API-KEY`), or a local username and password.
 //! - **OPNsense**: the DHCP leases (Dnsmasq, Kea, or ISC, whichever the box runs), with an
 //!   API key and secret.
-//! - **MikroTik** (RouterOS v7, ADR-185): the DHCP server's leases over the REST API
+//! - **MikroTik** (RouterOS v7, ADR-224): the DHCP server's leases over the REST API
 //!   (`/rest/ip/dhcp-server/lease`), with a (read-only) RouterOS user. The bound leases are the
 //!   connected devices; a static lease that isn't bound now is an offline one, named by its
 //!   comment, else the host name the device last sent.
@@ -752,7 +752,7 @@ pub(crate) fn mikrotik_rows(body: &[u8]) -> Result<Vec<LeaseRow>, String> {
         })
 }
 
-/// REQ: T8.2 (ADR-185) — MikroTik's DHCP leases (`GET /rest/ip/dhcp-server/lease`, a bare array):
+/// REQ: T8.2 (ADR-224) — MikroTik's DHCP leases (`GET /rest/ip/dhcp-server/lease`, a bare array):
 /// the bound ones are connected; the static ones that aren't bound, with a name, last seen within
 /// `max_age` seconds (`None`: none of them), are the offline devices it knows, most recently seen
 /// first, at most [`OFFLINE_MAX`]. Disabled leases are skipped. A lease is named by its comment
@@ -1623,7 +1623,7 @@ mod tests {
         );
     }
 
-    /// REQ: T8.2 (ADR-185) — RouterOS durations, both spellings; `never` is no date.
+    /// REQ: T8.2 (ADR-224) — RouterOS durations, both spellings; `never` is no date.
     #[test]
     fn routeros_durations() {
         assert_eq!(
@@ -1638,7 +1638,7 @@ mod tests {
         assert_eq!(routeros_secs("5"), None);
     }
 
-    /// REQ: T8.2 (ADR-185) — MikroTik leases: bound ones are connected (their active address and
+    /// REQ: T8.2 (ADR-224) — MikroTik leases: bound ones are connected (their active address and
     /// MAC), named by the comment over the host name; a static lease not bound now is offline,
     /// kept when named and seen within the window (or never seen), never over a connected
     /// device's address; dynamic leases that aren't bound, and disabled ones, are skipped.

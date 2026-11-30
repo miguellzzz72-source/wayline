@@ -2296,7 +2296,7 @@ test('api_002 the plain-HTTP notice is for a page reached over the network', () 
   }
 });
 
-// REQ: T8.2 (ADR-185) — a MikroTik router: a RouterOS user and its password, typed once and saved
+// REQ: T8.2 (ADR-224) — a MikroTik router: a RouterOS user and its password, typed once and saved
 // to a file like a key.
 test('t8_2 a MikroTik router is added in the UI', async () => {
   await page.setViewportSize({ width: 1280, height: 800 });
