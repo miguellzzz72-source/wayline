@@ -19,7 +19,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [parse_query, parse_response, cache_response, differential, parse_list, qlog_segment, support_redact, anomaly_observe, forwarded_for]
+        target: [parse_query, parse_response, cache_response, differential, parse_list, qlog_segment, support_redact, anomaly_observe, forwarded_for, cluster_frames, cache_dump, proxy_header]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@nightly
@@ -32,6 +32,16 @@ jobs:
           path: fuzz/corpus/${{ matrix.target }}
           key: fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}
           restore-keys: fuzz-corpus-${{ matrix.target }}-
+      # A target's committed seeds (`fuzz/seeds/<target>/`: one real input, e.g. a frame a node
+      # sends) join its corpus, so a fresh corpus starts past the format's first checks.
+      - name: Add the seeds
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          if [ -d "fuzz/seeds/$TARGET" ]; then
+            mkdir -p "fuzz/corpus/$TARGET"
+            cp "fuzz/seeds/$TARGET"/* "fuzz/corpus/$TARGET/"
+          fi
       - name: Fuzz
         working-directory: fuzz
         # +nightly: rust-toolchain.toml pins stable for the repository, and the sanitizer

@@ -259,6 +259,9 @@ export const api = {
   // REQ: API-002 (T9.12) — pre-save checks of a draft.
   checkUpstream: (body: Record<string, unknown>) => post<S['CheckResult']>('/checks/upstream', body),
   checkList: (body: Record<string, unknown>) => post<S['CheckResult']>('/checks/list', body),
+  // REQ: FLT-004 (ADR-206) — Check now (changes nothing) and Refresh now of one configured list.
+  listCheckNow: (name: string) => post<S['ListNowResult']>(`/lists/${encodeURIComponent(name)}/check`),
+  listRefreshNow: (name: string) => post<S['ListNowResult']>(`/lists/${encodeURIComponent(name)}/refresh`),
   // REQ: OBS-025 (T13.3) — what each device looks like.
   identities: () => get<S['Items_DeviceIdentity']>('/clients/identities'),
   identity: (id: string) => get<S['DeviceIdentity']>(`/clients/${encodeURIComponent(id)}/identity`),

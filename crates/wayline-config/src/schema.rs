@@ -690,7 +690,11 @@ pub struct UpstreamGroup {
     pub members: Vec<SafeString>,
     #[serde(default)]
     pub strategy: Strategy,
-    /// How many members to race (strategy `parallel` only).
+    /// How many members to race at once (strategy `parallel` only): the healthy ones with the
+    /// lowest response time. Between 2 and the number of members. The others start one at a
+    /// time, after a hedge delay (about 3 × the last started member's usual time + 10 ms, at
+    /// least 20 ms) or as soon as an attempt fails. Set it to the number of members to ask
+    /// every member at once.
     #[serde(default = "default_parallel_fanout")]
     pub parallel_fanout: u8,
     /// REQ: CLU-006, FLT-017 — keep this group on this node only (like `upstream.node_only`).
@@ -2086,7 +2090,8 @@ pub struct SpecialConfig {
     /// `localhost` and `*.localhost` → `127.0.0.1` / `::1` (RFC 6761 §6.3).
     pub localhost: bool,
     /// Reverse lookups for private addresses → NXDOMAIN instead of asking public upstreams,
-    /// unless a local record or route covers them (Pi-hole "bogus-priv").
+    /// unless a local record or an explicit `[[route]]` covers them; a group's own `upstreams`
+    /// don't (Pi-hole "bogus-priv"; ADR-014, ADR-199).
     pub private_ptr_nxdomain: bool,
     /// CHAOS-class `version.bind`, `id.server`, ... → REFUSED.
     pub refuse_chaos: bool,

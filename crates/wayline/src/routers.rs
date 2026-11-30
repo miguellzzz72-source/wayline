@@ -8,7 +8,7 @@
 //! - **OPNsense**: the DHCP leases (Dnsmasq, Kea, or ISC, whichever the box runs), with an
 //!   API key and secret.
 //! - **FRITZ!Box**: the TR-064 Hosts entries in `client_subnets`. Signed in (a user and its
-//!   password, HTTP Digest; ADR-190), the whole host list at once; without a sign-in (config
+//!   password, HTTP Digest; ADR-208), the whole host list at once; without a sign-in (config
 //!   file only), one request a host. Read by full cluster members, not resolver pods.
 //!
 //! Polled every `interval_secs`; the result replaces that router's part of the lease view
@@ -49,6 +49,7 @@ pub(crate) const OFFLINE_MAX: usize = 1024;
 
 /// What one poll of a router found: the devices it reports now, and (UniFi) the offline clients
 /// it remembers, kept apart because only the first are "seen" (ADR-166).
+#[derive(Debug)]
 pub(crate) struct Polled {
     pub(crate) now: Seen,
     pub(crate) offline: Seen,
@@ -93,6 +94,72 @@ pub(crate) fn next_poll_secs(failing: bool, interval: u32, identifies: bool) -> 
     } else {
         base
     }
+}
+
+/// REQ: T8.2, FLT-006 (ADR-207) — whether a router is read in this round. The rounds come every
+/// `interval` (the shortest `interval_secs`), or every 15 s while a router is failing, and a UniFi
+/// console or an OPNsense box is read in every round, as before. A FRITZ!Box answers one request
+/// per host (signed in, ADR-208, the whole list at once, on the same schedule), so it keeps its
+/// own `interval_secs` (at most [`IDENTIFY_POLL_MAX_S`] while the routers feed identification, as
+/// [`next_poll_secs`] has it): it is read when it hasn't been read
+/// on this node yet (`last_read`: the monotonic second its last read started), or when the next
+/// round, `pace` seconds away, would come after it is due. So another router's failure or shorter
+/// interval doesn't make it read more often, and it is never read later than its own interval
+/// allows (plus the time a round takes). A box whose last read failed is due again: in every round
+/// (every 15 s) while no read since its last answer failed in the host entries (its reads failed
+/// before them, at the description or the count); after [`entry_backoff_secs`] (at most its own
+/// interval) once `entry_failures` reads since its last answer failed in them, each of which was
+/// a full read.
+pub(crate) fn read_in_round(
+    r: &RouterConfig,
+    failing: bool,
+    entry_failures: u32,
+    last_read: Option<u64>,
+    now: u64,
+    pace: u32,
+    identifies: bool,
+) -> bool {
+    if r.kind != RouterKind::Fritzbox || (failing && entry_failures == 0) {
+        return true;
+    }
+    let Some(last) = last_read else {
+        return true;
+    };
+    let own = u64::from(next_poll_secs(false, r.interval_secs.max(30), identifies));
+    let due = if failing {
+        entry_backoff_secs(entry_failures).min(own)
+    } else {
+        own
+    };
+    now.saturating_add(u64::from(pace)) > last.saturating_add(due)
+}
+
+/// REQ: T8.2, FLT-006 (ADR-183, ADR-207) — how long a FRITZ!Box waits before it is asked again
+/// once `failures` reads since its last answer have failed in its host entries: 15, 30, 60, 120,
+/// then 240 seconds, until a read succeeds. A box read every 600 s while it identifies devices gets five tries (the read that
+/// failed, then four) before its last answer is 900 s old ([`STALE_AFTER_S`]).
+pub(crate) fn entry_backoff_secs(failures: u32) -> u64 {
+    15 << failures.saturating_sub(1).min(4)
+}
+
+/// REQ: T8.2, FLT-006 (ADR-207) — the order of a round: the other routers, in the file's order;
+/// then the FRITZ!Boxes whose last read failed; then the other FRITZ!Boxes. When a FRITZ!Box that
+/// isn't failing decides whether to wait ([`read_in_round`]), every router whose read could still
+/// lengthen the next wait (one that recovers) has been read in this round: a box after it can only
+/// start failing, which shortens the wait. So it is never read later than its interval allows.
+pub(crate) fn round_order<'a>(
+    routers: &'a [RouterConfig],
+    failing: &HashMap<String, bool>,
+) -> Vec<&'a RouterConfig> {
+    let failed = |r: &RouterConfig| failing.get(r.name.as_str()).copied().unwrap_or(false);
+    let mut order: Vec<&RouterConfig> = routers
+        .iter()
+        .filter(|r| r.kind != RouterKind::Fritzbox)
+        .collect();
+    let fritz = || routers.iter().filter(|r| r.kind == RouterKind::Fritzbox);
+    order.extend(fritz().filter(|r| failed(r)));
+    order.extend(fritz().filter(|r| !failed(r)));
+    order
 }
 
 /// REQ: FLT-006 (ADR-183) — whether this node's routers feed identification now: a device is
@@ -659,6 +726,26 @@ fn rebuild(parts: &HashMap<String, Polled>, view: &ArcSwap<Leases>, stale: &Hash
     view.store(Arc::new(m));
 }
 
+/// REQ: T8.2 (ADR-181), FLT-006 (ADR-207) — whether a router still points at the device it was
+/// last read from: the same name, type, address and site, and the same client networks (a
+/// FRITZ!Box's rows of a network it no longer lists don't wait for its next answer). When not, its
+/// answer is dropped; other changes (credentials, TLS, timing) keep it until the next answer
+/// replaces it.
+fn same_device(a: &RouterConfig, b: &RouterConfig) -> bool {
+    a.name == b.name
+        && a.kind == b.kind
+        && a.url == b.url
+        && a.site == b.site
+        && a.client_subnets == b.client_subnets
+}
+
+/// REQ: T8.2, CLU-009 (ADR-207) — whether this node reads a router of `kind`: a Helm resolver pod
+/// doesn't read a FRITZ!Box (one box isn't polled by every resolver pod; the names it gives come
+/// from a full member over `devices.names`). Every node reads the other kinds, as before.
+pub(crate) fn read_here(resolver_pod: bool, kind: RouterKind) -> bool {
+    !(resolver_pod && kind == RouterKind::Fritzbox)
+}
+
 /// Why this router's answers aren't authenticated, and the fix; `None` when they are.
 fn unauthenticated(r: &RouterConfig) -> Option<(&'static str, &'static str)> {
     if r.url.starts_with("http://") {
@@ -696,13 +783,21 @@ pub(crate) async fn run(
     let mono = || started.elapsed().as_secs();
     let mut last_ok: HashMap<String, u64> = HashMap::new();
     let mut failing: HashMap<String, bool> = HashMap::new();
+    // REQ: T8.2, FLT-006 (ADR-207) — when each router's last read started (monotonic seconds), for
+    // a FRITZ!Box's own interval (`read_in_round`).
+    let mut read_at: HashMap<String, u64> = HashMap::new();
+    // REQ: T8.2, FLT-006 (ADR-207) — how many of a FRITZ!Box's reads since its last answer failed
+    // in its host entries, for its backoff (`entry_backoff_secs`); only an answer clears it.
+    let mut entry_failures: HashMap<String, u32> = HashMap::new();
     let mut held: HashMap<String, String> = HashMap::new();
     let mut warned_tls: HashSet<String> = HashSet::new();
     let mut warned_junk: HashSet<String> = HashSet::new();
+    let mut warned_left_out: HashSet<String> = HashSet::new();
     // REQ: API-002, T8.2 (ADR-181) — F5: the routers the last sweep of key files saw.
     let mut swept_for: Option<Vec<RouterConfig>> = None;
     // The routers last read: one removed, or now pointing at another device (type, address,
-    // site), drops its answer, so no names linger from a router that's gone (ADR-181). Other
+    // site, client networks: `same_device`), drops its answer, so no names linger from a router
+    // that's gone (ADR-181). Other
     // changes (credentials, TLS, timing) keep it until the next answer replaces it.
     let mut read_with: Vec<RouterConfig> = Vec::new();
     loop {
@@ -714,9 +809,6 @@ pub(crate) async fn run(
         if swept_for.as_ref() != Some(&routers) && crate::router_secrets::sweep(&sources).await {
             swept_for = Some(routers.clone());
         }
-        let same_device = |a: &RouterConfig, b: &RouterConfig| {
-            a.name == b.name && a.kind == b.kind && a.url == b.url && a.site == b.site
-        };
         let kept = |n: &str| {
             routers
                 .iter()
@@ -725,6 +817,8 @@ pub(crate) async fn run(
         parts.retain(|n, _| kept(n));
         last_ok.retain(|n, _| kept(n));
         failing.retain(|n, _| kept(n));
+        read_at.retain(|n, _| kept(n));
+        entry_failures.retain(|n, _| kept(n));
         read_with.clone_from(&routers);
         let interval = routers
             .iter()
@@ -754,18 +848,35 @@ pub(crate) async fn run(
                 warn!(router = %name, reason = %why, "router integration: not read on this node");
             }
         }
-        for r in &routers {
+        // REQ: T8.2, FLT-006 (ADR-207) — the FRITZ!Boxes come after the other routers, the failing
+        // ones first (`round_order`).
+        for r in round_order(&routers, &failing) {
             if held.contains_key(r.name.as_str()) {
                 parts.remove(r.name.as_str());
                 last_ok.remove(r.name.as_str());
                 failing.remove(r.name.as_str());
                 continue;
             }
-            // REQ: T8.2, CLU-009 (ADR-189) — one box isn't polled by every resolver pod; the
+            // REQ: T8.2, CLU-009 (ADR-207) — one box isn't polled by every resolver pod; the
             // names it gives come from a full member (`devices.names`).
-            if resolver_pod && r.kind == RouterKind::Fritzbox {
+            if !read_here(resolver_pod, r.kind) {
                 continue;
             }
+            // REQ: T8.2, FLT-006 (ADR-207) — a FRITZ!Box keeps its own `interval_secs`.
+            let identifies = feeds_identification(&sources);
+            let pace = next_poll_secs(failing.values().any(|f| *f), interval, identifies);
+            if !read_in_round(
+                r,
+                failing.get(r.name.as_str()).copied().unwrap_or(false),
+                entry_failures.get(r.name.as_str()).copied().unwrap_or(0),
+                read_at.get(r.name.as_str()).copied(),
+                mono(),
+                pace,
+                identifies,
+            ) {
+                continue;
+            }
+            read_at.insert(r.name.to_string(), mono());
             let client = if r.tls_insecure_skip_verify {
                 wayline_filter::fetch::Client::insecure(Arc::clone(&resolver))
             } else if let Some(p) = &r.tls_ca {
@@ -795,18 +906,42 @@ pub(crate) async fn run(
                     .as_ref()
                     .map(wayline_config::SafeString::as_str),
             );
+            // REQ: T8.2, FLT-006 (ADR-207) — a FRITZ!Box read that failed in its host entries, and
+            // how many host entries a read left out (over the size limits).
+            let mut in_entries = false;
+            let mut left_out = 0;
             let result = match r.kind {
                 RouterKind::Unifi => poll_unifi(&client, r).await,
                 RouterKind::Opnsense => poll_opnsense(&client, r).await,
-                RouterKind::Fritzbox => fritzbox::poll(&client, r).await,
+                RouterKind::Fritzbox => fritzbox::poll(&client, r)
+                    .await
+                    .map(|(polled, n)| {
+                        left_out = n;
+                        polled
+                    })
+                    .map_err(|failed| {
+                        in_entries = failed.in_entries;
+                        failed.message
+                    }),
             };
+            // REQ: T8.2, FLT-006 (ADR-207) — only an answer ends the backoff.
+            if result.is_ok() {
+                entry_failures.remove(r.name.as_str());
+            } else if in_entries {
+                let n = entry_failures.entry(r.name.to_string()).or_insert(0);
+                *n = n.saturating_add(1);
+            }
             let was_failing = failing.get(r.name.as_str()).copied().unwrap_or(false);
             match result {
                 Ok(seen) => {
                     if was_failing || !parts.contains_key(r.name.as_str()) {
                         info!(router = %r.name, devices = seen.now.len(), offline = seen.offline.len(), "router integration: devices read");
                     }
-                    // REQ: FLT-006 (ADR-183, ADR-189) — a router whose answer can't be trusted
+                    // REQ: T8.2, FLT-006 (ADR-207) — said once per router.
+                    if left_out > 0 && warned_left_out.insert(r.name.to_string()) {
+                        info!(router = %r.name, entries = left_out, "router integration: some host entries were left out: over the size limits, or their answer can't be read");
+                    }
+                    // REQ: FLT-006 (ADR-183, ADR-207) — a router whose answer can't be trusted
                     // (plain HTTP, or a certificate that isn't checked) now decides which
                     // named device an address is: said once per router.
                     if let Some((why, fix)) = unauthenticated(r)
@@ -1529,5 +1664,309 @@ mod tests {
         assert_eq!(unusable_macs(&rows), 4);
         assert_eq!(unusable_macs(&rows[..2]), 0);
         assert_eq!(unusable_macs(&Seen::new()), 0);
+    }
+
+    /// A router of `kind` at `url`, as the config file gives it (only what the tests read).
+    fn router(kind: &str, url: &str) -> RouterConfig {
+        let mut v = serde_json::json!({"name": "r", "type": kind, "url": url});
+        if kind == "fritzbox" {
+            v["client_subnets"] = serde_json::json!(["192.168.40.0/24"]);
+        }
+        serde_json::from_value(v).unwrap()
+    }
+
+    /// REQ: T8.2, FLT-006 (ADR-207) — a FRITZ!Box keeps its own `interval_secs` while the rounds
+    /// come faster (another router failing: every 15 s; another router's shorter interval), is
+    /// never read later than that interval allows, is asked again in every round while its own read
+    /// fails, and is read at least every 600 s while the routers feed identification. A UniFi
+    /// console is read in every round, as before.
+    #[test]
+    fn t8_2_fritzbox_keeps_its_interval_while_another_router_fails() {
+        // The seconds within an hour at which `r` is read, with a round every `pace` seconds.
+        let reads = |r: &RouterConfig, pace: u32, failing: bool, identifies: bool| -> Vec<u64> {
+            let mut last = None;
+            let mut at = Vec::new();
+            for now in (0..=3_600_u64).step_by(usize::try_from(pace).unwrap()) {
+                if read_in_round(r, failing, 0, last, now, pace, identifies) {
+                    last = Some(now);
+                    at.push(now);
+                }
+            }
+            at
+        };
+        let gaps = |at: &[u64]| at.windows(2).map(|w| w[1] - w[0]).collect::<Vec<_>>();
+        let mut fritz = router("fritzbox", "http://192.168.40.1:49000");
+        fritz.interval_secs = 300;
+        // Another router failing: a round every 15 s; the box is read every 300 s.
+        let at = reads(&fritz, 15, false, false);
+        assert_eq!(at.first(), Some(&0), "read when it hasn't been yet");
+        assert_eq!(gaps(&at), vec![300; 12], "{at:?}");
+        // Another router at `interval_secs = 30`: the same.
+        assert_eq!(gaps(&reads(&fritz, 30, false, false)), vec![300; 12]);
+        // Rounds every 200 s: read in each one, so never later than its interval.
+        assert!(
+            gaps(&reads(&fritz, 200, false, false))
+                .iter()
+                .all(|g| *g <= 300)
+        );
+        // Its own read failing: asked again in every round, as before.
+        assert_eq!(reads(&fritz, 15, true, false).len(), 241);
+        // Feeding identification: at least every 600 s, whatever its interval says.
+        fritz.interval_secs = 3_600;
+        assert_eq!(gaps(&reads(&fritz, 15, false, true)), vec![600; 6]);
+        assert_eq!(gaps(&reads(&fritz, 15, false, false)), vec![3_600]);
+        // Every other kind: every round.
+        let unifi = router("unifi", "https://192.168.1.1");
+        assert_eq!(reads(&unifi, 15, false, false).len(), 241);
+        assert_eq!(reads(&unifi, 15, false, true).len(), 241);
+    }
+
+    /// How a simulated read ends: it succeeds, fails before the host entries, or fails in them.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Read {
+        Ok,
+        FailsBefore,
+        FailsInEntries,
+    }
+
+    /// The rounds of `run` for `secs` seconds, as its decisions go (`round_order`,
+    /// `read_in_round`, `next_poll_secs`, the entry failures), with no time spent reading: the
+    /// seconds each router is read at. `read(name, now)` says how that read ends.
+    fn simulate(
+        routers: &[RouterConfig],
+        identifies: bool,
+        secs: u64,
+        read: &dyn Fn(&str, u64) -> Read,
+    ) -> HashMap<String, Vec<u64>> {
+        let interval = routers
+            .iter()
+            .map(|r| r.interval_secs.max(30))
+            .min()
+            .unwrap_or(300);
+        let mut failing: HashMap<String, bool> = HashMap::new();
+        let mut entry_failures: HashMap<String, u32> = HashMap::new();
+        let mut read_at: HashMap<String, u64> = HashMap::new();
+        let mut reads: HashMap<String, Vec<u64>> = HashMap::new();
+        let mut now = 0;
+        while now <= secs {
+            for r in round_order(routers, &failing) {
+                let name = r.name.to_string();
+                let pace = next_poll_secs(failing.values().any(|f| *f), interval, identifies);
+                if !read_in_round(
+                    r,
+                    failing.get(&name).copied().unwrap_or(false),
+                    entry_failures.get(&name).copied().unwrap_or(0),
+                    read_at.get(&name).copied(),
+                    now,
+                    pace,
+                    identifies,
+                ) {
+                    continue;
+                }
+                read_at.insert(name.clone(), now);
+                reads.entry(name.clone()).or_default().push(now);
+                let ended = read(&name, now);
+                failing.insert(name.clone(), ended != Read::Ok);
+                if ended == Read::Ok {
+                    entry_failures.remove(&name);
+                } else if ended == Read::FailsInEntries {
+                    *entry_failures.entry(name).or_insert(0) += 1;
+                }
+            }
+            now += u64::from(next_poll_secs(
+                failing.values().any(|f| *f),
+                interval,
+                identifies,
+            ));
+        }
+        reads
+    }
+
+    /// A FRITZ!Box named `name`, read every `interval_secs`.
+    fn fritz(name: &'static str, interval_secs: u32) -> RouterConfig {
+        let mut r = router("fritzbox", "http://192.168.40.1:49000");
+        r.name = name.into();
+        r.interval_secs = interval_secs;
+        r
+    }
+
+    /// REQ: T8.2, FLT-006 (ADR-183, ADR-207) — with two FRITZ!Boxes, one that recovers doesn't make
+    /// the other late: a round reads the other routers, then the failing boxes, then the rest, so a
+    /// box decides to wait knowing the next round's pace, and is read at least every 600 s while
+    /// the routers feed identification.
+    #[test]
+    fn t8_2_a_fritzbox_is_not_read_late_when_another_recovers() {
+        let mut udm = router("unifi", "https://192.168.1.1");
+        udm.name = "udm".into();
+        let names = |order: Vec<&RouterConfig>| {
+            order.iter().map(|r| r.name.to_string()).collect::<Vec<_>>()
+        };
+        let file = vec![fritz("a", 600), udm, fritz("b", 600), fritz("c", 600)];
+        let failing: HashMap<String, bool> =
+            [("c".to_owned(), true), ("a".to_owned(), false)].into();
+        assert_eq!(names(round_order(&file, &failing)), ["udm", "c", "a", "b"]);
+        assert_eq!(
+            names(round_order(&file, &HashMap::new())),
+            ["udm", "a", "b", "c"]
+        );
+        // `a` then `b` in the file; `b` fails until 570 s, then reads fine.
+        let reads = simulate(
+            &[fritz("a", 600), fritz("b", 600)],
+            true,
+            3_600,
+            &|name, now| {
+                if name != "b" || now >= 570 {
+                    Read::Ok
+                } else {
+                    Read::FailsBefore
+                }
+            },
+        );
+        let a = &reads["a"];
+        assert!(
+            a.contains(&570),
+            "read in the round where b recovers: {a:?}"
+        );
+        assert!(a.windows(2).all(|w| w[1] - w[0] <= 600), "{a:?}");
+        let b = &reads["b"];
+        assert_eq!(b.iter().filter(|t| **t <= 570).count(), 39, "{b:?}");
+    }
+
+    /// REQ: T8.2, FLT-006 (ADR-183, ADR-207) — a FRITZ!Box whose read fails in its host entries (a
+    /// full read each time) is asked again after 15, 30, 60, 120, then every 240 s, never later
+    /// than its own interval: five tries before its last answer is 900 s old. One whose reads fail
+    /// only before them (the description or the count) is asked again every 15 s, as before; only
+    /// an answer ends the backoff. Other router kinds are read in every round, failing or not.
+    #[test]
+    fn t8_2_fritzbox_backs_off_after_a_failure_in_its_entries() {
+        assert_eq!(
+            (1..=7).map(entry_backoff_secs).collect::<Vec<_>>(),
+            [15, 30, 60, 120, 240, 240, 240]
+        );
+        assert_eq!(entry_backoff_secs(u32::MAX), 240);
+        let gaps = |at: &[u64]| at.windows(2).map(|w| w[1] - w[0]).collect::<Vec<_>>();
+        let from_600 =
+            |fails: Read| move |_: &str, now: u64| if now < 600 { Read::Ok } else { fails };
+        // Read at 0; from 600 s on, every read fails in the entries.
+        let entries = simulate(
+            &[fritz("box", 600)],
+            true,
+            1_800,
+            &from_600(Read::FailsInEntries),
+        );
+        let at = &entries["box"];
+        assert_eq!(
+            gaps(at),
+            [600, 15, 30, 60, 120, 240, 240, 240, 240],
+            "{at:?}"
+        );
+        assert_eq!(
+            at.iter().filter(|t| (600..900).contains(*t)).count(),
+            5,
+            "five tries before the answer read at 0 is 900 s old: {at:?}"
+        );
+        // Failing before the entries: every round, 15 s apart.
+        let before = simulate(
+            &[fritz("box", 600)],
+            true,
+            1_800,
+            &from_600(Read::FailsBefore),
+        );
+        assert!(gaps(&before["box"])[1..].iter().all(|g| *g == 15));
+        assert_eq!(before["box"].len(), 82);
+        // An answer ends the backoff: back to its own interval.
+        let recovers = simulate(&[fritz("box", 600)], true, 1_800, &|_, now| {
+            if (600..630).contains(&now) {
+                Read::FailsInEntries
+            } else {
+                Read::Ok
+            }
+        });
+        assert_eq!(gaps(&recovers["box"]), [600, 15, 30, 600]);
+        // A read that fails in the entries, then one that fails before them, and so on: only an
+        // answer ends the backoff, so a failure before the entries leaves the wait where it is.
+        let nth = std::cell::Cell::new(0_u32);
+        let alternating = simulate(&[fritz("box", 600)], true, 1_800, &|_, now| {
+            if now < 600 {
+                return Read::Ok;
+            }
+            let i = nth.get();
+            nth.set(i + 1);
+            if i.is_multiple_of(2) {
+                Read::FailsInEntries
+            } else {
+                Read::FailsBefore
+            }
+        });
+        assert_eq!(
+            gaps(&alternating["box"]),
+            [600, 15, 15, 30, 30, 60, 60, 120, 120, 240, 240, 240]
+        );
+        // Never longer than its own interval.
+        let short = simulate(&[fritz("box", 60)], false, 1_200, &|_, now| {
+            if now < 60 {
+                Read::Ok
+            } else {
+                Read::FailsInEntries
+            }
+        });
+        assert!(gaps(&short["box"]).iter().all(|g| *g <= 60), "{short:?}");
+        // Other kinds, failing: every round.
+        let mut udm = router("unifi", "https://192.168.1.1");
+        udm.name = "udm".into();
+        assert!(read_in_round(&udm, true, 3, Some(0), 15, 15, true));
+    }
+
+    /// REQ: FLT-006 (ADR-207) — a FRITZ!Box whose `client_subnets` change no longer points at the
+    /// device it was read from, so its answer is dropped at once (the rows of a network it no
+    /// longer lists don't wait for its next read); a change of its timing keeps the answer.
+    #[test]
+    fn flt_006_fritzbox_subnet_change_drops_its_answer() {
+        let mut both = router("fritzbox", "http://192.168.40.1:49000");
+        both.client_subnets = vec!["192.168.40.0/24".into(), "192.168.41.0/24".into()];
+        let mut narrowed = both.clone();
+        narrowed.client_subnets.truncate(1);
+        assert!(!same_device(&both, &narrowed));
+        let mut slower = both.clone();
+        slower.interval_secs = 900;
+        assert!(same_device(&both, &slower));
+        assert!(same_device(&both, &both.clone()));
+    }
+
+    /// REQ: T8.2, CLU-009 (ADR-207) — a Helm resolver pod doesn't read a FRITZ!Box (a full member
+    /// does, and the pods get its names over `devices.names`); it reads UniFi and OPNsense as
+    /// before, and a full member reads every kind.
+    #[test]
+    fn clu_009_resolver_pod_does_not_read_a_fritzbox() {
+        assert!(!read_here(true, RouterKind::Fritzbox));
+        assert!(read_here(false, RouterKind::Fritzbox));
+        for kind in [RouterKind::Unifi, RouterKind::Opnsense] {
+            assert!(read_here(true, kind), "{kind:?} on a resolver pod");
+            assert!(read_here(false, kind), "{kind:?} on a full member");
+        }
+    }
+
+    /// REQ: FLT-006 (ADR-183, ADR-207) — a router read over plain `http://`, of any kind, counts as
+    /// unauthenticated (for the run-time warning while its list identifies devices), as one whose
+    /// certificate isn't checked does; `https://` with a checked certificate doesn't.
+    #[test]
+    fn flt_006_plain_http_router_counts_as_unauthenticated() {
+        for kind in ["unifi", "opnsense", "fritzbox"] {
+            let plain = unauthenticated(&router(kind, "http://192.168.1.1")).unwrap();
+            assert!(plain.0.contains("plain http://"), "{kind}: {plain:?}");
+            assert!(plain.1.contains("https://"), "{kind}: {plain:?}");
+            let mut unchecked = router(kind, "https://192.168.1.1");
+            unchecked.tls_insecure_skip_verify = true;
+            let why = unauthenticated(&unchecked).unwrap();
+            assert!(
+                why.0.contains("tls_insecure_skip_verify"),
+                "{kind}: {why:?}"
+            );
+            assert_eq!(
+                unauthenticated(&router(kind, "https://192.168.1.1")),
+                None,
+                "{kind}"
+            );
+        }
     }
 }

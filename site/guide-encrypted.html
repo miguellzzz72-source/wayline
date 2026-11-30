@@ -39,7 +39,14 @@
 wayline presets show quad9 --proto tls,https --group default &gt;&gt; wayline.toml
 wayline presets show nextdns --param profile=abc123    # templated presets need your account ID</code></pre>
   <p><code>show</code> prints explicit <code>[[upstream]]</code> entries plus a <code>fastest</code> group. Your config always lists exactly what's used and never depends on the catalog.</p>
-  <p>A group's <code>strategy</code> is one of <code>failover</code>, <code>round_robin</code>, <code>weighted</code>, <code>fastest</code>, or <code>parallel</code>.</p>
+  <p>A group's <code>strategy</code> decides which members a query goes to:</p>
+  <ul>
+    <li><code>failover</code>: the first healthy member, in the order of <code>members</code>.</li>
+    <li><code>round_robin</code>: each healthy member in turn.</li>
+    <li><code>weighted</code>: in turn, in proportion to each upstream's <code>weight</code>.</li>
+    <li><code>fastest</code>: the healthy member with the lowest recent response time, plus another one for 5% of queries so its time stays current.</li>
+    <li><code>parallel</code>: the <code>parallel_fanout</code> healthy members with the lowest response time at once (2 by default; between 2 and the number of members), and the first good answer wins. The rest start later, like hedges, after about 3× the last started member's usual time (100 ms for a member that hasn't been measured yet, and never more than its attempt timeout), or as soon as an attempt fails. To ask every member at once, set <code>parallel_fanout</code> to the number of members.</li>
+  </ul>
   <div class="tabs">
     <div role="tablist" aria-label="Ways to change upstreams">
       <button role="tab" type="button">Web UI</button>
@@ -302,6 +309,7 @@ upstream_group = "lan"</code></pre>
 <section id="stub">
   <h2>When the server only knows that domain (stub zones)</h2>
   <p>Sending a domain asks the server to look names up for you. A domain's own <b>authoritative</b> servers won't: they answer only for their domain, refuse other questions, and hand sub-domains to other servers instead of answering them. Forwarded to, they look broken (they're benched, and names in a handed-off sub-domain come back empty). Make the domain a <b>stub zone</b> instead, as BIND does: Wayline looks names under it up itself, starting at those servers and following their hand-offs.</p>
+  <p>The same goes for a server, such as a router, that answers only its own names. A forward's health check asks the root's NS records (<code>. NS</code>); answered with FORMERR or REFUSED, or not at all, the check fails, and with every member failing the upstream group shows as down and the health level as severe. A stub zone's check asks the zone's SOA instead.</p>
   <div class="tabs">
     <div role="tablist" aria-label="Ways to add a stub zone">
       <button role="tab" type="button">Web UI</button>
@@ -393,7 +401,8 @@ negative_trust_anchors = ["corp.example"]   # internal zones that aren't signed<
   </ol>
   <ul>
     <li>A client that sets CD (checking disabled) gets the unvalidated answer.</li>
-    <li>It works on cache misses only, and a validated answer is cached with its AD bit.</li>
+    <li>In a group with several upstreams, a broken answer is checked once more through the other upstreams first (never the one that answered the question), and only a secure or insecure answer from them is served; otherwise the SERVFAIL stands.</li>
+    <li>It works on cache misses only, and a validated answer is cached with its AD bit. A first lookup whose validation takes longer than the client waits (2.1 s by default) gets SERVFAIL with Extended DNS Error 22, "validation still running"; the validation goes on and the next question is answered from the cache.</li>
     <li>The root's 2017 and 2024 keys are built in, so the root key rollover needs nothing from you.</li>
   </ul>
   <p class="muted">NSEC proofs, unsigned-zone handling, and trust anchors: <a href="https://github.com/miguellzzz72-source/wayline/blob/main/docs/running.md#dnssec-validation">DNSSEC validation in the docs</a>.</p>
@@ -421,7 +430,7 @@ negative_trust_anchors = ["corp.example"]   # internal zones that aren't signed<
       <tr><td>An internal domain fails in <code>validate</code> mode</td><td>Add it to <code>negative_trust_anchors</code>, or set <code>dnssec_nta = true</code> on its route.</td></tr>
       <tr><td>A Tor or HTTP proxy upstream doesn't answer</td><td>They don't carry UDP: use <code>tcp://</code> or <code>tls://</code>.</td></tr>
       <tr><td>Encrypted connections refused behind a load balancer</td><td>If the balancer hides client addresses, every client looks like the balancer: raise <code>max_connections_per_address</code> or set it to <code>0</code>, or use <code>proxy_protocol</code> if the balancer sends it.</td></tr>
-      <tr><td>Behind a reverse proxy, DoH gets <code>403</code> or connections close at once</td><td>Check that the proxy's own address is in <code>trusted_proxies</code> and that it sends <code>X-Forwarded-For</code> (or the PROXY header). Clients on the proxy's own host are refused through it. <code>wayline_doh_forwarded_refused_total</code> counts the refusals by reason.</td></tr>
+      <tr><td>Behind a reverse proxy, DoH gets <code>403</code> or connections close at once</td><td>Check that the proxy's own address is in <code>trusted_proxies</code> and that it sends <code>X-Forwarded-For</code> (or the PROXY header). Clients on the proxy's own host are refused through it. <code>wayline_doh_forwarded_refused_total</code> counts the refusals by reason, and the log line (at most once a minute) names the reason and, for a missing client address, its kind, such as <code>xff_unusable</code> when the proxy writes an entry that isn't a bare address.</td></tr>
       <tr><td>A renewed certificate isn't used</td><td>A broken renewal keeps the old certificate and logs a warning. Check the log and the new files.</td></tr>
       <tr><td>The log reports a loop</td><td>An upstream forwards back to Wayline. Point it somewhere else. Don't set <code>loop_tag = false</code> on it: that hides the loop instead of fixing it, and the queries go round.</td></tr>
       <tr><td>An upstream times out on every query (over DoH, fails with an HTTP error), while <code>dig</code> from the same host gets answers</td><td>It may drop queries that carry an EDNS option it doesn't know. Set <code>loop_tag = false</code> on it (see <a href="#encrypt-upstreams">Forwarding loops</a>).</td></tr>

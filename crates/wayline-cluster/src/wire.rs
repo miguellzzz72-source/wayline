@@ -468,4 +468,43 @@ mod tests {
         body.extend_from_slice(&[0x98, 0x06, 0x07]); // field 99, varint 7
         assert_eq!(Heartbeat::decode(&body[..]).unwrap().qps, 3);
     }
+
+    /// REQ: NFR-004, CLU-010 — the `cluster_frames` fuzz target's seed
+    /// (`fuzz/seeds/cluster_frames/hello`) is a real frame: the `Hello` a node sends first on a
+    /// stream, length prefix and all, which `decode_all` reads whole. A missing or stale seed
+    /// fails with the bytes to write there.
+    #[test]
+    fn nfr_004_the_cluster_frames_seed_is_a_real_frame() {
+        use std::fmt::Write as _;
+        let hello = Frame {
+            body: Some(Body::Hello(Hello {
+                protocol: PROTOCOL,
+                cluster_id: "home".into(),
+                node_id: "pi".into(),
+                version: "0.9.0".into(),
+                site: "home".into(),
+                eligible: true,
+                advertise: vec!["https://192.0.2.10:8443".into()],
+                epoch: 3,
+                applied_seq: 9,
+                ..Hello::default()
+            })),
+        };
+        let want = encode(&hello);
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fuzz/seeds/cluster_frames/hello");
+        let seed = std::fs::read(&path).unwrap_or_default();
+        let hex = want.iter().fold(String::new(), |mut s, b| {
+            let _ = write!(s, "{b:02x}");
+            s
+        });
+        assert!(
+            seed == want,
+            "{} is missing or stale: write these bytes there (hex): {hex}",
+            path.display()
+        );
+        let mut buf = seed;
+        assert_eq!(decode_all(&mut buf).unwrap(), [hello]);
+        assert!(buf.is_empty(), "the seed is one whole frame");
+    }
 }

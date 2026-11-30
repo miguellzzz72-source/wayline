@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# REQ: T8.2, T8.3, FLT-006 (ADR-183, ADR-189) — router integrations against fake UniFi OS, OPNsense and FRITZ!Box (TR-064) APIs, and mDNS: a UniFi login
+# REQ: T8.2, T8.3, FLT-006 (ADR-183, ADR-207) — router integrations against fake UniFi OS, OPNsense and FRITZ!Box (TR-064) APIs, and mDNS: a UniFi login
 # (cookie) and its client list (connected, then the offline clients it knows), OPNsense leases with an
 # API key, the leases in the API, a device named from the router in the query log, and a device named by the
 # MAC its router reports: a rule for it blocks at the address the router gives it, and the explanation, the

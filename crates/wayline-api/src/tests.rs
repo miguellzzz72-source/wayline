@@ -509,6 +509,37 @@ impl Backend for Fake {
             impact: "would promote".into(),
         })
     }
+    // REQ: FLT-004 (ADR-206) — `missing` isn't configured, `busy` was checked a moment ago, and
+    // any other list's download failed with a page of a secret in it.
+    fn list_now(
+        &self,
+        w: crate::ListNowWrite,
+    ) -> BoxFuture<Result<crate::model::ListNowResult, Problem>> {
+        self.seen.lock().unwrap().push(format!(
+            "list_now {} refresh={} by={} admin={}",
+            w.name, w.refresh, w.by, w.by_admin
+        ));
+        let r = match w.name.as_str() {
+            "missing" => Err(Problem::not_found("no list `missing` is configured")),
+            "busy" => Err(Problem::new(
+                crate::problem::Code::RateLimited,
+                "`busy` was checked or refreshed 3 s ago",
+            )
+            .retry_after(7)),
+            _ => Ok(crate::model::ListNowResult {
+                list: w.name.clone(),
+                node: "test".into(),
+                op: if w.refresh { "refresh" } else { "check" }.into(),
+                outcome: "failed".into(),
+                detail: "not downloaded".into(),
+                error: Some("connection refused (127.0.0.1:9)".into()),
+                warnings: vec!["line 2: token=hunter2 (not a rule)".into()],
+                enabled: true,
+                ..crate::model::ListNowResult::default()
+            }),
+        };
+        Box::pin(async move { r })
+    }
     fn check_list(
         &self,
         _: serde_json::Value,
@@ -1653,8 +1684,8 @@ async fn api_001_openapi_is_served_and_documents_every_route() {
     // 113 with CLU-001's /cluster/nodes/{id}.
     // 114 with OBS-038's /anomaly-mutes/{name}; 116 with OPS-011's /system/support-package and
     // /system/support-package/{id}/map; 117 with T8.2's router routes; 118 with OPS-014's
-    // /nodes/{id}/update.
-    assert_eq!(paths.len(), 118);
+    // /nodes/{id}/update; 120 with FLT-004's /lists/{name}/check and /lists/{name}/refresh.
+    assert_eq!(paths.len(), 120);
     for (path, ops) in paths {
         for (method, op) in ops.as_object().unwrap() {
             // AGT-001: every operation has a summary and a description for agents.
@@ -2330,6 +2361,177 @@ async fn agt_009_list_check_samples_are_for_operators() {
     let text = v["warnings"].to_string();
     assert!(
         !text.contains("hunter2") && text.contains("2 line(s)") && text.contains("not a rule"),
+        "{v}"
+    );
+}
+
+/// A user of `role` and an API token of theirs (`read` for a viewer, `write` for an operator).
+fn user_token(app: &TestApp, name: &str, role: auth::Role) -> String {
+    let u = app
+        .auth
+        .create_user(name, "a long enough password", role, false, NOW)
+        .unwrap();
+    let (id, secret) = (auth::crypto::random_id(), auth::crypto::random_secret());
+    let scope = if role == auth::Role::Viewer {
+        "read"
+    } else {
+        "write"
+    };
+    app.auth
+        .state()
+        .create_token(
+            &id,
+            u.id,
+            "tests",
+            &auth::crypto::secret_hash(&secret),
+            scope,
+            None,
+            NOW,
+        )
+        .unwrap();
+    format!("tt_{id}_{secret}")
+}
+
+// REQ: FLT-004, API-002, AGT-004, AGT-009 (ADR-206) — Check now and Refresh now of a configured list
+// over HTTP: an operator's, audited, with who asked; an unknown list is 404; the per-list limit's
+// 429 keeps its Retry-After; a viewer and an agent without `config:write:lists` get 403; an agent
+// with it gets how many lines couldn't be used and why, not their text, and for a check no reason
+// why the download failed.
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // one flow: operator, viewer, admin, the limit, agents, MCP
+async fn flt_004_check_now_and_refresh_now_over_http() {
+    let (app, fake) = app();
+    let operator = user_token(&app, "olga", auth::Role::Operator);
+    let viewer = user_token(&app, "vic", auth::Role::Viewer);
+    let call = |bearer: &str, uri: &str| {
+        Request::post(uri.to_owned())
+            .header("authorization", format!("Bearer {bearer}"))
+            .header("x-wayline-reason", "the list shows failed")
+            .body(Body::empty())
+            .unwrap()
+    };
+    for op in ["check", "refresh"] {
+        let uri = format!("/api/v1/lists/ads/{op}");
+        let (s, _, v) = send(&app, call(&operator, &uri)).await;
+        assert_eq!(s, StatusCode::OK, "{op}: {v}");
+        assert_eq!(
+            (v["op"].as_str(), v["node"].as_str()),
+            (Some(op), Some("test"))
+        );
+        assert!(
+            v["warnings"].to_string().contains("hunter2"),
+            "an operator sees the lines: {v}"
+        );
+        assert!(
+            v["error"].as_str().unwrap().contains("connection refused"),
+            "{v}"
+        );
+        let audit = app
+            .auth
+            .state()
+            .audit_page(None, 10, Some(&format!("list.{op}")), None)
+            .unwrap();
+        assert_eq!(audit.len(), 1, "{op}: {audit:?}");
+        assert_eq!(audit[0].target, "ads");
+        assert_eq!(audit[0].reason.as_deref(), Some("the list shows failed"));
+        let (s, _, _) = send(&app, call(&viewer, &uri)).await;
+        assert_eq!(s, StatusCode::FORBIDDEN, "{op}: a viewer can't");
+    }
+    assert!(
+        fake.seen
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|l| l == "list_now ads refresh=true by=token:tests (owner: olga) admin=false"),
+        "{:?}",
+        fake.seen.lock().unwrap()
+    );
+    // An administrator's token: the node is told (ADR-180: a local file's lines and errors).
+    let (s, _, _) = send(&app, call(&app.bearer, "/api/v1/lists/ads/check")).await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(
+        fake.seen
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|l| l.starts_with("list_now ads refresh=false") && l.ends_with("admin=true")),
+        "{:?}",
+        fake.seen.lock().unwrap()
+    );
+    let (s, _, v) = send(&app, call(&operator, "/api/v1/lists/missing/check")).await;
+    assert_eq!(
+        (s, v["code"].as_str()),
+        (StatusCode::NOT_FOUND, Some("not_found")),
+        "{v}"
+    );
+    let (s, h, v) = send(&app, call(&operator, "/api/v1/lists/busy/refresh")).await;
+    assert_eq!(
+        (s, v["code"].as_str()),
+        (StatusCode::TOO_MANY_REQUESTS, Some("rate_limited")),
+        "{v}"
+    );
+    assert_eq!(h["retry-after"], "7");
+
+    // Agents: `config:write:lists`, as the pre-save check of a list.
+    let reader = agent_token(&app, "reader", &["config:read"]).await;
+    let (s, _, v) = send(&app, call(&reader, "/api/v1/lists/ads/check")).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{v}");
+    let lister = agent_token(&app, "lister", &["config:write:lists"]).await;
+    let (s, _, v) = send(&app, call(&lister, "/api/v1/lists/ads/check")).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let text = v.to_string();
+    assert!(
+        !text.contains("hunter2") && text.contains("1 line(s)") && text.contains("not a rule"),
+        "counts and why, not the lines: {v}"
+    );
+    assert!(
+        !text.contains("connection refused")
+            && v["error"].as_str().unwrap().contains("unreachable"),
+        "{v}"
+    );
+    // Refresh now is an operator's button: an agent token is refused, whatever it holds.
+    let all = agent_token(&app, "all-scopes", &["config:write:*", "ops:cache"]).await;
+    let refreshes = || {
+        fake.seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|l| l.starts_with("list_now ads refresh=true"))
+            .count()
+    };
+    let before = refreshes();
+    for token in [&lister, &all] {
+        let (s, _, v) = send(&app, call(token, "/api/v1/lists/ads/refresh")).await;
+        assert_eq!(
+            (s, v["code"].as_str()),
+            (StatusCode::FORBIDDEN, Some("forbidden")),
+            "{v}"
+        );
+    }
+    assert_eq!(refreshes(), before, "the node wasn't asked");
+    // The audit log keeps why the download failed.
+    let audit = app
+        .auth
+        .state()
+        .audit_page(None, 10, Some("list.check"), None)
+        .unwrap();
+    assert!(audit[0].detail.contains("connection refused"), "{audit:?}");
+
+    // The MCP tool: the agent's call reaches the same route.
+    let req = Request::post("/mcp")
+        .header("authorization", format!("Bearer {lister}"))
+        .header("content-type", "application/json")
+        .body(Body::from(
+            serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {"name": "check_configured_list", "arguments": {"name": "ads", "reason": "it shows failed"}}})
+            .to_string(),
+        ))
+        .unwrap();
+    let (s, _, v) = send(&app, req).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let text = v.to_string();
+    assert!(
+        text.contains("unreachable") && !text.contains("hunter2"),
         "{v}"
     );
 }

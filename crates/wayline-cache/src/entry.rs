@@ -88,7 +88,9 @@ impl Entry {
         })
     }
 
-    /// An entry restored with its age (warm start): `None` if it would predate the epoch.
+    /// An entry restored with its age (warm start): `None` if it would predate the epoch. `ttl`
+    /// and `(min_ttl, cap)` come from [`restored_ttl`]: each record's TTL is bounded by them as
+    /// [`prepare`] bounds it at insert, so clients never see more than the policy allows.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn restore(
         name: &[u8],
@@ -99,9 +101,19 @@ impl Entry {
         now: Instant,
         ttl: u32,
         hits: u32,
+        (min_ttl, cap): (u32, u32),
     ) -> Option<Self> {
         let inserted = tenths(now).checked_sub(age_secs.checked_mul(10)?)?;
-        Self::new(name, wire, offsets, question_end, inserted, ttl, hits)
+        let mut e = Self::new(name, wire, offsets, question_end, inserted, ttl, hits)?;
+        let start = e.wire_start();
+        for &off in offsets {
+            let at = start + usize::from(off);
+            if let Some(b) = e.data.get_mut(at..at + 4) {
+                let t = u32::from_be_bytes([b[0], b[1], b[2], b[3]]);
+                b.copy_from_slice(&t.max(min_ttl).min(cap).to_be_bytes());
+            }
+        }
+        Some(e)
     }
 
     fn name_start(&self) -> usize {
@@ -233,6 +245,30 @@ pub(crate) fn prepare(
         return Err(Uncacheable::ZeroTtl);
     }
     finish(q, resp, &s, ttl, cap, policy.min_ttl, question_end, now)
+}
+
+/// REQ: DNS-009, DNS-006 — [`prepare`]'s TTL rules for an entry restored from a dump, which may
+/// have been written under another policy (or say anything). The freshness `ttl` it was dumped
+/// with goes through the bounds an inserted answer's TTL goes through: `min_ttl` and `max_ttl`;
+/// `negative_ttl_max` for a negative answer (NXDOMAIN, or NOERROR without answers); `servfail_ttl`
+/// for a SERVFAIL. Returns the freshness and the most a record may say, `(ttl, cap)`, as `prepare`
+/// passes them to `finish`; `None` for an answer `prepare` wouldn't cache (another response code,
+/// or a TTL of 0). `wire` is the stored answer (ID 0, no OPT). Start-up only: `prepare` itself is
+/// unchanged, and `dns_009_restore_follows_the_insert_rules` keeps the two in step.
+pub(crate) fn restored_ttl(wire: &[u8], ttl: u32, policy: &CachePolicy) -> Option<(u32, u32)> {
+    let rc = u16::from(*wire.get(3)? & 0x0f);
+    let answers = u16::from_be_bytes([*wire.get(6)?, *wire.get(7)?]);
+    let negative = rc == rcode::NXDOMAIN || (rc == rcode::NOERROR && answers == 0);
+    let (t, cap) = match rc {
+        rcode::SERVFAIL => (policy.servfail_ttl, policy.servfail_ttl),
+        _ if negative => {
+            let t = ttl.min(policy.negative_ttl_max).max(policy.min_ttl);
+            (t, t)
+        }
+        rcode::NOERROR => (ttl.max(policy.min_ttl).min(policy.max_ttl), policy.max_ttl),
+        _ => return None,
+    };
+    (t != 0).then_some((t, cap))
 }
 
 /// Strips OPT, collects TTL offsets, clamps TTLs into `[min_ttl, cap]`, and builds the entry.

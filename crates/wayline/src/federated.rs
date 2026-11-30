@@ -413,6 +413,15 @@ pub(crate) fn rpc_handler(
                 }
                 return crate::node_removal::handle(src, cluster, peer, body).await;
             }
+            if kind == crate::list_now::KIND {
+                // REQ: FLT-004 (ADR-206) — a replica's Check now or Refresh now of a list (a user
+                // or an agent acted there). An ephemeral member serves no UI: nothing comes
+                // through it.
+                if ephemeral {
+                    return Err("an ephemeral member can't check or refresh lists".into());
+                }
+                return crate::list_now::handle(src, cluster, peer, body).await;
+            }
             if kind == crate::devices::KIND {
                 // REQ: CLU-002 (ADR-125) — the device names this node's routers and mDNS know.
                 return crate::devices::own(&src.pipeline);
@@ -1818,12 +1827,11 @@ impl Backend for Federated {
             .map(|i| (i.client.clone(), i))
             .collect();
         for r in &mut rows {
-            let better = r.matches.iter().find_map(|m| {
-                let m = m
-                    .strip_suffix("/32")
-                    .or_else(|| m.strip_suffix("/128"))
-                    .unwrap_or(m);
-                merged.get(m).cloned()
+            let better = merged_identity(r, &merged, || {
+                // REQ: FLT-006, OBS-025, CLU-002 (ADR-211) — where this node looks the device up by
+                // name (for a device named only by its MAC: where the MAC table recognizes it now).
+                // `self.local`: this node's own backend, never the federating `identity` (CLU-004).
+                self.local.identity(&r.name).ok().map(|i| i.client)
             });
             if better.is_some() {
                 r.identity = better;
@@ -1845,8 +1853,11 @@ impl Backend for Federated {
         for (label, v) in
             self.everyone_labelled::<Vec<wayline_api::model::DeviceIdentity>>(|| Read::Identities)
         {
+            // REQ: CLU-002, API-010 (ADR-183) — identities from other nodes carry no recognition,
+            // as the single identity read's don't (`merge_identity`).
             all.extend(v.into_iter().map(|mut i| {
                 i.node = Some(label.clone());
+                i.recognition = None;
                 i
             }));
         }
@@ -2311,6 +2322,39 @@ impl Backend for Federated {
     ) -> wayline_api::BoxFuture<Result<wayline_api::model::CheckResult, Problem>> {
         self.local.check_list(body)
     }
+    // REQ: FLT-004, API-002 (ADR-206) — lists are downloaded on the primary (a synced replica
+    // takes its compiled lists and downloads none: `server.rs`, `replication::follows_primary`),
+    // so a replica sends Check now and Refresh now there, also in a cluster configured from Git
+    // (neither changes the configuration). The answer names the node that ran it.
+    fn list_now(
+        &self,
+        w: wayline_api::ListNowWrite,
+    ) -> wayline_api::BoxFuture<Result<wayline_api::model::ListNowResult, Problem>> {
+        if self.cluster.is_primary() {
+            let (here, label) = (self.local.list_now(w), self.own_label());
+            return Box::pin(async move {
+                here.await.map(|mut r| {
+                    r.node = label;
+                    r
+                })
+            });
+        }
+        let primary = self.cluster.reachable_primary().map(|p| {
+            let label = self.label_of(&p);
+            (p, label)
+        });
+        // The primary's own limit, and the time the answer takes to come back.
+        let deadline = self.local.list_now_deadline() + Duration::from_secs(15);
+        Box::pin(crate::list_now::send(
+            Arc::clone(&self.cluster),
+            primary,
+            w,
+            deadline,
+        ))
+    }
+    fn list_now_deadline(&self) -> Duration {
+        self.local.list_now_deadline()
+    }
     // REQ: OBS-024 — the local backend asks the other nodes itself (`sim.run`).
     fn simulate(
         &self,
@@ -2771,7 +2815,9 @@ impl Backend for Federated {
 /// any of them (`identify::merge`), with how the address is recognized taken from this node's
 /// answer alone. Recognition is the entry node's own view (its table, its routers, its
 /// `router_macs`): another node's differs, and merging them would give a MAC that this node
-/// doesn't hold.
+/// doesn't hold. REQ: FLT-006, CLU-002 (ADR-211) — only the other nodes' answers for `key`, the
+/// address (or name) the entry node asked by, are merged: a node that resolves a name the entry
+/// node couldn't answers for an address of its own, which is not the device this read is about.
 fn merge_identity(
     mut local: wayline_api::model::DeviceIdentity,
     others: Vec<wayline_api::model::DeviceIdentity>,
@@ -2779,7 +2825,7 @@ fn merge_identity(
 ) -> wayline_api::model::DeviceIdentity {
     let recognition = local.recognition.take();
     let mut all = vec![local];
-    all.extend(others.into_iter().map(|mut i| {
+    all.extend(others.into_iter().filter(|i| i.client == key).map(|mut i| {
         i.recognition = None;
         i
     }));
@@ -2789,6 +2835,43 @@ fn merge_identity(
         .unwrap_or_else(|| crate::identify::unavailable(key, "not_seen"));
     merged.recognition = recognition;
     merged
+}
+
+/// REQ: OBS-025, FLT-006, CLU-002 (ADR-211) — a configured device's identity on the Clients page,
+/// from every node's identities (`merged`, by address): at the first of its single-address keys that
+/// has one, as before. A device named by its MAC with no address key is looked up at the address the
+/// row's own identity names (where this node recognizes it and saw it), else at the one this node
+/// looks it up at by name (`resolved`: where the MAC table recognizes it now). `None` keeps the
+/// row's own identity.
+fn merged_identity(
+    row: &ClientInfo,
+    merged: &std::collections::HashMap<String, wayline_api::model::DeviceIdentity>,
+    resolved: impl FnOnce() -> Option<String>,
+) -> Option<wayline_api::model::DeviceIdentity> {
+    let (mut addressed, mut by_mac) = (false, false);
+    for m in &row.matches {
+        let m = m
+            .strip_suffix("/32")
+            .or_else(|| m.strip_suffix("/128"))
+            .unwrap_or(m);
+        if let Some(i) = merged.get(m) {
+            return Some(i.clone());
+        }
+        addressed |= m.trim().parse::<std::net::IpAddr>().is_ok();
+        by_mac |= matches!(
+            wayline_config::MatchKey::parse(m),
+            Ok(wayline_config::MatchKey::Mac(_))
+        );
+    }
+    if addressed || !by_mac {
+        return None;
+    }
+    let at = row
+        .identity
+        .as_ref()
+        .map(|i| i.client.clone())
+        .or_else(resolved)?;
+    merged.get(&at).cloned()
 }
 
 #[cfg(test)]
@@ -2929,6 +3012,28 @@ mod identity_tests {
         assert!(merged.recognition.is_none(), "{merged:?}");
     }
 
+    // REQ: FLT-006, CLU-002 (ADR-211) — a cluster identity read merges only the other nodes' answers
+    // for the key the entry node asked by. When the entry node resolves a named device to no address
+    // (its own `not_seen`, keyed by the name), an answer another node gives at an address of its own
+    // isn't merged in; answers for the entry node's address still are.
+    #[test]
+    fn clu_002_identity_by_name_keeps_the_entry_nodes_key() {
+        let mine = crate::identify::unavailable("tablet", "not_seen");
+        let theirs = DeviceIdentity {
+            client: "10.0.0.30".into(),
+            ..node("pod", Some("Roku player"), 0.9, None)
+        };
+        let merged = merge_identity(mine, vec![theirs], "tablet");
+        assert_eq!(merged.client, "tablet", "{merged:?}");
+        assert_eq!(merged.reason.as_deref(), Some("not_seen"), "{merged:?}");
+        assert_eq!(merged.product, None, "{merged:?}");
+        // At the entry node's own address, another node's better guess is merged as before.
+        let mine = node("entry", Some("Roku player"), 0.4, None);
+        let theirs = node("pod", Some("Roku Ultra"), 0.9, None);
+        let merged = merge_identity(mine, vec![theirs], "192.168.1.20");
+        assert_eq!(merged.product.as_deref(), Some("Roku Ultra"), "{merged:?}");
+    }
+
     // REQ: CLU-010, API-010 (ADR-183) — a mixed cluster: a node on an earlier build writes no
     // `recognition` (it reads the same), and one on this build writes it where an earlier one
     // ignores the key.
@@ -2949,6 +3054,178 @@ mod identity_tests {
         // with the key it doesn't know is what `from_value` does with an extra key here.
         json["futureField"] = serde_json::json!(1);
         assert!(serde_json::from_value::<DeviceIdentity>(json).is_ok());
+    }
+}
+
+// REQ: OBS-025, FLT-006, CLU-002 (ADR-211) — the Clients page in a cluster and a device named only by
+// its MAC: its identity is every node's at the address this node recognizes it at.
+#[cfg(test)]
+mod mac_only_clients_tests {
+    use std::collections::HashMap;
+
+    use super::*;
+    use wayline_api::model::DeviceIdentity;
+
+    fn guess(client: &str, product: &str, score: f32) -> DeviceIdentity {
+        DeviceIdentity {
+            client: client.into(),
+            available: true,
+            product: Some(product.into()),
+            class: "streaming".into(),
+            level: "likely".into(),
+            score,
+            source: "inferred".into(),
+            ..DeviceIdentity::default()
+        }
+    }
+
+    fn row(name: &str, matches: &[&str], identity: Option<DeviceIdentity>) -> ClientInfo {
+        ClientInfo {
+            name: name.into(),
+            matches: matches.iter().map(|m| (*m).to_owned()).collect(),
+            groups: Vec::new(),
+            source: "api".into(),
+            effective_groups: Vec::new(),
+            groups_from: "default".into(),
+            kind: None,
+            identity,
+        }
+    }
+
+    const MAC: &str = "02:00:00:00:00:41";
+
+    // A MAC-only device's row takes the cluster's identity at the address the row's own identity
+    // names, else at the address this node looks the device up at by name; a device with an address
+    // key, or with neither an address nor a MAC key, is looked up by its keys alone, as before.
+    #[test]
+    fn clu_002_the_federated_clients_page_keeps_a_mac_only_identity() {
+        let merged: HashMap<String, DeviceIdentity> = [
+            ("10.0.0.7".to_owned(), guess("10.0.0.7", "Roku Ultra", 0.9)),
+            ("10.0.0.9".to_owned(), guess("10.0.0.9", "Laptop", 0.8)),
+        ]
+        .into_iter()
+        .collect();
+        let product = |i: Option<DeviceIdentity>| i.and_then(|i| i.product);
+        // Seen here at 10.0.0.7 with a weaker guess: the cluster's better one at that address.
+        let seen_here = row("tv", &[MAC], Some(guess("10.0.0.7", "Roku player", 0.3)));
+        assert_eq!(
+            product(merged_identity(&seen_here, &merged, || None)),
+            Some("Roku Ultra".into())
+        );
+        // Not seen here: where this node recognizes it now, by name.
+        let elsewhere = row("laptop", &[MAC], None);
+        assert_eq!(
+            product(merged_identity(&elsewhere, &merged, || Some(
+                "10.0.0.9".into()
+            ))),
+            Some("Laptop".into())
+        );
+        // Recognized nowhere now: the row keeps what it has (nothing).
+        assert_eq!(merged_identity(&elsewhere, &merged, || None), None);
+        // An address key: looked up there alone, as before (never by name).
+        let addressed = row("phone", &["10.0.0.5", MAC], None);
+        assert_eq!(
+            merged_identity(&addressed, &merged, || unreachable!(
+                "a device with an address key isn't looked up by name"
+            )),
+            None
+        );
+        let at_its_key = row("box", &["10.0.0.7/32"], None);
+        assert_eq!(
+            product(merged_identity(&at_its_key, &merged, || unreachable!(
+                "found by its key"
+            ))),
+            Some("Roku Ultra".into())
+        );
+        // A network or a client ID only: nothing to look up by name either.
+        for keys in [&["10.0.0.0/24"][..], &["id:kids-tablet"][..]] {
+            let r = row("other", keys, None);
+            assert_eq!(
+                merged_identity(&r, &merged, || unreachable!("{keys:?}")),
+                None,
+                "{keys:?}"
+            );
+        }
+    }
+
+    /// This node's view: its named devices, the identities it worked out, and the address it looks
+    /// a device up at by name (what `ApiBackend::identity` answers for a name).
+    struct Local {
+        rows: Vec<ClientInfo>,
+        ids: Vec<DeviceIdentity>,
+        by_name: HashMap<String, String>,
+    }
+
+    impl Backend for Local {
+        fn system_info(&self) -> SystemInfo {
+            unreachable!("not read here")
+        }
+        fn timeseries(&self, _: Step, _: u64, _: u64) -> Vec<TimeBucket> {
+            Vec::new()
+        }
+        fn top(&self, _: TopKind, _: Hour, _: usize, _: Option<IpAddr>) -> Vec<TopItem> {
+            Vec::new()
+        }
+        fn latency(&self, _: LatencyBy, _: Hour) -> Vec<LatencyRow> {
+            Vec::new()
+        }
+        fn queries(&self, _: &QueryParams, _: u64, _: u64, _: usize) -> Result<QueryPage, Problem> {
+            Err(Problem::unavailable("stub"))
+        }
+        fn explain(&self, _: &ExplainParams) -> Result<Explanation, Problem> {
+            Err(Problem::unavailable("stub"))
+        }
+        fn lists(&self) -> Vec<ListInfo> {
+            Vec::new()
+        }
+        fn groups(&self) -> Vec<GroupInfo> {
+            Vec::new()
+        }
+        fn clients(&self) -> Vec<ClientInfo> {
+            self.rows.clone()
+        }
+        fn identities(&self) -> Vec<DeviceIdentity> {
+            self.ids.clone()
+        }
+        fn identity(&self, client: &str) -> Result<DeviceIdentity, Problem> {
+            let at = self.by_name.get(client).map_or(client, String::as_str);
+            Ok(crate::identify::unavailable(at, "not_seen"))
+        }
+        fn upstreams(&self) -> Vec<UpstreamInfo> {
+            Vec::new()
+        }
+        fn config_version(&self) -> u64 {
+            0
+        }
+    }
+
+    // Through the cluster's own read: a device named only by its MAC that this node hasn't seen
+    // asking gets the identity worked out at the address this node recognizes it at by name.
+    #[test]
+    fn clu_002_the_federated_clients_page_looks_a_mac_only_device_up_by_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = wayline_cluster::node::Identity::init(
+            dir.path(),
+            "home",
+            vec!["https://127.0.0.1:1".into()],
+            "k8s",
+        )
+        .unwrap();
+        let local = Local {
+            rows: vec![row("laptop", &[MAC], None), row("printer", &[MAC], None)],
+            ids: vec![guess("10.0.0.9", "Laptop", 0.8)],
+            by_name: HashMap::from([("laptop".to_owned(), "10.0.0.9".to_owned())]),
+        };
+        let fed = Federated::new(Arc::new(local), Cluster::new(id, "0.1.0"));
+        let rows = fed.clients();
+        let of = |name: &str| {
+            rows.iter()
+                .find(|r| r.name == name)
+                .and_then(|r| r.identity.as_ref())
+                .and_then(|i| i.product.clone())
+        };
+        assert_eq!(of("laptop"), Some("Laptop".into()));
+        assert_eq!(of("printer"), None, "recognized nowhere now");
     }
 }
 
@@ -2988,6 +3265,7 @@ mod heatmap_read_tests {
                 upstream: 0,
                 attempts: 0,
                 t_total_us: 100,
+                t_dnssec_us: 0,
                 t_upstream_us: 0,
                 resp_size: 64,
                 answers: 1,
@@ -3298,6 +3576,7 @@ mod queries_read_tests {
                 upstream: 0,
                 attempts: 1,
                 t_total_us: 100,
+                t_dnssec_us: 0,
                 t_upstream_us: 50,
                 resp_size: 64,
                 answers: 1,
@@ -4042,6 +4321,80 @@ mod bridge_tests {
             _stop: stop_tx,
             _dirs: (a, b),
         }
+    }
+
+    /// REQ: FLT-004, CLU-002 (ADR-206) — a replica sends Check now and Refresh now to the primary,
+    /// which downloads the lists, and the answer names the primary as the replica knows it; a
+    /// refusal keeps its code and its Retry-After across the channel; without a reachable primary
+    /// it is 503 `node_unreachable`.
+    #[test]
+    fn flt_004_a_replica_sends_check_now_to_the_primary_and_names_it() {
+        use wayline_api::problem::Code;
+        let handler: RpcHandler = Arc::new(|_peer, kind, body| {
+            Box::pin(async move {
+                if kind != crate::list_now::KIND {
+                    return Err(format!("not a list request: {kind}"));
+                }
+                let w: wayline_api::ListNowWrite =
+                    serde_json::from_slice(&body).map_err(|e| e.to_string())?;
+                // What a primary that doesn't know the call answers (`rpc_handler`).
+                if w.name == "older" {
+                    return Err(format!("unknown call `{}`", crate::list_now::KIND));
+                }
+                if w.name == "busy" {
+                    return crate::forward::encode_answer::<()>(Err(Problem::new(
+                        Code::RateLimited,
+                        "`busy` was checked or refreshed 2 s ago",
+                    )
+                    .retry_after(8)));
+                }
+                crate::forward::encode_answer(Ok(wayline_api::model::ListNowResult {
+                    op: if w.refresh { "refresh" } else { "check" }.into(),
+                    list: w.name,
+                    node: "the primary's own name for itself".into(),
+                    ok: true,
+                    outcome: "unchanged".into(),
+                    ..wayline_api::model::ListNowResult::default()
+                }))
+            })
+        });
+        let n = two_nodes_answering(handler);
+        let w = |name: &str, refresh: bool| wayline_api::ListNowWrite {
+            name: name.into(),
+            refresh,
+            by: "admin".into(),
+            by_admin: false,
+        };
+        let r = n.rt.block_on(n.fed.list_now(w("ads", false))).unwrap();
+        assert_eq!(
+            (r.list.as_str(), r.op.as_str(), r.outcome.as_str()),
+            ("ads", "check", "unchanged")
+        );
+        assert_eq!(r.node, n.fed.label_of(&n.primary), "{r:?}");
+        let r = n.rt.block_on(n.fed.list_now(w("ads", true))).unwrap();
+        assert_eq!(r.op, "refresh");
+        let e = n.rt.block_on(n.fed.list_now(w("busy", true))).unwrap_err();
+        assert_eq!(
+            (e.code, e.retry_after),
+            (Code::RateLimited, Some(8)),
+            "{e:?}"
+        );
+        // A primary that answers but doesn't know the call runs an older version.
+        let e =
+            n.rt.block_on(n.fed.list_now(w("older", false)))
+                .unwrap_err();
+        assert_eq!(e.code, Code::Unavailable, "{e:?}");
+        assert!(e.detail.contains("older version"), "{e:?}");
+        let e =
+            n.rt.block_on(crate::list_now::send(
+                Arc::clone(&n.fed.cluster),
+                None,
+                w("ads", true),
+                Duration::from_secs(1),
+            ))
+            .unwrap_err();
+        assert_eq!(e.code, Code::NodeUnreachable, "{e:?}");
+        assert_eq!(e.code_status().as_u16(), 503);
     }
 
     /// Parks the runtime's only worker on a gate (a send on the returned sender opens it), and
@@ -5138,5 +5491,44 @@ mod bridge_tests {
         n.witness_gone();
         assert_eq!(rows(&fed), both, "with the witness gone");
         assert_eq!(n.witness_asked(), 0, "the witness was asked");
+    }
+
+    // REQ: CLU-002, API-010 (ADR-183) — identities from other nodes carry no recognition: the list of
+    // every node's identities keeps how each node guessed what a device is, as the single identity
+    // read does.
+    #[test]
+    fn clu_002_identities_from_other_nodes_carry_no_recognition() {
+        let handler: RpcHandler = Arc::new(|_peer, _kind, body| {
+            Box::pin(async move {
+                match serde_json::from_slice::<Read>(&body) {
+                    Ok(Read::Identities) => {
+                        let i = wayline_api::model::DeviceIdentity {
+                            client: "192.168.1.20".into(),
+                            available: true,
+                            class: "streaming".into(),
+                            level: "likely".into(),
+                            score: 0.6,
+                            source: "inferred".into(),
+                            recognition: Some(wayline_api::model::DeviceRecognition {
+                                identified_by: "router_mac".into(),
+                                mac: Some("02:00:00:00:00:20".into()),
+                                mac_from: Some("router".into()),
+                                ..wayline_api::model::DeviceRecognition::default()
+                            }),
+                            ..wayline_api::model::DeviceIdentity::default()
+                        };
+                        serde_json::to_vec(&vec![i]).map_err(|e| e.to_string())
+                    }
+                    _ => Err("a read these tests don't ask".to_owned()),
+                }
+            })
+        });
+        let n = two_nodes_answering(handler);
+        let _in = n.rt.enter();
+        let all = n.fed.identities();
+        assert_eq!(all.len(), 1, "{all:?}");
+        assert_eq!(all[0].client, "192.168.1.20", "{all:?}");
+        assert_eq!(all[0].class, "streaming", "the rest is kept: {all:?}");
+        assert!(all[0].recognition.is_none(), "{all:?}");
     }
 }

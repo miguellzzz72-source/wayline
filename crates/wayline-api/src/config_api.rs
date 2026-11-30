@@ -1042,18 +1042,8 @@ pub(crate) async fn check_list(
     // REQ: AGT-009 — the sample lines are the fetched content: operators see them in the UI;
     // an agent gets how many and why (the node would otherwise read any URL it can reach on
     // the agent's behalf). The shape `line N: <text> (<reason>)` is `checks::list`'s.
-    if p.agent.is_some() && !r.warnings.is_empty() {
-        let reasons: std::collections::BTreeSet<&str> = r
-            .warnings
-            .iter()
-            .filter_map(|w| w.rsplit_once(" ("))
-            .map(|(_, reason)| reason.trim_end_matches(')'))
-            .collect();
-        r.warnings = vec![format!(
-            "{} line(s) couldn't be used ({}); an operator can see them in the UI",
-            r.warnings.len(),
-            reasons.into_iter().collect::<Vec<_>>().join(", ")
-        )];
+    if p.agent.is_some() {
+        r.warnings = unusable_summary(&r.warnings, "an operator");
     }
     let actor = auth.actor(&p, remote(&auth, &ext, &headers), reason(&headers));
     auth.record(
@@ -1067,6 +1057,147 @@ pub(crate) async fn check_list(
         r.error = Some("unreachable (an operator can see why in the UI)".into());
     }
     Ok(Json(r))
+}
+
+/// REQ: AGT-009, FLT-004 (ADR-180, ADR-206) — sample lines of a list (`line N: <text> (<reason>)`)
+/// as how many and why, without their text, for a caller who may not read the list's content;
+/// `who` is who can see them (`an operator`, `an administrator`). The summary carries no text of
+/// the lines: each reason is reduced to one of the parser's fixed phrases ([`reason_kind`]). A
+/// summary that the node which ran the check made already is kept; any other entry is dropped.
+pub fn unusable_summary(warnings: &[String], who: &str) -> Vec<String> {
+    let (lines, other): (Vec<&String>, Vec<&String>) =
+        warnings.iter().partition(|w| w.starts_with("line "));
+    let mut out = Vec::new();
+    if !lines.is_empty() {
+        let reasons: std::collections::BTreeSet<&str> =
+            lines.iter().map(|w| reason_kind(w)).collect();
+        out.push(format!(
+            "{} line(s) couldn't be used ({}); {who} can see them in the UI",
+            lines.len(),
+            reasons.into_iter().collect::<Vec<_>>().join(", ")
+        ));
+    }
+    out.extend(other.into_iter().filter(|w| is_summary(w)).cloned());
+    out
+}
+
+/// Whether `w` is a summary [`unusable_summary`] wrote (made of fixed phrases and counts only).
+fn is_summary(w: &str) -> bool {
+    let Some((count, rest)) = w.split_once(" line(s) couldn't be used (") else {
+        return false;
+    };
+    let Some((reasons, tail)) = rest.split_once("); ") else {
+        return false;
+    };
+    // What is left once every fixed phrase is taken out (the longest first) is the separators.
+    let mut kinds: Vec<&str> = REASON_KINDS.iter().map(|(_, kind)| *kind).collect();
+    kinds.push(UNUSABLE);
+    kinds.sort_by_key(|k| std::cmp::Reverse(k.len()));
+    let rest = kinds
+        .into_iter()
+        .fold(reasons.to_owned(), |s, kind| s.replace(kind, ""));
+    !count.is_empty()
+        && count.bytes().all(|b| b.is_ascii_digit())
+        && rest.chars().all(|c| c == ',' || c == ' ')
+        && [
+            "an operator can see them in the UI",
+            "an administrator can see them in the UI",
+        ]
+        .contains(&tail)
+}
+
+/// What a line the parser couldn't use is called when nothing more is known.
+const UNUSABLE: &str = "not a rule";
+
+/// The parser's reasons for a line it couldn't use, by a phrase they contain, and what each is
+/// called without the line's text. Several reasons quote the line (its name, a query type, an
+/// option, a modifier, a regex's error), so only these fixed phrases are ever shown for them.
+/// The first match counts: the reasons that start by naming what they are about, and then quote
+/// the line (which can hold any of the other phrases), come first.
+const REASON_KINDS: &[(&str, &str)] = &[
+    ("$denyallow `", "an invalid $denyallow value"),
+    ("$dnsrewrite `", "an unsupported $dnsrewrite"),
+    (
+        "Pi-hole regex option",
+        "an unsupported Pi-hole regex option",
+    ),
+    ("regex: ", "an invalid regex"),
+    ("invalid character in name", "invalid character in name"),
+    (
+        "label longer than 63 characters",
+        "label longer than 63 characters",
+    ),
+    (
+        "name longer than 253 characters",
+        "name longer than 253 characters",
+    ),
+    ("empty label", "empty label"),
+    ("empty name", "empty name"),
+    ("IP address, not a name", "IP address, not a name"),
+    ("IP address without a name", "IP address without a name"),
+    (
+        "response IP filtering",
+        "IP address rule (response IP filtering)",
+    ),
+    (
+        "DNS filtering sees names only",
+        "URL rule (DNS filtering sees names only)",
+    ),
+    ("URL path rule", "URL path rule"),
+    ("wildcard inside a name", "wildcard inside a name"),
+    (
+        "cosmetic or HTML filtering rule",
+        "cosmetic or HTML filtering rule",
+    ),
+    ("unexpected whitespace", "unexpected whitespace"),
+    ("rule without a name", "rule without a name"),
+    (
+        "$denyallow only applies to blocking rules",
+        "$denyallow only applies to blocking rules",
+    ),
+    (
+        "$denyallow values can't be negated",
+        "$denyallow values can't be negated",
+    ),
+    ("empty $client value", "empty $client value"),
+    ("unknown query type", "unknown query type"),
+    ("takes no value", "a modifier that takes no value has one"),
+    ("needs a value", "a modifier without its value"),
+    ("empty modifier", "empty modifier"),
+    ("modifier $", "an unsupported modifier"),
+    ("empty regex", "empty regex"),
+    (
+        "regex longer than 1024 characters",
+        "regex longer than 1024 characters",
+    ),
+];
+
+/// REQ: AGT-009, FLT-004 (ADR-180, ADR-206) — what a sample line (`line N: <text> (<reason>)`),
+/// or a reason alone, was refused for, as a fixed phrase that holds nothing of the line. The
+/// reason is read from the end of the sample (after its last ` (`, then the whole sample); one
+/// the table doesn't know is [`UNUSABLE`].
+pub fn reason_kind(sample: &str) -> &'static str {
+    let tail = sample
+        .rsplit_once(" (")
+        .map_or(sample, |(_, r)| r.trim_end_matches(')'));
+    [tail, sample]
+        .into_iter()
+        .find_map(|s| {
+            REASON_KINDS
+                .iter()
+                .find(|(needle, _)| s.contains(needle))
+                .map(|(_, kind)| *kind)
+        })
+        .unwrap_or(UNUSABLE)
+}
+
+/// REQ: AGT-009, FLT-004 (ADR-180, ADR-206) — a check's error without the text of the line it
+/// quotes: a refused body's `(first: <reason>)` keeps only the reason's fixed phrase.
+pub fn error_without_text(error: &str) -> String {
+    match error.split_once(" (first: ") {
+        Some((head, reason)) => format!("{head} (first: {})", reason_kind(reason)),
+        None => error.to_owned(),
+    }
 }
 
 /// Add or change a schedule (FLT-010, T9.7).
@@ -1116,8 +1247,10 @@ pub(crate) async fn put_schedule(
 ///
 /// The body has the same fields as `[[router]]` (the name comes from the path), e.g. a UniFi
 /// console: `{"type": "unifi", "url": "https://192.168.1.1", "api_key": "…",
-/// "tls_insecure_skip_verify": true}`. The UniFi API key, the OPNsense key and secret, or a
-/// UniFi or FRITZ!Box password are sent as `api_key`, `api_secret`, and `password`: Wayline writes
+/// "tls_insecure_skip_verify": true}`. `type = "fritzbox"` is taken only with a `username` and its
+/// `password` (one read without a sign-in is configuration file only). The UniFi API key, the
+/// OPNsense key and secret, or a UniFi or FRITZ!Box password are sent as `api_key`, `api_secret`,
+/// and `password`: Wayline writes
 /// each to a new file only it can read under `<data_dir>/secrets/` on this node and stores that
 /// file's path. The value itself is never stored, logged, or returned; with an `Idempotency-Key`,
 /// the record kept for a retry holds only a keyed hash of it, for a day (ADR-181). A pasted key goes only
@@ -1140,7 +1273,7 @@ pub(crate) async fn put_schedule(
         (status = 200, body = ConfigChange, description = "Applied (or, with dryRun, what would change)."),
         (status = 403, body = Problem, description = "Not an administrator (agent tokens never are)."),
         (status = 412, body = Problem, description = "The configuration changed since the If-Match version: re-read it and retry."),
-        (status = 422, body = Problem, description = "A field is wrong (the URL, missing credentials, a key file named, a pasted key for an http:// address or, with an unchecked certificate, for a host name, the key not entered again for a new address, a node whose data_dir isn't a plain absolute path), or the configuration wouldn't be valid."),
+        (status = 422, body = Problem, description = "A field is wrong (the URL, missing credentials, `type` `fritzbox`, a key file named, a pasted key for an http:// address or, with an unchecked certificate, for a host name, the key not entered again for a new address, a node whose data_dir isn't a plain absolute path), or the configuration wouldn't be valid."),
         (status = 409, body = Problem, description = "The Idempotency-Key was used for another request, or its first request is still running (`change_in_progress`, with `Retry-After`: retry shortly for its answer)."),
         (status = 503, body = Problem, description = "Too many configuration changes are running at once (`Retry-After`: retry shortly)."),
     ))]
@@ -2499,6 +2632,68 @@ fn replay(r: &Replay) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// REQ: AGT-009, FLT-004 (ADR-180, ADR-206) — the summary of the lines a check couldn't use,
+    /// and a check's error, carry no text of the lines: every reason, those that quote the line
+    /// too, is reduced to a fixed phrase; a summary made already is kept, anything else dropped.
+    #[test]
+    fn agt_009_summaries_and_errors_carry_no_text_of_the_lines() {
+        let samples = [
+            "line 1: 0.0.0.0 secret_a!.example (`secret_a!.example`: invalid character in name)",
+            "line 2: /secret_b[/ (regex: unclosed character class)",
+            "line 3: ||c.example^$secret_c (modifier $secret_c is not supported)",
+            "line 4: d.example;querytype=SECRET_D (unknown query type `SECRET_D`)",
+            "line 5: ||e.example^$dnsrewrite=secret_e ($dnsrewrite `secret_e`: only addresses, CNAMEs, and rcodes are supported)",
+            "line 6: secret_f (something the parser doesn't say (secret_f))",
+            "line 7: ##.secret_g (cosmetic or HTML filtering rule)",
+        ]
+        .map(String::from);
+        let out = unusable_summary(&samples, "an operator");
+        let text = out.join(" ");
+        for secret in [
+            "secret_a", "secret_b", "secret_c", "SECRET_D", "secret_e", "secret_f", "secret_g",
+        ] {
+            assert!(!text.contains(secret), "{secret}: {text}");
+        }
+        assert_eq!(
+            text,
+            "7 line(s) couldn't be used (an invalid regex, an unsupported $dnsrewrite, an \
+             unsupported modifier, cosmetic or HTML filtering rule, invalid character in name, not \
+             a rule, unknown query type); an operator can see them in the UI"
+        );
+        assert_eq!(unusable_summary(&out, "an administrator"), out, "kept");
+        let other = ["9 line(s) couldn't be used (secret_h); an operator can see them in the UI"];
+        assert!(
+            unusable_summary(&other.map(String::from), "an operator").is_empty(),
+            "anything else is dropped"
+        );
+        assert_eq!(
+            error_without_text(
+                "not a usable list: 0 rules, 3 invalid lines (first: `secret_i!.example`: invalid character in name)"
+            ),
+            "not a usable list: 0 rules, 3 invalid lines (first: invalid character in name)"
+        );
+        assert_eq!(error_without_text("empty response"), "empty response");
+        // A reason that names what it is about and then quotes the line gets its own phrase,
+        // whatever the quoted part holds.
+        for (reason, kind) in [
+            (
+                "$denyallow `a!b`: invalid character in name",
+                "an invalid $denyallow value",
+            ),
+            (
+                "$dnsrewrite `unknown query type`: only addresses, CNAMEs, and rcodes are supported",
+                "an unsupported $dnsrewrite",
+            ),
+            (
+                "Pi-hole regex option `;empty name` is not supported",
+                "an unsupported Pi-hole regex option",
+            ),
+            ("regex: empty label in a class", "an invalid regex"),
+        ] {
+            assert_eq!(reason_kind(reason), kind, "{reason}");
+        }
+    }
 
     #[test]
     fn agt_001_if_match_forms() {

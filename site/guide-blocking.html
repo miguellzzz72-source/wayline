@@ -48,6 +48,7 @@
         <li><b>Test it</b> downloads and parses the draft from this node: how many rules, and the first lines it can't use.</li>
         <li><b>Check</b> shows what the change will do and any warnings (such as a list no group uses). Nothing is saved until <b>Apply</b>.</li>
       </ol>
+      <p>Each list's row has two more buttons, for an operator. <b>Check now</b> downloads the saved list once and shows, under the row, whether it works, what a refresh would do with it, its rules, the lines it can't use, the time it took, and the node that ran it; it changes nothing. <b>Refresh now</b> is the list's own refresh, at once: an unchanged list costs one small request, new content is stored and the filter compiled again, and a list that was failing is cleared when the download works. If it fails, it shows why at once and never pushes the next automatic retry out; a list that was fine until then, and isn't held for a second look, is tried again by the schedule within 5 minutes. In a cluster both run on the primary, which downloads the lists. One check and one refresh of a list every 10 seconds.</p>
     </div>
 
     <div class="panel" id="add-file"><h3>Config file</h3>
@@ -66,18 +67,20 @@ name = "manual"
 rules = ["||ads.example.com^", "@@||cdn.example.com^"]</code></pre>
       <ul>
         <li>Adding, removing, or editing lists applies on reload (<code>SIGHUP</code>). <code>[filter]</code> changes need a restart.</li>
-        <li>Lists refresh every 24 hours by default (<code>[filter] refresh_secs</code>). To refresh every list now, send <code>SIGUSR1</code> (with Docker: <code>sudo kill -USR1 "$(docker inspect -f '{{with .State.Pid}}{{.}}{{end}}' wayline)"</code>), like <code>pihole -g</code> in Pi-hole.</li>
+        <li>Lists refresh every 24 hours by default (<code>[filter] refresh_secs</code>). To refresh one list now, use <b>Refresh now</b> on the Lists page. To refresh every list now, send <code>SIGUSR1</code> (with Docker: <code>sudo kill -USR1 "$(docker inspect -f '{{with .State.Pid}}{{.}}{{end}}' wayline)"</code>), like <code>pihole -g</code> in Pi-hole.</li>
         <li><code>wayline lists fetch -c wayline.toml</code> fetches outside the server, and <code>wayline lists check -c wayline.toml</code> shows which lines were skipped and why.</li>
       </ul>
     </div>
 
     <div class="panel" id="add-api"><h3>API / CLI</h3>
-      <p><code>PUT /api/v1/lists/{name}</code> takes the same fields as <code>[[list]]</code>; add <code>?dryRun=true</code> to preview. <code>POST /api/v1/checks/list</code> tests a draft without saving it. A <code>path</code> (a file on the node) is set by an administrator; URL lists and inline rules need only the operator role.</p>
+      <p><code>PUT /api/v1/lists/{name}</code> takes the same fields as <code>[[list]]</code>; add <code>?dryRun=true</code> to preview. <code>POST /api/v1/checks/list</code> tests a draft without saving it. <code>POST /api/v1/lists/{name}/check</code> and <code>POST /api/v1/lists/{name}/refresh</code> are <b>Check now</b> and <b>Refresh now</b> for a saved list. An agent token may check a list with <code>config:write:lists</code> (the MCP tool <code>check_configured_list</code>); Refresh now is an operator's button, and agent tokens are refused. A <code>path</code> (a file on the node) is set by an administrator; URL lists and inline rules need only the operator role.</p>
 <pre><code>wayline ctl put lists/hagezi-pro --data '{"url": "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/adblock/pro.txt"}'
-wayline ctl lists                      # with unique names and hits</code></pre>
+wayline ctl lists                      # with unique names and hits
+wayline ctl lists check hagezi-pro     # does it download now? changes nothing
+wayline ctl lists refresh hagezi-pro   # refresh this one list now</code></pre>
     </div>
   </div>
-  <div class="callout"><p><b>A failed refresh never loses a list.</b> The last good copy stays in use, and a failing list is retried after 5 minutes, then 10, 20, and so on up to hourly. Inline rules that are refused (blank, or mostly not rules) are tried once and shown as failing until you edit them, switch the list off and on (reloading after each, so the node sees it off), restart, or send <code>SIGUSR1</code>. One that can't be stored (a full disk) is retried like a download. Downloads that can't be a list (an empty body, a captive portal's HTML page, mostly invalid lines) are refused.</p></div>
+  <div class="callout"><p><b>A failed refresh never loses a list.</b> The last good copy stays in use, and a failing list is retried after 5 minutes, then 10, 20, and so on up to hourly; when its source is back, <b>Refresh now</b> takes it without waiting. Inline rules that are refused (blank, or mostly not rules) are tried once and shown as failing until you edit them, switch the list off and on (reloading after each, so the node sees it off), restart, use <b>Refresh now</b>, or send <code>SIGUSR1</code>. One that can't be stored (a full disk) is retried like a download. Downloads that can't be a list (an empty body, a captive portal's HTML page, mostly invalid lines) are refused.</p></div>
   <p class="muted">Every <code>[[list]]</code> and <code>[filter]</code> key is in the <a href="config.html">configuration reference</a>; compiling and memory sizing are in the <a href="https://github.com/miguellzzz72-source/wayline/blob/main/docs/running.md#compiling">detailed docs</a>.</p>
 </section>
 
@@ -295,7 +298,7 @@ mode = "shadow"          # enforce (the default) or shadow</code></pre>
       <tr><td>A site is blocked that shouldn't be</td><td>Press <b>Why?</b> in the query log to see which list and line blocked it, then <b>Make a quick rule</b> to allow it. For a lasting fix, add it to an allow list, or drop a list that keeps over-blocking.</td></tr>
       <tr><td>A device still reaches a blocked site</td><td>Devices keep answers they already have for a few minutes. Mobile data, a VPN, a hard-coded DNS server, or a browser's own encrypted DNS go around Wayline: have your router block outgoing DNS (ports 53 and 853) to anything but Wayline.</td></tr>
       <tr><td>A rule for one device doesn't apply</td><td>Check who Explain says the device is. Give it a fixed address (a DHCP reservation), or turn off its private Wi-Fi address for your network.</td></tr>
-      <tr><td>Nothing is blocked for a group</td><td>Its blocking may be paused: a paused group gets no blocks from lists, quick rules, or schedules. Pauses resume on their own.</td></tr>
+      <tr><td>Nothing is blocked for a group</td><td>Its blocking may be paused: a paused group gets no blocks from lists, quick rules, or schedules. Pauses resume on their own. A pause is kept in each node's memory, so a node that restarts blocks again while the others are still paused.</td></tr>
       <tr><td>A list says <i>unchanged for N days</i></td><td>Its content hasn't changed in 30 days; its maintainer may have stopped. Replace it, or set <code>stale_after_days = 0</code> on a list that rarely changes on purpose.</td></tr>
       <tr><td>The Lists page says "N regex rules left out"</td><td>A snapshot keeps up to 1,000 regex rules (<code>[filter] max_regexes</code>). Prefer plain domain rules where a list offers both.</td></tr>
       <tr><td>The process is killed while lists compile</td><td>Compiling briefly needs much more memory than serving. Leave at least 256 MiB in a container limit for list sets over about 1M names.</td></tr>

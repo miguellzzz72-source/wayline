@@ -334,6 +334,32 @@ mod tests {
         assert!(read(&encode(src, dst)[..20]).await.is_err());
     }
 
+    /// REQ: NFR-004, DNS-020 — the `proxy_header` fuzz target's seed
+    /// (`fuzz/seeds/proxy_header/caddy-tcp4`) is the header Caddy sends in front of a connection
+    /// (ADR-194, R6): TCP4, the client's address with source port 0, and an all-zero destination.
+    /// It reads whole, as that client. A missing or stale seed fails with the bytes to write there.
+    #[tokio::test]
+    async fn nfr_004_the_proxy_header_seed_is_caddys_shape() {
+        use std::fmt::Write as _;
+        let client: SocketAddr = "192.0.2.7:0".parse().unwrap();
+        let want = encode(client, "0.0.0.0:0".parse().unwrap());
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fuzz/seeds/proxy_header/caddy-tcp4");
+        let seed = std::fs::read(&path).unwrap_or_default();
+        let hex = want.iter().fold(String::new(), |mut s, b| {
+            let _ = write!(s, "{b:02x}");
+            s
+        });
+        assert!(
+            seed == want,
+            "{} is missing or stale: write these bytes there (hex): {hex}",
+            path.display()
+        );
+        let mut r = &seed[..];
+        assert_eq!(read_source(&mut r).await.unwrap(), Source::Client(client));
+        assert!(r.is_empty(), "the seed is one whole header");
+    }
+
     /// A v2 header: `cmd` (version 2 included), `fam`, then `block`.
     fn header(cmd: u8, fam: u8, block: &[u8]) -> Vec<u8> {
         let mut v = SIGNATURE.to_vec();

@@ -448,6 +448,7 @@ mod tests {
                 upstream: 2,
                 attempts: 1,
                 t_total_us: ms * 1000,
+                t_dnssec_us: 0,
                 t_upstream_us: 0,
                 resp_size: 60,
                 answers: 1,

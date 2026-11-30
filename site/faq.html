@@ -146,6 +146,7 @@ members = ["home-router"]
 match_suffix = ["home.arpa", "168.192.in-addr.arpa"]
 upstream_group = "lan"</code></pre>
       <p>The same thing is a few clicks in <b>Send a domain to another server</b>.</p>
+      <p>A group's own upstream servers don't get these lookups: only a route does. If a group's servers are your own resolver that knows these names, add a route with <code>match_group = ["Office"]</code>, <code>match_qtype = ["PTR"]</code> and <code>upstream_group</code> set to the group's upstream group, and <code>wayline config check</code> warns about a group whose servers are all at private addresses without one. With <code>[dnssec] mode = "validate"</code>, use a route for your reverse zone with <code>dnssec_nta = true</code> instead (or list the zone under <code>negative_trust_anchors</code>): a route without <code>match_suffix</code> can't carry a trust anchor. Details: <a href="https://github.com/miguellzzz72-source/wayline/blob/main/docs/running.md#special-names">special names</a>.</p>
     </dd>
 
     <dt id="q-scripts">Can a script add DNS records, for example when a container starts?</dt>

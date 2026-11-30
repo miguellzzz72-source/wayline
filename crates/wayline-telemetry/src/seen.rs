@@ -276,6 +276,7 @@ mod tests {
             upstream: 0,
             attempts: 0,
             t_total_us: 0,
+            t_dnssec_us: 0,
             t_upstream_us: 0,
             resp_size: 0,
             answers: 0,

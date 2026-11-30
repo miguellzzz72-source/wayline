@@ -803,9 +803,9 @@ dependencies = [
 
 [[package]]
 name = "curve25519-dalek"
-version = "5.0.0"
+version = "5.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b5eed333089e2e1c1ac8c6c0398e5e2497b4c9926ca6d0365ed1e099afa5bc23"
+checksum = "94c1aa5a9b7626ed65ac0cf5ea9d4f1547af89017fbac20bd4de40022fff516f"
 dependencies = [
  "cfg-if",
  "cpufeatures 0.3.1",
@@ -1001,7 +1001,7 @@ version = "3.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6ebaa1a2bf1290ab3bfe5a7b771d050ebffab2711c19a81691c683a5144a25de"
 dependencies = [
- "curve25519-dalek 5.0.0",
+ "curve25519-dalek 5.1.0",
  "ed25519",
  "serde",
  "sha2 0.11.0",
@@ -3510,7 +3510,7 @@ dependencies = [
 
 [[package]]
 name = "wayline"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "allocation-counter",
  "arc-swap",
@@ -3563,7 +3563,7 @@ dependencies = [
 
 [[package]]
 name = "wayline-api"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "argon2",
  "axum",
@@ -3588,7 +3588,7 @@ dependencies = [
 
 [[package]]
 name = "wayline-cache"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "allocation-counter",
  "criterion",
@@ -3599,7 +3599,7 @@ dependencies = [
 
 [[package]]
 name = "wayline-cluster"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "blake3",
  "bytes",
@@ -3626,7 +3626,7 @@ dependencies = [
 
 [[package]]
 name = "wayline-config"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "jiff 1.0.1",
  "schemars 1.2.3",
@@ -3639,7 +3639,7 @@ dependencies = [
 
 [[package]]
 name = "wayline-filter"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "allocation-counter",
  "blake3",
@@ -3673,7 +3673,7 @@ dependencies = [
 
 [[package]]
 name = "wayline-git"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "base64 0.23.1",
  "miniz_oxide",
@@ -3684,7 +3684,7 @@ dependencies = [
 
 [[package]]
 name = "wayline-net"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "bytes",
  "h3",
@@ -3708,7 +3708,7 @@ dependencies = [
 
 [[package]]
 name = "wayline-policy"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "allocation-counter",
  "arc-swap",
@@ -3721,7 +3721,7 @@ dependencies = [
 
 [[package]]
 name = "wayline-proto"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "criterion",
  "hickory-proto",
@@ -3732,7 +3732,7 @@ dependencies = [
 
 [[package]]
 name = "wayline-recursor"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "parking_lot 0.13.0",
  "rand 0.10.4",
@@ -3744,7 +3744,7 @@ dependencies = [
 
 [[package]]
 name = "wayline-store"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "blake3",
  "memchr",
@@ -3761,7 +3761,7 @@ dependencies = [
 
 [[package]]
 name = "wayline-support"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "blake3",
  "miniz_oxide",
@@ -3774,7 +3774,7 @@ dependencies = [
 
 [[package]]
 name = "wayline-telemetry"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "allocation-counter",
  "blake3",
@@ -3786,7 +3786,7 @@ dependencies = [
 
 [[package]]
 name = "wayline-upstream"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "bytes",
  "crypto_box",

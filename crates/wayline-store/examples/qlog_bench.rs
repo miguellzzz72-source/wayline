@@ -130,6 +130,7 @@ fn row(rng: &mut Rng, ts_us: u64, needle: bool) -> (QueryEvent, Vec<u8>) {
         },
         attempts: u8::from(status == Status::Forwarded),
         t_total_us: u32::try_from(total).unwrap_or(u32::MAX),
+        t_dnssec_us: 0,
         t_upstream_us: if status == Status::Forwarded {
             u32::try_from(total).unwrap_or(0) - 10
         } else {
