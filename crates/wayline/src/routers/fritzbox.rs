@@ -525,9 +525,19 @@ async fn host_list(
     let (list, lossy) = list_body(client, req).await?;
     let doc = list_xml(&list)?;
     // REQ: T8.2, FLT-006 (ADR-208) — XML that isn't a host list (an error document, a page) fails
-    // the read, so the box keeps its last list, rather than an empty list replacing it. An empty
-    // `List` is a list: a box with no hosts.
-    if !doc.root_element().has_tag_name("List") {
+    // the read, so the box keeps its last list, rather than an empty list replacing it. A root
+    // named `List` (AVM's name) is a host list, an empty one a box with no hosts; so is a root
+    // named otherwise whose `Item` rows carry an address, should a box name it differently.
+    let root = doc.root_element();
+    let rows_with_addresses = || {
+        root.children()
+            .filter(|node| node.has_tag_name("Item"))
+            .any(|row| {
+                row.children()
+                    .any(|f| f.has_tag_name("IPAddress") || f.has_tag_name("MACAddress"))
+            })
+    };
+    if !root.has_tag_name("List") && !rows_with_addresses() {
         return Err("TR-064 answer is not a host list".into());
     }
     let rows: Vec<_> = doc
