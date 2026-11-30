@@ -30,11 +30,14 @@ spec:
   template:
     metadata:
       labels:
-        {{- /* REQ: OPS-014 (GitHub issue #128) — no `app.kubernetes.io/name` (so not the shared
-        label helpers either): in `mode: scaled` the DNS Service selects every pod with the name
-        and instance, and a hook pod with both was a ready endpoint of it, without its ports, while
-        it ran. These labels match no Service or workload selector of the chart; the NetworkPolicy
-        rule that lets the hook into a limited API matches instance and component. */}}
+        {{- /* REQ: OPS-014 (GitHub issue #128) — `app.kubernetes.io/name` is `<name>-upgrade-hook`,
+        not the chart's own name (so not the shared label helpers either): in `mode: scaled` the
+        DNS Service selects every pod with the chart's name and the instance, and a hook pod with
+        both was a ready endpoint of it, without its ports, while it ran. The name is cut to 49
+        characters before the suffix, so the value stays within a label value's 63. These labels
+        match no selector of the chart except the NetworkPolicy rule that lets the hook into a
+        limited API (instance and component). */}}
+        app.kubernetes.io/name: {{ printf "%s-upgrade-hook" (include "wayline.name" . | trunc 49 | trimSuffix "-") }}
         app.kubernetes.io/instance: {{ .Release.Name }}
         app.kubernetes.io/component: upgrade-hook
         app.kubernetes.io/managed-by: {{ .Release.Service }}

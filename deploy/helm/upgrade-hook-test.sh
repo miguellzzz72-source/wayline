@@ -80,13 +80,17 @@ render --set upgradeHook.tokenSecret.name=tt-upgrade | grep -q 'name: up-wayline
   && bad "a Job without upgradeHook.enabled" || ok "a token Secret alone renders no Job"
 
 # REQ: OPS-014 (ADR-182, GitHub issue #128) — the hook's pod is picked by no selector of the chart
-# except the NetworkPolicy rule written for it. In `mode: scaled` the DNS Service selects every pod
-# of the release by name and instance: a hook pod with both labels was a ready endpoint of it while
-# it ran, without any of its ports, so with externalTrafficPolicy Local a load balancer could
+# except the NetworkPolicy rule written for it, and its `app.kubernetes.io/name` is a valid label
+# value other than the chart's name. In `mode: scaled` the DNS Service selects every pod of the
+# release by the chart's name and the instance: a hook pod with both was a ready endpoint of it
+# while it ran, without any of its ports, so with externalTrafficPolicy Local a load balancer could
 # announce the DNS address (and with alsoServe.cluster the cluster port) from the hook pod's node.
 # The rendered objects are read with Helm's own YAML parser (a throwaway chart turns each document
-# into one line of JSON), so the check sees the selectors and labels as Kubernetes would; python3
-# then lists, for every selector, the pods of the chart it picks. SHOW=1 prints that table.
+# into one line of JSON), so the check sees selectors and labels as Kubernetes would. python3 then
+# walks every object for selectors (any `selector`, `podSelector`, `labelSelector` or
+# `namespaceSelector` key, and any object with `matchLabels` or `matchExpressions`: workloads,
+# Services, pod-template affinity and topology spread, policy ingress and egress peers, monitors)
+# and lists the pods of the chart each one picks. SHOW=1 prints that table.
 y2j=$(mktemp -d)
 trap 'rm -rf "$y2j"' EXIT
 mkdir -p "$y2j/chart/templates"
@@ -109,7 +113,7 @@ EOF
 selections() {
   render "$@" > "$y2j/chart/in.yaml"
   helm template y2j "$y2j/chart" | sed -n 's/^    J //p' | python3 -c '
-import json, sys
+import json, re, sys
 docs = [json.loads(l) for l in sys.stdin if l.strip()]
 def get(d, *path):
     for p in path:
@@ -117,83 +121,164 @@ def get(d, *path):
     return d
 def name(d):
     return d["kind"] + "/" + d["metadata"]["name"]
-WORKLOADS = ("StatefulSet", "Deployment", "DaemonSet", "ReplicaSet", "Job")
+def pod_templates(node):
+    # Any object with spec.containers is a pod (a template, or a Pod itself), at any depth.
+    if isinstance(node, dict):
+        if isinstance(get(node, "spec", "containers"), list):
+            yield get(node, "metadata", "labels") or {}
+            return
+        for v in node.values():
+            yield from pod_templates(v)
+    elif isinstance(node, list):
+        for v in node:
+            yield from pod_templates(v)
 pods, hooks = {}, []
 for d in docs:
-    if d["kind"] in WORKLOADS and get(d, "spec", "template") is not None:
-        pods[name(d)] = get(d, "spec", "template", "metadata", "labels") or {}
+    for i, labels in enumerate(pod_templates(d)):
+        key = name(d) + ("#%d" % i if i else "")
+        pods[key] = labels
         if "helm.sh/hook" in (get(d, "metadata", "annotations") or {}):
-            hooks.append(name(d))
-    elif d["kind"] == "Pod":
-        pods[name(d)] = get(d, "metadata", "labels") or {}
+            hooks.append(key)
 if len(hooks) != 1:
     sys.exit("expected one hook pod, found %s" % hooks)
 hook = hooks[0]
+hl = pods[hook].get("app.kubernetes.io/name")
+chart = [l.get("app.kubernetes.io/name") for p, l in pods.items() if p.startswith("StatefulSet/")]
+valid = isinstance(hl, str) and len(hl) <= 63 and re.fullmatch(r"[A-Za-z0-9]([-A-Za-z0-9_.]*[A-Za-z0-9])?", hl) is not None
 print("hook-pod %s %s" % (hook, json.dumps(pods[hook], sort_keys=True)))
-def label_selector(s):
-    if s is None:
-        return None
-    return "UNSUPPORTED" if s.get("matchExpressions") else (s.get("matchLabels") or {})
-def picks(sel, labels):
-    return all(labels.get(k) == v for k, v in sel.items())
-def row(what, where, sel):
-    if sel is None or sel == "UNSUPPORTED":
-        print("%s %s UNSUPPORTED %s" % (what, where, sel))
+print("hook-name value=%s chart=%s valid=%s" % (hl, chart[0] if chart else None, "yes" if valid else "no"))
+SEL_KEYS = ("selector", "podSelector", "labelSelector", "namespaceSelector")
+def walk(node, path):
+    # Every selector in an object, wherever it is: an object with matchLabels or
+    # matchExpressions, or the value of a selector key.
+    if isinstance(node, dict):
+        if "matchLabels" in node or "matchExpressions" in node:
+            yield path, node
+            return
+        for k, v in node.items():
+            if k in SEL_KEYS and isinstance(v, dict):
+                yield path + [k], v
+            else:
+                yield from walk(v, path + [k])
+    elif isinstance(node, list):
+        for i, v in enumerate(node):
+            yield from walk(v, path[:-1] + ["%s[%d]" % (path[-1], i)] if path else ["[%d]" % i])
+class Unsupported(Exception):
+    pass
+def picks(sel, plain, labels):
+    if plain:
+        return all(labels.get(k) == v for k, v in sel.items())
+    if any(labels.get(k) != v for k, v in (sel.get("matchLabels") or {}).items()):
+        return False
+    for e in sel.get("matchExpressions") or []:
+        op, key, vals = e.get("operator"), e.get("key"), e.get("values") or []
+        if op == "In":
+            hit = key in labels and labels[key] in vals
+        elif op == "NotIn":
+            hit = labels.get(key) not in vals
+        elif op == "Exists":
+            hit = key in labels
+        elif op == "DoesNotExist":
+            hit = key not in labels
+        else:
+            raise Unsupported(op)
+        if not hit:
+            return False
+    return True
+def compact(v):
+    return json.dumps(v, sort_keys=True, separators=(",", ":"))
+def row(what, where, sel, plain):
+    try:
+        chosen = [p for p in pods if picks(sel, plain, pods[p])]
+    except Unsupported as e:
+        print("%s %s UNSUPPORTED operator %s" % (what, where, e))
         return
-    chosen = [p for p in pods if picks(sel, pods[p])]
     others = ",".join(p for p in chosen if p != hook) or "-"
-    print("%s %s %s hook=%s pods=%s" % (what, where, json.dumps(sel, sort_keys=True, separators=(",", ":")),
-                                         "yes" if hook in chosen else "no", others))
+    print("%s %s %s hook=%s pods=%s" % (what, where, compact(sel), "yes" if hook in chosen else "no", others))
 services = [d for d in docs if d["kind"] == "Service"]
 for d in docs:
-    k, n = d["kind"], name(d)
-    if k == "Service":
-        if get(d, "spec", "selector"):
-            row(n, "endpoints", get(d, "spec", "selector"))
-    elif k in ("StatefulSet", "Deployment", "DaemonSet", "ReplicaSet", "PodDisruptionBudget", "PodMonitor"):
-        row(n, "selector", label_selector(get(d, "spec", "selector")))
-    elif k == "NetworkPolicy":
-        row(n, "applies-to", label_selector(get(d, "spec", "podSelector")))
-        for i, rule in enumerate(get(d, "spec", "ingress") or []):
-            ports = ",".join("%s/%s" % (p.get("port"), p.get("protocol", "TCP")) for p in rule.get("ports") or [])
-            for peer in rule.get("from") or []:
-                if "podSelector" in peer:
-                    row(n, "lets-in[%d]:%s" % (i, ports), label_selector(peer["podSelector"]))
-    elif k == "ServiceMonitor":
-        sel = label_selector(get(d, "spec", "selector"))
-        row(n, "selector-as-pod-labels", sel)
-        for s in services:
-            if sel not in (None, "UNSUPPORTED") and picks(sel, get(s, "metadata", "labels") or {}):
-                row(n, "scrapes-endpoints-of:" + name(s), get(s, "spec", "selector"))
+    n = name(d)
+    for path, sel in walk(d, []):
+        where = ".".join(path)
+        last = re.sub(r"\[\d+\]$", "", path[-1]) if path else ""
+        plain = bool(sel) and "matchLabels" not in sel and "matchExpressions" not in sel
+        m = re.match(r"(ingress|egress)\[(\d+)\]$", path[1]) if d["kind"] == "NetworkPolicy" and len(path) > 1 else None
+        if m:
+            rule = d["spec"][m.group(1)][int(m.group(2))]
+            where += ":" + ",".join("%s/%s" % (p.get("port"), p.get("protocol", "TCP")) for p in rule.get("ports") or [])
+        if last == "namespaceSelector":
+            print("%s %s %s hook=n/a pods=namespaces" % (n, where, compact(sel)))
+        elif d["kind"] == "Service" and where == "spec.selector":
+            if sel:
+                row(n, where, sel, True)
+        elif d["kind"] == "ServiceMonitor" and where == "spec.selector":
+            # It selects Services, and scrapes the pods behind them.
+            row(n, where + "(as-pod-labels)", sel, plain)
+            for s in services:
+                try:
+                    hit = picks(sel, plain, get(s, "metadata", "labels") or {})
+                except Unsupported as e:
+                    print("%s %s UNSUPPORTED operator %s" % (n, where, e))
+                    break
+                if hit and get(s, "spec", "selector"):
+                    row(n, where + "->endpoints-of:" + name(s), get(s, "spec", "selector"), True)
+        else:
+            row(n, where, sel, plain)
 '
 }
 sel_on=("${on[@]}" --set service.dns.alsoServe.api=true --set service.dns.alsoServe.cluster=true
   --set networkPolicy.enabled=true --set 'networkPolicy.apiFrom={192.168.1.0/24}' --set serviceMonitor.enabled=true)
-# Every mode values.schema.json allows: allInOne (the default) and scaled.
-for mode in allInOne scaled; do
-  if ! sel=$(selections "${sel_on[@]}" --set mode="$mode" 2>&1); then
-    bad "ops_014 selectors ($mode): $sel"
+# A nameOverride of 63 characters (the most wayline.name keeps) with a dash at the 49th: the hook's
+# name label value must still be a valid one (at most 63 characters, no dash at either end).
+long=$(printf 'n%.0s' $(seq 48))-$(printf 'x%.0s' $(seq 14))
+[ "${#long}" -eq 63 ] || bad "ops_014 the long nameOverride has ${#long} characters, not 63"
+# The resolver pods' anti-affinity, with matchExpressions on purpose: the walk must find a
+# pod-template selector and evaluate its expressions.
+spread='{"podAntiAffinity":{"preferredDuringSchedulingIgnoredDuringExecution":[{"weight":100,"podAffinityTerm":{"topologyKey":"kubernetes.io/hostname","labelSelector":{"matchExpressions":[{"key":"app.kubernetes.io/component","operator":"In","values":["resolver"]}]}}}]}}'
+# The rule that lets the hook into a limited API (release "up"), the one selector meant to pick it.
+hookrule='^NetworkPolicy/[^ ]+ spec\.ingress\[[0-9]+\]\.from\[[0-9]+\]\.podSelector:api/TCP \{"matchLabels":\{"app\.kubernetes\.io/component":"upgrade-hook","app\.kubernetes\.io/instance":"up"\}\} '
+# Every mode values.schema.json allows: allInOne (the default) and scaled; and scaled with the long name.
+for cfg in allInOne scaled scaled-long-name; do
+  case $cfg in
+    allInOne) args=(--set mode=allInOne) ;;
+    scaled) args=(--set mode=scaled --set-json "resolvers.affinity=$spread") ;;
+    scaled-long-name) args=(--set mode=scaled --set "nameOverride=$long") ;;
+  esac
+  if ! sel=$(selections "${sel_on[@]}" "${args[@]}" 2>&1); then
+    bad "ops_014 selectors ($cfg): $sel"
     continue
   fi
-  [ "${SHOW:-}" = 1 ] && sed "s/^/  [$mode] /" <<<"$sel"
-  grep -q 'UNSUPPORTED' <<<"$sel" && bad "ops_014 a selector the check can't read ($mode): $(grep UNSUPPORTED <<<"$sel")"
+  [ "${SHOW:-}" = 1 ] && sed "s/^/  [$cfg] /" <<<"$sel"
+  grep -q 'UNSUPPORTED' <<<"$sel" && bad "ops_014 a selector the check can't read ($cfg): $(grep UNSUPPORTED <<<"$sel")"
+  # The recommended name key stays, with a value no selector of the chart uses.
+  hn=$(grep '^hook-name ' <<<"$sel" || true)
+  if grep -Eq '^hook-name value=[^ ]+ chart=[^ ]+ valid=yes$' <<<"$hn" && ! grep -Eq '^hook-name value=([^ ]+) chart=\1 ' <<<"$hn"; then
+    ok "ops_014 the hook pod's name label is a valid value other than the chart's name ($cfg: ${hn#hook-name })"
+  else
+    bad "ops_014 the hook pod's name label is a valid value other than the chart's name ($cfg): ${hn:-none}"
+  fi
   svc=$(grep '^Service/' <<<"$sel" || true)
   if [ -z "$svc" ] || grep -q ' hook=yes ' <<<"$svc" || grep -q ' pods=-$' <<<"$svc"; then
-    bad "ops_014 the hook pod is no endpoint of any Service ($mode; each Service must still pick a pod of the chart): ${svc:-no Service}"
+    bad "ops_014 the hook pod is no endpoint of any Service ($cfg; each Service must still pick a pod of the chart): ${svc:-no Service}"
   else
-    ok "ops_014 the hook pod is no endpoint of any Service ($mode)"
+    ok "ops_014 the hook pod is no endpoint of any Service ($cfg)"
   fi
-  grep -Eq '^NetworkPolicy/[^ ]+ lets-in\[[0-9]+\]:api/TCP [^ ]+ hook=yes pods=-$' <<<"$sel" \
-    && ok "ops_014 the NetworkPolicy still lets the hook in ($mode)" \
-    || bad "ops_014 the NetworkPolicy still lets the hook in ($mode): $(grep '^NetworkPolicy/' <<<"$sel" || true)"
-  grep -Eq '^NetworkPolicy/[^ ]+ applies-to [^ ]+ hook=no pods=[^-]' <<<"$sel" \
-    && ok "ops_014 the NetworkPolicy for the DNS pods does not apply to the hook pod ($mode)" \
-    || bad "ops_014 the NetworkPolicy for the DNS pods does not apply to the hook pod ($mode): $(grep ' applies-to ' <<<"$sel" || true)"
-  wl=$(grep -E '^(StatefulSet|Deployment|DaemonSet|ReplicaSet|PodDisruptionBudget|PodMonitor|ServiceMonitor)/' <<<"$sel" || true)
-  if grep -q '^ServiceMonitor/' <<<"$wl" && grep -q '^StatefulSet/' <<<"$wl" && ! grep -q ' hook=yes ' <<<"$wl"; then
-    ok "ops_014 the hook pod is not selected by the ServiceMonitor/StatefulSet/PDB selectors ($mode)"
+  grep -Eq "${hookrule}hook=yes pods=-\$" <<<"$sel" \
+    && ok "ops_014 the NetworkPolicy still lets the hook in ($cfg)" \
+    || bad "ops_014 the NetworkPolicy still lets the hook in ($cfg): $(grep '^NetworkPolicy/' <<<"$sel" || true)"
+  grep -Eq '^NetworkPolicy/[^ ]+ spec\.podSelector [^ ]+ hook=no pods=[^-]' <<<"$sel" \
+    && ok "ops_014 the NetworkPolicy for the DNS pods does not apply to the hook pod ($cfg)" \
+    || bad "ops_014 the NetworkPolicy for the DNS pods does not apply to the hook pod ($cfg): $(grep '^NetworkPolicy/[^ ]* spec\.podSelector ' <<<"$sel" || true)"
+  # Every other selector found: workloads, the ServiceMonitor (and the Services it scrapes),
+  # affinity, policy peers.
+  other=$(grep -E '^[A-Za-z]+/' <<<"$sel" | grep -Ev '^Service/[^ ]+ spec\.selector |^NetworkPolicy/[^ ]+ spec\.podSelector ' \
+    | grep -Ev "$hookrule" || true)
+  kinds=$(cut -d/ -f1 <<<"$other" | sort -u | paste -sd, -)
+  if [ -n "$other" ] && grep -q '^StatefulSet/' <<<"$other" && grep -q '^ServiceMonitor/' <<<"$other" \
+    && { [ "$cfg" != scaled ] || grep -q 'affinity\..*labelSelector ' <<<"$other"; } && ! grep -q ' hook=yes ' <<<"$other"; then
+    ok "ops_014 no other selector of the chart picks the hook pod ($cfg: $(grep -c . <<<"$other") more, in $kinds)"
   else
-    bad "ops_014 the hook pod is not selected by the ServiceMonitor/StatefulSet/PDB selectors ($mode): ${wl:-none rendered}"
+    bad "ops_014 no other selector of the chart picks the hook pod ($cfg): ${other:-none found}"
   fi
 done
 
