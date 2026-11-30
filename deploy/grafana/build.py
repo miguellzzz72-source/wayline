@@ -283,6 +283,18 @@ panels.append({
         "thresholds": {"mode": "absolute", "steps": [{"color": "green", "value": None}]}}, "overrides": []},
 })
 advance(5)
+# REQ: OBS-001, DNS-011 (ADR-216) — the DNSSEC validator's own questions by type, and how long each
+# type waits on its upstream group.
+ts("DNSSEC validator questions by type", 0, 12, 7,
+   [(f'sum by (type) (rate(wayline_dnssec_questions_total{{{SEL}}}[$__rate_interval])) > 0', "{{type}}")],
+   "reqps", "Questions the DNSSEC validator sent to its upstream groups per second, by type: question (the "
+   "query's own), ns, ds, dnskey and soa (lookups the proof of an answer needs), other (link-by-link "
+   "validation's). Empty while [dnssec] mode = off.", stack=True, fill=40)
+ts("DNSSEC validator question wait by type", 12, 12, 7,
+   [(f'sum by (type) (rate(wayline_dnssec_question_seconds_total{{{SEL}}}[$__rate_interval])) / '
+     f'sum by (type) (rate(wayline_dnssec_questions_total{{{SEL}}}[$__rate_interval]))', "{{type}}")],
+   "s", "The average time a DNSSEC validator question of each type waited on its upstream group.", fill=0)
+advance(7)
 
 # ---- Filtering
 row("Filtering")

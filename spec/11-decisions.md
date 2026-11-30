@@ -2581,6 +2581,31 @@ REQ: OBS-001, OBS-005, DNS-011, DNS-013.
 
 REQ: DNS-011, NFR-001, NFR-004.
 
+## ADR-216 — The DNSSEC validator's questions are counted by type, with the time they wait, also after the client's wait; one debug line per validation (Proposed)
+**Context:** GitHub issues #112 (airart320) and #120 (cbernha986, rough-ton): cold lookups with full recursion and `validate` take longer than the client's wait, and the reporter's timeline of one name shows about a dozen upstream questions one after another. Nothing said which questions the validator asked or how long each kind took: `wayline_upstream_requests_total` counts every attempt of every query, validated or not, and ADR-202's stage is one time per validation. OBS-001 asks for a per-stage timing breakdown. Counting comes before any change that asks fewer questions, so that the live nodes and the cold case can be read before and after on the same counters.
+
+**Decision:**
+- Every question the validator sends through an upstream group (`GroupHandle::send`, the one path of the validation's question, the validation library's DNSKEY, DS and NS lookups, and the unsigned-zone proof's SOA and DS questions) is counted once when it is sent, by kind:
+  - `question`: the validation's own question, by its name and type, which a slot local to the validation's task holds from the start. So the question is told from the lookups of a proof that runs after it got no answer (ADR-202's slot is empty then too).
+  - `ns`, `ds`, `dnskey`, `soa`: any other question of that type.
+  - `other`: any other type (link-by-link validation's CNAME and end questions, ADR-188).
+- The time it waited on the group (`Group::resolve_without`) is added when it ends: answered, failed, or dropped because its validation stopped waiting for it.
+- Two counter families beside `wayline_dnssec_retries_total`: `wayline_dnssec_questions_total{type}` and `wayline_dnssec_question_seconds_total{type}`, six series each (bounded labels), kept across reloads with the other validation counters. A question counts once however many attempts the group makes for it.
+- They are counted in the validation's own task, so a validation that goes on after the client's wait (ADR-202) is counted to its end.
+- One debug line per validation, `DNSSEC: questions`: the name and type, the verdict (`no answer` when none), whether it is a bogus answer's second validation (`retry`, ADR-201: that one prints a line of its own), the number of questions, the questions by kind with the milliseconds each kind waited (`by_kind`), and the validation's own time after its question's answer arrived (`own_ms`, as ADR-202's stage).
+- Not in the query event, the query log or the API, as ADR-202's field isn't: the counters and the line answer which questions a validation asks; storing them per query would be a decision of its own.
+
+**Consequences:**
+- Cost, on validated misses only (never on a cache hit): per validator question, two atomic additions, one clock read more and a borrow of the task-local slot; per validation, one task-local scope, and the debug line, which is only formatted with debug logging on.
+- The sum of `wayline_dnssec_questions_total` over its types is the validator's share of the upstream questions; `wayline_upstream_requests_total` still counts attempts.
+- The Grafana dashboard gains two panels in its Upstreams row: the questions by type, and the average wait by type.
+- The question budget is unchanged (counting asks nothing).
+- No configuration, wire or API change; no mixed-version effect.
+
+**Verification:** `obs_001_offline_validation_counts_its_questions_by_type` (every shape of the question budget: the counts by kind during its own question add up to the upstream questions it asks; `insecure-tld-warm` is 1 question, 3 NS, 1 DS, 2 DNSKEY), `obs_001_offline_questions_are_counted_after_the_client_gives_up` (through the pipeline: the counts grow after the client's SERVFAIL, and equal the validator's questions the upstream got), `obs_001_offline_a_question_without_an_answer_is_told_from_its_proofs` (a question held past the lookup's share: 1 question, and the proof's 1 SOA and 1 DS), `obs_001_metrics_show_dnssec_question_families`; the question budget's tests unchanged; `make bench-smoke` and `make bench-dnssec` against the base.
+
+REQ: OBS-001, OBS-005, DNS-011, NFR-001.
+
 ## ADR-172 — A cluster support package: each node redacts its own part under one key, with labels every node agrees on (Accepted)
 **Context:** GitHub issue #55 (the later phase of #50, ADR-156): in a cluster the problem is often on another node, and a package of the node that answered covers only that one. ADR-156 settled the direction (each node redacts before its data leaves it, the asking node's key travels over the mutually authenticated stream) and left three points: how the key reaches the others, what an older peer does, and the size cap across nodes. One more came up in building it: ADR-156 numbers a name by when it is first met (`device-3`), so two nodes would give one device two labels, and the issue asks that a device have one name on every node.
 **Decision:**

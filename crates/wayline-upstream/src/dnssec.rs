@@ -27,9 +27,12 @@
 //! (ADR-201) A bogus answer is validated once more through another member of the group before it
 //! is refused (`Validator::ask_again`): every lookup of that second validation leaves out the member
 //! that answered the question, and only a secure or insecure answer replaces it.
+//!
+//! (ADR-216) Every question the validator sends to the upstream group is counted by what it is for
+//! ([`QuestionKind`]), with the time it waited, in [`Stats`] and in one debug line per validation.
 
 use std::borrow::Cow;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::pin::Pin;
 use std::sync::Arc;
@@ -102,6 +105,13 @@ pub struct Stats {
     /// ...or nothing to serve: no answer in time, an indeterminate verdict, or an upstream
     /// failure (the bogus verdict stands).
     pub retry_failed: AtomicU64,
+    /// REQ: OBS-001, DNS-011 (ADR-216) — the validator's questions to the upstream group, by
+    /// [`QuestionKind::index`]: each counted once when it is sent (however many attempts the group
+    /// makes), also when its validation ends after the client's wait.
+    pub questions: [AtomicU64; 6],
+    /// ...and the microseconds they waited on the group, added when each one ends (a question whose
+    /// validation stops waiting for it adds the time it waited).
+    pub question_us: [AtomicU64; 6],
 }
 
 impl Stats {
@@ -113,6 +123,185 @@ impl Stats {
             Verdict::Indeterminate => &self.indeterminate,
         }
         .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// REQ: OBS-001 (ADR-216) — the questions of kind `k` sent so far.
+    pub fn questions_of(&self, k: QuestionKind) -> u64 {
+        self.questions[k.index()].load(Ordering::Relaxed)
+    }
+
+    /// REQ: OBS-001 (ADR-216) — the seconds the questions of kind `k` waited on the group so far.
+    #[allow(clippy::cast_precision_loss)] // microseconds: exact far beyond any uptime
+    pub fn question_seconds_of(&self, k: QuestionKind) -> f64 {
+        self.question_us[k.index()].load(Ordering::Relaxed) as f64 / 1e6
+    }
+}
+
+/// REQ: OBS-001, DNS-011 (ADR-216) — what one of the validator's questions to the upstream group is
+/// for: the validation's own question (the client's, as it was asked), or a lookup the proof of its
+/// answer needs, by type: NS (where a zone is cut), DS, DNSKEY, SOA (whether a name is a zone's
+/// apex), or another type (the questions of link-by-link validation, ADR-188).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuestionKind {
+    Question,
+    Ns,
+    Ds,
+    Dnskey,
+    Soa,
+    Other,
+}
+
+impl QuestionKind {
+    /// Every kind, in the order of [`Self::index`].
+    pub const ALL: [Self; 6] = [
+        Self::Question,
+        Self::Ns,
+        Self::Ds,
+        Self::Dnskey,
+        Self::Soa,
+        Self::Other,
+    ];
+
+    /// Its `type` label, in `/metrics` and the debug line.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Question => "question",
+            Self::Ns => "ns",
+            Self::Ds => "ds",
+            Self::Dnskey => "dnskey",
+            Self::Soa => "soa",
+            Self::Other => "other",
+        }
+    }
+
+    /// Its place in the counters of [`Stats`].
+    pub fn index(self) -> usize {
+        self as usize
+    }
+
+    /// The kind of a lookup the proof of an answer needs, by its type.
+    fn of_type(qtype: u16) -> Self {
+        use wayline_proto::rtype;
+        match qtype {
+            rtype::NS => Self::Ns,
+            rtype::DS => Self::Ds,
+            rtype::DNSKEY => Self::Dnskey,
+            rtype::SOA => Self::Soa,
+            _ => Self::Other,
+        }
+    }
+}
+
+tokio::task_local! {
+    /// REQ: OBS-001, DNS-011 (ADR-216) — the running validation's questions: what each validation
+    /// (a bogus answer's second one, ADR-201, included) asked of the upstream group. It starts with
+    /// the validation's own question, which is how that question is told from the proofs' lookups:
+    /// a proof can also run while no answer has come ([`ANSWERED`] is empty then too).
+    static TALLY: RefCell<Tally>;
+}
+
+/// REQ: OBS-001 (ADR-216) — what [`TALLY`] holds: the validation's own question (its name and type),
+/// and its questions by [`QuestionKind::index`], with the microseconds each kind waited.
+#[derive(Debug, Default)]
+struct Tally {
+    question: Option<(NameBuf, u16)>,
+    counts: [u32; 6],
+    us: [u64; 6],
+}
+
+impl Tally {
+    /// A tally for a validation of `q`.
+    fn of(q: &Question) -> Self {
+        Self {
+            question: Some((q.name, q.qtype)),
+            ..Self::default()
+        }
+    }
+
+    /// What `name` `qtype` is for, in this validation.
+    fn kind_of(&self, name: &NameBuf, qtype: u16) -> QuestionKind {
+        if self
+            .question
+            .as_ref()
+            .is_some_and(|(n, t)| *t == qtype && n == name)
+        {
+            QuestionKind::Question
+        } else {
+            QuestionKind::of_type(qtype)
+        }
+    }
+
+    /// Every question it counted.
+    fn total(&self) -> u32 {
+        self.counts.iter().sum()
+    }
+}
+
+/// The debug line's account: `kind count/ms` for each kind with a question, in [`QuestionKind`]'s
+/// order (`none` when there is none).
+impl std::fmt::Display for Tally {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut first = true;
+        for k in QuestionKind::ALL {
+            let i = k.index();
+            if self.counts[i] == 0 {
+                continue;
+            }
+            if !first {
+                f.write_str(" ")?;
+            }
+            first = false;
+            write!(
+                f,
+                "{} {}/{}ms",
+                k.label(),
+                self.counts[i],
+                self.us[i] / 1000
+            )?;
+        }
+        if first {
+            f.write_str("none")?;
+        }
+        Ok(())
+    }
+}
+
+/// REQ: OBS-001 (ADR-216) — one validator question on its way: counted, in [`Stats`] and the
+/// running validation's [`TALLY`], when it is made; the time it waited is added when it is dropped,
+/// whether it was answered, failed, or its validation stopped waiting for it.
+struct Asking<'a> {
+    stats: &'a Stats,
+    kind: QuestionKind,
+    since: std::time::Instant,
+}
+
+impl<'a> Asking<'a> {
+    fn start(stats: &'a Stats, kind: QuestionKind) -> Self {
+        let i = kind.index();
+        stats.questions[i].fetch_add(1, Ordering::Relaxed);
+        let _ = TALLY.try_with(|t| {
+            if let Ok(mut t) = t.try_borrow_mut() {
+                t.counts[i] = t.counts[i].saturating_add(1);
+            }
+        });
+        Self {
+            stats,
+            kind,
+            since: std::time::Instant::now(),
+        }
+    }
+}
+
+impl Drop for Asking<'_> {
+    fn drop(&mut self) {
+        let i = self.kind.index();
+        let us = u64::try_from(self.since.elapsed().as_micros()).unwrap_or(u64::MAX);
+        self.stats.question_us[i].fetch_add(us, Ordering::Relaxed);
+        let _ = TALLY.try_with(|t| {
+            if let Ok(mut t) = t.try_borrow_mut() {
+                t.us[i] = t.us[i].saturating_add(us);
+            }
+        });
     }
 }
 
@@ -174,6 +363,8 @@ struct GroupHandle {
     /// REQ: UPS-006, DNS-011 (ADR-201) — the member this handle never asks: for a retry, the one
     /// that gave the bogus answer.
     without: Option<u16>,
+    /// REQ: OBS-001 (ADR-216) — where its questions are counted.
+    stats: Arc<Stats>,
 }
 
 impl DnsHandle for GroupHandle {
@@ -182,6 +373,7 @@ impl DnsHandle for GroupHandle {
 
     fn send(&self, request: DnsRequest) -> Self::Response {
         let (group, budget, without) = (Arc::clone(&self.group), self.budget, self.without);
+        let stats = Arc::clone(&self.stats);
         Box::pin(stream::once(async move {
             let q = request
                 .queries
@@ -197,10 +389,20 @@ impl DnsHandle for GroupHandle {
                 checking_disabled: true,
                 client_subnet: 0,
             };
-            let a = group
-                .resolve_without(question, budget, without)
-                .await
-                .map_err(upstream_failure)?;
+            // REQ: OBS-001 (ADR-216) — counted by what it is for, with the time it waits.
+            let kind = TALLY
+                .try_with(|t| {
+                    t.try_borrow()
+                        .ok()
+                        .map(|t| t.kind_of(&question.name, question.qtype))
+                })
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| QuestionKind::of_type(question.qtype));
+            let asking = Asking::start(&stats, kind);
+            let a = group.resolve_without(question, budget, without).await;
+            drop(asking);
+            let a = a.map_err(upstream_failure)?;
             // REQ: OBS-019, OBS-001 (ADR-201, ADR-202) — a validation's first answer is its
             // question's; the clock is read for it only (once per validation, off the cache-hit
             // path).
@@ -402,6 +604,7 @@ impl Validator {
                     group: Arc::clone(group),
                     budget,
                     without: None,
+                    stats: Arc::clone(&self.stats),
                 };
                 // REQ: DNS-011, NFR-001 (ADR-196) — a bounded validation cache.
                 DnssecDnsHandle::with_trust_anchor(inner, Arc::clone(&self.anchors))
@@ -431,6 +634,7 @@ impl Validator {
                     group: Arc::clone(group),
                     budget,
                     without: Some(without),
+                    stats: Arc::clone(&self.stats),
                 };
                 DnssecDnsHandle::with_trust_anchor(inner, Arc::clone(&self.anchors))
                     .validation_cache_size((self.cache_entries / RETRY_CACHE_SHARE).max(1))
@@ -516,17 +720,44 @@ impl Validator {
     /// corrects a bogus verdict (the unsigned-zone proof, link-by-link validation), with when its
     /// question was answered (OBS-001, ADR-202). The verdict isn't counted here; [`ANSWERED`]
     /// names the member that answered the question.
+    ///
+    /// REQ: OBS-001 (ADR-216) — its questions are tallied ([`TALLY`]), and it ends with one debug
+    /// line, `DNSSEC: questions`: the name and type, the verdict, whether it is a bogus answer's
+    /// second validation (`retry`), its questions by kind with the milliseconds each kind waited, and
+    /// the validation's own time after its question's answer arrived (`own_ms`, ADR-202).
     async fn validate(
         &self,
         ask: &Ask<'_>,
         handle: &DnssecDnsHandle<GroupHandle>,
     ) -> (Result<Validated, ResolveError>, Option<std::time::Instant>) {
-        ANSWERED
-            .scope(Cell::new(None), async {
-                let result = self.validate_once(ask, handle).await;
-                (result, answered_at())
-            })
-            .await
+        let (result, at, tally) = TALLY
+            .scope(
+                RefCell::new(Tally::of(ask.q)),
+                ANSWERED.scope(Cell::new(None), async {
+                    let result = self.validate_once(ask, handle).await;
+                    let tally = TALLY
+                        .try_with(|t| t.try_borrow_mut().map(|mut t| std::mem::take(&mut *t)))
+                        .ok()
+                        .and_then(Result::ok)
+                        .unwrap_or_default();
+                    (result, answered_at(), tally)
+                }),
+            )
+            .await;
+        let own_ms = at.map_or(0, |at| {
+            u64::try_from(at.elapsed().as_millis()).unwrap_or(u64::MAX)
+        });
+        tracing::debug!(
+            name = %ask.qkey,
+            qtype = ask.q.qtype,
+            verdict = result.as_ref().map_or("no answer", |v| v.verdict.label()),
+            retry = handle.inner().without.is_some(),
+            questions = tally.total(),
+            by_kind = %tally,
+            own_ms,
+            "DNSSEC: questions"
+        );
+        (result, at)
     }
 
     /// [`Self::validate`], inside the scope of its [`ANSWERED`].
@@ -1499,6 +1730,7 @@ impl Validator {
             group: Arc::clone(group),
             budget,
             without: handle.inner().without,
+            stats: Arc::clone(&handle.inner().stats),
         };
         for zone in zone_candidates(name).into_iter().take(MAX_ZONE_LEVELS) {
             let Ok(apex) = Name::from_ascii(format!("{zone}.")) else {

@@ -105,6 +105,7 @@ A custom, append-only columnar segment format optimized for "filter by time, cli
 | `wayline_proxy_protocol_no_address_total` (DNS-020, ADR-039) | counter | `kind` (`local`, `unspec`, `unix`) |
 | `wayline_doh_forwarded_refused_total` (DNS-003, ADR-194) | counter | `reason` (`unlisted_peer`, `no_client_address`) |
 | `wayline_dnssec_retries_total` (DNS-011, ADR-201) | counter | `result` (`served`, `bogus`, `failed`) |
+| `wayline_dnssec_questions_total`, `wayline_dnssec_question_seconds_total` (OBS-001, DNS-011, ADR-216) | counter | `type` (`question`, `ns`, `ds`, `dnskey`, `soa`, `other`) |
 
 ### Others
 - **OTLP (P1):** the same metric set via OTLP/HTTP; optional QueryEvent export as OTel logs.

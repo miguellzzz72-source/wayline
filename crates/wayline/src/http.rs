@@ -1166,6 +1166,7 @@ fn render_mac_table(w: &mut PromWriter, neighbors: &wayline_policy::Neighbors) {
 /// REQ: DNS-011 — DNSSEC verdicts on forwarded answers (`spec/06` §5).
 fn render_dnssec(w: &mut PromWriter, s: &wayline_upstream::dnssec::Stats) {
     use std::sync::atomic::Ordering::Relaxed;
+    use wayline_upstream::dnssec::QuestionKind;
     let name = "wayline_dnssec_validation_total";
     let f = w.family(
         name,
@@ -1200,6 +1201,25 @@ fn render_dnssec(w: &mut PromWriter, s: &wayline_upstream::dnssec::Stats) {
         ("failed", &s.retry_failed),
     ] {
         f.sample(name, &[("result", result)], v.load(Relaxed));
+    }
+    // REQ: OBS-001, DNS-011 (ADR-216) — the validator's own questions, by what they are for.
+    let name = "wayline_dnssec_questions_total";
+    let f = w.family(
+        name,
+        "counter",
+        "Questions the DNSSEC validator sent to the upstream group, by type: question (the query's own), ns, ds, dnskey and soa (lookups the proof of its answer needs), other (link-by-link validation's questions). Each counts once however many attempts the group makes, also when its validation ends after the client's wait.",
+    );
+    for k in QuestionKind::ALL {
+        f.sample(name, &[("type", k.label())], s.questions_of(k));
+    }
+    let name = "wayline_dnssec_question_seconds_total";
+    let f = w.family(
+        name,
+        "counter",
+        "Time the DNSSEC validator's questions waited on the upstream group, by type (as wayline_dnssec_questions_total). Rate over that family's rate: the average wait per question.",
+    );
+    for k in QuestionKind::ALL {
+        f.sample(name, &[("type", k.label())], s.question_seconds_of(k));
     }
 }
 
