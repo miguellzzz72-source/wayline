@@ -12,7 +12,6 @@
 //! never touches DNS answering (CLU-004): a dead cluster link only marks peers down.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -21,7 +20,6 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full, Limited, channel::Channel};
-use hyper::body::Incoming;
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
@@ -43,11 +41,16 @@ use crate::wire::{
     self, Body, Frame, Heartbeat, Hello, KeyShare, ManifestMsg, PROTOCOL, RpcRequest, RpcResponse,
 };
 
+#[path = "net_port.rs"]
+mod port;
+pub use port::{Limits, PortEnd, PortKind};
+
 /// Heartbeat interval; a peer silent for three intervals is down.
 pub const HEARTBEAT: Duration = Duration::from_secs(5);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// REQ: CLU-001 (ADR-212) — the cluster listener's HTTP/2 reset limits, set explicitly so a
-/// hyper or h2 update can't move them (the values it had before: h2's and hyper's defaults).
+/// hyper or h2 update can't move them (the values it had before: h2's and hyper's defaults),
+/// the same on both kinds of connection (`net_port.rs`).
 /// Streams the peer opened and reset that may wait at once to be taken up (the count drops as
 /// the listener takes them up); one more and the connection is closed (GOAWAY
 /// `ENHANCE_YOUR_CALM`).
@@ -844,6 +847,9 @@ pub struct Cluster {
     joins: Mutex<std::collections::VecDeque<u64>>,
     /// REQ: CLU-009, OBS-005 — the joins refused, by reason (`wayline_cluster_join_refused_total`).
     join_refusals: JoinRefusals,
+    /// REQ: CLU-001, OBS-005 — the cluster port's connections, open and ended
+    /// (`wayline_cluster_port_connections`, `wayline_cluster_port_ended_total`).
+    port: port::PortStats,
     /// The newest manifest received from a peer (verified by whoever applies it).
     incoming: watch::Sender<Option<Arc<Signed>>>,
     /// This node's own stream to the primary (or to the node it fell back to), while it's up.
@@ -938,6 +944,7 @@ impl Cluster {
             ephemeral: std::sync::atomic::AtomicBool::new(false),
             joins: Mutex::new(std::collections::VecDeque::new()),
             join_refusals: JoinRefusals::default(),
+            port: port::PortStats::default(),
             pending: Mutex::new(HashMap::new()),
             // T10.7 — not guessable from one process to the next.
             next_rpc: std::sync::atomic::AtomicU64::new(rand::random::<u64>() >> 1),
@@ -2733,11 +2740,23 @@ impl Cluster {
     }
 }
 
+/// A body the cluster port reads: hyper's, or, on a connection without a member certificate, the
+/// one that tells the connection when it has come in whole (`net_port.rs`).
+trait FrameBody:
+    hyper::body::Body<Data = Bytes, Error = hyper::Error> + Send + Unpin + 'static
+{
+}
+
+impl<T> FrameBody for T where
+    T: hyper::body::Body<Data = Bytes, Error = hyper::Error> + Send + Unpin + 'static
+{
+}
+
 /// Reads frames from `body` into `cluster` until it ends, or until `switch` (when given) is
 /// notified; either way the peer is marked disconnected.
 async fn read_frames(
     cluster: &Arc<Cluster>,
-    body: Incoming,
+    body: impl FrameBody,
     mut peer: Option<String>,
     via: &'static str,
     echo: &EchoSlot,
@@ -2779,7 +2798,7 @@ async fn read_frames(
 
 async fn read_loop(
     cluster: &Arc<Cluster>,
-    mut body: Incoming,
+    mut body: impl FrameBody,
     peer: &mut Option<String>,
     via: &'static str,
     echo: &EchoSlot,
@@ -2925,7 +2944,7 @@ fn reply(status: StatusCode, text: String) -> Response<HttpBody> {
 }
 
 /// `POST /cluster/v1/ca` (CLU-009): the CA, with proof this node knows the bootstrap secret.
-async fn serve_ca(cluster: &Cluster, req: Request<Incoming>) -> Response<HttpBody> {
+async fn serve_ca(cluster: &Cluster, req: Request<impl FrameBody>) -> Response<HttpBody> {
     let (Some(secret), true) = (cluster.bootstrap_secret(), cluster.identity.holds_ca()) else {
         return reply(StatusCode::NOT_FOUND, "no bootstrap secret here".into());
     };
@@ -2960,7 +2979,7 @@ async fn serve_ca(cluster: &Cluster, req: Request<Incoming>) -> Response<HttpBod
 /// join it refuses gets `403` and takes none of the minute's [`MAX_JOINS_PER_MINUTE`] places.
 /// Only a join with an accepted secret takes one ([`Cluster::admit_join`], `429` past the limit),
 /// and only then is its certificate issued ([`Identity::issue_join`]).
-async fn serve_join(cluster: &Cluster, req: Request<Incoming>) -> Response<HttpBody> {
+async fn serve_join(cluster: &Cluster, req: Request<impl FrameBody>) -> Response<HttpBody> {
     if !cluster.identity.holds_ca() {
         return reply(
             StatusCode::FORBIDDEN,
@@ -3015,7 +3034,7 @@ async fn serve_join(cluster: &Cluster, req: Request<Incoming>) -> Response<HttpB
 async fn handle(
     cluster: Arc<Cluster>,
     peer: Option<String>,
-    req: Request<Incoming>,
+    req: Request<impl FrameBody>,
 ) -> Response<HttpBody> {
     match (req.method(), req.uri().path()) {
         (&Method::POST, "/cluster/v1/join") => serve_join(&cluster, req).await,
@@ -3133,17 +3152,28 @@ fn identities_of(signed: &Signed) -> Option<String> {
         .map(|b| b.hash)
 }
 
-/// Serves the cluster port until `stop` changes.
+/// Serves the cluster port until `stop` changes, with the production [`Limits`].
 pub async fn serve(
     cluster: Arc<Cluster>,
     addr: SocketAddr,
+    stop: watch::Receiver<bool>,
+) -> std::io::Result<()> {
+    serve_with_limits(cluster, addr, stop, Limits::default()).await
+}
+
+/// REQ: CLU-001, CLU-004 — serves the cluster port until `stop` changes. Each connection is
+/// served by `net_port.rs`: its TLS handshake within `limits`, then as a member connection or as
+/// one without a member certificate, with that kind's limits.
+pub async fn serve_with_limits(
+    cluster: Arc<Cluster>,
+    addr: SocketAddr,
     mut stop: watch::Receiver<bool>,
+    limits: Limits,
 ) -> std::io::Result<()> {
     let listener = TcpListener::bind(addr).await?;
-    let mut tls = tokio_rustls::TlsAcceptor::from(
-        server_config(&cluster.identity).map_err(std::io::Error::other)?,
-    );
+    let mut tls = server_config(&cluster.identity).map_err(std::io::Error::other)?;
     let mut generation = cluster.cert_generation();
+    let limits = Arc::new(limits);
     info!(%addr, "cluster port listening");
     loop {
         let (sock, remote) = tokio::select! {
@@ -3157,36 +3187,13 @@ pub async fn serve(
         if cluster.cert_generation() != generation {
             generation = cluster.cert_generation();
             match server_config(&cluster.identity.reload()) {
-                Ok(c) => tls = tokio_rustls::TlsAcceptor::from(c),
+                Ok(c) => tls = c,
                 Err(e) => warn!("cluster: renewed certificate unusable, keeping the old one: {e}"),
             }
         }
-        let (tls, cluster) = (tls.clone(), Arc::clone(&cluster));
+        let (tls, cluster, limits) = (Arc::clone(&tls), Arc::clone(&cluster), Arc::clone(&limits));
         tokio::spawn(async move {
-            let Ok(Ok(stream)) = tokio::time::timeout(CONNECT_TIMEOUT, tls.accept(sock)).await
-            else {
-                debug!(%remote, "cluster TLS handshake failed");
-                return;
-            };
-            let peer = stream
-                .get_ref()
-                .1
-                .peer_certificates()
-                .and_then(|c| c.first())
-                .and_then(peer_node_id);
-            let svc = hyper::service::service_fn(move |req| {
-                let (cluster, peer) = (Arc::clone(&cluster), peer.clone());
-                async move { Ok::<_, Infallible>(handle(cluster, peer, req).await) }
-            });
-            // REQ: CLU-001 (ADR-212) — the reset limits are the listener's own; a peer needs
-            // one long-lived stream and a few fetches, far under hyper's stream limit (200).
-            let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
-                .timer(TokioTimer::new())
-                .keep_alive_interval(Some(HEARTBEAT * 2))
-                .max_pending_accept_reset_streams(H2_MAX_PENDING_ACCEPT_RESET_STREAMS)
-                .max_local_error_reset_streams(H2_MAX_LOCAL_ERROR_RESET_STREAMS)
-                .serve_connection(TokioIo::new(stream), svc)
-                .await;
+            port::connection(&cluster, sock, remote, tls, &limits).await;
         });
     }
 }

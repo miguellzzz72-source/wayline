@@ -357,25 +357,32 @@ async fn clu_001_streams_need_a_cluster_certificate() {
     assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
 }
 
-/// An HTTP/2 frame a raw client read (RFC 9113 §4): its type, flags and payload.
+/// An HTTP/2 frame a raw client read (RFC 9113 §4): its type, flags, stream and payload.
 #[derive(Debug)]
-struct H2Frame {
-    kind: u8,
-    flags: u8,
-    payload: Vec<u8>,
+pub(super) struct H2Frame {
+    pub(super) kind: u8,
+    pub(super) flags: u8,
+    pub(super) stream: u32,
+    pub(super) payload: Vec<u8>,
 }
 
-const H2_HEADERS: u8 = 0x1;
-const H2_RST_STREAM: u8 = 0x3;
-const H2_SETTINGS: u8 = 0x4;
-const H2_PING: u8 = 0x6;
-const H2_GOAWAY: u8 = 0x7;
-const H2_ACK: u8 = 0x1;
+pub(super) const H2_DATA: u8 = 0x0;
+pub(super) const H2_HEADERS: u8 = 0x1;
+pub(super) const H2_RST_STREAM: u8 = 0x3;
+pub(super) const H2_SETTINGS: u8 = 0x4;
+pub(super) const H2_PING: u8 = 0x6;
+pub(super) const H2_GOAWAY: u8 = 0x7;
+pub(super) const H2_WINDOW_UPDATE: u8 = 0x8;
+pub(super) const H2_ACK: u8 = 0x1;
+/// `END_STREAM`, on HEADERS and DATA.
+pub(super) const H2_END_STREAM: u8 = 0x1;
+/// `END_HEADERS`.
+pub(super) const H2_END_HEADERS: u8 = 0x4;
 /// `END_HEADERS | END_STREAM`.
-const H2_WHOLE_REQUEST: u8 = 0x5;
+pub(super) const H2_WHOLE_REQUEST: u8 = 0x5;
 const H2_ENHANCE_YOUR_CALM: u32 = 0xb;
 
-fn h2_frame(kind: u8, flags: u8, stream: u32, payload: &[u8]) -> Vec<u8> {
+pub(super) fn h2_frame(kind: u8, flags: u8, stream: u32, payload: &[u8]) -> Vec<u8> {
     let len = u32::try_from(payload.len()).unwrap();
     let mut f = len.to_be_bytes()[1..].to_vec();
     f.extend_from_slice(&[kind, flags]);
@@ -385,7 +392,7 @@ fn h2_frame(kind: u8, flags: u8, stream: u32, payload: &[u8]) -> Vec<u8> {
 }
 
 /// The next frame, or `None` once the connection is closed.
-async fn h2_read(s: &mut tokio_rustls::client::TlsStream<TcpStream>) -> Option<H2Frame> {
+pub(super) async fn h2_read(s: &mut tokio_rustls::client::TlsStream<TcpStream>) -> Option<H2Frame> {
     use tokio::io::AsyncReadExt;
     let mut h = [0u8; 9];
     s.read_exact(&mut h).await.ok()?;
@@ -394,14 +401,14 @@ async fn h2_read(s: &mut tokio_rustls::client::TlsStream<TcpStream>) -> Option<H
     Some(H2Frame {
         kind: h[3],
         flags: h[4],
+        stream: u32::from_be_bytes([h[5], h[6], h[7], h[8]]) & 0x7fff_ffff,
         payload,
     })
 }
 
-/// A raw HTTP/2 connection to the cluster listener at `url` with the join-time TLS (the CA
-/// pinned, no client certificate), past both prefaces. Retried until the listener is up.
-async fn h2_raw(url: &str, token: &Token) -> tokio_rustls::client::TlsStream<TcpStream> {
-    use tokio::io::AsyncWriteExt;
+/// The join-time TLS (the CA `token` pins, no client certificate): a connection without a member
+/// certificate.
+pub(super) fn join_tls(token: &Token) -> Arc<ClientConfig> {
     let mut fp = [0u8; 32];
     for (i, b) in fp.iter_mut().enumerate() {
         *b = u8::from_str_radix(&token.ca_fp[i * 2..i * 2 + 2], 16).unwrap();
@@ -414,16 +421,31 @@ async fn h2_raw(url: &str, token: &Token) -> tokio_rustls::client::TlsStream<Tcp
         .with_custom_certificate_verifier(Arc::new(PinnedCa { fp, provider: p }))
         .with_no_client_auth();
     cfg.alpn_protocols = vec![b"h2".to_vec()];
-    let cfg = Arc::new(cfg);
-    let mut s = None;
+    Arc::new(cfg)
+}
+
+/// A TLS connection to the cluster listener at `url` with `cfg`, retried until the listener is up.
+pub(super) async fn tls_to(
+    url: &str,
+    cfg: &Arc<ClientConfig>,
+) -> tokio_rustls::client::TlsStream<TcpStream> {
     for _ in 0..200 {
-        if let Ok(t) = tls_connect(url, Arc::clone(&cfg)).await {
-            s = Some(t);
-            break;
+        if let Ok(t) = tls_connect(url, Arc::clone(cfg)).await {
+            return t;
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
-    let mut s = s.expect("the cluster listener is up");
+    panic!("the cluster listener isn't up");
+}
+
+/// A raw HTTP/2 connection to the cluster listener at `url` with `cfg` (TLS with or without a
+/// client certificate), past both prefaces, and the payload of the listener's SETTINGS.
+pub(super) async fn h2_raw_with(
+    url: &str,
+    cfg: &Arc<ClientConfig>,
+) -> (tokio_rustls::client::TlsStream<TcpStream>, Vec<u8>) {
+    use tokio::io::AsyncWriteExt;
+    let mut s = tls_to(url, cfg).await;
     let mut hello = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_vec();
     hello.extend(h2_frame(H2_SETTINGS, 0, 0, &[]));
     s.write_all(&hello).await.unwrap();
@@ -435,7 +457,7 @@ async fn h2_raw(url: &str, token: &Token) -> tokio_rustls::client::TlsStream<Tcp
     s.write_all(&h2_frame(H2_SETTINGS, H2_ACK, 0, &[]))
         .await
         .unwrap();
-    s
+    (s, f.payload)
 }
 
 /// Sends `frames` and a PING in one write: the frames read before the PING's answer, or `None`
@@ -479,7 +501,7 @@ async fn h2_until_closed(
     .expect("the listener closes the connection")
 }
 
-fn h2_goaways(frames: &[H2Frame]) -> Vec<u32> {
+pub(super) fn h2_goaways(frames: &[H2Frame]) -> Vec<u32> {
     frames
         .iter()
         .filter(|f| f.kind == H2_GOAWAY)
@@ -510,34 +532,36 @@ fn h2_requests(first: u32, n: usize, malformed: bool) -> Vec<u8> {
     out
 }
 
-/// REQ: CLU-001 (ADR-212) — the cluster listener's reset bounds are its own, before any
-/// certificate is asked for (a join's connection): a connection may open and reset
-/// `H2_MAX_PENDING_ACCEPT_RESET_STREAMS` streams before the listener takes them up, and the
-/// listener resets up to `H2_MAX_LOCAL_ERROR_RESET_STREAMS` malformed requests on one
-/// connection; one more of either closes that connection with a GOAWAY (`ENHANCE_YOUR_CALM`),
-/// and the listener's other connections go on.
+/// REQ: CLU-001 (ADR-212) — the cluster listener's reset bounds are its own, on a member's
+/// connection (one without a member certificate makes at most two requests: see
+/// `clu_001_rapid_resets_without_a_member_certificate_reach_the_handler_at_most_twice`): a
+/// connection may open and reset `H2_MAX_PENDING_ACCEPT_RESET_STREAMS` streams before the
+/// listener takes them up, and the listener resets up to `H2_MAX_LOCAL_ERROR_RESET_STREAMS`
+/// malformed requests on one connection; one more of either closes that connection with a GOAWAY
+/// (`ENHANCE_YOUR_CALM`), and the listener's other connections go on.
 #[tokio::test(flavor = "multi_thread")]
 async fn clu_001_h2_resets_past_the_bound_close_the_connection() {
     let dir = tempfile::tempdir().unwrap();
     let addr = free_port().await;
     let url = format!("https://{addr}");
     let id = Identity::init(dir.path(), "home", vec![url.clone()], "k8s").unwrap();
-    let token = id.create_token(600, Some(vec![url.clone()])).unwrap();
+    // The node's own certificate: a member's.
+    let member = client_config(&id).unwrap();
     let (_stop_tx, stop) = watch::channel(false);
     tokio::spawn(serve(Cluster::new(id, "0.1.0"), addr, stop));
 
     let bound = H2_MAX_PENDING_ACCEPT_RESET_STREAMS;
-    let mut at = h2_raw(&url, &token).await;
+    let (mut at, _) = h2_raw_with(&url, &member).await;
     let seen = h2_then_ping(&mut at, h2_requests(1, bound, false))
         .await
         .expect("open at the bound");
     assert!(h2_goaways(&seen).is_empty(), "{seen:?}");
-    let mut past = h2_raw(&url, &token).await;
+    let (mut past, _) = h2_raw_with(&url, &member).await;
     let seen = h2_until_closed(&mut past, &h2_requests(1, bound + 1, false)).await;
     assert_eq!(h2_goaways(&seen), [H2_ENHANCE_YOUR_CALM], "{seen:?}");
 
     let bound = H2_MAX_LOCAL_ERROR_RESET_STREAMS;
-    let mut s = h2_raw(&url, &token).await;
+    let (mut s, _) = h2_raw_with(&url, &member).await;
     let seen = h2_then_ping(&mut s, h2_requests(1, bound, true))
         .await
         .expect("open at the bound");
