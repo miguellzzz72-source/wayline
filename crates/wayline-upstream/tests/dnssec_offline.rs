@@ -4410,7 +4410,7 @@ fn forges_the_zone_key_once() -> Edit {
     })
 }
 
-/// REQ: DNS-011 (ADR-217) — a poisoned answer in the question cache isn't served again once a
+/// REQ: DNS-011 (ADR-217) — a forged answer in the question cache isn't served again once a
 /// validation used it and ended bogus: the first answer to `s.t.`'s key is forged (and kept), so
 /// `www.s.t. A` is bogus; that validation drops what it used, so `own.w.s.t. A`, signed by the same
 /// zone, asks for the key again, gets the real one, and is secure. (With the forged key still kept
@@ -4587,6 +4587,77 @@ async fn dns_011_offline_a_timed_out_lookup_does_not_hold_up_its_rescue() {
         Verdict::Insecure
     );
     assert_eq!(asked(&relay), before, "v.t. remembered: nothing asked");
+}
+
+/// REQ: DNS-011 (ADR-217, ADR-184) — a kept answer is used more than a second after it was kept,
+/// with its TTLs lowered: `s.t.`'s key set, kept by `www.s.t. A`, validates `own.w.s.t. A` 1.2 s
+/// later without being asked again (secure); and `v.t.`'s DS denial, kept by `x.l.v.t. A` with the
+/// 3 s TTL of `t.`'s denials here, proves `v.t.` unsigned for the zone's first denial 1.2 s later,
+/// remembered only for what is left of those 3 s (about 1.8 s), not for 3 s more: 3.6 s after it was
+/// kept, a name in `v.t.` is validated again.
+#[tokio::test]
+async fn dns_011_offline_a_kept_answer_served_later_still_validates() {
+    let z = Arc::new(zone_with(3));
+    let server = serve(Arc::clone(&z), Arc::new(AtomicUsize::new(0))).await;
+    let (relay, seen) = recorder(server, as_served()).await;
+    let (v, _stats, _dir) = validator_of(&z);
+    let g = group_at(&[relay.addr], Strategy::Failover);
+    warm_tld(&v, &g).await;
+    assert_eq!(
+        verdict_of(&v, &g, "www.s.t", rtype::A).await,
+        Verdict::Secure
+    );
+    assert_eq!(
+        verdict_of(&v, &g, "x.l.v.t", rtype::A).await,
+        Verdict::Insecure
+    );
+    let kept = std::time::Instant::now();
+    tokio::time::sleep(Duration::from_millis(1_200)).await;
+    let mark = seen_len(&seen);
+    assert_eq!(
+        verdict_of(&v, &g, "own.w.s.t", rtype::A).await,
+        Verdict::Secure
+    );
+    assert_eq!(
+        verdict_of(&v, &g, "nope.nx.v.t", rtype::A).await,
+        Verdict::Insecure
+    );
+    assert_eq!(
+        [
+            seen_from(&seen, mark, "s.t.", RecordType::DNSKEY),
+            seen_from(&seen, mark, "v.t.", RecordType::DS),
+        ],
+        [0, 0],
+        "s.t.'s key set and v.t.'s DS denial served from the question cache: {:?}",
+        &seen.lock().unwrap()[mark..]
+    );
+    let under = v
+        .resolve(
+            &g,
+            question("a.nope.nx.v.t", rtype::A),
+            Duration::from_secs(5),
+            true,
+            false,
+        )
+        .await
+        .unwrap();
+    assert!(
+        under.bytes.is_empty(),
+        "v.t. remembered right after the proof"
+    );
+    tokio::time::sleep(
+        (kept + Duration::from_millis(3_600)).saturating_duration_since(std::time::Instant::now()),
+    )
+    .await;
+    let mark = seen_len(&seen);
+    assert_eq!(
+        verdict_of(&v, &g, "b.nope.nx.v.t", rtype::A).await,
+        Verdict::Insecure
+    );
+    assert!(
+        seen_len(&seen) > mark,
+        "v.t. remembered no longer than its DS denial held: validated again"
+    );
 }
 
 /// NFR-001 — a UDP relay in front of `to`: counts the questions in `asked`, and holds back each

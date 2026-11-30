@@ -1207,7 +1207,7 @@ fn render_dnssec(w: &mut PromWriter, s: &wayline_upstream::dnssec::Stats) {
     let f = w.family(
         name,
         "counter",
-        "Questions the DNSSEC validator sent to the upstream group, by type: question (the query's own), ns, ds, dnskey and soa (lookups the proof of its answer needs), other (link-by-link validation's questions). Each counts once however many attempts the group makes, also when its validation ends after the client's wait.",
+        "Questions the DNSSEC validator sent to the upstream group, by type: question (the query's own), ns, ds, dnskey and soa (lookups the proof of its answer needs, and link-by-link questions of those types), other (any other type: link-by-link validation's CNAME and end questions). Each counts once however many attempts the group makes, also when its validation ends after the client's wait.",
     );
     for k in QuestionKind::ALL {
         f.sample(name, &[("type", k.label())], s.questions_of(k));

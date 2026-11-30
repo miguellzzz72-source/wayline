@@ -1771,7 +1771,7 @@
         "type": "prometheus",
         "uid": "${datasource}"
       },
-      "description": "Questions the DNSSEC validator sent to its upstream groups per second, by type: question (the query's own), ns, ds, dnskey and soa (lookups the proof of an answer needs), other (link-by-link validation's). Empty while [dnssec] mode = off.",
+      "description": "Questions the DNSSEC validator sent to its upstream groups per second, by type: question (the query's own), ns, ds, dnskey and soa (lookups the proof of an answer needs, and link-by-link questions of those types), other (any other type: link-by-link validation's CNAME and end questions). Empty while [dnssec] mode = off.",
       "gridPos": {
         "h": 7,
         "w": 8,

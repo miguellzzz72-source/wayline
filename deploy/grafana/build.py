@@ -288,8 +288,9 @@ advance(5)
 ts("DNSSEC validator questions by type", 0, 8, 7,
    [(f'sum by (type) (rate(wayline_dnssec_questions_total{{{SEL}}}[$__rate_interval])) > 0', "{{type}}")],
    "reqps", "Questions the DNSSEC validator sent to its upstream groups per second, by type: question (the "
-   "query's own), ns, ds, dnskey and soa (lookups the proof of an answer needs), other (link-by-link "
-   "validation's). Empty while [dnssec] mode = off.", stack=True, fill=40)
+   "query's own), ns, ds, dnskey and soa (lookups the proof of an answer needs, and link-by-link "
+   "questions of those types), other (any other type: link-by-link validation's CNAME and end "
+   "questions). Empty while [dnssec] mode = off.", stack=True, fill=40)
 ts("DNSSEC validator question wait by type", 8, 8, 7,
    [(f'sum by (type) (rate(wayline_dnssec_question_seconds_total{{{SEL}}}[$__rate_interval])) / '
      f'sum by (type) (rate(wayline_dnssec_questions_total{{{SEL}}}[$__rate_interval]))', "{{type}}")],

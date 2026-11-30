@@ -166,7 +166,8 @@ impl Stats {
 /// REQ: OBS-001, DNS-011 (ADR-216) — what one of the validator's questions to the upstream group is
 /// for: the validation's own question (the client's, as it was asked), or a lookup the proof of its
 /// answer needs, by type: NS (where a zone is cut), DS, DNSKEY, SOA (whether a name is a zone's
-/// apex), or another type (the questions of link-by-link validation, ADR-188).
+/// apex), or another type (link-by-link validation's CNAME and end questions, ADR-188; one of the
+/// four types above counts as that type).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QuestionKind {
     Question,
@@ -478,9 +479,9 @@ impl GroupHandle {
     /// REQ: DNS-011, NFR-001, NFR-004 (ADR-217) — an NS, DS, DNSKEY or SOA question of class IN that
     /// isn't one of the validation's own (the client's, a link's) is answered from the question
     /// cache while a kept answer holds, or by the same question another validation is asking (it
-    /// waits for that one's outcome within its own budget; a failure isn't shared: it asks
-    /// itself). What it asks the group is kept when it may be. Either way the validation library
-    /// checks the answer as it checks any other.
+    /// waits for that one's answer within its own budget, and takes it kept or not; a failure isn't
+    /// shared: it asks itself, with its whole budget). What it asks the group is kept when it may
+    /// be. Either way the validation library checks the answer as it checks any other.
     async fn ask(&self, question: &Question) -> Result<DnsResponse, NetError> {
         let (kind, own) = TALLY
             .try_with(|t| {
@@ -496,17 +497,14 @@ impl GroupHandle {
             .unwrap_or_else(|| (QuestionKind::of_type(question.qtype), false));
         let key = (!own && keeps(question.qtype, question.qclass))
             .then(|| Key::new(question.name, question.qtype, question.qclass));
-        let mut budget = self.budget;
+        let budget = self.budget;
         let mut leader = None;
         if let Some(key) = key {
-            let looked = std::time::Instant::now();
-            let found = match self.cache.lookup(&key, looked) {
+            let found = match self.cache.lookup(&key, std::time::Instant::now()) {
                 Lookup::Hit(kept) => Some(kept),
-                Lookup::Wait(outcome) => {
-                    let found = shared(outcome, budget).await;
-                    budget = budget.saturating_sub(looked.elapsed());
-                    found
-                }
+                // REQ: NFR-004 (ADR-217) — a question whose wait gave nothing (the one it waited
+                // for failed) asks with its whole budget: the validation's own deadlines bound it.
+                Lookup::Wait(outcome) => shared(outcome, budget).await,
                 Lookup::Lead(l) => {
                     leader = Some(l);
                     None
@@ -519,7 +517,10 @@ impl GroupHandle {
                 let _ = TALLY.try_with(|t| {
                     if let Ok(mut t) = t.try_borrow_mut() {
                         t.hits[i] = t.hits[i].saturating_add(1);
-                        t.used.push((key, kept.id));
+                        // An answer passed on without being kept has no entry to drop.
+                        if kept.is_entry() {
+                            t.used.push((key, kept.id));
+                        }
                     }
                 });
                 answered_by(kept.upstream_id, kept.attempts);
@@ -2054,6 +2055,7 @@ impl Validator {
             match ds {
                 Some((true, _)) => {}
                 Some((false, ttl)) => {
+                    let ttl = ds_kept_for(handle, &apex, ttl);
                     self.remember_insecure(Arc::as_ptr(group) as usize, zone, ttl);
                     return true;
                 }
@@ -2557,6 +2559,23 @@ async fn ds_signed(
             None
         }
     }
+}
+
+/// REQ: DNS-011 (ADR-217, ADR-184) — `ttl`, how long a DS denial for `apex` holds as the validation
+/// library gives it, no longer than the question cache of `handle` still keeps that answer. The
+/// library gives a record set it has validated before the TTL of that first validation, so a DS
+/// answer kept for a while would otherwise make a zone proven from it trusted beyond its records'
+/// TTL. Without a kept answer (one fetched now, or one that isn't kept), `ttl` as it is.
+fn ds_kept_for(handle: &DnssecDnsHandle<GroupHandle>, apex: &Name, ttl: Duration) -> Duration {
+    let Some(name) = name_buf_of(apex) else {
+        return ttl;
+    };
+    let key = Key::new(name, wayline_proto::rtype::DS, 1);
+    handle
+        .inner()
+        .cache
+        .remaining(&key, std::time::Instant::now())
+        .map_or(ttl, |left| ttl.min(left))
 }
 
 /// REQ: DNS-011 (ADR-184) — how long the records of a DS answer hold: the smallest TTL in its
@@ -4497,7 +4516,7 @@ mod tests {
             "mixed.key",
             format!("{}{}{}", line("."), line("Example."), line("example.")),
         );
-        let island = file("island.key", line("b.example."));
+        let other = file("other.key", line("b.example."));
         let junk = file("junk.key", "not a zone file".to_owned());
         assert_eq!(trust_anchors_file_warnings(&root), Vec::<String>::new());
         let w = trust_anchors_file_warnings(&mixed);
@@ -4508,7 +4527,7 @@ mod tests {
                 && w[0].contains("names other than the root"),
             "{w:?}"
         );
-        let w = trust_anchors_file_warnings(&island);
+        let w = trust_anchors_file_warnings(&other);
         assert!(w.len() == 1 && w[0].contains("`b.example.`"), "{w:?}");
         assert_eq!(trust_anchors_file_warnings(&junk), Vec::<String>::new());
         assert_eq!(
