@@ -1516,6 +1516,7 @@ Wayline reads your router's client list so devices show up by name. For a device
 - The configuration check warns about every router read over plain `http://`, whatever its type: keep the route to such a router private (your LAN or a VPN).
 - In a Mesh, point a FRITZ!Box entry at the Mesh Master.
 - Before going back to an earlier version, remove the FRITZ!Box entry: an older node doesn't start with it in its own file, and an older replica takes no further shared change until it is upgraded.
+- In a cluster, upgrade every node before adding a MikroTik router: `[[router]]` is shared, and a node on an earlier version refuses a shared configuration with `type = "mikrotik"` (it keeps serving the last one it had). Remove it before going back to an earlier version: an older node with it in its own file doesn't start, and an older replica takes no further shared change until it is upgraded.
 - Not on the list? [Open an issue](https://github.com/miguellzzz72-source/wayline/issues) naming the router you use. A router type only reads the router's client list, so each one is small.
 
 The next section, [Names from your router](#names-from-your-router-unifi-opnsense-mikrotik-fritzbox), covers each type in full.
