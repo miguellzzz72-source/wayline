@@ -1623,9 +1623,10 @@ mod tests {
         );
     }
 
-    /// REQ: T8.2 (ADR-224) — RouterOS durations, both spellings; `never` is no date.
+    /// REQ: T8.2 (ADR-224) — RouterOS durations, both spellings; `never`, and anything else that
+    /// isn't a time, is no date.
     #[test]
-    fn routeros_durations() {
+    fn t8_2_routeros_durations() {
         assert_eq!(
             routeros_secs("1w2d3h4m5s"),
             Some(604_800 + 2 * 86_400 + 3 * 3_600 + 245)
@@ -1636,6 +1637,12 @@ mod tests {
         assert_eq!(routeros_secs("never"), None);
         assert_eq!(routeros_secs(""), None);
         assert_eq!(routeros_secs("5"), None);
+        // A documented value that isn't a time, an overflow, a sign, a mixed spelling: no date.
+        assert_eq!(routeros_secs("sometime"), None);
+        assert_eq!(routeros_secs("99999999999999999999w"), None);
+        assert_eq!(routeros_secs("40000000000000w"), None);
+        assert_eq!(routeros_secs("-1s"), None);
+        assert_eq!(routeros_secs("1d02:03:04"), None);
     }
 
     /// REQ: T8.2 (ADR-224) — MikroTik leases: bound ones are connected (their active address and
@@ -1643,7 +1650,7 @@ mod tests {
     /// kept when named and seen within the window (or never seen), never over a connected
     /// device's address; dynamic leases that aren't bound, and disabled ones, are skipped.
     #[test]
-    fn mikrotik_leases_bound_and_static() {
+    fn t8_2_mikrotik_leases_bound_and_static() {
         let v = serde_json::json!([
             {".id": "*1", "address": "192.168.88.10", "active-address": "192.168.88.10",
              "mac-address": "AA:BB:CC:00:00:01", "active-mac-address": "AA:BB:CC:00:00:01",

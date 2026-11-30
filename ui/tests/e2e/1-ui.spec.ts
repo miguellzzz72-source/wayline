@@ -2305,7 +2305,7 @@ test('t8_2 a MikroTik router is added in the UI', async () => {
   await editor.getByRole('button', { name: 'Add router' }).click();
   await page.getByLabel('Name', { exact: true }).fill('mt-e2e');
   await page.getByLabel('Type', { exact: true }).selectOption('mikrotik');
-  await page.getByLabel('Address', { exact: true }).fill('https://192.0.2.3');
+  await page.getByLabel('Address', { exact: true }).fill('https://127.0.0.1:1');
   await page.getByLabel('Username (MikroTik, FRITZ!Box; UniFi instead of an API key)', { exact: true }).fill('wayline');
   await page.getByLabel('Password (UniFi, MikroTik, FRITZ!Box)', { exact: true }).fill('e2e-routeros-pass');
   await page.getByLabel("Don't check the certificate", { exact: true }).check();
@@ -2313,7 +2313,7 @@ test('t8_2 a MikroTik router is added in the UI', async () => {
   await expect(page.getByTestId('entry-preview')).not.toContainText('e2e-routeros-pass');
   await page.getByRole('button', { name: 'Apply' }).click();
   const row = editor.getByTestId('entry-row').filter({ hasText: 'mt-e2e' });
-  await expect(row).toContainText('mikrotik · https://192.0.2.3');
+  await expect(row).toContainText('mikrotik · https://127.0.0.1:1');
   await row.getByRole('button', { name: 'Remove' }).click();
   await expect(row).toHaveCount(0);
 });
