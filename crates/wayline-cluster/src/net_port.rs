@@ -14,7 +14,7 @@ use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -27,7 +27,7 @@ use rustls::ServerConfig;
 use tokio::net::TcpStream;
 use tokio::sync::Notify;
 use tokio::time::Instant;
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 use super::{
     CONNECT_TIMEOUT, Cluster, FETCH_PARALLEL, H2_MAX_LOCAL_ERROR_RESET_STREAMS,
@@ -84,7 +84,7 @@ pub struct Limits {
     /// being made, gets this long to finish (2 s); then the connection is closed.
     pub grace: Duration,
     /// Requests such a connection may make (2): when the last comes in, the connection is sent
-    /// GOAWAY, and any further request isn't handled (`429`).
+    /// GOAWAY; at a further request it is closed at once, and that request isn't handled.
     pub unauthenticated_requests: u32,
     /// REQ: CLU-001, CLU-004 — connections whose TLS handshake isn't done that the port holds at
     /// once (256), a member's included (`admission.rs`). When it is full, an older one is closed
@@ -370,7 +370,8 @@ impl Cluster {
             limits.unauthenticated_requests,
         );
         match why {
-            PortEnd::Handshake => warn!(
+            // At info: a TCP check that connects and sends nothing ends here once a minute.
+            PortEnd::Handshake => info!(
                 reason,
                 ended = n,
                 "cluster port: closed {n} connection(s) whose TLS handshake didn't finish in time ({hello} s to the ClientHello, {tls} s in all), since the last such line (counted in wayline_cluster_port_ended_total; logged at most once a minute)"
@@ -403,9 +404,38 @@ struct Requests {
     working: AtomicU32,
     /// Notified when the budget's last request comes in.
     used_up: Notify,
-    /// The connection's place: a whole request moves it up in the order places end in
-    /// (`admission.rs`).
-    seat: Option<Arc<Signal>>,
+    /// Notified when a request past the budget comes in: the connection is closed at once.
+    over: Notify,
+    /// The connection is closed (set by [`Closed`]), and the wake for those waiting on it.
+    gone: AtomicBool,
+    gone_wake: Notify,
+}
+
+impl Requests {
+    /// Resolves once the connection is closed (at once if it already is).
+    async fn gone(&self) {
+        loop {
+            let woken = self.gone_wake.notified();
+            let mut woken = std::pin::pin!(woken);
+            woken.as_mut().enable();
+            if self.gone.load(Ordering::Acquire) {
+                return;
+            }
+            woken.await;
+        }
+    }
+}
+
+/// Marks a connection's [`Requests`] closed when dropped, on every way out of
+/// [`unauthenticated`] (declared before the connection, so it drops after it).
+#[derive(Debug)]
+struct Closed(Arc<Requests>);
+
+impl Drop for Closed {
+    fn drop(&mut self) {
+        self.0.gone.store(true, Ordering::Release);
+        self.0.gone_wake.notify_waiters();
+    }
 }
 
 /// A request's body is still coming in.
@@ -434,9 +464,6 @@ impl RequestMark {
     /// The request's whole body has come in. Counted first and taken back if the handler had
     /// already returned, so a race with [`Handling`] never takes the count below zero.
     fn whole_body(&self) {
-        if let Some(seat) = &self.conn.seat {
-            seat.advance(Progress::Served);
-        }
         self.conn.working.fetch_add(1, Ordering::AcqRel);
         if self
             .state
@@ -527,14 +554,16 @@ pub(super) async fn connection(
     let handshake = cluster.port.open(PortKind::Handshake);
     // REQ: CLU-001 — the `ClientHello` first, on its own deadline, then the rest of the handshake
     // with the same TLS settings as before. Either step ends at once when the connection's place
-    // is taken for a newer one (its socket is closed as the step's future is dropped).
+    // is taken for a newer one (its socket is closed as the step's future is dropped). In the
+    // first step a close is looked at first, so a closed connection costs no key exchange.
     let hello = tokio_rustls::LazyConfigAcceptor::new(rustls::server::Acceptor::default(), sock);
     let start = tokio::select! {
-        r = tokio::time::timeout_at(accepted + limits.client_hello, hello) => r,
+        biased;
         () = place.signal().closed() => {
             cluster.port_end(PortEnd::UnauthenticatedLimit, limits);
             return;
         }
+        r = tokio::time::timeout_at(accepted + limits.client_hello, hello) => r,
     };
     let start = match start {
         Ok(Ok(start)) => start,
@@ -549,7 +578,10 @@ pub(super) async fn connection(
     };
     place.signal().advance(Progress::InTls);
     let rest = start.into_stream(tls);
+    // A handshake that has finished is looked at first: a member whose handshake ends as its
+    // place is taken is served (it gives the place back anyway).
     let stream = tokio::select! {
+        biased;
         r = tokio::time::timeout_at(accepted + limits.tls_handshake, rest) => r,
         () = place.signal().closed() => {
             cluster.port_end(PortEnd::UnauthenticatedLimit, limits);
@@ -614,12 +646,12 @@ pub(super) async fn connection(
 
 /// REQ: CLU-001 — serves a connection without a member certificate whose TLS handshake ended at
 /// `tls_end`, within its limits: its first request within [`Limits::first_request`], GOAWAY when
-/// its last allowed request comes in, and its end at [`Limits::unauthenticated_lifetime`]
-/// (GOAWAY; a request that has its whole body gets [`Limits::grace`]; then the connection is
-/// closed, whether the client went away or not). When `seat` (its place) is taken for a newer
-/// connection it is closed at once, with no GOAWAY. Why the port ended it, if it did: a connection
-/// counts once, for the first reason, except that a close for a newer connection always counts as
-/// that (it is what closed it).
+/// its last allowed request comes in, closed at once at a request past that, and its end at
+/// [`Limits::unauthenticated_lifetime`] (GOAWAY; a request whose answer is still being made gets
+/// [`Limits::grace`]; then the connection is closed, whether the client went away or not). When
+/// `seat` (its place) is taken for a newer connection it is closed at once, with no GOAWAY. Why
+/// the port ended it, if it did: a connection counts once, for the first reason, except that a
+/// close for a newer connection always counts as that (it is what closed it).
 async fn unauthenticated(
     cluster: &Arc<Cluster>,
     io: Io,
@@ -628,10 +660,8 @@ async fn unauthenticated(
     tls_end: Instant,
     seat: &Arc<Signal>,
 ) -> Option<PortEnd> {
-    let reqs = Arc::new(Requests {
-        seat: Some(Arc::clone(seat)),
-        ..Requests::default()
-    });
+    let reqs = Arc::new(Requests::default());
+    let _closed = Closed(Arc::clone(&reqs));
     let (c, r, budget) = (
         Arc::clone(cluster),
         Arc::clone(&reqs),
@@ -642,11 +672,16 @@ async fn unauthenticated(
         let n = r.came.fetch_add(1, Ordering::AcqRel).saturating_add(1);
         if n == budget {
             r.used_up.notify_one();
+        } else if n > budget {
+            r.over.notify_one();
         }
         let mark = (n <= budget).then(|| RequestMark::new(&r));
-        let (cluster, peer) = (Arc::clone(&c), peer.clone());
+        let (cluster, peer, requests) = (Arc::clone(&c), peer.clone(), Arc::clone(&r));
         async move {
             let Some(mark) = mark else {
+                // REQ: CLU-001 — past the budget: the request isn't handled, and the connection
+                // is closed at once; this reply is made only after that, so it is never sent.
+                requests.gone().await;
                 return Ok::<_, Infallible>(reply(
                     StatusCode::TOO_MANY_REQUESTS,
                     format!("this connection made its {budget} requests; open a new one"),
@@ -667,8 +702,10 @@ async fn unauthenticated(
     let (mut ended, mut waiting_first) = (None, true);
     loop {
         tokio::select! {
-            _ = conn.as_mut() => return ended,
+            biased;
+            () = reqs.over.notified() => return Some(ended.unwrap_or(PortEnd::RequestBudget)),
             () = seat.closed() => return Some(PortEnd::UnauthenticatedLimit),
+            _ = conn.as_mut() => return ended,
             () = reqs.used_up.notified(), if ended.is_none() => {
                 conn.as_mut().graceful_shutdown();
                 ended = Some(PortEnd::RequestBudget);

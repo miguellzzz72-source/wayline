@@ -3225,6 +3225,8 @@ fn authority(url: &str) -> Result<String, String> {
     })
 }
 
+/// A TLS connection to the cluster listener at `url`: the CA request, a join, a blob fetch, a
+/// look at the primary, a cluster stream.
 async fn tls_connect(
     url: &str,
     cfg: Arc<ClientConfig>,
@@ -3234,6 +3236,9 @@ async fn tls_connect(
         .await
         .map_err(|_| format!("{a}: timed out"))?
         .map_err(|e| format!("{a}: {e}"))?;
+    // REQ: CLU-001 — small writes go out at once: a joining node's request isn't held back a
+    // round trip behind the end of its TLS handshake (HTTP/2 frames its own writes).
+    let _ = tcp.set_nodelay(true);
     let name = ServerName::try_from(CLUSTER_NAME).map_err(|e| e.to_string())?;
     tokio::time::timeout(
         CONNECT_TIMEOUT,

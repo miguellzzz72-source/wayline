@@ -4173,7 +4173,7 @@ REQ: OBS-010, API-002.
 
 **Consequences:**
 - A hyper or h2 update can't move these limits. A test fails if one of the advertised limits or reset limits moves; the send buffer has no test.
-- Nothing a client sees changes, and nothing on the query path changes: the builder is set up once per connection, as before.
+- Nothing a client sees changes (except on the cluster listener's connections without a member certificate, which get tighter limits: see ADR-221), and nothing on the query path changes: the builder is set up once per connection, as before.
 
 **Verification:** in `crates/wayline-net/tests/doh_h2_limits.rs`, a client that writes HTTP/2 frames by hand: `dns_003_h2_settings_advertise_the_listeners_own_limits` (the stream limit, windows, frame and header list sizes as the listener advertises them), `dns_003_h2_resets_past_the_bound_close_only_that_connection` (20 streams opened and reset at once keep the connection, 21 close it with `ENHANCE_YOUR_CALM`, another connection is answered), `dns_003_h2_protocol_error_resets_past_the_bound_close_the_connection` (1,024 malformed requests are reset and the connection stays, the next closes it); and `dns_003_h2_a_burst_of_200_streams_on_one_connection_is_answered` (200 queries in flight at once on one connection, all answered); in `crates/wayline-cluster/src/net_tests.rs`, `clu_001_h2_resets_past_the_bound_close_the_connection` (the same two reset bounds on the cluster listener, on a member's connection; on a connection without a member certificate at most two requests reach the handler: `clu_001_rapid_resets_without_a_member_certificate_reach_the_handler_at_most_twice` in `net_port_tests.rs`), and `clu_001_the_listener_announces_each_kinds_h2_limits`.
 

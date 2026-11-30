@@ -2655,18 +2655,21 @@ wayline cluster status
   for a join: 2 requests at once, a 64 KiB request window (128 KiB for the connection), 4 KiB of
   request headers. It has 5 s from the end of its TLS handshake to send its first request, and 10
   s in all, a request body still coming in included: it is then sent GOAWAY and closed, and a
-  request that already has its whole body gets 2 s more to be answered. It may make 2 requests:
-  after the second it is sent GOAWAY, and a further request on it isn't handled (it gets `429`, or
-  no answer). A join takes one request and well under a second. These are constants, not keys.
+  request whose answer is still being made gets 2 s more. It may make 2 requests: after the
+  second it is sent GOAWAY, and at a further request it is closed at once, without that request
+  being handled or answered. A join takes one request and well under a second. These are
+  constants, not keys.
 - **Places on the cluster port:** it holds at most 256 connections whose TLS handshake isn't done
   (32 from one address: an IPv4 address, or an IPv6 /64) and 64 connections without a member
   certificate after theirs (16 from one address). A new connection that finds no room isn't
   turned away: an older one is closed at once to make room. When the new connection's address
-  already holds its share, it is one of that address's own; otherwise it is one that has come
-  least far (no whole TLS `ClientHello` yet, then a handshake under way, then no whole request),
-  from the address that holds the most places, the oldest of those. A closed connection counts
-  until its socket is closed (only when the connections that could make room are all closing
-  already is the new one closed instead). A member's connection holds a place only during its
+  already holds its share, it is one of that address's own; otherwise it is one from the whole
+  pool. Either way, during the TLS handshake a connection with no whole `ClientHello` yet goes
+  before one whose handshake is under way; after the handshake every connection counts the same,
+  whether it has made a request or not. Among those, one of the address that holds the most
+  places goes, the oldest of that address's. A closed connection counts until its socket is
+  closed (only when the connections that could make room are all closing already is the new one
+  closed instead). A member's connection holds a place only during its
   TLS handshake, so members behind one address (NAT, or a load balancer that hides client
   addresses) share that address's places only for that moment, and established member
   connections are never closed to make room.

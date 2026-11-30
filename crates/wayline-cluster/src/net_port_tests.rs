@@ -3,15 +3,18 @@
 //! and two requests; a member's keeps the limits it had. The listener runs with the production
 //! limits scaled down ([`limits`]); every time bound below has at least twice the margin.
 
+use std::net::IpAddr;
 use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpSocket;
 use tokio::sync::watch;
 use tokio::time::Instant;
 
 use crate::net::tests::{
-    H2_DATA, H2_END_HEADERS, H2_END_STREAM, H2_GOAWAY, H2_HEADERS, H2_RST_STREAM, H2_WHOLE_REQUEST,
-    H2_WINDOW_UPDATE, H2Frame, h2_frame, h2_goaways, h2_raw_with, h2_read, join_tls, tls_to,
+    H2_DATA, H2_END_HEADERS, H2_END_STREAM, H2_GOAWAY, H2_HEADERS, H2_RST_STREAM, H2_SETTINGS,
+    H2_WHOLE_REQUEST, H2_WINDOW_UPDATE, H2Frame, h2_frame, h2_goaways, h2_raw_with, h2_read,
+    join_tls, tls_to,
 };
 use crate::net::*;
 use crate::node::{Identity, JoinRequest};
@@ -33,6 +36,14 @@ const SECRET: &str = "s3cret-shared-by-helm-for-the-port-tests";
 async fn primary(
     dir: &std::path::Path,
 ) -> (Arc<Cluster>, String, Arc<ClientConfig>, watch::Sender<bool>) {
+    primary_with(dir, limits()).await
+}
+
+/// [`primary`] with the listener's limits given.
+async fn primary_with(
+    dir: &std::path::Path,
+    limits: Limits,
+) -> (Arc<Cluster>, String, Arc<ClientConfig>, watch::Sender<bool>) {
     let addr = TcpListener::bind("127.0.0.1:0")
         .await
         .unwrap()
@@ -44,12 +55,7 @@ async fn primary(
     let cluster = Cluster::new(id, "0.1.0");
     cluster.set_bootstrap_secret(SECRET.into());
     let (stop_tx, stop) = watch::channel(false);
-    tokio::spawn(serve_with_limits(
-        Arc::clone(&cluster),
-        addr,
-        stop,
-        limits(),
-    ));
+    tokio::spawn(serve_with_limits(Arc::clone(&cluster), addr, stop, limits));
     for _ in 0..200 {
         if TcpStream::connect(addr).await.is_ok() {
             return (cluster, url, member, stop_tx);
@@ -260,17 +266,18 @@ async fn clu_001_a_slow_join_body_ends_at_the_unauthenticated_lifetime() {
 }
 
 /// REQ: CLU-001 — a connection without a member certificate gets two requests: after the second
-/// reaches the handler the connection is sent GOAWAY, and a third on it never reaches the handler.
+/// reaches the handler the connection is sent GOAWAY, and at a third the connection is closed at
+/// once, well before its lifetime, without that request reaching the handler or being answered.
 /// A new connection is answered as before, and the connection counts as ended by its budget.
 #[tokio::test(flavor = "multi_thread")]
 async fn clu_001_a_connection_without_a_member_certificate_gets_two_requests() {
     let dir = tempfile::tempdir().unwrap();
     let (cluster, url, _member, _stop) = primary(dir.path()).await;
+    let l = limits();
     let joiner = joiner(&cluster);
     let (mut s, _) = h2_raw_with(&url, &joiner).await;
     let body = serde_json::to_vec(&join_request("not-the-bootstrap-secret")).unwrap();
-    let mut seen = Vec::new();
-    for stream in [1u32, 3, 5] {
+    let request = |stream: u32| {
         let mut req = h2_frame(
             H2_HEADERS,
             H2_END_HEADERS,
@@ -278,7 +285,11 @@ async fn clu_001_a_connection_without_a_member_certificate_gets_two_requests() {
             &post_headers("/cluster/v1/join"),
         );
         req.extend(h2_frame(H2_DATA, H2_END_STREAM, stream, &body));
-        s.write_all(&req).await.unwrap();
+        req
+    };
+    let mut seen = Vec::new();
+    for stream in [1u32, 3] {
+        s.write_all(&request(stream)).await.unwrap();
         // Its answer (or a reset) before the next one goes.
         while let Ok(Some(f)) = tokio::time::timeout(Duration::from_secs(5), h2_read(&mut s)).await
         {
@@ -291,6 +302,14 @@ async fn clu_001_a_connection_without_a_member_certificate_gets_two_requests() {
             }
         }
     }
+    s.write_all(&request(5)).await.unwrap();
+    let (after, closed) = h2_until_closed_within(&mut s, l.unauthenticated_lifetime / 2).await;
+    assert!(closed, "still open after the third request: {after:?}");
+    assert!(
+        !after.iter().any(|f| f.stream == 5 && f.kind == H2_HEADERS),
+        "the third request isn't answered: {after:?}"
+    );
+    seen.extend(after);
     assert_eq!(
         cluster.join_refusals()[0],
         ("secret", 2),
@@ -313,9 +332,9 @@ async fn clu_001_a_connection_without_a_member_certificate_gets_two_requests() {
 }
 
 /// REQ: CLU-001 (ADR-212) — rapid resets on a connection without a member certificate: of ten
-/// requests opened and reset at once, at most two reach the handler, and the connection is then
-/// sent GOAWAY and closed (the reset bounds themselves are tested on a member's connection,
-/// `clu_001_h2_resets_past_the_bound_close_the_connection`).
+/// requests opened and reset at once, at most two reach the handler, and the connection is closed
+/// at the third, well before its lifetime (the reset bounds themselves are tested on a member's
+/// connection, `clu_001_h2_resets_past_the_bound_close_the_connection`).
 #[tokio::test(flavor = "multi_thread")]
 async fn clu_001_rapid_resets_without_a_member_certificate_reach_the_handler_at_most_twice() {
     let dir = tempfile::tempdir().unwrap();
@@ -334,12 +353,8 @@ async fn clu_001_rapid_resets_without_a_member_certificate_reach_the_handler_at_
         burst.extend(h2_frame(H2_RST_STREAM, 0, id, &8u32.to_be_bytes()));
     }
     s.write_all(&burst).await.unwrap();
-    let (frames, closed) = h2_until_closed_within(&mut s, l.unauthenticated_lifetime * 3).await;
+    let (frames, closed) = h2_until_closed_within(&mut s, l.unauthenticated_lifetime / 2).await;
     assert!(closed, "still open: {frames:?}");
-    assert!(
-        !h2_goaways(&frames).is_empty(),
-        "a GOAWAY first: {frames:?}"
-    );
     let calls = join_handler_calls(&cluster);
     assert!(
         calls <= 2,
@@ -517,5 +532,134 @@ async fn clu_001_joins_and_member_streams_work_under_the_port_limits() {
         primary.port_ended().iter().all(|(_, n)| *n == 0),
         "{:?}",
         primary.port_ended()
+    );
+}
+
+/// The HTTP/2 client preface and an empty SETTINGS frame.
+fn h2_preface() -> Vec<u8> {
+    let mut out = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_vec();
+    out.extend(h2_frame(H2_SETTINGS, 0, 0, &[]));
+    out
+}
+
+/// One connection from `src` without a client certificate: TLS, the HTTP/2 preface, one whole
+/// `GET /` (answered 404), and then it waits, reading until the listener closes it. Whether it got
+/// that far.
+async fn one_request_then_wait(src: IpAddr, to: SocketAddr, cfg: Arc<ClientConfig>) -> bool {
+    let sock = TcpSocket::new_v4().and_then(|s| s.bind(SocketAddr::new(src, 0)).map(|()| s));
+    let Ok(sock) = sock else {
+        return false;
+    };
+    let Ok(s) = sock.connect(to).await else {
+        return false;
+    };
+    let name = ServerName::try_from(CLUSTER_NAME).unwrap();
+    let tls = tokio_rustls::TlsConnector::from(cfg).connect(name, s);
+    let Ok(Ok(mut tls)) = tokio::time::timeout(Duration::from_secs(5), tls).await else {
+        return false;
+    };
+    let mut out = h2_preface();
+    out.extend(h2_frame(
+        H2_HEADERS,
+        H2_WHOLE_REQUEST,
+        1,
+        &[0x82, 0x87, 0x84],
+    ));
+    if tls.write_all(&out).await.is_err() {
+        return false;
+    }
+    tokio::spawn(async move {
+        let mut buf = [0u8; 512];
+        while let Ok(n) = tls.read(&mut buf).await {
+            if n == 0 {
+                break;
+            }
+        }
+    });
+    true
+}
+
+/// A node asking for the CA from 127.0.0.1: TLS without a client certificate and the preface at
+/// once, then its `POST /cluster/v1/ca` `gap` later (on a link with a round trip of `gap`, a
+/// client's small writes after its TLS handshake can wait that long). Whether it was answered.
+async fn ca_request_after(url: &str, cfg: &Arc<ClientConfig>, gap: Duration) -> bool {
+    let Ok(mut tls) = tls_connect(url, Arc::clone(cfg)).await else {
+        return false;
+    };
+    if tls.write_all(&h2_preface()).await.is_err() {
+        return false;
+    }
+    tokio::time::sleep(gap).await;
+    let mut req = h2_frame(
+        H2_HEADERS,
+        H2_END_HEADERS,
+        1,
+        &post_headers("/cluster/v1/ca"),
+    );
+    req.extend(h2_frame(
+        H2_DATA,
+        H2_END_STREAM,
+        1,
+        b"00112233445566778899aabbccddeeff",
+    ));
+    if tls.write_all(&req).await.is_err() {
+        return false;
+    }
+    let answered = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match h2_read(&mut tls).await {
+                Some(f) if f.kind == H2_HEADERS && f.stream == 1 => return true,
+                Some(_) => {}
+                None => return false,
+            }
+        }
+    });
+    answered.await.unwrap_or(false)
+}
+
+/// REQ: CLU-001, CLU-004 — with the production limits, connections from five other addresses
+/// (one every 50 ms, each making one request and then waiting) keep the unauthenticated places
+/// full; a node asking for the CA from its own address is answered every time, whether its
+/// request comes at once or 100 ms or 300 ms after its TLS handshake. A connection that has made a
+/// request ranks no higher than one whose request hasn't come yet, so the places that end are
+/// those of the addresses holding the most, the oldest first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn clu_001_a_request_a_round_trip_after_tls_is_answered_while_the_places_are_full() {
+    let dir = tempfile::tempdir().unwrap();
+    let (cluster, url, _member, _stop) = primary_with(dir.path(), Limits::default()).await;
+    let cfg = joiner(&cluster);
+    let addr: SocketAddr = url.trim_start_matches("https://").parse().unwrap();
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let others = {
+        let (stop, cfg) = (Arc::clone(&stop), Arc::clone(&cfg));
+        tokio::spawn(async move {
+            let mut n = 0u8;
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                let src = IpAddr::from([127, 0, 0, 2 + n % 5]);
+                one_request_then_wait(src, addr, Arc::clone(&cfg)).await;
+                n = n.wrapping_add(1);
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+    };
+    // 64 places, about 20 new connections a second that each live 10 s: full after about 3 s.
+    eventually("the places are full", || {
+        ended(&cluster, "unauthenticated_limit") > 0
+    })
+    .await;
+    let mut missed = Vec::new();
+    for gap_ms in [0u64, 100, 300] {
+        for i in 0..10 {
+            if !ca_request_after(&url, &cfg, Duration::from_millis(gap_ms)).await {
+                missed.push((gap_ms, i));
+            }
+        }
+    }
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    others.await.unwrap();
+    assert!(
+        missed.is_empty(),
+        "CA requests not answered (gap ms, attempt): {missed:?}; ended {:?}",
+        cluster.port_ended()
     );
 }

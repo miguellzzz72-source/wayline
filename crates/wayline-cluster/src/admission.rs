@@ -9,11 +9,17 @@
 //! When a pool has no room, a new connection is not turned away: an older one is closed at once,
 //! chosen by [`choose`]:
 //! 1. **per address first**: when the new connection's address group already holds its share of
-//!    places, one of that group's own places ends;
-//! 2. **then the whole pool**: when the pool is full, a place with the least progress ends (no
-//!    whole TLS `ClientHello` yet, then a TLS handshake under way, then a handshake done but no
-//!    whole request, then a connection that has made a request), of the address group that holds
-//!    the most places, the oldest of that group's.
+//!    places, one of that group's own places ends (the one that has come least far, then the
+//!    oldest);
+//! 2. **then the whole pool**: when the pool is full, a place that has come least far ends, of the
+//!    address group that holds the most places, the oldest of that group's.
+//!
+//! How far a place has come only orders the TLS pool: no whole TLS `ClientHello` yet, then a
+//! handshake under way. Every place in the unauthenticated pool counts as just as far, whether
+//! its connection has made a request or not: there the address group holding the most places
+//! loses one first, its oldest. A newcomer, such as a joining node between the end of its
+//! handshake and its request, is young and usually from an address that holds few places, so it
+//! outlives heavier and older places, also while its answer is being made.
 //!
 //! A connection that was told to close keeps its place until its socket is really closed, so the
 //! pools bound open sockets, not just live connections. Such a place is never chosen again; only
@@ -44,21 +50,19 @@ pub(crate) enum Progress {
     NoHello,
     /// Its TLS handshake is under way.
     InTls,
-    /// Its TLS handshake is done, and no whole request has come in yet.
-    NoRequest,
-    /// A whole request has come in.
-    Served,
+    /// Its TLS handshake is done (every place in the unauthenticated pool): whether it has made a
+    /// request or not, it ranks the same.
+    TlsDone,
 }
 
 impl Progress {
-    const ALL: [Self; 4] = [Self::NoHello, Self::InTls, Self::NoRequest, Self::Served];
+    const ALL: [Self; 3] = [Self::NoHello, Self::InTls, Self::TlsDone];
 
     fn as_u8(self) -> u8 {
         match self {
             Self::NoHello => 0,
             Self::InTls => 1,
-            Self::NoRequest => 2,
-            Self::Served => 3,
+            Self::TlsDone => 2,
         }
     }
 
@@ -66,7 +70,7 @@ impl Progress {
         Self::ALL
             .into_iter()
             .find(|p| p.as_u8() == v)
-            .unwrap_or(Self::Served)
+            .unwrap_or(Self::TlsDone)
     }
 }
 
@@ -116,41 +120,61 @@ pub(crate) enum Decision {
     Full,
 }
 
+/// What a pool holds, as [`choose`] needs it: how many places in all, how many of them are
+/// closing, and how many one address group holds (closing ones included).
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct Held {
+    pub(crate) places: usize,
+    pub(crate) closing: usize,
+    pub(crate) by_group: HashMap<Group, usize>,
+}
+
+impl Held {
+    fn of(&self, group: Group) -> usize {
+        self.by_group.get(&group).copied().unwrap_or(0)
+    }
+}
+
 /// REQ: CLU-001, CLU-004 — what a new connection from `group` gets in a pool of `max` places, at
-/// most `per_group` for one address group, that holds `seats`. The per-address check comes first,
-/// then the whole pool's (module docs); closing places count, and are never chosen.
-pub(crate) fn choose(seats: &[Seat], group: Group, max: usize, per_group: usize) -> Decision {
-    let open = |s: &&Seat| !s.closing;
+/// most `per_group` for one address group, that holds `seats` (counted in `held`). The per-address
+/// check comes first, then the whole pool's (module docs); closing places count, and are never
+/// chosen. No allocation: the pool keeps `held` as its places come and go.
+pub(crate) fn choose<I>(
+    seats: I,
+    held: &Held,
+    group: Group,
+    max: usize,
+    per_group: usize,
+) -> Decision
+where
+    I: IntoIterator<Item = Seat>,
+    I::IntoIter: Clone,
+{
     // As many closing as the pool has places: at most twice the pool's sockets are open.
-    if seats.iter().filter(|s| s.closing).count() >= max {
+    if held.closing >= max {
         return Decision::Full;
     }
-    // 1. Per address: that group's own place with the least progress, the oldest of those.
-    if seats.iter().filter(|s| s.group == group).count() >= per_group {
+    let seats = seats.into_iter().filter(|s| !s.closing);
+    // 1. Per address: that group's own place with the least progress, the oldest of those (in the
+    //    unauthenticated pool every place has come as far, so: the group's oldest).
+    if held.of(group) >= per_group {
         return seats
-            .iter()
-            .filter(open)
             .filter(|s| s.group == group)
             .min_by_key(|s| (s.progress, s.born))
             .map_or(Decision::Full, |s| Decision::End(s.id));
     }
-    if seats.len() < max {
+    if held.places < max {
         return Decision::Room;
     }
-    // 2. The whole pool: the least progress; of those, the group holding the most places; in it,
-    //    the oldest (between groups that hold as many, the one whose such place is oldest).
-    let Some(least) = seats.iter().filter(open).map(|s| s.progress).min() else {
+    // 2. The whole pool: the least progress (in the unauthenticated pool all are as far); of those,
+    //    the group holding the most places; in it, the oldest (between groups that hold as many,
+    //    the one whose such place is oldest).
+    let Some(least) = seats.clone().map(|s| s.progress).min() else {
         return Decision::Full;
     };
-    let mut held: HashMap<Group, usize> = HashMap::new();
-    for s in seats {
-        *held.entry(s.group).or_insert(0) += 1;
-    }
     seats
-        .iter()
-        .filter(open)
         .filter(|s| s.progress == least)
-        .min_by_key(|s| (Reverse(held.get(&s.group).copied().unwrap_or(0)), s.born))
+        .min_by_key(|s| (Reverse(held.of(s.group)), s.born))
         .map_or(Decision::Full, |s| Decision::End(s.id))
 }
 
@@ -218,6 +242,8 @@ struct Pool {
     max: usize,
     per_group: usize,
     places: HashMap<u64, Entry>,
+    /// Kept as places come, go and are told to close (only [`Pool::take`] tells one to).
+    held: Held,
 }
 
 impl Pool {
@@ -226,30 +252,28 @@ impl Pool {
             max,
             per_group,
             places: HashMap::new(),
+            held: Held::default(),
         }
-    }
-
-    fn seats(&self) -> Vec<Seat> {
-        self.places
-            .iter()
-            .map(|(&id, e)| Seat {
-                id,
-                group: e.group,
-                progress: e.signal.progress(),
-                born: e.born,
-                closing: e.signal.is_closing(),
-            })
-            .collect()
     }
 
     /// Takes place `id` for a connection from `group`, closing an older one when needed (the
     /// victim's signal is told at once); `false` when there's no room to make.
     fn take(&mut self, id: u64, group: Group, born: u64, signal: &Arc<Signal>) -> bool {
-        match choose(&self.seats(), group, self.max, self.per_group) {
+        let seats = self.places.iter().map(|(&id, e)| Seat {
+            id,
+            group: e.group,
+            progress: e.signal.progress(),
+            born: e.born,
+            closing: e.signal.is_closing(),
+        });
+        match choose(seats, &self.held, group, self.max, self.per_group) {
             Decision::Full => return false,
             Decision::End(victim) => {
-                if let Some(v) = self.places.get(&victim) {
+                if let Some(v) = self.places.get(&victim)
+                    && !v.signal.is_closing()
+                {
                     v.signal.close();
+                    self.held.closing += 1;
                 }
             }
             Decision::Room => {}
@@ -262,7 +286,38 @@ impl Pool {
                 signal: Arc::clone(signal),
             },
         );
+        self.held.places += 1;
+        *self.held.by_group.entry(group).or_insert(0) += 1;
         true
+    }
+
+    /// Gives place `id` back, if it is still there.
+    fn remove(&mut self, id: u64) {
+        let Some(e) = self.places.remove(&id) else {
+            return;
+        };
+        self.held.places = self.held.places.saturating_sub(1);
+        if e.signal.is_closing() {
+            self.held.closing = self.held.closing.saturating_sub(1);
+        }
+        if let Some(n) = self.held.by_group.get_mut(&e.group) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                self.held.by_group.remove(&e.group);
+            }
+        }
+    }
+
+    /// What the pool holds, counted afresh from its places (tests check `held` against it).
+    #[cfg(test)]
+    fn recount(&self) -> Held {
+        let mut held = Held::default();
+        for e in self.places.values() {
+            held.places += 1;
+            held.closing += usize::from(e.signal.is_closing());
+            *held.by_group.entry(e.group).or_insert(0) += 1;
+        }
+        held
     }
 }
 
@@ -336,6 +391,13 @@ impl Admission {
     #[cfg(test)]
     pub(crate) fn held(&self) -> (usize, usize) {
         let pools = self.pools.lock().unwrap_or_else(PoisonError::into_inner);
+        for pool in [&pools.tls, &pools.unauthenticated] {
+            assert_eq!(
+                pool.held,
+                pool.recount(),
+                "the counts kept match the places"
+            );
+        }
         (pools.tls.places.len(), pools.unauthenticated.places.len())
     }
 }
@@ -359,12 +421,12 @@ impl Place {
     }
 
     /// REQ: CLU-001 — after a TLS handshake without a member certificate: takes a place in the
-    /// unauthenticated pool (progress: no whole request yet) and gives this TLS place back, in
-    /// one step under the lock. `Err(self)`, still holding its TLS place, when this connection was
-    /// told to close meanwhile, or when the unauthenticated places that could make room are all
-    /// closing: the connection is then closed, and its place dropped after its socket.
+    /// unauthenticated pool (progress: TLS done, for the rest of its life) and gives this TLS
+    /// place back, in one step under the lock. `Err(self)`, still holding its TLS place, when this
+    /// connection was told to close meanwhile, or when the unauthenticated places that could make
+    /// room are all closing: the connection is then closed, and its place dropped after its socket.
     pub(crate) fn promote(self) -> Result<Self, Self> {
-        let signal = Signal::new(Progress::NoRequest);
+        let signal = Signal::new(Progress::TlsDone);
         let mut pools = self
             .admission
             .pools
@@ -382,7 +444,7 @@ impl Place {
             drop(pools);
             return Err(self);
         }
-        pools.tls.places.remove(&self.id);
+        pools.tls.remove(self.id);
         drop(pools);
         // `self` is dropped on return: its TLS place is already gone, and ids are never reused.
         Ok(Self {
@@ -403,7 +465,7 @@ impl Drop for Place {
             .pools
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        pools.pool(self.which).places.remove(&self.id);
+        pools.pool(self.which).remove(self.id);
     }
 }
 
