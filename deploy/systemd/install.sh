@@ -80,7 +80,8 @@ die() { printf 'error: %s\n' "$*" >&2; exit 1; }
 # zh-Hans today: the others are placeholders) still prints English. Catalogs print without a
 # trailing newline: msg() adds one, msgf() does not (a prompt continues on the same line).
 # Add a language: write msg_<tag>() beside msg_zh_hans() and name it in msg(). The tag is the
-# web UI's (ADR-189): zh-Hans, not zh_CN.
+# web UI's (ADR-189): zh-Hans, not zh_CN. A key a catalog lacks prints English and is reported by
+# deploy/systemd/guided-e2e.sh, never failed; a key English lacks fails there (ADR-214).
 ui_lang_key() { printf '%s' "$1" | tr '[:upper:]' '[:lower:]'; }
 ui_lang_tag() { # tag → en, zh-Hans, or the tag itself (a placeholder, English for now)
   _ui_tag="$(ui_lang_key "$1")"

@@ -134,17 +134,53 @@ grep -q 'Nothing was installed' "$E/no.out" || fail "no 'Nothing was installed'"
 # REQ: OPS-004 — the installer's language: --lang zh-Hans gives the Simplified Chinese catalog
 # (prompts, summary, and the config's own comments); a zh_CN locale does too when neither --lang
 # nor WAYLINE_LANG says otherwise; a tag with no catalog yet is a placeholder and prints English.
-# The two catalogs must hold the same keys, or a missing translation would silently show English.
-i18n_keys() { # en | zh_hans
-  sed -n '/^# BEGIN i18n/,/^# END i18n/p' deploy/systemd/install.sh \
-    | sed -n "/^msg_$1() {/,/^}/p" \
-    | sed -n 's/^    \([a-z0-9_]*\)).*/\1/p' | sort
+i18n_keys() { # file en|zh_hans
+  sed -n '/^# BEGIN i18n/,/^# END i18n/p' "$1" \
+    | sed -n "/^msg_$2() {/,/^}/p" \
+    | sed -n 's/^    \([a-z0-9_]*\)).*/\1/p' | LC_ALL=C sort
 }
-i18n_keys en > "$E/i18n.en"
-i18n_keys zh_hans > "$E/i18n.zh"
-[ -s "$E/i18n.en" ] || fail "the i18n catalog keys couldn't be read (the block or its cases moved)"
-diff -u "$E/i18n.en" "$E/i18n.zh" > "$E/i18n.keys" 2>&1 \
-  || { cat "$E/i18n.keys"; fail "the English and zh-Hans catalogs have different keys"; }
+# English is the source text: a Chinese message missing for an English key is reported, never failed
+# (the installer shows English for it, one key at a time), so an English message can be added or
+# changed without a reader of Chinese. A Chinese key that English doesn't have fails: it is never
+# shown (a misspelled or left-over key). The web UI's rule for its language packs (ADR-189).
+i18n_check() { # file
+  local missing extra
+  i18n_keys "$1" en > "$E/i18n.en"
+  i18n_keys "$1" zh_hans > "$E/i18n.zh"
+  [ -s "$E/i18n.en" ] || { echo "the i18n catalog keys couldn't be read (the block or its cases moved)"; return 1; }
+  missing=$(LC_ALL=C comm -23 "$E/i18n.en" "$E/i18n.zh" | tr '\n' ' ')
+  extra=$(LC_ALL=C comm -13 "$E/i18n.en" "$E/i18n.zh" | tr '\n' ' ')
+  if [ -n "$missing" ]; then
+    echo "note: zh-Hans has no translation yet for (shown in English): $missing"
+    [ -z "${GITHUB_ACTIONS:-}" ] || echo "::notice title=install.sh zh-Hans::no translation yet for (shown in English): $missing"
+  fi
+  if [ -n "$extra" ]; then
+    echo "zh-Hans has keys that English doesn't have (never shown): $extra"
+    return 1
+  fi
+}
+i18n_check deploy/systemd/install.sh > "$E/i18n.out" 2>&1 || { cat "$E/i18n.out"; fail "the installer's catalogs: a zh-Hans key that English doesn't have"; }
+cat "$E/i18n.out"
+# REQ: OPS-004 — on copies of install.sh: without one Chinese message the check passes and names it,
+# and the installer shows that message in English and the others in Chinese; a Chinese key that
+# English doesn't have fails the check.
+sed -e '/^msg_zh_hans() {/,/^}/{' -e '/^    welcome)/d' -e '}' deploy/systemd/install.sh > "$E/zh-missing.sh"
+[ "$(i18n_keys "$E/zh-missing.sh" zh_hans | wc -l)" -lt "$(i18n_keys deploy/systemd/install.sh zh_hans | wc -l)" ] \
+  || fail "ops_004_missing_translation_is_reported_not_failed: the test's copy still has the Chinese welcome"
+i18n_check "$E/zh-missing.sh" > "$E/zh-missing.out" 2>&1 \
+  || { cat "$E/zh-missing.out"; fail "ops_004_missing_translation_is_reported_not_failed: a missing Chinese message failed the check"; }
+grep -qw 'welcome' "$E/zh-missing.out" || { cat "$E/zh-missing.out"; fail "ops_004_missing_translation_is_reported_not_failed: the missing message isn't reported"; }
+printf '2\n\n\n\n\n\n\n\n\nn\n' | sh "$E/zh-missing.sh" --lang zh-Hans --interactive --config-only "$E/zh-missing.toml" > "$E/zh-missing.run" 2>&1 \
+  || { cat "$E/zh-missing.run"; fail "ops_004_missing_translation_is_reported_not_failed: the copy exited non-zero"; }
+{ grep -qF 'Welcome to Wayline.' "$E/zh-missing.run" && grep -qF '逐项引导我选择' "$E/zh-missing.run"; } \
+  || { cat "$E/zh-missing.run"; fail "ops_004_missing_translation_is_reported_not_failed: not English for the missing message and Chinese for the others"; }
+sed -e '/^msg_zh_hans() {/,/^}/s/^    welcome)/    welcome_extra) printf x ;;\n    welcome)/' deploy/systemd/install.sh > "$E/zh-extra.sh"
+grep -q '^    welcome_extra)' "$E/zh-extra.sh" || fail "ops_004_missing_translation_is_reported_not_failed: the test's copy has no extra key"
+if i18n_check "$E/zh-extra.sh" > "$E/zh-extra.out" 2>&1; then
+  cat "$E/zh-extra.out"; fail "ops_004_missing_translation_is_reported_not_failed: a Chinese key that English doesn't have passed the check"
+fi
+grep -qw 'welcome_extra' "$E/zh-extra.out" || { cat "$E/zh-extra.out"; fail "ops_004_missing_translation_is_reported_not_failed: the extra key isn't named"; }
+echo "ok ops_004_missing_translation_is_reported_not_failed"
 printf '2\n\n\n\n\n\n\n\n\n\ny\n' | sh deploy/systemd/install.sh --lang zh-Hans --interactive --config-only "$E/zh.toml" > "$E/zh.out" 2>&1 \
   || { cat "$E/zh.out"; fail "zh-Hans: install.sh exited non-zero"; }
 [ -f "$E/zh.toml" ] || { cat "$E/zh.out"; fail "zh-Hans: no config written"; }
