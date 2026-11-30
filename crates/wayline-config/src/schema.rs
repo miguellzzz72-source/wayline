@@ -1358,7 +1358,7 @@ const fn is_default_offline_days(d: &u32) -> bool {
 pub enum RouterKind {
     Unifi,
     Opnsense,
-    // REQ: T8.2 (ADR-185) — MikroTik RouterOS v7: the DHCP server's leases over the REST API. (A
+    // REQ: T8.2 (ADR-224) — MikroTik RouterOS v7: the DHCP server's leases over the REST API. (A
     // plain comment, not a doc comment, so the published schema keeps `RouterKind` one flat enum.)
     Mikrotik,
     Fritzbox,

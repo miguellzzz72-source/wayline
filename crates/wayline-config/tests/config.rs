@@ -1238,7 +1238,7 @@ fn t8_2_routers_are_validated() {
     );
 }
 
-/// REQ: T8.2 (ADR-185) — a MikroTik router needs a username and a password file; over plain
+/// REQ: T8.2 (ADR-224) — a MikroTik router needs a username and a password file; over plain
 /// http it loads, with the warning every plain-http router gets (FLT-006, ADR-207).
 #[test]
 fn t8_2_mikrotik_router_is_validated() {
