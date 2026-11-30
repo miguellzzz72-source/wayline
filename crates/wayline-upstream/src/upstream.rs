@@ -711,6 +711,7 @@ impl Upstream {
                     cfg,
                     &server_name(&tls_name)?,
                     opts.idle_timeout,
+                    Arc::clone(&conns),
                 )?))
             }
         };

@@ -135,6 +135,12 @@ impl ConnStats {
         let i = Close::ALL.iter().position(|c| *c == why).unwrap_or(0);
         self.closed[i].fetch_add(1, Ordering::Relaxed);
     }
+
+    /// REQ: UPS-002 (ADR-213) — a DoQ query sent again on a new connection because the one it
+    /// reused was gone.
+    pub(crate) fn retry(&self) {
+        self.retried.fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 /// Counts and times every connection `c` opens.
