@@ -23,9 +23,9 @@
 #                            unless --disable-resolved-stub answers it.)
 #   --interactive            ask even without a terminal, reading answers from stdin
 #   --lang TAG               the language of the questions and messages: en (the default) or
-#                            zh-Hans (Simplified Chinese, case-insensitive). Without it, a zh_CN
-#                            or zh_SG locale selects zh-Hans, and any other locale selects
-#                            English. Other tags are placeholders for now and print English.
+#                            zh-Hans (Simplified Chinese, case-insensitive). The locale (LANG,
+#                            LC_ALL) doesn't choose it: without --lang or WAYLINE_LANG, English.
+#                            Other tags are placeholders for now and print English.
 #   --config-only FILE       ask, write the config to FILE, and stop (no root needed)
 #   --disable-resolved-stub  turn off systemd-resolved's stub listener on 127.0.0.53:53
 #                            (needed when it holds port 53; asked interactively otherwise).
@@ -98,8 +98,14 @@ ui_lang_locale() { # the process locale's language: one this installer has, else
     *) printf '%s\n' en ;;
   esac
 }
+# REQ: OPS-004 (ADR-214) — the language is chosen with --lang or WAYLINE_LANG; the locale picks only
+# a language listed here, and one is listed once the web UI offers it (ui/src/locales/manifest.json).
+LOCALE_LANGS=
 if [ -n "${WAYLINE_LANG:-}" ]; then UI_LANG="$(ui_lang_tag "$WAYLINE_LANG")"
-else UI_LANG="$(ui_lang_locale)"; fi
+else
+  UI_LANG="$(ui_lang_locale)"
+  case " $LOCALE_LANGS " in *" $UI_LANG "*) ;; *) UI_LANG=en ;; esac
+fi
 
 # BEGIN i18n — deploy/systemd/portwait-test.sh and update-units-test.sh cut this block out and
 # set UI_LANG=en before sourcing it, so keep it free of the script's other functions and variables.
@@ -512,9 +518,9 @@ wayline 系统用户，安装加固的 systemd 单元和初始配置（已有配
                            systemd-resolved stub 监听器的问题仍会询问，除非用
                            --disable-resolved-stub 回答。）
   --interactive            即使没有终端也提问，从标准输入读取回答
-  --lang TAG               问题和消息的语言：en（默认）或 zh-Hans（简体中文，不区分大小写）。不指定时，
-                           zh_CN 或 zh_SG locale 会选择 zh-Hans，其他 locale 选择英文。
-                           其他标签目前只是占位，会显示英文。
+  --lang TAG               问题和消息的语言：en（默认）或 zh-Hans（简体中文，不区分大小写）。
+                           系统 locale（LANG、LC_ALL）不会选择语言：未指定 --lang 或
+                           WAYLINE_LANG 时显示英文。其他标签目前只是占位，会显示英文。
   --config-only FILE       提问，把配置写入 FILE 后停止（不需要 root）
   --disable-resolved-stub  关闭 systemd-resolved 在 127.0.0.53:53 上的 stub 监听器
                            （它占用 53 端口时需要；否则会交互询问）。安装随后最多等待
