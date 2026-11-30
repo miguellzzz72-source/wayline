@@ -1079,11 +1079,13 @@ fn same_device(a: &RouterConfig, b: &RouterConfig) -> bool {
         && a.client_subnets == b.client_subnets
 }
 
-/// REQ: T8.2, CLU-009 (ADR-207) — whether this node reads a router of `kind`: a Helm resolver pod
-/// doesn't read a FRITZ!Box (one box isn't polled by every resolver pod; the names it gives come
-/// from a full member over `devices.names`). Every node reads the other kinds, as before.
+/// REQ: T8.2, CLU-009 (ADR-207, ADR-224) — whether this node reads a router of `kind`: a Helm
+/// resolver pod doesn't read a FRITZ!Box (one box isn't polled by every resolver pod) or a MikroTik
+/// router (each read is a RouterOS login, and the password would have to be in every pod); the
+/// names they give come from a full member over `devices.names`. Every node reads UniFi and
+/// OPNsense, as before.
 pub(crate) fn read_here(resolver_pod: bool, kind: RouterKind) -> bool {
-    !(resolver_pod && kind == RouterKind::Fritzbox)
+    !(resolver_pod && matches!(kind, RouterKind::Fritzbox | RouterKind::Mikrotik))
 }
 
 /// REQ: T8.2, FLT-006 (ADR-208) — a router whose `username` or `password_file` changed since the
@@ -2460,14 +2462,19 @@ mod tests {
     fn clu_009_resolver_pod_does_not_read_a_fritzbox() {
         assert!(!read_here(true, RouterKind::Fritzbox));
         assert!(read_here(false, RouterKind::Fritzbox));
-        for kind in [
-            RouterKind::Unifi,
-            RouterKind::Opnsense,
-            RouterKind::Mikrotik,
-        ] {
+        for kind in [RouterKind::Unifi, RouterKind::Opnsense] {
             assert!(read_here(true, kind), "{kind:?} on a resolver pod");
             assert!(read_here(false, kind), "{kind:?} on a full member");
         }
+    }
+
+    /// REQ: T8.2, CLU-009 (ADR-224) — a Helm resolver pod doesn't read a MikroTik router, as it
+    /// doesn't read a FRITZ!Box: each read is a RouterOS login, and its password would have to be in
+    /// every pod. A full member reads it, and the pods get its names over `devices.names`.
+    #[test]
+    fn clu_009_resolver_pod_does_not_read_a_mikrotik() {
+        assert!(!read_here(true, RouterKind::Mikrotik));
+        assert!(read_here(false, RouterKind::Mikrotik));
     }
 
     /// REQ: FLT-006 (ADR-183, ADR-207) — a router read over plain `http://`, of any kind, counts as
