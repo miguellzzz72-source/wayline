@@ -14,9 +14,9 @@
   // metric and node (the window's value and a sparkline on one scale per metric), the odd cell
   // outlined with its finding, a grey note where a node only looks worse on a smaller base, and
   // the same numbers as a table with their intervals. Phones show one metric at a time.
-  import type { S } from '../api';
+  import { api, type S } from '../api';
   import { ms, num, weekdayTime } from '../format';
-  import { navigate } from '../router.svelte';
+  import { href, navigate } from '../router.svelte';
   import ErrorNote from './ErrorNote.svelte';
   import HelpButton from './HelpButton.svelte';
   import { tr } from '../i18n';
@@ -61,6 +61,59 @@
     return i ? t('{value} ({low}–{high})', { value: percent(n[k] as number), low: i[0] == null ? '–' : digits(i[0]), high: percent(i[1]) }) : value(n, k);
   }
   const finding = (n: Node, k: Key) => data?.findings.find((f) => f.nodeId === n.nodeId && f.metric === k);
+
+  // REQ: OBS-028 (ADR-219, GitHub issue #131) — a finding opens the query log for its node, its
+  // window (from when it started, else the window's start, to the window's end) and the answers
+  // behind it. The upstream-failure share counts exchanges with upstreams and the log counts
+  // answers, so that link is approximate. A latency finding asks for the answers slower than the
+  // lower of the two values.
+  type Finding = S['NodeFinding'];
+  const span = (f: Finding) => ({ from: f.oddSince ?? data?.from, to: data?.to });
+  function outcome(f: Finding): Record<string, string> {
+    switch (f.metric) {
+      case 'servfailPct':
+        return { rcode: 'SERVFAIL' };
+      case 'slowPct':
+        return { minLatencyMs: String(data?.slowMs ?? 250) };
+      case 'fromCachePct':
+        return { status: 'forwarded' };
+      case 'upstreamFailPct':
+        return { status: 'servfail,stale' };
+      default:
+        return { minLatencyMs: String(Math.max(1, Math.round(Math.min(f.observed, f.others) / 1000))) };
+    }
+  }
+  const logLink = (f: Finding, extra: Record<string, string> = {}) =>
+    href('/queries', { scope: `node:${f.nodeId}`, ...outcome(f), ...extra, ...span(f) });
+
+  // Who is behind it: the error budget's clients and names for that node and window (OBS-027), for
+  // the two shares an objective counts. Read when asked, never on the tab's poll; the comparison
+  // itself carries no client or name.
+  const OBJECTIVE: Record<string, string> = { servfailPct: 'availability', slowPct: 'latency' };
+  type Who = { data: S['SloAttribution'] | null; error: unknown };
+  let who = $state<Record<string, Who>>({});
+  const whoKey = (f: Finding) => `${f.nodeId} ${f.metric}`;
+  // Another window: what was read for the last one is put away.
+  $effect(() => {
+    void win;
+    who = {};
+  });
+  async function toggleWho(f: Finding) {
+    const k = whoKey(f);
+    if (who[k]) {
+      const next = { ...who };
+      delete next[k];
+      who = next;
+      return;
+    }
+    who = { ...who, [k]: { data: null, error: null } };
+    try {
+      const a = await api.sloAttribution({ objective: OBJECTIVE[f.metric], scope: `node:${f.nodeId}`, ...span(f), limit: 5 });
+      if (who[k]) who = { ...who, [k]: { data: a, error: null } };
+    } catch (e) {
+      if (who[k]) who = { ...who, [k]: { data: null, error: e } };
+    }
+  }
 
   // A sparkline on one scale for every node, so the cells compare honestly.
   const W = 120;
@@ -198,6 +251,55 @@
                 <div class="finding small" class:note={f.level === 'note'} data-testid="compare-finding">
                   {f.detail.replace(/, since .*$/, '')}{#if f.oddSince}{t(', since {when}', { when: weekdayTime(f.oddSince) })}{/if}
                 </div>
+                <div class="acts small">
+                  {#if f.metric === 'upstreamFailPct'}
+                    <a href={logLink(f)} data-testid="compare-log-link" title={t('The share counts exchanges with upstreams; the query log counts answers.')}>{t('Query log (approximate)')}</a>
+                  {:else}
+                    <a href={logLink(f)} data-testid="compare-log-link">{t('Query log')}</a>
+                  {/if}
+                  {#if OBJECTIVE[f.metric]}
+                    <button type="button" class="link" data-testid="compare-who" aria-expanded={!!who[whoKey(f)]} onclick={() => toggleWho(f)}>{t('Who is behind it?')}</button>
+                  {/if}
+                </div>
+                {#if who[whoKey(f)]}
+                  {@const w = who[whoKey(f)]}
+                  <div class="who small" data-testid="compare-who-panel">
+                    <ErrorNote error={w.error} />
+                    {#if w.data}
+                      {@const hide = w.data.coverage.hidden ?? []}
+                      {#if hide.includes('timeline_only')}
+                        <p class="muted">{t('The privacy level keeps no clients or names.')}</p>
+                      {:else}
+                        {#each [{ kind: 'client', title: t('Clients'), rows: w.data.byClient, hidden: hide.includes('clients_hidden') }, { kind: 'name', title: t('Names'), rows: w.data.byName, hidden: hide.includes('names_hidden') }] as list (list.kind)}
+                          <div class="who-list">
+                            <strong>{list.title}</strong>
+                            {#if list.hidden}
+                              <span class="muted">{t('Hidden by the privacy level.')}</span>
+                            {:else if list.rows.length === 0}
+                              <span class="muted">{t('None recorded.')}</span>
+                            {:else}
+                              <ul>
+                                {#each list.rows as r (r.key)}
+                                  <li>
+                                    <a href={logLink(f, list.kind === 'client' ? { client: r.key } : { name: r.key, match: 'exact' })} translate="no">{r.name ?? r.key}</a>
+                                    {#if r.name}<span class="muted" translate="no">{r.key}</span>{/if}
+                                    <span class="muted">{t('{n} %', { n: digits(r.sharePct) })}</span>
+                                  </li>
+                                {/each}
+                              </ul>
+                            {/if}
+                          </div>
+                        {/each}
+                        <p class="muted">{t('Approximate lists of the bad answers on this node in this window.')}</p>
+                      {/if}
+                      {#if w.data.missingNodes?.length}
+                        <p class="muted">{t('Not answering: {nodes}.', { nodes: w.data.missingNodes.join(', ') })}</p>
+                      {/if}
+                    {:else if !w.error}
+                      <span class="muted">{t('Loading…')}</span>
+                    {/if}
+                  </div>
+                {/if}
               {/if}
             </div>
           {/each}
@@ -276,6 +378,28 @@
   }
   .finding.note {
     color: var(--muted);
+  }
+  .acts {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 2px 10px;
+    margin-top: 2px;
+  }
+  .who {
+    margin-top: 6px;
+    padding-top: 6px;
+    border-top: 1px solid var(--border);
+    overflow-wrap: anywhere;
+  }
+  .who ul {
+    margin: 2px 0 6px;
+    padding-inline-start: 16px;
+  }
+  .who p {
+    margin: 4px 0 0;
+  }
+  .who-list span.muted {
+    margin-inline-start: 4px;
   }
   .scroll {
     overflow-x: auto;

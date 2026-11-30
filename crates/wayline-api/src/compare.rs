@@ -127,6 +127,9 @@ pub struct NodeCompare {
     pub to: String,
     /// `minute` or `hour`.
     pub step: String,
+    /// REQ: OBS-028 (ADR-219) — the latency objective's threshold (`[slo] latency_ms`): an answer
+    /// slower than this is slow. The slow share's link to the query log asks for these.
+    pub slow_ms: u32,
     /// This node first, then the others in the cluster view's order. Witnesses don't answer
     /// DNS and aren't listed.
     pub nodes: Vec<NodeNumbers>,
@@ -817,6 +820,7 @@ pub(crate) async fn cluster_compare(
         from: crate::time::format_us(from.saturating_mul(1_000_000)),
         to: crate::time::format_us(to.saturating_mul(1_000_000)),
         step: if step == Step::Hour { "hour" } else { "minute" }.into(),
+        slow_ms: b.slo_settings().latency_ms,
         nodes,
         findings,
         partial,

@@ -3117,7 +3117,7 @@ test('obs_032 flow', async () => {
   await page.unroute('**/api/v1/stats/flow*');
 });
 
-// REQ: OBS-028 (ADR-128) — Cluster → Compare: the tab says a node is odd, the odd cell is
+// REQ: OBS-028 (ADR-128, ADR-219) — Cluster → Compare: the tab says a node is odd, the odd cell is
 // outlined with its finding, a smaller base is a grey note, the table shows the intervals, a
 // phone shows one metric at a time, and one node has nothing to compare.
 test('obs_028 node compare', async () => {
@@ -3163,9 +3163,9 @@ test('obs_028 node compare', async () => {
     return route.fulfill({ json: compare(single) });
   });
   await page.goto('/#/cluster');
-  // The tab says so from any tab.
+  // The tab says so from any tab (in plain colours: ADR-219).
   await expect(page.getByTestId('tab-compare')).toContainText('1 odd');
-  await expect(page.getByTestId('tab-compare').locator('.count.alert')).toBeVisible();
+  await expect(page.getByTestId('tab-compare').locator('.count.alert')).toHaveCount(0);
   await page.getByTestId('tab-compare').click();
   const grid = page.getByTestId('compare-grid');
   await expect(grid).toBeVisible();
@@ -3205,6 +3205,183 @@ test('obs_028 node compare', async () => {
   await page.unroute('**/api/v1/cluster/rollout');
   await page.unroute('**/api/v1/cluster/versions');
   await page.unroute('**/api/v1/cluster/compare*');
+});
+
+// The cluster and comparison the #131 tests read: three nodes (a is this node), the window of the
+// last day, and a finding on each of the six metrics.
+const cmp131 = (() => {
+  const member = (nodeId: string, site: string, o: Record<string, unknown> = {}) => ({
+    nodeId, site, ephemeral: false, witness: false, protocol: 4, role: 'replica', thisNode: false, eligible: true, version: '0.5.0',
+    up: true, connected: true, link: 'inbound', lastSeenSecondsAgo: 1, rttMs: 3, configSeq: 9, configLag: 0, ready: true,
+    qps: 10, servfailPercent: 0, upstreamP90Ms: 12, uptimeSeconds: 3600, ...o,
+  });
+  const view = {
+    enabled: true, clusterId: 'c1', name: 'home', thisNode: 'id-a', newestConfigSeq: 9, healthy: true, checks: [],
+    events: [], conflicts: [], authority: 'primary',
+    nodes: [member('id-a', 'a', { role: 'primary', thisNode: true, link: 'self', rttMs: null }), member('id-b', 'b'), member('id-c', 'c', { pod: 'c-pod' })],
+  };
+  const series = { start: [0, 360], servfailPct: [0.1, 0.1], slowPct: [0, 0], fromCachePct: [60, 60], upstreamFailPct: [1, 1], qps: [20, 20], p99Us: [4000, 4000] };
+  const numbers = (id: string, label: string) => ({
+    nodeId: id, label, thisNode: id === 'id-a', answered: 2_880_000, servfail: 0, slow: 0, fromCache: 0, upstreamQueries: 1000,
+    upstreamFailures: 10, qps: 33.3, servfailPct: 0.1, slowPct: 0, fromCachePct: 61, upstreamFailPct: 1, intervals: {}, p50Us: 900, p99Us: 4100, series,
+  });
+  const from = '2026-11-29T10:00:00.000Z';
+  const to = '2026-11-30T10:00:00.000Z';
+  const since = '2026-11-30T03:00:00.000Z';
+  const f = (metric: string, nodeId: string, label: string, level: string, observed: number, others: number, o: Record<string, unknown> = {}) => ({
+    metric, nodeId, label, level, observed, others, spread: 0.07, detail: `${label} ${metric} is ${observed}`, ...o,
+  });
+  const compare = {
+    from, to, step: 'minute', partial: false, slowMs: 200,
+    nodes: [numbers('id-a', 'a'), numbers('id-b', 'b'), numbers('id-c', 'c-pod')],
+    findings: [
+      f('servfailPct', 'id-c', 'c-pod', 'odd', 0.75, 0.05, { oddSince: since, detail: `c-pod SERVFAIL share is 0.75 %, higher than the others' 0.050 %, since ${since}` }),
+      f('slowPct', 'id-b', 'b', 'odd', 2, 0.5),
+      f('fromCachePct', 'id-b', 'b', 'odd', 40, 61),
+      f('upstreamFailPct', 'id-a', 'a', 'odd', 3, 1),
+      f('p99Us', 'id-c', 'c-pod', 'odd', 90_000, 4_100),
+      f('p50Us', 'id-a', 'a', 'odd', 2_600, 900),
+    ],
+  };
+  return { view, compare, from, to, since };
+})();
+
+async function routeCluster131(attribution: URLSearchParams[]) {
+  await page.route('**/api/v1/cluster', (route) => route.fulfill({ json: cmp131.view }));
+  await page.route('**/api/v1/cluster/rollout', (route) => route.fulfill({ json: { fromPrimary: true, canaries: [], bakeSecs: 300, stable: '0.5.0', stage: 'none', nodes: [] } }));
+  await page.route('**/api/v1/cluster/versions', (route) => route.fulfill({ json: { items: [], history: 20 } }));
+  await page.route('**/api/v1/cluster/compare*', (route) => route.fulfill({ json: cmp131.compare }));
+  await page.route('**/api/v1/stats/slo/attribution*', (route) => {
+    attribution.push(new URL(route.request().url()).searchParams);
+    return route.fulfill({
+      json: {
+        objective: 'availability', from: cmp131.since, to: cmp131.to, budget: { targetPct: 99.9, answered: 1000, allowedBad: 1, bad: 30, remainingPct: -2900 },
+        timeline: [], byClient: [{ key: '192.168.2.50', name: 'test laptop', bad: 28, sharePct: 93.3, exact: false, errorMax: 1 }],
+        byName: [{ key: 'webex.example.com', bad: 20, sharePct: 66.7, exact: false, errorMax: 1 }], byStatus: [], byUpstream: [], byRcode: [], byNode: [],
+        coverage: { topListsFromHours: 7, approximate: true },
+      },
+    });
+  });
+}
+
+async function unrouteCluster131() {
+  for (const u of ['**/api/v1/cluster', '**/api/v1/cluster/rollout', '**/api/v1/cluster/versions', '**/api/v1/cluster/compare*', '**/api/v1/stats/slo/attribution*']) await page.unroute(u);
+}
+
+// REQ: OBS-028 (ADR-219, GitHub issue #131) — the Compare tab still says how many nodes are odd, from
+// any tab, but not in warning colours: it is a lens, not a condition.
+test('obs_028 compare tab count is not an alert', async () => {
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await routeCluster131([]);
+  await page.goto('/#/cluster');
+  // A fresh page: the Cluster page reads the comparison when it opens, then once a minute.
+  await page.reload();
+  await expect(page.getByTestId('tab-compare')).toContainText('3 odd');
+  await expect(page.getByTestId('tab-compare').locator('.count')).toBeVisible();
+  await expect(page.getByTestId('tab-compare').locator('.count.alert')).toHaveCount(0);
+  await unrouteCluster131();
+});
+
+// REQ: OBS-028 (ADR-219, GitHub issue #131) — each finding opens the query log for its node, its
+// window (from when it started, else the window's start, to the window's end) and the answers
+// behind it; who is behind it is read only when asked, never on the tab's poll.
+test('obs_028 a finding opens the query log for its node, window and outcome', async () => {
+  await page.setViewportSize({ width: 1280, height: 800 });
+  const attribution: URLSearchParams[] = [];
+  await routeCluster131(attribution);
+  const asked: URLSearchParams[] = [];
+  await page.route('**/api/v1/queries?**', (route) => {
+    asked.push(new URL(route.request().url()).searchParams);
+    return route.fulfill({ json: { items: [], scanned: { segments: 0, blocksRead: 0, blocksTotal: 0, rowsScanned: 0 } } });
+  });
+  try {
+    await page.goto('/#/cluster?tab=compare');
+    await page.reload();
+    const grid = page.getByTestId('compare-grid');
+    await expect(grid).toBeVisible();
+    const link = (node: string, metric: string) =>
+      grid.locator(`[data-testid="compare-cell"][data-node="${node}"][data-metric="${metric}"]`).getByTestId('compare-log-link');
+    const params = async (node: string, metric: string) => new URLSearchParams(((await link(node, metric).getAttribute('href')) ?? '').split('?')[1] ?? '');
+    const { from, to, since } = cmp131;
+    const want: [string, string, Record<string, string>][] = [
+      ['c-pod', 'servfailPct', { scope: 'node:id-c', rcode: 'SERVFAIL', from: since, to }],
+      ['b', 'slowPct', { scope: 'node:id-b', minLatencyMs: '200', from, to }],
+      ['b', 'fromCachePct', { scope: 'node:id-b', status: 'forwarded', from, to }],
+      ['a', 'upstreamFailPct', { scope: 'node:id-a', status: 'servfail,stale', from, to }],
+      ['c-pod', 'p99Us', { scope: 'node:id-c', minLatencyMs: '4', from, to }],
+      ['a', 'p50Us', { scope: 'node:id-a', minLatencyMs: '1', from, to }],
+    ];
+    for (const [node, metric, w] of want) {
+      expect(Object.fromEntries(await params(node, metric)), `${node} ${metric}`).toEqual(w);
+    }
+    await expect(link('a', 'upstreamFailPct')).toContainText('approximate');
+    await expect(link('c-pod', 'servfailPct')).not.toContainText('approximate');
+    // Who is behind it: nothing read until asked.
+    expect(attribution).toHaveLength(0);
+    const cell = grid.locator('[data-testid="compare-cell"][data-node="c-pod"][data-metric="servfailPct"]');
+    await cell.getByTestId('compare-who').click();
+    await expect(cell.getByTestId('compare-who-panel')).toContainText('test laptop');
+    await expect(cell.getByTestId('compare-who-panel')).toContainText('webex.example.com');
+    expect(attribution).toHaveLength(1);
+    expect(Object.fromEntries(attribution[0])).toMatchObject({ objective: 'availability', scope: 'node:id-c', from: since, to });
+    // No such list for the cache share (the attribution counts SERVFAIL and slow answers).
+    await expect(grid.locator('[data-testid="compare-cell"][data-node="b"][data-metric="fromCachePct"]').getByTestId('compare-who')).toHaveCount(0);
+    // The link opens the query log with all of it.
+    await link('c-pod', 'servfailPct').click();
+    await expect(page).toHaveURL(/#\/queries\?/);
+    await expect.poll(() => asked.at(-1)?.get('scope')).toBe('node:id-c');
+    expect(Object.fromEntries(asked.at(-1)!)).toMatchObject({ scope: 'node:id-c', rcode: 'SERVFAIL', from: since, to });
+  } finally {
+    await page.unroute('**/api/v1/queries?**');
+    await unrouteCluster131();
+  }
+});
+
+// REQ: OBS-028 (ADR-219, GitHub issue #131) — the query log keeps a node scope and an end from a
+// link: a node of this cluster only, shown as text that can be removed; a search keeps both.
+test('obs_028 the query log keeps a node scope from a link and shows it', async () => {
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await routeCluster131([]);
+  const asked: URLSearchParams[] = [];
+  await page.route('**/api/v1/queries?**', (route) => {
+    asked.push(new URL(route.request().url()).searchParams);
+    return route.fulfill({ json: { items: [], scanned: { segments: 0, blocksRead: 0, blocksTotal: 0, rowsScanned: 0 } } });
+  });
+  try {
+    const { since, to } = cmp131;
+    await page.goto(`/#/queries?scope=node%3Aid-c&rcode=SERVFAIL&from=${encodeURIComponent(since)}&to=${encodeURIComponent(to)}`);
+    // A fresh page: it reads the cluster's nodes once, when a link first brings a scope.
+    await page.reload();
+    await expect(page.getByTestId('scope-filter')).toContainText('c-pod');
+    await expect.poll(() => asked.at(-1)?.get('scope')).toBe('node:id-c');
+    expect(asked.every((q) => q.get('scope') === 'node:id-c'), 'no read without the scope first').toBe(true);
+    expect(Object.fromEntries(asked.at(-1)!)).toMatchObject({ rcode: 'SERVFAIL', from: since, to });
+    await expect(page.getByTestId('to-filter')).toBeVisible();
+    // A search keeps them.
+    await page.getByLabel('Name', { exact: true }).fill('webex');
+    await page.getByRole('button', { name: 'Search', exact: true }).click();
+    await expect.poll(() => asked.at(-1)?.get('name')).toBe('webex');
+    expect(Object.fromEntries(asked.at(-1)!)).toMatchObject({ scope: 'node:id-c', to });
+    // Removed, they are gone from the address and the read.
+    await page.getByTestId('scope-remove').click();
+    await expect(page.getByTestId('scope-filter')).toHaveCount(0);
+    await expect.poll(() => asked.at(-1)?.has('scope')).toBe(false);
+    expect(page.url()).not.toContain('scope=');
+    await page.getByTestId('to-remove').click();
+    await expect.poll(() => asked.at(-1)?.has('to')).toBe(false);
+    // A node this cluster doesn't have, or another kind of scope, is not taken.
+    for (const other of ['node%3Aid-zzz', 'site%3Ahome']) {
+      const before = asked.length;
+      await page.goto(`/#/queries?scope=${other}&qtype=AAAA`);
+      await expect.poll(() => asked.length).toBeGreaterThan(before);
+      expect(asked.at(-1)?.get('qtype'), other).toBe('AAAA');
+      expect(asked.at(-1)?.has('scope'), other).toBe(false);
+      await expect(page.getByTestId('scope-filter')).toHaveCount(0);
+    }
+  } finally {
+    await page.unroute('**/api/v1/queries?**');
+    await unrouteCluster131();
+  }
 });
 
 // REQ: OBS-031 (ADR-131) — the rhythm strip: a device's drawer shows a time-sync loop as one
