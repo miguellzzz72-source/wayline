@@ -5,7 +5,8 @@
 // client: only the port's own rules end them. Every connection takes a descriptor at both ends
 // of this one process, which runs with the usual soft limit (1,024 by default). The churn runs for
 // a few seconds at full speed on the test's runtime, so the test is left out of the normal run
-// (`#[ignore]`) and run on its own by the release gate.
+// (`#[ignore]`): run it on its own with `--ignored`. It shows DNS answering while the port's
+// descriptors are bounded; it doesn't load the machine with TLS handshakes.
 
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -122,7 +123,7 @@ async fn churn(
 /// REQ: CLU-004 — for 3 s of connections churning on the cluster port from six other addresses,
 /// a UDP and a TCP DNS query every 100 ms are each answered within 2 s (they take milliseconds).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "3 s of a full-speed connection churn on the test's runtime; the release gate runs it with --ignored"]
+#[ignore = "3 s of a full-speed connection churn on the test's runtime; run it on its own with --ignored"]
 async fn clu_004_dns_answers_while_the_cluster_port_is_busy() {
     let cfg = config();
     let (local, _) = LocalData::from_config(&cfg);
