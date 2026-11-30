@@ -1,0 +1,346 @@
+//! REQ: CLU-009 — the join route of the cluster listener: a join is checked before it counts
+//! toward the joins accepted per minute, and the CA bootstrap reads the CA alone.
+
+use std::time::Duration;
+
+use tokio::sync::watch;
+
+use super::*;
+use crate::node::{Identity, JoinRequest};
+use crate::pki;
+
+/// The bootstrap secret the test primaries accept.
+const SECRET: &str = "s3cret-shared-by-helm-for-the-join-tests";
+
+/// A primary serving its cluster port on a free loopback port, with [`SECRET`] as its bootstrap
+/// secret: the cluster, its URL, and the sender that stops the listener (kept by the caller).
+async fn primary_on_loopback(dir: &std::path::Path) -> (Arc<Cluster>, String, watch::Sender<bool>) {
+    let addr = TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let url = format!("https://{addr}");
+    let id = Identity::init(dir, "home", vec![url.clone()], "k8s").unwrap();
+    let cluster = Cluster::new(id, "0.1.0");
+    cluster.set_bootstrap_secret(SECRET.into());
+    let (stop_tx, stop) = watch::channel(false);
+    tokio::spawn(serve(Arc::clone(&cluster), addr, stop));
+    for _ in 0..200 {
+        if TcpStream::connect(addr).await.is_ok() {
+            return (cluster, url, stop_tx);
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!("the cluster listener never came up");
+}
+
+/// A resolver pod's join request with `secret` and a fresh key.
+fn join_request(secret: &str) -> JoinRequest {
+    JoinRequest {
+        witness: false,
+        ephemeral: true,
+        secret: secret.into(),
+        csr_pem: pki::new_node_key().unwrap().csr_pem,
+        advertise: vec![],
+        site: "k8s".into(),
+        eligible: false,
+        version: "0.1.0".into(),
+    }
+}
+
+/// POSTs `body` to `path` on the cluster listener at `url`, on a connection of its own with the
+/// join-time TLS (no client certificate), as a joining node does: the status and the answer's text.
+async fn post(url: &str, path: &str, body: Vec<u8>) -> (StatusCode, String) {
+    let p = provider();
+    let mut cfg = ClientConfig::builder_with_provider(Arc::clone(&p))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(AnyServer(p)))
+        .with_no_client_auth();
+    cfg.alpn_protocols = vec![b"h2".to_vec()];
+    let tls = tls_connect(url, Arc::new(cfg)).await.unwrap();
+    let (mut send, conn) =
+        hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(tls))
+            .await
+            .unwrap();
+    tokio::spawn(conn);
+    let r = send
+        .send_request(
+            Request::post(format!("https://{CLUSTER_NAME}{path}"))
+                .body(Full::new(Bytes::from(body)))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = r.status();
+    let text = r.into_body().collect().await.unwrap().to_bytes();
+    (status, String::from_utf8_lossy(&text).into_owned())
+}
+
+async fn post_join(url: &str, req: &JoinRequest) -> (StatusCode, String) {
+    post(url, "/cluster/v1/join", serde_json::to_vec(req).unwrap()).await
+}
+
+/// REQ: CLU-009 (T10.7) — a join is checked before it counts toward the joins accepted per
+/// minute: 40 joins with a wrong secret within a minute are each refused for the secret (403),
+/// none for the limit (429), and a join with the right secret right after them is accepted. The
+/// limit itself is unchanged: with the minute's other 29 joins taken, the right secret gets the
+/// same 429 as before, and a wrong secret is still refused for the secret.
+#[tokio::test(flavor = "multi_thread")]
+async fn clu_009_refused_joins_do_not_use_up_the_join_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let (primary, url, _stop) = primary_on_loopback(dir.path()).await;
+    let wrong = join_request("not-the-bootstrap-secret");
+    let mut answers = Vec::new();
+    for _ in 0..40 {
+        answers.push(post_join(&url, &wrong).await);
+    }
+    let count = |s: StatusCode| answers.iter().filter(|(got, _)| *got == s).count();
+    assert_eq!(
+        (
+            count(StatusCode::FORBIDDEN),
+            count(StatusCode::TOO_MANY_REQUESTS)
+        ),
+        (40, 0),
+        "40 joins with a wrong secret: (403s, 429s); the first 429: {:?}",
+        answers
+            .iter()
+            .find(|(s, _)| *s == StatusCode::TOO_MANY_REQUESTS)
+    );
+    assert!(
+        answers
+            .iter()
+            .all(|(_, text)| text == "the join token is unknown or expired"),
+        "{answers:?}"
+    );
+
+    // The right secret right after them, the way a resolver pod joins: accepted.
+    let token = bootstrap_token(&url, SECRET).await.unwrap();
+    let joined = join(&token, &join_request(SECRET)).await.unwrap();
+    assert!(
+        primary
+            .identity
+            .registry()
+            .iter()
+            .any(|n| n.node_id == joined.node_id && n.ephemeral)
+    );
+
+    // That join took one of the minute's places, and only it did: 29 more fit.
+    let now = now_ms();
+    for i in 1..MAX_JOINS_PER_MINUTE {
+        assert!(primary.admit_join(now), "place {i} of the minute");
+    }
+    let (status, text) = post_join(&url, &join_request(SECRET)).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{text}");
+    assert_eq!(text, "too many nodes are joining; try again in a minute");
+    let (status, text) = post_join(&url, &wrong).await;
+    assert_eq!(
+        (status, text.as_str()),
+        (
+            StatusCode::FORBIDDEN,
+            "the join token is unknown or expired"
+        )
+    );
+}
+
+/// REQ: CLU-001, CLU-009 (T10.7) — the limit on accepted joins, on an injected clock: 30 joins are
+/// accepted within a minute and the 31st is refused; each accepted join's place is free again a
+/// minute after it, one at a time; a refused join takes no place.
+#[test]
+fn clu_009_the_join_limit_still_bounds_accepted_joins() {
+    let dir = tempfile::tempdir().unwrap();
+    let id = Identity::init(
+        dir.path(),
+        "home",
+        vec!["https://127.0.0.1:8443".into()],
+        "k8s",
+    )
+    .unwrap();
+    let c = Cluster::new(id, "0.1.0");
+    let t0 = 1_000_000;
+    for i in 0..30u64 {
+        assert!(c.admit_join(t0 + i * 100), "join {i}");
+    }
+    assert!(!c.admit_join(t0 + 3_000), "the 31st within the minute");
+    assert!(
+        !c.admit_join(t0 + 59_999),
+        "the first is not a minute old yet"
+    );
+    assert!(
+        c.admit_join(t0 + 60_000),
+        "the first one's place, a minute on"
+    );
+    assert!(!c.admit_join(t0 + 60_000), "only that one");
+    assert!(
+        c.admit_join(t0 + 60_100),
+        "the second one's place, 100 ms later"
+    );
+    // The refusals took no place: a minute after the last accepted join, all 30 are free.
+    let later = t0 + 60_100 + 60_000;
+    for i in 0..30u64 {
+        assert!(c.admit_join(later + i), "join {i} of the next minute");
+    }
+    assert!(!c.admit_join(later + 30), "and the 31st is refused again");
+}
+
+/// REQ: CLU-009 — the secret is checked before the cluster CA's key is read. On a node whose CA
+/// key can't be read, a join with a wrong secret is refused for its secret: the part that issues
+/// the certificate, which reads the key, isn't reached. Only a join with a valid secret (a join
+/// token or the bootstrap secret) gets as far as the key. The same through the listener.
+#[tokio::test(flavor = "multi_thread")]
+async fn clu_009_a_join_with_a_wrong_secret_is_refused_without_reading_the_ca_key() {
+    // The identity alone: no `ca.key` at all.
+    let dir = tempfile::tempdir().unwrap();
+    let id = Identity::init(
+        dir.path(),
+        "home",
+        vec!["https://127.0.0.1:8443".into()],
+        "k8s",
+    )
+    .unwrap();
+    let token = id.create_token(600, None).unwrap();
+    std::fs::remove_file(id.dir.join("ca.key")).unwrap();
+    let mut req = join_request("tt_wrong");
+    for bootstrap in [None, Some(SECRET)] {
+        let e = id.accept_join(&req, bootstrap).unwrap_err();
+        assert_eq!(e, "the join token is unknown or expired", "{bootstrap:?}");
+    }
+    for (secret, bootstrap) in [(token.secret.as_str(), None), (SECRET, Some(SECRET))] {
+        req.secret = secret.into();
+        let e = id.accept_join(&req, bootstrap).unwrap_err();
+        assert!(e.contains("doesn't hold the cluster CA"), "{e}");
+    }
+
+    // Through the listener: `ca.key` is there (the node holds the CA), but it can't be read.
+    let dir = tempfile::tempdir().unwrap();
+    let (primary, url, _stop) = primary_on_loopback(dir.path()).await;
+    let key = primary.identity.dir.join("ca.key");
+    std::fs::remove_file(&key).unwrap();
+    std::fs::create_dir(&key).unwrap();
+    assert!(primary.identity.holds_ca());
+    let (status, text) = post_join(&url, &join_request("tt_wrong")).await;
+    assert_eq!(
+        (status, text.as_str()),
+        (
+            StatusCode::FORBIDDEN,
+            "the join token is unknown or expired"
+        )
+    );
+    let (status, text) = post_join(&url, &join_request(SECRET)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{text}");
+    assert!(text.contains("doesn't hold the cluster CA"), "{text}");
+}
+
+/// REQ: CLU-009 — the CA bootstrap (`POST /cluster/v1/ca`) reads the CA alone (`ca.crt`), not the
+/// node's whole identity: with the node's key file gone it still answers, with the CA bundle as
+/// `ca.crt` holds it now (here a bundle whose signing CA changed, as in a CA rotation).
+#[tokio::test(flavor = "multi_thread")]
+async fn clu_009_ca_endpoint_does_not_need_the_node_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let (primary, url, _stop) = primary_on_loopback(dir.path()).await;
+    let next = pki::new_ca("home").unwrap();
+    let bundle = [
+        pki::certs_of(&next.cert_pem),
+        pki::certs_of(&primary.identity.ca_pem),
+    ]
+    .concat()
+    .concat();
+    std::fs::write(primary.identity.dir.join("ca.crt"), &bundle).unwrap();
+    std::fs::remove_file(primary.identity.dir.join("node.key")).unwrap();
+    let token = bootstrap_token(&url, SECRET).await.unwrap();
+    assert_eq!(
+        token.ca_fp,
+        pki::hex(&pki::fingerprint(&next.cert_pem).unwrap()),
+        "the CA as ca.crt holds it now"
+    );
+}
+
+/// REQ: CLU-009, OBS-005 — refused joins are counted by reason, and each reason's log line is
+/// written for the first refusal, then at most once a minute with the number refused since the
+/// last line (on an injected clock). One reason's line never takes another's minute, and of
+/// refusals at the same instant on many threads, exactly one writes the line, and none is lost
+/// from the counts.
+#[test]
+fn clu_009_refused_joins_are_counted_and_logged_once_a_minute() {
+    let r = JoinRefusals::default();
+    assert_eq!(r.counts(), [("secret", 0), ("limit", 0), ("request", 0)]);
+    assert_eq!(
+        r.record(JoinRefusal::Secret, 0),
+        Some(1),
+        "the first line at once"
+    );
+    for t in 1..=40 {
+        assert_eq!(r.record(JoinRefusal::Secret, t * 1_000), None, "{t} s");
+    }
+    assert_eq!(
+        r.record(JoinRefusal::Limit, 41_000),
+        Some(1),
+        "another reason's first line, at once"
+    );
+    assert_eq!(
+        r.record(JoinRefusal::Secret, 59_999),
+        None,
+        "not a minute yet"
+    );
+    assert_eq!(
+        r.record(JoinRefusal::Secret, 60_000),
+        Some(42),
+        "a minute after the first line: the 42 refused since"
+    );
+    assert_eq!(r.record(JoinRefusal::Request, 60_000), Some(1));
+    assert_eq!(r.record(JoinRefusal::Secret, 60_001), None);
+    assert_eq!(r.record(JoinRefusal::Secret, 120_000), Some(2));
+    assert_eq!(r.counts(), [("secret", 45), ("limit", 1), ("request", 1)]);
+
+    let r = JoinRefusals::default();
+    let lines: Vec<u64> = std::thread::scope(|s| {
+        let handles: Vec<_> = (0..8)
+            .map(|_| s.spawn(|| r.record(JoinRefusal::Secret, 5)))
+            .collect();
+        handles
+            .into_iter()
+            .filter_map(|h| h.join().unwrap())
+            .collect()
+    });
+    assert_eq!(lines.len(), 1, "one line: {lines:?}");
+    let left = r.unlogged[JoinRefusal::Secret.index()].load(Ordering::Relaxed);
+    assert_eq!(
+        lines[0] + left,
+        8,
+        "every refusal is in a line or the next one"
+    );
+    assert_eq!(r.counts()[0], ("secret", 8));
+}
+
+/// REQ: CLU-009, OBS-005 — the cluster listener counts each join it refuses by reason: a wrong
+/// secret as `secret`, an unreadable or too large request as `request`, an accepted secret past
+/// the minute's accepted joins as `limit`. None of the refusals took one of the minute's places.
+#[tokio::test(flavor = "multi_thread")]
+async fn clu_009_the_listener_counts_refused_joins_by_reason() {
+    let dir = tempfile::tempdir().unwrap();
+    let (primary, url, _stop) = primary_on_loopback(dir.path()).await;
+    for _ in 0..3 {
+        let (status, _) = post_join(&url, &join_request("tt_wrong")).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+    let (status, _) = post(&url, "/cluster/v1/join", b"{not json".to_vec()).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _) = post(&url, "/cluster/v1/join", vec![b' '; 65 * 1024]).await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(
+        primary.join_refusals(),
+        [("secret", 3), ("limit", 0), ("request", 2)]
+    );
+    let now = now_ms();
+    for i in 0..MAX_JOINS_PER_MINUTE {
+        assert!(primary.admit_join(now), "place {i}: the refusals took none");
+    }
+    let (status, _) = post_join(&url, &join_request(SECRET)).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(
+        primary.join_refusals(),
+        [("secret", 3), ("limit", 1), ("request", 2)]
+    );
+}

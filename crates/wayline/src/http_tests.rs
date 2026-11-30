@@ -345,6 +345,77 @@ fn dns_003_forwarded_refusals_are_exported_by_reason() {
     }
 }
 
+/// REQ: CLU-009, OBS-005 — the joins a node refused, by reason, in `/metrics`: every reason is there
+/// from the start, at 0. Through the cluster listener, a join with a wrong secret counts as
+/// `secret`, and one whose join token doesn't allow what it asks for (an eligible node) as
+/// `request`; neither as `limit`.
+#[tokio::test(flavor = "multi_thread")]
+async fn clu_009_join_refusals_are_exported_by_reason() {
+    use wayline_cluster::node::{Identity, JoinRequest};
+    let dir = tempfile::tempdir().unwrap();
+    let addr = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let url = format!("https://{addr}");
+    let id = Identity::init(dir.path(), "home", vec![url], "home").unwrap();
+    let token = id.create_token(600, None).unwrap();
+    let cluster = wayline_cluster::net::Cluster::new(id, "0.1.0");
+    let mut src = sources();
+    src.cluster = Some(Arc::clone(&cluster));
+    let text = render(&src);
+    assert!(
+        text.contains("# TYPE wayline_cluster_join_refused_total counter\n"),
+        "{text}"
+    );
+    for reason in ["secret", "limit", "request"] {
+        let series = format!("wayline_cluster_join_refused_total{{reason=\"{reason}\"}}");
+        assert_eq!(sample_value(&text, &series), Some(0), "{series}");
+    }
+
+    let (_stop_tx, stop) = tokio::sync::watch::channel(false);
+    tokio::spawn(wayline_cluster::net::serve(
+        Arc::clone(&cluster),
+        addr,
+        stop,
+    ));
+    let mut up = false;
+    for _ in 0..200 {
+        if tokio::net::TcpStream::connect(addr).await.is_ok() {
+            up = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(up, "the cluster listener came up");
+    let req = |secret: &str, eligible: bool| JoinRequest {
+        witness: false,
+        ephemeral: false,
+        secret: secret.into(),
+        csr_pem: wayline_cluster::pki::new_node_key().unwrap().csr_pem,
+        advertise: vec![],
+        site: "pi".into(),
+        eligible,
+        version: "0.1.0".into(),
+    };
+    for _ in 0..2 {
+        let e = wayline_cluster::net::join(&token, &req("tt_wrong", false))
+            .await
+            .unwrap_err();
+        assert!(e.contains("unknown or expired"), "{e}");
+    }
+    let e = wayline_cluster::net::join(&token, &req(&token.secret, true))
+        .await
+        .unwrap_err();
+    assert!(e.contains("can't bring an eligible node"), "{e}");
+    let text = render(&src);
+    for (reason, want) in [("secret", 2), ("limit", 0), ("request", 1)] {
+        let series = format!("wayline_cluster_join_refused_total{{reason=\"{reason}\"}}");
+        assert_eq!(sample_value(&text, &series), Some(want), "{series}");
+    }
+}
+
 /// REQ: FLT-003, OBS-011 (review 02-09) — the active filter's lookup mode is a gauge: none
 /// without a filter, `walk` for a matcher without the index (as before the index is built, or
 /// when the snapshot has too many list combinations for it).
