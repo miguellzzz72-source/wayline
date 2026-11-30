@@ -439,7 +439,8 @@ impl Validator {
     }
 
     /// Resolves `q` through `group` and validates it. `client_do`/`client_ad`: what the
-    /// client asked for (DNSSEC records kept, AD reported).
+    /// client asked for (DNSSEC records kept, AD reported). The pipeline asks for AD on every
+    /// answer it validates and clears it per client when it serves one (ADR-222).
     pub async fn resolve(
         &self,
         group: &Arc<Group>,

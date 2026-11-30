@@ -1704,6 +1704,75 @@ async fn dns_011_offline_aggressive_nsec() {
     assert_eq!(stats.synthesized.load(Ordering::Relaxed), 0);
 }
 
+/// The DNSSEC records (signatures and denials) in an answer's answer and authority sections.
+fn dnssec_records(bytes: &[u8]) -> usize {
+    let m = Message::from_vec(bytes).unwrap();
+    m.answers
+        .iter()
+        .chain(&m.authorities)
+        .filter(|r| {
+            matches!(
+                r.record_type(),
+                RecordType::RRSIG | RecordType::NSEC | RecordType::NSEC3
+            )
+        })
+        .count()
+}
+
+/// REQ: DNS-011 (ADR-222) — the pipeline asks the validator for AD on every answer it validates,
+/// so that a secure answer is cached with AD whichever client asked first (each client's copy keeps
+/// it only if that client set DO or AD). With AD asked for, with and without DO: a secure answer (an
+/// address, a NODATA, an NXDOMAIN, and one made from cached NSEC ranges) carries AD, and its DNSSEC
+/// records only with DO; an insecure answer (a CNAME into the unsigned zone `u.`) and a bogus one (a
+/// forged signature) carry no AD.
+#[tokio::test]
+async fn dns_011_offline_ad_asked_for_marks_secure_answers_only() {
+    use Verdict::{Bogus, Insecure, Secure};
+    use wayline_proto::rcode::{NOERROR, NXDOMAIN};
+    let budget = Duration::from_secs(5);
+    let questions = [
+        ("a", rtype::A, Secure, NOERROR),
+        ("a", rtype::AAAA, Secure, NOERROR),
+        ("zz-one", rtype::A, Secure, NXDOMAIN),
+        ("zz-two", rtype::A, Secure, NXDOMAIN),
+        ("www.u", rtype::A, Insecure, NOERROR),
+        ("bad", rtype::A, Bogus, NOERROR),
+    ];
+    let (mut got, mut want) = (Vec::new(), Vec::new());
+    for client_do in [false, true] {
+        let (v, g, _, stats, _dir) = setup(true).await;
+        for (name, qtype, verdict, code) in questions {
+            let r = v
+                .resolve(&g, question(name, qtype), budget, client_do, true)
+                .await
+                .unwrap();
+            let what = format!("{name} {qtype}, DO {client_do}");
+            let served = served(&r.bytes).map(|(rc, ad, _)| (rc, ad, dnssec_records(&r.bytes) > 0));
+            eprintln!("{what}: {:?} {served:?}", r.verdict);
+            if verdict != Bogus {
+                // A bogus answer is judged here; whether it has bytes to serve isn't this test's.
+                let (rc, _, signed) = served.expect("an answer to serve");
+                assert_eq!(rc, code, "{what}: the response code");
+                if verdict == Secure {
+                    assert_eq!(signed, client_do, "{what}: DNSSEC records only for DO");
+                }
+            }
+            let ad = served.is_some_and(|(_, ad, _)| ad);
+            got.push((what.clone(), r.verdict, ad));
+            want.push((what, verdict, verdict == Secure));
+        }
+        assert_eq!(
+            stats.synthesized.load(Ordering::Relaxed),
+            1,
+            "zz-two from the NSEC ranges zz-one left (DO {client_do})"
+        );
+    }
+    assert_eq!(
+        got, want,
+        "for each question: its verdict, and AD on what is served"
+    );
+}
+
 /// REQ: DNS-011 — with the real root's anchors (not the test key), the test root's answers
 /// can't be proven: bogus.
 #[tokio::test]
