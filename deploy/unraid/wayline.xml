@@ -19,12 +19,14 @@ Put a wayline.toml in the config folder (a starter is linked in the README) or l
   <WebUI>http://[IP]:[PORT:8053]/</WebUI>
   <TemplateURL>https://raw.githubusercontent.com/miguellzzz72-source/wayline/main/deploy/unraid/wayline.xml</TemplateURL>
   <Icon>https://raw.githubusercontent.com/miguellzzz72-source/wayline/main/deploy/unraid/wayline.png</Icon>
-  <!-- The image has no shell. Root inside the container, but with every capability dropped
-       except binding port 53, a read-only root filesystem, and no privilege escalation, as in
-       deploy/compose; root lets it write to the appdata folders Unraid creates as root. -->
-  <ExtraParams>--user 0:0 --read-only --cap-drop ALL --cap-add NET_BIND_SERVICE --security-opt no-new-privileges --restart unless-stopped</ExtraParams>
+  <!-- The image has no shell. It runs as nobody:users (99:100), the owner of Unraid's appdata
+       shares, with every capability dropped, a read-only root filesystem, and no privilege
+       escalation. Root without capabilities can't write to folders it doesn't own, so 0:0 fails
+       on appdata owned by 99:100. Port 53 needs no capability on br0 or bridge: Docker lets any
+       user bind low ports in the container's own network namespace. -->
+  <ExtraParams>--user 99:100 --read-only --cap-drop ALL --security-opt no-new-privileges --restart unless-stopped</ExtraParams>
   <PostArgs/>
-  <Requires>A free IP address on your LAN for the container (Network type br0), or nothing else on the Unraid host using port 53 if you switch to bridge or host networking.</Requires>
+  <Requires>A free IP address on your LAN for the container (Network type br0). The appdata folders must be writable by nobody:users (99:100), the Unraid default: chown -R 99:100 /mnt/user/appdata/wayline. Host networking needs extra steps (see the README).</Requires>
   <Config Name="DNS (UDP)" Target="53" Default="53" Mode="udp" Description="DNS over UDP. Only used with bridge networking; on br0 the container listens on its own IP." Type="Port" Display="always" Required="true" Mask="false">53</Config>
   <Config Name="DNS (TCP)" Target="53" Default="53" Mode="tcp" Description="DNS over TCP. Only used with bridge networking." Type="Port" Display="always" Required="true" Mask="false">53</Config>
   <Config Name="Web UI and API" Target="8053" Default="8053" Mode="tcp" Description="The web UI, REST API, and health endpoints." Type="Port" Display="always" Required="true" Mask="false">8053</Config>
