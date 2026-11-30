@@ -28,6 +28,11 @@ sed -i "0,/^    \"version\": \"$old\"/s//    \"version\": \"$new\"/" docs/api/op
 grep -q "^    \"version\": \"$new\"" docs/api/openapi.json || { echo "bump.sh: openapi.json info.version not updated" >&2; exit 1; }
 # Workspace members only; nothing else in the lock file changes.
 cargo update --workspace --offline 2>/dev/null || cargo update --workspace
+# The fuzz crate is a workspace of its own, with its own lock file that lists the workspace crates
+# by version: it moves with the others (a `cargo check --locked` there fails otherwise).
+if [ -f fuzz/Cargo.lock ]; then
+  (cd fuzz && { cargo update --workspace --offline 2>/dev/null || cargo update --workspace; })
+fi
 
 left=$(grep -rn "version = \"$old\", path" crates/*/Cargo.toml || true)
 [ -z "$left" ] || { echo "bump.sh: still at $old:" >&2; echo "$left" >&2; exit 1; }

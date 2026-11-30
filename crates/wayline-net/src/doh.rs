@@ -27,7 +27,7 @@ use tokio::task::JoinHandle;
 use tokio::time::timeout;
 use tracing::warn;
 
-use crate::forwarded::Network;
+use crate::forwarded::{Network, NoClient};
 use crate::handler::{ClientId, QueryHandler, RequestMeta, Response, Transport};
 use crate::log_line::OncePerMinute;
 use crate::proxy::{NoAddress, Source};
@@ -195,10 +195,12 @@ async fn accept_loop<H: QueryHandler>(
         {
             stats.unlisted_peer.fetch_add(1, Ordering::Relaxed);
             if stats.unlisted_peer_line.due(crate::log_line::now_ms()) {
+                // REQ: DNS-003 (ADR-194) — the reason as the counter labels it.
                 warn!(
                     listener = %cfg.addr,
                     %peer,
-                    "doh: closed a connection from an address this listener's trusted_proxies doesn't list (logged at most once a minute)"
+                    reason = "unlisted_peer",
+                    "doh: closed a connection from an address this listener's trusted_proxies doesn't list (counted in wayline_doh_forwarded_refused_total; logged at most once a minute)"
                 );
             }
             drop(stream);
@@ -351,26 +353,73 @@ async fn serve_conn<H: QueryHandler>(
     }
 }
 
-/// REQ: DNS-020 (ADR-194) — what a refused PROXY header was, for the log line: fixed text that
-/// names its kind, never the header's bytes.
-fn refused_header(source: Source) -> &'static str {
-    match source {
-        Source::NoAddress(NoAddress::Local) => "a PROXY header with the LOCAL command",
-        Source::NoAddress(NoAddress::Unspec) => "a PROXY header with the AF_UNSPEC address family",
-        Source::NoAddress(NoAddress::Unix) => "a PROXY header with the AF_UNIX address family",
-        Source::Client(_) => "a PROXY header that names an unspecified or loopback source",
-    }
+/// REQ: DNS-003, DNS-020 (ADR-194) — what was refused for want of a client address, for the log
+/// line: its kind (a label) and fixed text that names it, never a header's bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Refused {
+    kind: &'static str,
+    what: &'static str,
+}
+
+/// REQ: DNS-020 (ADR-194) — a PROXY header that a listener behind listed proxies refuses.
+fn refused_header(source: Source) -> Refused {
+    let (kind, what) = match source {
+        Source::NoAddress(NoAddress::Local) => {
+            ("proxy_local", "a PROXY header with the LOCAL command")
+        }
+        Source::NoAddress(NoAddress::Unspec) => (
+            "proxy_unspec",
+            "a PROXY header with the AF_UNSPEC address family",
+        ),
+        Source::NoAddress(NoAddress::Unix) => (
+            "proxy_unix",
+            "a PROXY header with the AF_UNIX address family",
+        ),
+        Source::Client(_) => (
+            "proxy_not_a_client",
+            "a PROXY header that names an unspecified or loopback source",
+        ),
+    };
+    Refused { kind, what }
+}
+
+/// REQ: DNS-003 (ADR-194) — a request whose `X-Forwarded-For` names no usable client, by why.
+fn refused_forwarded(why: NoClient) -> Refused {
+    let (kind, what) = match why {
+        NoClient::Missing => ("xff_missing", "a request without X-Forwarded-For"),
+        NoClient::Unusable => (
+            "xff_unusable",
+            "a request whose X-Forwarded-For entry that counts isn't a bare IP address (it has a port, brackets, a zone, a word, is empty, or isn't text): make the proxy write bare addresses",
+        ),
+        NoClient::OnlyProxies => (
+            "xff_only_proxies",
+            "a request whose X-Forwarded-For names only listed proxies",
+        ),
+        NoClient::TooManyEntries => (
+            "xff_too_many_entries",
+            "a request whose X-Forwarded-For has more than 16 entries to walk",
+        ),
+        NoClient::NotAClient => (
+            "xff_not_a_client",
+            "a request whose X-Forwarded-For client is an unspecified or loopback address",
+        ),
+    };
+    Refused { kind, what }
 }
 
 /// REQ: DNS-003, DNS-020 (ADR-194) — counts a connection or request refused for want of a
-/// client address, with at most one log line a minute. `what` is fixed text: never a header's
-/// value, which its sender wrote.
-fn no_client_address(cfg: &DohConfig, stats: &DohStats, what: &str) {
+/// client address, with at most one log line a minute, which names the reason as the counter
+/// labels it and the kind of what was refused. The text is fixed: never a header's value, which
+/// its sender wrote.
+fn no_client_address(cfg: &DohConfig, stats: &DohStats, refused: Refused) {
     stats.no_client_address.fetch_add(1, Ordering::Relaxed);
     if stats.no_client_address_line.due(crate::log_line::now_ms()) {
         warn!(
             listener = %cfg.addr,
-            "doh: refused {what}; a listener with trusted_proxies or x_forwarded_for never answers without the client's address (logged at most once a minute)"
+            reason = "no_client_address",
+            kind = refused.kind,
+            "doh: refused {}; a listener with trusted_proxies or x_forwarded_for never answers without the client's address (counted in wayline_doh_forwarded_refused_total; logged at most once a minute)",
+            refused.what
         );
     }
 }
@@ -488,15 +537,13 @@ impl<H: QueryHandler> Ctx<H> {
             .get_all("x-forwarded-for")
             .iter()
             .map(HeaderValue::as_bytes);
-        let client = crate::forwarded::client(lines, &self.cfg.trusted_proxies).ok();
-        if client.is_none() {
-            no_client_address(
-                &self.cfg,
-                &self.stats,
-                "a request without a usable X-Forwarded-For client (missing, unreadable at the entry that counts, only listed proxies, more than 16 entries, or an unspecified or loopback address)",
-            );
+        match crate::forwarded::client(lines, &self.cfg.trusted_proxies) {
+            Ok(ip) => Some(SocketAddr::new(ip, 0)),
+            Err(why) => {
+                no_client_address(&self.cfg, &self.stats, refused_forwarded(why));
+                None
+            }
         }
-        client.map(|ip| SocketAddr::new(ip, 0))
     }
 
     /// A refusal. On HTTP/1.1 the connection closes after it (`Connection: close`, then a
@@ -630,20 +677,72 @@ mod tests {
     }
 
     /// REQ: DNS-020 (ADR-194) — a header that a listener behind listed proxies refuses is named
-    /// by its kind in the log line: fixed text, never the header's bytes.
+    /// by its kind in the log line: a label and fixed text, never the header's bytes.
     #[test]
     fn dns_020_a_refused_header_is_named_by_kind() {
         let loopback: SocketAddr = "127.0.0.1:0".parse().unwrap();
-        for (source, word) in [
-            (Source::NoAddress(NoAddress::Local), "LOCAL"),
-            (Source::NoAddress(NoAddress::Unspec), "AF_UNSPEC"),
-            (Source::NoAddress(NoAddress::Unix), "AF_UNIX"),
-            (Source::Client(loopback), "unspecified or loopback source"),
+        for (source, word, kind) in [
+            (Source::NoAddress(NoAddress::Local), "LOCAL", "proxy_local"),
+            (
+                Source::NoAddress(NoAddress::Unspec),
+                "AF_UNSPEC",
+                "proxy_unspec",
+            ),
+            (Source::NoAddress(NoAddress::Unix), "AF_UNIX", "proxy_unix"),
+            (
+                Source::Client(loopback),
+                "unspecified or loopback source",
+                "proxy_not_a_client",
+            ),
         ] {
-            let text = refused_header(source);
-            assert!(text.contains(word), "{source:?}: {text}");
-            assert!(text.starts_with("a PROXY header"), "{text}");
+            let r = refused_header(source);
+            assert!(r.what.contains(word), "{source:?}: {r:?}");
+            assert!(r.what.starts_with("a PROXY header"), "{r:?}");
+            assert_eq!(r.kind, kind, "{source:?}");
         }
+    }
+
+    /// REQ: DNS-003 (ADR-194) — each reason an `X-Forwarded-For` names no usable client has a
+    /// label and a text of its own, so the log line says which one it was. The labels are the
+    /// ones `docs/running.md` lists.
+    #[test]
+    fn dns_003_a_forwarded_refusal_is_named_by_kind() {
+        for (why, kind) in [
+            (NoClient::Missing, "xff_missing"),
+            (NoClient::Unusable, "xff_unusable"),
+            (NoClient::OnlyProxies, "xff_only_proxies"),
+            (NoClient::TooManyEntries, "xff_too_many_entries"),
+            (NoClient::NotAClient, "xff_not_a_client"),
+        ] {
+            assert_eq!(refused_forwarded(why).kind, kind, "{why:?}");
+        }
+        let all = [
+            NoClient::Missing,
+            NoClient::Unusable,
+            NoClient::OnlyProxies,
+            NoClient::TooManyEntries,
+            NoClient::NotAClient,
+        ]
+        .map(refused_forwarded);
+        for (i, r) in all.iter().enumerate() {
+            assert!(r.kind.starts_with("xff_"), "{r:?}");
+            assert!(r.what.contains("X-Forwarded-For"), "{r:?}");
+            for other in &all[i + 1..] {
+                assert_ne!(r.kind, other.kind);
+                assert_ne!(r.what, other.what);
+            }
+        }
+        assert!(
+            refused_forwarded(NoClient::Unusable)
+                .what
+                .contains("make the proxy write bare addresses")
+        );
+        assert!(
+            refused_forwarded(NoClient::TooManyEntries)
+                .what
+                .contains(&crate::forwarded::MAX_ENTRIES.to_string()),
+            "the text's limit is the walk's"
+        );
     }
 
     /// REQ: DNS-020, DNS-003 (ADR-039, ADR-194) — a DoH listener's four log lines (an unlisted

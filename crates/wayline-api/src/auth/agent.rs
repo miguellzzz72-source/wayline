@@ -344,6 +344,14 @@ fn drill_path(p: &str) -> bool {
         .is_some_and(|id| !id.is_empty() && !id.contains('/'))
 }
 
+/// REQ: FLT-004 (ADR-206) — `/api/v1/lists/{name}/<op>`, for `op` `check` or `refresh`.
+fn list_now_path(p: &str, op: &str) -> bool {
+    p.strip_prefix("/api/v1/lists/")
+        .and_then(|r| r.strip_suffix(op))
+        .and_then(|r| r.strip_suffix('/'))
+        .is_some_and(|name| !name.is_empty() && !name.contains('/'))
+}
+
 /// What a `DELETE` outside the configuration areas needs.
 fn delete_need(p: &str) -> Option<Need> {
     // REQ: CLU-013 — unpinning changes what every node serves.
@@ -386,6 +394,11 @@ fn post_need(p: &str) -> Option<Need> {
         // REQ: API-002 (T9.12) — checks need the scope that saves the entry.
         "/api/v1/checks/upstream" => Need::Scope("config:write:upstreams"),
         "/api/v1/checks/list" => Need::Scope("config:write:lists"),
+        // REQ: FLT-004, API-002 (ADR-206) — Check now of a configured list changes nothing: the
+        // scope of the pre-save check of a list. Refresh now is an operator's button: not for
+        // agents, whatever a token holds.
+        _ if list_now_path(p, "check") => Need::Scope("config:write:lists"),
+        _ if list_now_path(p, "refresh") => Need::Forbidden,
         // MCP: each tool's REST calls are checked on their own (ADR-065).
         "/mcp" => Need::Any,
         // REQ: AGT-004 (T6.13) — flushing the cache is an immediate low-risk op (spec/13 §3).
@@ -907,6 +920,27 @@ mod tests {
             required(&Method::GET, "/api/v1/config/entries"),
             Need::Scope("config:read")
         );
+    }
+
+    /// REQ: FLT-004, API-002 (ADR-206) — Check now of a list is the scope of the pre-save check;
+    /// Refresh now is refused to agents whatever a token holds; nothing else under a list is
+    /// either.
+    #[test]
+    fn flt_004_agents_check_a_list_and_never_refresh_one() {
+        let post = |p: &str| required(&Method::POST, p);
+        assert_eq!(
+            post("/api/v1/lists/ads/check"),
+            Need::Scope("config:write:lists")
+        );
+        for p in [
+            "/api/v1/lists/ads/refresh",
+            "/api/v1/lists//refresh",
+            "/api/v1/lists/a/b/check",
+            "/api/v1/lists/ads/checks",
+            "/api/v1/lists/adscheck",
+        ] {
+            assert_eq!(post(p), Need::Forbidden, "{p}");
+        }
     }
 
     #[test]

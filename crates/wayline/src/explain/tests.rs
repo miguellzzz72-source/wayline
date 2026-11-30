@@ -206,6 +206,9 @@ fn flt_013_explain_agrees_with_the_pipeline() {
         "_dns.resolver.arpa",
         "resolver.arpa",
         "8.8.8.8.in-addr.arpa",
+        // REQ: DNS-019 (ADR-014, ADR-199) — answered here unless an explicit `[[route]]` covers
+        // it; a group's own upstreams don't.
+        "20.1.168.192.in-addr.arpa",
     ];
     // REQ: DNS-019, UPS-007 (ADR-187) — with routes of every kind.
     for (routes, extra) in ROUTES {
@@ -309,6 +312,72 @@ fn dns_019_explain_says_resolver_arpa_is_answered_here() {
     let e = ask(&p, &sources, "_dns.resolver.arpa", "10.0.0.9");
     assert_eq!(e.outcome, Outcome::Resolved, "{}", e.summary);
     assert_eq!(e.route.as_ref().unwrap().group, "lan");
+}
+
+/// REQ: API-011, FLT-013, UPS-007, DNS-019 (ADR-199, GitHub issue #114) — explain says what chose
+/// the upstream group: the client group's own upstreams, a `[[route]]`, or the default group, in
+/// the text of `wayline explain` and in the field the API and the web UI read. A private reverse
+/// lookup from a device whose group has its own upstreams is answered here, and the summary says
+/// that those upstreams don't get it.
+#[test]
+fn api_011_explain_names_a_groups_own_upstreams() {
+    let text = |e: &Explanation| {
+        let mut out = Vec::new();
+        render(e, "A", &[], &mut out).unwrap();
+        String::from_utf8(out).unwrap()
+    };
+    // The tv (10.0.0.7) is in `tv`, whose own upstreams are `lan`.
+    let (p, sources) = setup_with(ROUTES[1].1);
+    let e = ask(&p, &sources, "www.example.org", "10.0.0.7");
+    assert_eq!(e.outcome, Outcome::Resolved, "{}", e.summary);
+    let route = |e: &Explanation| {
+        e.route
+            .as_ref()
+            .map(|r| (r.group.clone(), r.routed, r.source))
+    };
+    assert_eq!(route(&e), Some(("lan".into(), true, "group_upstreams")));
+    // The JSON of `wayline explain --json` (the API copies the field as it is).
+    let json = serde_json::to_value(&e).unwrap();
+    assert_eq!(json["route"]["source"], "group_upstreams", "{json}");
+    let t = text(&e);
+    assert!(
+        t.contains("route    upstream group lan (the client group's own upstreams)"),
+        "{t}"
+    );
+    assert!(!t.contains("[[route]]"), "{t}");
+    // The tablet's group `kids`, by a `match_group` route; and a device in no group, by default.
+    let (p, sources) = setup_with(ROUTES[2].1);
+    let e = ask(&p, &sources, "www.example.org", "10.0.0.5");
+    assert_eq!(route(&e), Some(("lan".into(), true, "route")));
+    let t = text(&e);
+    assert!(
+        t.contains("route    upstream group lan (by [[route]])"),
+        "{t}"
+    );
+    let e = ask(&p, &sources, "www.example.org", "10.0.0.9");
+    assert_eq!(route(&e), Some(("default".into(), false, "default")));
+    let t = text(&e);
+    assert!(
+        t.contains("route    upstream group default (default)"),
+        "{t}"
+    );
+    // A private reverse lookup from the tv: answered here, and the summary says why.
+    let (p, sources) = setup_with(ROUTES[1].1);
+    let req = Request {
+        name: "20.1.168.192.in-addr.arpa",
+        qtype: rtype::PTR,
+        client: "10.0.0.7".parse().unwrap(),
+        mac: None,
+        client_id: None,
+    };
+    let e = p.explain(&req, |n| sources.get(n).cloned()).unwrap();
+    assert_eq!(e.outcome, Outcome::Special, "{}", e.summary);
+    assert!(e.route.is_none(), "not forwarded");
+    assert!(
+        e.summary.contains("RFC 6303") && e.summary.contains("own upstreams (lan)"),
+        "{}",
+        e.summary
+    );
 }
 
 #[test]

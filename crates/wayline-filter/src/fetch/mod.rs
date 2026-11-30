@@ -142,11 +142,38 @@ pub enum Outcome {
     Held(String),
 }
 
+/// How many times one refresh may ask a URL list's source.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Attempts {
+    /// One, then `[filter] fetch_retries` more after a retryable failure, with backoff (the
+    /// schedule and `SIGUSR1`: nobody waits for the answer).
+    Configured,
+    /// REQ: FLT-004 (ADR-206) — one (Check now and Refresh now: someone waits for the answer,
+    /// and can ask again).
+    One,
+}
+
+/// What started a refresh.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Trigger {
+    /// The schedule or `SIGUSR1`: retries with backoff, and every outcome recorded.
+    Schedule,
+    /// REQ: FLT-004 (ADR-206) — Refresh now: one attempt; only a success moves the schedule.
+    Press,
+}
+
+/// What a refresh that waited for another refresh of the same list gets when that one was
+/// stopped before it ended (the fetcher shutting down).
+const FLIGHT_STOPPED: &str = "the refresh of this list that was under way was stopped";
+
 /// Retry a failing URL or file list after 5 min, doubling up to 1 h (but never later than its
 /// normal refresh), instead of waiting a whole refresh interval. (Inline rules that were
 /// refused are different: see [`Hold`].)
 const FAIL_RETRY_BASE: u64 = 300;
 const FAIL_RETRY_MAX: u64 = 3600;
+/// REQ: FLT-004 (ADR-206) — how soon the schedule refreshes a healthy list again after a Refresh
+/// now that failed there ([`ListMeta::recheck_at`]): the ladder's first step.
+const PRESS_RECHECK_SECS: u64 = FAIL_RETRY_BASE;
 
 /// The wait after the `failures`-th failure in a row: 5 min, doubling to 1 h, never past the
 /// list's normal refresh.
@@ -198,6 +225,29 @@ pub struct Fetcher {
     /// parser can have changed since.
     refused: Mutex<HashMap<String, (String, Hold)>>,
     refresh_now: Notify,
+    /// REQ: FLT-004 (ADR-206) — a list's next refresh moved earlier (a recheck after a press):
+    /// `run` works out when to wake again.
+    rescheduled: Notify,
+    /// REQ: FLT-004 (ADR-206) — the refreshes under way, by list name, each with the outcome it
+    /// will send when it ends: another refresh of a list that is refreshing (the schedule's,
+    /// `SIGUSR1`'s, or Refresh now) waits for that one instead of downloading the list again.
+    flights: Mutex<HashMap<String, watch::Receiver<Option<Outcome>>>>,
+}
+
+/// Takes a list's refresh off [`Fetcher::flights`] when it ends, or when it is stopped half way
+/// (its future dropped): a refresh that waited for it then gets [`FLIGHT_STOPPED`].
+struct Landing<'a> {
+    flights: &'a Mutex<HashMap<String, watch::Receiver<Option<Outcome>>>>,
+    name: &'a str,
+}
+
+impl Drop for Landing<'_> {
+    fn drop(&mut self) {
+        self.flights
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(self.name);
+    }
 }
 
 impl Fetcher {
@@ -209,6 +259,8 @@ impl Fetcher {
             metas: Mutex::new(HashMap::new()),
             refused: Mutex::new(HashMap::new()),
             refresh_now: Notify::new(),
+            rescheduled: Notify::new(),
+            flights: Mutex::new(HashMap::new()),
         }
     }
 
@@ -224,8 +276,8 @@ impl Fetcher {
         out
     }
 
-    /// Makes `run` refresh every list now, regardless of schedule (`SIGUSR1`; there is no HTTP
-    /// endpoint for it).
+    /// Makes `run` refresh every list now, regardless of schedule (`SIGUSR1`). One list is
+    /// refreshed now with [`Fetcher::refresh_now`] (Refresh now, ADR-206).
     pub fn request_refresh(&self) {
         self.refresh_now.notify_one();
     }
@@ -361,10 +413,130 @@ impl Fetcher {
         }
     }
 
-    /// Fetches one list and records the result. Never removes a good stored copy.
+    /// Fetches one list and records the result. Never removes a good stored copy. REQ: FLT-004
+    /// (ADR-206) — a refresh of a list that is already refreshing waits for that refresh and
+    /// returns its outcome: the list is downloaded once.
     pub async fn refresh_one(&self, spec: &ListSpec) -> Outcome {
+        self.refresh_flight(spec, Trigger::Schedule).await
+    }
+
+    /// REQ: FLT-004 (ADR-206) — Refresh now: refreshes the one list `spec` at once, the way the
+    /// schedule does (a conditional request; stored, and `Updated`, only when the content
+    /// changed), with a single attempt. A success is recorded as a scheduled one is: it clears
+    /// the list's error, its failure count and its retry backoff. A failure or a held download
+    /// records only why (the list shows it at once): not a failure, not an attempt, so the
+    /// failure count and the ladder are as they were, and pressing the button can never push the
+    /// next automatic refresh or retry out. A failure on a list that was healthy brings the
+    /// schedule's next refresh forward to [`PRESS_RECHECK_SECS`] from now, which counts if it
+    /// fails and clears the error if it works; a held download's second look stays the next
+    /// scheduled refresh, or another press. Other lists are left alone, and a disabled list is
+    /// refreshed too (its stored copy is kept for when it's switched on). A refresh of the same
+    /// list already under way is waited for instead of starting another. The caller tells the
+    /// compiler about an `Updated`.
+    pub async fn refresh_now(&self, spec: &ListSpec) -> Outcome {
+        self.refresh_flight(spec, Trigger::Press).await
+    }
+
+    /// One refresh of `spec` at a time: the first leads (and records), the others wait for its
+    /// outcome.
+    async fn refresh_flight(&self, spec: &ListSpec, trigger: Trigger) -> Outcome {
+        let lead = {
+            let mut flights = self.flights.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(rx) = flights.get(&spec.name) {
+                Err(rx.clone())
+            } else {
+                let (tx, rx) = watch::channel(None);
+                flights.insert(spec.name.clone(), rx);
+                Ok(tx)
+            }
+        };
+        match lead {
+            Ok(tx) => {
+                let _landing = Landing {
+                    flights: &self.flights,
+                    name: &spec.name,
+                };
+                let outcome = self.fetch_and_record(spec, trigger).await;
+                tx.send_replace(Some(outcome.clone()));
+                outcome
+            }
+            Err(mut rx) => {
+                let seen: Option<Outcome> = match rx.wait_for(Option::is_some).await {
+                    Ok(o) => (*o).clone(),
+                    Err(_) => None,
+                };
+                seen.unwrap_or_else(|| Outcome::Failed(FLIGHT_STOPPED.to_owned()))
+            }
+        }
+    }
+
+    /// REQ: FLT-004, API-002 (ADR-206) — Check now: `spec`'s source as a refresh would get it now
+    /// (this fetcher's client, size limit and timeout; one attempt, without validators, so the
+    /// whole body comes back), a file read, or the inline rules. Stores nothing and records
+    /// nothing: the list's state is as it was.
+    pub async fn read_now(&self, spec: &ListSpec) -> Result<Vec<u8>, String> {
+        match self
+            .read_source(spec, &Conditional::default(), Attempts::One)
+            .await?
+        {
+            Response::Body { data, .. } => Ok(data),
+            Response::NotModified => {
+                Err("the server answered 304 to a request without validators".to_owned())
+            }
+        }
+    }
+
+    /// REQ: FLT-004 (ADR-206) — what a refresh would do with `data` now, by the checks a refresh
+    /// makes against the stored copy: `Updated` (new content it would store, including a held
+    /// download seen again), `Unchanged`, `Held` (why: ADR-147), or `Failed` (why it would be
+    /// refused). Reads only; changes nothing. Blocking: it parses `data`.
+    pub fn judge(&self, spec: &ListSpec, data: &[u8]) -> Outcome {
+        let meta = self.meta(&spec.name);
+        let same_source = meta.source == spec.source.key() && meta.has_content();
+        match judge_body(&meta, same_source, data, self.checks(spec)) {
+            Ok(Judged::Unchanged) => Outcome::Unchanged,
+            Ok(Judged::Held { why, .. }) => Outcome::Held(why),
+            Ok(Judged::Store { .. }) => Outcome::Updated,
+            Err(e) => Outcome::Failed(e),
+        }
+    }
+
+    /// The source of `spec`: a download (with `cond` and up to `attempts`), a file read, or the
+    /// inline rules.
+    async fn read_source(
+        &self,
+        spec: &ListSpec,
+        cond: &Conditional,
+        attempts: Attempts,
+    ) -> Result<Response, String> {
+        match &spec.source {
+            ListSource::Url(url) => {
+                self.download(&spec.name, url, cond, spec.max_bytes, attempts)
+                    .await
+            }
+            ListSource::Path(path) => read_file(path, spec.max_bytes).await,
+            ListSource::Inline(rules) => {
+                let mut text = rules.join("\n");
+                text.push('\n');
+                Ok(Response::Body {
+                    data: text.into_bytes(),
+                    etag: None,
+                    last_modified: None,
+                })
+            }
+        }
+    }
+
+    /// Fetches one list and records the result (the body of [`Fetcher::refresh_one`] and
+    /// [`Fetcher::refresh_now`]).
+    async fn fetch_and_record(&self, spec: &ListSpec, trigger: Trigger) -> Outcome {
         let key = spec.source.key();
         let mut meta = self.meta(&spec.name);
+        let before = meta.clone();
+        let attempts = match trigger {
+            Trigger::Schedule => Attempts::Configured,
+            Trigger::Press => Attempts::One,
+        };
         let same_source = meta.source == key && meta.has_content();
         let cond = if same_source {
             Conditional {
@@ -377,19 +549,7 @@ impl Fetcher {
         let now = unix_now();
         meta.last_attempt = Some(now);
 
-        let fetched = match &spec.source {
-            ListSource::Url(url) => self.download(&spec.name, url, &cond, spec.max_bytes).await,
-            ListSource::Path(path) => read_file(path, spec.max_bytes).await,
-            ListSource::Inline(rules) => {
-                let mut text = rules.join("\n");
-                text.push('\n');
-                Ok(Response::Body {
-                    data: text.into_bytes(),
-                    etag: None,
-                    last_modified: None,
-                })
-            }
-        };
+        let fetched = self.read_source(spec, &cond, attempts).await;
 
         // Set when the content was fine but could not be stored (see `Hold`).
         let mut storage_failed = false;
@@ -439,6 +599,10 @@ impl Fetcher {
             Err(e) => Outcome::Failed(e),
         };
 
+        if trigger == Trigger::Press && self.record_press_miss(spec, before, &meta, &outcome) {
+            return outcome;
+        }
+
         record_outcome(spec, &key, same_source, now, &outcome, &mut meta);
         // REQ: FLT-004 — an inline list that failed waits: for a change if its rules were
         // refused, on the retry ladder if only storing it failed.
@@ -454,6 +618,60 @@ impl Fetcher {
         outcome
     }
 
+    /// REQ: FLT-004 (ADR-206) — a press that didn't make the list current (`outcome` failed or
+    /// held) records why and nothing else: `before` (the list's state before the press) stays,
+    /// not the attempt, not a failure, not a new source or its validators, so the retry ladder is
+    /// as it was. A held download keeps its hash (from `after`), for the second look, schedules
+    /// nothing, and drops a recheck an earlier failed press set, so the second look stays the
+    /// next scheduled refresh or another press. After a failure, a list the schedule found
+    /// healthy and that isn't held gets a refresh of the schedule's own within
+    /// [`PRESS_RECHECK_SECS`], so the press's error doesn't outlive the fault by a whole refresh
+    /// interval: it counts if it fails and clears the error if it works; only ever earlier than
+    /// the schedule. A failing list keeps its ladder, and a held one its second look. Returns
+    /// false (nothing recorded) for a press that worked, which is recorded as any refresh is.
+    fn record_press_miss(
+        &self,
+        spec: &ListSpec,
+        before: ListMeta,
+        after: &ListMeta,
+        outcome: &Outcome,
+    ) -> bool {
+        let (Outcome::Failed(why) | Outcome::Held(why)) = outcome else {
+            return false;
+        };
+        let held = matches!(outcome, Outcome::Held(_));
+        // A hold protects against a source that shrank: its second look stays deliberate (the
+        // next scheduled refresh, or another press), so only a failure on a list that isn't
+        // held (by the schedule or an earlier press) gets the recheck.
+        let recheck = !held
+            && before.consecutive_failures == 0
+            && before.has_content()
+            && before.held_hash.is_none();
+        let mut kept = before;
+        if held {
+            kept.held_hash.clone_from(&after.held_hash);
+            // An earlier failed press's recheck goes too: the source answered, so there is no
+            // fault left for it to clear, and it would bring the second look forward.
+            kept.recheck_at = None;
+        }
+        if recheck {
+            let at = unix_now().saturating_add(PRESS_RECHECK_SECS);
+            kept.recheck_at = Some(kept.recheck_at.map_or(at, |t| t.min(at)));
+        }
+        warn!(
+            list = %spec.name,
+            "list refresh on request {}: {why}",
+            if held { "held" } else { "failed" }
+        );
+        kept.last_error = Some(why.clone());
+        self.put_meta(&spec.name, kept);
+        if recheck {
+            // The loop may be asleep until a later refresh: it works the schedule out again.
+            self.rescheduled.notify_one();
+        }
+        true
+    }
+
     /// The checks a download of `spec` must pass.
     fn checks(&self, spec: &ListSpec) -> Checks {
         Checks {
@@ -467,15 +685,19 @@ impl Fetcher {
         }
     }
 
-    /// One URL download with retries and backoff.
+    /// One URL download, with retries and backoff when `attempts` allows them.
     async fn download(
         &self,
         name: &str,
         url: &str,
         cond: &Conditional,
         max_bytes: u64,
+        attempts: Attempts,
     ) -> Result<Response, String> {
-        let attempts = u32::from(self.settings.retries) + 1;
+        let attempts = match attempts {
+            Attempts::Configured => u32::from(self.settings.retries) + 1,
+            Attempts::One => 1,
+        };
         let mut last = String::new();
         for attempt in 0..attempts {
             if attempt > 0 {
@@ -562,6 +784,7 @@ impl Fetcher {
             tokio::select! {
                 () = tokio::time::sleep(wait) => {}
                 () = self.refresh_now.notified() => self.refresh_and_signal(&list, &changed).await,
+                () = self.rescheduled.notified() => {}
                 r = specs.changed() => if r.is_err() { return },
             }
         }
@@ -596,6 +819,8 @@ fn record_outcome(
     outcome: &Outcome,
     meta: &mut ListMeta,
 ) {
+    // REQ: FLT-004 (ADR-206) — this is the refresh a recheck waited for (or a later one).
+    meta.recheck_at = None;
     match outcome {
         Outcome::Updated | Outcome::Unchanged => {
             meta.last_success = Some(now);
@@ -641,6 +866,68 @@ struct Checks {
     max_shrink_percent: u8,
 }
 
+/// What the checks of a refresh make of a body, against the stored copy ([`judge_body`]).
+enum Judged {
+    /// The stored copy has this content.
+    Unchanged,
+    /// REQ: FLT-004 (ADR-147) — it shrank too much: held for a second look, with why.
+    Held { hash: String, why: String },
+    /// New content to store; `second_look`: the download held before, served again.
+    Store {
+        hash: String,
+        lines: u64,
+        second_look: bool,
+    },
+}
+
+/// The checks a downloaded body must pass, and what a refresh does with it, against `meta` (the
+/// stored copy's; `same_source`: it came from the same source). Reads only: Check now asks it
+/// too ([`Fetcher::judge`]). `Err` is why the content is refused. Blocking (it parses `data`).
+fn judge_body(
+    meta: &ListMeta,
+    same_source: bool,
+    data: &[u8],
+    checks: Checks,
+) -> Result<Judged, String> {
+    sanity_check(data)?;
+    usable_check(data, checks.max_invalid_percent)?;
+    let hash = content_hash(data);
+    if same_source && meta.content_hash.as_deref() == Some(hash.as_str()) {
+        return Ok(Judged::Unchanged);
+    }
+    let lines = count_lines(data);
+    let second_look = meta.held_hash.as_deref() == Some(hash.as_str());
+    // REQ: FLT-004 (ADR-147) — a list that suddenly lost most of its lines (a truncated
+    // mirror, a source mid-rewrite) waits for the source to serve the same content again.
+    if same_source
+        && meta.lines >= SHRINK_MIN_LINES
+        && lines.saturating_mul(100)
+            < meta
+                .lines
+                .saturating_mul(100 - u64::from(checks.max_shrink_percent.min(100)))
+        && !second_look
+    {
+        let why = shrink_message(meta.lines, lines, checks.max_shrink_percent);
+        return Ok(Judged::Held { hash, why });
+    }
+    Ok(Judged::Store {
+        hash,
+        lines,
+        second_look,
+    })
+}
+
+/// REQ: FLT-004 (ADR-147, ADR-206) — why a download that shrank is held, and what takes it at
+/// once: a manual refresh of the list, while the source still serves the same content.
+fn shrink_message(from: u64, to: u64, max_shrink_percent: u8) -> String {
+    format!(
+        "it shrank from {from} to {to} lines, more than [filter] max_shrink_percent \
+         ({max_shrink_percent} %) allows; the previous copy stays in use until a later refresh \
+         brings the same content (Refresh now on the Lists page, or SIGUSR1, takes it at once \
+         while the source still serves it)"
+    )
+}
+
 /// Checks a downloaded body and stores it if it differs from the stored copy. Updates the
 /// content fields of `meta`; the caller sets source and validators on success. Blocking.
 fn accept_body(
@@ -652,39 +939,29 @@ fn accept_body(
     now: u64,
     checks: Checks,
 ) -> Result<Outcome, Rejected> {
-    sanity_check(data).map_err(Rejected::Content)?;
-    usable_check(data, checks.max_invalid_percent).map_err(Rejected::Content)?;
-    let hash = content_hash(data);
-    if same_source && meta.content_hash.as_deref() == Some(hash.as_str()) {
-        return Ok(Outcome::Unchanged);
-    }
-    let lines = count_lines(data);
-    // REQ: FLT-004 (ADR-147) — a list that suddenly lost most of its lines (a truncated
-    // mirror, a source mid-rewrite) waits for the source to serve the same content again.
-    if same_source
-        && meta.lines >= SHRINK_MIN_LINES
-        && lines.saturating_mul(100)
-            < meta
-                .lines
-                .saturating_mul(100 - u64::from(checks.max_shrink_percent.min(100)))
-        && meta.held_hash.as_deref() != Some(hash.as_str())
-    {
-        meta.held_hash = Some(hash);
-        return Ok(Outcome::Held(format!(
-            "it shrank from {} to {lines} lines, more than [filter] max_shrink_percent ({} %) \
-             allows; the previous copy stays in use until a later refresh brings the same \
-             content (\"Refresh now\" accepts it)",
-            meta.lines, checks.max_shrink_percent
-        )));
-    }
-    if meta.held_hash.as_deref() == Some(hash.as_str()) {
-        info!(
-            list = name,
-            from = meta.lines,
-            to = lines,
-            "list shrank; the source served the same content again, so it's accepted"
-        );
-    }
+    let (hash, lines) =
+        match judge_body(meta, same_source, data, checks).map_err(Rejected::Content)? {
+            Judged::Unchanged => return Ok(Outcome::Unchanged),
+            Judged::Held { hash, why } => {
+                meta.held_hash = Some(hash);
+                return Ok(Outcome::Held(why));
+            }
+            Judged::Store {
+                hash,
+                lines,
+                second_look,
+            } => {
+                if second_look {
+                    info!(
+                        list = name,
+                        from = meta.lines,
+                        to = lines,
+                        "list shrank; the source served the same content again, so it's accepted"
+                    );
+                }
+                (hash, lines)
+            }
+        };
     store
         .save_source(name, data)
         .map_err(|e| Rejected::Storage(format!("cannot store source: {e}")))?;
@@ -695,8 +972,16 @@ fn accept_body(
     Ok(Outcome::Updated)
 }
 
-/// When a list should next be refreshed (unix seconds).
+/// When a list should next be refreshed (unix seconds): when its schedule says, or a recheck
+/// after a press if that comes first (REQ: FLT-004, ADR-206: never later).
 fn next_attempt(spec: &ListSpec, meta: &ListMeta) -> u64 {
+    let at = scheduled_attempt(spec, meta);
+    meta.recheck_at.map_or(at, |t| at.min(t))
+}
+
+/// When the schedule refreshes a list next (unix seconds): a refresh interval after the last
+/// attempt, or the retry ladder after a failure.
+fn scheduled_attempt(spec: &ListSpec, meta: &ListMeta) -> u64 {
     let Some(last) = meta.last_attempt else {
         return 0;
     };
@@ -910,6 +1195,47 @@ mod tests {
                 "attempt {attempt}: {d}"
             );
         }
+    }
+
+    /// REQ: FLT-004 (ADR-147, ADR-206) — the reason a held list shows names what takes it at
+    /// once: Refresh now on the Lists page, or `SIGUSR1` (there was no "Refresh now" before).
+    #[test]
+    fn flt_004_the_shrink_message_names_refresh_now_and_sigusr1() {
+        let meta = ListMeta {
+            source: "https://example.com/l.txt".into(),
+            content_hash: Some("an older copy".into()),
+            lines: 2000,
+            ..ListMeta::default()
+        };
+        // 600 lines of one name: only the line count matters here.
+        let data = "b.example.com\n".repeat(600);
+        let checks = Checks {
+            max_invalid_percent: 50,
+            max_shrink_percent: 50,
+        };
+        let Ok(Judged::Held { why, .. }) = judge_body(&meta, true, data.as_bytes(), checks) else {
+            panic!("a 70 % shrink wasn't held");
+        };
+        assert_eq!(
+            why,
+            "it shrank from 2000 to 600 lines, more than [filter] max_shrink_percent (50 %) \
+             allows; the previous copy stays in use until a later refresh brings the same \
+             content (Refresh now on the Lists page, or SIGUSR1, takes it at once while the \
+             source still serves it)"
+        );
+        // The same body seen again is taken (the second look), and nothing above stored it.
+        let held = ListMeta {
+            held_hash: Some(content_hash(data.as_bytes())),
+            ..meta
+        };
+        assert!(matches!(
+            judge_body(&held, true, data.as_bytes(), checks),
+            Ok(Judged::Store {
+                second_look: true,
+                lines: 600,
+                ..
+            })
+        ));
     }
 
     #[test]

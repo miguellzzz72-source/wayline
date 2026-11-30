@@ -63,7 +63,8 @@ impl Allowed {
 /// REQ: CLU-004 (ADR-174; final review, N5) — `federated.rs` outside `answer`: each `Backend`
 /// method of `Federated` asks this node's own backend for its part (`self.local.<method>(..)`),
 /// and its callers are what the scan checks. By function, method and count (`clients` also reads
-/// this node's identities), not one entry for the file: a federating call moved into code that
+/// this node's identities, and, for a device named only by its MAC with no identity in its row,
+/// this node's own identity of it by name: ADR-211), not one entry for the file: a federating call moved into code that
 /// runs on the runtime (`rpc_handler`, `remote_tail`), or swapped for another in its function, is
 /// seen.
 const FEDERATED_OWN_PARTS: &[(&str, &str, usize)] = &[
@@ -79,6 +80,7 @@ const FEDERATED_OWN_PARTS: &[(&str, &str, usize)] = &[
     ("client_rhythm", "client_rhythm", 1),
     ("clients", "clients", 1),
     ("clients", "identities", 1),
+    ("clients", "identity", 1),
     ("config_entries", "config_entries", 1),
     ("config_version", "config_version", 1),
     ("exemplars", "exemplars", 1),

@@ -463,6 +463,70 @@ name = "iot"
     );
 }
 
+/// REQ: DNS-019, UPS-007 (ADR-199) — a selection says when a client group's own `upstreams`
+/// chose it: only when no explicit `[[route]]` matches. An explicit route of the same depth (a
+/// `match_group` or `match_qtype` route, written first) or a longer one wins and isn't marked;
+/// nor is the default group. The precedence itself is ADR-096's, unchanged.
+#[test]
+fn ups_007_a_selection_says_when_a_groups_own_upstreams_chose_it() {
+    let r = router(
+        r#"[[upstream]]
+name = "a"
+url = "udp://127.0.0.1:9"
+[[upstream_group]]
+name = "default"
+members = ["a"]
+[[upstream_group]]
+name = "family"
+members = ["a"]
+[[upstream_group]]
+name = "lan"
+members = ["a"]
+[[route]]
+match_suffix = ["168.192.in-addr.arpa"]
+upstream_group = "lan"
+[[route]]
+match_group = ["kids"]
+match_qtype = ["PTR"]
+upstream_group = "family"
+[[group]]
+name = "kids"
+upstreams = "family"
+[[group]]
+name = "guest"
+upstreams = "lan"
+"#,
+    )
+    .unwrap();
+    let pick = |name: &str, qtype: u16, groups: &[&str]| {
+        let s = r.select(&q(name, qtype), groups).unwrap();
+        (s.group.name.clone(), s.routed, s.by_group_upstreams)
+    };
+    assert_eq!(
+        pick("example.org", rtype::A, &["kids"]),
+        ("family".into(), true, true),
+        "the group's own upstreams"
+    );
+    assert_eq!(
+        pick("5.0.0.10.in-addr.arpa", rtype::PTR, &["kids"]),
+        ("family".into(), true, false),
+        "an explicit route of the same depth, to the same upstream group"
+    );
+    assert_eq!(
+        pick("20.1.168.192.in-addr.arpa", rtype::PTR, &["guest"]),
+        ("lan".into(), true, false),
+        "a longer explicit route, to the same upstream group"
+    );
+    assert_eq!(
+        pick("5.0.0.10.in-addr.arpa", rtype::PTR, &["guest"]),
+        ("lan".into(), true, true)
+    );
+    assert_eq!(
+        pick("example.org", rtype::A, &[]),
+        ("default".into(), false, false)
+    );
+}
+
 /// REQ: DNS-022 — a stub upstream's health check asks its zone's SOA (its servers are
 /// authoritative only); other upstreams keep asking the root's NS.
 #[test]
@@ -503,4 +567,62 @@ upstream_group = "corp"
     );
     let s = r.select(&q("www.corp.example", rtype::A), &[] as &[&str]);
     assert_eq!(s.unwrap().group.name, "corp");
+}
+
+/// REQ: DNS-019, UPS-007 (ADR-199, ADR-204) — the routes built again over the running upstreams
+/// by a reload that changed only the groups mark a selection exactly as a whole new router
+/// does: a group's own `upstreams` chose it (so a private reverse lookup stays answered here),
+/// an explicit `[[route]]` did not.
+#[test]
+fn dns_019_a_routes_only_reload_marks_selections_like_a_new_router() {
+    let head = r#"[[upstream]]
+name = "a"
+url = "udp://127.0.0.1:9"
+[[upstream_group]]
+name = "default"
+members = ["a"]
+[[upstream_group]]
+name = "family"
+members = ["a"]
+[[upstream_group]]
+name = "lan"
+members = ["a"]
+[[route]]
+match_suffix = ["168.192.in-addr.arpa"]
+upstream_group = "lan"
+"#;
+    let before = format!("{head}[[group]]\nname = \"kids\"\nupstreams = \"family\"\n");
+    let after = format!(
+        "{head}[[group]]\nname = \"kids\"\nupstreams = \"lan\"\n[[group]]\nname = \"guest\"\nupstreams = \"family\"\n"
+    );
+    let running = router(&before).unwrap();
+    let reloaded = running.with_routes_from(&config(&after)).unwrap();
+    let fresh = router(&after).unwrap();
+    for (name, qtype, groups) in [
+        ("example.org", rtype::A, vec!["kids"]),
+        ("5.0.0.10.in-addr.arpa", rtype::PTR, vec!["kids"]),
+        ("20.1.168.192.in-addr.arpa", rtype::PTR, vec!["kids"]),
+        ("5.0.0.10.in-addr.arpa", rtype::PTR, vec!["guest"]),
+        ("example.org", rtype::A, vec!["guest"]),
+        ("example.org", rtype::A, vec![]),
+    ] {
+        let pick = |r: &Router| {
+            let s = r.select(&q(name, qtype), &groups).unwrap();
+            (s.group.name.clone(), s.routed, s.by_group_upstreams)
+        };
+        assert_eq!(pick(&reloaded), pick(&fresh), "{name} {qtype} {groups:?}");
+    }
+    // a private reverse lookup of a device in `kids`: its group's upstreams chose it, so it is
+    // answered here (ADR-199); the explicit reverse-zone route is not a group's own choice
+    let s = reloaded
+        .select(&q("5.0.0.10.in-addr.arpa", rtype::PTR), &["kids"])
+        .unwrap();
+    assert!(s.routed && s.by_group_upstreams);
+    let s = reloaded
+        .select(&q("20.1.168.192.in-addr.arpa", rtype::PTR), &["kids"])
+        .unwrap();
+    assert!(
+        s.routed && !s.by_group_upstreams,
+        "the longer explicit route wins"
+    );
 }

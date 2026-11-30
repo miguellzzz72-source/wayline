@@ -658,6 +658,8 @@ pub(crate) fn render(src: &Sources) -> String {
         render_lists(&mut w, &l.fetcher, &src.config.load());
         render_filter(&mut w, &l);
     }
+    // REQ: FLT-004, OBS-005 (ADR-206) — Check now and Refresh now run on this node.
+    crate::list_now::render_metrics(&mut w);
     render_shadow(&mut w, &src.shadow);
     render_traces(&mut w, src);
     render_lookup_mode(&mut w, src);
@@ -1185,6 +1187,20 @@ fn render_dnssec(w: &mut PromWriter, s: &wayline_upstream::dnssec::Stats) {
         "Negative answers made from cached, validated NSEC ranges instead of asking upstream (RFC 8198).",
     )
     .sample("wayline_dnssec_synthesized_total", &[], s.synthesized.load(Relaxed));
+    // REQ: DNS-011, UPS-006 (ADR-201) — bogus answers validated again at another member.
+    let name = "wayline_dnssec_retries_total";
+    let f = w.family(
+        name,
+        "counter",
+        "Bogus answers validated once more through another upstream of the group, by what that gave: served (its secure or insecure answer replaced the bogus one), bogus (bogus there too), failed (nothing to serve: no answer in time, an indeterminate verdict, or an upstream failure).",
+    );
+    for (result, v) in [
+        ("served", &s.retry_served),
+        ("bogus", &s.retry_bogus),
+        ("failed", &s.retry_failed),
+    ] {
+        f.sample(name, &[("result", result)], v.load(Relaxed));
+    }
 }
 
 /// REQ: CLU-007 — query-log ship mode, sending and receiving.
@@ -1692,7 +1708,14 @@ fn render_upstream_connections(w: &mut PromWriter, router: &Router) {
 
 /// REQ: OBS-005, OBS-011 — series built from events by the aggregator: upstream latency
 /// histograms, the upstream-wait stage, blocks by group and list, opt-in per-client counts.
-/// REQ: FLT-005 (ADR-050) — queries per group and status (bounded: at most 64 groups).
+/// REQ: FLT-005 (ADR-050) — queries per group and status (bounded: the first 64 groups by
+/// name, then one shared row).
+///
+/// REQ: OBS-005 (ADR-050) — the shared row (every group past the 64th, and a row whose number
+/// the group table no longer has: a query counted just before a reload) is written once as
+/// `group="other"` with `shared="true"`. The mark tells it apart from a group named `other`,
+/// as the Flow page's folded node is told apart by its mark, not by its name: that group keeps
+/// its own series, and no series is written twice.
 fn render_groups(
     w: &mut PromWriter,
     counts: &[[u64; wayline_telemetry::N_STATUS]],
@@ -1701,24 +1724,66 @@ fn render_groups(
     w.family(
         "wayline_group_queries_total",
         "counter",
-        "Queries by the client's primary group and how they were answered.",
+        "Queries by the client's primary group and how they were answered (group=\"other\" with shared=\"true\": queries of no group in the table).",
     );
+    let mut shared = [0u64; wayline_telemetry::N_STATUS];
     for (g, row) in counts.iter().enumerate() {
-        let group = groups
+        let Some(group) = groups
             .get(g)
-            .map_or_else(|| "other".to_owned(), |g| g.name.to_string());
+            .filter(|_| g < wayline_telemetry::export::NAMED_GROUP_ROWS)
+        else {
+            for (n, add) in shared.iter_mut().zip(row) {
+                *n = n.saturating_add(*add);
+            }
+            continue;
+        };
         for (si, n) in row.iter().enumerate() {
             if *n > 0
                 && let Some(st) = wayline_telemetry::Status::ALL.get(si)
             {
                 w.sample(
                     "wayline_group_queries_total",
-                    &[("group", group.as_str()), ("status", st.label())],
+                    &[("group", &*group.name), ("status", st.label())],
                     *n,
                 );
             }
         }
     }
+    for (si, n) in shared.iter().enumerate() {
+        if *n > 0
+            && let Some(st) = wayline_telemetry::Status::ALL.get(si)
+        {
+            w.sample(
+                "wayline_group_queries_total",
+                &[
+                    ("group", "other"),
+                    ("shared", "true"),
+                    ("status", st.label()),
+                ],
+                *n,
+            );
+        }
+    }
+}
+
+/// The pipeline stages' histograms.
+fn render_stages(w: &mut PromWriter, ex: &wayline_telemetry::export::Exported) {
+    w.family(
+        "wayline_stage_duration_seconds",
+        "histogram",
+        "Time spent in a pipeline stage, per query that went through it (stage=upstream: waiting for upstreams; stage=dnssec: the DNSSEC validation's own time for the query's own miss, after its answer arrived, within the upstream stage).",
+    )
+    .histogram(
+        "wayline_stage_duration_seconds",
+        &[("stage", "upstream")],
+        &ex.stage_upstream,
+    )
+    // REQ: OBS-001, DNS-011 (ADR-202) — the validation's own time, built the same way.
+    .histogram(
+        "wayline_stage_duration_seconds",
+        &[("stage", "dnssec")],
+        &ex.stage_dnssec,
+    );
 }
 
 fn render_exported(w: &mut PromWriter, src: &Sources) {
@@ -1728,16 +1793,7 @@ fn render_exported(w: &mut PromWriter, src: &Sources) {
         let agg = src.pipeline.telemetry.aggregates();
         (agg.exported.clone(), src.pipeline.current())
     };
-    w.family(
-        "wayline_stage_duration_seconds",
-        "histogram",
-        "Time spent in a pipeline stage, per query that went through it (stage=upstream: waiting for upstreams).",
-    )
-    .histogram(
-        "wayline_stage_duration_seconds",
-        &[("stage", "upstream")],
-        &ex.stage_upstream,
-    );
+    render_stages(w, &ex);
 
     w.family(
         "wayline_upstream_duration_seconds",
@@ -1771,24 +1827,28 @@ fn render_exported(w: &mut PromWriter, src: &Sources) {
         "counter",
         "Blocked queries by the client's primary group and the deciding list (quick, schedule, answer_ip: no list decided).",
     );
-    let mut blocked: Vec<_> = ex.blocked.iter().collect();
-    blocked.sort();
-    for ((g, l), n) in blocked {
-        let group = groups
-            .get(usize::from(*g))
-            .map_or_else(|| "unknown".to_owned(), |g| g.name.to_string());
+    // REQ: OBS-005 (ADR-050) — one sample per label set. Blocks under group numbers the table no
+    // longer has (`unknown`, a reload shrank it while they were on their way), under list
+    // numbers no list has (`unknown`), and past the pair cap (`other`, which a group and a list
+    // both named `other` share) are summed, never written as the same series twice. Scrape time
+    // only, off the query path.
+    let mut blocked: std::collections::BTreeMap<(&str, &str), u64> =
+        std::collections::BTreeMap::new();
+    for ((g, l), n) in &ex.blocked {
+        let group = groups.get(usize::from(*g)).map_or("unknown", |g| &*g.name);
         let list = wayline_telemetry::export::blocked_label(*l, &lists);
-        w.sample(
-            "wayline_blocked_total",
-            &[("group", group.as_str()), ("list", list)],
-            *n,
-        );
+        let total = blocked.entry((group, list)).or_insert(0);
+        *total = total.saturating_add(*n);
     }
     if ex.blocked_other > 0 {
+        let total = blocked.entry(("other", "other")).or_insert(0);
+        *total = total.saturating_add(ex.blocked_other);
+    }
+    for ((group, list), n) in blocked {
         w.sample(
             "wayline_blocked_total",
-            &[("group", "other"), ("list", "other")],
-            ex.blocked_other,
+            &[("group", group), ("list", list)],
+            n,
         );
     }
 

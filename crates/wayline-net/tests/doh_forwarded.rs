@@ -12,7 +12,7 @@
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering::Relaxed;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -673,4 +673,149 @@ async fn dns_003_per_address_limit_counts_the_proxy_with_xff() {
     assert_eq!(st, 200, "the first one still serves");
     assert_eq!(seen.lock().unwrap().len(), 2);
     server.shutdown().await;
+}
+
+// ---- the refusal lines
+
+/// Every `wayline_net` line any thread of this test binary writes: its whole text (message, then
+/// fields), with the thread that wrote it. `tracing-subscriber` is not a dependency, so this is the
+/// thirty lines `proxy.rs`'s own tests use.
+#[derive(Clone, Default)]
+struct Lines(Arc<Mutex<Vec<(std::thread::ThreadId, String)>>>);
+
+impl tracing::Subscriber for Lines {
+    fn enabled(&self, meta: &tracing::Metadata<'_>) -> bool {
+        meta.target().starts_with("wayline_net")
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, event: &tracing::Event<'_>) {
+        struct Text(String);
+        impl tracing::field::Visit for Text {
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                use std::fmt::Write as _;
+                let _ = if field.name() == "message" {
+                    write!(self.0, "{value:?}")
+                } else {
+                    write!(self.0, " {}={value:?}", field.name())
+                };
+            }
+        }
+        let mut text = Text(String::new());
+        event.record(&mut text);
+        // A failed assertion elsewhere must not turn every later line of the binary into a panic.
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push((std::thread::current().id(), text.0));
+    }
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+impl Lines {
+    /// The lines this thread wrote, copied out (no lock is held while a test asserts). A test's
+    /// listeners run on its own current-thread runtime, so their lines are its thread's.
+    fn mine(&self) -> Vec<String> {
+        let me = std::thread::current().id();
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .filter(|(t, _)| *t == me)
+            .map(|(_, l)| l.clone())
+            .collect()
+    }
+
+    /// The one line this thread wrote that contains `marker`.
+    fn one(&self, marker: &str) -> String {
+        let found: Vec<String> = self
+            .mine()
+            .into_iter()
+            .filter(|l| l.contains(marker))
+            .collect();
+        assert_eq!(
+            found.len(),
+            1,
+            "one line of this test with `{marker}`: {found:?}"
+        );
+        found[0].clone()
+    }
+}
+
+/// The subscriber for every thread, installed by the first test that asks. Tests run in parallel,
+/// and a thread's own subscriber can miss a line: while only one subscriber exists, tracing-core
+/// takes a log site's interest from the default of the thread that reaches it first (another
+/// test's, with no subscriber) and keeps it.
+fn log() -> &'static Lines {
+    static LOG: OnceLock<Lines> = OnceLock::new();
+    LOG.get_or_init(|| {
+        let lines = Lines::default();
+        tracing::subscriber::set_global_default(lines.clone())
+            .expect("no other test in this binary sets a global subscriber");
+        lines
+    })
+}
+
+/// REQ: DNS-003, DNS-020 (ADR-194) — a refusal's log line names its reason as the counter labels
+/// it (`unlisted_peer`, `no_client_address`) and, for a missing client address, the kind of what
+/// was refused: which `X-Forwarded-For` problem, or which PROXY header. Never a header's value.
+/// An accepted request, on the connection of a refused one, writes nothing.
+#[tokio::test]
+async fn dns_003_a_refusal_line_names_its_reason() {
+    let lines = log();
+    // A site another thread registered just before the subscriber existed gets its interest again.
+    tracing::callsite::rebuild_interest_cache();
+
+    let (behind_xff, _, stats) = server(xff);
+    let addr = behind_xff.local_addr();
+    let mut other = tcp_from("127.0.0.1", addr).await;
+    assert!(closes(&mut other).await, "an unlisted peer is closed");
+    assert!(until(|| stats.unlisted_peer.load(Relaxed) == 1).await);
+    let (mut c, _conn) = h2_from("127.0.0.2", addr, "dns.test", b"").await;
+    let (st, _) = send(
+        &mut c,
+        get("/dns-query", &[("x-forwarded-for", "192.0.2.7:4711")]),
+    )
+    .await;
+    assert_eq!(st, 403);
+    let (st, _) = send(
+        &mut c,
+        get("/dns-query", &[("x-forwarded-for", "192.0.2.7")]),
+    )
+    .await;
+    assert_eq!(st, 200, "a bare address on the same connection is answered");
+    behind_xff.shutdown().await;
+
+    let (behind_proxy, _, stats) = server(proxied("127.0.0.1/32"));
+    let mut s = tcp_from("127.0.0.1", behind_proxy.local_addr()).await;
+    s.write_all(&addressless()[0].1).await.unwrap();
+    assert!(closes(&mut s).await, "LOCAL is refused");
+    assert!(until(|| stats.no_client_address.load(Relaxed) == 1).await);
+    behind_proxy.shutdown().await;
+
+    let unlisted = lines.one("trusted_proxies doesn't list");
+    assert!(unlisted.contains("reason=\"unlisted_peer\""), "{unlisted}");
+    let forwarded = lines.one("X-Forwarded-For");
+    for want in [
+        "reason=\"no_client_address\"",
+        "kind=\"xff_unusable\"",
+        "isn't a bare IP address",
+        "or isn't text",
+    ] {
+        assert!(forwarded.contains(want), "no `{want}` in: {forwarded}");
+    }
+    for never in ["192.0.2.7", "4711"] {
+        assert!(!forwarded.contains(never), "`{never}` is in: {forwarded}");
+    }
+    let local = lines.one("LOCAL");
+    for want in ["reason=\"no_client_address\"", "kind=\"proxy_local\""] {
+        assert!(local.contains(want), "no `{want}` in: {local}");
+    }
+    // The three refusals and nothing else: the answered request added no line.
+    let mine = lines.mine();
+    assert_eq!(mine.len(), 3, "the three refusal lines only: {mine:?}");
 }

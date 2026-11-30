@@ -756,8 +756,15 @@ pub struct ExplainLine {
 pub struct ExplainRoute {
     /// Upstream group.
     pub group: String,
-    /// An explicit route matched (not just the default group).
+    /// A route chose the upstream group (an explicit `[[route]]`, or the client group's own
+    /// upstream servers: `source` says which), not just the default group.
     pub routed: bool,
+    /// REQ: FLT-013, API-011, DNS-019 (ADR-199) — what chose the upstream group: `route` (an
+    /// explicit `[[route]]`), `group_upstreams` (the client group's own upstream servers,
+    /// `[[group]] upstreams`), or `default`. A reverse lookup of a private address is forwarded
+    /// only by a `route`.
+    #[schema(example = "group_upstreams")]
+    pub source: String,
 }
 
 /// A filter list and its download state.
@@ -932,7 +939,9 @@ pub struct ClientInfo {
     #[schema(example = "camera")]
     pub kind: Option<String>,
     /// REQ: OBS-025 — what it looks like (the identity of the first of its addresses that was
-    /// seen), without the evidence (`GET /api/v1/clients/{id}/identity` has it).
+    /// seen; for a device named only by its MAC, of an address where that MAC is recognized as the
+    /// device now, FLT-006, ADR-211), without the evidence (`GET /api/v1/clients/{id}/identity`
+    /// has it).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub identity: Option<DeviceIdentity>,
 }
@@ -997,11 +1006,11 @@ pub struct DeviceIdentity {
 /// REQ: FLT-006, API-010 (ADR-183) — how an address is recognized on the node that answered, and
 /// the MAC a device at that address could be named by. A device named by that MAC (`[[client]]
 /// match = ["aa:bb:cc:dd:ee:ff"]`) is recognized wherever the MAC is seen, and so are the rules
-/// that name it. `mac`, `macFrom` and `macShared` go only to a caller who may read the devices
-/// (`/api/v1/clients`: a person signed in with a session or an API token of any role, or an agent
-/// token with `config:read` that isn't restricted to a group; not a display session); anyone else
-/// gets the rest. The MAC may also be missing because the node's query-log privacy level hides
-/// clients (2 and above leave out `recognition` altogether).
+/// that name it. `mac`, `macFrom`, `macShared` and `macWithheld` go only to a caller who may read
+/// the devices (`/api/v1/clients`: a person signed in with a session or an API token of any role,
+/// or an agent token with `config:read` that isn't restricted to a group; not a display session);
+/// anyone else gets the rest. The MAC may also be missing because the node's query-log privacy
+/// level hides clients (2 and above leave out `recognition` altogether).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct DeviceRecognition {
@@ -1031,12 +1040,43 @@ pub struct DeviceRecognition {
     /// the naming dialog doesn't offer it as one device's.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub mac_shared: bool,
+    /// REQ: FLT-006, API-010, OBS-005 (ADR-210) — why no router's MAC is offered, when a router's
+    /// row for this address (this node's router's, or another full member's) reaches the node that
+    /// answered and `mac` is missing: `router_stale` (this node's router's list is more than 15
+    /// minutes old: its last answer), `router_uncertain` (this node's router isn't sure which device
+    /// is at the address: two MACs at it, its MAC at another address too, or only a last-known
+    /// address), `unusable_mac` (the row's MAC is empty, all zero, multicast or doesn't parse),
+    /// `member_withheld` (another full member's router isn't sure of the address, or the members
+    /// disagree about it), or `router_macs_off` (`[clients] router_macs = false`). Never given with
+    /// `mac`, and not for an offline client's row or an address no router lists. Like `mac`, only
+    /// for a caller who may read the devices. A value a reader doesn't know means no reason it can
+    /// show (read as text, so a later value doesn't fail the read).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<MacWithheld>, example = "router_stale")]
+    pub mac_withheld: Option<String>,
     /// True when the MAC is locally administered (a "private" Wi-Fi address the device made up):
-    /// it stays the same on a network unless the device is set to change it. Unlike `mac`, `macFrom`
-    /// and `macShared` it is shown, with `device` and `identifiedBy`, to every caller who may read
+    /// it stays the same on a network unless the device is set to change it. Unlike `mac`, `macFrom`,
+    /// `macShared` and `macWithheld` it is shown, with `device` and `identifiedBy`, to every caller who may read
     /// identities, including one who may not read MACs: one bit, which names no device and no MAC.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub mac_randomized: bool,
+}
+
+/// REQ: FLT-006, API-010, OBS-005 (ADR-210) — the values `DeviceRecognition::mac_withheld` takes,
+/// listed for the schema (the field is read as text, so a value added later doesn't fail a read).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum MacWithheld {
+    /// This node's router's list is more than 15 minutes old (its last answer).
+    RouterStale,
+    /// This node's router isn't sure which device is at the address.
+    RouterUncertain,
+    /// The router's MAC for the address is empty, all zero, multicast or doesn't parse.
+    UnusableMac,
+    /// Another full member's router isn't sure of the address, or the members disagree about it.
+    MemberWithheld,
+    /// `[clients] router_macs = false`.
+    RouterMacsOff,
 }
 
 /// REQ: OBS-025 — the evidence behind an identity.
@@ -1289,6 +1329,74 @@ pub struct CheckResult {
     pub rules: Option<u64>,
     /// Lists: up to 10 lines that were invalid or unsupported, with why.
     pub warnings: Vec<String>,
+}
+
+/// REQ: FLT-004, API-002 (ADR-206) — what Check now or Refresh now did with one configured list,
+/// on the node that downloads lists (this node, or in a cluster the primary).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+#[schema(example = json!({
+    "list": "hagezi-pro", "node": "home-dns", "op": "check", "ok": true, "outcome": "unchanged",
+    "detail": "227434 rules from 227512 lines (12 invalid, 0 unsupported), 5049934 bytes: the same as the stored copy",
+    "elapsedMs": 840, "bytes": 5_049_934, "lines": 227_512, "rules": 227_434, "invalidLines": 12,
+    "unsupportedLines": 0, "warnings": ["line 17: example..com (not a domain)"], "enabled": true
+}))]
+pub struct ListNowResult {
+    /// The list.
+    pub list: String,
+    /// The node that downloaded (or read) it: this node, or in a cluster the primary, where lists
+    /// are downloaded.
+    pub node: String,
+    /// `check` (changes nothing) or `refresh`.
+    pub op: String,
+    /// The list is current now: `outcome` is `updated` or `unchanged` (for a check: the source
+    /// answered with a list a refresh would take, with rules in it).
+    pub ok: bool,
+    /// What the refresh did, or for a check what a refresh would do now: `updated` (new content
+    /// stored, and the filter compiled again; a check: new content a refresh would store),
+    /// `unchanged` (the stored copy is current: a 304, or the same content), `held` (it lost more
+    /// lines than `[filter] max_shrink_percent` allows: kept for a second look, the previous copy
+    /// stays in use; ADR-147), or `failed` (nothing stored; the previous copy stays in use).
+    pub outcome: String,
+    /// What was seen, in words.
+    pub detail: String,
+    /// Why not: the server's, the file's, or the parser's own message where there is one (for a
+    /// held list, why it was held). An agent is told only that a download didn't arrive, and why
+    /// a body was refused without the text of its lines; for a list read from a local file,
+    /// anyone but an administrator gets the Lists page's generic reason (AGT-009, ADR-180).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    /// How long it took.
+    pub elapsed_ms: u64,
+    /// Check: the size of what the source answered. Refresh: the stored copy's. Absent when there
+    /// is none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bytes: Option<u64>,
+    /// Check: the lines of what the source answered. Refresh: the stored copy's.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lines: Option<u64>,
+    /// Check: the rules the compiler would use.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rules: Option<u64>,
+    /// Check: lines that are neither rules nor comments.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub invalid_lines: Option<u64>,
+    /// Check: rules of a kind DNS filtering doesn't do (cosmetic rules, modifiers it ignores).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unsupported_lines: Option<u64>,
+    /// Check: up to 10 lines it couldn't use, with why. An agent gets how many and why instead,
+    /// never text of the lines. For a list read from a local file, anyone but an administrator
+    /// gets that when the file works, and nothing (nor `detail` or the counts) when it doesn't
+    /// (AGT-009, ADR-180).
+    #[serde(default)]
+    pub warnings: Vec<String>,
+    /// The list is switched on. A list that is off is checked and refreshed too (its copy is kept
+    /// for when it's switched on) but isn't used for blocking.
+    pub enabled: bool,
+    /// Refresh: the list's state afterwards, as `GET /api/v1/lists` shows it (`ok`, `failed`,
+    /// `pending`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
 }
 
 /// REQ: OBS-010 (T9.6) — an alert that is firing now.

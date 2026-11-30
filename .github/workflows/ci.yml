@@ -321,6 +321,11 @@ jobs:
             https://github.com/miguellzzz72-source/wayline/releases/download/edge/wayline-x86_64-linux
           chmod +x "$RUNNER_TEMP/wayline-old"
           bash deploy/cluster/upgrade-e2e.sh "$RUNNER_TEMP/wayline-old" target/bench-fast/wayline
+      # REQ: DNS-003, DNS-020 (ADR-039, ADR-194) — DNS over HTTPS against a running node: dig +https
+      # and curl over HTTP/2 and HTTP/1.1, a client ID in the path, PROXY v2 before TLS, and
+      # X-Forwarded-For from a listed peer (an unlisted one closed, a refusal on each HTTP version).
+      - name: DNS over HTTPS (TLS, PROXY v2, X-Forwarded-For)
+        run: bash deploy/doh-e2e.sh target/bench-fast/wayline
       # REQ: DNS-011 (T6.1) — DNSSEC validation against the real DNS tree (needs internet).
       - name: DNSSEC validation (live)
         run: bash deploy/dnssec-e2e.sh target/bench-fast/wayline

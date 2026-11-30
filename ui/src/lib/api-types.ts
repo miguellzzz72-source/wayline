@@ -16,7 +16,9 @@ export interface paths {
          * @description The alerts firing at this moment and the last delivery to each destination (with its
          *     error, if it failed). Rules are checked on the cluster's primary; on another node
          *     `evaluating` is false. The destinations and rules themselves are configuration:
-         *     `GET /api/v1/config/entries?kind=alert_destination` and `kind=alert_rule`.
+         *     `GET /api/v1/config/entries?kind=alert_destination` and `kind=alert_rule`. An agent reads a
+         *     failing list's alert without the text of a line it quotes (AGT-009); the messages sent to the
+         *     destinations are unchanged.
          */
         get: operations["alerts_status"];
         put?: never;
@@ -1010,8 +1012,10 @@ export interface paths {
         };
         /**
          * What one device looks like, and why (OBS-025).
-         * @description `id` is the device's address, or a named device's name (its first address). The answer
-         *     carries the evidence: the signature's domains the device talked to and their weights, the
+         * @description `id` is the device's address, or a named device's name: its first address key (one seen in
+         *     the last day first), or, for a device named only by its MAC, an address where that MAC is
+         *     recognized as the device now (REQ: FLT-006, ADR-211; `client` says which; `not_seen` with the
+         *     name when there is none). The answer carries the evidence: the signature's domains the device talked to and their weights, the
          *     MAC prefix and vendor, the announced name that matched, every name and domain seen, and a
          *     runner-up within 0.1 ("could also be …"). `available: false` with `reason`: `disabled`,
          *     `privacy_level`, or `not_seen` (no queries from it in the last day).
@@ -1041,7 +1045,9 @@ export interface paths {
          *     is (a time-sync loop every 2.5 s puts nearly everything in bin 3, 2.2–3.3 s), `period` says it
          *     in words, `knownPeriodic` that it was periodic while the device was learning (usual), and
          *     `regularHours` how long the beacon detector has found it regular (4 reports a new beacon).
-         *     Every node's, summed by domain. `id` is an address, or a named device's name. Needs the
+         *     Every node's, summed by domain. `id` is an address, or a named device's name: its first address
+         *     key, or, for a device named only by its MAC, an address where that MAC is recognized as the
+         *     device now (REQ: FLT-006, ADR-211; `client` says which; 404 when there is none). Needs the
          *     anomaly engine (`available: false`, `reason: disabled` without it), which runs only at
          *     query-log privacy level 0. `bins=false` leaves the bins out. Example:
          *     `GET /api/v1/clients/192.168.2.14/rhythm`.
@@ -1826,7 +1832,9 @@ export interface paths {
          * @description Every configured list with its kind (block/allow), source, download state (`ok`, `failed`,
          *     `pending`) and last error, size, and how many names it contributes to the active snapshot.
          *     `hits` adds up every node's in a cluster. For a list read from a local file, the error is
-         *     shown in full to an administrator; anyone else sees a generic reason (ADR-180).
+         *     shown in full to an administrator; anyone else sees a generic reason (ADR-180). An agent
+         *     reads any other list's error without the text of a line it quotes (AGT-009): why a body was
+         *     refused keeps only the reason, as the parser names it.
          */
         get: operations["lists"];
         put?: never;
@@ -1865,6 +1873,79 @@ export interface paths {
          *     deleted in turn. The configuration is checked first (say, a group still using a list).
          */
         delete: operations["delete_list"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/lists/{name}/check": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Check one configured list now, changing nothing (FLT-004, ADR-206).
+         * @description Downloads the saved list's source once, the way its refresh would (the same size limit,
+         *     timeout and refusal of link-local addresses, one attempt, without validators), or reads its
+         *     file or rules, then makes a refresh's checks and parses it as the compiler would. Answers with
+         *     `ok`, what a refresh would do now (`outcome`), the rules, the lines it couldn't use (up to 10,
+         *     with why), the size and the time, and the node that ran it. Nothing is stored and the list's
+         *     state is unchanged. Runs where lists are downloaded: in a cluster, the primary (a replica asks
+         *     it). A list that is off is checked too, and the answer says so (`enabled`). At most one check
+         *     of a list every 10 seconds, and two checks or refreshes at once, per node (429 with
+         *     `Retry-After`). Needs the operator role (agents: `config:write:lists`; an agent gets how many
+         *     lines couldn't be used and why, never text of the lines, nor why a download failed); audited
+         *     as `list.check`. For a list read from a local file, only an administrator sees its lines and
+         *     what went wrong reading it (ADR-180): anyone else is told only whether it worked.
+         */
+        post: operations["check_now"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/lists/{name}/refresh": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Refresh one configured list now (FLT-004, ADR-206).
+         * @description The list's own refresh, as the schedule makes it, at once and for this list only: a
+         *     conditional request (an unchanged list costs one small request), stored and compiled into the
+         *     filter only when the content changed. One attempt: no retries (the schedule's refreshes keep
+         *     them). A success is recorded as a scheduled one is: it clears the list's error, its failure
+         *     count and its retry backoff. A failure or a held download records only why (shown at once)
+         *     and counts no failure: the failure count and the retry ladder stay as they were, and the next
+         *     automatic refresh or retry is never later than it was. After a failure on a list that was
+         *     healthy and isn't held, the schedule refreshes it again 5 minutes after the press, which
+         *     clears the error if the source is back and counts as a failure if it isn't. A held download
+         *     schedules nothing and cancels a refresh an earlier failed press brought forward, and a failed
+         *     press on a held list schedules nothing either (the second look is the next scheduled refresh,
+         *     or another press). A list held for
+         *     shrinking (ADR-147) is taken while its source still serves the content that was held. A file
+         *     list is read again, inline rules are taken again. The other lists are left alone. Answers with
+         *     `outcome` (`updated`, `unchanged`, `held`, `failed`), the list's `state` afterwards, the stored
+         *     copy's size and lines, the time, and the node that ran it. Runs where lists are downloaded: in
+         *     a cluster, the primary (a replica asks it). A list that is off is refreshed too (its copy is
+         *     kept for when it's switched on). At most one refresh of a list every 10 seconds, and two
+         *     checks or refreshes at once, per node (429 with `Retry-After`). If a refresh of the list was
+         *     already under way, the answer waits for it, at most a download's time limit and a minute: then
+         *     503 with `Retry-After: 30` (it goes on). Needs the operator role; agent tokens are refused (it
+         *     is an operator's button). Audited as `list.refresh`. For a list read from a local file, only an
+         *     administrator sees what went wrong reading it (ADR-180).
+         */
+        post: operations["refresh_now"];
+        delete?: never;
         options?: never;
         head?: never;
         patch?: never;
@@ -2218,8 +2299,10 @@ export interface paths {
          * Add or change a router integration (T8.2, API-002).
          * @description The body has the same fields as `[[router]]` (the name comes from the path), e.g. a UniFi
          *     console: `{"type": "unifi", "url": "https://192.168.1.1", "api_key": "…",
-         *     "tls_insecure_skip_verify": true}`. The UniFi API key, the OPNsense key and secret, or a
-         *     UniFi or FRITZ!Box password are sent as `api_key`, `api_secret`, and `password`: Wayline writes
+         *     "tls_insecure_skip_verify": true}`. `type = "fritzbox"` is taken only with a `username` and its
+         *     `password` (one read without a sign-in is configuration file only). The UniFi API key, the
+         *     OPNsense key and secret, or a UniFi or FRITZ!Box password are sent as `api_key`, `api_secret`,
+         *     and `password`: Wayline writes
          *     each to a new file only it can read under `<data_dir>/secrets/` on this node and stores that
          *     file's path. The value itself is never stored, logged, or returned; with an `Idempotency-Key`,
          *     the record kept for a retry holds only a keyed hash of it, for a day (ADR-181). A pasted key goes only
@@ -2696,6 +2779,7 @@ export interface paths {
          *     cluster every node is asked; one that doesn't answer is listed in `missingNodes`. Each
          *     condition is judged over its own window (the circuit breaker, the last 5 minutes, the
          *     cluster heartbeat), so a brief blip doesn't change the level. Device anomalies don't count.
+         *     An agent reads a failing list's reason without the text of a line it quotes (AGT-009).
          */
         get: operations["system_health"];
         put?: never;
@@ -4548,11 +4632,11 @@ export interface components {
          * @description REQ: FLT-006, API-010 (ADR-183) — how an address is recognized on the node that answered, and
          *     the MAC a device at that address could be named by. A device named by that MAC (`[[client]]
          *     match = ["aa:bb:cc:dd:ee:ff"]`) is recognized wherever the MAC is seen, and so are the rules
-         *     that name it. `mac`, `macFrom` and `macShared` go only to a caller who may read the devices
-         *     (`/api/v1/clients`: a person signed in with a session or an API token of any role, or an agent
-         *     token with `config:read` that isn't restricted to a group; not a display session); anyone else
-         *     gets the rest. The MAC may also be missing because the node's query-log privacy level hides
-         *     clients (2 and above leave out `recognition` altogether).
+         *     that name it. `mac`, `macFrom`, `macShared` and `macWithheld` go only to a caller who may read
+         *     the devices (`/api/v1/clients`: a person signed in with a session or an API token of any role,
+         *     or an agent token with `config:read` that isn't restricted to a group; not a display session);
+         *     anyone else gets the rest. The MAC may also be missing because the node's query-log privacy
+         *     level hides clients (2 and above leave out `recognition` altogether).
          */
         DeviceRecognition: {
             /**
@@ -4580,8 +4664,8 @@ export interface components {
             macFrom?: string | null;
             /**
              * @description True when the MAC is locally administered (a "private" Wi-Fi address the device made up):
-             *     it stays the same on a network unless the device is set to change it. Unlike `mac`, `macFrom`
-             *     and `macShared` it is shown, with `device` and `identifiedBy`, to every caller who may read
+             *     it stays the same on a network unless the device is set to change it. Unlike `mac`, `macFrom`,
+             *     `macShared` and `macWithheld` it is shown, with `device` and `identifiedBy`, to every caller who may read
              *     identities, including one who may not read MACs: one bit, which names no device and no MAC.
              */
             macRandomized?: boolean;
@@ -4593,6 +4677,7 @@ export interface components {
              *     the naming dialog doesn't offer it as one device's.
              */
             macShared?: boolean;
+            macWithheld?: components["schemas"]["MacWithheld"] | null;
         };
         /** @description REQ: OBS-034 — one device's window as lanes and events. */
         DeviceTimeline: {
@@ -4944,8 +5029,19 @@ export interface components {
         ExplainRoute: {
             /** @description Upstream group. */
             group: string;
-            /** @description An explicit route matched (not just the default group). */
+            /**
+             * @description A route chose the upstream group (an explicit `[[route]]`, or the client group's own
+             *     upstream servers: `source` says which), not just the default group.
+             */
             routed: boolean;
+            /**
+             * @description REQ: FLT-013, API-011, DNS-019 (ADR-199) — what chose the upstream group: `route` (an
+             *     explicit `[[route]]`), `group_upstreams` (the client group's own upstream servers,
+             *     `[[group]] upstreams`), or `default`. A reverse lookup of a private address is forwarded
+             *     only by a `route`.
+             * @example group_upstreams
+             */
+            source: string;
         };
         ExplainRule: {
             /** @description The client's groups use this list. */
@@ -6466,6 +6562,109 @@ export interface components {
              */
             unique: number;
         };
+        /**
+         * @description REQ: FLT-004, API-002 (ADR-206) — what Check now or Refresh now did with one configured list,
+         *     on the node that downloads lists (this node, or in a cluster the primary).
+         * @example {
+         *       "bytes": 5049934,
+         *       "detail": "227434 rules from 227512 lines (12 invalid, 0 unsupported), 5049934 bytes: the same as the stored copy",
+         *       "elapsedMs": 840,
+         *       "enabled": true,
+         *       "invalidLines": 12,
+         *       "lines": 227512,
+         *       "list": "hagezi-pro",
+         *       "node": "home-dns",
+         *       "ok": true,
+         *       "op": "check",
+         *       "outcome": "unchanged",
+         *       "rules": 227434,
+         *       "unsupportedLines": 0,
+         *       "warnings": [
+         *         "line 17: example..com (not a domain)"
+         *       ]
+         *     }
+         */
+        ListNowResult: {
+            /**
+             * Format: int64
+             * @description Check: the size of what the source answered. Refresh: the stored copy's. Absent when there
+             *     is none.
+             */
+            bytes?: number | null;
+            /** @description What was seen, in words. */
+            detail: string;
+            /**
+             * Format: int64
+             * @description How long it took.
+             */
+            elapsedMs: number;
+            /**
+             * @description The list is switched on. A list that is off is checked and refreshed too (its copy is kept
+             *     for when it's switched on) but isn't used for blocking.
+             */
+            enabled: boolean;
+            /**
+             * @description Why not: the server's, the file's, or the parser's own message where there is one (for a
+             *     held list, why it was held). An agent is told only that a download didn't arrive, and why
+             *     a body was refused without the text of its lines; for a list read from a local file,
+             *     anyone but an administrator gets the Lists page's generic reason (AGT-009, ADR-180).
+             */
+            error?: string | null;
+            /**
+             * Format: int64
+             * @description Check: lines that are neither rules nor comments.
+             */
+            invalidLines?: number | null;
+            /**
+             * Format: int64
+             * @description Check: the lines of what the source answered. Refresh: the stored copy's.
+             */
+            lines?: number | null;
+            /** @description The list. */
+            list: string;
+            /**
+             * @description The node that downloaded (or read) it: this node, or in a cluster the primary, where lists
+             *     are downloaded.
+             */
+            node: string;
+            /**
+             * @description The list is current now: `outcome` is `updated` or `unchanged` (for a check: the source
+             *     answered with a list a refresh would take, with rules in it).
+             */
+            ok: boolean;
+            /** @description `check` (changes nothing) or `refresh`. */
+            op: string;
+            /**
+             * @description What the refresh did, or for a check what a refresh would do now: `updated` (new content
+             *     stored, and the filter compiled again; a check: new content a refresh would store),
+             *     `unchanged` (the stored copy is current: a 304, or the same content), `held` (it lost more
+             *     lines than `[filter] max_shrink_percent` allows: kept for a second look, the previous copy
+             *     stays in use; ADR-147), or `failed` (nothing stored; the previous copy stays in use).
+             */
+            outcome: string;
+            /**
+             * Format: int64
+             * @description Check: the rules the compiler would use.
+             */
+            rules?: number | null;
+            /**
+             * @description Refresh: the list's state afterwards, as `GET /api/v1/lists` shows it (`ok`, `failed`,
+             *     `pending`).
+             */
+            state?: string | null;
+            /**
+             * Format: int64
+             * @description Check: rules of a kind DNS filtering doesn't do (cosmetic rules, modifiers it ignores).
+             */
+            unsupportedLines?: number | null;
+            /**
+             * @description Check: up to 10 lines it couldn't use, with why. An agent gets how many and why instead,
+             *     never text of the lines. For a list read from a local file, anyone but an administrator
+             *     gets that when the file works, and nothing (nor `detail` or the counts) when it doesn't
+             *     (AGT-009, ADR-180).
+             */
+            warnings?: string[];
+        };
         /** @description Names a list shares with another (OBS-009). */
         ListShare: {
             list: string;
@@ -6543,6 +6742,12 @@ export interface components {
             /** @description Send the browser here to also sign out at the provider. */
             logoutUrl?: string | null;
         };
+        /**
+         * @description REQ: FLT-006, API-010, OBS-005 (ADR-210) — the values `DeviceRecognition::mac_withheld` takes,
+         *     listed for the schema (the field is read as text, so a value added later doesn't fail a read).
+         * @enum {string}
+         */
+        MacWithheld: "router_stale" | "router_uncertain" | "unusable_mac" | "member_withheld" | "router_macs_off";
         /** @description `POST /api/v1/nodes/{id}/maintenance`. */
         MaintenanceRequest: {
             /**
@@ -10207,7 +10412,7 @@ export interface operations {
             query?: never;
             header?: never;
             path: {
-                /** @description An address, or a named device's name. */
+                /** @description An address, or a named device's name (its first address, or where its MAC is recognized now). */
                 id: string;
             };
             cookie?: never;
@@ -10242,7 +10447,7 @@ export interface operations {
             };
             header?: never;
             path: {
-                /** @description An address, or a named device's name. */
+                /** @description An address, or a named device's name (its first address, or where its MAC is recognized now). */
                 id: string;
             };
             cookie?: never;
@@ -10258,7 +10463,7 @@ export interface operations {
                     "application/json": components["schemas"]["ClientRhythm"];
                 };
             };
-            /** @description No named device by that name, and not an address. */
+            /** @description No named device by that name and not an address, or a named device at no address now. */
             404: {
                 headers: {
                     [name: string]: unknown;
@@ -12301,6 +12506,115 @@ export interface operations {
             };
         };
     };
+    check_now: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The configured list, as `GET /api/v1/lists` names it. */
+                name: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Checked: `ok`, or why not. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ListNowResult"];
+                };
+            };
+            /** @description No configured list by that name. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description This list was checked less than 10 seconds ago, or two checks or refreshes are running on the node (`rate_limited`, with `Retry-After`). */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description This node doesn't download lists, or the primary runs an older version (`unavailable`); or it is a cluster replica and the primary can't be reached (`node_unreachable`). */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    refresh_now: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The configured list, as `GET /api/v1/lists` names it. */
+                name: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Refreshed, or why not (`outcome`). */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ListNowResult"];
+                };
+            };
+            /** @description The caller isn't an operator, or is an agent token (Refresh now is an operator's button). */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No configured list by that name. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description This list was refreshed less than 10 seconds ago, or two checks or refreshes are running on the node (`rate_limited`, with `Retry-After`). */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description This node doesn't download lists, the primary runs an older version, or a refresh of the list already under way hasn't ended (`unavailable`, the last with `Retry-After`); or it is a cluster replica and the primary can't be reached (`node_unreachable`). */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
     drill_active: {
         parameters: {
             query?: never;
@@ -13306,7 +13620,7 @@ export interface operations {
                     "application/json": components["schemas"]["Problem"];
                 };
             };
-            /** @description A field is wrong (the URL, missing credentials, a key file named, a pasted key for an http:// address or, with an unchecked certificate, for a host name, the key not entered again for a new address, a node whose data_dir isn't a plain absolute path), or the configuration wouldn't be valid. */
+            /** @description A field is wrong (the URL, missing credentials, `type` `fritzbox`, a key file named, a pasted key for an http:// address or, with an unchecked certificate, for a host name, the key not entered again for a new address, a node whose data_dir isn't a plain absolute path), or the configuration wouldn't be valid. */
             422: {
                 headers: {
                     [name: string]: unknown;

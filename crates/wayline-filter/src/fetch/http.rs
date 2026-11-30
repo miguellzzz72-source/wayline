@@ -186,7 +186,7 @@ impl Client {
     /// A client that also trusts the certificates in the PEM file at `path` (a self-signed
     /// router console, a private CA).
     ///
-    /// REQ: T8.2 (ADR-190) — a server certificate that is one of these, byte for byte, is
+    /// REQ: T8.2 (ADR-208) — a server certificate that is one of these, byte for byte, is
     /// accepted even where the chain check refuses it: a FRITZ!Box's self-signed certificate is
     /// marked as a CA, and webpki won't take a CA as the server's own (`CaUsedAsEndEntity`).
     /// An exact copy pins that one certificate; it must still name the server, and the handshake
@@ -634,7 +634,7 @@ mod tests {
         assert_eq!(r("//mirror.example.org/l"), "https://mirror.example.org/l");
     }
 
-    /// REQ: T8.2 (ADR-190) — a self-signed certificate marked as a CA (a FRITZ!Box's) fails the
+    /// REQ: T8.2 (ADR-208) — a self-signed certificate marked as a CA (a FRITZ!Box's) fails the
     /// chain check as the server's own, and passes as an exact copy of a pinned one that names
     /// the server; another such certificate, or another name, still fails.
     #[test]
@@ -680,7 +680,7 @@ mod tests {
     }
 }
 
-/// REQ: T8.2 (ADR-190) — the chain check, or an exact copy of a pinned certificate.
+/// REQ: T8.2 (ADR-208) — the chain check, or an exact copy of a pinned certificate.
 #[derive(Debug)]
 struct Pinned {
     chain: Arc<rustls::client::WebPkiServerVerifier>,

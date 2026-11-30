@@ -23,8 +23,14 @@
 //! (T9.16) Secure negative answers also teach the per-group NSEC cache (RFC 8198,
 //! [`crate::nsec`]): a later miss inside a proven range is answered from it, signed, without
 //! asking upstream.
+//!
+//! (ADR-201) A bogus answer is validated once more through another member of the group before it
+//! is refused (`Validator::ask_again`): every lookup of that second validation leaves out the member
+//! that answered the question, and only a secure or insecure answer replaces it.
 
-use std::collections::HashMap;
+use std::borrow::Cow;
+use std::cell::Cell;
+use std::collections::{HashMap, HashSet};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -39,10 +45,11 @@ use hickory_net::proto::op::{
     DnsRequest, DnsRequestOptions, DnsResponse, Edns, Message, OpCode, Query, ResponseCode,
 };
 use hickory_net::proto::rr::{Name, RData, Record, RecordType, RecordTypeSet};
+use hickory_net::proto::serialize::binary::BinEncodable as _;
 use hickory_net::runtime::TokioRuntimeProvider;
 use hickory_net::{DnsHandle, NetError};
 use parking_lot::Mutex;
-use wayline_proto::NameBuf;
+use wayline_proto::{NameBuf, read_name_uncompressed};
 
 use crate::group::{Answer, Group, ResolveError};
 use crate::upstream::Question;
@@ -87,6 +94,14 @@ pub struct Stats {
     pub indeterminate: AtomicU64,
     /// REQ: DNS-011 (T9.16) — negative answers made from cached NSEC ranges (RFC 8198).
     pub synthesized: AtomicU64,
+    /// REQ: DNS-011, UPS-006 (ADR-201) — bogus answers validated once more through another
+    /// member of the group, by what that gave: an answer that was served in their place...
+    pub retry_served: AtomicU64,
+    /// ...one that was bogus too (the question isn't asked again for a minute)...
+    pub retry_bogus: AtomicU64,
+    /// ...or nothing to serve: no answer in time, an indeterminate verdict, or an upstream
+    /// failure (the bogus verdict stands).
+    pub retry_failed: AtomicU64,
 }
 
 impl Stats {
@@ -109,8 +124,46 @@ pub struct Validated {
     /// REQ: DNS-013 (T9.8) — for a bogus answer, the EDE code saying why: 7 (a signature
     /// expired), 8 (not yet valid), 10 (no signatures), else 6.
     pub ede: u16,
+    /// REQ: OBS-019 (ADR-201) — the member that answered the question (0: none), and after how
+    /// many attempts.
     pub upstream_id: u16,
     pub attempts: u8,
+    /// REQ: OBS-019, DNS-011 (ADR-201) — when this answer replaced a bogus one asked again at
+    /// another member: the member that gave the bogus answer (its verdict counts for it); else 0.
+    pub retried_from: u16,
+}
+
+tokio::task_local! {
+    /// REQ: OBS-019, OBS-001, DNS-011 (ADR-201, ADR-202) — the member that answered a validation's
+    /// own question, after how many attempts, and when. Each validation starts it empty; the first
+    /// answer that comes through a [`GroupHandle`] meanwhile fills it, and that is the question's
+    /// (it is sent before the keys and proofs it needs). So a validation names the member that
+    /// answered it, also while other validations go through the same group.
+    static ANSWERED: Cell<Option<Answered>>;
+}
+
+/// REQ: OBS-019, OBS-001 (ADR-201, ADR-202) — what [`ANSWERED`] holds.
+#[derive(Debug, Clone, Copy)]
+struct Answered {
+    upstream_id: u16,
+    attempts: u8,
+    /// When the answer arrived: the validation's own time starts there.
+    at: std::time::Instant,
+}
+
+/// The member that answered the running validation's question, and after how many attempts
+/// ([`ANSWERED`]); `(0, 0)` when none has.
+fn answered() -> (u16, u8) {
+    ANSWERED
+        .try_with(Cell::get)
+        .ok()
+        .flatten()
+        .map_or((0, 0), |a| (a.upstream_id, a.attempts))
+}
+
+/// When the running validation's question was answered ([`ANSWERED`]); `None` when it wasn't.
+fn answered_at() -> Option<std::time::Instant> {
+    ANSWERED.try_with(Cell::get).ok().flatten().map(|a| a.at)
 }
 
 /// Sends a hickory request through one of our upstream groups.
@@ -118,8 +171,9 @@ pub struct Validated {
 struct GroupHandle {
     group: Arc<Group>,
     budget: Duration,
-    /// The last upstream that answered (for telemetry).
-    last: Arc<Mutex<(u16, u8)>>,
+    /// REQ: UPS-006, DNS-011 (ADR-201) — the member this handle never asks: for a retry, the one
+    /// that gave the bogus answer.
+    without: Option<u16>,
 }
 
 impl DnsHandle for GroupHandle {
@@ -127,14 +181,14 @@ impl DnsHandle for GroupHandle {
     type Runtime = TokioRuntimeProvider;
 
     fn send(&self, request: DnsRequest) -> Self::Response {
-        let (group, budget, last) = (Arc::clone(&self.group), self.budget, Arc::clone(&self.last));
+        let (group, budget, without) = (Arc::clone(&self.group), self.budget, self.without);
         Box::pin(stream::once(async move {
             let q = request
                 .queries
                 .first()
                 .ok_or_else(|| NetError::from("no question".to_owned()))?;
-            let name = NameBuf::from_presentation(&q.name().to_ascii())
-                .map_err(|_| NetError::from(format!("unusable name {}", q.name())))?;
+            let name = name_buf_of(q.name())
+                .ok_or_else(|| NetError::from(format!("unusable name {}", q.name())))?;
             let question = Question {
                 name,
                 qtype: u16::from(q.query_type()),
@@ -144,17 +198,25 @@ impl DnsHandle for GroupHandle {
                 client_subnet: 0,
             };
             let a = group
-                .resolve(question, budget)
+                .resolve_without(question, budget, without)
                 .await
                 .map_err(upstream_failure)?;
-            *last.lock() = (a.upstream_id, a.attempts);
+            // REQ: OBS-019, OBS-001 (ADR-201, ADR-202) — a validation's first answer is its
+            // question's; the clock is read for it only (once per validation, off the cache-hit
+            // path).
+            let _ = ANSWERED.try_with(|slot| {
+                if slot.get().is_none() {
+                    slot.set(Some(Answered {
+                        upstream_id: a.upstream_id,
+                        attempts: a.attempts,
+                        at: std::time::Instant::now(),
+                    }));
+                }
+            });
             DnsResponse::from_buffer(a.bytes).map_err(|e| NetError::from(e.to_string()))
         }))
     }
 }
-
-/// A group's validating handle, and the last upstream that answered through it.
-type Checked = (DnssecDnsHandle<GroupHandle>, Arc<Mutex<(u16, u8)>>);
 
 /// REQ: DNS-011, NFR-001 (ADR-196) — the most record-set proofs the validation library keeps per
 /// upstream group. Its own default is 1,048,576, and an entry leaves only when the cache is full
@@ -167,10 +229,14 @@ const VALIDATION_CACHE_ENTRIES: usize = 8_192;
 /// Validates forwarded answers (one per pipeline state).
 pub struct Validator {
     anchors: Arc<TrustAnchors>,
-    /// Negative trust anchors: lowercase suffixes, no trailing dot.
-    nta: Vec<String>,
+    /// REQ: DNS-011 — negative trust anchors, as names (matched by label).
+    nta: Vec<NameBuf>,
     /// One validating handle (and validation cache) per upstream group, by its address.
-    handles: Mutex<HashMap<usize, Checked>>,
+    handles: Mutex<HashMap<usize, DnssecDnsHandle<GroupHandle>>>,
+    /// REQ: DNS-011, UPS-006 (ADR-201) — the handles bogus answers are validated again through,
+    /// by upstream group (its address) and the member they leave out, each with a validation
+    /// cache of its own: the group's keeps a bogus answer's failed proofs for up to a minute.
+    retry_handles: Mutex<HashMap<(usize, u16), DnssecDnsHandle<GroupHandle>>>,
     /// REQ: DNS-011 (T9.16) — validated NSEC ranges per upstream group, by its address.
     nsec: Mutex<HashMap<usize, crate::nsec::Ranges>>,
     /// Use them (RFC 8198; `[dnssec] aggressive_nsec`).
@@ -180,11 +246,17 @@ pub struct Validator {
     /// the trailing dot), until when the proof is trusted: the smallest TTL of the records that
     /// proved it, at most `INSECURE_FOR`.
     insecure: Mutex<HashMap<(usize, String), std::time::Instant>>,
+    /// REQ: DNS-011, NFR-004 (ADR-203) — the zones a denial's proof is walking now, by
+    /// upstream group (its address): one walk per zone at once ([`Walking`]).
+    walking: Mutex<HashSet<(usize, String)>>,
     /// REQ: DNS-011, NFR-004 (review 03-05) — bounds on the unsigned-zone proof.
     proofs: ProofGate,
     /// REQ: DNS-011, NFR-004 (ADR-188) — bounds on link-by-link validation, apart from `proofs`
     /// (which the proofs its links need take from).
     links: ProofGate,
+    /// REQ: DNS-011, NFR-004 (ADR-201) — bounds on asking bogus answers again: a handful at once,
+    /// and a minute's memory of questions that were bogus at the other member too.
+    retries: ProofGate,
     /// REQ: DNS-011, NFR-001 (ADR-196) — entries of each group's validation cache.
     cache_entries: usize,
     pub stats: Arc<Stats>,
@@ -199,21 +271,32 @@ impl std::fmt::Debug for Validator {
 }
 
 impl Validator {
-    /// `nta`: domains never validated. `stats` survive configuration reloads.
+    /// `nta`: domains never validated. One that isn't a domain name, and the root, are left out
+    /// (logged): the names they were meant for are validated. `stats` survive configuration
+    /// reloads.
     pub fn new(nta: &[String], stats: Arc<Stats>) -> Self {
         Self {
             anchors: Arc::new(TrustAnchors::default()),
             nta: nta
                 .iter()
-                .map(|s| s.trim_end_matches('.').to_ascii_lowercase())
-                .filter(|s| !s.is_empty())
+                .filter_map(|s| match NameBuf::from_presentation(s) {
+                    Ok(n) if !n.is_root() => Some(n),
+                    Ok(_) => None,
+                    Err(e) => {
+                        tracing::warn!(anchor = %s, error = %e, "DNSSEC: a negative trust anchor that isn't a domain name is left out");
+                        None
+                    }
+                })
                 .collect(),
             handles: Mutex::new(HashMap::new()),
+            retry_handles: Mutex::new(HashMap::new()),
             nsec: Mutex::new(HashMap::new()),
             aggressive: true,
             insecure: Mutex::new(HashMap::new()),
+            walking: Mutex::new(HashSet::new()),
             proofs: ProofGate::default(),
             links: ProofGate::with_slots(MAX_LINK_WALKS),
+            retries: ProofGate::with_slots(MAX_RETRIES),
             cache_entries: VALIDATION_CACHE_ENTRIES,
             stats,
         }
@@ -272,6 +355,14 @@ impl Validator {
         self.links.hold(leave)
     }
 
+    /// Test support, for tests only (the pipeline's tests): remembers `zone` (lowercase, without
+    /// the trailing dot) as proven unsigned through `group`, for 15 minutes, as a proof does, so
+    /// names under it skip validation meanwhile.
+    #[doc(hidden)]
+    pub fn remember_unsigned_zone_for_tests(&self, group: &Arc<Group>, zone: &str) {
+        self.remember_insecure(Arc::as_ptr(group) as usize, zone.to_owned(), INSECURE_FOR);
+    }
+
     /// Test support (`tests/`): each group's validation cache keeps at most `entries` record-set
     /// proofs, in place of `VALIDATION_CACHE_ENTRIES` (ADR-196). Set before the first question.
     #[doc(hidden)]
@@ -281,20 +372,25 @@ impl Validator {
         self
     }
 
-    /// Whether `name` (presentation form) is validated: not under a negative trust anchor.
-    pub fn covers(&self, name: &str) -> bool {
-        let n = name.trim_end_matches('.').to_ascii_lowercase();
-        !self
-            .nta
-            .iter()
-            .any(|a| n == *a || n.ends_with(&format!(".{a}")))
+    /// Test support (`tests/`): the memory of questions that were bogus at another member too
+    /// (ADR-201), as it will be `by` from now.
+    #[doc(hidden)]
+    pub fn age_retry_memory(&self, by: Duration) {
+        self.retries.age(by);
     }
 
-    fn handle(
-        &self,
-        group: &Arc<Group>,
-        budget: Duration,
-    ) -> (DnssecDnsHandle<GroupHandle>, Arc<Mutex<(u16, u8)>>) {
+    /// Whether `name` is validated: not at or under a negative trust anchor, compared label by
+    /// label (as routes are matched).
+    pub fn covers(&self, name: &NameBuf) -> bool {
+        !self.nta.iter().any(|a| name.is_subdomain_of(a))
+    }
+
+    /// The negative trust anchors in use (those that are domain names).
+    pub fn negative_trust_anchors(&self) -> &[NameBuf] {
+        &self.nta
+    }
+
+    fn handle(&self, group: &Arc<Group>, budget: Duration) -> DnssecDnsHandle<GroupHandle> {
         let key = Arc::as_ptr(group) as usize;
         let mut h = self.handles.lock();
         if h.len() > 64 {
@@ -302,18 +398,42 @@ impl Validator {
         }
         h.entry(key)
             .or_insert_with(|| {
-                let last = Arc::new(Mutex::new((0, 0)));
                 let inner = GroupHandle {
                     group: Arc::clone(group),
                     budget,
-                    last: Arc::clone(&last),
+                    without: None,
                 };
-                (
-                    // REQ: DNS-011, NFR-001 (ADR-196) — a bounded validation cache.
-                    DnssecDnsHandle::with_trust_anchor(inner, Arc::clone(&self.anchors))
-                        .validation_cache_size(self.cache_entries),
-                    last,
-                )
+                // REQ: DNS-011, NFR-001 (ADR-196) — a bounded validation cache.
+                DnssecDnsHandle::with_trust_anchor(inner, Arc::clone(&self.anchors))
+                    .validation_cache_size(self.cache_entries)
+            })
+            .clone()
+    }
+
+    /// REQ: DNS-011, UPS-006, NFR-001 (ADR-201) — the handle that validates a bogus answer again
+    /// through `group` without the member `without`: every lookup it makes leaves that member out,
+    /// and its validation cache is its own (the group's keeps the bogus answer's failed proofs),
+    /// with a share of the group's bound ([`RETRY_CACHE_SHARE`]).
+    fn retry_handle(
+        &self,
+        group: &Arc<Group>,
+        budget: Duration,
+        without: u16,
+    ) -> DnssecDnsHandle<GroupHandle> {
+        let key = (Arc::as_ptr(group) as usize, without);
+        let mut h = self.retry_handles.lock();
+        if h.len() > 64 {
+            h.clear(); // groups of past configurations
+        }
+        h.entry(key)
+            .or_insert_with(|| {
+                let inner = GroupHandle {
+                    group: Arc::clone(group),
+                    budget,
+                    without: Some(without),
+                };
+                DnssecDnsHandle::with_trust_anchor(inner, Arc::clone(&self.anchors))
+                    .validation_cache_size((self.cache_entries / RETRY_CACHE_SHARE).max(1))
             })
             .clone()
     }
@@ -328,29 +448,102 @@ impl Validator {
         client_do: bool,
         client_ad: bool,
     ) -> Result<Validated, ResolveError> {
+        self.resolve_timed(group, q, budget, client_do, client_ad)
+            .await
+            .0
+    }
+
+    /// [`Self::resolve`], and when the question's own answer arrived: the validation's own time
+    /// runs from there to the return (REQ: OBS-001, ADR-202). `None` when the
+    /// validator asked nothing (a zone proven unsigned, an answer from validated NSEC ranges) or
+    /// got no answer. A bogus answer validated again (ADR-201) keeps the time of the first.
+    pub async fn resolve_timed(
+        &self,
+        group: &Arc<Group>,
+        q: Question,
+        budget: Duration,
+        client_do: bool,
+        client_ad: bool,
+    ) -> (Result<Validated, ResolveError>, Option<std::time::Instant>) {
         // REQ: DNS-011, NFR-004 (review 03-05) — the whole validation (the lookup and any proof
         // that the zone is unsigned) ends within two query budgets: it holds one of the
         // pipeline's in-flight permits, and a name that can't be validated must not hold it
         // for tens of seconds.
         let deadline = std::time::Instant::now() + budget * VALIDATION_BUDGETS;
-        let (handle, last) = self.handle(group, budget);
-        // Fully qualified: the validator compares the question with the records' owner names.
-        let mut text = q.name.display().to_string();
-        if !text.ends_with('.') {
-            text.push('.');
-        }
-        let name = Name::from_ascii(&text).map_err(|_| ResolveError::Empty)?;
+        // REQ: DNS-011 — the question's name label by label, byte for byte, and fully qualified
+        // (the validator compares it with the records' owner names): not through presentation
+        // text, whose escapes the library reads otherwise, and which it refuses for some labels.
+        let Ok(name) = Name::from_labels(q.name.labels()) else {
+            return (Err(ResolveError::Empty), None);
+        };
         let group_key = Arc::as_ptr(group) as usize;
         if let Some(v) = self.nsec_answer(group_key, &name, &q, client_do, client_ad) {
-            return Ok(v);
+            return (Ok(v), None);
         }
         // REQ: DNS-011 (T10.9) — a name in a zone already proven unsigned isn't validated again
         // (hickory can loop on some of them); the pipeline fetches it unvalidated.
         let qkey = zone_key(&name);
         if self.known_insecure(group_key, &qkey) {
             self.stats.count(Verdict::Insecure);
-            return Ok(insecure_unfetched());
+            return (Ok(insecure_unfetched()), None);
         }
+        let client = (client_do, client_ad);
+        let handle = self.handle(group, budget);
+        let ask = Ask {
+            group,
+            name: &name,
+            qkey: &qkey,
+            q: &q,
+            budget,
+            deadline,
+            client,
+        };
+        let (first, answered_at) = self.validate(&ask, &handle).await;
+        let result = match first {
+            // REQ: DNS-011, UPS-006 (ADR-201) — a bogus answer is validated once more, through
+            // another member of the group.
+            Ok(first) if first.verdict == Verdict::Bogus => Ok(self.ask_again(&ask, first).await),
+            other => other,
+        };
+        // One count per question, with the verdict it ends with (a retry's included).
+        if let Ok(v) = &result {
+            self.stats.count(v.verdict);
+        }
+        (result, answered_at)
+    }
+
+    /// REQ: DNS-011 — one validation of the question through `handle`: the lookup, and what
+    /// corrects a bogus verdict (the unsigned-zone proof, link-by-link validation), with when its
+    /// question was answered (OBS-001, ADR-202). The verdict isn't counted here; [`ANSWERED`]
+    /// names the member that answered the question.
+    async fn validate(
+        &self,
+        ask: &Ask<'_>,
+        handle: &DnssecDnsHandle<GroupHandle>,
+    ) -> (Result<Validated, ResolveError>, Option<std::time::Instant>) {
+        ANSWERED
+            .scope(Cell::new(None), async {
+                let result = self.validate_once(ask, handle).await;
+                (result, answered_at())
+            })
+            .await
+    }
+
+    /// [`Self::validate`], inside the scope of its [`ANSWERED`].
+    async fn validate_once(
+        &self,
+        ask: &Ask<'_>,
+        handle: &DnssecDnsHandle<GroupHandle>,
+    ) -> Result<Validated, ResolveError> {
+        let Ask {
+            group,
+            name,
+            qkey,
+            q,
+            budget,
+            deadline,
+            client,
+        } = *ask;
         let mut query = Query::query(name.clone(), RecordType::from(q.qtype));
         query.set_query_class(q.qclass.into());
         let mut opts = DnsRequestOptions::default();
@@ -360,11 +553,14 @@ impl Validator {
         // A cold chain (root, TLD, zone keys) takes several sequential lookups: allow more than
         // one query budget, but leave the rest of the deadline to the proof that rescues a
         // lookup that loops. If the client gives up first, the result still lands in the cache.
-        let result =
-            tokio::time::timeout(budget * LOOKUP_SHARE.0 / LOOKUP_SHARE.1, stream.next()).await;
-        let (upstream_id, attempts) = *last.lock();
+        // A retry (ADR-201) gets what the deadline leaves, at most the same.
+        let lookup = (budget * LOOKUP_SHARE.0 / LOOKUP_SHARE.1).min(left(deadline));
+        let result = tokio::time::timeout(lookup, stream.next()).await;
+        // REQ: OBS-019 (ADR-201) — the member that answered this question, not another
+        // validation's last lookup.
+        let (upstream_id, attempts) = answered();
         let rtype = RecordType::from(q.qtype);
-        let mut response = match result.map(|r| r.map(|r| or_wildcard(r, &name, rtype))) {
+        let mut response = match result.map(|r| r.map(|r| or_wildcard(r, name, rtype))) {
             Ok(Some(Ok(r))) => r,
             // An upstream failure is an upstream failure (stale or SERVFAIL as usual).
             Ok(Some(Err(e))) if is_transport(&e) => return Err(ResolveError::Empty),
@@ -372,45 +568,55 @@ impl Validator {
                 let mut verdict = error_verdict(&e);
                 tracing::debug!(name = %q.name.display().to_string(), ?verdict, "DNSSEC: {e}");
                 if self
-                    .proven_insecure(group, &handle, &qkey, budget, deadline)
+                    .proven_insecure(group, handle, qkey, budget, deadline)
                     .await
                 {
                     verdict = Verdict::Insecure;
-                } else if denied_through_cname(&e, &name, &q)
+                } else if denied_through_cname(&e, name, q)
                     && let Some((verdict, message)) = self
-                        .validate_links(group, &handle, &name, &q, budget, deadline)
+                        .validate_links(group, handle, name, q, budget, deadline)
                         .await
                 {
                     tracing::debug!(name = %qkey, ?verdict, "DNSSEC: validated link by link");
-                    self.stats.count(verdict);
-                    let by = *last.lock();
-                    return finish(message, verdict, &q, &name, (client_do, client_ad), by);
+                    return finish(message, verdict, q, name, client, (upstream_id, attempts));
                 }
-                self.stats.count(verdict);
                 return Ok(Validated {
                     bytes: Vec::new(),
                     verdict,
                     ede: wayline_proto::ede::DNSSEC_BOGUS,
                     upstream_id,
                     attempts,
+                    retried_from: 0,
                 });
             }
             // Validation took too long (hickory can loop): unsigned after all?
             Err(_)
                 if self
-                    .proven_insecure(group, &handle, &qkey, budget, deadline)
+                    .proven_insecure(group, handle, qkey, budget, deadline)
                     .await =>
             {
-                self.stats.count(Verdict::Insecure);
                 return Ok(insecure_unfetched());
             }
             Ok(None) | Err(_) => return Err(ResolveError::Empty),
         };
         // REQ: DNS-011 (ADR-195) — an answer is secure only when it reaches the question.
-        let mut verdict = reached_verdict(verdict(&response), &mut response, &name, &q);
+        let library = verdict(&response);
+        // REQ: DNS-011 (ADR-203) — a denial the validation library judged insecure: the zone it is
+        // in is proven unsigned by our own proof, and remembered, so that the names under it aren't
+        // validated again (each costs the library a walk of its own). The answer's SOA only says
+        // where to start; the proof decides.
+        if library == Verdict::Insecure
+            && let Some(hint) = denial_zone_hint(&response, name)
+        {
+            let proven = self
+                .denial_proof(group, handle, &hint, budget, deadline)
+                .await;
+            tracing::debug!(name = %qkey, zone = %hint, ?proven, "DNSSEC: insecure denial: its zone's proof");
+        }
+        let mut verdict = reached_verdict(library, &mut response, name, q);
         if verdict == Verdict::Bogus
             && self
-                .all_unsigned(group, &handle, &response, &qkey, budget, deadline)
+                .all_unsigned(group, handle, &response, qkey, budget, deadline)
                 .await
         {
             tracing::debug!(name = %qkey, "DNSSEC: bogus verdict corrected: the zone is unsigned");
@@ -419,29 +625,91 @@ impl Validator {
         let mut message = response.into_message();
         // A chain from a signed zone into an unsigned one the library misjudges (as above).
         if verdict == Verdict::Bogus
-            && follows_cname(&q)
-            && starts_with_cname(&message, &name)
+            && follows_cname(q)
+            && starts_with_cname(&message, name)
             && let Some(found) = self
-                .validate_links(group, &handle, &name, &q, budget, deadline)
+                .validate_links(group, handle, name, q, budget, deadline)
                 .await
         {
             tracing::debug!(name = %qkey, verdict = ?found.0, "DNSSEC: validated link by link");
             (verdict, message) = found;
         }
-        self.stats.count(verdict);
         // REQ: DNS-011 (T9.16) — a secure denial's NSEC ranges, for later questions.
         if self.aggressive && verdict == Verdict::Secure {
             let mut all = self.nsec.lock();
             if all.len() > 64 {
                 all.clear(); // groups of past configurations
             }
-            all.entry(group_key)
+            all.entry(Arc::as_ptr(group) as usize)
                 .or_default()
                 .learn(&message, std::time::Instant::now());
         }
-        let client = (client_do, client_ad);
-        finish(message, verdict, &q, &name, client, (upstream_id, attempts))
+        finish(message, verdict, q, name, client, (upstream_id, attempts))
     }
+
+    /// REQ: DNS-011, UPS-006, OBS-019, NFR-004 (ADR-201) — `first`, a bogus verdict, validated
+    /// once more through another member of the group: when the member that answered its question
+    /// is known, another member's breaker is closed, the deadline leaves [`MIN_RETRY`], the
+    /// question wasn't bogus within the last minute through the members but this one, and one of
+    /// [`MAX_RETRIES`] slots is free. Every lookup of the retry leaves out the member that answered
+    /// `first`'s question ([`Self::retry_handle`]), within the same deadline. Its answer replaces
+    /// `first` only when it is secure or insecure (an indeterminate one, with or without
+    /// an answer, is nothing to serve); otherwise `first` stands. A retry that is bogus too is
+    /// remembered per member left out: that question isn't asked again without that member for a
+    /// minute (a proof or link walk of the retry that found its slots busy counts as bogus too, and
+    /// is remembered the same way: fail-conservative). So validation isn't weakened, a question
+    /// costs at most one validation more, and a name at most one more per member left out a minute.
+    async fn ask_again(&self, ask: &Ask<'_>, first: Validated) -> Validated {
+        let bad = first.upstream_id;
+        if bad == 0 || !ask.group.another_closed(bad) || left(ask.deadline) < MIN_RETRY {
+            return first;
+        }
+        let key = format!(
+            "{} {} {} without {bad}",
+            Arc::as_ptr(ask.group) as usize,
+            ask.q.qtype,
+            ask.qkey
+        );
+        let Some(_slot) = self.retries.enter(&key) else {
+            return first;
+        };
+        let handle = self.retry_handle(ask.group, ask.budget, bad);
+        let (again, _) = self.validate(ask, &handle).await;
+        match again {
+            Ok(mut v) if matches!(v.verdict, Verdict::Secure | Verdict::Insecure) => {
+                tracing::debug!(name = %ask.qkey, qtype = ask.q.qtype, from = bad, by = v.upstream_id, verdict = ?v.verdict, "DNSSEC: bogus answer asked again at another member: served");
+                self.stats.retry_served.fetch_add(1, Ordering::Relaxed);
+                v.retried_from = bad;
+                v
+            }
+            Ok(v) if v.verdict == Verdict::Bogus => {
+                tracing::debug!(name = %ask.qkey, qtype = ask.q.qtype, from = bad, by = v.upstream_id, "DNSSEC: bogus answer asked again at another member: bogus there too");
+                self.stats.retry_bogus.fetch_add(1, Ordering::Relaxed);
+                self.retries.failed(&key);
+                first
+            }
+            other => {
+                tracing::debug!(name = %ask.qkey, qtype = ask.q.qtype, from = bad, verdict = ?other.as_ref().ok().map(|v| v.verdict), "DNSSEC: bogus answer asked again at another member: nothing to serve");
+                self.stats.retry_failed.fetch_add(1, Ordering::Relaxed);
+                first
+            }
+        }
+    }
+}
+
+/// REQ: DNS-011 — what one question's validation works with: the group, the question (and its
+/// name, fully qualified, and as a zone key), the query budget, the validation's deadline, and
+/// whether the client set DO and AD.
+#[derive(Clone, Copy)]
+struct Ask<'a> {
+    group: &'a Arc<Group>,
+    name: &'a Name,
+    /// `name` lowercase, without the trailing dot ([`zone_key`]), made once per question.
+    qkey: &'a str,
+    q: &'a Question,
+    budget: Duration,
+    deadline: std::time::Instant,
+    client: (bool, bool),
 }
 
 /// The validated answer to cache and serve, with its verdict. `client`: whether it set DO and
@@ -475,6 +743,7 @@ fn finish(
         ede,
         upstream_id: by.0,
         attempts: by.1,
+        retried_from: 0,
     })
 }
 
@@ -544,6 +813,10 @@ const LOOKUP_SHARE: (u32, u32) = (3 * VALIDATION_BUDGETS, 4);
 /// Unsigned-zone proofs running at once; a burst of names that can't be validated must not
 /// take every in-flight permit (`spec/02` §8.4). A proof that finds no slot is "not proven".
 const MAX_PROOFS: usize = 8;
+/// REQ: DNS-011, NFR-004 (ADR-203) — the unsigned-zone proof slots a denial's proof
+/// leaves free once it has its own: half of them, for the proofs that rescue an answer. So it
+/// starts only while more than half are free.
+const DENIAL_PROOF_LEAVES: usize = MAX_PROOFS / 2;
 /// REQ: DNS-011, NFR-004 (ADR-188) — link-by-link validations running at once, on slots of their
 /// own: the unsigned-zone proofs their links need take one of `MAX_PROOFS`. One that finds no slot
 /// is "not proven".
@@ -552,6 +825,16 @@ const MAX_LINK_WALKS: usize = 4;
 const UNPROVEN_FOR: Duration = Duration::from_mins(1);
 /// Names remembered as unproven (the map is cleared beyond this).
 const MAX_UNPROVEN: usize = 4096;
+/// REQ: DNS-011, NFR-004 (ADR-201) — bogus answers validated again at once; one that finds no slot
+/// isn't asked again (it stays bogus, and nothing is remembered). A question that was bogus
+/// without a member too isn't asked again without that member for `UNPROVEN_FOR`.
+const MAX_RETRIES: usize = 8;
+/// REQ: DNS-011 (ADR-201) — the least time the validation's deadline must leave for a retry: the
+/// least time for a try of ADR-197.
+const MIN_RETRY: Duration = Duration::from_millis(100);
+/// REQ: DNS-011, NFR-001 (ADR-201, ADR-196) — a retry handle's validation cache holds this share of
+/// a group's: 1,024 record-set proofs, about 1.6 MiB at most per member a retry leaves out.
+const RETRY_CACHE_SHARE: usize = 8;
 
 /// Limits for the unsigned-zone proof: how many run at once, and which names recently failed
 /// to be proven (the failure cost is per name: names that can't be proven aren't cached as
@@ -590,11 +873,18 @@ impl ProofGate {
     /// A slot to run a proof for `name`, or `None` when it failed within the last minute or
     /// every slot is busy.
     fn enter(&self, name: &str) -> Option<tokio::sync::SemaphorePermit<'_>> {
-        self.try_enter(name).ok()
+        self.try_enter(name, 0).ok()
     }
 
-    /// [`Self::enter`], saying why there is no slot.
-    fn try_enter(&self, name: &str) -> Result<tokio::sync::SemaphorePermit<'_>, Skipped> {
+    /// [`Self::enter`], saying why there is no slot. `leave`: the slots that must still be free
+    /// once this one is taken; when fewer would be, there is no slot ([`Skipped::Busy`]). Checked
+    /// before taking one, so it never holds one of the last `leave` even for an instant, and again
+    /// after, so that proofs entering at once never leave fewer.
+    fn try_enter(
+        &self,
+        name: &str,
+        leave: usize,
+    ) -> Result<tokio::sync::SemaphorePermit<'_>, Skipped> {
         let now = std::time::Instant::now();
         if self
             .unproven
@@ -604,16 +894,29 @@ impl ProofGate {
         {
             return Err(Skipped::Failed);
         }
-        self.slots.try_acquire().map_err(|_| Skipped::Busy)
+        if self.slots.available_permits() <= leave {
+            return Err(Skipped::Busy);
+        }
+        let slot = self.slots.try_acquire().map_err(|_| Skipped::Busy)?;
+        if self.slots.available_permits() < leave {
+            return Err(Skipped::Busy);
+        }
+        Ok(slot)
     }
 
     /// `name` couldn't be proven unsigned.
     fn failed(&self, name: &str) {
+        let now = std::time::Instant::now();
         let mut m = self.unproven.lock();
         if m.len() >= MAX_UNPROVEN {
-            m.clear();
+            // REQ: NFR-001 (ADR-203) — the failures whose minute is over make room
+            // first; the memory is cleared only when every one still holds.
+            m.retain(|_, until| *until > now);
+            if m.len() >= MAX_UNPROVEN {
+                m.clear();
+            }
         }
-        m.insert(name.to_owned(), std::time::Instant::now() + UNPROVEN_FOR);
+        m.insert(name.to_owned(), now + UNPROVEN_FOR);
     }
 
     /// Takes every free slot but `leave`, until the permits are dropped (tests).
@@ -622,6 +925,55 @@ impl ProofGate {
         (0..n)
             .filter_map(|_| self.slots.try_acquire().ok())
             .collect()
+    }
+
+    /// The memory of failures as it will be `by` from now (tests): what would have expired by
+    /// then is gone.
+    fn age(&self, by: Duration) {
+        self.unproven
+            .lock()
+            .retain(|_, until| match until.checked_sub(by) {
+                Some(earlier) => {
+                    *until = earlier;
+                    true
+                }
+                None => false,
+            });
+    }
+}
+
+/// REQ: NFR-004 (ADR-201) — `key` in a proof gate's memory of failures, for the lookups of
+/// `handle`: as it is for a group's own handle, and apart for a retry's, whose lookups leave out
+/// the member that gave the bogus answer (what failed through that member says nothing of them).
+fn gate_key<'a>(handle: &DnssecDnsHandle<GroupHandle>, key: &'a str) -> Cow<'a, str> {
+    match handle.inner().without {
+        None => Cow::Borrowed(key),
+        Some(id) => Cow::Owned(format!("{key} without {id}")),
+    }
+}
+
+/// REQ: DNS-011, NFR-004 (ADR-203) — a zone a denial's proof is walking, for an
+/// upstream group (its address): while it is, another denial in that zone doesn't walk it too. It
+/// leaves the set when dropped: the walk ended, or the validation was dropped with it.
+struct Walking<'a> {
+    set: &'a Mutex<HashSet<(usize, String)>>,
+    zone: (usize, String),
+}
+
+impl<'a> Walking<'a> {
+    /// `zone` is walked for `group` from now on; `None` when it already is.
+    fn start(set: &'a Mutex<HashSet<(usize, String)>>, group: usize, zone: &str) -> Option<Self> {
+        let zone = (group, zone.to_owned());
+        if !set.lock().insert(zone.clone()) {
+            return None;
+        }
+        Some(Self { set, zone })
+    }
+}
+
+impl Drop for Walking<'_> {
+    fn drop(&mut self) {
+        self.set.lock().remove(&self.zone);
     }
 }
 
@@ -658,17 +1010,72 @@ fn left(deadline: std::time::Instant) -> Duration {
     deadline.saturating_duration_since(std::time::Instant::now())
 }
 
-/// `name` lowercase, without the trailing dot.
+/// `name` lowercase, without the root's dot (the dot a fully qualified name ends with); an
+/// escaped dot at the end of its last label stays.
 fn zone_key(name: &Name) -> String {
-    name.to_ascii().trim_end_matches('.').to_ascii_lowercase()
+    let mut key = name.to_ascii();
+    if name.is_fqdn() || name.is_root() {
+        key.pop();
+    }
+    key.to_ascii_lowercase()
 }
 
-/// The ancestors of `name` with at least two labels, shortest first, ending with `name`.
+/// The ancestors of `name` (a zone key, [`zone_key`]) with at least two labels, every label
+/// counted (a leading `*` too), shortest first, as zone keys: at most `MAX_ZONE_LEVELS` of them
+/// (the proof walks no more, so no zone in the memory has more labels), ending with `name` when
+/// it has no more labels than that.
+///
+/// REQ: DNS-011 (ADR-184) — made from the name's labels, not by splitting its text: a dot inside
+/// a label (escaped in the key) is no zone cut. Nothing for a key that isn't a name: one that
+/// doesn't parse, or ends with a backslash that escapes nothing ([`zone_key`] never writes one;
+/// the parser would drop it).
 fn zone_candidates(name: &str) -> Vec<String> {
-    let labels: Vec<&str> = name.split('.').filter(|l| !l.is_empty()).collect();
-    (2..=labels.len())
-        .map(|n| labels[labels.len() - n..].join("."))
+    let dangling = name.bytes().rev().take_while(|&b| b == b'\\').count();
+    if !dangling.is_multiple_of(2) {
+        return Vec::new();
+    }
+    let Ok(name) = Name::from_ascii(name) else {
+        return Vec::new();
+    };
+    let labels = name.iter().count();
+    (2..=labels)
+        .take(MAX_ZONE_LEVELS)
+        .map(|n| zone_key(&name.trim_to(n)))
         .collect()
+}
+
+/// REQ: DNS-011 — `name` as a [`NameBuf`], from its wire form label by label (not through
+/// presentation text, whose escapes differ between the two), lowercased as every `NameBuf` is;
+/// `None` when it can't be one.
+fn name_buf_of(name: &Name) -> Option<NameBuf> {
+    let wire = name.to_bytes().ok()?;
+    let mut out = NameBuf::default();
+    read_name_uncompressed(&wire, 0, &mut out).ok()?;
+    Some(out)
+}
+
+/// REQ: DNS-011 (ADR-203) — where to start proving a denial's zone unsigned: the owner of the
+/// closest SOA in its authority section that the question's name is at or below, with at least
+/// two labels (the proof's walk starts there, and an unsigned top-level domain is never proven,
+/// ADR-098). An SOA of another zone is no hint. Only a hint: the proof walks the hinted name's
+/// ancestors from the top and trusts only a validated DS denial. `m` must be a denial: NOERROR or
+/// NXDOMAIN with no answer records (a SERVFAIL or REFUSED a group passes on as the last answer it
+/// has is none); otherwise there is no hint.
+fn denial_zone_hint(m: &Message, name: &Name) -> Option<String> {
+    let denial = m.answers.is_empty()
+        && matches!(
+            m.metadata.response_code,
+            ResponseCode::NoError | ResponseCode::NXDomain
+        );
+    if !denial {
+        return None;
+    }
+    m.authorities
+        .iter()
+        .filter(|r| r.record_type() == RecordType::SOA && r.name.zone_of(name))
+        .max_by_key(|r| r.name.num_labels())
+        .filter(|r| r.name.num_labels() >= 2)
+        .map(|r| zone_key(&r.name))
 }
 
 /// A verdict without bytes: the caller fetches the answer unvalidated.
@@ -679,6 +1086,7 @@ fn insecure_unfetched() -> Validated {
         ede: 0,
         upstream_id: 0,
         attempts: 0,
+        retried_from: 0,
     }
 }
 
@@ -706,6 +1114,7 @@ impl Validator {
             ede: 0,
             upstream_id: 0,
             attempts: 0,
+            retried_from: 0,
         })
     }
 
@@ -779,8 +1188,10 @@ impl Validator {
         budget: Duration,
         deadline: std::time::Instant,
     ) -> Option<(Verdict, Message)> {
-        // One entry per question, its type and name, in this gate's own memory of failures.
-        let key = format!("{} {}", q.qtype, zone_key(name));
+        // One entry per question, its type and name, in this gate's own memory of failures (a
+        // retry's apart, ADR-201).
+        let question = format!("{} {}", q.qtype, zone_key(name));
+        let key = gate_key(handle, &question);
         // No slot, or it failed within the last minute: not proven.
         let _slot = self.links.enter(&key)?;
         match self
@@ -912,8 +1323,10 @@ impl Validator {
 
     /// [`Self::known_insecure`] at `now`.
     fn known_insecure_at(&self, group: usize, name: &str, now: std::time::Instant) -> bool {
+        // REQ: NFR-001 — the candidates are made before the memory is locked.
+        let candidates = zone_candidates(name);
         let zones = self.insecure.lock();
-        zone_candidates(name)
+        candidates
             .into_iter()
             .any(|z| zones.get(&(group, z)).is_some_and(|until| *until > now))
     }
@@ -935,7 +1348,18 @@ impl Validator {
     ) {
         let mut zones = self.insecure.lock();
         if zones.len() >= MAX_INSECURE_ZONES {
-            zones.clear();
+            // REQ: NFR-001 (ADR-203) — the zones whose proof expired make room first
+            // (denials fill the memory far more often than rescues did).
+            zones.retain(|_, until| *until > now);
+            if zones.len() >= MAX_INSECURE_ZONES {
+                // REQ: NFR-001 (ADR-203) — every zone still holds: the half that
+                // expires soonest goes (O(n), only then), so the zones proven to hold longest
+                // stay, rescue-proven ones among them.
+                let mut all: Vec<_> = zones.drain().collect();
+                let half = all.len() / 2;
+                all.select_nth_unstable_by_key(half, |(_, until)| *until);
+                zones.extend(all.drain(half..));
+            }
         }
         zones.insert((group, zone), now + ttl.min(INSECURE_FOR));
     }
@@ -979,7 +1403,65 @@ impl Validator {
         if self.known_insecure(Arc::as_ptr(group) as usize, name) {
             return Unsigned::Proven;
         }
-        let _slot = match self.proofs.try_enter(name) {
+        // REQ: NFR-004 (ADR-201) — a retry's failures are remembered apart.
+        let key = gate_key(handle, name);
+        self.gated_walk(group, handle, name, (&key, 0), budget, deadline)
+            .await
+    }
+
+    /// REQ: DNS-011, NFR-004 (ADR-203) — the proof a denial the validation library
+    /// judged insecure starts for the zone `hint` names ([`denial_zone_hint`]). It shares the
+    /// unsigned-zone proofs' slots and memory with the proofs that rescue an answer, and is kept
+    /// from crowding them out:
+    /// - it starts only while more than half of the slots are free ([`DENIAL_PROOF_LEAVES`]);
+    /// - a zone already being walked for another denial isn't walked again meanwhile, and the
+    ///   denial that skips remembers nothing ([`Walking`]);
+    /// - a walk that fails, by running out of time say, is remembered for a minute apart from the
+    ///   rescues' failures, so it doesn't keep a rescue of the zone's apex from running.
+    ///
+    /// Its outcome never changes the denial's verdict.
+    async fn denial_proof(
+        &self,
+        group: &Arc<Group>,
+        handle: &DnssecDnsHandle<GroupHandle>,
+        hint: &str,
+        budget: Duration,
+        deadline: std::time::Instant,
+    ) -> Unsigned {
+        let group_key = Arc::as_ptr(group) as usize;
+        let Some(_walking) = Walking::start(&self.walking, group_key, hint) else {
+            tracing::debug!(zone = %hint, "DNSSEC: insecure denial: its zone is being proven already");
+            return Unsigned::Busy;
+        };
+        if self.known_insecure(group_key, hint) {
+            return Unsigned::Proven;
+        }
+        let key = format!("{} after a denial", gate_key(handle, hint));
+        self.gated_walk(
+            group,
+            handle,
+            hint,
+            (&key, DENIAL_PROOF_LEAVES),
+            budget,
+            deadline,
+        )
+        .await
+    }
+
+    /// [`Self::walk_zones`] for `name`, on a slot of the unsigned-zone proofs: `gate` is the key
+    /// its failure is remembered under for a minute, and the slots that must still be free once it
+    /// has its own ([`ProofGate::try_enter`]).
+    async fn gated_walk(
+        &self,
+        group: &Arc<Group>,
+        handle: &DnssecDnsHandle<GroupHandle>,
+        name: &str,
+        gate: (&str, usize),
+        budget: Duration,
+        deadline: std::time::Instant,
+    ) -> Unsigned {
+        let (key, leave) = gate;
+        let _slot = match self.proofs.try_enter(key, leave) {
             Ok(slot) => slot,
             Err(skipped) => {
                 tracing::debug!(%name, ?skipped, "DNSSEC: unsigned-zone proof skipped: recently failed, or too many running");
@@ -996,7 +1478,7 @@ impl Validator {
         .await
         .unwrap_or(false);
         if !proven {
-            self.proofs.failed(name);
+            self.proofs.failed(key);
             return Unsigned::NotProven;
         }
         Unsigned::Proven
@@ -1012,10 +1494,11 @@ impl Validator {
         budget: Duration,
         deadline: std::time::Instant,
     ) -> bool {
+        // REQ: UPS-006 (ADR-201) — the SOA questions leave out the member `handle` leaves out.
         let plain = GroupHandle {
             group: Arc::clone(group),
             budget,
-            last: Arc::new(Mutex::new((0, 0))),
+            without: handle.inner().without,
         };
         for zone in zone_candidates(name).into_iter().take(MAX_ZONE_LEVELS) {
             let Ok(apex) = Name::from_ascii(format!("{zone}.")) else {
@@ -1991,6 +2474,7 @@ pub fn unvalidated(a: Answer) -> Validated {
         ede: 0,
         upstream_id: a.upstream_id,
         attempts: a.attempts,
+        retried_from: 0,
     }
 }
 
@@ -2027,6 +2511,62 @@ mod depth_tests {
         );
         assert_eq!(zone_candidates("com"), Vec::<String>::new());
         assert_eq!(zone_candidates("a.b.c.d"), vec!["c.d", "b.c.d", "a.b.c.d"]);
+        assert_eq!(
+            zone_candidates("*.a.b.c"),
+            vec!["b.c", "a.b.c", "*.a.b.c"],
+            "a wildcard label is a label"
+        );
+    }
+
+    /// REQ: DNS-011, NFR-001 — a name of many labels gets at most `MAX_ZONE_LEVELS`
+    /// candidates, the shortest ones, as before (the proof's walk takes no more, so no zone in the
+    /// memory has more labels than the last of them).
+    #[test]
+    fn dns_011_a_long_name_has_at_most_max_zone_levels_candidates() {
+        let key = vec!["a"; 127].join(".");
+        let first: Vec<String> = (2..=MAX_ZONE_LEVELS + 1)
+            .map(|n| vec!["a"; n].join("."))
+            .collect();
+        assert_eq!(zone_candidates(&key), first);
+    }
+
+    /// REQ: DNS-011 — both conversions of a question's name, to the validation library's name (from
+    /// its labels) and back (from the library's wire form), keep every byte: a name of 255 bytes,
+    /// and labels that hold 0x00, 0x2E (a dot), 0x5C (a backslash) and 0xFF.
+    #[test]
+    fn dns_011_question_names_convert_byte_for_byte() {
+        let wire_of = |labels: &[&[u8]]| {
+            let mut w = Vec::new();
+            for l in labels {
+                w.push(u8::try_from(l.len()).unwrap());
+                w.extend_from_slice(l);
+            }
+            w.push(0);
+            w
+        };
+        let long = [
+            vec![b'x'; 63],
+            vec![b'y'; 63],
+            vec![b'z'; 63],
+            vec![b'w'; 61],
+        ];
+        let long: Vec<&[u8]> = long.iter().map(Vec::as_slice).collect();
+        let odd: [&[u8]; 3] = [b"a\x00b", b"c.d\\e", b"\xff"];
+        for labels in [long.as_slice(), odd.as_slice()] {
+            let wire = wire_of(labels);
+            let mut asked = NameBuf::default();
+            read_name_uncompressed(&wire, 0, &mut asked).unwrap();
+            assert_eq!(asked.wire_len(), wire.len());
+            let name = Name::from_labels(asked.labels()).unwrap();
+            assert!(name.is_fqdn());
+            assert_eq!(
+                name.iter().collect::<Vec<_>>(),
+                labels.to_vec(),
+                "to the library, label by label"
+            );
+            assert_eq!(name_buf_of(&name), Some(asked), "and back, byte for byte");
+        }
+        assert_eq!(wire_of(&long).len(), 255, "the longest name there is");
     }
 
     /// REQ: DNS-011, NFR-004 (review 03-05) — only `MAX_PROOFS` unsigned-zone proofs run at
@@ -2049,6 +2589,65 @@ mod depth_tests {
             .lock()
             .insert("broken.example".into(), std::time::Instant::now());
         assert!(gate.enter("broken.example").is_some());
+    }
+
+    /// REQ: DNS-011, NFR-001 (ADR-203) — when the memory of failures is full, the
+    /// failures whose minute is over make room first; it is cleared only when every one still
+    /// holds.
+    #[test]
+    fn dns_011_expired_failures_make_room_first() {
+        let gate = ProofGate::default();
+        for i in 0..MAX_UNPROVEN / 2 {
+            gate.failed(&format!("old{i}.example"));
+        }
+        // Those failures' minute is over.
+        gate.age(Duration::from_mins(2));
+        for i in 0..MAX_UNPROVEN / 2 {
+            gate.failed(&format!("new{i}.example"));
+        }
+        gate.failed("last.example");
+        assert!(
+            gate.enter("new0.example").is_none(),
+            "a failure that still holds is kept"
+        );
+        assert!(gate.enter("last.example").is_none(), "the new failure");
+        assert_eq!(
+            gate.unproven.lock().len(),
+            MAX_UNPROVEN / 2 + 1,
+            "the failures whose minute was over made room"
+        );
+    }
+
+    /// REQ: DNS-011, NFR-004 (ADR-203) — a proof that must leave half the slots free
+    /// (a denial's) enters only while more than half are: with 5 of 8 free it enters, with 4 it
+    /// doesn't; a proof that needn't leave any (a rescue) enters while one is free.
+    #[test]
+    fn dns_011_a_denial_proof_needs_more_than_half_the_slots_free() {
+        let gate = ProofGate::default();
+        let held = gate.hold(5);
+        assert!(
+            gate.try_enter("five.example", DENIAL_PROOF_LEAVES).is_ok(),
+            "5 free: it enters"
+        );
+        drop(held);
+        let held = gate.hold(4);
+        assert_eq!(
+            gate.try_enter("four.example", DENIAL_PROOF_LEAVES).err(),
+            Some(Skipped::Busy),
+            "4 free: it doesn't"
+        );
+        assert!(
+            gate.try_enter("rescue.example", 0).is_ok(),
+            "a rescue still enters"
+        );
+        drop(held);
+        let held = gate.hold(0);
+        assert_eq!(
+            gate.try_enter("none.example", 0).err(),
+            Some(Skipped::Busy),
+            "none free"
+        );
+        drop(held);
     }
 
     /// REQ: DNS-011 (ADR-098) — base32hex (RFC 4648 §10 vectors, lowercase, unpadded).
@@ -3234,588 +3833,8 @@ mod chain_tests {
 /// handle would have given it.
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
-mod ds_proof_tests {
-    use super::*;
-    use RecordType::{A, DNSKEY, NS, NSEC3PARAM, RRSIG, SOA};
-    use hickory_net::proto::dnssec::Nsec3HashAlgorithm;
-    use hickory_net::proto::dnssec::rdata::NSEC3;
-
-    /// What an apex's own NSEC3 lists.
-    const APEX: &[RecordType] = &[NS, SOA, DNSKEY, NSEC3PARAM, RRSIG];
-
-    fn name(s: &str) -> Name {
-        Name::from_ascii(s).unwrap()
-    }
-
-    fn hash_with(n: &str, salt: &[u8], iterations: u16) -> Vec<u8> {
-        Nsec3HashAlgorithm::SHA1
-            .hash(salt, &name(n), iterations)
-            .unwrap()
-            .as_ref()
-            .to_vec()
-    }
-
-    fn h(n: &str) -> Vec<u8> {
-        hash_with(n, &[], 0)
-    }
-
-    /// The hash one step above or below `hash`.
-    fn step(hash: &[u8], up: bool) -> Vec<u8> {
-        let mut v = hash.to_vec();
-        for b in v.iter_mut().rev() {
-            if up {
-                *b = b.wrapping_add(1);
-                if *b != 0 {
-                    break;
-                }
-            } else {
-                *b = b.wrapping_sub(1);
-                if *b != 0xff {
-                    break;
-                }
-            }
-        }
-        v
-    }
-
-    /// A secure NSEC3 owned by `hash` under `zone`, with the given hash parameters.
-    fn nsec3_with(
-        zone: &str,
-        hash: &[u8],
-        next: Vec<u8>,
-        opt_out: bool,
-        types: &[RecordType],
-        (salt, iterations): (&[u8], u16),
-    ) -> Record {
-        let n = NSEC3::try_new(
-            Nsec3HashAlgorithm::SHA1,
-            opt_out,
-            iterations,
-            salt.to_vec(),
-            next,
-            types.iter().copied(),
-        )
-        .unwrap();
-        let owner = name(&format!("{}.{zone}", base32hex(hash)));
-        let mut r = Record::from_rdata(owner, 300, RData::DNSSEC(DNSSECRData::NSEC3(n)));
-        r.proof = Proof::Secure;
-        r
-    }
-
-    fn nsec3(
-        zone: &str,
-        hash: &[u8],
-        next: Vec<u8>,
-        opt_out: bool,
-        types: &[RecordType],
-    ) -> Record {
-        nsec3_with(zone, hash, next, opt_out, types, (&[], 0))
-    }
-
-    /// The NSEC3 matching `owner` in `zone`; its span ends at the next hash, so it covers nothing.
-    fn matching(zone: &str, owner: &str, types: &[RecordType]) -> Record {
-        let hash = h(owner);
-        nsec3(zone, &hash, step(&hash, true), true, types)
-    }
-
-    /// An Opt-Out NSEC3 in `zone` whose span covers `n`'s hash and its neighbours only.
-    fn span(zone: &str, n: &str) -> Record {
-        let hash = h(n);
-        nsec3(zone, &step(&hash, false), step(&hash, true), true, &[NS])
-    }
-
-    fn soa(owner: &str, proof: Proof) -> Record {
-        let data = RData::SOA(hickory_net::proto::rr::rdata::SOA::new(
-            name("ns.example."),
-            name("admin.example."),
-            1,
-            1800,
-            900,
-            604_800,
-            300,
-        ));
-        let mut r = Record::from_rdata(name(owner), 300, data);
-        r.proof = proof;
-        r
-    }
-
-    /// A NOERROR answer to a DS question with nothing in the answer section.
-    fn nodata(authorities: Vec<Record>) -> Message {
-        let mut m = Message::response(1, OpCode::Query);
-        m.authorities = authorities;
-        m
-    }
-
-    /// What a response with these authority records proves about `apex`.
-    fn proves(authorities: Vec<Record>, apex: &str) -> Option<bool> {
-        ds_denial_verdict(DsAnswer::Response(&nodata(authorities)), &name(apex))
-    }
-
-    /// REQ: DNS-011 (ADR-184) — the `.org` shape: `org.`'s SOA, its apex NSEC3 (the closest
-    /// encloser of `smithsonianmag.org.`) and an Opt-Out NSEC3 covering the name's hash, all
-    /// `org.`'s, prove an unsigned delegation; so do the same without the SOA, one record
-    /// doing both jobs (the apex record's own span reaches past the name), and an ordinary
-    /// name of the parent zone as the closest encloser (`b.org.` for `a.b.org.`).
-    #[test]
-    fn dns_011_opt_out_accepts_parent_apex_and_span() {
-        let apex = "smithsonianmag.org.";
-        let encloser = matching("org.", "org.", APEX);
-        assert_eq!(
-            proves(
-                vec![
-                    soa("org.", Proof::Secure),
-                    encloser.clone(),
-                    span("org.", apex)
-                ],
-                apex
-            ),
-            Some(false)
-        );
-        assert_eq!(
-            proves(vec![encloser, span("org.", apex)], apex),
-            Some(false),
-            "without the SOA"
-        );
-        let wide = nsec3("org.", &h("org."), step(&h(apex), true), true, APEX);
-        assert_eq!(
-            proves(vec![soa("org.", Proof::Secure), wide], apex),
-            Some(false),
-            "one record for both"
-        );
-        assert_eq!(
-            proves(
-                vec![
-                    soa("org.", Proof::Secure),
-                    matching("org.", "b.org.", &[A, RRSIG]),
-                    span("org.", "a.b.org.")
-                ],
-                "a.b.org."
-            ),
-            Some(false),
-            "an ordinary name as the closest encloser"
-        );
-    }
-
-    /// REQ: DNS-011 (ADR-184) — fails closed when the closest provable encloser is above the
-    /// delegation's parent name (RFC 5155 §8.6 allows that, through an Opt-Out empty
-    /// non-terminal): `b.org.` has no NSEC3 here, so `a.b.org.` isn't proven unsigned.
-    #[test]
-    fn dns_011_opt_out_closest_encloser_above_parent_is_not_proof() {
-        let apex = "a.b.org.";
-        let records = vec![
-            soa("org.", Proof::Secure),
-            matching("org.", "org.", APEX),
-            span("org.", "b.org."),
-            span("org.", apex),
-        ];
-        assert_eq!(proves(records, apex), None);
-    }
-
-    /// REQ: DNS-011 (ADR-184) — NSEC3 hashes: RFC 5155 Appendix A (salt `aabbccdd`, 12
-    /// iterations), and an owner label read back as the hash it encodes, in either case
-    /// (RFC 4648 §10's vectors too); anything that isn't base32hex is no hash.
-    #[test]
-    fn dns_011_nsec3_hash_rfc5155_vectors() {
-        let salt = [0xaa, 0xbb, 0xcc, 0xdd];
-        for (n, want) in [
-            ("example.", "0p9mhaveqvm6t7vbl5lop2u3t2rp3tom"),
-            ("a.example.", "35mthgpgcu1qg68fab165klnsnk3dpvl"),
-        ] {
-            let hash = hash_with(n, &salt, 12);
-            assert_eq!(base32hex(&hash), want, "H({n})");
-            assert_eq!(base32hex_decode(want.as_bytes()), Some(hash.clone()));
-            let upper = want.to_ascii_uppercase();
-            assert_eq!(base32hex_decode(upper.as_bytes()), Some(hash));
-        }
-        for (data, text) in [
-            (&b""[..], ""),
-            (b"f", "co"),
-            (b"fo", "cpng"),
-            (b"foo", "cpnmu"),
-            (b"foob", "cpnmuog"),
-            (b"fooba", "cpnmuoj1"),
-            (b"foobar", "cpnmuoj1e8"),
-        ] {
-            assert_eq!(
-                base32hex_decode(text.as_bytes()),
-                Some(data.to_vec()),
-                "{text}"
-            );
-        }
-        assert_eq!(base32hex_decode(b"0p9mhave-"), None, "not base32hex");
-        assert_eq!(base32hex_decode(b"0w"), None, "w isn't base32hex");
-        assert_eq!(base32hex_decode(b"cp"), None, "trailing bits set");
-    }
-
-    /// One case: what it is, the authority records, what they should prove.
-    type Case = (&'static str, Vec<Record>, Option<bool>);
-
-    /// The cases whose verdict for `apex` isn't what it should be (all of them are checked,
-    /// so a failure lists every case that is wrong).
-    fn wrong(apex: &str, cases: Vec<Case>) -> Vec<&'static str> {
-        cases
-            .into_iter()
-            .filter(|(_, records, want)| proves(records.clone(), apex) != *want)
-            .map(|(what, ..)| what)
-            .collect()
-    }
-
-    /// REQ: DNS-011 (ADR-184) — the NSEC3 matching the closest encloser must not be a
-    /// delegation's (NS without SOA, or DNAME; RFC 6840 §4.1): the parent's record at
-    /// `bank.test.` says only that `bank.test.` is delegated, nothing about names below it.
-    #[test]
-    fn dns_011_opt_out_rejects_delegation_nsec3_as_encloser() {
-        use RecordType::{DNAME, DS};
-        let apex = "www.bank.test.";
-        let with = |types: &[RecordType]| {
-            vec![
-                soa("test.", Proof::Secure),
-                matching("test.", "bank.test.", types),
-                span("test.", apex),
-            ]
-        };
-        let cases = vec![
-            ("an ordinary name: a proof", with(&[A, RRSIG]), Some(false)),
-            ("a signed delegation's record", with(&[NS, DS, RRSIG]), None),
-            ("an unsigned delegation's record", with(&[NS, RRSIG]), None),
-            ("a DNAME", with(&[DNAME, RRSIG]), None),
-        ];
-        assert_eq!(wrong(apex, cases), Vec::<&str>::new());
-    }
-
-    /// REQ: DNS-011 (ADR-184) — every NSEC3 of the proof is owned under one zone, a proper
-    /// ancestor of the delegation, with one set of hash parameters; an SOA in the answer is
-    /// that zone's.
-    #[test]
-    fn dns_011_opt_out_requires_one_parent_zone() {
-        let apex = "shop.example.";
-        let encloser = |zone: &str| {
-            let hash = h("example.");
-            nsec3(zone, &hash, step(&hash, true), true, APEX)
-        };
-        let soa_ex = || soa("example.", Proof::Secure);
-        let ok = vec![soa_ex(), encloser("example."), span("example.", apex)];
-        let mut extra = ok.clone();
-        extra.push(span("other.test.", "x.other.test."));
-        // A span around the name's hash as the other records compute it, but with another salt.
-        let salted = {
-            let hash = h(apex);
-            let (from, to) = (step(&hash, false), step(&hash, true));
-            nsec3_with("example.", &from, to, true, &[NS], (&[0xab], 0))
-        };
-        let cases = vec![
-            ("all of example.: a proof", ok, Some(false)),
-            (
-                "two zones",
-                vec![encloser("example."), span("other.test.", apex)],
-                None,
-            ),
-            (
-                "a zone that isn't above the name",
-                vec![encloser("other.test."), span("other.test.", apex)],
-                None,
-            ),
-            (
-                "under the name itself",
-                vec![encloser("shop.example."), span("shop.example.", apex)],
-                None,
-            ),
-            (
-                "another zone's SOA",
-                vec![
-                    soa("other.test.", Proof::Secure),
-                    encloser("example."),
-                    span("example.", apex),
-                ],
-                None,
-            ),
-            ("an NSEC3 of another zone besides", extra, None),
-            (
-                "two sets of hash parameters",
-                vec![soa_ex(), encloser("example."), salted],
-                None,
-            ),
-        ];
-        assert_eq!(wrong(apex, cases), Vec::<&str>::new());
-    }
-
-    /// REQ: DNS-011 (ADR-184) — when the parent zone has an NSEC3 matching the name itself,
-    /// that record alone decides (the cut test), whatever span claims to cover the same hash.
-    #[test]
-    fn dns_011_opt_out_rejected_when_apex_has_own_nsec3() {
-        use RecordType::DS;
-        let apex = "shop.example.";
-        let base = vec![
-            soa("example.", Proof::Secure),
-            matching("example.", "example.", APEX),
-            span("example.", apex),
-        ];
-        let with = |types: &[RecordType]| {
-            let mut v = base.clone();
-            v.push(matching("example.", apex, types));
-            v
-        };
-        let cases = vec![
-            ("without it: a proof", base.clone(), Some(false)),
-            ("an ordinary name", with(&[A, RRSIG]), None),
-            ("a signed delegation", with(&[NS, DS, RRSIG]), None),
-            ("an unsigned delegation", with(&[NS, RRSIG]), Some(false)),
-        ];
-        assert_eq!(wrong(apex, cases), Vec::<&str>::new());
-    }
-
-    /// REQ: DNS-011 (ADR-184) — the NSEC3 that shows the cut (NS, neither SOA nor DS, at the
-    /// name's hash) must be the parent zone's: not a record with that hash as its first label
-    /// under another zone, and not next to another zone's records.
-    #[test]
-    fn dns_011_cut_nsec3_must_be_in_parent_zone() {
-        let apex = "www.bank.test.";
-        let cut = |zone: &str| matching(zone, apex, &[NS, RRSIG]);
-        let cases = vec![
-            (
-                "the parent zone's record: a proof",
-                vec![soa("bank.test.", Proof::Secure), cut("bank.test.")],
-                Some(false),
-            ),
-            ("another zone's", vec![cut("other.test.")], None),
-            ("under the name itself", vec![cut("www.bank.test.")], None),
-            (
-                "an ordinary name's record, and a cut from another zone",
-                vec![
-                    matching("bank.test.", apex, &[A, RRSIG]),
-                    cut("other.test."),
-                ],
-                None,
-            ),
-            (
-                "another zone's SOA",
-                vec![soa("other.test.", Proof::Secure), cut("bank.test.")],
-                None,
-            ),
-        ];
-        assert_eq!(wrong(apex, cases), Vec::<&str>::new());
-    }
-
-    /// REQ: DNS-011 (ADR-184) — an answer the validating handle calls insecure proves an
-    /// unsigned zone only through an insecure record of an unsigned top-level domain: the
-    /// name's own top-level domain, or the name itself when it has one label.
-    #[test]
-    fn dns_011_insecure_denial_needs_unsigned_tld() {
-        let only = |owner: &str| vec![soa(owner, Proof::Insecure)];
-        let apex = "bank.test.";
-        let cases = vec![
-            ("the name's top-level domain", only("test."), Some(false)),
-            ("the name's own", only("bank.test."), None),
-            ("an unrelated zone's", only("other.example."), None),
-            ("an unrelated top-level domain's", only("other."), None),
-            ("a name below", only("www.bank.test."), None),
-            (
-                "an unrelated zone's, next to secure records",
-                vec![soa("other.example.", Proof::Insecure), span("test.", apex)],
-                None,
-            ),
-            (
-                "the top-level domain's signed SOA, next to an unrelated unsigned record",
-                vec![
-                    soa("test.", Proof::Secure),
-                    soa("other.example.", Proof::Insecure),
-                ],
-                None,
-            ),
-        ];
-        let deeper = vec![
-            (
-                "a deeper name: a two-label zone above it",
-                only("bank.test."),
-                None,
-            ),
-            (
-                "a deeper name: a three-label zone above it",
-                only("www.bank.test."),
-                None,
-            ),
-            (
-                "a deeper name: its top-level domain",
-                only("test."),
-                Some(false),
-            ),
-        ];
-        let tld = vec![("a top-level domain: its own", only("xx."), Some(false))];
-        let wildcard = vec![(
-            "a wildcard below a top-level domain: its own (two labels)",
-            only("*.com."),
-            None,
-        )];
-        let mut all = wrong(apex, cases);
-        all.extend(wrong("a.www.bank.test.", deeper));
-        all.extend(wrong("xx.", tld));
-        all.extend(wrong("*.com.", wildcard));
-        assert_eq!(all, Vec::<&str>::new());
-    }
-
-    /// REQ: DNS-011 (ADR-184) — a negative answer the validating handle returns as an error with
-    /// its proof (`DsAnswer::Denial`) proves nothing, whatever the proof and the records: that
-    /// arm returns `None` for every one.
-    #[test]
-    fn dns_011_ds_denial_returned_as_error_is_not_proof() {
-        let apex = name("shop.example.");
-        // Records that prove an unsigned delegation in an ordinary response.
-        let m = nodata(vec![
-            soa("example.", Proof::Secure),
-            matching("example.", "example.", APEX),
-            span("example.", "shop.example."),
-        ]);
-        let all = [
-            Proof::Secure,
-            Proof::Insecure,
-            Proof::Bogus,
-            Proof::Indeterminate,
-        ];
-        let wrong: Vec<_> = all
-            .into_iter()
-            .filter(|&proof| {
-                ds_denial_verdict(
-                    DsAnswer::Denial {
-                        proof,
-                        response: &m,
-                    },
-                    &apex,
-                )
-                .is_some()
-            })
-            .collect();
-        assert_eq!(wrong, Vec::<Proof>::new());
-    }
-
-    /// REQ: DNS-011 (ADR-184) — the proof reads NSEC3 records with at most 100 iterations
-    /// (RFC 9276 §3.2); records with more prove nothing, for the cut check and the Opt-Out rule
-    /// alike.
-    #[test]
-    fn dns_011_nsec3_iteration_cap_is_not_proof() {
-        let cut = |iterations: u16| {
-            let hash = hash_with("www.bank.test.", &[], iterations);
-            let next = step(&hash, true);
-            vec![
-                soa("bank.test.", Proof::Secure),
-                nsec3_with(
-                    "bank.test.",
-                    &hash,
-                    next,
-                    false,
-                    &[NS, RRSIG],
-                    (&[], iterations),
-                ),
-            ]
-        };
-        let cases = vec![
-            ("a cut, 100 iterations", cut(100), Some(false)),
-            ("a cut, 101 iterations", cut(101), None),
-        ];
-        let mut all = wrong("www.bank.test.", cases);
-        let opt_out = |iterations: u16| {
-            let (parent, apex) = (
-                hash_with("example.", &[], iterations),
-                hash_with("shop.example.", &[], iterations),
-            );
-            let params = (&[][..], iterations);
-            vec![
-                soa("example.", Proof::Secure),
-                nsec3_with("example.", &parent, step(&parent, true), true, APEX, params),
-                nsec3_with(
-                    "example.",
-                    &step(&apex, false),
-                    step(&apex, true),
-                    true,
-                    &[NS],
-                    params,
-                ),
-            ]
-        };
-        let cases = vec![
-            ("an Opt-Out span, 100 iterations", opt_out(100), Some(false)),
-            ("an Opt-Out span, 101 iterations", opt_out(101), None),
-        ];
-        all.extend(wrong("shop.example.", cases));
-        assert_eq!(all, Vec::<&str>::new());
-    }
-
-    /// REQ: DNS-011 (ADR-184) — the proof hashes each name once, however many NSEC3 records the
-    /// answer holds (they share one set of parameters): the name for the cut check, the name
-    /// and its parent for the Opt-Out rule.
-    #[test]
-    fn dns_011_proof_hashes_each_name_once() {
-        let apex = "www.bank.test.";
-        let hash = h(apex);
-        let mut records = vec![soa("bank.test.", Proof::Secure)];
-        for i in 0..40 {
-            records.push(span("bank.test.", &format!("n{i}.bank.test.")));
-        }
-        records.push(nsec3(
-            "bank.test.",
-            &hash,
-            step(&hash, true),
-            false,
-            &[NS, RRSIG],
-        ));
-        let count = |f: &dyn Fn() -> bool| {
-            NSEC3_HASHES.with(|c| c.set(0));
-            let proven = f();
-            (proven, NSEC3_HASHES.with(std::cell::Cell::get))
-        };
-        assert_eq!(
-            count(&|| denies_ds_at_cut(&records, &name(apex))),
-            (true, 1),
-            "the cut check"
-        );
-        assert_eq!(
-            count(&|| denies_ds_by_opt_out(&records, &name(apex))),
-            (false, 2),
-            "the Opt-Out rule (the name has an NSEC3 of its own: the cut check decides)"
-        );
-    }
-
-    /// REQ: DNS-011 (ADR-184) — a zone proven unsigned is remembered for the smallest TTL of the
-    /// records that proved it, 15 minutes at most, and for the group that proved it only.
-    #[test]
-    fn dns_011_proven_zone_is_remembered_for_its_proof_ttl() {
-        let v = Validator::new(&[], Arc::default());
-        let t0 = std::time::Instant::now();
-        let at = |secs| t0 + Duration::from_secs(secs);
-        v.remember_insecure_at(1, "u.test".into(), Duration::from_mins(5), t0);
-        assert!(
-            v.known_insecure_at(1, "www.u.test", at(299)),
-            "within its TTL"
-        );
-        assert!(
-            !v.known_insecure_at(1, "www.u.test", at(300)),
-            "not past it"
-        );
-        assert!(
-            !v.known_insecure_at(2, "www.u.test", at(1)),
-            "another group"
-        );
-        v.remember_insecure_at(1, "v.test".into(), Duration::from_hours(24), t0);
-        assert!(v.known_insecure_at(1, "www.v.test", at(899)), "a day's TTL");
-        assert!(
-            !v.known_insecure_at(1, "www.v.test", at(900)),
-            "capped at 15 minutes"
-        );
-        // The TTL is the smallest of the answer's authority records.
-        let with_ttl = |ttl| {
-            let mut r = soa("test.", Proof::Secure);
-            r.ttl = ttl;
-            r
-        };
-        let mut m = Message::response(1, OpCode::Query);
-        m.authorities = vec![with_ttl(900), with_ttl(300), with_ttl(3600)];
-        assert_eq!(proof_ttl(&m), Duration::from_mins(5));
-        assert_eq!(
-            proof_ttl(&Message::response(2, OpCode::Query)),
-            Duration::ZERO,
-            "no records: nothing to remember"
-        );
-    }
-}
+#[path = "dnssec_ds_proof_tests.rs"]
+mod ds_proof_tests;
 
 #[cfg(test)]
 mod tests {
@@ -4060,17 +4079,37 @@ mod tests {
         assert_eq!(v, before);
     }
 
+    /// REQ: DNS-011 — a negative trust anchor covers its name and the names below it, label by
+    /// label; one that isn't a domain name, and the root, cover nothing (the names are validated).
     #[test]
     fn dns_011_negative_trust_anchors_cover_their_subtree() {
         let v = Validator::new(
-            &["corp.example.".into(), "Home.Arpa".into()],
+            &[
+                "corp.example.".into(),
+                "Home.Arpa".into(),
+                "bad..anchor".into(),
+                ".".into(),
+            ],
             Arc::default(),
         );
-        assert!(!v.covers("corp.example"));
-        assert!(!v.covers("nas.corp.example."));
-        assert!(!v.covers("printer.home.arpa"));
-        assert!(v.covers("notcorp.example"), "a suffix match is by label");
-        assert!(v.covers("example.com"));
+        let n = |s: &str| NameBuf::from_presentation(s).unwrap();
+        assert!(!v.covers(&n("corp.example")));
+        assert!(!v.covers(&n("nas.corp.example.")));
+        assert!(!v.covers(&n("printer.home.arpa")));
+        assert!(
+            v.covers(&n("notcorp.example")),
+            "a suffix match is by label"
+        );
+        assert!(v.covers(&n("example.com")));
+        assert!(
+            v.covers(&n(r"x\.corp.example")),
+            "a dot inside a label is no cut"
+        );
+        assert_eq!(
+            v.negative_trust_anchors(),
+            [n("corp.example"), n("home.arpa")],
+            "the anchor that isn't a name and the root are left out"
+        );
     }
 
     #[test]

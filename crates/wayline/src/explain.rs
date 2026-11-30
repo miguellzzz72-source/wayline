@@ -109,8 +109,22 @@ pub(crate) struct BlockInfo {
 #[derive(Debug, Serialize)]
 pub(crate) struct RouteInfo {
     pub(crate) group: String,
-    /// An explicit `[[route]]` matched (not just the default group).
+    /// A route chose the upstream group (an explicit `[[route]]`, or the client group's own
+    /// `upstreams`), not just the default group.
     pub(crate) routed: bool,
+    /// REQ: FLT-013, API-011, DNS-019 (ADR-199) — what chose it: [`route_source`].
+    pub(crate) source: &'static str,
+}
+
+/// REQ: FLT-013, API-011, DNS-019 (ADR-199) — what chose a selection's upstream group: `route`
+/// (an explicit `[[route]]`), `group_upstreams` (the client group's own `[[group]] upstreams`), or
+/// `default`.
+pub(crate) fn route_source(sel: &wayline_upstream::Selection<'_>) -> &'static str {
+    match (sel.routed, sel.by_group_upstreams) {
+        (true, false) => "route",
+        (true, true) => "group_upstreams",
+        (false, _) => "default",
+    }
 }
 
 pub(crate) fn source_name(s: IdSource) -> &'static str {
@@ -342,9 +356,18 @@ pub(crate) fn explain(
     let groups = clients.group_names(ident);
     let selection = st.dynamic.router.select(&Question::from_query(&q), groups);
     // Same rules as the pipeline's `resolve_or_defer`.
-    if special == Some(Special::PrivatePtr) && !selection.as_ref().is_some_and(|s| s.routed) {
+    if special == Some(Special::PrivatePtr)
+        && crate::pipeline::private_ptr_answered_here(selection.as_ref())
+    {
+        // REQ: DNS-019 (ADR-014, ADR-199) — only an explicit `[[route]]` forwards it.
         e.outcome = Outcome::Special;
-        e.summary = "private reverse lookup with no [[route]] for it: NXDOMAIN without forwarding (RFC 6303)".into();
+        e.summary = match selection.as_ref().filter(|s| s.by_group_upstreams) {
+            Some(s) => format!(
+                "private reverse lookup with no [[route]] for it: NXDOMAIN without forwarding (RFC 6303); the client group's own upstreams ({}) get the device's other names, and these only through a [[route]]",
+                s.group.name
+            ),
+            None => "private reverse lookup with no [[route]] for it: NXDOMAIN without forwarding (RFC 6303)".into(),
+        };
     } else if special == Some(Special::LocallyServed)
         && crate::pipeline::resolver_arpa_answered_here(selection.as_ref().map(|s| s.suffix_labels))
     {
@@ -355,6 +378,7 @@ pub(crate) fn explain(
         e.route = Some(RouteInfo {
             group: sel.group.name.clone(),
             routed: sel.routed,
+            source: route_source(&sel),
         });
     } else {
         e.notes
@@ -797,7 +821,12 @@ fn render(
         }
     }
     if let Some(r) = &e.route {
-        let how = if r.routed { "by [[route]]" } else { "default" };
+        // REQ: FLT-013, API-011 (ADR-199) — what chose the upstream group.
+        let how = match r.source {
+            "group_upstreams" => "the client group's own upstreams",
+            "route" => "by [[route]]",
+            _ => "default",
+        };
         writeln!(out, "route    upstream group {} ({how})", r.group)?;
     }
     for n in &e.notes {

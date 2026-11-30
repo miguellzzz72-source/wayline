@@ -1236,6 +1236,19 @@ test('api_012 pseudo locale leaves no literal text: lists of every state, shadow
   await page.locator('[data-testid="editor-list"] button.link:not(.danger)').first().click();
   await expect(page.locator('.drawer form.form').first()).toBeVisible();
   expect(await leftovers(page), 'a list edited').toEqual([]);
+  // REQ: FLT-004 (ADR-206) — Check now and Refresh now: the answer under a list's row.
+  await page.keyboard.press('Escape');
+  await page.route('**/api/v1/lists/*/check', (r) =>
+    r.fulfill({ json: { list: 'ads-main', node: 'pi', op: 'check', ok: false, outcome: 'held', detail: '600 rules from 600 lines', error: 'it shrank from 2000 to 600 lines', elapsedMs: 12, rules: 600, warnings: ['line 4: not a domain'], enabled: true } }),
+  );
+  await page.route('**/api/v1/lists/*/refresh', (r) =>
+    r.fulfill({ json: { list: 'shadow-trackers', node: 'pi', op: 'refresh', ok: false, outcome: 'failed', detail: 'nothing stored', error: 'download failed: 503', elapsedMs: 40, warnings: [], enabled: true, state: 'ok' } }),
+  );
+  await page.getByTestId('list-check-now').first().click();
+  await expect(page.getByTestId('list-now-notice').first()).toBeVisible();
+  await page.getByTestId('list-refresh-now').last().click();
+  await expect(page.getByTestId('list-now-notice')).toHaveCount(2);
+  expect(await leftovers(page), 'lists checked and refreshed now').toEqual([]);
   await clean(page, sent);
 });
 

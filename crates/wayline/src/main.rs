@@ -31,6 +31,7 @@ mod http;
 mod identify;
 mod import;
 mod kubernetes;
+mod list_now;
 mod lists;
 mod maintenance;
 mod managed;

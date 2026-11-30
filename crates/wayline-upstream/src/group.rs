@@ -114,11 +114,17 @@ impl Group {
     /// member to hand over to: the last such member, and for `parallel` each one among the
     /// first `fanout`, which start together. None is patient when every breaker is open or
     /// probing.
-    fn attempt_order(&self, now: Instant) -> Vec<Attempt> {
+    ///
+    /// REQ: UPS-006, DNS-011 (ADR-201) — the member `without` gets no attempt, not even as a last
+    /// resort, and isn't asked for admission (a half-open breaker keeps its probe).
+    fn attempt_order(&self, now: Instant, without: Option<u16>) -> Vec<Attempt> {
         let mut ready = Vec::with_capacity(self.members.len());
         let mut rest = Vec::new();
         let mut closed = Vec::with_capacity(self.members.len());
         for (i, m) in self.members.iter().enumerate() {
+            if Some(m.id) == without {
+                continue;
+            }
             match m.health.admit(now) {
                 // Hedge right away behind a member whose last attempt failed.
                 Admission::Yes => {
@@ -204,8 +210,33 @@ impl Group {
     /// member, so they never add client latency. SERVFAIL/REFUSED answers are kept as a
     /// fallback while other members are tried.
     pub async fn resolve(&self, q: Question, budget: Duration) -> Result<Answer, ResolveError> {
+        self.resolve_without(q, budget, None).await
+    }
+
+    /// REQ: UPS-006, DNS-011 (ADR-201) — whether a member other than `id` has a closed breaker
+    /// (one that a query would ask as a healthy member, not as a probe or a last resort).
+    pub(crate) fn another_closed(&self, id: u16) -> bool {
+        self.members
+            .iter()
+            .any(|m| m.id != id && m.health.snapshot().breaker == crate::health::Breaker::Closed)
+    }
+
+    /// REQ: UPS-006, DNS-011 (ADR-201) — [`Self::resolve`], leaving out the member `without`:
+    /// it gets no attempt (a bogus answer's retry asks every lookup of the other members only).
+    /// Without any other member: [`ResolveError::Empty`].
+    ///
+    /// REQ: NFR-001 — `q` by value, as `resolve` takes it, moved in from there:
+    /// the path that doesn't validate copies the question no more than it did before.
+    #[allow(clippy::too_many_lines)] // the attempt loop of `resolve`, unchanged
+    #[allow(clippy::large_types_passed_by_value)] // see above: a reference would add a copy
+    pub(crate) async fn resolve_without(
+        &self,
+        q: Question,
+        budget: Duration,
+        without: Option<u16>,
+    ) -> Result<Answer, ResolveError> {
         let start = Instant::now();
-        let order = self.attempt_order(start);
+        let order = self.attempt_order(start, without);
         if order.is_empty() {
             return Err(ResolveError::Empty);
         }
@@ -361,7 +392,12 @@ mod tests {
 
     /// `(member id, patient)` at each position of the attempt order.
     fn patience(g: &Group, now: Instant) -> Vec<(u16, bool)> {
-        g.attempt_order(now)
+        patience_without(g, now, None)
+    }
+
+    /// [`patience`] with the member `without` left out.
+    fn patience_without(g: &Group, now: Instant, without: Option<u16>) -> Vec<(u16, bool)> {
+        g.attempt_order(now, without)
             .iter()
             .map(|a| (a.up.id, a.patient))
             .collect()
@@ -449,5 +485,48 @@ mod tests {
                 assert_eq!(patient.first().copied(), last_closed, "{strategy:?}: {p:?}");
             }
         }
+    }
+
+    /// REQ: UPS-006, DNS-011 (ADR-201) — a member left out of a query (a bogus answer's retry)
+    /// gets no attempt in any strategy, not even as a last resort, and the others keep a patient
+    /// attempt; `another_closed` tells whether a member other than one has a closed breaker.
+    #[test]
+    fn ups_006_a_member_left_out_gets_no_attempt() {
+        let t = Instant::now();
+        for strategy in [
+            Strategy::Failover,
+            Strategy::RoundRobin,
+            Strategy::Weighted,
+            Strategy::Fastest,
+            Strategy::Parallel { fanout: 2 },
+        ] {
+            let g = Group::new("x", members(3, t), strategy);
+            for _ in 0..50 {
+                let p = patience_without(&g, t, Some(2));
+                let mut ids: Vec<u16> = p.iter().map(|&(id, _)| id).collect();
+                ids.sort_unstable();
+                assert_eq!(ids, [1, 3], "{strategy:?}: {p:?}");
+                assert!(p.iter().any(|&(_, patient)| patient), "{strategy:?}: {p:?}");
+            }
+        }
+        // A benched member left out isn't a last resort either; the one left is then patient.
+        let ups = members(2, t);
+        open(&ups[1], t);
+        let g = Group::new("f", ups, Strategy::Failover);
+        assert_eq!(patience(&g, t), [(1, true), (2, false)]);
+        assert_eq!(patience_without(&g, t, Some(2)), [(1, true)]);
+        assert_eq!(patience_without(&g, t, Some(1)), [(2, false)]);
+        assert!(!g.another_closed(1), "the other member is benched");
+        assert!(g.another_closed(2));
+        let single = Group::new("one", members(1, t), Strategy::Failover);
+        assert!(
+            !single.another_closed(1),
+            "a group of one has no other member"
+        );
+        assert_eq!(
+            patience_without(&single, t, Some(1)),
+            Vec::<(u16, bool)>::new(),
+            "no attempt at all"
+        );
     }
 }

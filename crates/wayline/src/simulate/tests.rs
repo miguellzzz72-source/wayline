@@ -223,6 +223,7 @@ fn event(ts_us: u64, ip: [u8; 4], blocked: bool) -> QueryEvent {
         upstream: 0,
         attempts: 1,
         t_total_us: 100,
+        t_dnssec_us: 0,
         t_upstream_us: 50,
         resp_size: 64,
         answers: 1,
@@ -451,6 +452,196 @@ fn dns_019_simulation_forwards_resolver_arpa_only_by_a_route_for_it_or_below() {
             wrong.push(format!(
                 "{routes}: (rows, changed answers, changed routes, blocks) {got:?}, expected (16, {answers}, {moved}, 0)"
             ));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+// REQ: DNS-019, DNS-017, UPS-007, FLT-013, OBS-024 (ADR-014, ADR-199, GitHub issue #114) — the
+// pipeline, explain and the change simulation decide a reverse lookup the same way, for routes
+// of every kind, with one rule for private addresses: only an explicit `[[route]]` forwards one
+// (a reverse zone's with or without `match_group`, a `match_group` or `match_qtype = ["PTR"]`
+// route, a route for `arpa` or `.`); the default group and a client group's own `upstreams`
+// don't. A public reverse lookup goes where the routes send it. (`too_many_lines`: one table of
+// cases, asked three ways.)
+#[test]
+#[allow(clippy::too_many_lines)]
+fn dns_019_private_ptr_pipeline_explain_and_simulation_agree() {
+    use wayline_net::{QueryHandler, RequestMeta, Response, Transport};
+
+    const HERE: Option<&str> = None;
+    const LAN: Option<&str> = Some("lan");
+    const DEFAULT: Option<&str> = Some("default");
+    // The tablet (in kids), the tv (in tv, where a case makes that group), an unknown device.
+    const CLIENTS: [&str; 3] = ["10.0.0.5", "10.0.0.7", "10.0.0.9"];
+    const NAMES: [&str; 3] = [
+        "20.1.168.192.in-addr.arpa",
+        "5.0.0.10.in-addr.arpa",
+        "8.8.8.8.in-addr.arpa",
+    ];
+    /// Where each of `NAMES` from each of `CLIENTS` goes: `HERE` is answered here with NXDOMAIN,
+    /// otherwise the upstream group it's forwarded to.
+    type Wanted = [[Option<&'static str>; 3]; 3];
+    let tv = "[[group]]\nname = \"tv\"\nupstreams = \"lan\"\n\
+              [[client]]\nname = \"tv\"\nmatch = [\"10.0.0.7\"]\ngroups = [\"tv\"]\n";
+    // (routes, the configuration added, where its questions go)
+    let cases: Vec<(&str, String, Wanted)> = vec![
+        ("no route", String::new(), [[HERE, HERE, DEFAULT]; 3]),
+        (
+            "the group's own upstreams",
+            tv.into(),
+            [
+                [HERE, HERE, DEFAULT],
+                [HERE, HERE, LAN],
+                [HERE, HERE, DEFAULT],
+            ],
+        ),
+        (
+            "the group's own upstreams and a reverse route for the group",
+            format!(
+                "{tv}[[route]]\nmatch_suffix = [\"168.192.in-addr.arpa\"]\nmatch_group = [\"tv\"]\nupstream_group = \"lan\"\n"
+            ),
+            [
+                [HERE, HERE, DEFAULT],
+                [LAN, HERE, LAN],
+                [HERE, HERE, DEFAULT],
+            ],
+        ),
+        (
+            "the group's own upstreams and a route for its PTR questions",
+            format!(
+                "{tv}[[route]]\nmatch_group = [\"tv\"]\nmatch_qtype = [\"PTR\"]\nupstream_group = \"lan\"\n"
+            ),
+            [
+                [HERE, HERE, DEFAULT],
+                [LAN, LAN, LAN],
+                [HERE, HERE, DEFAULT],
+            ],
+        ),
+        (
+            "a match_qtype PTR route",
+            "[[route]]\nmatch_qtype = [\"PTR\"]\nupstream_group = \"lan\"\n".into(),
+            [[LAN; 3]; 3],
+        ),
+        (
+            "a match_group route",
+            "[[route]]\nmatch_group = [\"kids\"]\nupstream_group = \"lan\"\n".into(),
+            [
+                [LAN, LAN, LAN],
+                [HERE, HERE, DEFAULT],
+                [HERE, HERE, DEFAULT],
+            ],
+        ),
+        (
+            "a route for arpa",
+            "[[route]]\nmatch_suffix = [\"arpa\"]\nupstream_group = \"lan\"\n".into(),
+            [[LAN; 3]; 3],
+        ),
+        (
+            "a route for `.`",
+            "[[route]]\nmatch_suffix = [\".\"]\nupstream_group = \"lan\"\n".into(),
+            [[LAN; 3]; 3],
+        ),
+    ];
+    let tmp = tempfile::tempdir().unwrap();
+    let ts_s = i64::try_from(t0_s()).unwrap();
+    let mut wrong = Vec::new();
+    for (routes, extra, want) in &cases {
+        let cfg = load(extra, tmp.path());
+        let pipeline = crate::pipeline::tests_support::pipeline_from(&cfg);
+        let mut decider = Decider::new(Arc::new(cfg), &[], &BTreeSet::new()).unwrap();
+        for (client, want) in CLIENTS.iter().zip(want) {
+            let ip: IpAddr = client.parse().unwrap();
+            for (name, want) in NAMES.iter().zip(want) {
+                // The pipeline: answered here (and how), or forwarded.
+                let wire = NameBuf::from_presentation(name).unwrap();
+                let mut q = [0u8; 512];
+                let len = build_query(&mut q, 7, &wire, rtype::PTR, 1, true, None).unwrap();
+                let meta = RequestMeta {
+                    peer: std::net::SocketAddr::new(ip, 1000),
+                    local: None,
+                    transport: Transport::Udp,
+                    client_id: None,
+                };
+                let mut out = [0u8; 4096];
+                let served = match crate::pipeline::Handler(Arc::clone(&pipeline)).handle(
+                    &q[..len],
+                    &meta,
+                    &mut out,
+                ) {
+                    Response::Ready(l) => {
+                        if wayline_proto::summarize(&out[..l])
+                            .is_ok_and(|s| s.rcode == wayline_proto::rcode::NXDOMAIN)
+                        {
+                            "answered here with NXDOMAIN"
+                        } else {
+                            "answered here otherwise"
+                        }
+                    }
+                    Response::Deferred(_) => "forwarded",
+                    Response::Drop | Response::Close => "not answered",
+                };
+                let expected = if want.is_some() {
+                    "forwarded"
+                } else {
+                    "answered here with NXDOMAIN"
+                };
+                if served != expected {
+                    wrong.push(format!(
+                        "{routes}: {name} from {client}: the pipeline {served}, expected {want:?}"
+                    ));
+                }
+                // Explain.
+                let e = pipeline
+                    .explain(
+                        &crate::explain::Request {
+                            name,
+                            qtype: rtype::PTR,
+                            client: ip,
+                            mac: None,
+                            client_id: None,
+                        },
+                        |_| None,
+                    )
+                    .unwrap();
+                let explained = match e.outcome {
+                    crate::explain::Outcome::Special
+                        if e.route.is_none() && e.summary.contains("RFC 6303") =>
+                    {
+                        HERE
+                    }
+                    crate::explain::Outcome::Resolved => e.route.as_ref().map(|r| r.group.as_str()),
+                    _ => Some("another outcome"),
+                };
+                if explained != *want {
+                    wrong.push(format!(
+                        "{routes}: {name} from {client}: explain {explained:?} ({:?}: {}), expected {want:?}",
+                        e.outcome, e.summary
+                    ));
+                }
+                // The change simulation.
+                let verdict = decider.decide(
+                    &RowIn {
+                        ts_s,
+                        ip,
+                        name,
+                        qtype: rtype::PTR,
+                        group: None,
+                    },
+                    &mut Scratch::default(),
+                    &mut BTreeSet::new(),
+                );
+                let simulated = match &verdict {
+                    Verdict::Answered(a) if &**a == "private reverse lookup: NXDOMAIN" => HERE,
+                    Verdict::Resolved { route, .. } => route.as_deref(),
+                    _ => Some("another verdict"),
+                };
+                if simulated != *want {
+                    wrong.push(format!(
+                        "{routes}: {name} from {client}: the simulation {verdict:?}, expected {want:?}"
+                    ));
+                }
+            }
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");

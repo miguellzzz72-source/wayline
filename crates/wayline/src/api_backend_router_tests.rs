@@ -326,8 +326,8 @@ async fn wait_until(what: &str, secs: u64, mut f: impl FnMut() -> bool) {
 
 // ---- T1: who may write a router.
 
-/// REQ: T8.2, API-002 (ADR-190) — the API takes a FRITZ!Box that signs in: its password is
-/// pasted and saved like any router key. One without a sign-in is the config file's (ADR-189),
+/// REQ: T8.2, API-002 (ADR-208) — the API takes a FRITZ!Box that signs in: its password is
+/// pasted and saved like any router key. One without a sign-in is the config file's (ADR-207),
 /// refused dry run or not, with nothing stored; a pasted password goes only over https://.
 #[tokio::test]
 async fn api_002_the_api_takes_a_fritzbox_only_signed_in() {
