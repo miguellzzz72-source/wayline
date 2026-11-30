@@ -4067,3 +4067,27 @@ REQ: FLT-004, API-002, AGT-004, AGT-009, CLU-002, OBS-005.
 **Verification:** `t8_2_fritzbox_requires_distinct_ipv4_client_networks`, `t8_2_fritzbox_url_is_an_origin_and_subnets_are_fritzbox_only`, `t8_2_fritzbox_wide_or_public_client_networks_are_warned`, `api_002_the_api_refuses_a_fritzbox_router`; in `routers/fritzbox.rs`, `flt_006_fritzbox_polls_the_advertised_hosts_service`, `flt_006_fritzbox_ends_the_list_at_a_713_fault_and_fails_on_others`, `flt_006_fritzbox_over_the_host_cap_fails_closed` (the fake counts the entries asked for: none), `flt_006_fritzbox_at_the_host_cap_is_read`, `flt_006_fritzbox_uses_only_active_hosts_in_the_configured_network`, `flt_006_fritzbox_refuses_a_document_with_many_namespace_declarations`, `flt_006_fritzbox_refuses_a_document_with_many_attributes`, `flt_006_fritzbox_refuses_a_document_over_the_node_limit`, `flt_006_fritzbox_refuses_an_answer_over_16_kib`, `flt_006_fritzbox_a_host_entry_over_the_limits_leaves_out_only_its_row`, `flt_006_fritzbox_an_unreadable_host_entry_leaves_out_only_its_row`, `flt_006_fritzbox_a_read_that_leaves_out_every_entry_fails`, `flt_006_fritzbox_host_name_is_bounded`, `flt_006_fritzbox_errors_name_the_step`, `flt_006_fritzbox_tells_a_failure_in_the_entries_apart`; in `routers.rs`, `t8_2_fritzbox_keeps_its_interval_while_another_router_fails`, `t8_2_a_fritzbox_is_not_read_late_when_another_recovers`, `t8_2_fritzbox_backs_off_after_a_failure_in_its_entries`, `flt_006_fritzbox_subnet_change_drops_its_answer`, `clu_009_resolver_pod_does_not_read_a_fritzbox`, `flt_006_plain_http_router_counts_as_unauthenticated`; `deploy/routers-e2e.sh` reads a fake FRITZ!Box whose list ends with a 713 fault.
 
 REQ: T8.2, API-010, FLT-006, API-002, CLU-009.
+
+## ADR-205 — Telegram alert destinations: `type = "telegram"` with `chat_id` and `bot_token_file`, sent to the Bot API's fixed address as plain text (Proposed)
+**Context:** OBS-010, GitHub issue #129. Telegram's Bot API takes a message as `POST https://api.telegram.org/bot<token>/sendMessage` with `chat_id` and `text`. The `webhook` kind can't send that: its body is fixed, and the token would have to be in `url`, which is in the configuration, Git, and the Alerts page.
+
+**Decision:**
+- A destination names one chat (`chat_id`) and a file that holds the bot's token (`bot_token_file`). It has no `url`: the address is built from the token when a message is sent, and is always `https://api.telegram.org`. `url` defaults to empty so that it can be left out, and the validation still asks every other kind for one.
+- `chat_id` and `bot_token_file` on another kind, and `token_file` or `url` on this one, are configuration errors rather than ignored.
+- ADR-179 covers `bot_token_file` as it does the other two: an administrator sets it, the API takes it only in a folder meant for secrets, and it is checked again when it's used.
+- What the file holds goes into the path, so it must look like a bot token (`<digits>:<letters, digits, - and _>`) before a request is made. The refusal doesn't repeat it.
+- A failure says why. The HTTP client's errors name the host, never the path. When the Bot API answers with an error, its `description` follows the status, on one line and at most 200 characters.
+- The message is plain text (no `parse_mode`): the title, a line break, the summary. Over 4096 characters it isn't sent, as the issue asks.
+- The support package leaves `chat_id` out.
+
+**Alternatives considered:**
+- *(a) Reuse `token_file`.* One field fewer, and ADR-179 would cover it without a change. The issue asks for `bot_token_file`, whose name says which token it is, so that's what this has; the maintainer may prefer (a).
+- *(b) A list of chats.* One destination per chat gives each its own delivery status and its own place in a rule's `to`.
+- *(c) Markdown or HTML formatting.* Summaries hold names and addresses with the characters Telegram's markup uses; a missed escape makes Telegram refuse the alert.
+- *(d) Cut a long message short.* The issue asks for an error; summaries are far below the limit.
+
+**Consequences:** an older node doesn't know the kind: a replica refuses a shared configuration that has it and keeps the last one, so every node is upgraded first (`docs/running.md`, Telegram). Nothing is on the query path, and there's no new dependency.
+
+**Verification:** `obs_010_destination_formats`, `obs_010_telegram_payload_preserves_text_and_checks_character_limit`, `obs_010_telegram_url_takes_only_a_bot_token`, `obs_010_telegram_error_says_why`; `bot_token_file` in `obs_010_only_an_admin_sets_a_credential_file`, `obs_010_credential_files_must_be_in_a_place_for_secrets` and `obs_010_refused_are_destinations_not_the_nodes_own_outside_the_secrets_folders`; the validation in `wayline-config`'s tests; Playwright `obs_010 alerts page`. No test sends to Telegram itself.
+
+REQ: OBS-010, API-002.

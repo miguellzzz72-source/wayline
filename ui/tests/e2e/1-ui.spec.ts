@@ -2331,6 +2331,20 @@ test('obs_010 alerts page: destinations, test, rules', async () => {
     await expect(dests.getByTestId('row-action-result')).toContainText('sent');
     expect(got.some((b) => b.includes('This is a test alert'))).toBe(true);
 
+    // ADR-205: a Telegram destination has no address; its row names the chat. Nothing is sent.
+    await dests.getByRole('button', { name: 'Add destination' }).click();
+    await page.getByRole('textbox', { name: 'Name', exact: true }).fill('ui-telegram');
+    await page.getByLabel('Type', { exact: true }).selectOption('telegram');
+    await page.getByRole('textbox', { name: 'Chat ID (Telegram)', exact: true }).fill('-1001234567890');
+    await page.getByRole('textbox', { name: 'Bot token file (Telegram)', exact: true }).fill('/run/secrets/telegram-bot-token');
+    await page.getByRole('button', { name: 'Check' }).click();
+    await expect(page.getByTestId('entry-preview')).toBeVisible();
+    await page.getByRole('button', { name: 'Apply' }).click();
+    const bot = dests.getByTestId('entry-row').filter({ hasText: 'ui-telegram' });
+    await expect(bot).toContainText('telegram: -1001234567890');
+    await bot.getByRole('button', { name: 'Remove' }).click();
+    await expect(bot).toHaveCount(0);
+
     const rules = page.getByTestId('editor-alert_rule');
     await rules.getByRole('button', { name: 'Add rule' }).click();
     await page.getByRole('textbox', { name: 'Name', exact: true }).fill('ui-disk');

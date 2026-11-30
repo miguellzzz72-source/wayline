@@ -1,5 +1,5 @@
-// REQ: OBS-010, API-002 (ADR-179) — credential files (`token_file`, `password_file`) on alert
-// destinations made through the API, driven through the real routes, sign-in and backend: only an
+// REQ: OBS-010, API-002 (ADR-179) — credential files (`token_file`, `password_file`,
+// `bot_token_file`) on alert destinations made through the API, driven through the real routes, sign-in and backend: only an
 // administrator sets or changes a destination that names one, the file must be in a place meant
 // for secrets, and a destination stored otherwise isn't used.
 
@@ -187,6 +187,10 @@ fn email(password_file: &str) -> serde_json::Value {
     })
 }
 
+fn telegram(bot_token_file: &str) -> serde_json::Value {
+    serde_json::json!({ "type": "telegram", "chat_id": "-1001", "bot_token_file": bot_token_file })
+}
+
 /// REQ: OBS-010, API-002 (ADR-179) — a destination that names a credential file is set by an
 /// administrator: an operator, an operator's agent token, and an admin's agent token are refused
 /// (dry runs too), with a hint; an admin's own sign-in or token is not. A destination without one
@@ -202,6 +206,7 @@ async fn obs_010_only_an_admin_sets_a_credential_file() {
         for (field, body) in [
             ("token_file", ntfy("/run/secrets/ntfy-token")),
             ("password_file", email("/run/secrets/smtp-password")),
+            ("bot_token_file", telegram("/run/secrets/bot-token")),
         ] {
             for dry in [false, true] {
                 let (s, v) = n.put("phone", bearer, dry, body.clone()).await;
@@ -384,7 +389,11 @@ async fn obs_010_credential_files_must_be_in_a_place_for_secrets() {
         "/run/secrets/a\u{0}b".to_owned(),
     ];
     for p in &refused {
-        for (field, body) in [("token_file", ntfy(p)), ("password_file", email(p))] {
+        for (field, body) in [
+            ("token_file", ntfy(p)),
+            ("password_file", email(p)),
+            ("bot_token_file", telegram(p)),
+        ] {
             let (s, v) = n.put("phone", &n.admin, true, body).await;
             assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{field} = {p:?}: {v}");
             // A control character is refused by the schema already, before this rule.
@@ -404,7 +413,7 @@ async fn obs_010_credential_files_must_be_in_a_place_for_secrets() {
         "/etc/wayline-secrets/ntfy/token".to_owned(),
         format!("{d}/secrets/ntfy-token"),
     ] {
-        for body in [ntfy(&p), email(&p)] {
+        for body in [ntfy(&p), email(&p), telegram(&p)] {
             let (s, v) = n.put("phone", &n.admin, true, body).await;
             assert_eq!(s, StatusCode::OK, "{p}: {v}");
         }

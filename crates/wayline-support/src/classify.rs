@@ -41,6 +41,8 @@ use Class::{Free, Name, NameOrAddress, Plain, Scan, Secret, Url};
 /// for a map key). Fields that are numbers, flags, or fixed words are plain by type and aren't here.
 const TABLE: &[(&str, Class)] = &[
     ("access.allowed_networks[]", Scan),
+    ("alerts.destination[].bot_token_file", Scan),
+    ("alerts.destination[].chat_id", Secret),
     ("alerts.destination[].from", Scan),
     ("alerts.destination[].name", Plain),
     ("alerts.destination[].password_file", Scan),
