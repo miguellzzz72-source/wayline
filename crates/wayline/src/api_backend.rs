@@ -1407,6 +1407,7 @@ impl Backend for ApiBackend {
     // REQ: OBS-004 (ADR-160) — a top list over a window: the stored hours (`hour_top`) plus
     // the current hour (and the previous one until it's stored) from memory, summed per key.
     // Hour granularity: every hour the window overlaps counts whole.
+    #[allow(clippy::too_many_lines)] // the stored hours, the live ones, then the rows as shown
     fn top_range(&self, kind: TopKind, from_s: u64, to_s: u64, limit: usize) -> Vec<TopItem> {
         use wayline_telemetry::agg::{HourSel, TopKind as Mem};
         let (stored_kind, mem_kind) = match kind {
