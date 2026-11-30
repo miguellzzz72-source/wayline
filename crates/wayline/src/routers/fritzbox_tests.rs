@@ -402,6 +402,33 @@ async fn t8_2_fritzbox_host_list_ending_in_an_error_counts_only_whole() {
     }
 }
 
+/// REQ: T8.2, FLT-006 (ADR-208) — a host list answer that is XML but not a host list (an error
+/// document, a page) fails the read in the entries, so the box keeps its last list and backs off,
+/// rather than an empty list replacing it; an empty `List` is still a list (a box with no hosts).
+#[tokio::test]
+async fn t8_2_fritzbox_a_host_list_that_isnt_a_list_fails() {
+    for body in [
+        "<Error>bad sid</Error>",
+        "<html><body>Session expired</body></html>",
+        "<?xml version=\"1.0\" ?>\n<Error><Item/></Error>",
+    ] {
+        let failed = poll_signed_in("secret", body.as_bytes().to_vec())
+            .await
+            .unwrap_err();
+        assert!(failed.in_entries && !failed.sign_in, "{body}: {failed:?}");
+        assert_eq!(
+            failed.message, "host list: TR-064 answer is not a host list",
+            "{body}"
+        );
+    }
+    for empty in ["<List/>", "<?xml version=\"1.0\" ?>\n<List>\n</List>\n"] {
+        let (polled, left_out) = poll_signed_in("secret", empty.as_bytes().to_vec())
+            .await
+            .unwrap();
+        assert_eq!((polled.now.len(), left_out), (0, 0), "{empty}");
+    }
+}
+
 /// A host list row at 192.168.`net`.`last`.
 fn item(net: u8, last: u8, active: u8, name: &str) -> String {
     format!(

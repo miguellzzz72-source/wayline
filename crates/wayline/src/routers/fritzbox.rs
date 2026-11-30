@@ -520,6 +520,12 @@ async fn host_list(
         .map_err(|_| "invalid TR-064 host list path")?;
     let (list, lossy) = list_body(client, req).await?;
     let doc = list_xml(&list)?;
+    // REQ: T8.2, FLT-006 (ADR-208) — XML that isn't a host list (an error document, a page) fails
+    // the read, so the box keeps its last list, rather than an empty list replacing it. An empty
+    // `List` is a list: a box with no hosts.
+    if !doc.root_element().has_tag_name("List") {
+        return Err("TR-064 answer is not a host list".into());
+    }
     let rows: Vec<_> = doc
         .root_element()
         .children()
