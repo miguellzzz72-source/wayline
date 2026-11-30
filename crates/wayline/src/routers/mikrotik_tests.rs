@@ -461,3 +461,69 @@ async fn flt_006_a_mikrotik_lease_without_an_active_address_is_unsure() {
         );
     }
 }
+
+/// REQ: T8.2 (ADR-224) — a failed read's error says what to check, by the REST API's status: 401
+/// the username, the password, the group's policies or the user's address; 403 the REST API turned
+/// off for the service; 500 a group without the `api` policy; 404 a RouterOS before 7.1; a 200 that
+/// isn't a list of leases says so; another status is named. None of them names the username, the
+/// password or its file.
+#[tokio::test]
+async fn t8_2_mikrotik_errors_follow_the_rest_status() {
+    let lease_path = "/rest/ip/dhcp-server/lease";
+    let cases: [(&str, u16, &str, &str); 7] = [
+        (
+            "not-the-password",
+            200,
+            "[]",
+            "{base}: HTTP 401 Unauthorized (check the username, the password, the group's rest-api and api policies, or the user's address)",
+        ),
+        (
+            PASS,
+            403,
+            "{\"error\":403,\"message\":\"Forbidden\"}",
+            "{base}: HTTP 403 Forbidden (the REST API is turned off for this service)",
+        ),
+        (
+            PASS,
+            500,
+            "{\"error\":500,\"message\":\"Internal Server Error\",\"detail\":\"std failure: not allowed (9)\"}",
+            "{base}: HTTP 500 Internal Server Error (the user's group needs the api and read policies)",
+        ),
+        (
+            PASS,
+            404,
+            "{\"error\":404,\"message\":\"Not Found\"}",
+            "{base}/rest: HTTP 404 (the REST API needs RouterOS v7.1 or later)",
+        ),
+        (
+            PASS,
+            200,
+            "{\"error\":401}",
+            "{base}{leases}: the answer isn't a lease list",
+        ),
+        (
+            PASS,
+            200,
+            "<html>Sign in</html>",
+            "{base}{leases}: the answer isn't a lease list",
+        ),
+        (
+            PASS,
+            503,
+            "",
+            "{base}{leases}: HTTP 503 Service Unavailable",
+        ),
+    ];
+    let mut got = Vec::new();
+    let mut want = Vec::new();
+    let mut backs_off = Vec::new();
+    for (password, status, body, text) in cases {
+        let fake = poll_fake(password, status, body.as_bytes().to_vec()).await;
+        let failed = failure(&fake);
+        got.push(failed.message.replace(&fake.base, "{base}"));
+        want.push(text.replace("{leases}", lease_path));
+        backs_off.push((status, failed.in_entries && failed.sign_in));
+    }
+    assert_eq!(got, want);
+    assert!(backs_off.iter().all(|(_, b)| *b), "{backs_off:?}");
+}

@@ -901,10 +901,21 @@ async fn poll_mikrotik(
     .body(Vec::new())
     .map_err(|e| Failed::before(e.to_string()))?;
     let (status, body) = mikrotik_answer(client, req, &leases, MIKROTIK_ANSWER_MAX).await?;
-    // REQ: T8.2, FLT-006 (ADR-224) — the router answered: every failure from here backs off.
-    if status == http::StatusCode::UNAUTHORIZED || status == http::StatusCode::FORBIDDEN {
+    // REQ: T8.2, FLT-006 (ADR-224) — the router answered: every failure from here backs off. What
+    // to check, by the REST API's status (RouterOS's manual); never the username or the password.
+    let check = match status {
+        http::StatusCode::UNAUTHORIZED => Some(
+            "check the username, the password, the group's rest-api and api policies, or the user's address",
+        ),
+        http::StatusCode::FORBIDDEN => Some("the REST API is turned off for this service"),
+        http::StatusCode::INTERNAL_SERVER_ERROR => {
+            Some("the user's group needs the api and read policies")
+        }
+        _ => None,
+    };
+    if let Some(check) = check {
         return Err(Failed::after_sign_in(format!(
-            "{base}: HTTP {status} (check the username, the password, and that the user's group has the read, api and rest-api policies)"
+            "{base}: HTTP {status} ({check})"
         )));
     }
     if status == http::StatusCode::NOT_FOUND {
