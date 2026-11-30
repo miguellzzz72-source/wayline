@@ -966,18 +966,29 @@ pub(crate) fn time_text(unix: u64) -> String {
         .map_or(t.clone(), |s| format!("{} UTC", s.replace('T', " ")))
 }
 
-/// REQ: OBS-010 — Telegram counts characters in the complete plain-text message.
+/// REQ: OBS-010 — Telegram counts characters in the complete plain-text message. REQ: OBS-010
+/// (ADR-209) — link previews are off, so a name in an alert (a device's, a domain a device asked
+/// for) never makes Telegram fetch it.
 fn telegram_payload(chat: &str, text: &str) -> Result<String, String> {
     if text.chars().count() > 4096 {
         return Err("the message is longer than Telegram's 4096 characters".into());
     }
-    Ok(serde_json::json!({"chat_id": chat, "text": text}).to_string())
+    Ok(serde_json::json!({
+        "chat_id": chat,
+        "text": text,
+        "link_preview_options": {"is_disabled": true},
+    })
+    .to_string())
 }
 
-/// REQ: OBS-010 (ADR-209) — the Bot API address for `token` (what the token file holds), which
-/// goes in the path: anything but `<digits>:<letters, digits, - and _>` is refused, without
+/// REQ: OBS-010 (ADR-209) — where Telegram messages go, always (tests point a delivery at a local
+/// fake instead, through [`deliver_with`]).
+const TELEGRAM_API: &str = "https://api.telegram.org";
+
+/// REQ: OBS-010 (ADR-209) — the Bot API address at `api` for `token` (what the token file holds),
+/// which goes in the path: anything but `<digits>:<letters, digits, - and _>` is refused, without
 /// repeating it.
-fn telegram_url(token: &str) -> Result<String, String> {
+fn telegram_url(api: &str, token: &str) -> Result<String, String> {
     let token = token.trim();
     let valid = token.split_once(':').is_some_and(|(id, key)| {
         !id.is_empty()
@@ -990,7 +1001,7 @@ fn telegram_url(token: &str) -> Result<String, String> {
     if !valid {
         return Err("`bot_token_file` doesn't hold a Telegram bot token".into());
     }
-    Ok(format!("https://api.telegram.org/bot{token}/sendMessage"))
+    Ok(format!("{api}/bot{token}/sendMessage"))
 }
 
 /// REQ: OBS-010 (ADR-209) — why the Bot API refused a message, in its own words when it gives
@@ -1021,6 +1032,19 @@ async fn deliver(
     n: &Notice,
     node: &str,
 ) -> Result<(), String> {
+    deliver_with(client, d, rule, n, node, TELEGRAM_API).await
+}
+
+/// [`deliver`], with Telegram's messages sent to `telegram_api` (always [`TELEGRAM_API`] outside
+/// tests).
+async fn deliver_with(
+    client: &wayline_filter::fetch::Client,
+    d: &AlertDestination,
+    rule: &str,
+    n: &Notice,
+    node: &str,
+    telegram_api: &str,
+) -> Result<(), String> {
     if d.kind == AlertKind::Email {
         return deliver_email(d, rule, n, node).await;
     }
@@ -1042,7 +1066,7 @@ async fn deliver(
         let path = d.bot_token_file.as_ref().ok_or("set bot_token_file")?;
         let secret = std::fs::read_to_string(path.as_str())
             .map_err(|e| format!("{}: {e}", path.as_str()))?;
-        url = telegram_url(&secret)?;
+        url = telegram_url(telegram_api, &secret)?;
         ct = "application/json";
     }
     if d.kind == AlertKind::Gotify {
@@ -1763,7 +1787,14 @@ mod tests {
         let text = "é".repeat(4096);
         let json: serde_json::Value =
             serde_json::from_str(&telegram_payload("-1001", &text).unwrap()).unwrap();
-        assert_eq!(json, serde_json::json!({"chat_id": "-1001", "text": text}));
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "chat_id": "-1001",
+                "text": text,
+                "link_preview_options": {"is_disabled": true},
+            })
+        );
         assert!(
             telegram_payload("-1001", &(text + "x"))
                 .unwrap_err()
@@ -1776,7 +1807,7 @@ mod tests {
     #[test]
     fn obs_010_telegram_url_takes_only_a_bot_token() {
         assert_eq!(
-            telegram_url(" 123456:AA-b_C9\n").unwrap(),
+            telegram_url(TELEGRAM_API, " 123456:AA-b_C9\n").unwrap(),
             "https://api.telegram.org/bot123456:AA-b_C9/sendMessage"
         );
         for bad in [
@@ -1793,7 +1824,7 @@ mod tests {
             "123456:AA:bb",
             "root:x:0:0",
         ] {
-            let e = telegram_url(bad).unwrap_err();
+            let e = telegram_url(TELEGRAM_API, bad).unwrap_err();
             assert!(e.contains("bot_token_file"), "{bad:?}: {e}");
             assert!(bad.len() < 5 || !e.contains(bad), "{bad:?}: {e}");
         }
@@ -1822,6 +1853,94 @@ mod tests {
         let long = serde_json::json!({ "description": format!("a\r\n{}", "é".repeat(500)) });
         let e = telegram_error(bad, long.to_string().as_bytes());
         assert!(e.chars().count() < 250 && !e.contains(['\r', '\n']), "{e}");
+    }
+
+    /// A Telegram destination whose bot token is in `file`.
+    fn telegram_to(file: &std::path::Path) -> AlertDestination {
+        serde_json::from_value(serde_json::json!({
+            "name": "tg", "type": "telegram", "chat_id": "-1001",
+            "bot_token_file": file.to_str().unwrap(),
+        }))
+        .unwrap()
+    }
+
+    /// REQ: OBS-010 (ADR-209) — a message asks Telegram for no link preview, so a name in an alert
+    /// (a device's, a domain a device asked for) never makes Telegram fetch it. Checked on what a
+    /// local fake of the Bot API receives: the token in the path, the chat, the text and the option.
+    #[tokio::test]
+    async fn obs_010_telegram_asks_the_bot_api_for_no_link_preview() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let fake = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api = format!("http://{}", fake.local_addr().unwrap());
+        let got = tokio::spawn(async move {
+            let (mut s, _) = fake.accept().await.unwrap();
+            let (mut buf, mut chunk) = (Vec::new(), [0u8; 4096]);
+            // The head, then as many bytes of body as it says.
+            let (head, len) = loop {
+                let n = s.read(&mut chunk).await.unwrap();
+                assert!(n > 0, "the request ended early");
+                buf.extend_from_slice(&chunk[..n]);
+                if let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let head = String::from_utf8(buf[..end].to_vec()).unwrap();
+                    let len = head
+                        .lines()
+                        .filter_map(|l| l.split_once(':'))
+                        .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+                        .map_or(0, |(_, v)| v.trim().parse::<usize>().unwrap());
+                    buf.drain(..end + 4);
+                    break (head, len);
+                }
+            };
+            while buf.len() < len {
+                let n = s.read(&mut chunk).await.unwrap();
+                assert!(n > 0, "the body ended early");
+                buf.extend_from_slice(&chunk[..n]);
+            }
+            let ok = br#"{"ok":true,"result":{}}"#;
+            let answer = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                ok.len()
+            );
+            s.write_all(answer.as_bytes()).await.unwrap();
+            s.write_all(ok).await.unwrap();
+            (head, buf)
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("bot-token");
+        std::fs::write(&file, "123456:AA-b_C9\n").unwrap();
+        let client = wayline_filter::fetch::Client::new(
+            Arc::new(wayline_filter::fetch::SystemResolver),
+            &[],
+        )
+        .unwrap();
+        let n = Notice {
+            rule: 0,
+            subject: "quad9".into(),
+            summary: "quad9 is down, see status.example".into(),
+            firing: true,
+        };
+        deliver_with(&client, &telegram_to(&file), "upstreams", &n, "pi", &api)
+            .await
+            .unwrap();
+        let (head, body) = tokio::time::timeout(Duration::from_secs(10), got)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            head.starts_with("POST /bot123456:AA-b_C9/sendMessage HTTP/1.1\r\n"),
+            "{head}"
+        );
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            v["link_preview_options"],
+            serde_json::json!({"is_disabled": true}),
+            "{v}"
+        );
+        assert_eq!(v["chat_id"], "-1001");
+        assert_eq!(
+            v["text"],
+            "upstreams: quad9\nquad9 is down, see status.example"
+        );
     }
 
     /// REQ: OBS-010 — destination formats.
