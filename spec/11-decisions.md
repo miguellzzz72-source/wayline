@@ -3948,3 +3948,9 @@ REQ: UPS-007, OPS-009, UPS-006.
 - The move and the order: `clu_001_a_plain_replica_moves_to_the_primary_once_after_a_failback` (a replica that isn't a voter, joined while the other node led, its link to it; red before: it went back to that node at every look and never reached the primary) and `clu_001_the_named_primary_is_tried_before_a_link_to_another_flagged_primary` (red before: 404 from the node the link was to, retried every 2 s).
 
 REQ: CLU-001, CLU-005, CLU-006, CLU-010, CLU-014, OPS-010.
+
+## ADR-207 — Read FRITZ!Box Hosts via TR-064 (Proposed)
+
+**Context:** T8.2, API-010, FLT-006. Issue #109 requests names and MAC bindings for clients querying a resolver over routed links.
+
+**Decision:** A configured FRITZ!Box endpoint supplies active IPv4 host entries via TR-064 Hosts enumeration without credentials. Explicit, nonoverlapping client subnets scope each box's entries. Reuse the router snapshot, conflict, and freshness checks from ADR-183. Direct DNS preserves the source address needed for attribution. The type is the configuration file's: the router API refuses it. Only full cluster members read a box, not resolver pods. Hosts are read one request each with a 5 s budget per request (120 s for the whole list, 1,024 hosts); UPnP error 713 ends the list. A plain `http://` router is warned about as one with an unchecked certificate: by the configuration check, and at run time while its list identifies devices. Authenticated TR-064, IPv6 host bindings, the bulk host list (`X_AVM-DE_GetHostListPath` needs sign-in on boxes tried), and Mesh topology discovery are deferred.
