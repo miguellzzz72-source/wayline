@@ -1,7 +1,7 @@
 //! REQ: UPS-009 (ADR-192) — the loop-detection EDNS option (code 65429, `spec/04` §7) per
-//! upstream: sent by default, with the same bytes as before the switch existed, and left out of
-//! every query to an upstream with `loop_tag = false`. Each upstream here is a UDP mock on
-//! 127.0.0.1 that records the queries it is sent.
+//! upstream: sent by default, with the same bytes as before the switch existed (but the header's
+//! AD bit, ADR-222), and left out of every query to an upstream with `loop_tag = false`. Each
+//! upstream here is a UDP mock on 127.0.0.1 that records the queries it is sent.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -216,11 +216,12 @@ async fn ups_009_loop_tag_is_on_by_default() {
     );
 }
 
-/// `golden.example. A IN` at the default, after its ID: what the base (`e73d2e87`) sends.
+/// `golden.example. A IN` at the default, after its ID: what the base (`e73d2e87`) sends, with
+/// the AD bit set in the header since ADR-222 (RFC 6840 §5.7).
 #[rustfmt::skip]
 const GOLDEN: &[u8] = &[
-    // Flags (RD), QDCOUNT 1, ANCOUNT 0, NSCOUNT 0, ARCOUNT 1 (the OPT record).
-    0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 1,
+    // Flags (RD, AD), QDCOUNT 1, ANCOUNT 0, NSCOUNT 0, ARCOUNT 1 (the OPT record).
+    0x01, 0x20, 0, 1, 0, 0, 0, 0, 0, 1,
     // golden.example. A IN
     6, b'g', b'o', b'l', b'd', b'e', b'n', 7, b'e', b'x', b'a', b'm', b'p', b'l', b'e', 0,
     0, 1, 0, 1,
@@ -230,11 +231,11 @@ const GOLDEN: &[u8] = &[
     0xff, 0x95, 0, 8, 0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef,
 ];
 
-/// REQ: UPS-009 (ADR-192) — at the default a query leaves byte for byte as it did before the
-/// switch existed: after the ID (random per query over UDP), the same header, question, and OPT
-/// record, the tag first and an ECS subnet after it. The golden bytes are the base's
-/// (`e73d2e87`), for `encode_query` (what a bootstrap lookup at the default sends) and for an
-/// upstream's exchange.
+/// REQ: UPS-009 (ADR-192), DNS-011 (ADR-222) — at the default a query leaves byte for byte as it
+/// did before the switch existed, but for the AD bit every query has asked for since ADR-222: after
+/// the ID (random per query over UDP), the same header, question, and OPT record, the tag first and
+/// an ECS subnet after it. The golden bytes are the base's (`e73d2e87`) with that bit, for
+/// `encode_query` (what a bootstrap lookup at the default sends) and for an upstream's exchange.
 #[tokio::test]
 async fn ups_009_default_query_bytes_are_unchanged() {
     node_tag();
@@ -245,7 +246,7 @@ async fn ups_009_default_query_bytes_are_unchanged() {
 
     // DO and CD set: the CD flag in the header and the DO bit in the OPT record, nothing else.
     let mut golden_do = GOLDEN.to_vec();
-    golden_do[1] = 0x10;
+    golden_do[1] = 0x30;
     golden_do[37] = 0x80;
     let mut q = question("golden.example");
     q.dnssec_ok = true;

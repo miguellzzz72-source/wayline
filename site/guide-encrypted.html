@@ -392,7 +392,7 @@ members = ["recursive"]
       <tr><td><code>validate</code></td><td>SERVFAIL with Extended DNS Error 6 (DNSSEC Bogus), or 7, 8, or 10 when the signatures show why.</td></tr>
     </tbody>
   </table></div>
-  <p class="muted">In both checking modes, valid answers carry AD for clients that ask, and unsigned answers are served as usual without it.</p>
+  <p class="muted">In both checking modes, valid answers carry AD for clients that ask, and unsigned answers are served as usual without it. With checking off, Wayline asks its upstreams for AD on every query and passes it on to clients that set DO or AD.</p>
   <ol class="steps">
     <li class="step"><b>Try it in <code>permissive</code> mode first</b> and read the log for a while. Only names that are really broken (like <code>dnssec-failed.org</code>) should show up.</li>
     <li class="step"><b>Exempt internal zones that aren't signed</b>, then switch to <code>validate</code>:

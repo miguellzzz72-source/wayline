@@ -2045,12 +2045,14 @@ upstream:
 mode = "validate"            # off (default) | validate | permissive
 negative_trust_anchors = ["corp.example"]   # internal zones that aren't signed
 ```
-- **Signed and valid:** the answer carries AD, for clients that ask (DO or AD set).
+- **Signed and valid:** the answer carries AD, for clients that ask (DO or AD set), whichever
+  client asked for the name first.
 - **Unsigned:** it's answered as usual, without AD.
 - **The AD bit:** with validation on, only answers validated here carry AD; any other answer (a
   name in a zone proven unsigned, one whose validation left nothing to serve, a client that
   sets CD, a name under a negative trust anchor) never does, whatever the upstream set. With
-  validation off, the upstream's AD bit is kept for clients that ask.
+  validation off, Wayline asks its upstreams for the AD bit on every query (RFC 6840
+  §5.7) and passes it on to clients that set DO or AD.
 - **Signed but broken** (forged, expired, or tampered): SERVFAIL with Extended DNS Error 6
   (DNSSEC Bogus). In `permissive` mode it's answered anyway and only counted, which is
   useful for trying validation out.
