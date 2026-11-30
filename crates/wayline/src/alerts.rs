@@ -1,7 +1,7 @@
 //! Alerts (REQ: OBS-010, `spec/06` §8; T7.12): rules over the node's own read model (the same
 //! data the API serves, federated in a cluster), checked every `[alerts] interval_secs` on the
-//! primary (or a standalone node), sent to webhooks, ntfy, Gotify, or Slack-compatible hooks
-//! when a condition has held for the rule's `for_secs`, and again when it clears.
+//! primary (or a standalone node), sent to webhooks, ntfy, Gotify, Telegram, or Slack-compatible
+//! hooks when a condition has held for the rule's `for_secs`, and again when it clears.
 //!
 //! Nothing here is on the DNS path: the task reads the API backend on a blocking thread and
 //! sends from its own task, with a timeout per delivery. A failing destination is logged and
@@ -282,6 +282,7 @@ pub(crate) fn refused(cfg: &Config, own: &[AlertDestination]) -> HashMap<String,
         .filter(|d| !own.contains(d))
         .filter_map(|d| {
             let field = [
+                ("bot_token_file", &d.bot_token_file),
                 ("token_file", &d.token_file),
                 ("password_file", &d.password_file),
             ]
@@ -361,7 +362,11 @@ impl Refusals {
                 .alerts
                 .destination
                 .iter()
-                .filter(|d| d.token_file.is_some() || d.password_file.is_some())
+                .filter(|d| {
+                    d.bot_token_file.is_some()
+                        || d.token_file.is_some()
+                        || d.password_file.is_some()
+                })
                 .map(|d| (d.name.to_string(), UNCHECKED.to_owned()))
                 .collect();
             return Vec::new();
@@ -881,6 +886,7 @@ fn render(
             "application/json",
             Vec::new(),
         ),
+        AlertKind::Telegram => (format!("{title}\n{text}"), "text/plain", Vec::new()),
         AlertKind::Slack => (
             serde_json::json!({ "text": format!("*{title}*\n{text}") }).to_string(),
             "application/json",
@@ -960,6 +966,151 @@ pub(crate) fn time_text(unix: u64) -> String {
         .map_or(t.clone(), |s| format!("{} UTC", s.replace('T', " ")))
 }
 
+/// REQ: OBS-010 — Telegram counts characters in the complete plain-text message. REQ: OBS-010
+/// (ADR-209) — link previews are off, so a name in an alert (a device's, a domain a device asked
+/// for) never makes Telegram fetch it.
+fn telegram_payload(chat: &str, text: &str) -> Result<String, String> {
+    if text.chars().count() > 4096 {
+        return Err("the message is longer than Telegram's 4096 characters".into());
+    }
+    Ok(serde_json::json!({
+        "chat_id": chat,
+        "text": text,
+        "link_preview_options": {"is_disabled": true},
+    })
+    .to_string())
+}
+
+/// REQ: OBS-010 (ADR-209) — where Telegram messages go, always (tests point a delivery at a local
+/// fake instead, through [`deliver_with`]).
+const TELEGRAM_API: &str = "https://api.telegram.org";
+
+/// REQ: OBS-010 (ADR-209) — the Bot API address at `api` for `token` (what the token file holds),
+/// which goes in the path: anything but `<digits>:<letters, digits, - and _>` is refused, without
+/// repeating it.
+fn telegram_url(api: &str, token: &str) -> Result<String, String> {
+    let token = token.trim();
+    let valid = token.split_once(':').is_some_and(|(id, key)| {
+        !id.is_empty()
+            && id.bytes().all(|b| b.is_ascii_digit())
+            && !key.is_empty()
+            && key
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    });
+    if !valid {
+        return Err("`bot_token_file` doesn't hold a Telegram bot token".into());
+    }
+    Ok(format!("{api}/bot{token}/sendMessage"))
+}
+
+/// REQ: OBS-010 (ADR-209) — the most `bot_token_file` may hold, in bytes (a bot token is about 46).
+const BOT_TOKEN_FILE_MAX: u64 = 4096;
+
+/// REQ: OBS-010 (ADR-209) — what `bot_token_file` at `path` holds. It must be a regular file of
+/// at most [`BOT_TOKEN_FILE_MAX`] bytes, checked before it is opened, so a FIFO or a device is
+/// refused and never opened. The open never waits (what the name points at may change after the
+/// check), the file is checked again as opened, and at most one byte more than the limit is read.
+/// Blocking: the delivery calls it on a blocking thread. The errors name the path, never what the
+/// file holds.
+fn read_bot_token(path: &str) -> Result<String, String> {
+    use std::io::Read as _;
+    let not_regular = || format!("{path}: not a regular file (`bot_token_file` must name one)");
+    let too_big = || {
+        format!(
+            "{path}: larger than {BOT_TOKEN_FILE_MAX} bytes (`bot_token_file` holds only the bot's token)"
+        )
+    };
+    let meta = std::fs::metadata(path).map_err(|e| format!("{path}: {e}"))?;
+    if !meta.is_file() {
+        return Err(not_regular());
+    }
+    if meta.len() > BOT_TOKEN_FILE_MAX {
+        return Err(too_big());
+    }
+    let file = open_without_waiting(path).map_err(|e| format!("{path}: {e}"))?;
+    if !file
+        .metadata()
+        .map_err(|e| format!("{path}: {e}"))?
+        .is_file()
+    {
+        return Err(not_regular());
+    }
+    let mut held = Vec::new();
+    file.take(BOT_TOKEN_FILE_MAX + 1)
+        .read_to_end(&mut held)
+        .map_err(|e| format!("{path}: {e}"))?;
+    if !u64::try_from(held.len()).is_ok_and(|n| n <= BOT_TOKEN_FILE_MAX) {
+        return Err(too_big());
+    }
+    String::from_utf8(held).map_err(|_| format!("{path}: not UTF-8 text"))
+}
+
+/// Opens `path` to read without waiting: a FIFO put there after the check opens at once (and is
+/// refused as not a regular file) instead of blocking until a writer comes.
+#[cfg(unix)]
+fn open_without_waiting(path: &str) -> std::io::Result<std::fs::File> {
+    use rustix::fs::{Mode, OFlags};
+    let fd = rustix::fs::open(
+        path,
+        OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOCTTY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    Ok(std::fs::File::from(fd))
+}
+
+#[cfg(not(unix))]
+fn open_without_waiting(path: &str) -> std::io::Result<std::fs::File> {
+    std::fs::File::open(path)
+}
+
+/// REQ: OBS-010 (ADR-209) — why the Bot API refused a message, in its own words when it gives
+/// them (`chat not found`, `Too Many Requests: retry after 5`), on one line. The description is
+/// cleaned first: control characters become spaces, and the Unicode bidirectional controls
+/// (U+061C, U+200E, U+200F, U+202A to U+202E, U+2066 to U+2069) and the line and paragraph
+/// separators (U+2028, U+2029) are left out, so the line reads in the order it was sent. Then the
+/// secret part of `token` (what the token file holds), should the description quote it, becomes
+/// `(token)`; then it is trimmed and cut to 200 characters. A description with nothing left gives
+/// the status alone (`HTTP 400 Bad Request`).
+fn telegram_error(status: http::StatusCode, body: &[u8], token: &str) -> String {
+    let key = token
+        .trim()
+        .split_once(':')
+        .map_or("", |(_, key)| key)
+        .trim();
+    let said = serde_json::from_slice::<serde_json::Value>(body)
+        .ok()
+        .and_then(|v| Some(v.get("description")?.as_str()?.to_owned()))
+        .map(|s| {
+            let cleaned: String = s
+                .chars()
+                .filter(|c| {
+                    !matches!(
+                        c,
+                        '\u{061c}'
+                            | '\u{200e}'
+                            | '\u{200f}'
+                            | '\u{2028}'..='\u{202e}'
+                            | '\u{2066}'..='\u{2069}'
+                    )
+                })
+                .map(|c| if c.is_control() { ' ' } else { c })
+                .collect();
+            let cleaned = if key.is_empty() {
+                cleaned
+            } else {
+                cleaned.replace(key, "(token)")
+            };
+            cleaned.trim().chars().take(200).collect::<String>()
+        })
+        .filter(|s| !s.is_empty());
+    match said {
+        // The code alone: Telegram's description starts with the reason phrase already.
+        Some(s) => format!("HTTP {}: {s}", status.as_u16()),
+        None => format!("HTTP {status}"),
+    }
+}
+
 /// Sends one alert to one destination.
 async fn deliver(
     client: &wayline_filter::fetch::Client,
@@ -967,6 +1118,19 @@ async fn deliver(
     rule: &str,
     n: &Notice,
     node: &str,
+) -> Result<(), String> {
+    deliver_with(client, d, rule, n, node, TELEGRAM_API).await
+}
+
+/// [`deliver`], with Telegram's messages sent to `telegram_api` (always [`TELEGRAM_API`] outside
+/// tests).
+async fn deliver_with(
+    client: &wayline_filter::fetch::Client,
+    d: &AlertDestination,
+    rule: &str,
+    n: &Notice,
+    node: &str,
+    telegram_api: &str,
 ) -> Result<(), String> {
     if d.kind == AlertKind::Email {
         return deliver_email(d, rule, n, node).await;
@@ -981,8 +1145,32 @@ async fn deliver(
         ),
         _ => None,
     };
-    let (body, ct, headers) = render(d, token.as_deref(), rule, n, node);
+    // The delivery's 10 s: Telegram's token read and the request share them.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let (mut body, mut ct, headers) = render(d, token.as_deref(), rule, n, node);
     let mut url = d.url.to_string();
+    // Telegram's bot token, kept to leave it out of a refusal's text.
+    let mut bot_token = String::new();
+    if d.kind == AlertKind::Telegram {
+        let chat = d.chat_id.as_ref().ok_or("set chat_id")?;
+        body = telegram_payload(chat.as_str(), &body)?;
+        let path = d
+            .bot_token_file
+            .as_ref()
+            .ok_or("set bot_token_file")?
+            .to_string();
+        // REQ: OBS-010 (ADR-209) — read on a blocking thread, never on a runtime worker, and
+        // within the delivery's time.
+        let read = tokio::task::spawn_blocking(move || read_bot_token(&path));
+        let secret = match tokio::time::timeout_at(deadline, read).await {
+            Ok(Ok(held)) => held?,
+            Ok(Err(_)) => return Err("reading `bot_token_file` failed".to_owned()),
+            Err(_) => return Err("timed out reading `bot_token_file`".to_owned()),
+        };
+        url = telegram_url(telegram_api, &secret)?;
+        bot_token = secret;
+        ct = "application/json";
+    }
     if d.kind == AlertKind::Gotify {
         url = format!(
             "{}/message?token={}",
@@ -997,12 +1185,15 @@ async fn deliver(
         req = req.header(k, v);
     }
     let req = req.body(body.into_bytes()).map_err(|e| e.to_string())?;
-    let resp = tokio::time::timeout(Duration::from_secs(10), client.request(req, 64 * 1024))
+    let resp = tokio::time::timeout_at(deadline, client.request(req, 64 * 1024))
         .await
         .map_err(|_| "timed out".to_owned())?
+        // The client's errors name the host, never the path or the query (which hold a token).
         .map_err(|e| e.message)?;
     if resp.status().is_success() {
         Ok(())
+    } else if d.kind == AlertKind::Telegram {
+        Err(telegram_error(resp.status(), resp.body(), &bot_token))
     } else {
         Err(format!("HTTP {}", resp.status()))
     }
@@ -1693,6 +1884,350 @@ mod tests {
         );
     }
 
+    #[test]
+    fn obs_010_telegram_payload_preserves_text_and_checks_character_limit() {
+        let text = "é".repeat(4096);
+        let json: serde_json::Value =
+            serde_json::from_str(&telegram_payload("-1001", &text).unwrap()).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "chat_id": "-1001",
+                "text": text,
+                "link_preview_options": {"is_disabled": true},
+            })
+        );
+        assert!(
+            telegram_payload("-1001", &(text + "x"))
+                .unwrap_err()
+                .contains("4096")
+        );
+    }
+
+    /// REQ: OBS-010 (ADR-209) — the token goes in the path, so only a token's characters may, and
+    /// a refusal doesn't repeat what the file holds.
+    #[test]
+    fn obs_010_telegram_url_takes_only_a_bot_token() {
+        assert_eq!(
+            telegram_url(TELEGRAM_API, " 123456:AA-b_C9\n").unwrap(),
+            "https://api.telegram.org/bot123456:AA-b_C9/sendMessage"
+        );
+        for bad in [
+            "",
+            "123456",
+            ":AAbb",
+            "123456:",
+            "12a:AAbb",
+            "123456:AA/../x",
+            "123456:AA?x=1",
+            "123456:AA#x",
+            "123456:AA bb",
+            "123456:AA\nbb",
+            "123456:AA:bb",
+            "root:x:0:0",
+        ] {
+            let e = telegram_url(TELEGRAM_API, bad).unwrap_err();
+            assert!(e.contains("bot_token_file"), "{bad:?}: {e}");
+            assert!(bad.len() < 5 || !e.contains(bad), "{bad:?}: {e}");
+        }
+    }
+
+    /// REQ: OBS-010 (ADR-209) — a refusal says why in Telegram's words, on one bounded line; a
+    /// body that isn't the Bot API's is left out.
+    #[test]
+    fn obs_010_telegram_error_says_why() {
+        let bad = http::StatusCode::BAD_REQUEST;
+        let token = "123456:AA-b_C9";
+        assert_eq!(
+            telegram_error(
+                bad,
+                br#"{"ok":false,"error_code":400,"description":"Bad Request: chat not found"}"#,
+                token
+            ),
+            "HTTP 400: Bad Request: chat not found"
+        );
+        for body in [
+            &b""[..],
+            b"<html>proxy</html>",
+            br#"{"description":7}"#,
+            br#"{"description":" "}"#,
+        ] {
+            assert_eq!(telegram_error(bad, body, token), "HTTP 400 Bad Request");
+        }
+        let long = serde_json::json!({ "description": format!("a\r\n{}", "é".repeat(500)) });
+        let e = telegram_error(bad, long.to_string().as_bytes(), token);
+        assert!(e.chars().count() < 250 && !e.contains(['\r', '\n']), "{e}");
+    }
+
+    /// A Telegram destination whose bot token is in `file`.
+    fn telegram_to(file: &std::path::Path) -> AlertDestination {
+        serde_json::from_value(serde_json::json!({
+            "name": "tg", "type": "telegram", "chat_id": "-1001",
+            "bot_token_file": file.to_str().unwrap(),
+        }))
+        .unwrap()
+    }
+
+    /// A local fake of the Bot API: its origin, and the one request it takes (the head and the
+    /// body), answered with `status` (`200 OK`) and the JSON `answer`.
+    async fn bot_api_fake(
+        status: &'static str,
+        answer: String,
+    ) -> (String, tokio::task::JoinHandle<(String, Vec<u8>)>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let fake = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api = format!("http://{}", fake.local_addr().unwrap());
+        let got = tokio::spawn(async move {
+            let (mut s, _) = fake.accept().await.unwrap();
+            let (mut buf, mut chunk) = (Vec::new(), [0u8; 4096]);
+            // The head, then as many bytes of body as it says.
+            let (head, len) = loop {
+                let n = s.read(&mut chunk).await.unwrap();
+                assert!(n > 0, "the request ended early");
+                buf.extend_from_slice(&chunk[..n]);
+                if let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let head = String::from_utf8(buf[..end].to_vec()).unwrap();
+                    let len = head
+                        .lines()
+                        .filter_map(|l| l.split_once(':'))
+                        .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+                        .map_or(0, |(_, v)| v.trim().parse::<usize>().unwrap());
+                    buf.drain(..end + 4);
+                    break (head, len);
+                }
+            };
+            while buf.len() < len {
+                let n = s.read(&mut chunk).await.unwrap();
+                assert!(n > 0, "the body ended early");
+                buf.extend_from_slice(&chunk[..n]);
+            }
+            let head_out = format!(
+                "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                answer.len()
+            );
+            s.write_all(head_out.as_bytes()).await.unwrap();
+            s.write_all(answer.as_bytes()).await.unwrap();
+            (head, buf)
+        });
+        (api, got)
+    }
+
+    /// A delivery of a firing `upstreams` alert to a Telegram destination whose token file holds
+    /// `123456:AA-b_C9`, sent to `api`.
+    async fn deliver_to_bot(api: &str) -> Result<(), String> {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("bot-token");
+        std::fs::write(&file, "123456:AA-b_C9\n").unwrap();
+        let client = wayline_filter::fetch::Client::new(
+            Arc::new(wayline_filter::fetch::SystemResolver),
+            &[],
+        )
+        .unwrap();
+        let n = Notice {
+            rule: 0,
+            subject: "quad9".into(),
+            summary: "quad9 is down, see status.example".into(),
+            firing: true,
+        };
+        deliver_with(&client, &telegram_to(&file), "upstreams", &n, "pi", api).await
+    }
+
+    /// REQ: OBS-010 (ADR-209) — a message asks Telegram for no link preview, so a name in an alert
+    /// (a device's, a domain a device asked for) never makes Telegram fetch it. Checked on what a
+    /// local fake of the Bot API receives: the token in the path, the chat, the text and the option.
+    #[tokio::test]
+    async fn obs_010_telegram_asks_the_bot_api_for_no_link_preview() {
+        let (api, got) = bot_api_fake("200 OK", r#"{"ok":true,"result":{}}"#.to_owned()).await;
+        deliver_to_bot(&api).await.unwrap();
+        let (head, body) = tokio::time::timeout(Duration::from_secs(10), got)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            head.starts_with("POST /bot123456:AA-b_C9/sendMessage HTTP/1.1\r\n"),
+            "{head}"
+        );
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            v["link_preview_options"],
+            serde_json::json!({"is_disabled": true}),
+            "{v}"
+        );
+        assert_eq!(v["chat_id"], "-1001");
+        assert_eq!(
+            v["text"],
+            "upstreams: quad9\nquad9 is down, see status.example"
+        );
+    }
+
+    /// REQ: OBS-010 (ADR-209) — a refusal never shows the bot token, even when Telegram's
+    /// description quotes it, whole or split by characters that are left out.
+    #[tokio::test]
+    async fn obs_010_telegram_refusal_never_shows_the_token() {
+        for said in [
+            "Unauthorized: bot123456:AA-b_C9 isn't valid",
+            "Unauthorized: AA\u{200e}-b_\u{2066}C9",
+        ] {
+            let answer = serde_json::json!({"ok": false, "error_code": 401, "description": said});
+            let (api, got) = bot_api_fake("401 Unauthorized", answer.to_string()).await;
+            let e = deliver_to_bot(&api).await.unwrap_err();
+            got.await.unwrap();
+            assert!(e.starts_with("HTTP 401: Unauthorized: "), "{e:?}");
+            assert!(!e.contains("AA-b_C9"), "{e:?}");
+        }
+    }
+
+    /// REQ: OBS-010 (ADR-209) — Telegram's description is cleaned first (the bidirectional controls,
+    /// the Arabic letter mark and the line and paragraph separators left out, control characters
+    /// turned into spaces), then trimmed, then cut to 200 characters: characters that are left out
+    /// don't push the text past the cut, and a description made only of them shows the status alone.
+    #[tokio::test]
+    async fn obs_010_telegram_refusal_is_cleaned_then_cut() {
+        let marks = "\u{200e}\u{2066}".repeat(150);
+        let cases = [
+            (
+                format!("{marks}chat not found"),
+                "HTTP 400: chat not found".to_owned(),
+            ),
+            (marks.clone(), "HTTP 400 Bad Request".to_owned()),
+            (
+                "chat\u{061c} not\u{2028} found\u{2029}".to_owned(),
+                "HTTP 400: chat not found".to_owned(),
+            ),
+            (
+                format!("{}{}", "\u{2066}".repeat(50), "é".repeat(300)),
+                format!("HTTP 400: {}", "é".repeat(200)),
+            ),
+        ];
+        for (said, shown) in cases {
+            let answer = serde_json::json!({"ok": false, "error_code": 400, "description": said});
+            let (api, got) = bot_api_fake("400 Bad Request", answer.to_string()).await;
+            let e = deliver_to_bot(&api).await.unwrap_err();
+            got.await.unwrap();
+            assert_eq!(e, shown);
+        }
+    }
+
+    /// An origin nothing listens on: a request to it fails at once, and nothing leaves the host.
+    fn closed_api() -> String {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        format!("http://{}", l.local_addr().unwrap())
+    }
+
+    /// REQ: OBS-010 (ADR-209) — `bot_token_file` must name a regular file: a FIFO, a device or a
+    /// folder is refused before it is opened, at once and saying why (a FIFO with no writer would
+    /// otherwise hold the delivery, and a thread, until one came). Bounded: a delivery that waits
+    /// fails the test instead of hanging it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn obs_010_a_telegram_token_file_must_be_a_regular_file() {
+        use rustix::fs::{CWD, FileType, Mode};
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("fifo");
+        rustix::fs::mknodat(CWD, &fifo, FileType::Fifo, Mode::from_raw_mode(0o600), 0).unwrap();
+        let api = closed_api();
+        let mut wrong = Vec::new();
+        for path in [
+            fifo.clone(),
+            std::path::PathBuf::from("/dev/null"),
+            dir.path().to_owned(),
+        ] {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let (d, api) = (telegram_to(&path), api.clone());
+            drop(std::thread::spawn(move || {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                let client = wayline_filter::fetch::Client::new(
+                    Arc::new(wayline_filter::fetch::SystemResolver),
+                    &[],
+                )
+                .unwrap();
+                let n = Notice {
+                    rule: 0,
+                    subject: "test".into(),
+                    summary: "a test".into(),
+                    firing: true,
+                };
+                let _ = tx.send(rt.block_on(deliver_with(&client, &d, "Test", &n, "pi", &api)));
+            }));
+            match rx.recv_timeout(Duration::from_secs(5)) {
+                Err(_) => {
+                    // Stuck on the FIFO: a writer lets that read end, and the test fails.
+                    if path == fifo {
+                        drop(std::fs::OpenOptions::new().write(true).open(&fifo));
+                    }
+                    wrong.push(format!("{}: the delivery waited 5 s", path.display()));
+                }
+                Ok(Ok(())) => wrong.push(format!("{}: sent", path.display())),
+                Ok(Err(e)) if !e.contains("regular file") => {
+                    wrong.push(format!("{}: {e}", path.display()));
+                }
+                Ok(Err(_)) => {}
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// REQ: OBS-010 (ADR-209) — at most 4 KiB is read from `bot_token_file` (a bot token is about 46
+    /// bytes): a larger file is refused before anything is sent, and the error doesn't repeat what
+    /// it holds; a file of exactly 4 KiB is read and sent.
+    #[tokio::test]
+    async fn obs_010_a_telegram_token_file_over_4_kib_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let client = wayline_filter::fetch::Client::new(
+            Arc::new(wayline_filter::fetch::SystemResolver),
+            &[],
+        )
+        .unwrap();
+        let n = Notice {
+            rule: 0,
+            subject: "test".into(),
+            summary: "a test".into(),
+            firing: true,
+        };
+        let api = closed_api();
+        let big = dir.path().join("big");
+        std::fs::write(&big, format!("123456:{}", "A".repeat(5000))).unwrap();
+        let e = deliver_with(&client, &telegram_to(&big), "Test", &n, "pi", &api)
+            .await
+            .unwrap_err();
+        assert!(e.contains("4096") && !e.contains("AAAA"), "{e}");
+        let fits = dir.path().join("fits");
+        std::fs::write(&fits, format!("123456:{}", "A".repeat(4096 - 7))).unwrap();
+        let e = deliver_with(&client, &telegram_to(&fits), "Test", &n, "pi", &api)
+            .await
+            .unwrap_err();
+        assert!(
+            e.starts_with("connect "),
+            "read, then sent to a closed port: {e}"
+        );
+    }
+
+    /// REQ: OBS-010 (ADR-209) — Telegram's description is shown without the Unicode bidirectional
+    /// controls and isolates (U+200E, U+200F, U+202A to U+202E, U+2066 to U+2069), which could make
+    /// the line on the Alerts page or in the log read in another order than it was sent.
+    #[test]
+    fn obs_010_telegram_error_leaves_out_bidirectional_controls() {
+        let bidi = [
+            '\u{200e}', '\u{200f}', '\u{202a}', '\u{202b}', '\u{202c}', '\u{202d}', '\u{202e}',
+            '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}',
+        ];
+        let said = format!(
+            "Bad Request: {}chat not found",
+            bidi.iter().collect::<String>()
+        );
+        let body = serde_json::json!({ "description": said }).to_string();
+        let e = telegram_error(
+            http::StatusCode::BAD_REQUEST,
+            body.as_bytes(),
+            "123456:AA-b_C9",
+        );
+        assert!(!e.contains(bidi), "{e:?}");
+        assert!(e.ends_with("Bad Request: chat not found"), "{e:?}");
+    }
+
     /// REQ: OBS-010 — destination formats.
     #[test]
     fn obs_010_destination_formats() {
@@ -1700,6 +2235,8 @@ mod tests {
             name: wayline_config::SafeString::new("d").unwrap(),
             kind,
             url: wayline_config::SafeString::new("https://example.test/x").unwrap(),
+            chat_id: None,
+            bot_token_file: None,
             token_file: None,
             from: None,
             to: Vec::new(),
@@ -1719,6 +2256,8 @@ mod tests {
             (v["status"].as_str(), v["subject"].as_str(), ct),
             (Some("firing"), Some("quad9"), "application/json")
         );
+        let (telegram, _, _) = render(&d(AlertKind::Telegram), None, "upstreams", &n, "pi");
+        assert_eq!(telegram, "upstreams: quad9\nquad9 is down");
         let (body, ct, h) = render(&d(AlertKind::Ntfy), Some("tk"), "upstreams", &n, "pi");
         assert_eq!((body.as_str(), ct), ("quad9 is down", "text/plain"));
         assert!(h.contains(&("Title".into(), "upstreams: quad9".into())));
@@ -1747,12 +2286,21 @@ mod tests {
                 AlertKind::Ntfy
             },
             url: wayline_config::SafeString::new("https://example.test/x").unwrap(),
+            chat_id: None,
+            bot_token_file: None,
             token_file: token.map(|t| wayline_config::SafeString::new(t).unwrap()),
             from: None,
             to: Vec::new(),
             username: password.map(|_| wayline_config::SafeString::new("me").unwrap()),
             password_file: password.map(|p| wayline_config::SafeString::new(p).unwrap()),
             tls_ca: None,
+        };
+        let bot = |name: &str, file: &str| AlertDestination {
+            kind: AlertKind::Telegram,
+            url: wayline_config::SafeString::default(),
+            chat_id: Some(wayline_config::SafeString::new("-1001").unwrap()),
+            bot_token_file: Some(wayline_config::SafeString::new(file).unwrap()),
+            ..dest(name, None, None)
         };
         let mut cfg = Config::default();
         cfg.node.data_dir = wayline_config::SafeString::new("/var/lib/wayline-test").unwrap();
@@ -1768,13 +2316,16 @@ mod tests {
             dest("api-none", None, None),
             dest("file", Some("/etc/wayline/ntfy-token"), None),
             dest("overridden", Some("/etc/wayline/b"), None),
+            bot("api-bot", "/etc/wayline/bot-token"),
+            bot("api-bot-ok", "/run/secrets/bot-token"),
         ];
         let r = refused(&cfg, &own);
         let mut names: Vec<&str> = r.keys().map(String::as_str).collect();
         names.sort_unstable();
-        assert_eq!(names, ["api-mail", "api-out", "overridden"]);
+        assert_eq!(names, ["api-bot", "api-mail", "api-out", "overridden"]);
         assert!(r["api-out"].contains("`token_file`"), "{r:?}");
         assert!(r["api-mail"].contains("`password_file`"), "{r:?}");
+        assert!(r["api-bot"].contains("`bot_token_file`"), "{r:?}");
         assert!(r["api-out"].contains("/run/secrets/"), "{r:?}");
 
         // Worked out once per configuration; each refusal reported once.
@@ -1782,7 +2333,7 @@ mod tests {
         let a = Arc::new(cfg.clone());
         assert!(s.stale(&a));
         let fresh = s.take(&a, Some(r.clone()));
-        assert_eq!(fresh.len(), 3);
+        assert_eq!(fresh.len(), 4);
         assert!(!s.stale(&a));
         assert!(s.reason("api-out").is_some() && s.reason("file").is_none());
         let b = Arc::new(cfg.clone());
@@ -1811,6 +2362,7 @@ mod tests {
             "api-mail",
             "api-ok",
             "api-data",
+            "api-bot-ok",
             "file",
             "overridden",
         ] {
@@ -1820,9 +2372,162 @@ mod tests {
         assert!(s.stale(&third), "looked at again at the next check");
         let fresh = s.take(&third, Some(r));
         assert!(!s.failing);
-        assert_eq!(fresh.len(), 3, "the real answer is logged");
+        assert_eq!(fresh.len(), 4, "the real answer is logged");
         assert_eq!(s.reason("api-ok"), None);
         assert!(!s.stale(&third));
+    }
+
+    /// REQ: OBS-010, API-002, OPS-011 (ADR-179, ADR-209) — every credential file an alert
+    /// destination of any kind can name is guarded at each place that lists them: the API's
+    /// administrator rule (`credential_fields`) and folder rule (`credential_place`), the check
+    /// before sending (`refused`), its fail-closed stand-in when that check can't run
+    /// (`Refusals::take`), and the support package's table, which keeps the destination's other
+    /// secrets out too. The table here is held to the configuration's schema, so a new kind or field
+    /// fails this test until it is placed in it.
+    #[test]
+    #[allow(clippy::too_many_lines)] // one table, checked at every place that lists the fields
+    fn obs_010_every_alert_credential_field_is_guarded() {
+        use serde_json::Value;
+        use wayline_support::classify::{Class, class_of};
+
+        /// Every string under an `enum` or a `const` in `v`.
+        fn words(v: &Value, out: &mut Vec<String>) {
+            match v {
+                Value::Object(m) => {
+                    for (k, x) in m {
+                        match (k.as_str(), x) {
+                            ("enum", Value::Array(a)) => {
+                                out.extend(a.iter().filter_map(Value::as_str).map(str::to_owned));
+                            }
+                            ("const", Value::String(s)) => out.push(s.clone()),
+                            _ => words(x, out),
+                        }
+                    }
+                }
+                Value::Array(a) => a.iter().for_each(|x| words(x, out)),
+                _ => {}
+            }
+        }
+
+        // Each kind with the credential files it reads (the node sends what they hold).
+        let kinds: &[(&str, &[&str])] = &[
+            ("webhook", &[]),
+            ("ntfy", &["token_file"]),
+            ("gotify", &["token_file"]),
+            ("telegram", &["bot_token_file"]),
+            ("slack", &[]),
+            ("email", &["password_file"]),
+        ];
+        // A destination's other secrets, which the support package leaves out.
+        let secrets = ["chat_id", "username"];
+        // The rest of a destination.
+        let other = ["name", "type", "url", "from", "to", "tls_ca"];
+
+        let schema = serde_json::to_value(wayline_config::json_schema()).unwrap();
+        let defs = schema
+            .get("$defs")
+            .or_else(|| schema.get("definitions"))
+            .unwrap();
+        let mut in_schema = Vec::new();
+        words(&defs["AlertKind"], &mut in_schema);
+        in_schema.sort_unstable();
+        let mut here: Vec<&str> = kinds.iter().map(|(k, _)| *k).collect();
+        here.sort_unstable();
+        assert_eq!(
+            in_schema, here,
+            "every kind of destination is in this table"
+        );
+        let credentials: HashSet<&str> =
+            kinds.iter().flat_map(|(_, f)| f.iter().copied()).collect();
+        let mut in_schema: Vec<&str> = defs["AlertDestination"]["properties"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        in_schema.sort_unstable();
+        let mut here: Vec<&str> = credentials
+            .iter()
+            .copied()
+            .chain(secrets)
+            .chain(other)
+            .collect();
+        here.sort_unstable();
+        assert_eq!(
+            in_schema, here,
+            "every field of a destination is in this table, once"
+        );
+
+        let data_dir = "/var/lib/wayline-test";
+        let config = |d: Value| {
+            let mut cfg = Config::default();
+            cfg.node.data_dir = wayline_config::SafeString::new(data_dir).unwrap();
+            cfg.alerts.destination = vec![serde_json::from_value(d).unwrap()];
+            cfg
+        };
+        for (kind, files) in kinds {
+            // Without a credential file: none of the guards holds it.
+            let plain = serde_json::json!({ "name": "d", "type": kind });
+            assert!(
+                crate::api_backend::credential_fields(&plain).is_empty(),
+                "{kind}"
+            );
+            let cfg = config(plain);
+            assert!(refused(&cfg, &[]).is_empty(), "{kind}");
+            let mut s = Refusals::default();
+            s.take(&Arc::new(cfg), None);
+            assert_eq!(s.reason("d"), None, "{kind}");
+
+            for field in *files {
+                let at = format!("{kind}.{field}");
+                let mut d = serde_json::json!({ "name": "d", "type": kind });
+                d[*field] = "/etc/wayline/secret".into();
+                // The API: only an administrator sets it, and only in a folder for secrets.
+                assert!(
+                    crate::api_backend::credential_fields(&d).contains(field),
+                    "{at}: credential_fields"
+                );
+                let outside = serde_json::from_value(d.clone()).unwrap();
+                let p = crate::api_backend::credential_place(&outside, data_dir).unwrap_err();
+                assert!(
+                    p.detail.contains(&format!("`{field}`")),
+                    "{at}: credential_place: {}",
+                    p.detail
+                );
+                // Before sending: a file outside those folders isn't read or sent to.
+                let r = refused(&config(d.clone()), &[]);
+                assert!(
+                    r.get("d")
+                        .is_some_and(|why| why.contains(&format!("`{field}`"))),
+                    "{at}: refused: {r:?}"
+                );
+                // When that check can't run, it isn't sent either, wherever the file is.
+                d[*field] = "/run/secrets/secret".into();
+                let cfg = config(d);
+                assert!(
+                    refused(&cfg, &[]).is_empty(),
+                    "{at}: in a folder for secrets"
+                );
+                let mut s = Refusals::default();
+                s.take(&Arc::new(cfg), None);
+                assert_eq!(s.reason("d"), Some(UNCHECKED), "{at}: Refusals::take");
+                // The support package: a path, redacted, never shown as it is.
+                assert!(
+                    matches!(
+                        class_of(&format!("alerts.destination[].{field}")),
+                        Some(Class::Scan | Class::Secret)
+                    ),
+                    "{at}: the support package's table"
+                );
+            }
+        }
+        for field in secrets {
+            assert_eq!(
+                class_of(&format!("alerts.destination[].{field}")),
+                Some(Class::Secret),
+                "{field}: the support package's table"
+            );
+        }
     }
 
     /// REQ: CLU-013 — `rollout_failed` goes out once per failed version; `cluster_pinned` fires
