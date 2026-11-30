@@ -1367,6 +1367,14 @@
           "description": "REQ: FLT-006 (ADR-183) — recognize a device named by its MAC address (`[[client]]`\n`match = [\"aa:bb:cc:dd:ee:ff\"]`) from the client lists of the routers (`[[router]]`) as\nwell as from this host's neighbor table: the MAC a router reports for an address, on this\nnode and on the cluster's other full members. That is what lets a device named by its MAC\nkeep its name, groups and rules when its address changes, also in a Docker bridge, a\nKubernetes pod or another VLAN, where the neighbor table sees nothing. On by default;\n`false` keeps to the neighbor table and trusted EDNS MACs. The cluster shares it, so every\nnode identifies devices the same way, and it is not written while it is on: set it to\n`false` only once every node runs this version (an older node refuses the key). While it\nis on and a device is named by its MAC, each router is read at least every 10 minutes\n(600 seconds), whatever its `interval_secs`, and a router silent for 15 minutes\nidentifies nothing.",
           "type": "boolean"
         },
+        "trust_edns_ecs_from": {
+          "description": "REQ: FLT-006 (ADR-216) — forwarders (`CoreDNS`: `rewrite edns0 subnet set 32 128`) whose\nEDNS Client Subnet option names the client: one whole address (/32 or /128). Empty (the\ndefault) = ignore the option: any client could send it and claim another device's\nidentity. List only forwarders that replace the option their own clients send. The\ncluster shares it: set it only once every node runs this version (an older node refuses\nthe key).",
+          "type": "array",
+          "items": {
+            "description": "IP network, e.g. \"192.168.0.0/16\" or \"fd00::/8\" (a bare address means a single host).",
+            "type": "string"
+          }
+        },
         "trust_edns_mac_from": {
           "description": "Forwarders whose EDNS MAC option (dnsmasq `add-mac`) is trusted. Empty = ignore the\noption: any client could send it and claim another device's identity.",
           "type": "array",

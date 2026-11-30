@@ -1647,6 +1647,14 @@ pub struct ClientsConfig {
     /// Forwarders whose EDNS MAC option (dnsmasq `add-mac`) is trusted. Empty = ignore the
     /// option: any client could send it and claim another device's identity.
     pub trust_edns_mac_from: Vec<Cidr>,
+    /// REQ: FLT-006 (ADR-216) — forwarders (`CoreDNS`: `rewrite edns0 subnet set 32 128`) whose
+    /// EDNS Client Subnet option names the client: one whole address (/32 or /128). Empty (the
+    /// default) = ignore the option: any client could send it and claim another device's
+    /// identity. List only forwarders that replace the option their own clients send. The
+    /// cluster shares it: set it only once every node runs this version (an older node refuses
+    /// the key).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub trust_edns_ecs_from: Vec<Cidr>,
     /// Addresses that are infrastructure, not devices: Kubernetes node and pod networks, a
     /// Docker bridge, a forwarding router. When > 90% of queries come from ≤ 3 of them, the
     /// UI warns that client IPs appear masked (OPS-003). Loopback, this host's default
@@ -1686,6 +1694,7 @@ impl Default for ClientsConfig {
             neighbor_table: true,
             neighbor_refresh_secs: 60,
             trust_edns_mac_from: Vec::new(),
+            trust_edns_ecs_from: Vec::new(),
             infrastructure: Vec::new(),
             mdns: false,
             mdns_port: 5353,

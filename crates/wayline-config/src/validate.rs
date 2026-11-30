@@ -49,6 +49,7 @@ pub(crate) fn validate(cfg: &Config, errors: &mut Vec<ConfigError>) -> Vec<Strin
     group_private_reverse(cfg, &mut r);
     lists(cfg, &mut r);
     clients(cfg, &mut r);
+    ecs_forwarders(cfg, &mut r);
     rules(cfg, &mut r);
     services(cfg, &mut r);
     schedules(cfg, &mut r);
@@ -2267,6 +2268,24 @@ fn clients(cfg: &Config, r: &mut Report<'_>) {
     }
     if cfg.clients.neighbor_refresh_secs < 5 {
         r.err("clients.neighbor_refresh_secs", "must be at least 5");
+    }
+}
+
+/// REQ: FLT-006 (ADR-216) — like a proxy's `trusted_proxies`: a listed address can name any
+/// client.
+fn ecs_forwarders(cfg: &Config, r: &mut Report<'_>) {
+    for (i, n) in cfg.clients.trust_edns_ecs_from.iter().enumerate() {
+        let host = if n.addr.is_ipv4() { 32 } else { 128 };
+        if n.prefix == 0 {
+            r.err(
+                format!("clients.trust_edns_ecs_from[{i}]"),
+                format!("`{n}` trusts every address: list only your forwarders"),
+            );
+        } else if n.prefix < host {
+            r.warn(format!(
+                "clients.trust_edns_ecs_from[{i}]: `{n}` is a network, not one forwarder: every machine in it can name any client; list only your forwarders"
+            ));
+        }
     }
 }
 

@@ -4207,3 +4207,23 @@ REQ: DNS-003, CLU-001.
 **Verification:** in `crates/wayline-net/src/doh_deadline_tests.rs` (the limits scaled down under `cfg(test)`: 1 s, 3 s, 1 s of grace, a 50 ms tick), with a client that writes HTTP/2 frames by hand, and hyper's client: `dns_003_a_post_whose_body_never_ends_gets_408_and_its_connection_stays` (4 POSTs that send 1,000 bytes and stop: each gets 408, not before the deadline; a GET meanwhile and one after them are answered on the same connection), `dns_003_an_http1_post_whose_body_never_ends_gets_408`; `dns_003_a_connection_whose_client_never_makes_room_for_its_answers_is_closed` (20 GETs, stream window 0, PINGs answered), `dns_003_large_answers_the_client_never_makes_room_for_close_the_connection` (60,000-byte answers), `dns_003_an_answer_whose_next_part_gets_no_room_ends_its_connection` (1 byte of room once: the 16 KiB part, then the deadline), `dns_003_an_idle_connection_that_answers_pings_is_closed`: each ends its connection within the bound and not before its limits, the connection's state is dropped and the address's one place is free again; `dns_003_a_stopping_listener_gives_its_connections_the_grace`; `dns_003_a_request_open_longer_than_the_idle_limit_keeps_its_connection`; `dns_003_the_doh_limits_follow_the_dot_listeners` (the real values); and `dns_003_a_slow_reader_that_keeps_taking_its_answer_gets_all_of_it`, `dns_003_a_connection_kept_between_requests_is_used_again`, and with the real limits, `dns_003_doh_connection_used_again_after_a_pause` in `crates/wayline-net/tests/tls.rs` and the 200-stream burst of ADR-212, are not cut off.
 
 REQ: DNS-003.
+
+## ADR-216 — A listed forwarder may name its client by a full-length EDNS Client Subnet (Proposed)
+**Context:** GitHub issue #132. Behind a forwarder such as CoreDNS every query has the forwarder's address, so devices, groups, per-client filtering, statistics and Kubernetes workloads (FLT-017) see one client. CoreDNS can send each client's address: `rewrite edns0 subnet set 32 128`. `trust_edns_mac_from` (FLT-006) already trusts an option of a listed forwarder.
+
+**Decision:**
+- `[clients] trust_edns_ecs_from = [networks]`, default none. Shared by the cluster, applied on reload, and written only when set (`skip_serializing_if`, the ADR-187 pattern), so a node on an earlier version keeps reading a primary that doesn't use it. A network of prefix length 0 is refused and one wider than a host is a warning, as for `trusted_proxies` (ADR-194): a listed address can name any client.
+- Trust is decided on the listener's peer alone (on a `doh` listener behind a proxy, the client ADR-194 finds). An address from an option never gives trust.
+- The option counts only if it is the query's one ECS option, names a whole IPv4 (/32) or IPv6 (/128) address, and has scope 0. An IPv4-mapped IPv6 address is the IPv4 client. Not a client: an unspecified or loopback address (ADR-194's `is_client`; a program on the forwarder's host isn't this node's), a multicast or broadcast one, and `100::/64` (the workloads' analytics keys). In every other case the query is the forwarder's own, as without the list.
+- The named client is identified (by MAC table, workload, address, network), filtered and logged, through every synchronous and deferred answer. A client ID and a trusted EDNS MAC keep their precedence.
+- The peer keeps the access list, the rate limit, trust in the EDNS MAC, the outgoing ECS subnet and its cache key, and dnstap. The incoming option is never sent upstream nor returned.
+
+**Consequences:**
+- Who may be named is as good as the forwarder: it must replace the option its clients send. CoreDNS replaces only the first of two; a query with two is the forwarder's own, so its address belongs in the strictest group.
+- A forwarder that caches without regard to the client (CoreDNS's `cache`) mixes clients' filtered answers before they get here; the docs say to leave it out.
+- A forwarder's clients share one rate-limit bucket unless it is exempt.
+- A node on an earlier version refuses a configuration that sets the list: upgrade every node first.
+
+**Verification:** `flt_006_ecs_requires_one_complete_host_and_zero_scope` (wire form), `flt_006_trusted_ecs_forwarders_are_hosts` (configuration); in `pipeline_ecs_tests.rs`, `flt_006_trusted_ecs_names_the_client`, `flt_006_unusable_ecs_is_the_forwarders_own_query`, `flt_006_trusted_ecs_selects_the_clients_filter`, `flt_006_edns_mac_is_trusted_by_the_sender`, `flt_006_access_goes_by_the_sender_not_the_ecs`, `flt_006_rate_limit_goes_by_the_sender_not_the_ecs`, `flt_006_trusted_ecs_stays_out_of_the_upstream_query`, `flt_017_trusted_ecs_names_the_pods_workload`.
+
+REQ: FLT-006, FLT-017, OBS-001.

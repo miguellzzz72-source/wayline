@@ -46,6 +46,20 @@ impl<'a> Edns<'a> {
         self.option(opt::ECS)
     }
 
+    /// REQ: FLT-006 — a single RFC 7871 query option identifying one IPv4 or IPv6 host.
+    pub fn client_subnet_host(&self) -> Option<std::net::IpAddr> {
+        let mut options = self.iter().filter(|(code, _)| *code == opt::ECS);
+        let (_, data) = options.next()?;
+        if options.next().is_some() {
+            return None;
+        }
+        match data {
+            [0, 1, 32, 0, a, b, c, d] => Some([*a, *b, *c, *d].into()),
+            [0, 2, 128, 0, address @ ..] => Some(<[u8; 16]>::try_from(address).ok()?.into()),
+            _ => None,
+        }
+    }
+
     /// DNS cookie option value (RFC 7873).
     pub fn cookie(&self) -> Option<&'a [u8]> {
         self.option(opt::COOKIE)
@@ -128,6 +142,35 @@ impl EdnsOut<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn flt_006_ecs_requires_one_complete_host_and_zero_scope() {
+        let host = |wire: &[u8]| {
+            Edns::from_parts(1232, 0, wire)
+                .unwrap()
+                .client_subnet_host()
+        };
+        let v4 = [0, 8, 0, 8, 0, 1, 32, 0, 192, 0, 2, 7];
+        assert_eq!(host(&v4), Some([192, 0, 2, 7].into()));
+        let mut v6 = vec![0, 8, 0, 20, 0, 2, 128, 0];
+        let address = "2001:db8::123".parse::<std::net::Ipv6Addr>().unwrap();
+        v6.extend(address.octets());
+        assert_eq!(host(&v6), Some(address.into()));
+        assert_eq!(host(&[v4, v4].concat()), None);
+        for (index, value) in [(5, 3), (6, 24), (7, 1)] {
+            let mut invalid = v4;
+            invalid[index] = value;
+            assert_eq!(host(&invalid), None);
+        }
+        // Family, prefix and scope of the IPv6 form.
+        for (index, value) in [(5, 1), (6, 64), (6, 32), (7, 64)] {
+            let mut invalid = v6.clone();
+            invalid[index] = value;
+            assert_eq!(host(&invalid), None, "{index}: {value}");
+        }
+        assert_eq!(host(&[0, 8, 0, 5, 0, 2, 128, 0, 1]), None);
+        assert_eq!(host(&[]), None);
+    }
 
     #[test]
     fn dns_005_option_iteration_and_validation() {
