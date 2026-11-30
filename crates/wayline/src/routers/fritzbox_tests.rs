@@ -254,12 +254,46 @@ fn t8_2_fritzbox_digest_answers_the_challenge() {
 /// A signed-in box: the Hosts action answers 401 with a Digest challenge until signed in
 /// with `secret`, then gives the host list's path, which needs no sign-in and answers `list`.
 async fn poll_signed_in(password: &str, list: Vec<u8>) -> Result<(Polled, usize), Failed> {
-    poll_signed_in_with(password, move || axum::body::Body::from(list.clone())).await
+    poll_signed_in_with(password, Signed::Path, move || {
+        axum::body::Body::from(list.clone())
+    })
+    .await
 }
 
-/// [`poll_signed_in`], with the host list's body from `list`, called when the box is asked for it.
+/// What the fake box does with a good Digest answer.
+#[derive(Debug, Clone)]
+enum Signed {
+    /// Gives the host list's path.
+    Path,
+    /// Answers this status and body.
+    Answer(u16, &'static str),
+    /// Cuts the connection.
+    Cut,
+    /// Says so on the channel, and never answers.
+    Stall(tokio::sync::mpsc::UnboundedSender<()>),
+}
+
+/// A response body that fails at once: the box cuts the connection.
+#[derive(Debug)]
+struct Cut;
+
+impl hyper::body::Body for Cut {
+    type Data = bytes::Bytes;
+    type Error = std::io::Error;
+
+    fn poll_frame(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<hyper::body::Frame<bytes::Bytes>, Self::Error>>> {
+        std::task::Poll::Ready(Some(Err(std::io::Error::other("cut"))))
+    }
+}
+
+/// [`poll_signed_in`], answering a good Digest answer as `signed` says, with the host list's body
+/// from `list`, called when the box is asked for it.
 async fn poll_signed_in_with(
     password: &str,
+    signed: Signed,
     list: impl Fn() -> axum::body::Body + Clone + Send + Sync + 'static,
 ) -> Result<(Polled, usize), Failed> {
     use axum::{
@@ -276,7 +310,7 @@ async fn poll_signed_in_with(
         .route("/tr64desc.xml", get(|| async {
             format!("<root><device><serviceList><service><serviceType>{HOSTS}</serviceType><controlURL>/upnp/control/hosts</controlURL></service></serviceList></device></root>")
         }))
-        .route("/upnp/control/hosts", post(|headers: HeaderMap| async move {
+        .route("/upnp/control/hosts", post(move |headers: HeaderMap| { let signed = signed.clone(); async move {
             let refuse = (
                 StatusCode::UNAUTHORIZED,
                 [(header::WWW_AUTHENTICATE, "Digest realm=\"F!Box SOAP-Auth\", nonce=\"5E1F\", algorithm=MD5, qop=\"auth\"")],
@@ -293,9 +327,16 @@ async fn poll_signed_in_with(
                 return refuse;
             }
             assert_eq!(headers["soapaction"], format!("\"{HOSTS}#X_AVM-DE_GetHostListPath\"").as_str());
-            let body = format!("<s:Envelope xmlns:s=\"{SOAP}\"><s:Body><u:X_AVM-DE_GetHostListPathResponse xmlns:u=\"{HOSTS}\"><NewX_AVM-DE_HostListPath>/devicehostlist.lua?sid=0123</NewX_AVM-DE_HostListPath></u:X_AVM-DE_GetHostListPathResponse></s:Body></s:Envelope>");
-            body.into_response()
-        }))
+            match signed {
+                Signed::Path => format!("<s:Envelope xmlns:s=\"{SOAP}\"><s:Body><u:X_AVM-DE_GetHostListPathResponse xmlns:u=\"{HOSTS}\"><NewX_AVM-DE_HostListPath>/devicehostlist.lua?sid=0123</NewX_AVM-DE_HostListPath></u:X_AVM-DE_GetHostListPathResponse></s:Body></s:Envelope>").into_response(),
+                Signed::Answer(status, body) => (StatusCode::from_u16(status).unwrap(), body).into_response(),
+                Signed::Cut => axum::body::Body::new(Cut).into_response(),
+                Signed::Stall(signed_in) => {
+                    let _ = signed_in.send(());
+                    std::future::pending::<axum::response::Response>().await
+                }
+            }
+        }}))
         .route("/devicehostlist.lua", get(move |RawQuery(query): RawQuery| {
             let list = list.clone();
             async move {
@@ -419,12 +460,7 @@ async fn t8_2_fritzbox_a_refused_sign_in_backs_off() {
     for private in ["wrong", "wayline", "password_file", temp.to_str().unwrap()] {
         assert!(!refused.message.contains(private), "{private}: {refused:?}");
     }
-    // As `run` counts a failed read: one in the entries starts the backoff.
-    let ended = if refused.in_entries {
-        Read::FailsInEntries
-    } else {
-        Read::FailsBefore
-    };
+    let ended = read_of(&refused);
     // Signed in at 0; from 600 s on, the box refuses the password.
     let reads = simulate(&[fritz("box", 600)], true, 1_800, &|_, now| {
         if now < 600 { Read::Ok } else { ended }
@@ -435,6 +471,92 @@ async fn t8_2_fritzbox_a_refused_sign_in_backs_off() {
         [600, 15, 30, 60, 120, 240, 240, 240, 240],
         "{reads:?}"
     );
+}
+
+/// How `run` counts a failed read on the routers' schedule (`simulate`).
+fn read_of(failed: &Failed) -> crate::routers::tests::Read {
+    use crate::routers::tests::Read;
+    if failed.sign_in {
+        Read::FailsSignIn
+    } else if failed.in_entries {
+        Read::FailsInEntries
+    } else {
+        Read::FailsBefore
+    }
+}
+
+/// A `UPnP` fault 606, "Action Not Authorized" (a box user without the right), as a box sends it.
+const FAULT_606: &str = "<s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\"><s:Body><s:Fault><faultcode>s:Client</faultcode><faultstring>UPnPError</faultstring><detail><UPnPError xmlns=\"urn:dslforum-org:control-1-0\"><errorCode>606</errorCode><errorDescription>Action Not Authorized</errorDescription></UPnPError></detail></s:Fault></s:Body></s:Envelope>";
+
+/// A SOAP answer without the host list's path.
+const NO_PATH: &str =
+    "<s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\"><s:Body/></s:Envelope>";
+
+/// REQ: T8.2, FLT-006 (ADR-208) — once the box was sent the credentials (the Digest answer),
+/// every failure of the read backs off, so the box isn't signed in to every 15 s from every full
+/// member: a refused password, a 403, a `UPnP` 606 fault (a user without the right), a 503, an
+/// answer without the path, a cut connection, and no answer in 5 s. On the routers' schedule
+/// (`simulate`), a box read every 30 s is then asked again after 15, 30, 60, 120, then every
+/// 240 s, never every 30 s. On tokio's paused clock, held still while the sockets work (see
+/// `t8_2_fritzbox_host_list_has_its_own_time_budget`); only the stalled answer moves it.
+#[tokio::test(start_paused = true)]
+async fn t8_2_fritzbox_any_failure_after_the_sign_in_backs_off() {
+    use crate::routers::tests::{Read, fritz, simulate};
+    // Runs until `stop` is dropped (at the end, or when an assertion fails).
+    let (stop, gate) = std::sync::mpsc::channel::<()>();
+    let holder = tokio::task::spawn_blocking(move || {
+        let _ = gate.recv();
+    });
+    let one = || axum::body::Body::from(list(&[item(40, 2, 1, "Tablet")]));
+    let mut failures = vec![(
+        "a refused password",
+        poll_signed_in_with("wrong", Signed::Path, one)
+            .await
+            .unwrap_err(),
+    )];
+    for (what, status, body) in [
+        ("a 403", 403, ""),
+        ("a UPnP 606 fault", 500, FAULT_606),
+        ("a 503", 503, ""),
+        ("an answer without the path", 200, NO_PATH),
+    ] {
+        let failed = poll_signed_in_with("secret", Signed::Answer(status, body), one)
+            .await
+            .unwrap_err();
+        failures.push((what, failed));
+    }
+    let cut = poll_signed_in_with("secret", Signed::Cut, one)
+        .await
+        .unwrap_err();
+    failures.push(("a cut connection", cut));
+    let (signed_in, mut was_signed_in) = tokio::sync::mpsc::unbounded_channel();
+    let stalled = tokio::spawn(poll_signed_in_with("secret", Signed::Stall(signed_in), one));
+    was_signed_in.recv().await.unwrap();
+    tokio::time::advance(Duration::from_secs(6)).await;
+    failures.push(("no answer in 5 s", stalled.await.unwrap().unwrap_err()));
+    for (what, failed) in &failures {
+        eprintln!("{what}: {failed:?}");
+    }
+    let gaps = |at: &[u64]| at.windows(2).map(|w| w[1] - w[0]).collect::<Vec<_>>();
+    for (what, failed) in &failures {
+        assert!(failed.in_entries && failed.sign_in, "{what}: {failed:?}");
+        assert!(
+            failed.message.starts_with("X_AVM-DE_GetHostListPath: "),
+            "{what}: {failed:?}"
+        );
+        // Read every 30 s; from 60 s on, every read fails like this one.
+        let ended = read_of(failed);
+        let reads = simulate(&[fritz("box", 30)], false, 1_200, &|_, now| {
+            if now < 60 { Read::Ok } else { ended }
+        });
+        assert_eq!(
+            gaps(&reads["box"]),
+            [30, 30, 15, 30, 60, 120, 240, 240, 240],
+            "{what}: {failed:?}"
+        );
+    }
+    drop(stop);
+    holder.await.unwrap();
 }
 
 /// REQ: T8.2, FLT-006 (ADR-208, ADR-207) — the size limits hold for the signed-in list too: a
@@ -831,7 +953,7 @@ fn poll_streamed() -> Streamed {
     (
         piece,
         was_asked,
-        tokio::spawn(poll_signed_in_with("secret", body)),
+        tokio::spawn(poll_signed_in_with("secret", Signed::Path, body)),
     )
 }
 
