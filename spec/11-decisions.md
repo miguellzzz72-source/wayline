@@ -4067,3 +4067,34 @@ REQ: FLT-004, API-002, AGT-004, AGT-009, CLU-002, OBS-005.
 **Verification:** `t8_2_fritzbox_requires_distinct_ipv4_client_networks`, `t8_2_fritzbox_url_is_an_origin_and_subnets_are_fritzbox_only`, `t8_2_fritzbox_wide_or_public_client_networks_are_warned`, `api_002_the_api_refuses_a_fritzbox_router`; in `routers/fritzbox.rs`, `flt_006_fritzbox_polls_the_advertised_hosts_service`, `flt_006_fritzbox_ends_the_list_at_a_713_fault_and_fails_on_others`, `flt_006_fritzbox_over_the_host_cap_fails_closed` (the fake counts the entries asked for: none), `flt_006_fritzbox_at_the_host_cap_is_read`, `flt_006_fritzbox_uses_only_active_hosts_in_the_configured_network`, `flt_006_fritzbox_refuses_a_document_with_many_namespace_declarations`, `flt_006_fritzbox_refuses_a_document_with_many_attributes`, `flt_006_fritzbox_refuses_a_document_over_the_node_limit`, `flt_006_fritzbox_refuses_an_answer_over_16_kib`, `flt_006_fritzbox_a_host_entry_over_the_limits_leaves_out_only_its_row`, `flt_006_fritzbox_an_unreadable_host_entry_leaves_out_only_its_row`, `flt_006_fritzbox_a_read_that_leaves_out_every_entry_fails`, `flt_006_fritzbox_host_name_is_bounded`, `flt_006_fritzbox_errors_name_the_step`, `flt_006_fritzbox_tells_a_failure_in_the_entries_apart`; in `routers.rs`, `t8_2_fritzbox_keeps_its_interval_while_another_router_fails`, `t8_2_a_fritzbox_is_not_read_late_when_another_recovers`, `t8_2_fritzbox_backs_off_after_a_failure_in_its_entries`, `flt_006_fritzbox_subnet_change_drops_its_answer`, `clu_009_resolver_pod_does_not_read_a_fritzbox`, `flt_006_plain_http_router_counts_as_unauthenticated`; `deploy/routers-e2e.sh` reads a fake FRITZ!Box whose list ends with a 713 fault.
 
 REQ: T8.2, API-010, FLT-006, API-002, CLU-009.
+
+## ADR-212 — The DoH listener sets its HTTP/2 limits explicitly (Proposed)
+
+**Context:** The DoH listener (DNS-003) serves HTTP/2 with hyper and set only a timer and a keep-alive, so each of its other HTTP/2 limits was a default of hyper or h2. Those defaults aren't part of either library's stability promise (hyper's documentation says so for the stream limit), and an update can change them: h2 0.4.21 changes some of its reset-stream defaults. A listener's limits should be the project's choice, written next to the listener, and change only when we change them.
+
+**Decision:**
+- The DoH listener sets every HTTP/2 limit hyper's server builder offers, as named constants next to the builder (`crates/wayline-net/src/doh.rs`), each at the value it had before (the defaults of hyper 1.12.0 and h2 0.4.20), so no client sees a change. The values are in the table below.
+- Two reset-stream settings that hyper's server builder doesn't offer stay with the library: how many reset streams a connection remembers, and for how long (h2 0.4.20: 50, for 1 s; h2 0.4.21: twice the stream limit, so 400, for 5 s). Both stay bounded per connection, the first by the stream limit below.
+- No configuration keys: no operator has needed one, and constants keep the surface small.
+
+| Limit | Value | Why |
+| --- | --- | --- |
+| Streams open at once on one connection | 200 | a proxy multiplexes its clients' queries; 200 in flight on one connection keep working |
+| Streams a client opens and resets before the listener takes them up | 20 | one more closes the connection |
+| Streams the listener resets for a client's protocol errors in one connection's life | 1,024 | one more closes the connection |
+| Header list | 16 KiB | a GET's `?dns=` query is a few hundred bytes |
+| Frame size | 16 KiB | the protocol's minimum; a POST of up to 64 KiB comes in several frames |
+| Stream and connection windows | 1 MiB each | request body read ahead of the listener |
+| Send buffer per stream | 400 KiB | an answer is at most 64 KiB |
+
+**Alternatives considered:**
+- *Leave the defaults, and read each hyper and h2 release's notes.* A default can move in a patch release, and nothing would fail. Not chosen.
+- *Lower values than before.* Not chosen here: no client should see a change. A later decision can lower one with a measurement.
+
+**Consequences:**
+- A hyper or h2 update can't move these limits; a test fails if one moves.
+- Nothing a client sees changes, and nothing on the query path changes: the builder is set up once per connection, as before.
+
+**Verification:** in `crates/wayline-net/tests/doh_h2_limits.rs`, a client that writes HTTP/2 frames by hand: `dns_003_h2_settings_advertise_the_listeners_own_limits` (the stream limit, windows, frame and header list sizes as the listener advertises them), `dns_003_h2_resets_past_the_bound_close_only_that_connection` (20 opened and reset streams keep the connection, 21 close it with `ENHANCE_YOUR_CALM`, another connection is answered), `dns_003_h2_protocol_error_resets_past_the_bound_close_the_connection` (1,024 malformed requests are reset and the connection stays, the next closes it); and `dns_003_h2_a_burst_of_200_streams_on_one_connection_is_answered` (200 queries in flight at once on one connection, all answered).
+
+REQ: DNS-003.
