@@ -138,12 +138,32 @@ fn lower_ttls(msg: &mut [u8], by: u32) {
     }
 }
 
-/// Whether `msg` is an answer to the question, as opposed to a failure: NOERROR or NXDOMAIN, not
-/// truncated.
-fn answered(msg: &[u8]) -> bool {
-    summarize(msg).is_ok_and(|s| {
-        (s.rcode == rcode::NOERROR || s.rcode == rcode::NXDOMAIN) && !s.header.flags.tc()
-    })
+/// REQ: DNS-011, NFR-004 (ADR-217) — what the cache makes of an answer the group gave a validator
+/// question, read once: whether it is an answer to the question (NOERROR or NXDOMAIN, not
+/// truncated) rather than a failure, which a waiting question may take whether it is kept or not;
+/// and how long it may be kept ([`keep_for`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Assessed {
+    pub(crate) answered: bool,
+    pub(crate) keep: Option<Duration>,
+}
+
+/// [`Assessed`] for `msg` at `now` (Unix seconds): one summary and one walk of its records.
+pub(crate) fn assess(msg: &[u8], now: u32) -> Assessed {
+    let Ok(s) = summarize(msg) else {
+        return Assessed {
+            answered: false,
+            keep: None,
+        };
+    };
+    let answered =
+        (s.rcode == rcode::NOERROR || s.rcode == rcode::NXDOMAIN) && !s.header.flags.tc();
+    let keep = if answered {
+        keep_summarized(msg, &s, now)
+    } else {
+        None
+    };
+    Assessed { answered, keep }
 }
 
 /// REQ: DNS-011 (ADR-217) — how long `msg`, an upstream group's answer, may be kept at `now` (Unix
@@ -156,11 +176,13 @@ fn answered(msg: &[u8]) -> bool {
 /// with a signature that has expired, or isn't valid yet, isn't kept; nor is one with nothing left
 /// to keep it for (0 s).
 pub(crate) fn keep_for(msg: &[u8], now: u32) -> Option<Duration> {
-    if msg.len() > MAX_ANSWER {
-        return None;
-    }
-    let s = summarize(msg).ok()?;
-    if !answered(msg) || (s.header.ancount == 0 && s.header.nscount == 0) {
+    assess(msg, now).keep
+}
+
+/// [`keep_for`] for an answer already summarized as `s` (an answer to the question): the rest of
+/// the checks and one walk of its records.
+fn keep_summarized(msg: &[u8], s: &wayline_proto::ResponseSummary, now: u32) -> Option<Duration> {
+    if msg.len() > MAX_ANSWER || (s.header.ancount == 0 && s.header.nscount == 0) {
         return None;
     }
     let ttl = |t: u32| if t & 0x8000_0000 == 0 { t } else { 0 };
@@ -448,10 +470,16 @@ impl QuestionCache {
         (self.max_entries, self.max_bytes)
     }
 
-    /// `key`'s question, which `id` was asking, ended with `answer` (`None`: it failed): kept when
-    /// it may be. Its entry leaves the map either way, unless another took the key.
-    fn settle(&self, key: &Key, id: u64, answer: Option<&Fetched<'_>>) -> Option<Kept> {
-        let keep = answer.and_then(|a| keep_for(a.bytes, a.unix));
+    /// `key`'s question, which `id` was asking, ended with `answer` (`None`: it failed), which may be
+    /// kept for `keep` ([`assess`]): kept then. Its entry leaves the map either way, unless another
+    /// took the key.
+    fn settle(
+        &self,
+        key: &Key,
+        id: u64,
+        answer: Option<&Fetched<'_>>,
+        keep: Option<Duration>,
+    ) -> Option<Kept> {
         let mut g = self.inner.lock();
         if matches!(g.map.get(key), Some(Slot::Asking { id: i, .. }) if *i == id) {
             g.remove(key, &self.stats);
@@ -500,13 +528,17 @@ impl Leader {
     /// entry kept.
     pub(crate) fn finish(mut self, answer: &Fetched<'_>) -> Option<Kept> {
         self.done = true;
-        let kept = self.cache.settle(&self.key, self.id, Some(answer));
+        // REQ: NFR-004 (ADR-217) — the answer is read once, for both decisions below.
+        let assessed = assess(answer.bytes, answer.unix);
+        let kept = self
+            .cache
+            .settle(&self.key, self.id, Some(answer), assessed.keep);
         // REQ: NFR-004 (ADR-217) — the questions waiting for this one take its answer, kept or
         // not (one too large to keep, say, or with a TTL of 0): only a failure isn't shared, and
         // they ask themselves. Its entry is gone by now, so the receivers left are theirs.
         let passed = match &kept {
             Some(k) => Some(k.clone()),
-            None if self.tx.receiver_count() > 0 && answered(answer.bytes) => {
+            None if self.tx.receiver_count() > 0 && assessed.answered => {
                 Some(Kept::passing(answer))
             }
             None => None,
@@ -521,7 +553,7 @@ impl Leader {
 impl Drop for Leader {
     fn drop(&mut self) {
         if !self.done {
-            let _ = self.cache.settle(&self.key, self.id, None);
+            let _ = self.cache.settle(&self.key, self.id, None, None);
         }
     }
 }
@@ -801,6 +833,39 @@ mod tests {
             ("not a message", vec![0, 1, 2]),
         ] {
             assert_eq!(keep_for(&m, NOW), None, "{what}");
+        }
+    }
+
+    /// REQ: DNS-011, NFR-004 (ADR-217) — one read of an answer decides both whether it is kept and
+    /// whether waiting questions may take it: an answer that is kept is an answer; one with a TTL of
+    /// 0, or over 4 KiB, is an answer that isn't kept; a SERVFAIL, a truncated answer and bytes that
+    /// aren't a message are neither.
+    #[test]
+    fn dns_011_offline_question_cache_reads_an_answer_once_for_both_decisions() {
+        let a = |answered, keep: Option<u64>| Assessed {
+            answered,
+            keep: keep.map(Duration::from_secs),
+        };
+        let big = msg(
+            0,
+            rtype::DNSKEY,
+            [&[(rtype::DNSKEY, 3600, vec![7; 5 * 1024])], &[], &[]],
+        );
+        let mut truncated = ns_answer(60);
+        truncated[2] |= 0x02;
+        for (what, m, want) in [
+            ("kept", ns_answer(60), a(true, Some(60))),
+            ("a TTL of 0", ns_answer(0), a(true, None)),
+            ("over 4 KiB", big, a(true, None)),
+            (
+                "SERVFAIL",
+                msg(2, rtype::NS, [&[ns(60)], &[], &[]]),
+                a(false, None),
+            ),
+            ("truncated", truncated, a(false, None)),
+            ("not a message", vec![0, 1, 2], a(false, None)),
+        ] {
+            assert_eq!(assess(&m, NOW), want, "{what}");
         }
     }
 
