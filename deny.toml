@@ -12,6 +12,13 @@ ignore = [
     # provider's public keys: it holds no RSA private key to leak. No fixed version exists
     # yet. Revisit when one does (ADR-034).
     { id = "RUSTSEC-2023-0071", reason = "rsa is used for public-key signature verification only (OIDC ID tokens); no private keys" },
+    # RUSTSEC-2026-0620 (curve25519-dalek, scalar multiplication on the AVX-512 backend): the 5.x copy
+    # is updated to 5.1.0, the fix. The 4.1.3 copy that remains comes through `crypto_box` (the DNSCrypt
+    # upstream, NFR-005), which uses X25519: x-only multiplication, which the advisory says is not affected.
+    # The 4.x AVX-512 backend needs a nightly compiler (runtime selection), and Wayline builds on stable
+    # with no backend `cfg` and no `target-cpu` setting. No 4.x release has the fix. Revisit when `crypto_box`
+    # moves to curve25519-dalek 5 (ADR-034).
+    { id = "RUSTSEC-2026-0620", reason = "the remaining curve25519-dalek 4.1.3 serves X25519 only (not affected) and its AVX-512 backend needs nightly; the 5.x copy is updated" },
     # RUSTSEC-2026-0543 (chrono, "unmaintained"): a notice, not a vulnerability: the advisory
     # says every version is affected and offers no safe upgrade. `chrono` arrives through
     # `oauth2` and `openidconnect` (OIDC sign-in, API-004), which use it for the times in tokens
