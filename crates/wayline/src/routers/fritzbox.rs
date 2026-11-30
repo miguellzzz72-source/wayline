@@ -44,6 +44,10 @@ const MAX_HOSTS: usize = 1_024;
 /// Hosts are read one request each (a few ms to a few hundred over a VPN), so the budget is
 /// per request, not per poll.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+/// REQ: T8.2, FLT-006 (ADR-208) — the time the signed-in host list file has, its request and its
+/// body: up to [`LIST_MAX`] bytes over a slow VPN need more than one SOAP answer's
+/// [`REQUEST_TIMEOUT`]. [`POLL_CEILING`] still bounds the whole read.
+const LIST_TIMEOUT: Duration = Duration::from_secs(30);
 /// ponytail: a ceiling on the whole read, so a crawling box can't hold up the other routers;
 /// a box that reaches it without a sign-in is read faster with one (the whole list at once).
 const POLL_CEILING: Duration = Duration::from_secs(120);
@@ -378,7 +382,8 @@ fn response<'a, 'input>(doc: &'a Document<'input>, name: &str) -> Result<Node<'a
         .ok_or_else(|| format!("TR-064 did not return {name}"))
 }
 
-/// REQ: T8.2, FLT-006 (ADR-208) — the host list file, at most [`LIST_MAX`] bytes. The box sends
+/// REQ: T8.2, FLT-006 (ADR-208) — the host list file, at most [`LIST_MAX`] bytes within
+/// [`LIST_TIMEOUT`]. The box sends
 /// it with `Connection: close` and no length, and over TLS closes without `close_notify`, which
 /// reads as an error after the last byte (a cut the TLS layer can't rule out). So a body that ends
 /// in an error counts only if it is a whole XML document: one cut short doesn't parse. Bytes that
@@ -416,9 +421,14 @@ async fn list_body(client: &Client, req: http::Request<Vec<u8>>) -> Result<(Stri
             _ => Ok((list, lossy)),
         }
     };
-    tokio::time::timeout(REQUEST_TIMEOUT, read)
+    tokio::time::timeout(LIST_TIMEOUT, read)
         .await
-        .map_err(|_| "TR-064 request timed out".to_owned())?
+        .map_err(|_| {
+            format!(
+                "TR-064 host list not read within {} s",
+                LIST_TIMEOUT.as_secs()
+            )
+        })?
 }
 
 /// REQ: T8.2, FLT-006 (ADR-208) — signed in: the path of the whole host list, from
@@ -623,8 +633,9 @@ fn step(name: impl std::fmt::Display) -> impl FnOnce(String) -> String {
 }
 
 /// One read of the box, within [`POLL_CEILING`]: its hosts, and how many host entries were left
-/// out (over the size limits). The description, the count and each signed-in request have
-/// [`REQUEST_TIMEOUT`] each, so a read that reaches the ceiling is in the host entries.
+/// out (over the size limits). The description, the count and each SOAP request have
+/// [`REQUEST_TIMEOUT`] each, and the signed-in list file [`LIST_TIMEOUT`], so a read that reaches
+/// the ceiling is in the host entries.
 pub(super) async fn poll(
     client: &Client,
     router: &RouterConfig,

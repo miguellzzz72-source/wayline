@@ -254,6 +254,14 @@ fn t8_2_fritzbox_digest_answers_the_challenge() {
 /// A signed-in box: the Hosts action answers 401 with a Digest challenge until signed in
 /// with `secret`, then gives the host list's path, which needs no sign-in and answers `list`.
 async fn poll_signed_in(password: &str, list: Vec<u8>) -> Result<(Polled, usize), Failed> {
+    poll_signed_in_with(password, move || axum::body::Body::from(list.clone())).await
+}
+
+/// [`poll_signed_in`], with the host list's body from `list`, called when the box is asked for it.
+async fn poll_signed_in_with(
+    password: &str,
+    list: impl Fn() -> axum::body::Body + Clone + Send + Sync + 'static,
+) -> Result<(Polled, usize), Failed> {
     use axum::{
         Router,
         extract::RawQuery,
@@ -292,7 +300,7 @@ async fn poll_signed_in(password: &str, list: Vec<u8>) -> Result<(Polled, usize)
             let list = list.clone();
             async move {
                 assert_eq!(query.as_deref(), Some("sid=0123"));
-                list
+                list()
             }
         }));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -712,4 +720,87 @@ fn flt_006_fritzbox_host_name_is_bounded() {
     assert_eq!(one("Tablet", &"0".repeat(MAC_MAX)).0.len(), MAC_MAX);
     let row = one("Tablet", &"0".repeat(MAC_MAX + 1));
     assert_eq!((row.0.as_str(), row.2.as_deref()), ("", Some("Tablet")));
+}
+
+/// A response body sent piece by piece: each piece the test sends; the end when it drops the
+/// sender.
+#[derive(Debug)]
+struct Pieces(tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>);
+
+impl hyper::body::Body for Pieces {
+    type Data = bytes::Bytes;
+    type Error = std::convert::Infallible;
+
+    fn poll_frame(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<hyper::body::Frame<bytes::Bytes>, Self::Error>>> {
+        self.0
+            .poll_recv(cx)
+            .map(|piece| piece.map(|p| Ok(hyper::body::Frame::data(p.into()))))
+    }
+}
+
+/// [`poll_streamed`]: the sender of the pieces, word when the box is asked for the list, and the
+/// poll.
+type Streamed = (
+    tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
+    tokio::sync::mpsc::UnboundedReceiver<()>,
+    tokio::task::JoinHandle<Result<(Polled, usize), Failed>>,
+);
+
+/// A signed-in poll of a fake box whose host list comes in pieces.
+fn poll_streamed() -> Streamed {
+    let (piece, pieces) = tokio::sync::mpsc::unbounded_channel();
+    let (asked, was_asked) = tokio::sync::mpsc::unbounded_channel();
+    let pieces = std::sync::Arc::new(std::sync::Mutex::new(Some(pieces)));
+    let body = move || {
+        let _ = asked.send(());
+        axum::body::Body::new(Pieces(pieces.lock().unwrap().take().unwrap()))
+    };
+    (
+        piece,
+        was_asked,
+        tokio::spawn(poll_signed_in_with("secret", body)),
+    )
+}
+
+/// REQ: T8.2, FLT-006 (ADR-208) — the host list file has a time of its own, 30 s (a large list
+/// over a slow VPN), not one SOAP answer's 5 s, inside the whole read's 120 s: a list that comes
+/// in over 10 s is read; one that stalls fails past 30 s, named by its step and in the entries
+/// (so it backs off). On tokio's paused clock: a blocking task holds it still while the sockets
+/// work (tokio doesn't move a paused clock by itself while one runs), and the test moves it once
+/// the box is asked for the list, whose time has started by then.
+#[tokio::test(start_paused = true)]
+async fn t8_2_fritzbox_host_list_has_its_own_time_budget() {
+    // Runs until `stop` is dropped (at the end, or when an assertion fails).
+    let (stop, gate) = std::sync::mpsc::channel::<()>();
+    let holder = tokio::task::spawn_blocking(move || {
+        let _ = gate.recv();
+    });
+    // Ten rows, a second apart.
+    let (piece, mut was_asked, read) = poll_streamed();
+    was_asked.recv().await.unwrap();
+    let _ = piece.send(b"<List>\n".to_vec());
+    for last in 2..12 {
+        tokio::time::advance(Duration::from_secs(1)).await;
+        let _ = piece.send(item(40, last, 1, "Tablet").into_bytes());
+    }
+    let _ = piece.send(b"\n</List>".to_vec());
+    drop(piece);
+    let (polled, left_out) = read.await.unwrap().unwrap();
+    assert_eq!((polled.now.len(), left_out), (10, 0));
+    // The start of a list, then nothing.
+    let (piece, mut was_asked, read) = poll_streamed();
+    was_asked.recv().await.unwrap();
+    let _ = piece.send(b"<List>\n".to_vec());
+    tokio::time::advance(Duration::from_secs(31)).await;
+    let failed = read.await.unwrap().unwrap_err();
+    assert!(failed.in_entries, "{failed:?}");
+    assert_eq!(
+        failed.message,
+        "host list: TR-064 host list not read within 30 s"
+    );
+    drop((piece, stop));
+    holder.await.unwrap();
 }
