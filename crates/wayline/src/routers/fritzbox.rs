@@ -321,38 +321,59 @@ fn parse(body: &str, attributes_max: usize, nodes_max: u32) -> Result<Document<'
 }
 
 /// REQ: T8.2, FLT-006 (ADR-208) — the error of a sign-in the box refused: HTTP 401 again after the
-/// Digest answer (a wrong username or password). A read that ends in it backs off like one that
-/// failed in the host list ([`Failed`]), so a wrong password isn't sent every 15 s from every full
+/// Digest answer (a wrong username or password). Like every failure after the Digest answer, it
+/// backs off ([`Failed::after_sign_in`]), so a wrong password isn't sent every 15 s from every full
 /// member.
 const SIGN_IN_REFUSED: &str = "TR-064 HTTP 401: the box refused the username and password";
 
-/// A Hosts action at `base` `path`; with a `login`, signed in when the box asks (HTTP 401).
-async fn action(
-    client: &Client,
+/// The SOAP request of the Hosts action `name` at `base` `path`, with `auth` as its
+/// `Authorization` when signed in.
+fn soap(
     (base, path): (&str, &str),
     name: &str,
     args: &str,
-    login: Option<&Login>,
-) -> Result<(http::StatusCode, String), String> {
+    auth: Option<&str>,
+) -> Result<http::Request<Vec<u8>>, String> {
     let body = format!(
         "<s:Envelope xmlns:s=\"{SOAP}\"><s:Body><u:{name} xmlns:u=\"{HOSTS}\">{args}</u:{name}></s:Body></s:Envelope>"
     );
-    let build = |auth: Option<&str>| {
-        let mut req = http::Request::post(format!("{base}{path}"))
-            .header("content-type", "text/xml; charset=utf-8")
-            .header("soapaction", format!("\"{HOSTS}#{name}\""));
-        if let Some(auth) = auth {
-            req = req.header(http::header::AUTHORIZATION, auth);
-        }
-        req.body(body.clone().into_bytes())
-            .map_err(|_| "invalid TR-064 request".to_owned())
-    };
-    let Some(login) = login else {
-        return request(client, build(None)?, ANSWER_MAX).await;
-    };
-    let first = exchange(client, build(None)?, ANSWER_MAX).await?;
+    let mut req = http::Request::post(format!("{base}{path}"))
+        .header("content-type", "text/xml; charset=utf-8")
+        .header("soapaction", format!("\"{HOSTS}#{name}\""));
+    if let Some(auth) = auth {
+        req = req.header(http::header::AUTHORIZATION, auth);
+    }
+    req.body(body.into_bytes())
+        .map_err(|_| "invalid TR-064 request".to_owned())
+}
+
+/// A Hosts action at `base` `path`, without a sign-in.
+async fn action(
+    client: &Client,
+    control: (&str, &str),
+    name: &str,
+    args: &str,
+) -> Result<(http::StatusCode, String), String> {
+    request(client, soap(control, name, args, None)?, ANSWER_MAX).await
+}
+
+/// The first try of a signed-in action: answered without a sign-in, or challenged (HTTP 401
+/// with HTTP Digest), with the request that answers the challenge.
+enum First {
+    Answered(http::Response<Vec<u8>>),
+    Challenged(http::Request<Vec<u8>>),
+}
+
+/// The first try of a signed-in action, before any credentials are sent.
+async fn first_try(
+    client: &Client,
+    control: (&str, &str),
+    name: &str,
+    login: &Login,
+) -> Result<First, String> {
+    let first = exchange(client, soap(control, name, "", None)?, ANSWER_MAX).await?;
     if first.status() != http::StatusCode::UNAUTHORIZED {
-        return text(first);
+        return Ok(First::Answered(first));
     }
     let digest = first
         .headers()
@@ -363,12 +384,36 @@ async fn action(
         .ok_or("TR-064 asks for a sign-in other than HTTP Digest")?;
     let cnonce =
         crate::router_secrets::random_hex().ok_or("no random source for TR-064 sign-in")?;
-    let auth = authorization(login, "POST", path, &digest, &cnonce)?;
-    let answer = request(client, build(Some(&auth))?, ANSWER_MAX).await?;
-    if answer.0 == http::StatusCode::UNAUTHORIZED {
-        return Err(SIGN_IN_REFUSED.into());
-    }
-    Ok(answer)
+    let auth = authorization(login, "POST", control.1, &digest, &cnonce)?;
+    Ok(First::Challenged(soap(control, name, "", Some(&auth))?))
+}
+
+/// REQ: T8.2, FLT-006 (ADR-208) — a Hosts action signed in: sent once without credentials, and a
+/// `401` Digest challenge answered. What it answered, or what went wrong, and whether the box was
+/// sent the credentials (the Digest answer) by then: from that point any failure of the read backs
+/// off ([`Failed::after_sign_in`]), so a wrong password, a user without the right or a box that
+/// stops answering isn't signed in to every 15 s.
+async fn signed_in(
+    client: &Client,
+    control: (&str, &str),
+    name: &str,
+    login: &Login,
+) -> (Result<(http::StatusCode, String), String>, bool) {
+    let signed = match first_try(client, control, name, login).await {
+        Err(e) => return (Err(e), false),
+        Ok(First::Answered(first)) => return (text(first), false),
+        Ok(First::Challenged(signed)) => signed,
+    };
+    let answer = request(client, signed, ANSWER_MAX)
+        .await
+        .and_then(|answer| {
+            if answer.0 == http::StatusCode::UNAUTHORIZED {
+                Err(SIGN_IN_REFUSED.to_owned())
+            } else {
+                Ok(answer)
+            }
+        });
+    (answer, true)
 }
 
 fn response<'a, 'input>(doc: &'a Document<'input>, name: &str) -> Result<Node<'a, 'input>, String> {
@@ -432,22 +477,34 @@ async fn list_body(client: &Client, req: http::Request<Vec<u8>>) -> Result<(Stri
 }
 
 /// REQ: T8.2, FLT-006 (ADR-208) — signed in: the path of the whole host list, from
-/// `X_AVM-DE_GetHostListPath`. It is local and carries a session ID.
+/// `X_AVM-DE_GetHostListPath`. It is local and carries a session ID. A failure once the box was
+/// sent the credentials backs off ([`Failed::after_sign_in`]); one before them (no answer to the
+/// first request, no Digest challenge, an algorithm other than MD5) counts as before the entries.
 async fn host_list_path(
     client: &Client,
     control: (&str, &str),
     login: &Login,
-) -> Result<String, String> {
-    let answer = action(client, control, "X_AVM-DE_GetHostListPath", "", Some(login)).await?;
-    let answer = ok(answer)?;
-    let doc = xml(&answer)?;
-    field(
-        response(&doc, "X_AVM-DE_GetHostListPathResponse")?,
-        "NewX_AVM-DE_HostListPath",
-    )
-    .filter(|path| path.starts_with('/') && !path.starts_with("//"))
-    .map(str::to_owned)
-    .ok_or_else(|| "FRITZ!Box did not return a local host list path".into())
+) -> Result<String, Failed> {
+    let (answer, sent) = signed_in(client, control, "X_AVM-DE_GetHostListPath", login).await;
+    let path = answer.and_then(|answer| {
+        let answer = ok(answer)?;
+        let doc = xml(&answer)?;
+        field(
+            response(&doc, "X_AVM-DE_GetHostListPathResponse")?,
+            "NewX_AVM-DE_HostListPath",
+        )
+        .filter(|path| path.starts_with('/') && !path.starts_with("//"))
+        .map(str::to_owned)
+        .ok_or_else(|| "FRITZ!Box did not return a local host list path".to_owned())
+    });
+    path.map_err(|e| {
+        let e = step("X_AVM-DE_GetHostListPath")(e);
+        if sent {
+            Failed::after_sign_in(e)
+        } else {
+            Failed::before(e)
+        }
+    })
 }
 
 /// REQ: T8.2, FLT-006 (ADR-208, ADR-207) — the hosts of the list at `url` (it needs no sign-in)
@@ -490,12 +547,16 @@ async fn host_list(
 
 /// REQ: T8.2, FLT-006 (ADR-207) — a read that failed: what went wrong, and whether it failed in
 /// the host entries (a full read, so it is asked again only after a backoff; signed in, the host
-/// list, or a sign-in the box refused, ADR-208) or before them (the description, the count or the
-/// signed-in list path: a request or two, asked again at the routers' quick pace).
+/// list, or anything after the box was sent the credentials, ADR-208) or before them (the
+/// description, the count, or the signed-in list path before the credentials went out: a request
+/// or two, asked again at the routers' quick pace).
 #[derive(Debug)]
 pub(super) struct Failed {
     pub(super) message: String,
     pub(super) in_entries: bool,
+    /// REQ: T8.2, FLT-006 (ADR-208) — it failed after the box was sent the credentials (the
+    /// Digest answer), before the host list: its backoff isn't cut to the box's own interval.
+    pub(super) sign_in: bool,
 }
 
 impl Failed {
@@ -503,6 +564,7 @@ impl Failed {
         Self {
             message,
             in_entries: false,
+            sign_in: false,
         }
     }
 
@@ -510,6 +572,16 @@ impl Failed {
         Self {
             message,
             in_entries: true,
+            sign_in: false,
+        }
+    }
+
+    /// REQ: T8.2, FLT-006 (ADR-208) — a read that failed after the box was sent the credentials.
+    fn after_sign_in(message: String) -> Self {
+        Self {
+            message,
+            in_entries: true,
+            sign_in: true,
         }
     }
 }
@@ -546,23 +618,15 @@ async fn hosts(client: &Client, router: &RouterConfig) -> Result<(Polled, usize)
     .map_err(Failed::before)?;
     let control = (base, path.as_str());
     if let Some(login) = &login {
-        let list = host_list_path(client, control, login).await.map_err(|e| {
-            // REQ: T8.2, FLT-006 (ADR-208) — a refused sign-in backs off as a failed list does.
-            let refused = e == SIGN_IN_REFUSED;
-            let e = step("X_AVM-DE_GetHostListPath")(e);
-            if refused {
-                Failed::in_entries(e)
-            } else {
-                Failed::before(e)
-            }
-        })?;
+        // REQ: T8.2, FLT-006 (ADR-208) — any failure after the sign-in backs off.
+        let list = host_list_path(client, control, login).await?;
         return host_list(client, &format!("{base}{list}"), &networks)
             .await
             .map_err(step("host list"))
             .map_err(Failed::in_entries);
     }
     let count = async {
-        let count = ok(action(client, control, "GetHostNumberOfEntries", "", None).await?)?;
+        let count = ok(action(client, control, "GetHostNumberOfEntries", "").await?)?;
         let doc = xml(&count)?;
         let count = field(
             response(&doc, "GetHostNumberOfEntriesResponse")?,
@@ -584,7 +648,7 @@ async fn hosts(client: &Client, router: &RouterConfig) -> Result<(Polled, usize)
         // `None`: the list ended (713).
         let row = async {
             let args = format!("<NewIndex>{index}</NewIndex>");
-            let answer = action(client, control, "GetGenericHostEntry", &args, None).await?;
+            let answer = action(client, control, "GetGenericHostEntry", &args).await?;
             within_limits(&answer.1, ATTRIBUTES_MAX)?;
             if past_the_end(&answer) {
                 return Ok(None);

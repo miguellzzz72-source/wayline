@@ -108,18 +108,18 @@ pub(crate) fn next_poll_secs(failing: bool, interval: u32, identifies: bool) -> 
 /// allows (plus the time a round takes). A box whose last read failed is due again: in every round
 /// (every 15 s) while no read since its last answer failed in the host entries (its reads failed
 /// before them, at the description or the count); after [`entry_backoff_secs`] (at most its own
-/// interval) once `entry_failures` reads since its last answer failed in them, each of which was
-/// a full read.
+/// interval, except after a failed sign-in: ADR-208) once `backoff.failures` reads since its last
+/// answer failed in them, each of which was a full read.
 pub(crate) fn read_in_round(
     r: &RouterConfig,
     failing: bool,
-    entry_failures: u32,
+    backoff: Backoff,
     last_read: Option<u64>,
     now: u64,
     pace: u32,
     identifies: bool,
 ) -> bool {
-    if r.kind != RouterKind::Fritzbox || (failing && entry_failures == 0) {
+    if r.kind != RouterKind::Fritzbox || (failing && backoff.failures == 0) {
         return true;
     }
     let Some(last) = last_read else {
@@ -127,11 +127,24 @@ pub(crate) fn read_in_round(
     };
     let own = u64::from(next_poll_secs(false, r.interval_secs.max(30), identifies));
     let due = if failing {
-        entry_backoff_secs(entry_failures).min(own)
+        let wait = entry_backoff_secs(backoff.failures);
+        // REQ: T8.2, FLT-006 (ADR-208) — after a failed sign-in, the whole wait whatever the box's
+        // own interval: a wrong password is never sent more often than every 240 s.
+        if backoff.sign_in { wait } else { wait.min(own) }
     } else {
         own
     };
     now.saturating_add(u64::from(pace)) > last.saturating_add(due)
+}
+
+/// REQ: T8.2, FLT-006 (ADR-207, ADR-208) — a FRITZ!Box's backoff: how many reads since its last
+/// answer failed in its host entries (each a full read; signed in, the host list, or anything after
+/// the box was sent the credentials), and whether the last of them failed at the sign-in (then the
+/// wait isn't cut to the box's own interval: [`read_in_round`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Backoff {
+    pub(crate) failures: u32,
+    pub(crate) sign_in: bool,
 }
 
 /// REQ: T8.2, FLT-006 (ADR-183, ADR-207) — how long a FRITZ!Box waits before it is asked again
@@ -809,9 +822,10 @@ pub(crate) async fn run(
     // REQ: T8.2, FLT-006 (ADR-207) — when each router's last read started (monotonic seconds), for
     // a FRITZ!Box's own interval (`read_in_round`).
     let mut read_at: HashMap<String, u64> = HashMap::new();
-    // REQ: T8.2, FLT-006 (ADR-207) — how many of a FRITZ!Box's reads since its last answer failed
-    // in its host entries, for its backoff (`entry_backoff_secs`); only an answer clears it.
-    let mut entry_failures: HashMap<String, u32> = HashMap::new();
+    // REQ: T8.2, FLT-006 (ADR-207, ADR-208) — how many of a FRITZ!Box's reads since its last answer
+    // failed in its host entries, and whether the last failed at the sign-in, for its backoff
+    // (`entry_backoff_secs`); only an answer clears it.
+    let mut entry_failures: HashMap<String, Backoff> = HashMap::new();
     let mut held: HashMap<String, String> = HashMap::new();
     let mut warned_tls: HashSet<String> = HashSet::new();
     let mut warned_junk: HashSet<String> = HashSet::new();
@@ -891,7 +905,10 @@ pub(crate) async fn run(
             if !read_in_round(
                 r,
                 failing.get(r.name.as_str()).copied().unwrap_or(false),
-                entry_failures.get(r.name.as_str()).copied().unwrap_or(0),
+                entry_failures
+                    .get(r.name.as_str())
+                    .copied()
+                    .unwrap_or_default(),
                 read_at.get(r.name.as_str()).copied(),
                 mono(),
                 pace,
@@ -919,6 +936,7 @@ pub(crate) async fn run(
             // REQ: T8.2, FLT-006 (ADR-207) — a FRITZ!Box read that failed in its host entries, and
             // how many host entries a read left out (over the size limits).
             let mut in_entries = false;
+            let mut sign_in = false;
             let mut left_out = 0;
             let result = match r.kind {
                 RouterKind::Unifi => poll_unifi(&client, r).await,
@@ -931,15 +949,17 @@ pub(crate) async fn run(
                     })
                     .map_err(|failed| {
                         in_entries = failed.in_entries;
+                        sign_in = failed.sign_in;
                         failed.message
                     }),
             };
-            // REQ: T8.2, FLT-006 (ADR-207) — only an answer ends the backoff.
+            // REQ: T8.2, FLT-006 (ADR-207, ADR-208) — only an answer ends the backoff.
             if result.is_ok() {
                 entry_failures.remove(r.name.as_str());
             } else if in_entries {
-                let n = entry_failures.entry(r.name.to_string()).or_insert(0);
-                *n = n.saturating_add(1);
+                let b = entry_failures.entry(r.name.to_string()).or_default();
+                b.failures = b.failures.saturating_add(1);
+                b.sign_in = sign_in;
             }
             let was_failing = failing.get(r.name.as_str()).copied().unwrap_or(false);
             match result {
@@ -1697,7 +1717,7 @@ mod tests {
             let mut last = None;
             let mut at = Vec::new();
             for now in (0..=3_600_u64).step_by(usize::try_from(pace).unwrap()) {
-                if read_in_round(r, failing, 0, last, now, pace, identifies) {
+                if read_in_round(r, failing, Backoff::default(), last, now, pace, identifies) {
                     last = Some(now);
                     at.push(now);
                 }
@@ -1731,13 +1751,15 @@ mod tests {
         assert_eq!(reads(&unifi, 15, false, true).len(), 241);
     }
 
-    /// How a simulated read ends: it succeeds, fails before the host entries, or fails in them.
+    /// How a simulated read ends: it succeeds, fails before the host entries, fails in them, or
+    /// fails after the box was sent the credentials (ADR-208).
     /// (Also used by the FRITZ!Box tests, to put a real read's outcome on this schedule.)
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub(super) enum Read {
         Ok,
         FailsBefore,
         FailsInEntries,
+        FailsSignIn,
     }
 
     /// The rounds of `run` for `secs` seconds, as its decisions go (`round_order`,
@@ -1755,7 +1777,7 @@ mod tests {
             .min()
             .unwrap_or(300);
         let mut failing: HashMap<String, bool> = HashMap::new();
-        let mut entry_failures: HashMap<String, u32> = HashMap::new();
+        let mut entry_failures: HashMap<String, Backoff> = HashMap::new();
         let mut read_at: HashMap<String, u64> = HashMap::new();
         let mut reads: HashMap<String, Vec<u64>> = HashMap::new();
         let mut now = 0;
@@ -1766,7 +1788,7 @@ mod tests {
                 if !read_in_round(
                     r,
                     failing.get(&name).copied().unwrap_or(false),
-                    entry_failures.get(&name).copied().unwrap_or(0),
+                    entry_failures.get(&name).copied().unwrap_or_default(),
                     read_at.get(&name).copied(),
                     now,
                     pace,
@@ -1780,8 +1802,10 @@ mod tests {
                 failing.insert(name.clone(), ended != Read::Ok);
                 if ended == Read::Ok {
                     entry_failures.remove(&name);
-                } else if ended == Read::FailsInEntries {
-                    *entry_failures.entry(name).or_insert(0) += 1;
+                } else if matches!(ended, Read::FailsInEntries | Read::FailsSignIn) {
+                    let b = entry_failures.entry(name).or_default();
+                    b.failures += 1;
+                    b.sign_in = ended == Read::FailsSignIn;
                 }
             }
             now += u64::from(next_poll_secs(
@@ -1925,7 +1949,47 @@ mod tests {
         // Other kinds, failing: every round.
         let mut udm = router("unifi", "https://192.168.1.1");
         udm.name = "udm".into();
-        assert!(read_in_round(&udm, true, 3, Some(0), 15, 15, true));
+        let three = Backoff {
+            failures: 3,
+            sign_in: false,
+        };
+        assert!(read_in_round(&udm, true, three, Some(0), 15, 15, true));
+    }
+
+    /// REQ: T8.2, FLT-006 (ADR-208) — a FRITZ!Box whose reads fail after it was sent the
+    /// credentials (a wrong password, a user without the right, a box that stops answering) is
+    /// asked again after 15, 30, 60, 120, then every 240 s whatever its own interval, even the
+    /// shortest (30 s): a wrong password is never sent every 30 s. A failure in the host list
+    /// itself still waits no longer than the box's interval, as before (ADR-207).
+    #[test]
+    fn t8_2_fritzbox_a_failed_sign_in_waits_up_to_240_s_whatever_its_interval() {
+        let gaps = |at: &[u64]| at.windows(2).map(|w| w[1] - w[0]).collect::<Vec<_>>();
+        // Read every 30 s; from 60 s on, every read fails.
+        let from_60 =
+            |fails: Read| move |_: &str, now: u64| if now < 60 { Read::Ok } else { fails };
+        for identifies in [false, true] {
+            let signed = simulate(
+                &[fritz("box", 30)],
+                identifies,
+                1_200,
+                &from_60(Read::FailsSignIn),
+            );
+            assert_eq!(
+                gaps(&signed["box"]),
+                [30, 30, 15, 30, 60, 120, 240, 240, 240],
+                "identifies {identifies}: {signed:?}"
+            );
+            let list = simulate(
+                &[fritz("box", 30)],
+                identifies,
+                1_200,
+                &from_60(Read::FailsInEntries),
+            );
+            assert!(
+                gaps(&list["box"]).iter().all(|g| *g <= 30),
+                "identifies {identifies}: {list:?}"
+            );
+        }
     }
 
     /// REQ: FLT-006 (ADR-207) — a FRITZ!Box whose `client_subnets` change no longer points at the
