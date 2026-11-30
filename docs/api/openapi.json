@@ -2306,13 +2306,13 @@
           "config"
         ],
         "summary": "What one device looks like, and why (OBS-025).",
-        "description": "`id` is the device's address, or a named device's name (its first address). The answer\ncarries the evidence: the signature's domains the device talked to and their weights, the\nMAC prefix and vendor, the announced name that matched, every name and domain seen, and a\nrunner-up within 0.1 (\"could also be …\"). `available: false` with `reason`: `disabled`,\n`privacy_level`, or `not_seen` (no queries from it in the last day).",
+        "description": "`id` is the device's address, or a named device's name: its first address key (one seen in\nthe last day first), or, for a device named only by its MAC, an address where that MAC is\nrecognized as the device now (REQ: FLT-006, ADR-211; `client` says which; `not_seen` with the\nname when there is none). The answer carries the evidence: the signature's domains the device talked to and their weights, the\nMAC prefix and vendor, the announced name that matched, every name and domain seen, and a\nrunner-up within 0.1 (\"could also be …\"). `available: false` with `reason`: `disabled`,\n`privacy_level`, or `not_seen` (no queries from it in the last day).",
         "operationId": "identity",
         "parameters": [
           {
             "name": "id",
             "in": "path",
-            "description": "An address, or a named device's name.",
+            "description": "An address, or a named device's name (its first address, or where its MAC is recognized now).",
             "required": true,
             "schema": {
               "type": "string"
@@ -2349,13 +2349,13 @@
           "stats"
         ],
         "summary": "How a device's queries are spaced (OBS-031).",
-        "description": "For each registrable domain the anomaly engine tracks for the device (up to 16 per node),\nthe gaps between its queries as counts in 24 log-spaced bins (`binsS`: under 1 s, then\n1–1.5 s, 1.5–2.2 s, … up to 7,290 s and longer): `hour` (this hour) and `recent` (each hour's\nclose halves it and adds that hour). `dominantBin` and `dominantSharePct` say how regular it\nis (a time-sync loop every 2.5 s puts nearly everything in bin 3, 2.2–3.3 s), `period` says it\nin words, `knownPeriodic` that it was periodic while the device was learning (usual), and\n`regularHours` how long the beacon detector has found it regular (4 reports a new beacon).\nEvery node's, summed by domain. `id` is an address, or a named device's name. Needs the\nanomaly engine (`available: false`, `reason: disabled` without it), which runs only at\nquery-log privacy level 0. `bins=false` leaves the bins out. Example:\n`GET /api/v1/clients/192.168.2.14/rhythm`.",
+        "description": "For each registrable domain the anomaly engine tracks for the device (up to 16 per node),\nthe gaps between its queries as counts in 24 log-spaced bins (`binsS`: under 1 s, then\n1–1.5 s, 1.5–2.2 s, … up to 7,290 s and longer): `hour` (this hour) and `recent` (each hour's\nclose halves it and adds that hour). `dominantBin` and `dominantSharePct` say how regular it\nis (a time-sync loop every 2.5 s puts nearly everything in bin 3, 2.2–3.3 s), `period` says it\nin words, `knownPeriodic` that it was periodic while the device was learning (usual), and\n`regularHours` how long the beacon detector has found it regular (4 reports a new beacon).\nEvery node's, summed by domain. `id` is an address, or a named device's name: its first address\nkey, or, for a device named only by its MAC, an address where that MAC is recognized as the\ndevice now (REQ: FLT-006, ADR-211; `client` says which; 404 when there is none). Needs the\nanomaly engine (`available: false`, `reason: disabled` without it), which runs only at\nquery-log privacy level 0. `bins=false` leaves the bins out. Example:\n`GET /api/v1/clients/192.168.2.14/rhythm`.",
         "operationId": "client_rhythm",
         "parameters": [
           {
             "name": "id",
             "in": "path",
-            "description": "An address, or a named device's name.",
+            "description": "An address, or a named device's name (its first address, or where its MAC is recognized now).",
             "required": true,
             "schema": {
               "type": "string"
@@ -2383,7 +2383,7 @@
             }
           },
           "404": {
-            "description": "No named device by that name, and not an address.",
+            "description": "No named device by that name and not an address, or a named device at no address now.",
             "content": {
               "application/json": {
                 "schema": {
@@ -11236,7 +11236,7 @@
             "oneOf": [
               {
                 "$ref": "#/components/schemas/DeviceIdentity",
-                "description": "REQ: OBS-025 — what it looks like (the identity of the first of its addresses that was\nseen), without the evidence (`GET /api/v1/clients/{id}/identity` has it)."
+                "description": "REQ: OBS-025 — what it looks like (the identity of the first of its addresses that was\nseen; for a device named only by its MAC, of an address where that MAC is recognized as the\ndevice now, FLT-006, ADR-211), without the evidence (`GET /api/v1/clients/{id}/identity`\nhas it)."
               },
               {
                 "type": "null"
@@ -12711,7 +12711,7 @@
       },
       "DeviceRecognition": {
         "type": "object",
-        "description": "REQ: FLT-006, API-010 (ADR-183) — how an address is recognized on the node that answered, and\nthe MAC a device at that address could be named by. A device named by that MAC (`[[client]]\nmatch = [\"aa:bb:cc:dd:ee:ff\"]`) is recognized wherever the MAC is seen, and so are the rules\nthat name it. `mac`, `macFrom` and `macShared` go only to a caller who may read the devices\n(`/api/v1/clients`: a person signed in with a session or an API token of any role, or an agent\ntoken with `config:read` that isn't restricted to a group; not a display session); anyone else\ngets the rest. The MAC may also be missing because the node's query-log privacy level hides\nclients (2 and above leave out `recognition` altogether).",
+        "description": "REQ: FLT-006, API-010 (ADR-183) — how an address is recognized on the node that answered, and\nthe MAC a device at that address could be named by. A device named by that MAC (`[[client]]\nmatch = [\"aa:bb:cc:dd:ee:ff\"]`) is recognized wherever the MAC is seen, and so are the rules\nthat name it. `mac`, `macFrom`, `macShared` and `macWithheld` go only to a caller who may read\nthe devices (`/api/v1/clients`: a person signed in with a session or an API token of any role,\nor an agent token with `config:read` that isn't restricted to a group; not a display session);\nanyone else gets the rest. The MAC may also be missing because the node's query-log privacy\nlevel hides clients (2 and above leave out `recognition` altogether).",
         "properties": {
           "device": {
             "type": [
@@ -12743,11 +12743,22 @@
           },
           "macRandomized": {
             "type": "boolean",
-            "description": "True when the MAC is locally administered (a \"private\" Wi-Fi address the device made up):\nit stays the same on a network unless the device is set to change it. Unlike `mac`, `macFrom`\nand `macShared` it is shown, with `device` and `identifiedBy`, to every caller who may read\nidentities, including one who may not read MACs: one bit, which names no device and no MAC."
+            "description": "True when the MAC is locally administered (a \"private\" Wi-Fi address the device made up):\nit stays the same on a network unless the device is set to change it. Unlike `mac`, `macFrom`,\n`macShared` and `macWithheld` it is shown, with `device` and `identifiedBy`, to every caller who may read\nidentities, including one who may not read MACs: one bit, which names no device and no MAC."
           },
           "macShared": {
             "type": "boolean",
             "description": "True when the routers report this MAC at more than one address, or this node's kernel\nneighbor table holds it at more than one IPv4 address (a range extender or bridge shares it;\na device's own IPv6 addresses don't count): it can't tell\nthese devices apart, so a device named by a router's MAC isn't recognized at any of them, and\nthe naming dialog doesn't offer it as one device's."
+          },
+          "macWithheld": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/MacWithheld",
+                "description": "REQ: FLT-006, API-010, OBS-005 (ADR-210) — why no router's MAC is offered, when a router's\nrow for this address (this node's router's, or another full member's) reaches the node that\nanswered and `mac` is missing: `router_stale` (this node's router's list is more than 15\nminutes old: its last answer), `router_uncertain` (this node's router isn't sure which device\nis at the address: two MACs at it, its MAC at another address too, or only a last-known\naddress), `unusable_mac` (the row's MAC is empty, all zero, multicast or doesn't parse),\n`member_withheld` (another full member's router isn't sure of the address, or the members\ndisagree about it), or `router_macs_off` (`[clients] router_macs = false`). Never given with\n`mac`, and not for an offline client's row or an address no router lists. Like `mac`, only\nfor a caller who may read the devices. A value a reader doesn't know means no reason it can\nshow (read as text, so a later value doesn't fail the read)."
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         }
       },
@@ -15264,7 +15275,7 @@
                   "oneOf": [
                     {
                       "$ref": "#/components/schemas/DeviceIdentity",
-                      "description": "REQ: OBS-025 — what it looks like (the identity of the first of its addresses that was\nseen), without the evidence (`GET /api/v1/clients/{id}/identity` has it)."
+                      "description": "REQ: OBS-025 — what it looks like (the identity of the first of its addresses that was\nseen; for a device named only by its MAC, of an address where that MAC is recognized as the\ndevice now, FLT-006, ADR-211), without the evidence (`GET /api/v1/clients/{id}/identity`\nhas it)."
                     },
                     {
                       "type": "null"
@@ -17750,6 +17761,17 @@
             "description": "Send the browser here to also sign out at the provider."
           }
         }
+      },
+      "MacWithheld": {
+        "type": "string",
+        "description": "REQ: FLT-006, API-010, OBS-005 (ADR-210) — the values `DeviceRecognition::mac_withheld` takes,\nlisted for the schema (the field is read as text, so a value added later doesn't fail a read).",
+        "enum": [
+          "router_stale",
+          "router_uncertain",
+          "unusable_mac",
+          "member_withheld",
+          "router_macs_off"
+        ]
       },
       "MaintenanceRequest": {
         "type": "object",

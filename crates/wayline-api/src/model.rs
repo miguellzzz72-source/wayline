@@ -939,7 +939,9 @@ pub struct ClientInfo {
     #[schema(example = "camera")]
     pub kind: Option<String>,
     /// REQ: OBS-025 — what it looks like (the identity of the first of its addresses that was
-    /// seen), without the evidence (`GET /api/v1/clients/{id}/identity` has it).
+    /// seen; for a device named only by its MAC, of an address where that MAC is recognized as the
+    /// device now, FLT-006, ADR-211), without the evidence (`GET /api/v1/clients/{id}/identity`
+    /// has it).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub identity: Option<DeviceIdentity>,
 }
@@ -1004,11 +1006,11 @@ pub struct DeviceIdentity {
 /// REQ: FLT-006, API-010 (ADR-183) — how an address is recognized on the node that answered, and
 /// the MAC a device at that address could be named by. A device named by that MAC (`[[client]]
 /// match = ["aa:bb:cc:dd:ee:ff"]`) is recognized wherever the MAC is seen, and so are the rules
-/// that name it. `mac`, `macFrom` and `macShared` go only to a caller who may read the devices
-/// (`/api/v1/clients`: a person signed in with a session or an API token of any role, or an agent
-/// token with `config:read` that isn't restricted to a group; not a display session); anyone else
-/// gets the rest. The MAC may also be missing because the node's query-log privacy level hides
-/// clients (2 and above leave out `recognition` altogether).
+/// that name it. `mac`, `macFrom`, `macShared` and `macWithheld` go only to a caller who may read
+/// the devices (`/api/v1/clients`: a person signed in with a session or an API token of any role,
+/// or an agent token with `config:read` that isn't restricted to a group; not a display session);
+/// anyone else gets the rest. The MAC may also be missing because the node's query-log privacy
+/// level hides clients (2 and above leave out `recognition` altogether).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct DeviceRecognition {
@@ -1038,12 +1040,43 @@ pub struct DeviceRecognition {
     /// the naming dialog doesn't offer it as one device's.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub mac_shared: bool,
+    /// REQ: FLT-006, API-010, OBS-005 (ADR-210) — why no router's MAC is offered, when a router's
+    /// row for this address (this node's router's, or another full member's) reaches the node that
+    /// answered and `mac` is missing: `router_stale` (this node's router's list is more than 15
+    /// minutes old: its last answer), `router_uncertain` (this node's router isn't sure which device
+    /// is at the address: two MACs at it, its MAC at another address too, or only a last-known
+    /// address), `unusable_mac` (the row's MAC is empty, all zero, multicast or doesn't parse),
+    /// `member_withheld` (another full member's router isn't sure of the address, or the members
+    /// disagree about it), or `router_macs_off` (`[clients] router_macs = false`). Never given with
+    /// `mac`, and not for an offline client's row or an address no router lists. Like `mac`, only
+    /// for a caller who may read the devices. A value a reader doesn't know means no reason it can
+    /// show (read as text, so a later value doesn't fail the read).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<MacWithheld>, example = "router_stale")]
+    pub mac_withheld: Option<String>,
     /// True when the MAC is locally administered (a "private" Wi-Fi address the device made up):
-    /// it stays the same on a network unless the device is set to change it. Unlike `mac`, `macFrom`
-    /// and `macShared` it is shown, with `device` and `identifiedBy`, to every caller who may read
+    /// it stays the same on a network unless the device is set to change it. Unlike `mac`, `macFrom`,
+    /// `macShared` and `macWithheld` it is shown, with `device` and `identifiedBy`, to every caller who may read
     /// identities, including one who may not read MACs: one bit, which names no device and no MAC.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub mac_randomized: bool,
+}
+
+/// REQ: FLT-006, API-010, OBS-005 (ADR-210) — the values `DeviceRecognition::mac_withheld` takes,
+/// listed for the schema (the field is read as text, so a value added later doesn't fail a read).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum MacWithheld {
+    /// This node's router's list is more than 15 minutes old (its last answer).
+    RouterStale,
+    /// This node's router isn't sure which device is at the address.
+    RouterUncertain,
+    /// The router's MAC for the address is empty, all zero, multicast or doesn't parse.
+    UnusableMac,
+    /// Another full member's router isn't sure of the address, or the members disagree about it.
+    MemberWithheld,
+    /// `[clients] router_macs = false`.
+    RouterMacsOff,
 }
 
 /// REQ: OBS-025 — the evidence behind an identity.

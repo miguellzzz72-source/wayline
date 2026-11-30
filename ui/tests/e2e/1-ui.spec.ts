@@ -4783,8 +4783,9 @@ test('api_010 name this device offers its MAC address when the router knows it',
     await expect(page.getByTestId('mac-reason')).toHaveCount(0);
     // A made-up ("private") address is said to be one, and a MAC alone is said to leave some views out.
     await expect(page.getByTestId('mac-randomized')).toContainText('This is a private Wi-Fi address the device made up.');
-    await expect(page.getByTestId('mac-only-limits')).toContainText(
-      "With only a MAC address, this device isn't covered by its group's anomaly mutes, change previews and simulations, the Clients page's guess of what it is, or look-ups of its identity and rhythm by name.",
+    // REQ: FLT-006 (ADR-211) — the guess and the look-ups by name follow the MAC, so only these are left out.
+    await expect(page.getByTestId('mac-only-limits')).toHaveText(
+      "With only a MAC address, this device isn't covered by its group's anomaly mutes or by change previews and simulations.",
     );
     await page.getByLabel('Name', { exact: true }).fill('e2e-macdev');
     await expect(page.getByTestId('change-preview')).toContainText(`Queries from this device (${mac}, now at ${ip}) will show “e2e-macdev”`);
