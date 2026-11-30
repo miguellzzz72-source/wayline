@@ -2165,6 +2165,7 @@ impl MatchKey {
 }
 
 // REQ: FLT-005, FLT-006 — groups, clients, identification.
+#[allow(clippy::too_many_lines)] // one pass over the groups, then the devices, then the routes
 fn clients(cfg: &Config, r: &mut Report<'_>) {
     let lists: HashSet<&str> = cfg.list.iter().map(|l| l.name.as_str()).collect();
     let mut groups = HashSet::from(["default"]);
@@ -2255,6 +2256,7 @@ fn clients(cfg: &Config, r: &mut Report<'_>) {
                 r.err(format!("{p}.groups[{j}]"), format!("unknown group `{g}`"));
             }
         }
+        client_id_name(&p, c, r);
     }
     for (i, route) in cfg.route.iter().enumerate() {
         for g in &route.match_group {
@@ -2267,6 +2269,41 @@ fn clients(cfg: &Config, r: &mut Report<'_>) {
     }
     if cfg.clients.neighbor_refresh_secs < 5 {
         r.err("clients.neighbor_refresh_secs", "must be at least 5");
+    }
+}
+
+/// REQ: FLT-006, OBS-001 (ADR-218) — the analytics (`analytics:read`) show a device recognized by
+/// client ID by its name, while its IDs are shown only to who may read the configuration: a name
+/// that is one of its IDs (in any case, with or without `id:`) would show the ID there. A name that
+/// is an address, or starts with `id:`, can't name a device in a `client` parameter, so such a
+/// device keeps its addresses in the analytics. Warnings only: the device still works. The
+/// warning names the entry's place, never the ID.
+fn client_id_name(p: &str, c: &crate::ClientConfig, r: &mut Report<'_>) {
+    let ids: Vec<String> = c
+        .match_keys
+        .iter()
+        .filter_map(|k| match MatchKey::parse(k) {
+            Ok(MatchKey::ClientId(id)) => Some(id),
+            _ => None,
+        })
+        .collect();
+    if ids.is_empty() {
+        return;
+    }
+    let lower = c.name.to_ascii_lowercase();
+    let bare = lower.strip_prefix("id:").unwrap_or(&lower);
+    if ids.iter().any(|id| id == bare) {
+        r.warn(format!(
+            "{p}.name: the device is named like one of its client IDs, and the analytics show a \
+             device recognized by client ID by its name to everyone who may read them (the IDs \
+             only to who may read the configuration): give it another name"
+        ));
+    } else if lower.starts_with("id:") || c.name.trim().parse::<std::net::IpAddr>().is_ok() {
+        r.warn(format!(
+            "{p}.name: a name that is an address or starts with `id:` can't name a device \
+             recognized by client ID in the analytics, so its queries stay under the addresses \
+             they came from: give it another name"
+        ));
     }
 }
 

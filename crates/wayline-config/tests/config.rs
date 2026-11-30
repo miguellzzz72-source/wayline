@@ -2392,3 +2392,44 @@ fn clu_003_listener_keys_never_shared() {
         serde_json::to_string(&wayline_config::shared::shared_part(&without)).unwrap()
     );
 }
+
+/// REQ: FLT-006, OBS-001 (ADR-218) — a device recognized by client ID is shown by its name in the
+/// analytics, which need only `analytics:read`: a name equal to one of its IDs (in any case, with
+/// or without `id:`) would show the ID there, so `config check` warns. A name unlike its IDs, and a
+/// device without an ID, give no such warning. The IDs here are made up.
+#[test]
+fn flt_006_client_named_like_its_id_warns() {
+    let toml = |name: &str, keys: &str| {
+        format!("[[client]]\nname = \"{name}\"\nmatch = [{keys}]\ngroups = [\"default\"]\n")
+    };
+    let id_warnings = |l: &wayline_config::Loaded| -> Vec<String> {
+        l.warnings
+            .iter()
+            .filter(|w| w.contains("client[0].name"))
+            .cloned()
+            .collect()
+    };
+    for (name, keys) in [
+        ("fake-phone-id", "\"id:fake-phone-id\""),
+        ("Fake-Phone-ID", "\"id:fake-phone-id\""),
+        ("id:fake-phone-id", "\"10.0.0.7\", \"id:fake-phone-id\""),
+    ] {
+        let loaded = load_str(&toml(name, keys)).unwrap();
+        let w = id_warnings(&loaded);
+        assert_eq!(w.len(), 1, "{name}: {:?}", loaded.warnings);
+        assert!(w[0].contains("client ID"), "{w:?}");
+        // The warning names the device's place, never the ID itself.
+        assert!(!w[0].contains("fake-phone-id"), "{w:?}");
+    }
+    for (name, keys) in [
+        ("phone", "\"id:fake-phone-id\""),
+        ("fake-phone-id", "\"10.0.0.7\""),
+    ] {
+        let loaded = load_str(&toml(name, keys)).unwrap();
+        assert!(
+            id_warnings(&loaded).is_empty(),
+            "{name}: {:?}",
+            loaded.warnings
+        );
+    }
+}
