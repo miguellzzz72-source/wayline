@@ -144,8 +144,19 @@ async fn answer(p: &Arc<Pipeline>, req: &[u8]) -> (Vec<u8>, bool) {
 /// it answers a name's first A question after [`FIRST_ANSWER`], and holds every other answer until
 /// `release` has permits; without, it answers each question once `release` has a permit.
 async fn upstream(release: Arc<Semaphore>, slow_first: bool) -> SocketAddr {
+    upstream_counting(release, slow_first).await.0
+}
+
+/// [`upstream`], with how many questions with CD set it got (the validator's: a client's here
+/// don't set it).
+async fn upstream_counting(
+    release: Arc<Semaphore>,
+    slow_first: bool,
+) -> (SocketAddr, Arc<AtomicUsize>) {
     let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
     let addr = sock.local_addr().unwrap();
+    let checked = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&checked);
     tokio::spawn(async move {
         let mut seen = std::collections::HashSet::new();
         let mut buf = [0u8; 512];
@@ -153,6 +164,9 @@ async fn upstream(release: Arc<Semaphore>, slow_first: bool) -> SocketAddr {
             let Ok(question) = parse_query(&buf[..len]) else {
                 continue;
             };
+            if question.header.flags.cd() {
+                count.fetch_add(1, Ordering::Relaxed);
+            }
             let name = question.qname.display().to_string().to_ascii_lowercase();
             let first = question.qtype == rtype::A && seen.insert(name);
             let mut out = [0u8; 512];
@@ -177,7 +191,7 @@ async fn upstream(release: Arc<Semaphore>, slow_first: bool) -> SocketAddr {
             });
         }
     });
-    addr
+    (addr, checked)
 }
 
 /// REQ: OBS-001, DNS-011 (ADR-202) — a client's validated miss carries the time its DNSSEC
@@ -293,6 +307,53 @@ async fn dns_011_offline_cold_validation_is_cached_after_the_client_gives_up() {
     assert!(
         resp.windows(4).any(|w| w == [192, 0, 2, 7]),
         "the address the late validation cached"
+    );
+}
+
+/// The DNSSEC validator's questions `p` counted so far, of every kind (ADR-216).
+fn validator_questions(p: &Pipeline) -> u64 {
+    wayline_upstream::dnssec::QuestionKind::ALL
+        .iter()
+        .map(|k| p.dnssec_stats.questions_of(*k))
+        .sum()
+}
+
+/// REQ: OBS-001, DNS-011 (ADR-216) — the validator's questions are counted also after the client's
+/// wait has ended: a cold validated miss whose lookups after its question's answer are held until
+/// the client has its SERVFAIL (as in `dns_011_offline_cold_validation_is_cached_after_the_client_gives_up`).
+/// When its late answer is cached, the counts have grown since the wait ended, and they are every
+/// question with CD set that the upstream got (the validator's).
+#[tokio::test]
+async fn obs_001_offline_questions_are_counted_after_the_client_gives_up() {
+    let release = Arc::new(Semaphore::new(0));
+    let (up, checked) = upstream_counting(Arc::clone(&release), true).await;
+    let p = validating_pipeline(up, SLOW_BUDGET);
+    let (resp, at_once) = answer(&p, &query("counted.example", 1, false)).await;
+    assert!(!at_once, "a miss");
+    assert_eq!(
+        summarize(&resp).unwrap().rcode,
+        rcode::SERVFAIL,
+        "the client's wait ended first"
+    );
+    let at_the_wait = validator_questions(&p);
+    release.add_permits(1_000);
+    let start = Instant::now();
+    while start.elapsed() < PATIENCE && !cached(&p, "counted.example") {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(
+        cached(&p, "counted.example"),
+        "the late validation's answer is cached"
+    );
+    let after = validator_questions(&p);
+    assert!(
+        after > at_the_wait,
+        "questions made after the wait are counted: {at_the_wait} then {after}"
+    );
+    assert_eq!(
+        after,
+        u64::try_from(checked.load(Ordering::Relaxed)).unwrap(),
+        "every validator question counted once"
     );
 }
 

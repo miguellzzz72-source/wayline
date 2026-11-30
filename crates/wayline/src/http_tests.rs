@@ -446,6 +446,46 @@ fn obs_001_metrics_show_both_stage_series() {
     }
 }
 
+/// REQ: OBS-001, OBS-005 (ADR-216) — `/metrics` shows the DNSSEC validator's questions by type, and
+/// the time they waited: one series per type in each family, all six types, the counts as counted.
+#[test]
+fn obs_001_metrics_show_dnssec_question_families() {
+    use std::sync::atomic::Ordering::Relaxed;
+    use wayline_upstream::dnssec::QuestionKind;
+    let src = sources();
+    let s = &src.pipeline.dnssec_stats;
+    s.questions[QuestionKind::Ns.index()].fetch_add(3, Relaxed);
+    s.question_us[QuestionKind::Ns.index()].fetch_add(1_500_000, Relaxed);
+    s.questions[QuestionKind::Question.index()].fetch_add(1, Relaxed);
+    let text = render(&src);
+    for family in [
+        "wayline_dnssec_questions_total",
+        "wayline_dnssec_question_seconds_total",
+    ] {
+        assert!(
+            text.contains(&format!("# TYPE {family} counter")),
+            "{family}: {text}"
+        );
+        let series = text
+            .lines()
+            .filter(|l| l.starts_with(&format!("{family}{{")))
+            .count();
+        assert_eq!(series, 6, "{family}: one series per type");
+        for k in QuestionKind::ALL {
+            let label = format!("{family}{{type=\"{}\"}} ", k.label());
+            assert!(text.contains(&label), "{label}: {text}");
+        }
+    }
+    for line in [
+        "wayline_dnssec_questions_total{type=\"ns\"} 3",
+        "wayline_dnssec_questions_total{type=\"question\"} 1",
+        "wayline_dnssec_questions_total{type=\"ds\"} 0",
+        "wayline_dnssec_question_seconds_total{type=\"ns\"} 1.5",
+    ] {
+        assert!(text.lines().any(|l| l == line), "{line}: {text}");
+    }
+}
+
 /// REQ: OBS-002, OBS-005 — rings of threads that share a name (Tokio's workers) are one
 /// series each, summed: a label set never repeats within a scrape (Prometheus would keep
 /// only the first sample).

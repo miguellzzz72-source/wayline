@@ -23,7 +23,7 @@ use hickory_net::proto::op::{Message, OpCode, ResponseCode};
 use hickory_net::proto::rr::rdata::{A, CNAME, NS, NULL, SOA};
 use hickory_net::proto::rr::{DNSClass, Name, RData, Record, RecordSet, RecordType};
 use wayline_proto::{NameBuf, rtype};
-use wayline_upstream::dnssec::{Stats, Validator, Verdict};
+use wayline_upstream::dnssec::{QuestionKind, Stats, Validator, Verdict};
 use wayline_upstream::{
     Endpoint, Group, Question, Strategy, TlsOptions, Upstream, UpstreamOptions,
 };
@@ -4110,6 +4110,118 @@ async fn dns_011_offline_question_budget_cname_chains() {
 #[tokio::test]
 async fn dns_011_offline_question_budget_bogus_answers() {
     check_question_budget(&BOGUS_SHAPES).await;
+}
+
+/// The validator questions `stats` counted so far, by [`QuestionKind::index`].
+fn question_counts(stats: &Stats) -> [u64; 6] {
+    QuestionKind::ALL.map(|k| stats.questions_of(k))
+}
+
+/// REQ: OBS-001, DNS-011 (ADR-216) — every validator question is counted by what it is for: for
+/// every shape of the question budget, the questions counted by kind during its own question add
+/// up to the upstream questions it asks. `insecure-tld-warm`'s split is pinned: its question; the
+/// NS questions at the name and at each ancestor down from it until `v.t.`, which has NS; `v.t.`'s
+/// DS; and `t.`'s key, once for each of the two signed record sets of that denial.
+#[tokio::test]
+async fn obs_001_offline_validation_counts_its_questions_by_type() {
+    let budget = Duration::from_secs(5);
+    let z = Arc::new(zone());
+    let (mut wrong, mut split) = (Vec::new(), None);
+    for s in shapes() {
+        let (v, g, asked, stats, _dir) = setup_members(Arc::clone(&z), members_of(s)).await;
+        warm_up(&v, &g, s, budget).await;
+        let (before, counted) = (asked.load(Ordering::Relaxed), question_counts(&stats));
+        let _ = v
+            .resolve(&g, question(s.name, s.qtype), budget, true, false)
+            .await;
+        let questions = asked.load(Ordering::Relaxed) - before;
+        let now = question_counts(&stats);
+        let by_kind: Vec<u64> = now.iter().zip(counted).map(|(n, c)| n - c).collect();
+        let sum: u64 = by_kind.iter().sum();
+        eprintln!("{:<24} {questions:>3} asked  by kind {by_kind:?}", s.label);
+        if usize::try_from(sum).unwrap() != questions {
+            wrong.push((s.label, questions, by_kind.clone()));
+        }
+        if s.label == "insecure-tld-warm" {
+            split = Some(by_kind);
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "shapes whose counts by kind don't add up to the questions asked (label, asked, by kind \
+         question/ns/ds/dnskey/soa/other): {wrong:?}"
+    );
+    assert_eq!(
+        split,
+        Some(vec![1, 3, 1, 2, 0, 0]),
+        "insecure-tld-warm by kind: question, ns, ds, dnskey, soa, other"
+    );
+}
+
+/// REQ: OBS-001 (ADR-216) — a question that gets no answer in time is still counted as the
+/// validation's own question, and the unsigned-zone proof that runs then as its SOA and DS lookups
+/// (with the keys their proof needs), although no answer had come when they were made (ADR-202's
+/// slot is empty then too). `old.u.t. A`'s answer is held back past the lookup's share of the
+/// validation's deadline (one and a half query budgets of two). The group's validating handle was
+/// made by a first validation with a longer budget (a handle keeps the budget it was made with), so
+/// the group still waits for that answer when the lookup gives up, and the proof of `u.t.` runs in
+/// what is left of the deadline.
+#[tokio::test]
+async fn obs_001_offline_a_question_without_an_answer_is_told_from_its_proofs() {
+    let z = Arc::new(zone());
+    let server = serve(Arc::clone(&z), Arc::new(AtomicUsize::new(0))).await;
+    let held: Lag = Arc::new(|m: &Message| {
+        let a = m
+            .queries
+            .first()
+            .is_some_and(|q| q.query_type() == RecordType::A);
+        if a && asks_for(m, "old.u.t.") {
+            3_000
+        } else {
+            0
+        }
+    });
+    let relay = member_lagged(server, as_served(), held).await;
+    let (v, stats, _dir) = validator_of(&z);
+    let g = group_at(&[relay.addr], Strategy::Failover);
+    // Made with a 5 s budget: the handle's lookups wait up to 5 s.
+    warm_tld(&v, &g).await;
+    let (counted, before) = (question_counts(&stats), asked(&relay));
+    let r = v
+        .resolve(
+            &g,
+            question("old.u.t", rtype::A),
+            Duration::from_secs(1),
+            true,
+            false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        (r.verdict, r.bytes.is_empty()),
+        (Verdict::Insecure, true),
+        "the lookup gave up, and the proof found u.t. unsigned (fetched without validation)"
+    );
+    let by_kind: Vec<u64> = question_counts(&stats)
+        .iter()
+        .zip(counted)
+        .map(|(n, c)| n - c)
+        .collect();
+    let sum: u64 = by_kind.iter().sum();
+    assert_eq!(
+        usize::try_from(sum).unwrap(),
+        asked(&relay) - before,
+        "every question counted once: {by_kind:?}"
+    );
+    let [question, ns, ds, dnskey, soa, other] = by_kind[..] else {
+        panic!("six kinds: {by_kind:?}");
+    };
+    assert_eq!(
+        (question, ns, ds, soa, other),
+        (1, 0, 1, 1, 0),
+        "the question it never got, then the proof's SOA and DS: {by_kind:?}"
+    );
+    assert!(dnskey > 0, "the keys of t. for the DS denial: {by_kind:?}");
 }
 
 /// NFR-001 — a UDP relay in front of `to`: counts the questions in `asked`, and holds back each
