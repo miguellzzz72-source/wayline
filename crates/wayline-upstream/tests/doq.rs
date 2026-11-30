@@ -1,5 +1,6 @@
 //! UPS-002 (T7.7) — DoQ upstreams (RFC 9250) against a local QUIC server with a throwaway
-//! certificate: answers, verification, reconnecting after the server goes away.
+//! certificate: answers, verification, reconnecting after the server goes away, and (ADR-213)
+//! a query that finds its reused connection gone is sent once more on a new one.
 
 #![allow(clippy::unwrap_used, clippy::cast_possible_truncation)]
 
@@ -11,7 +12,8 @@ use std::time::Duration;
 use quinn::crypto::rustls::QuicServerConfig;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use wayline_proto::{NameBuf, ResponseBuilder, parse_query, rcode, rtype, summarize};
-use wayline_upstream::{Endpoint, Question, TlsOptions, Upstream, UpstreamOptions};
+use wayline_upstream::{Endpoint, ExchangeError, Question, TlsOptions, Upstream, UpstreamOptions};
+use tokio::sync::Notify;
 
 struct Cert {
     der: CertificateDer<'static>,
@@ -37,9 +39,44 @@ fn answer(req: &[u8]) -> Option<Vec<u8>> {
 
 type Conns = Arc<std::sync::Mutex<Vec<quinn::Connection>>>;
 
-/// A DoQ server that answers every query; counts the IDs it saw that weren't 0, and keeps its
-/// connections (so a test can close them).
-fn doq_server(c: &Cert, bad_ids: Arc<AtomicU32>) -> (Conns, SocketAddr) {
+/// What the test server does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Behave {
+    /// Answers every query.
+    Answer,
+    /// Closes the connection when it accepts the n-th stream of that connection (1-based);
+    /// answers the streams before it.
+    CloseOnStream(u32),
+    /// Reads the n-th stream's query and resets the stream with `DOQ_UNSPECIFIED_ERROR` (5),
+    /// RFC 9250 §4.3; answers the others.
+    ResetStream(u32),
+    /// Refuses every connection attempt.
+    Refuse,
+}
+
+/// What the test server saw.
+#[derive(Debug, Default)]
+struct Seen {
+    /// Connection attempts (`Incoming`), counted as the endpoint hands them out.
+    incoming: AtomicU32,
+    /// Handshakes completed.
+    conns: AtomicU32,
+    /// Streams accepted.
+    streams: AtomicU32,
+    /// Queries whose ID wasn't 0.
+    bad_ids: AtomicU32,
+}
+
+struct Server {
+    addr: SocketAddr,
+    seen: Arc<Seen>,
+    /// The connections it accepted, so a test can close them.
+    conns: Conns,
+}
+
+/// A DoQ server; with `hold`, the first connection attempt waits for that notification before
+/// its handshake goes on.
+fn doq_server(c: &Cert, behave: Behave, hold: Option<Arc<Notify>>) -> Server {
     let mut tls = rustls::ServerConfig::builder_with_provider(Arc::new(
         rustls::crypto::ring::default_provider(),
     ))
@@ -53,33 +90,57 @@ fn doq_server(c: &Cert, bad_ids: Arc<AtomicU32>) -> (Conns, SocketAddr) {
     let ep = quinn::Endpoint::server(cfg, "127.0.0.1:0".parse().unwrap()).unwrap();
     let addr = ep.local_addr().unwrap();
     let conns: Conns = Arc::default();
-    let kept = Arc::clone(&conns);
+    let seen = Arc::new(Seen::default());
+    let (kept, counts) = (Arc::clone(&conns), Arc::clone(&seen));
     tokio::spawn(async move {
+        let mut hold = hold;
         while let Some(incoming) = ep.accept().await {
-            let bad_ids = Arc::clone(&bad_ids);
-            let kept = Arc::clone(&kept);
+            counts.incoming.fetch_add(1, Ordering::SeqCst);
+            if behave == Behave::Refuse {
+                incoming.refuse();
+                continue;
+            }
+            let gate = hold.take();
+            let (kept, counts) = (Arc::clone(&kept), Arc::clone(&counts));
             tokio::spawn(async move {
+                if let Some(gate) = gate {
+                    gate.notified().await;
+                }
                 let Ok(conn) = incoming.await else { return };
+                counts.conns.fetch_add(1, Ordering::SeqCst);
                 kept.lock().unwrap().push(conn.clone());
+                let mut nth = 0;
                 while let Ok((mut send, mut recv)) = conn.accept_bi().await {
-                    let bad_ids = Arc::clone(&bad_ids);
+                    nth += 1;
+                    counts.streams.fetch_add(1, Ordering::SeqCst);
+                    if behave == Behave::CloseOnStream(nth) {
+                        conn.close(quinn::VarInt::from_u32(0), b"going away");
+                        return;
+                    }
+                    let counts = Arc::clone(&counts);
                     tokio::spawn(async move {
-                        let data = recv.read_to_end(70_000).await.unwrap();
+                        let Ok(data) = recv.read_to_end(70_000).await else {
+                            return;
+                        };
+                        if behave == Behave::ResetStream(nth) {
+                            let _ = send.reset(quinn::VarInt::from_u32(5));
+                            return;
+                        }
                         let msg = &data[2..];
                         if msg[..2] != [0, 0] {
-                            bad_ids.fetch_add(1, Ordering::Relaxed);
+                            counts.bad_ids.fetch_add(1, Ordering::Relaxed);
                         }
                         let a = answer(msg).unwrap();
                         let mut f = (a.len() as u16).to_be_bytes().to_vec();
                         f.extend_from_slice(&a);
-                        send.write_all(&f).await.unwrap();
-                        send.finish().unwrap();
+                        let _ = send.write_all(&f).await;
+                        let _ = send.finish();
                     });
                 }
             });
         }
     });
-    (conns, addr)
+    Server { addr, seen, conns }
 }
 
 fn question() -> Question {
@@ -101,37 +162,45 @@ fn opts(name: &str) -> UpstreamOptions {
     }
 }
 
+fn trusted(c: &Cert) -> TlsOptions {
+    TlsOptions {
+        extra_roots: vec![c.der.clone()],
+    }
+}
+
+/// A `quic://` upstream to `addr` that trusts `c`.
+fn upstream(c: &Cert, addr: SocketAddr) -> Upstream {
+    let ep = Endpoint::parse(&format!("quic://{addr}")).unwrap();
+    Upstream::build(1, "doq", ep, &opts("dns.test"), &trusted(c)).unwrap()
+}
+
+async fn ask(up: &Upstream) -> Result<Vec<u8>, ExchangeError> {
+    up.exchange(&question(), Duration::from_secs(2)).await
+}
+
 /// REQ: UPS-002 — `quic://` upstreams answer over one connection (ID 0 on every query),
 /// verify the certificate, and reconnect when the server goes away.
 #[tokio::test]
 async fn ups_002_doq_upstream() {
     let c = cert();
-    let bad_ids = Arc::new(AtomicU32::new(0));
-    let (conns, addr) = doq_server(&c, Arc::clone(&bad_ids));
-    let ep = Endpoint::parse(&format!("quic://{addr}")).unwrap();
+    let srv = doq_server(&c, Behave::Answer, None);
+    let ep = Endpoint::parse(&format!("quic://{}", srv.addr)).unwrap();
     assert_eq!(ep.protocol, wayline_upstream::Protocol::Quic);
     assert_eq!(Endpoint::parse("quic://9.9.9.9").unwrap().port, 853);
-    let trusted = TlsOptions {
-        extra_roots: vec![c.der.clone()],
-    };
-    let up = Upstream::build(1, "doq", ep.clone(), &opts("dns.test"), &trusted).unwrap();
+    let up = upstream(&c, srv.addr);
     for _ in 0..5 {
-        let resp = up
-            .exchange(&question(), Duration::from_secs(2))
-            .await
-            .unwrap();
+        let resp = ask(&up).await.unwrap();
         assert_eq!(summarize(&resp).unwrap().answers, 1);
     }
-    assert_eq!(bad_ids.load(Ordering::Relaxed), 0, "DoQ queries carry ID 0");
+    assert_eq!(
+        srv.seen.bad_ids.load(Ordering::Relaxed),
+        0,
+        "DoQ queries carry ID 0"
+    );
 
     // The wrong name, or an unknown issuer: refused.
-    let wrong = Upstream::build(2, "doq", ep.clone(), &opts("other.test"), &trusted).unwrap();
-    assert!(
-        wrong
-            .exchange(&question(), Duration::from_secs(2))
-            .await
-            .is_err()
-    );
+    let wrong = Upstream::build(2, "doq", ep.clone(), &opts("other.test"), &trusted(&c)).unwrap();
+    assert!(ask(&wrong).await.is_err());
     let untrusted = Upstream::build(
         3,
         "doq",
@@ -140,33 +209,91 @@ async fn ups_002_doq_upstream() {
         &TlsOptions::default(),
     )
     .unwrap();
-    assert!(
-        untrusted
-            .exchange(&question(), Duration::from_secs(2))
-            .await
-            .is_err()
-    );
+    assert!(ask(&untrusted).await.is_err());
 
-    // The server closes the connection (say, a restart): the next queries reconnect.
-    let before = conns.lock().unwrap().len();
-    for conn in conns.lock().unwrap().iter() {
+    // The server closes the connection (say, a restart), and the next query goes out before
+    // the client has heard of it: that query is sent again on a new connection (ADR-213), so
+    // every query succeeds.
+    let before = srv.conns.lock().unwrap().len();
+    for conn in srv.conns.lock().unwrap().iter() {
         conn.close(quinn::VarInt::from_u32(0), b"restart");
     }
-    tokio::time::sleep(Duration::from_millis(100)).await;
     let mut ok = 0;
     for _ in 0..3 {
-        ok += usize::from(
-            up.exchange(&question(), Duration::from_secs(2))
-                .await
-                .is_ok(),
-        );
+        ok += usize::from(ask(&up).await.is_ok());
     }
-    assert!(
-        ok >= 2,
-        "reconnected after the server closed the connection ({ok}/3)"
+    assert_eq!(
+        ok, 3,
+        "every query after the server closed the connection is answered ({ok}/3)"
     );
     assert!(
-        conns.lock().unwrap().len() > before,
+        srv.conns.lock().unwrap().len() > before,
         "a new connection was made"
     );
+}
+
+/// REQ: UPS-002 (ADR-213) — a reused connection the server closes when the query arrives: the
+/// query is sent again, once, on a new connection, within the same attempt.
+#[tokio::test]
+async fn ups_002_doq_a_connection_the_server_closes_on_a_query_is_retried_on_a_new_one() {
+    let c = cert();
+    let srv = doq_server(&c, Behave::CloseOnStream(2), None);
+    let up = upstream(&c, srv.addr);
+    assert!(
+        ask(&up).await.is_ok(),
+        "the first query opens the connection"
+    );
+    let resp = ask(&up)
+        .await
+        .expect("the second query is answered on a new connection");
+    assert_eq!(summarize(&resp).unwrap().answers, 1);
+    assert_eq!(srv.seen.conns.load(Ordering::SeqCst), 2, "two connections");
+    assert_eq!(up.connections().snapshot().retried, 1);
+}
+
+/// REQ: UPS-002 (ADR-213) — a new connection is never retried: a server that refuses the
+/// handshake, or closes a connection on its first query, sees one attempt per query.
+#[tokio::test]
+async fn ups_002_doq_a_refused_new_connection_is_not_retried() {
+    let c = cert();
+    let srv = doq_server(&c, Behave::Refuse, None);
+    let up = upstream(&c, srv.addr);
+    for _ in 0..3 {
+        assert!(ask(&up).await.is_err());
+    }
+    assert_eq!(
+        srv.seen.incoming.load(Ordering::SeqCst),
+        3,
+        "one handshake per query"
+    );
+
+    let srv = doq_server(&c, Behave::CloseOnStream(1), None);
+    let up = upstream(&c, srv.addr);
+    for _ in 0..3 {
+        assert!(ask(&up).await.is_err());
+    }
+    assert_eq!(srv.seen.incoming.load(Ordering::SeqCst), 3);
+    assert_eq!(
+        srv.seen.streams.load(Ordering::SeqCst),
+        3,
+        "each query sent once"
+    );
+    assert_eq!(up.connections().snapshot().retried, 0);
+}
+
+/// REQ: UPS-002 (ADR-213) — a stream the server resets (error 5, `DOQ_UNSPECIFIED_ERROR`) is
+/// its answer to that query: a failure, not retried, and the connection is kept.
+#[tokio::test]
+async fn ups_002_doq_a_stream_reset_by_the_peer_is_not_retried() {
+    let c = cert();
+    let srv = doq_server(&c, Behave::ResetStream(2), None);
+    let up = upstream(&c, srv.addr);
+    assert!(ask(&up).await.is_ok());
+    let err = ask(&up).await.unwrap_err();
+    assert!(err.to_string().contains("reset"), "{err}");
+    assert_eq!(srv.seen.streams.load(Ordering::SeqCst), 2, "sent once");
+    assert_eq!(srv.seen.conns.load(Ordering::SeqCst), 1);
+    assert_eq!(up.connections().snapshot().retried, 0);
+    assert!(ask(&up).await.is_ok(), "the connection still answers");
+    assert_eq!(srv.seen.conns.load(Ordering::SeqCst), 1);
 }
