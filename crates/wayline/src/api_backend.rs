@@ -726,6 +726,119 @@ impl ApiBackend {
         Ok(self.src.identify.get(&addr))
     }
 
+    /// A page of this node's query logs: `logs` says which (REQ: CLU-007, ADR-055; OBS-028,
+    /// ADR-219).
+    fn search_logs(
+        &self,
+        q: &QueryParams,
+        from_us: u64,
+        to_us: u64,
+        limit: usize,
+        logs: Logs<'_>,
+    ) -> Result<QueryPage, Problem> {
+        let data_dir = self.src.config.load().node.data_dir.to_string();
+        // REQ: CLU-007 — query logs other nodes shipped here are searched too (ADR-055): all of
+        // them, none (this node's own rows), or one node's (that node's rows kept here).
+        let shipped = match logs {
+            Logs::All => crate::ship::shipped_dirs(&data_dir),
+            Logs::Own => Vec::new(),
+            Logs::ShippedFrom(node) => crate::ship::shipped_dirs(&data_dir)
+                .into_iter()
+                .filter(|(id, _)| id == node)
+                .collect(),
+        };
+        if matches!(logs, Logs::ShippedFrom(_)) && shipped.is_empty() {
+            // It shipped nothing here: nothing to read, and nothing missing.
+            return Ok(QueryPage::default());
+        }
+        if self.src.qlog.is_none() {
+            return Err(
+                Problem::unavailable("the query log is off on this node").hint(
+                    "Enable it with [telemetry.qlog] enabled = true (and privacy_level below 3).",
+                ),
+            );
+        }
+        // REQ: FLT-017 — `client` may name a Kubernetes workload (its text form or analytics
+        // key): the search covers the addresses it held in the window.
+        let workload = q
+            .client
+            .as_deref()
+            .and_then(|c| crate::kubernetes::workload_ref(c, &self.src.pipeline.workloads.load()));
+        let mut filter = match &workload {
+            Some(_) => {
+                let mut plain = q.clone();
+                plain.client = None;
+                qlog_filter(&plain, from_us, to_us)?
+            }
+            None => qlog_filter(q, from_us, to_us)?,
+        };
+        let mut client_truncated = false;
+        if let Some(text) = &workload {
+            let until_s = if to_us == 0 {
+                u64::MAX
+            } else {
+                to_us / 1_000_000 + 1
+            };
+            let mut ips =
+                self.src
+                    .pipeline
+                    .workloads
+                    .load()
+                    .addresses_of(text, from_us / 1_000_000, until_s);
+            client_truncated = ips.len() > MAX_WORKLOAD_ADDRESSES;
+            ips.truncate(MAX_WORKLOAD_ADDRESSES);
+            filter.client_any = ips.into_iter().map(mapped).collect();
+            if filter.client_any.is_empty() {
+                // Nothing held by it in the window: match no row (no address is a key).
+                filter.client_ip = Some(wayline_telemetry::workload::key(text));
+            }
+        }
+        if let Some(g) = &q.group {
+            filter.group = Some(self.group_index(g)?);
+        }
+        let plain_cursor = || match &q.cursor {
+            None => Ok(None),
+            Some(c) => qlog::Cursor::decode(c).map(Some).ok_or_else(bad_cursor),
+        };
+        let dir = Path::new(&data_dir).join("qlog");
+        let mut page = match logs {
+            // REQ: OBS-028 (ADR-219) — one node's log kept here, each row labelled with that node.
+            Logs::ShippedFrom(_) => {
+                let mut one = shipped;
+                let Some((id, d)) = one.pop() else {
+                    return Ok(QueryPage::default());
+                };
+                self.search_dir(
+                    &d,
+                    &filter,
+                    limit,
+                    plain_cursor()?,
+                    Some(&self.site_of(&id)),
+                )?
+            }
+            _ if shipped.is_empty() => {
+                self.search_dir(&dir, &filter, limit, plain_cursor()?, None)?
+            }
+            _ => self.search_with_shipped(&filter, limit, q.cursor.as_deref(), dir, shipped)?,
+        };
+        page.client_truncated = client_truncated;
+        // REQ: FLT-017 — an address another workload held at the row's time isn't this one's.
+        if let Some(text) = &workload
+            && let Some(spans) = workload_spans(&self.src, text)
+        {
+            page.items.retain(|r| {
+                let Ok(ip) = r.client.parse::<IpAddr>() else {
+                    return false;
+                };
+                let (ip, ts) = (mapped(ip), r.ts_unix_micros / 1_000_000);
+                spans
+                    .iter()
+                    .any(|(a, f, t)| *a == ip && *f <= ts && ts < *t)
+            });
+        }
+        Ok(page)
+    }
+
     /// One query-log directory, as an API page. `node` labels its rows (shipped logs).
     fn search_dir(
         &self,
@@ -858,6 +971,17 @@ impl ApiBackend {
             }
         })
     }
+}
+
+/// Which of this node's query logs a search reads (REQ: CLU-007, ADR-055; OBS-028, ADR-219).
+#[derive(Debug, Clone, Copy)]
+enum Logs<'a> {
+    /// Its own, and every log another node shipped here: a read of the cluster or of a site.
+    All,
+    /// Its own only (`scope=node:local`).
+    Own,
+    /// Only the log node `.0` (its ID) shipped here.
+    ShippedFrom(&'a str),
 }
 
 fn bad_cursor() -> Problem {
@@ -1605,80 +1729,26 @@ impl Backend for ApiBackend {
         to_us: u64,
         limit: usize,
     ) -> Result<QueryPage, Problem> {
-        if self.src.qlog.is_none() {
-            return Err(
-                Problem::unavailable("the query log is off on this node").hint(
-                    "Enable it with [telemetry.qlog] enabled = true (and privacy_level below 3).",
-                ),
-            );
-        }
-        // REQ: FLT-017 — `client` may name a Kubernetes workload (its text form or analytics
-        // key): the search covers the addresses it held in the window.
-        let workload = q
-            .client
-            .as_deref()
-            .and_then(|c| crate::kubernetes::workload_ref(c, &self.src.pipeline.workloads.load()));
-        let mut filter = match &workload {
-            Some(_) => {
-                let mut plain = q.clone();
-                plain.client = None;
-                qlog_filter(&plain, from_us, to_us)?
-            }
-            None => qlog_filter(q, from_us, to_us)?,
-        };
-        let mut client_truncated = false;
-        if let Some(text) = &workload {
-            let until_s = if to_us == 0 {
-                u64::MAX
-            } else {
-                to_us / 1_000_000 + 1
-            };
-            let mut ips =
-                self.src
-                    .pipeline
-                    .workloads
-                    .load()
-                    .addresses_of(text, from_us / 1_000_000, until_s);
-            client_truncated = ips.len() > MAX_WORKLOAD_ADDRESSES;
-            ips.truncate(MAX_WORKLOAD_ADDRESSES);
-            filter.client_any = ips.into_iter().map(mapped).collect();
-            if filter.client_any.is_empty() {
-                // Nothing held by it in the window: match no row (no address is a key).
-                filter.client_ip = Some(wayline_telemetry::workload::key(text));
-            }
-        }
-        if let Some(g) = &q.group {
-            filter.group = Some(self.group_index(g)?);
-        }
-        let data_dir = self.src.config.load().node.data_dir.to_string();
-        let dir = Path::new(&data_dir).join("qlog");
-        // REQ: CLU-007 — query logs other nodes shipped here are searched too (ADR-055).
-        let shipped = crate::ship::shipped_dirs(&data_dir);
-        let mut page = if shipped.is_empty() {
-            let cursor = match &q.cursor {
-                None => None,
-                Some(c) => Some(qlog::Cursor::decode(c).ok_or_else(bad_cursor)?),
-            };
-            self.search_dir(&dir, &filter, limit, cursor, None)?
+        // REQ: OBS-028, CLU-007 (ADR-219) — `node:local` is this node's own rows, not what other
+        // nodes shipped here (the node asking for a node's rows reads those where they are kept).
+        let logs = if q.scope.as_deref() == Some("node:local") {
+            Logs::Own
         } else {
-            self.search_with_shipped(&filter, limit, q.cursor.as_deref(), dir, shipped)?
+            Logs::All
         };
-        page.client_truncated = client_truncated;
-        // REQ: FLT-017 — an address another workload held at the row's time isn't this one's.
-        if let Some(text) = &workload
-            && let Some(spans) = workload_spans(&self.src, text)
-        {
-            page.items.retain(|r| {
-                let Ok(ip) = r.client.parse::<IpAddr>() else {
-                    return false;
-                };
-                let (ip, ts) = (mapped(ip), r.ts_unix_micros / 1_000_000);
-                spans
-                    .iter()
-                    .any(|(a, f, t)| *a == ip && *f <= ts && ts < *t)
-            });
-        }
-        Ok(page)
+        self.search_logs(q, from_us, to_us, limit, logs)
+    }
+
+    // REQ: OBS-028, CLU-007 (ADR-219) — only what `node` shipped here.
+    fn shipped_queries(
+        &self,
+        node: &str,
+        q: &QueryParams,
+        from_us: u64,
+        to_us: u64,
+        limit: usize,
+    ) -> Result<QueryPage, Problem> {
+        self.search_logs(q, from_us, to_us, limit, Logs::ShippedFrom(node))
     }
 
     #[allow(clippy::too_many_lines)] // the explanation's fields, one by one

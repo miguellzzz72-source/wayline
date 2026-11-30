@@ -531,7 +531,9 @@ pub struct QueryParams {
     /// Continue after a previous page (`nextCursor` from it).
     pub cursor: Option<String>,
     /// `cluster` (default, every node), `site:<name>`, `node:<name or ID>`, or `node:local`
-    /// (this node). Federated reads list nodes that didn't answer in `missingNodes`.
+    /// (this node). Federated reads list nodes that didn't answer in `missingNodes`. A node's
+    /// scope is that node's rows wherever they are kept: what a node in ship mode delivered to
+    /// another node is included, and what other nodes delivered to it is not (ADR-219).
     pub scope: Option<String>,
     /// REQ: OBS-017 (ADR-110) — the query a trace ID names (32 hex digits, from an exemplar
     /// on `/metrics` or an exported trace). Replaces `from` and `to`.
@@ -593,7 +595,7 @@ pub struct QueryRow {
 }
 
 /// A page of query-log rows, newest first.
-#[derive(Debug, Clone, Serialize, ToSchema, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, ToSchema, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct QueryPage {
     pub items: Vec<QueryRow>,

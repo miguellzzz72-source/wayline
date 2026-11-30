@@ -13132,7 +13132,9 @@ export interface operations {
                 cursor?: string;
                 /**
                  * @description `cluster` (default, every node), `site:<name>`, `node:<name or ID>`, or `node:local`
-                 *     (this node). Federated reads list nodes that didn't answer in `missingNodes`.
+                 *     (this node). Federated reads list nodes that didn't answer in `missingNodes`. A node's
+                 *     scope is that node's rows wherever they are kept: what a node in ship mode delivered to
+                 *     another node is included, and what other nodes delivered to it is not (ADR-219).
                  */
                 scope?: string;
                 /**
