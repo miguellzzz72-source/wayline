@@ -382,11 +382,50 @@ async fn t8_2_fritzbox_signed_in_reads_the_whole_host_list() {
         )]
     );
     let refused = poll_signed_in("wrong", list(&rows)).await.unwrap_err();
-    assert!(!refused.in_entries, "{refused:?}");
+    // It backs off (`t8_2_fritzbox_a_refused_sign_in_backs_off`).
+    assert!(refused.in_entries, "{refused:?}");
     assert!(
         refused.message.starts_with("X_AVM-DE_GetHostListPath: ")
             && refused.message.contains("username and password"),
         "{refused:?}"
+    );
+}
+
+/// REQ: T8.2, FLT-006 (ADR-208, ADR-207) — a sign-in the box refuses (HTTP 401 after the Digest
+/// answer) backs off like a failure in the host list: on the routers' schedule (`simulate`, the
+/// decisions of `run` on a monotonic clock) it is asked again after 15, 30, 60, 120, then every
+/// 240 s, not every 15 s from every full member. Its error, which the log line shows next to
+/// the router's name, names the step and never the password, the username or the password file.
+#[tokio::test]
+async fn t8_2_fritzbox_a_refused_sign_in_backs_off() {
+    use crate::routers::tests::{Read, fritz, simulate};
+    let rows = [item(40, 2, 1, "Tablet")];
+    let (polled, _) = poll_signed_in("secret", list(&rows)).await.unwrap();
+    assert_eq!(polled.now.len(), 1);
+    let refused = poll_signed_in("wrong", list(&rows)).await.unwrap_err();
+    assert_eq!(
+        refused.message,
+        "X_AVM-DE_GetHostListPath: TR-064 HTTP 401: the box refused the username and password"
+    );
+    let temp = std::env::temp_dir();
+    for private in ["wrong", "wayline", "password_file", temp.to_str().unwrap()] {
+        assert!(!refused.message.contains(private), "{private}: {refused:?}");
+    }
+    // As `run` counts a failed read: one in the entries starts the backoff.
+    let ended = if refused.in_entries {
+        Read::FailsInEntries
+    } else {
+        Read::FailsBefore
+    };
+    // Signed in at 0; from 600 s on, the box refuses the password.
+    let reads = simulate(&[fritz("box", 600)], true, 1_800, &|_, now| {
+        if now < 600 { Read::Ok } else { ended }
+    });
+    let gaps: Vec<u64> = reads["box"].windows(2).map(|w| w[1] - w[0]).collect();
+    assert_eq!(
+        gaps,
+        [600, 15, 30, 60, 120, 240, 240, 240, 240],
+        "{reads:?}"
     );
 }
 

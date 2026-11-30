@@ -316,6 +316,12 @@ fn parse(body: &str, attributes_max: usize, nodes_max: u32) -> Result<Document<'
     })
 }
 
+/// REQ: T8.2, FLT-006 (ADR-208) — the error of a sign-in the box refused: HTTP 401 again after the
+/// Digest answer (a wrong username or password). A read that ends in it backs off like one that
+/// failed in the host list ([`Failed`]), so a wrong password isn't sent every 15 s from every full
+/// member.
+const SIGN_IN_REFUSED: &str = "TR-064 HTTP 401: the box refused the username and password";
+
 /// A Hosts action at `base` `path`; with a `login`, signed in when the box asks (HTTP 401).
 async fn action(
     client: &Client,
@@ -356,7 +362,7 @@ async fn action(
     let auth = authorization(login, "POST", path, &digest, &cnonce)?;
     let answer = request(client, build(Some(&auth))?, ANSWER_MAX).await?;
     if answer.0 == http::StatusCode::UNAUTHORIZED {
-        return Err("TR-064 HTTP 401: the box refused the username and password".into());
+        return Err(SIGN_IN_REFUSED.into());
     }
     Ok(answer)
 }
@@ -474,8 +480,8 @@ async fn host_list(
 
 /// REQ: T8.2, FLT-006 (ADR-207) — a read that failed: what went wrong, and whether it failed in
 /// the host entries (a full read, so it is asked again only after a backoff; signed in, the host
-/// list) or before them (the description, the count or the signed-in list path: a request or two,
-/// asked again at the routers' quick pace).
+/// list, or a sign-in the box refused, ADR-208) or before them (the description, the count or the
+/// signed-in list path: a request or two, asked again at the routers' quick pace).
 #[derive(Debug)]
 pub(super) struct Failed {
     pub(super) message: String,
@@ -530,10 +536,16 @@ async fn hosts(client: &Client, router: &RouterConfig) -> Result<(Polled, usize)
     .map_err(Failed::before)?;
     let control = (base, path.as_str());
     if let Some(login) = &login {
-        let list = host_list_path(client, control, login)
-            .await
-            .map_err(step("X_AVM-DE_GetHostListPath"))
-            .map_err(Failed::before)?;
+        let list = host_list_path(client, control, login).await.map_err(|e| {
+            // REQ: T8.2, FLT-006 (ADR-208) — a refused sign-in backs off as a failed list does.
+            let refused = e == SIGN_IN_REFUSED;
+            let e = step("X_AVM-DE_GetHostListPath")(e);
+            if refused {
+                Failed::in_entries(e)
+            } else {
+                Failed::before(e)
+            }
+        })?;
         return host_list(client, &format!("{base}{list}"), &networks)
             .await
             .map_err(step("host list"))
