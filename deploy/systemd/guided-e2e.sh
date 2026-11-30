@@ -228,24 +228,71 @@ grep -q '用法：sudo sh install.sh' "$E/locale-on.out" || { cat "$E/locale-on.
 env -u WAYLINE_LANG -u LC_ALL -u LC_MESSAGES LANG=zh_TW.UTF-8 sh "$E/locale-on.sh" --help > "$E/locale-tw.out" 2>&1 || true
 grep -q '^# Options:' "$E/locale-tw.out" || { cat "$E/locale-tw.out"; fail "ops_004_locale_alone_keeps_english: switched on, a zh_TW locale didn't keep English"; }
 echo "ok ops_004_locale_alone_keeps_english"
-# REQ: OPS-004 — the two --help texts are written by hand: every option and environment variable the
-# English one names, the Chinese one names too, and the other way round. Checked on install.sh, and on
-# a copy whose Chinese text lacks an option, which must fail.
-help_names() { # install.sh tag: the --options and WAYLINE_ variables its --help names, one per line
-  sh "$1" --lang "$2" --help 2>&1 | grep -oE -- '--[a-z][a-z-]*[a-z]|WAYLINE_[A-Z_]*[A-Z]' | LC_ALL=C sort -u
+# REQ: OPS-004 (ADR-214) — one rule decides when the locale picks a language: LOCALE_LANGS in install.sh
+# lists exactly the languages the web UI offers ("offered": true in ui/src/locales/manifest.json) that
+# the installer has a catalog for. Checked on the files, and on copies where only one side offers
+# zh-Hans, which must fail.
+locale_langs_check() { # install.sh manifest.json
+  local offered want='' have t
+  offered=$(python3 -c 'import json, sys
+m = json.load(open(sys.argv[1], encoding="utf-8"))
+print(" ".join(sorted(t for t, v in m.items() if isinstance(v, dict) and v.get("offered") is True)))' "$2") \
+    || { echo "the manifest $2 couldn't be read"; return 1; }
+  for t in $offered; do
+    if grep -q "^msg_$(printf '%s' "$t" | tr 'ABCDEFGHIJKLMNOPQRSTUVWXYZ-' 'abcdefghijklmnopqrstuvwxyz_')() {" "$1"; then want="$want $t"; fi
+  done
+  have=$(sed -n 's/^LOCALE_LANGS=//p' "$1" | tr -d "\"'")
+  [ "$(printf '%s\n' $want | LC_ALL=C sort)" = "$(printf '%s\n' $have | LC_ALL=C sort)" ] \
+    || { echo "LOCALE_LANGS is '$have'; offered by the web UI, with an installer catalog: '${want# }'"; return 1; }
+}
+locale_langs_check deploy/systemd/install.sh ui/src/locales/manifest.json > "$E/locale-langs.out" 2>&1 \
+  || { cat "$E/locale-langs.out"; fail "ops_004_locale_langs_follow_the_web_ui: install.sh and the web UI disagree on the languages the locale picks"; }
+sed 's/^LOCALE_LANGS=.*/LOCALE_LANGS=/' deploy/systemd/install.sh > "$E/ll-off.sh"
+sed 's/^LOCALE_LANGS=.*/LOCALE_LANGS=zh-Hans/' deploy/systemd/install.sh > "$E/ll-on.sh"
+for o in none zh; do
+  python3 -c 'import json, sys
+m = json.load(open(sys.argv[1], encoding="utf-8"))
+for t, v in m.items():
+    if isinstance(v, dict): v["offered"] = (sys.argv[2] == "zh" and t == "zh-Hans")
+print(json.dumps(m))' ui/src/locales/manifest.json "$o" > "$E/manifest-$o.json"
+done
+for c in 'off none pass' 'on zh pass' 'off zh fail' 'on none fail'; do
+  read -r ll mo want <<<"$c"
+  if locale_langs_check "$E/ll-$ll.sh" "$E/manifest-$mo.json" > "$E/ll.out" 2>&1; then r=pass; else r=fail; fi
+  [ "$r" = "$want" ] || { cat "$E/ll.out"; fail "ops_004_locale_langs_follow_the_web_ui: LOCALE_LANGS $ll, the web UI offering $mo: $r, expected $want"; }
+done
+echo "ok ops_004_locale_langs_follow_the_web_ui"
+# REQ: OPS-004 — the two --help texts are written by hand: every option the English one lists (an
+# option's own line) the Chinese one lists too, and the other way round, and both name the same
+# WAYLINE_ variables; the options listed are the ones the argument loop takes (less --help). Checked
+# on install.sh, and on a copy whose Chinese text lacks an option's line, which must fail.
+help_names() { # install.sh tag: the options its --help lists and the WAYLINE_ variables it names
+  local out
+  out=$(sh "$1" --lang "$2" --help 2>&1)
+  { printf '%s\n' "$out" | sed -nE 's/^(#   |  )(--[a-z][a-z-]*[a-z])( .*)?$/\2/p'
+    printf '%s\n' "$out" | grep -oE 'WAYLINE_[A-Z_]*[A-Z]'; } | LC_ALL=C sort -u
 }
 help_match() { # install.sh: "<" names only the English --help has, ">" only the Chinese one
   diff <(help_names "$1" en) <(help_names "$1" zh-Hans)
 }
+parser_options() { # install.sh: the --options its argument loop takes, less --help
+  sed -n '/^while \[ \$# -gt 0 \]; do$/,/^done$/p' "$1" | sed -nE 's/^    (-[-a-z|]*)\).*/\1/p' \
+    | tr '|' '\n' | grep -E '^--' | grep -vx -- '--help' | LC_ALL=C sort -u
+}
 help_match deploy/systemd/install.sh > "$E/help-names.out" 2>&1 \
   || { cat "$E/help-names.out"; fail "ops_004_help_options_match: the English and Chinese --help name different options (<: English only, >: Chinese only)"; }
+diff <(help_names deploy/systemd/install.sh en | grep -E '^--') <(parser_options deploy/systemd/install.sh) > "$E/help-parser.out" 2>&1 \
+  || { cat "$E/help-parser.out"; fail "ops_004_help_options_match: the English --help and the argument loop have different options (<: --help only, >: the loop only)"; }
+[ "$(parser_options deploy/systemd/install.sh | wc -l)" -ge 12 ] \
+  || { parser_options deploy/systemd/install.sh; fail "ops_004_help_options_match: the argument loop's options couldn't be read"; }
 [ "$(help_names deploy/systemd/install.sh en | wc -l)" -ge 15 ] \
   || { help_names deploy/systemd/install.sh en; fail "ops_004_help_options_match: the English --help names too few options to compare"; }
-sed -e '/^usage_zh_hans() {/,/^}/{' -e '/^  --keep-resolver /d' -e '}' deploy/systemd/install.sh > "$E/help-missing.sh"
+# (--stable is still named in the text of --cluster-updates: only its own line is gone.)
+sed -e '/^usage_zh_hans() {/,/^}/{' -e '/^  --stable /d' -e '}' deploy/systemd/install.sh > "$E/help-missing.sh"
 if help_match "$E/help-missing.sh" > "$E/help-missing.out" 2>&1; then
-  fail "ops_004_help_options_match: a copy whose Chinese --help lacks --keep-resolver passed"
+  fail "ops_004_help_options_match: a copy whose Chinese --help lacks the --stable line passed"
 fi
-grep -q -- '< --keep-resolver' "$E/help-missing.out" || { cat "$E/help-missing.out"; fail "ops_004_help_options_match: the option the Chinese --help lacks isn't named"; }
+grep -q -- '< --stable' "$E/help-missing.out" || { cat "$E/help-missing.out"; fail "ops_004_help_options_match: the option the Chinese --help lacks isn't named"; }
 echo "ok ops_004_help_options_match"
 # REQ: OPS-004 — a yes/no answer means what it says. In Chinese, 是, 是的, 好, 对 and the full-width
 # ｙ/Ｙ are yes; 否, 不, 不要 and the full-width ｎ/Ｎ are no; anything else is asked again (three
