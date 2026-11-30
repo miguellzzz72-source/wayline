@@ -663,3 +663,126 @@ async fn clu_001_a_request_a_round_trip_after_tls_is_answered_while_the_places_a
         cluster.port_ended()
     );
 }
+
+/// A connection from `src` whose TLS handshake is under way: it sent `hello` (a TLS
+/// `ClientHello`, the same bytes every time) and the listener answered, so the listener has read
+/// it. Then it waits.
+async fn handshake_under_way(src: IpAddr, to: SocketAddr, hello: &[u8]) -> TcpStream {
+    let sock = TcpSocket::new_v4().unwrap();
+    sock.bind(SocketAddr::new(src, 0)).unwrap();
+    let mut s = sock.connect(to).await.unwrap();
+    s.write_all(hello).await.unwrap();
+    let mut first = [0u8; 1];
+    tokio::time::timeout(Duration::from_secs(5), s.read_exact(&mut first))
+        .await
+        .expect("the listener answers the ClientHello")
+        .unwrap();
+    s
+}
+
+/// One `GET` of a blob the primary doesn't have, with `cfg`'s certificate, on a connection of its
+/// own: `404` for a member (`401` without a member certificate).
+async fn member_get(url: &str, cfg: &Arc<ClientConfig>) -> Result<StatusCode, String> {
+    let tls = tls_connect(url, Arc::clone(cfg)).await?;
+    let (mut send, conn) =
+        hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(tls))
+            .await
+            .map_err(|e| e.to_string())?;
+    tokio::spawn(conn);
+    let path = format!("https://{CLUSTER_NAME}/cluster/v1/blob/{}", "0".repeat(64));
+    let r = send
+        .send_request(Request::get(path).body(Full::new(Bytes::new())).unwrap())
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(r.status())
+}
+
+/// REQ: CLU-001, CLU-004 — in the TLS pool too, a place of the address group holding the most
+/// places ends first, then the oldest, however far its handshake has come. With 32 TLS places
+/// full of handshakes under way from four other addresses, a connection from 127.0.0.1 that hasn't
+/// sent its `ClientHello` stays open while 40 more such handshakes arrive; and while they keep
+/// arriving, a node joins the way a resolver pod does (the CA, then the join) and a member
+/// reconnects, each within 3 attempts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn clu_001_a_connection_before_its_client_hello_outlives_handshakes_of_heavier_addresses() {
+    let dir = tempfile::tempdir().unwrap();
+    let limits = Limits {
+        tls_places: 32,
+        tls_places_per_address: 16,
+        ..Limits::default()
+    };
+    let (cluster, url, member, _stop) = primary_with(dir.path(), limits).await;
+    let addr: SocketAddr = url.trim_start_matches("https://").parse().unwrap();
+    let hello = Arc::new(super::churn_tests::client_hello());
+    let from = |n: u8| IpAddr::from([127, 0, 0, 2 + n % 4]);
+    let mut held = Vec::new();
+    for n in 0..32 {
+        held.push(handshake_under_way(from(n), addr, &hello).await);
+    }
+    let mut early = TcpStream::connect(addr).await.unwrap();
+    for n in 0..40 {
+        held.push(handshake_under_way(from(n), addr, &hello).await);
+    }
+    let mut buf = [0u8; 16];
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), early.read(&mut buf))
+            .await
+            .is_err(),
+        "the connection without its ClientHello yet was closed; ended {:?}",
+        cluster.port_ended()
+    );
+    assert!(
+        ended(&cluster, "unauthenticated_limit") >= 40,
+        "the pool was full"
+    );
+
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let more = {
+        let (stop, hello) = (Arc::clone(&stop), Arc::clone(&hello));
+        tokio::spawn(async move {
+            let mut n = 0u8;
+            let mut keep = std::collections::VecDeque::new();
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                keep.push_back(handshake_under_way(from(n), addr, &hello).await);
+                if keep.len() > 64 {
+                    keep.pop_front();
+                }
+                n = n.wrapping_add(1);
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+    };
+    let mut joined = None;
+    for attempt in 1..=3 {
+        let tried = async {
+            let t = bootstrap_token(&url, SECRET).await?;
+            join(&t, &join_request(&t.secret)).await
+        };
+        if tokio::time::timeout(Duration::from_secs(10), tried)
+            .await
+            .is_ok_and(|r| r.is_ok())
+        {
+            joined = Some(attempt);
+            break;
+        }
+    }
+    let mut reconnected = None;
+    for attempt in 1..=3 {
+        let tried = tokio::time::timeout(Duration::from_secs(10), member_get(&url, &member));
+        if matches!(tried.await, Ok(Ok(StatusCode::NOT_FOUND))) {
+            reconnected = Some(attempt);
+            break;
+        }
+    }
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    more.await.unwrap();
+    assert!(
+        joined.is_some(),
+        "the join didn't get through in 3 attempts"
+    );
+    assert!(
+        reconnected.is_some(),
+        "the member didn't get through in 3 attempts"
+    );
+    drop(held);
+}

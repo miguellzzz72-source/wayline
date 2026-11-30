@@ -14,11 +14,10 @@ fn group(s: &str) -> Group {
     Group::of(ip(s))
 }
 
-fn seat(id: u64, g: &str, progress: Progress, born: u64) -> Seat {
+fn seat(id: u64, g: &str, born: u64) -> Seat {
     Seat {
         id,
         group: group(g),
-        progress,
         born,
         closing: false,
     }
@@ -53,51 +52,41 @@ fn clu_001_connections_count_per_address_group() {
 /// REQ: CLU-001 — below both limits a new connection gets a place, and nothing ends.
 #[test]
 fn clu_001_a_pool_with_room_takes_a_new_connection() {
-    let seats = [
-        seat(1, "10.0.0.1", Progress::NoHello, 1),
-        seat(2, "10.0.0.2", Progress::InTls, 2),
-    ];
+    let seats = [seat(1, "10.0.0.1", 1), seat(2, "10.0.0.2", 2)];
     assert_eq!(pick(&seats, group("10.0.0.1"), 3, 2), Decision::Room);
     assert_eq!(pick(&[], group("10.0.0.1"), 1, 1), Decision::Room);
 }
 
-/// REQ: CLU-001 — the per-address check comes first: an address group at its share ends one of
-/// its own places (in the TLS pool the least progress, then the oldest; in the unauthenticated
-/// pool, where every place has come as far, the oldest), even while the pool has room, and even
-/// when another group holds places with less progress.
+/// REQ: CLU-001 — the per-address check comes first: an address group at its share ends its own
+/// oldest place, even while the pool has room, and even when another group holds older places.
 #[test]
-fn clu_001_an_address_at_its_share_ends_its_own_place_with_the_least_progress() {
+fn clu_001_an_address_at_its_share_ends_its_own_oldest_place() {
     let seats = [
-        seat(1, "10.0.0.9", Progress::NoHello, 1),
-        seat(2, "10.0.0.1", Progress::InTls, 2),
-        seat(3, "10.0.0.1", Progress::NoHello, 3),
-        seat(4, "10.0.0.1", Progress::NoHello, 4),
+        seat(1, "10.0.0.9", 1),
+        seat(2, "10.0.0.1", 4),
+        seat(3, "10.0.0.1", 2),
+        seat(4, "10.0.0.1", 3),
     ];
     assert_eq!(pick(&seats, group("10.0.0.1"), 100, 3), Decision::End(3));
-    let after_tls = [
-        seat(1, "10.0.0.1", Progress::TlsDone, 5),
-        seat(2, "10.0.0.1", Progress::TlsDone, 4),
-    ];
-    assert_eq!(
-        pick(&after_tls, group("10.0.0.1"), 100, 2),
-        Decision::End(2)
-    );
 }
 
-/// REQ: CLU-001 — a full TLS pool ends a place with the least progress first: no whole
-/// `ClientHello`, then a TLS handshake under way; within each, the heaviest address's, then the
-/// oldest. An older handshake under way outlives a newer place with no `ClientHello` yet.
+/// REQ: CLU-001 — when the pool is full, a place of the address group that holds the most places
+/// ends, the oldest of that group's; a single place from another address outlives them, however
+/// old it is. In turn: the heaviest group's oldest, until the weights tie and the oldest goes.
 #[test]
-fn clu_001_a_full_pool_ends_a_place_with_the_least_progress_first() {
+fn clu_001_the_address_holding_the_most_places_ends_first_then_the_oldest() {
     let mut seats = vec![
-        seat(1, "10.0.0.3", Progress::InTls, 1),
-        seat(2, "10.0.0.2", Progress::InTls, 2),
-        seat(3, "10.0.0.2", Progress::NoHello, 3),
-        seat(4, "10.0.0.1", Progress::NoHello, 4),
+        seat(1, "10.0.0.1", 1),
+        seat(2, "10.0.0.2", 5),
+        seat(3, "10.0.0.2", 3),
+        seat(4, "10.0.0.3", 2),
+        seat(5, "10.0.0.3", 4),
+        seat(6, "10.0.0.3", 6),
     ];
-    // 10.0.0.2's place with no ClientHello (its group holds two), then 10.0.0.1's; then the
-    // handshakes under way, the older first (their groups now hold one each).
-    for want in [3, 4, 1, 2] {
+    // 10.0.0.3 holds 3, 10.0.0.2 2, 10.0.0.1 one: 10.0.0.3's oldest, though 10.0.0.1's is older.
+    // Then 10.0.0.2 and 10.0.0.3 hold two each: the older of their oldest (10.0.0.2's, born 3).
+    // Then 10.0.0.3 holds two: its oldest (born 4). Then one each: the oldest, 10.0.0.1's.
+    for want in [4, 3, 5, 1] {
         assert_eq!(
             pick(&seats, group("10.0.0.9"), seats.len(), 8),
             Decision::End(want)
@@ -106,33 +95,28 @@ fn clu_001_a_full_pool_ends_a_place_with_the_least_progress_first() {
     }
 }
 
-/// REQ: CLU-001 — among the places with the least progress, the one of the address group that
-/// holds the most places in the pool ends (places further along count toward that too), and in
-/// that group the oldest; a single connection from another address outlives them. In the
-/// unauthenticated pool every place has come as far (whether it made a request or not), so there
-/// it is the heaviest address's oldest place.
+/// REQ: CLU-001, CLU-004 — in the TLS pool, a newcomer (a node joining or a member reconnecting,
+/// before its `ClientHello` is read) outlives the older places of addresses that hold more: with
+/// the pool full of places from five other addresses, 1,000 more arrivals from them never end it.
 #[test]
-fn clu_001_among_equal_progress_the_address_holding_the_most_places_ends_first() {
-    let seats = [
-        seat(1, "10.0.0.1", Progress::NoHello, 1),
-        seat(2, "10.0.0.2", Progress::NoHello, 5),
-        seat(3, "10.0.0.2", Progress::NoHello, 3),
-        seat(4, "10.0.0.3", Progress::NoHello, 2),
-        seat(5, "10.0.0.3", Progress::InTls, 4),
-        seat(6, "10.0.0.3", Progress::InTls, 6),
-    ];
-    // 10.0.0.3 holds 3 places, 10.0.0.2 holds 2, 10.0.0.1 one: 10.0.0.3's only place at the
-    // least progress ends, though 10.0.0.1's is older.
-    assert_eq!(pick(&seats, group("10.0.0.9"), 6, 8), Decision::End(4));
-    let after_tls = [
-        seat(1, "10.0.0.1", Progress::TlsDone, 1),
-        seat(2, "10.0.0.2", Progress::TlsDone, 5),
-        seat(3, "10.0.0.2", Progress::TlsDone, 3),
-        seat(4, "10.0.0.3", Progress::TlsDone, 2),
-        seat(5, "10.0.0.3", Progress::TlsDone, 4),
-        seat(6, "10.0.0.3", Progress::TlsDone, 6),
-    ];
-    assert_eq!(pick(&after_tls, group("10.0.0.9"), 6, 8), Decision::End(4));
+fn clu_001_a_newcomer_in_its_handshake_outlives_older_places_of_heavier_addresses() {
+    let a = Admission::new((256, 64), (64, 16));
+    let mut others: Vec<Place> = Vec::new();
+    let arrive = |n: u64, others: &mut Vec<Place>| {
+        let from = ip(&format!("127.0.0.{}", 2 + n % 5));
+        others.push(a.enter(from, n).unwrap());
+        others.retain(|p| !p.signal().is_closing());
+    };
+    for n in 0..256 {
+        arrive(n, &mut others);
+    }
+    assert_eq!(a.held(), (256, 0), "full");
+    let newcomer = a.enter(ip("127.0.0.1"), 256).unwrap();
+    for n in 257..1_257 {
+        arrive(n, &mut others);
+        assert!(!newcomer.signal().is_closing(), "at {n}");
+    }
+    assert_eq!(a.held(), (256, 0));
 }
 
 /// REQ: CLU-001 — in the unauthenticated pool a newcomer (say a node joining, between the end of
@@ -161,14 +145,13 @@ fn clu_001_a_newcomer_after_tls_outlives_older_places_of_heavier_addresses() {
     assert_eq!(a.held(), (0, 64));
 }
 
-/// REQ: CLU-001 — between address groups that hold as many places, the oldest place with the
-/// least progress ends.
+/// REQ: CLU-001 — between address groups that hold as many places, the oldest place ends.
 #[test]
 fn clu_001_ties_end_the_oldest_place() {
     let seats = [
-        seat(1, "10.0.0.1", Progress::InTls, 7),
-        seat(2, "10.0.0.2", Progress::InTls, 3),
-        seat(3, "10.0.0.3", Progress::InTls, 9),
+        seat(1, "10.0.0.1", 7),
+        seat(2, "10.0.0.2", 3),
+        seat(3, "10.0.0.3", 9),
     ];
     assert_eq!(pick(&seats, group("10.0.0.4"), 3, 8), Decision::End(2));
 }
@@ -178,10 +161,7 @@ fn clu_001_ties_end_the_oldest_place() {
 /// is closing, or as many places as the pool holds are closing, the new connection is closed.
 #[test]
 fn clu_001_closing_places_count_but_are_not_chosen_again() {
-    let mut seats = vec![
-        seat(1, "10.0.0.1", Progress::NoHello, 1),
-        seat(2, "10.0.0.2", Progress::InTls, 2),
-    ];
+    let mut seats = vec![seat(1, "10.0.0.1", 1), seat(2, "10.0.0.2", 2)];
     seats[0].closing = true;
     assert_eq!(pick(&seats, group("10.0.0.3"), 2, 8), Decision::End(2));
     assert_eq!(pick(&seats, group("10.0.0.1"), 8, 1), Decision::Full);
@@ -203,12 +183,8 @@ fn clu_001_a_close_racing_a_move_neither_leaks_nor_frees_a_place_twice() {
     let a = Admission::new((2, 2), (1, 1));
     let first = a.enter(ip("10.0.0.1"), 1).unwrap();
     let second = a.enter(ip("10.0.0.2"), 2).unwrap();
-    second.signal().advance(Progress::InTls);
     let third = a.enter(ip("10.0.0.3"), 3).unwrap();
-    assert!(
-        first.signal().is_closing(),
-        "the one with no ClientHello yet"
-    );
+    assert!(first.signal().is_closing(), "the oldest (weights tie)");
     assert!(!second.signal().is_closing() && !third.signal().is_closing());
     assert_eq!(a.held(), (3, 0), "the closing one keeps its place");
     // Its handshake ends just as it is told to close: it doesn't move on, and keeps its TLS
@@ -219,7 +195,6 @@ fn clu_001_a_close_racing_a_move_neither_leaks_nor_frees_a_place_twice() {
     assert_eq!(a.held(), (2, 0), "its own guard gave its TLS place back");
     let moved = second.promote().unwrap();
     assert_eq!(a.held(), (1, 1));
-    assert_eq!(moved.signal().progress(), Progress::TlsDone);
     // The unauthenticated pool holds one: the next one moving in closes the first.
     let next = third.promote().unwrap();
     assert!(moved.signal().is_closing());
@@ -236,15 +211,14 @@ fn clu_001_a_close_racing_a_move_neither_leaks_nor_frees_a_place_twice() {
 
 /// REQ: CLU-001, CLU-004 — connections from eleven other addresses, each new one closing an older
 /// one, fill both pools (eleven addresses' shares are more than either pool holds, so the whole
-/// pool's rule decides, not only the per-address one) and never close the only connection of
-/// another address: not its handshake under way in the TLS pool (places with no `ClientHello`
-/// end first), not its place in the unauthenticated pool (the other addresses hold the most
-/// places). The other connections that are told to close close at once here.
+/// pool's rule decides, not only the per-address one) and never close the connections of another
+/// address, neither its place in the TLS pool nor its place in the unauthenticated pool: the other
+/// addresses hold the most places. The other connections that are told to close close at once
+/// here.
 #[test]
 fn clu_001_many_connections_from_other_addresses_end_only_their_own_places() {
     let a = Admission::new((256, 32), (64, 16));
     let mine_tls = a.enter(ip("127.0.0.1"), 0).unwrap();
-    mine_tls.signal().advance(Progress::InTls);
     let mine = a.enter(ip("127.0.0.1"), 1).unwrap().promote().unwrap();
     let mut others: Vec<Place> = Vec::new();
     let (mut tls_full, mut unauthenticated_full) = (false, false);
@@ -253,18 +227,15 @@ fn clu_001_many_connections_from_other_addresses_end_only_their_own_places() {
         let Some(p) = a.enter(from, 2 + n) else {
             panic!("a new connection was turned away at {n}");
         };
-        let p = match n % 4 {
-            // A handshake under way, and a connection with no ClientHello yet: TLS pool.
-            0 => {
-                p.signal().advance(Progress::InTls);
-                p
-            }
-            2 => p,
-            // A handshake done without a member certificate: unauthenticated pool.
-            _ => match p.promote() {
+        // Every other one stays in the TLS pool; the rest finish their handshake without a member
+        // certificate and move to the unauthenticated pool.
+        let p = if n.is_multiple_of(2) {
+            p
+        } else {
+            match p.promote() {
                 Ok(moved) => moved,
                 Err(_) => continue,
-            },
+            }
         };
         others.push(p);
         let (tls, unauthenticated) = a.held();

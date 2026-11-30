@@ -2663,13 +2663,12 @@ wayline cluster status
   (32 from one address: an IPv4 address, or an IPv6 /64) and 64 connections without a member
   certificate after theirs (16 from one address). A new connection that finds no room isn't
   turned away: an older one is closed at once to make room. When the new connection's address
-  already holds its share, it is one of that address's own; otherwise it is one from the whole
-  pool. Either way, during the TLS handshake a connection with no whole `ClientHello` yet goes
-  before one whose handshake is under way; after the handshake every connection counts the same,
-  whether it has made a request or not. Among those, one of the address that holds the most
-  places goes, the oldest of that address's. A closed connection counts until its socket is
-  closed (only when the connections that could make room are all closing already is the new one
-  closed instead). A member's connection holds a place only during its
+  already holds its share, it is that address's oldest; otherwise it is the oldest connection of
+  the address that holds the most places (of addresses that hold as many, the oldest of their
+  connections). The rule is the same in both pools, whatever a
+  connection has sent so far (its `ClientHello`, or a request). A closed connection counts until
+  its socket is closed (only when the connections that could make room are all closing already is
+  the new one closed instead). A member's connection holds a place only during its
   TLS handshake, so members behind one address (NAT, or a load balancer that hides client
   addresses) share that address's places only for that moment, and established member
   connections are never closed to make room.
