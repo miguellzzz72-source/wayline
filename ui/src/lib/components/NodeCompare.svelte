@@ -13,7 +13,8 @@
   // REQ: OBS-028 (ADR-128) — every node side by side over one window: a small multiple per
   // metric and node (the window's value and a sparkline on one scale per metric), the odd cell
   // outlined with its finding, a grey note where a node only looks worse on a smaller base, and
-  // the same numbers as a table with their intervals. Phones show one metric at a time.
+  // the same numbers as a table with their intervals. Phones show one metric at a time. With two
+  // nodes a difference is `differs` (ADR-219): a dashed outline, never the warning colour.
   import { api, type S } from '../api';
   import { ms, num, weekdayTime } from '../format';
   import { href, navigate } from '../router.svelte';
@@ -230,6 +231,7 @@
             <div
               class="cell"
               class:odd={f?.level === 'odd'}
+              class:differs={f?.level === 'differs'}
               data-testid="compare-cell"
               data-node={n.label}
               data-metric={m.key}
@@ -306,6 +308,12 @@
         {/each}
       </div>
     {/if}
+    {#if data.findings.some((f) => f.level === 'differs')}
+      <!-- REQ: OBS-028 (ADR-219, GitHub issue #131) — what `differs` means, where it is shown. -->
+      <p class="muted small" data-testid="compare-differs-note">
+        {t('Dashed: with two nodes, a share or latency that differs by more than chance usually follows which clients each node serves, not a fault.')}
+      </p>
+    {/if}
     {#if data.partial}
       <p class="muted small">{t("Some answers have no latency counts (an older build's), so their p50 and p99 are missing.")}</p>
     {/if}
@@ -354,6 +362,10 @@
   }
   .cell.odd {
     border: 2px solid var(--warn);
+  }
+  /* REQ: OBS-028 (ADR-219) — `differs` is no fault: a dashed outline in the text colour, not a warning. */
+  .cell.differs {
+    border: 1px dashed var(--muted);
   }
   .big {
     font-size: 1.15rem;

@@ -3141,7 +3141,17 @@ test('obs_028 node compare', async () => {
     upstreamFailures: 10, qps: 33.3, servfailPct: servfail, slowPct: 0, fromCachePct: 61, upstreamFailPct: 1,
     intervals: { servfailPct: [servfail - 0.05, servfail + 0.05] }, p50Us: 900, p99Us: 4100, series: series(servfail), ...o,
   });
-  const compare = (single = false) => ({
+  // REQ: OBS-028 (ADR-219) — two nodes: a difference is `differs`, never `odd`.
+  const pair = {
+    from: new Date(Date.now() - 86_400_000).toISOString(), to: new Date().toISOString(), step: 'minute', partial: false, slowMs: 250,
+    nodes: [numbers('id-a', 'a', 0.05), numbers('id-b', 'b', 0.4)],
+    findings: [
+      { metric: 'servfailPct', nodeId: 'id-b', label: 'b', level: 'differs', observed: 0.4, others: 0.05, spread: 0.074,
+        detail: 'b SERVFAIL share is 0.40 %, higher than a\'s 0.050 % (with two nodes, a difference like this usually follows which clients each node serves, not a fault)' },
+    ],
+  };
+  let two = false;
+  const compare = (single = false) => two ? pair : ({
     from: new Date(Date.now() - 86_400_000).toISOString(), to: new Date().toISOString(), step: 'minute', partial: false,
     nodes: single ? [numbers('id-a', 'a', 0.05)] : [numbers('id-a', 'a', 0.05), numbers('id-b', 'b', 0.3, { answered: 38_000 }), numbers('id-c', 'c', 0.75)],
     findings: single
@@ -3196,6 +3206,18 @@ test('obs_028 node compare', async () => {
   await expect(grid.getByTestId('compare-cell').first()).toHaveAttribute('data-metric', 'p99Us');
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1)).toBe(true);
   await page.setViewportSize({ width: 1280, height: 800 });
+  // Two nodes: a dashed cell with its finding and a line saying what that means; the tab counts
+  // odd nodes only.
+  two = true;
+  await page.getByRole('button', { name: '6 h', exact: true }).click();
+  const differs = grid.locator('[data-testid="compare-cell"][data-node="b"][data-metric="servfailPct"]');
+  await expect(differs).toHaveClass(/differs/);
+  await expect(differs).not.toHaveClass(/odd/);
+  await expect(differs.getByTestId('compare-finding')).toContainText('which clients each node serves');
+  await expect(grid.locator('.cell.odd')).toHaveCount(0);
+  await expect(page.getByTestId('compare-differs-note')).toBeVisible();
+  await expect(page.getByTestId('tab-compare').locator('.count')).toHaveCount(0);
+  two = false;
   // One node reporting: nothing to compare.
   single = true;
   await page.getByRole('button', { name: '1 h', exact: true }).click();

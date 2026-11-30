@@ -76,7 +76,8 @@ New row *Nodes*: time series of `servfail` and `slow` ratios `by (node)`, and a 
 1. Fixture, 3 nodes × 24 h: node C has 2 % SERVFAIL from 15:00, A and B 0.05 % → one `odd` finding
    on C, `oddSince = 15:00`; before 15:00 the same fixture yields no finding.
 2. Fixture, 2 nodes: Pi 15 bad / 38k, pods 14 bad / 300k → no `odd`, one `note` with the "same bad
-   count… smaller base" detail; Pi 150 bad / 38k → `odd` (intervals don't overlap).
+   count… smaller base" detail; Pi 150 bad / 38k → `odd` (intervals don't overlap). *Amended by
+   ADR-219 (GitHub issue #131): with two nodes this second case is `differs`, not `odd`.*
 3. Deterministic: the same fixture twice gives byte-identical JSON (fixed float formatting).
 4. A missing node → `missingNodes`, findings computed over the rest; with one node reporting, no
    findings and the UI says "one node; nothing to compare".
