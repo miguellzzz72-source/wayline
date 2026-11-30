@@ -527,21 +527,24 @@ fn has_planted(resp: &[u8]) -> bool {
     resp.windows(4).any(|w| w == [192, 0, 2, 99])
 }
 
-/// How many questions for `name` `qtype` `seen` holds.
+/// How many questions for `name` `qtype` with CD set `seen` holds: for a client that sets CD, its
+/// own question passed on; for one that doesn't, the validator's (the fetch without validation that
+/// follows a validation with nothing to serve doesn't set it).
 fn questions_for(seen: &Seen, name: &str, qtype: u16) -> usize {
     let wire = NameBuf::from_presentation(name).unwrap();
     seen.lock()
         .unwrap()
         .iter()
-        .filter(|(n, t, _)| *n == wire.as_wire() && *t == qtype)
+        .filter(|(n, t, cd)| *n == wire.as_wire() && *t == qtype && *cd)
         .count()
 }
 
 /// REQ: DNS-011 (ADR-217) — the validator's question cache never answers a client: with an answer
 /// planted in it for each client question below (an SOA and an NS question with CD set, and two
 /// without), a client that sets CD gets the upstream's answer (it isn't validated, and the question
-/// cache is neither read nor filled), and a client that doesn't gets an answer whose question went
-/// to the upstream (the validation's own question is never answered from the cache).
+/// cache is neither read nor filled), and for a client that doesn't, the validator asks the
+/// upstream its question (the validation's own question is never answered from the cache), and the
+/// planted answer is never served.
 #[tokio::test]
 async fn dns_011_the_question_cache_never_answers_a_clients_question() {
     let (up, seen) = recording_upstream().await;
@@ -583,7 +586,8 @@ async fn dns_011_the_question_cache_never_answers_a_clients_question() {
     assert_eq!(
         got,
         questions.map(|(name, _, _)| (name, false, true)),
-        "for each question: whether the answer is the planted one, and whether the upstream got it"
+        "for each question: whether the answer is the planted one, and whether the upstream got it \
+         with CD set"
     );
 }
 
