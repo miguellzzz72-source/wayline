@@ -1722,8 +1722,9 @@ mod tests {
     }
 
     /// How a simulated read ends: it succeeds, fails before the host entries, or fails in them.
+    /// (Also used by the FRITZ!Box tests, to put a real read's outcome on this schedule.)
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    enum Read {
+    pub(super) enum Read {
         Ok,
         FailsBefore,
         FailsInEntries,
@@ -1732,7 +1733,7 @@ mod tests {
     /// The rounds of `run` for `secs` seconds, as its decisions go (`round_order`,
     /// `read_in_round`, `next_poll_secs`, the entry failures), with no time spent reading: the
     /// seconds each router is read at. `read(name, now)` says how that read ends.
-    fn simulate(
+    pub(super) fn simulate(
         routers: &[RouterConfig],
         identifies: bool,
         secs: u64,
@@ -1783,7 +1784,7 @@ mod tests {
     }
 
     /// A FRITZ!Box named `name`, read every `interval_secs`.
-    fn fritz(name: &'static str, interval_secs: u32) -> RouterConfig {
+    pub(super) fn fritz(name: &'static str, interval_secs: u32) -> RouterConfig {
         let mut r = router("fritzbox", "http://192.168.40.1:49000");
         r.name = name.into();
         r.interval_secs = interval_secs;
