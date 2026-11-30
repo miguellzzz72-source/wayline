@@ -3163,7 +3163,9 @@ pub async fn serve(
 
 /// REQ: CLU-001, CLU-004 — serves the cluster port until `stop` changes. Each connection is
 /// served by `net_port.rs`: its TLS handshake within `limits`, then as a member connection or as
-/// one without a member certificate, with that kind's limits.
+/// one without a member certificate, with that kind's limits. Before anything is read from it, a
+/// new connection takes a place in the port's TLS pool (`admission.rs`), closing an older one when
+/// the pool is full.
 pub async fn serve_with_limits(
     cluster: Arc<Cluster>,
     addr: SocketAddr,
@@ -3173,7 +3175,9 @@ pub async fn serve_with_limits(
     let listener = TcpListener::bind(addr).await?;
     let mut tls = server_config(&cluster.identity).map_err(std::io::Error::other)?;
     let mut generation = cluster.cert_generation();
+    let admission = limits.admission();
     let limits = Arc::new(limits);
+    let mut accepted = 0u64;
     info!(%addr, "cluster port listening");
     loop {
         let (sock, remote) = tokio::select! {
@@ -3182,6 +3186,15 @@ pub async fn serve_with_limits(
                 tokio::time::sleep(Duration::from_millis(50)).await;
                 continue;
             },
+        };
+        accepted = accepted.wrapping_add(1);
+        // REQ: CLU-001, CLU-004 — the per-address check first, then the whole pool's; an older
+        // connection is closed to make room. Only when the places that could make room are all
+        // closing already is the new one closed instead.
+        let Some(place) = admission.enter(remote.ip(), accepted) else {
+            drop(sock);
+            cluster.port_end(PortEnd::UnauthenticatedLimit, &limits);
+            continue;
         };
         // A renewed certificate is served from the next handshake on (T5.4c).
         if cluster.cert_generation() != generation {
@@ -3193,7 +3206,7 @@ pub async fn serve_with_limits(
         }
         let (tls, cluster, limits) = (Arc::clone(&tls), Arc::clone(&cluster), Arc::clone(&limits));
         tokio::spawn(async move {
-            port::connection(&cluster, sock, remote, tls, &limits).await;
+            port::connection(&cluster, sock, remote, tls, &limits, place).await;
         });
     }
 }

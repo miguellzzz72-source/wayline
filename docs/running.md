@@ -2658,6 +2658,18 @@ wayline cluster status
   request that already has its whole body gets 2 s more to be answered. It may make 2 requests:
   after the second it is sent GOAWAY, and a further request on it isn't handled (it gets `429`, or
   no answer). A join takes one request and well under a second. These are constants, not keys.
+- **Places on the cluster port:** it holds at most 256 connections whose TLS handshake isn't done
+  (32 from one address: an IPv4 address, or an IPv6 /64) and 64 connections without a member
+  certificate after theirs (16 from one address). A new connection that finds no room isn't
+  turned away: an older one is closed at once to make room. When the new connection's address
+  already holds its share, it is one of that address's own; otherwise it is one that has come
+  least far (no whole TLS `ClientHello` yet, then a handshake under way, then no whole request),
+  from the address that holds the most places, the oldest of those. A closed connection counts
+  until its socket is closed (only when the connections that could make room are all closing
+  already is the new one closed instead). A member's connection holds a place only during its
+  TLS handshake, so members behind one address (NAT, or a load balancer that hides client
+  addresses) share that address's places only for that moment, and established member
+  connections are never closed to make room.
 - **Trust:** the token carries the fingerprint of the cluster's CA, so a joining node can't be
   tricked into joining another server; the token's secret proves the node may join. Each node
   gets a certificate valid for 90 days.
@@ -2710,8 +2722,9 @@ wayline cluster status
     the port ended. `handshake`: its TLS handshake didn't finish in time; `unauthenticated_lifetime`:
     a connection without a member certificate reached its time limit (5 s to its first request,
     10 s in all); `request_budget`: such a connection made its 2 requests; `unauthenticated_limit`:
-    such a connection was closed to make room for a newer one. The log says the same, at most once
-    a minute for each reason, with how many since its last line.
+    such a connection, or one whose TLS handshake wasn't done, was closed for lack of room (see
+    "Places on the cluster port"). The log says the same, at most once a minute for each reason,
+    with how many since its last line.
 
   The Helm chart's PrometheusRule alerts on a peer down for over a minute, configuration behind
   for over 30 s, failing syncs, and a certificate within 14 days of expiry.

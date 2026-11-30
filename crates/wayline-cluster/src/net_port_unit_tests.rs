@@ -3,8 +3,8 @@
 
 use super::*;
 
-/// REQ: CLU-001 — the production limits, and the test constructor keeps every ratio and the
-/// request budget.
+/// REQ: CLU-001 — the production limits, and the test constructor keeps every ratio, the request
+/// budget and the places.
 #[test]
 fn clu_001_limits_keep_their_ratios_when_scaled() {
     let s = Duration::from_secs;
@@ -17,6 +17,10 @@ fn clu_001_limits_keep_their_ratios_when_scaled() {
             unauthenticated_lifetime: s(10),
             grace: s(2),
             unauthenticated_requests: 2,
+            tls_places: 256,
+            tls_places_per_address: 32,
+            unauthenticated_places: 64,
+            unauthenticated_places_per_address: 16,
         }
     );
     let ms = Duration::from_millis;
@@ -28,7 +32,7 @@ fn clu_001_limits_keep_their_ratios_when_scaled() {
             first_request: ms(500),
             unauthenticated_lifetime: ms(1_000),
             grace: ms(200),
-            unauthenticated_requests: 2,
+            ..Limits::default()
         }
     );
     assert_eq!(Limits::default().tls_handshake, CONNECT_TIMEOUT);

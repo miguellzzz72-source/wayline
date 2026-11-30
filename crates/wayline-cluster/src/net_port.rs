@@ -34,6 +34,7 @@ use super::{
     H2_MAX_PENDING_ACCEPT_RESET_STREAMS, HEARTBEAT, OncePerMinute, handle, lines_ms, peer_node_id,
     reply,
 };
+use crate::admission::{Admission, Place, Progress, Signal};
 
 /// The production time limits, in seconds ([`Limits::scaled`] keeps their ratios).
 const CLIENT_HELLO_S: u32 = 5;
@@ -43,11 +44,25 @@ const LIFETIME_S: u32 = 10;
 const GRACE_S: u32 = 2;
 /// Requests a connection without a member certificate may make: a joining node makes one.
 const UNAUTHENTICATED_REQUESTS: u32 = 2;
+/// REQ: CLU-001, CLU-004 — the places of `admission.rs`: connections in their TLS handshake (a
+/// rustls handshake's state is small) and, per address group, a member's handshake and a
+/// joining node's few connections at once with room to spare.
+const TLS_PLACES: usize = 256;
+const TLS_PLACES_PER_ADDRESS: usize = 32;
+/// Connections without a member certificate after their handshake (each with its HTTP/2 state):
+/// a pod start makes two short ones, one after the other.
+const UNAUTHENTICATED_PLACES: usize = 64;
+const UNAUTHENTICATED_PLACES_PER_ADDRESS: usize = 16;
 
 const _: () = assert!(CLIENT_HELLO_S <= TLS_HANDSHAKE_S);
 const _: () = assert!(TLS_HANDSHAKE_S as u64 == CONNECT_TIMEOUT.as_secs());
 const _: () = assert!(FIRST_REQUEST_S <= LIFETIME_S && GRACE_S < LIFETIME_S);
 const _: () = assert!(UNAUTHENTICATED_REQUESTS >= 1);
+const _: () = assert!(0 < TLS_PLACES_PER_ADDRESS && TLS_PLACES_PER_ADDRESS <= TLS_PLACES);
+const _: () = assert!(
+    0 < UNAUTHENTICATED_PLACES_PER_ADDRESS
+        && UNAUTHENTICATED_PLACES_PER_ADDRESS <= UNAUTHENTICATED_PLACES
+);
 
 /// REQ: CLU-001 — the cluster port's limits. Production uses [`Limits::default`]; tests make them
 /// shorter with [`Limits::scaled`], which keeps their ratios. They are constants, not keys.
@@ -69,8 +84,19 @@ pub struct Limits {
     /// being made, gets this long to finish (2 s); then the connection is closed.
     pub grace: Duration,
     /// Requests such a connection may make (2): when the last comes in, the connection is sent
-    /// GOAWAY, and any further request gets `429` without being handled.
+    /// GOAWAY, and any further request isn't handled (`429`).
     pub unauthenticated_requests: u32,
+    /// REQ: CLU-001, CLU-004 — connections whose TLS handshake isn't done that the port holds at
+    /// once (256), a member's included (`admission.rs`). When it is full, an older one is closed
+    /// to make room.
+    pub tls_places: usize,
+    /// Of those, the ones one address group may hold (32): an IPv4 address, or an IPv6 /64.
+    pub tls_places_per_address: usize,
+    /// Connections without a member certificate the port holds at once after their TLS handshake
+    /// (64). When it is full, an older one is closed to make room.
+    pub unauthenticated_places: usize,
+    /// Of those, the ones one address group may hold (16).
+    pub unauthenticated_places_per_address: usize,
 }
 
 impl Default for Limits {
@@ -81,7 +107,8 @@ impl Default for Limits {
 
 impl Limits {
     /// The production limits with each of their seconds `second` long: with 100 ms, a connection
-    /// without a member certificate lives 1 s. Every ratio stays, and so does the request budget.
+    /// without a member certificate lives 1 s. Every ratio stays, and so do the request budget
+    /// and the places.
     pub fn scaled(second: Duration) -> Self {
         Self {
             client_hello: second.saturating_mul(CLIENT_HELLO_S),
@@ -90,7 +117,22 @@ impl Limits {
             unauthenticated_lifetime: second.saturating_mul(LIFETIME_S),
             grace: second.saturating_mul(GRACE_S),
             unauthenticated_requests: UNAUTHENTICATED_REQUESTS,
+            tls_places: TLS_PLACES,
+            tls_places_per_address: TLS_PLACES_PER_ADDRESS,
+            unauthenticated_places: UNAUTHENTICATED_PLACES,
+            unauthenticated_places_per_address: UNAUTHENTICATED_PLACES_PER_ADDRESS,
         }
+    }
+
+    /// REQ: CLU-001, CLU-004 — the two pools of places these limits give the port.
+    pub(super) fn admission(&self) -> Arc<Admission> {
+        Admission::new(
+            (self.tls_places, self.tls_places_per_address),
+            (
+                self.unauthenticated_places,
+                self.unauthenticated_places_per_address,
+            ),
+        )
     }
 }
 
@@ -182,7 +224,9 @@ pub enum PortEnd {
     UnauthenticatedLifetime,
     /// A connection without a member certificate made its two requests.
     RequestBudget,
-    /// A connection without a member certificate was closed to make room for a newer one.
+    /// A connection without a member certificate, or one whose TLS handshake wasn't done, was
+    /// closed for lack of room (`admission.rs`): to make room for a newer one, or a new one when
+    /// the places that could make room were all closing already.
     UnauthenticatedLimit,
 }
 
@@ -313,7 +357,7 @@ impl Cluster {
 
     /// Counts a connection the port ended for `why` and logs it: the first, then at most one line
     /// a minute for each reason, with how many since the last.
-    fn port_end(&self, why: PortEnd, limits: &Limits) {
+    pub(super) fn port_end(&self, why: PortEnd, limits: &Limits) {
         let Some(n) = self.port.record(why, lines_ms()) else {
             return;
         };
@@ -344,7 +388,7 @@ impl Cluster {
             PortEnd::UnauthenticatedLimit => warn!(
                 reason,
                 ended = n,
-                "cluster port: closed {n} connection(s) without a member certificate to make room for newer ones, since the last such line (counted in wayline_cluster_port_ended_total; logged at most once a minute)"
+                "cluster port: closed {n} connection(s) without a member certificate or still in their TLS handshake for lack of room (to make room for newer ones), since the last such line (counted in wayline_cluster_port_ended_total; logged at most once a minute)"
             ),
         }
     }
@@ -359,6 +403,9 @@ struct Requests {
     working: AtomicU32,
     /// Notified when the budget's last request comes in.
     used_up: Notify,
+    /// The connection's place: a whole request moves it up in the order places end in
+    /// (`admission.rs`).
+    seat: Option<Arc<Signal>>,
 }
 
 /// A request's body is still coming in.
@@ -387,6 +434,9 @@ impl RequestMark {
     /// The request's whole body has come in. Counted first and taken back if the handler had
     /// already returned, so a race with [`Handling`] never takes the count below zero.
     fn whole_body(&self) {
+        if let Some(seat) = &self.conn.seat {
+            seat.advance(Progress::Served);
+        }
         self.conn.working.fetch_add(1, Ordering::AcqRel);
         if self
             .state
@@ -462,20 +512,31 @@ impl Body for TrackedBody {
 type Io = TokioIo<tokio_rustls::server::TlsStream<TcpStream>>;
 
 /// REQ: CLU-001, CLU-004 — one connection on the cluster port, from its accept: its TLS handshake
-/// within the limits, then its kind, then its HTTP/2.
+/// within the limits, then its kind, then its HTTP/2. `place` is its place in the TLS pool, taken
+/// at its accept; it is given back (dropped) only once the connection's socket is closed, so the
+/// pools bound open sockets.
 pub(super) async fn connection(
     cluster: &Arc<Cluster>,
     sock: TcpStream,
     remote: SocketAddr,
     tls: Arc<ServerConfig>,
     limits: &Limits,
+    place: Place,
 ) {
     let accepted = Instant::now();
     let handshake = cluster.port.open(PortKind::Handshake);
     // REQ: CLU-001 — the `ClientHello` first, on its own deadline, then the rest of the handshake
-    // with the same TLS settings as before.
+    // with the same TLS settings as before. Either step ends at once when the connection's place
+    // is taken for a newer one (its socket is closed as the step's future is dropped).
     let hello = tokio_rustls::LazyConfigAcceptor::new(rustls::server::Acceptor::default(), sock);
-    let start = match tokio::time::timeout_at(accepted + limits.client_hello, hello).await {
+    let start = tokio::select! {
+        r = tokio::time::timeout_at(accepted + limits.client_hello, hello) => r,
+        () = place.signal().closed() => {
+            cluster.port_end(PortEnd::UnauthenticatedLimit, limits);
+            return;
+        }
+    };
+    let start = match start {
         Ok(Ok(start)) => start,
         Ok(Err(e)) => {
             debug!(%remote, "cluster TLS handshake failed: {e}");
@@ -486,8 +547,16 @@ pub(super) async fn connection(
             return;
         }
     };
+    place.signal().advance(Progress::InTls);
     let rest = start.into_stream(tls);
-    let stream = match tokio::time::timeout_at(accepted + limits.tls_handshake, rest).await {
+    let stream = tokio::select! {
+        r = tokio::time::timeout_at(accepted + limits.tls_handshake, rest) => r,
+        () = place.signal().closed() => {
+            cluster.port_end(PortEnd::UnauthenticatedLimit, limits);
+            return;
+        }
+    };
+    let stream = match stream {
         Ok(Ok(stream)) => stream,
         Ok(Err(e)) => {
             debug!(%remote, "cluster TLS handshake failed: {e}");
@@ -512,6 +581,9 @@ pub(super) async fn connection(
     let member = peer.as_deref().is_some_and(|id| !cluster.is_removed(id));
     let io = TokioIo::new(stream);
     if member {
+        // REQ: CLU-001 — a member's connection gives its TLS place back and holds none: the pools
+        // never count, and never close, an established member connection.
+        drop(place);
         let _open = cluster.port.open(PortKind::Member);
         let c = Arc::clone(cluster);
         let svc = hyper::service::service_fn(move |req| {
@@ -520,10 +592,23 @@ pub(super) async fn connection(
         });
         let _ = member_h2().serve_connection(io, svc).await;
     } else {
+        // REQ: CLU-001, CLU-004 — from the TLS pool to the unauthenticated one, in one step.
+        let place = match place.promote() {
+            Ok(place) => place,
+            Err(place) => {
+                drop(io);
+                drop(place);
+                cluster.port_end(PortEnd::UnauthenticatedLimit, limits);
+                return;
+            }
+        };
         let _open = cluster.port.open(PortKind::Unauthenticated);
-        if let Some(why) = unauthenticated(cluster, io, peer, limits, tls_end).await {
+        let why = unauthenticated(cluster, io, peer, limits, tls_end, place.signal()).await;
+        if let Some(why) = why {
             cluster.port_end(why, limits);
         }
+        // The socket is closed (`unauthenticated` dropped it); now the place goes back.
+        drop(place);
     }
 }
 
@@ -531,15 +616,22 @@ pub(super) async fn connection(
 /// `tls_end`, within its limits: its first request within [`Limits::first_request`], GOAWAY when
 /// its last allowed request comes in, and its end at [`Limits::unauthenticated_lifetime`]
 /// (GOAWAY; a request that has its whole body gets [`Limits::grace`]; then the connection is
-/// closed, whether the client went away or not). Why the port ended it, if it did.
+/// closed, whether the client went away or not). When `seat` (its place) is taken for a newer
+/// connection it is closed at once, with no GOAWAY. Why the port ended it, if it did: a connection
+/// counts once, for the first reason, except that a close for a newer connection always counts as
+/// that (it is what closed it).
 async fn unauthenticated(
     cluster: &Arc<Cluster>,
     io: Io,
     peer: Option<String>,
     limits: &Limits,
     tls_end: Instant,
+    seat: &Arc<Signal>,
 ) -> Option<PortEnd> {
-    let reqs = Arc::new(Requests::default());
+    let reqs = Arc::new(Requests {
+        seat: Some(Arc::clone(seat)),
+        ..Requests::default()
+    });
     let (c, r, budget) = (
         Arc::clone(cluster),
         Arc::clone(&reqs),
@@ -576,6 +668,7 @@ async fn unauthenticated(
     loop {
         tokio::select! {
             _ = conn.as_mut() => return ended,
+            () = seat.closed() => return Some(PortEnd::UnauthenticatedLimit),
             () = reqs.used_up.notified(), if ended.is_none() => {
                 conn.as_mut().graceful_shutdown();
                 ended = Some(PortEnd::RequestBudget);
@@ -591,7 +684,10 @@ async fn unauthenticated(
     }
     conn.as_mut().graceful_shutdown();
     if reqs.working.load(Ordering::Acquire) > 0 {
-        let _ = tokio::time::timeout(limits.grace, conn.as_mut()).await;
+        tokio::select! {
+            _ = tokio::time::timeout(limits.grace, conn.as_mut()) => {}
+            () = seat.closed() => return Some(PortEnd::UnauthenticatedLimit),
+        }
     } else {
         // One more turn, so the GOAWAY goes out before the connection is closed.
         std::future::poll_fn(|cx| {
@@ -610,3 +706,7 @@ mod tests;
 #[cfg(test)]
 #[path = "net_port_unit_tests.rs"]
 mod unit_tests;
+
+#[cfg(test)]
+#[path = "net_port_churn_tests.rs"]
+mod churn_tests;
