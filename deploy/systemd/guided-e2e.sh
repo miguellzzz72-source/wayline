@@ -247,6 +247,54 @@ if help_match "$E/help-missing.sh" > "$E/help-missing.out" 2>&1; then
 fi
 grep -q -- '< --keep-resolver' "$E/help-missing.out" || { cat "$E/help-missing.out"; fail "ops_004_help_options_match: the option the Chinese --help lacks isn't named"; }
 echo "ok ops_004_help_options_match"
+# REQ: OPS-004 — a yes/no answer means what it says. In Chinese, 是, 是的, 好, 对 and the full-width
+# ｙ/Ｙ are yes; 否, 不, 不要 and the full-width ｎ/Ｎ are no; anything else is asked again (three
+# tries, then the default). English keeps its rule. Checked on the two questions that change the
+# machine's resolver, cut out of install.sh with the catalogs: uninstall's "restore systemd-resolved?"
+# (yes_no, default y) and the [Y/n] question about the stub listener (stub_answer); and end to end
+# at the walk-through's step 5 and its last question.
+sed -n '/^# BEGIN i18n/,/^# END i18n/p' deploy/systemd/install.sh > "$E/yn-i18n.sh"
+sed -n '/^# BEGIN yes-no/,/^# END yes-no/p' deploy/systemd/install.sh > "$E/yn.sh"
+grep -q '^stub_answer()' "$E/yn.sh" || fail "ops_004_yes_no_answers_mean_what_they_say: install.sh has no yes-no block with stub_answer"
+yn() { # lang question answers: what the question prints, then =yes or =no on a line of its own
+  printf '%b' "$3" | UI_LANG="$1" sh -c 'set -eu; . "$1"; . "$2"
+    case "$3" in
+      restore) if yes_no ask_restore_resolver y; then printf "\n=yes\n"; else printf "\n=no\n"; fi ;;
+      stub) msgf ask_disable_stub; stub_answer; printf "\n=%s\n" "$DISABLE_STUB" ;;
+    esac' sh "$E/yn-i18n.sh" "$E/yn.sh" "$2" 2>&1
+}
+yn_is() { # lang question answers expected [times asked again]
+  local out got again
+  out=$(yn "$1" "$2" "$3") || { printf '%s\n' "$out"; fail "ops_004_yes_no_answers_mean_what_they_say: $1 $2 '$3' exited non-zero"; }
+  got=$(printf '%s\n' "$out" | sed -n 's/^=//p')
+  again=$(printf '%s\n' "$out" | grep -c -e 'Please answer y or n' -e '请输入 y（是）或 n（否）' || true)
+  { [ "$got" = "$4" ] && [ "$again" = "${5:-0}" ]; } \
+    || { printf '%s\n' "$out"; fail "ops_004_yes_no_answers_mean_what_they_say: $1 $2 '$3' gave '$got', asked again $again times; expected $4, ${5:-0}"; }
+}
+# English: as before, never asked again (y or yes is yes at the restore question, n or no is no at
+# the [Y/n] one, whatever else is typed).
+for a in 'y' 'yes' ''; do yn_is en restore "$a\n" yes; done
+for a in 'n' 'x' '是'; do yn_is en restore "$a\n" no; done
+for a in '' 'y' 'x' '否'; do yn_is en stub "$a\n" yes; done
+for a in 'n' 'no'; do yn_is en stub "$a\n" no; done
+# Chinese, both questions.
+for q in restore stub; do
+  for a in '是' '是的' '好' '对' 'ｙ' 'Ｙ' 'y' 'yes' ''; do yn_is zh-Hans "$q" "$a\n" yes; done
+  for a in '否' '不' '不要' 'ｎ' 'Ｎ' 'n' 'No'; do yn_is zh-Hans "$q" "$a\n" no; done
+  yn_is zh-Hans "$q" 'x\n否\n' no 1
+  yn_is zh-Hans "$q" 'x\nx\nx\n' yes 2
+done
+# End to end in Chinese: 否 at step 5 leaves systemd-resolved as it is, 是 at the last question writes
+# the config; 是 at step 5 turns the stub off.
+printf '2\n\n\n\n\n否\n\n\n\n是\n' | sh deploy/systemd/install.sh --lang zh-Hans --interactive --config-only "$E/yn-walk-no.toml" > "$E/yn-walk-no.out" 2>&1 \
+  || { cat "$E/yn-walk-no.out"; fail "ops_004_yes_no_answers_mean_what_they_say: walk-through: exited non-zero"; }
+{ [ -f "$E/yn-walk-no.toml" ] && grep -q 'resolved：  保持原样' "$E/yn-walk-no.out"; } \
+  || { cat "$E/yn-walk-no.out"; fail "ops_004_yes_no_answers_mean_what_they_say: walk-through: 否 at step 5 or 是 at the last question read the wrong way"; }
+printf '2\n\n\n\n\n是\n\n\n\n是\n' | sh deploy/systemd/install.sh --lang zh-Hans --interactive --config-only "$E/yn-walk-yes.toml" > "$E/yn-walk-yes.out" 2>&1 \
+  || { cat "$E/yn-walk-yes.out"; fail "ops_004_yes_no_answers_mean_what_they_say: walk-through: exited non-zero"; }
+{ [ -f "$E/yn-walk-yes.toml" ] && grep -q 'resolved：  若它占用 53 端口' "$E/yn-walk-yes.out"; } \
+  || { cat "$E/yn-walk-yes.out"; fail "ops_004_yes_no_answers_mean_what_they_say: walk-through: 是 at step 5 read the wrong way"; }
+echo "ok ops_004_yes_no_answers_mean_what_they_say"
 
 # Without a terminal (piped or automated) nothing is asked: the starter config.
 sh deploy/systemd/install.sh --config-only "$E/piped.toml" < /dev/null > "$E/piped.out" 2>&1
