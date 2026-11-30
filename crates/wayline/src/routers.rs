@@ -129,7 +129,7 @@ pub(crate) fn read_in_round(
     let due = if failing {
         let wait = entry_backoff_secs(backoff.failures);
         // REQ: T8.2, FLT-006 (ADR-208) — after a failed sign-in, the whole wait whatever the box's
-        // own interval: a wrong password is never sent more often than every 240 s.
+        // own interval: a wrong password is retried after 15, 30, 60 and 120 s, then every 240 s.
         if backoff.sign_in { wait } else { wait.min(own) }
     } else {
         own
