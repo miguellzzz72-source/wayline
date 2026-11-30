@@ -16,7 +16,10 @@
    curl -fsSL -o /mnt/user/appdata/wayline/config/wayline.toml \
      https://raw.githubusercontent.com/miguellzzz72-source/wayline/main/deploy/compose/wayline.toml
    ```
-   Without a `wayline.toml` the built-in defaults apply.
+   The template mounts this folder at `/etc/wayline` inside the container, so Wayline reads
+   it as `/etc/wayline/wayline.toml`, the path it looks for by default. (Unraid's template page
+   shows the host folder in the field and the container path under it.) Without a
+   `wayline.toml` the built-in defaults apply.
 3. **Docker → Add Container**, pick **Wayline** under *Template*, set **Fixed IP address** to a
    free address on your LAN, and **Apply**.
 4. Open the web UI (the container's icon → **WebUI**) and sign in with the setup token in
