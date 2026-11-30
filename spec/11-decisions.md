@@ -4105,7 +4105,7 @@ REQ: DNS-003, CLU-001.
 
 ## ADR-215 — DoH requests have a deadline and idle connections close, like the DoT listener's (Proposed)
 
-**Context:** The `tcp` and `dot` listeners close a connection that sends nothing for 10 s, and one whose client stops taking its answers (RFC 7766 §6.2.3; "Slow and silent clients" in `docs/running.md`). The `doh` listener had no such limits: a POST's body was read without a deadline, an answer waited without one for its client to make room for it, and an HTTP/2 connection with no request on it stayed open for as long as its client answered PINGs. hyper has no per-request deadline for HTTP/2, and while an answer waits for flow-control room hyper doesn't poll its body again, so a deadline inside the body can't end that request.
+**Context:** The `tcp` and `dot` listeners close a connection that sends nothing for 10 s, and one whose client stops taking its answers (RFC 7766 §6.2.3; "Slow and silent clients" in `docs/running.md`). The `doh` listener follows the same contract over HTTP/2 and HTTP/1.1: a deadline for what a request waits on from its client, an idle limit for its connections, and a grace for the requests of a connection it ends. hyper has no per-request deadline for HTTP/2, and while an answer waits for flow-control room hyper doesn't poll its body again, so a deadline inside the body can't end that request.
 
 **Decision:**
 - A POST has 10 s (the `tcp` listener's idle timeout, the same constant) to send its whole body. Past that it is answered 408 (Request Timeout) on its own stream, and the connection's other requests go on. On HTTP/1.1 the same request gets the same 408.
