@@ -569,7 +569,8 @@ async fn host_list(
 /// the host entries (a full read, so it is asked again only after a backoff; signed in, the host
 /// list, or anything after the box was sent the credentials, ADR-208) or before them (the
 /// description, the count, or the signed-in list path before the credentials went out: a request
-/// or two, asked again at the routers' quick pace).
+/// or two, asked again at the routers' quick pace). A MikroTik router's read fails in the same
+/// three ways (ADR-224, `routers::mikrotik_answer`).
 #[derive(Debug)]
 pub(super) struct Failed {
     pub(super) message: String,
@@ -580,7 +581,7 @@ pub(super) struct Failed {
 }
 
 impl Failed {
-    fn before(message: String) -> Self {
+    pub(super) fn before(message: String) -> Self {
         Self {
             message,
             in_entries: false,
@@ -588,7 +589,7 @@ impl Failed {
         }
     }
 
-    fn in_entries(message: String) -> Self {
+    pub(super) fn in_entries(message: String) -> Self {
         Self {
             message,
             in_entries: true,
@@ -597,7 +598,7 @@ impl Failed {
     }
 
     /// REQ: T8.2, FLT-006 (ADR-208) — a read that failed after the box was sent the credentials.
-    fn after_sign_in(message: String) -> Self {
+    pub(super) fn after_sign_in(message: String) -> Self {
         Self {
             message,
             in_entries: true,

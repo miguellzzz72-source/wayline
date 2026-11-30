@@ -33,6 +33,7 @@ use wayline_config::{RouterConfig, RouterKind};
 use tracing::{debug, info, warn};
 
 use crate::devices::{Lease, Leases};
+use fritzbox::Failed;
 
 /// How often the routers in effect are compared with the ones last read (ADR-181).
 const CHANGE_CHECK: Duration = Duration::from_secs(5);
@@ -113,7 +114,9 @@ pub(crate) fn next_poll_secs(failing: bool, interval: u32, identifies: bool) -> 
 /// (every 15 s) while no read since its last answer failed in the host entries (its reads failed
 /// before them, at the description or the count); after [`entry_backoff_secs`] (at most its own
 /// interval, except after a failed sign-in: ADR-208) once `backoff.failures` reads since its last
-/// answer failed in them, each of which was a full read.
+/// answer failed in them, each of which was a full read. A MikroTik router whose reads fail backs
+/// off the same way (ADR-224): each read is a RouterOS login, so one the router answered with
+/// anything but its leases counts as a failed sign-in.
 pub(crate) fn read_in_round(
     r: &RouterConfig,
     failing: bool,
@@ -123,7 +126,9 @@ pub(crate) fn read_in_round(
     pace: u32,
     identifies: bool,
 ) -> bool {
-    if r.kind != RouterKind::Fritzbox || (failing && backoff.failures == 0) {
+    // REQ: T8.2, FLT-006 (ADR-224) — a MikroTik router that is failing backs off as a FRITZ!Box does.
+    let backs_off = r.kind == RouterKind::Fritzbox || (r.kind == RouterKind::Mikrotik && failing);
+    if !backs_off || (failing && backoff.failures == 0) {
         return true;
     }
     let Some(last) = last_read else {
@@ -144,14 +149,16 @@ pub(crate) fn read_in_round(
 /// REQ: T8.2, FLT-006 (ADR-207, ADR-208) — a FRITZ!Box's backoff: how many reads since its last
 /// answer failed in its host entries (each a full read; signed in, the host list, or anything after
 /// the box was sent the credentials), and whether the last of them failed at the sign-in (then the
-/// wait isn't cut to the box's own interval: [`read_in_round`]).
+/// wait isn't cut to the box's own interval: [`read_in_round`]). A MikroTik router's, alike
+/// (ADR-224: every read of it fails "in the entries", and at the sign-in once the router answered).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct Backoff {
     pub(crate) failures: u32,
     pub(crate) sign_in: bool,
 }
 
-/// REQ: T8.2, FLT-006 (ADR-183, ADR-207) — how long a FRITZ!Box waits before it is asked again
+/// REQ: T8.2, FLT-006 (ADR-183, ADR-207, ADR-224) — how long a FRITZ!Box (or a MikroTik router)
+/// waits before it is asked again
 /// once `failures` reads since its last answer have failed in its host entries: 15, 30, 60, 120,
 /// then 240 seconds, until a read succeeds. A box read every 600 s while it identifies devices gets five tries (the read that
 /// failed, then four) before its last answer is 900 s old ([`STALE_AFTER_S`]).
@@ -725,40 +732,85 @@ pub(crate) fn mikrotik_leases(v: &Value, max_age: Option<u64>) -> Polled {
     split_known(now, known.into_iter().map(|(_, d)| d).collect())
 }
 
-/// One poll of a MikroTik router (RouterOS v7.1+, the `www-ssl` or `www` service).
+/// REQ: T8.2, FLT-006 (ADR-224) — the time one MikroTik read has: its request, the answer's head
+/// and its body.
+const MIKROTIK_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// REQ: T8.2, FLT-006 (ADR-224) — a MikroTik router's answer to `req` (its status and at most
+/// `max` bytes of body), within [`MIKROTIK_TIMEOUT`]. Every request carries the password (HTTP
+/// Basic) and RouterOS logs each one as a login, so a failure once the router answered (it checked
+/// the password) is a failed sign-in, which backs off whatever the router's interval
+/// ([`Failed::after_sign_in`]); a read that got no answer (no address, no connection, TLS, nothing
+/// in time) backs off up to the router's interval ([`Failed::in_entries`]). Which of the two is
+/// told by whether an answer came, never by an error's text. `url` names the request in errors.
+async fn mikrotik_answer(
+    client: &wayline_filter::fetch::Client,
+    req: http::Request<Vec<u8>>,
+    url: &str,
+    max: u64,
+) -> Result<(http::StatusCode, Vec<u8>), Failed> {
+    let deadline = tokio::time::Instant::now() + MIKROTIK_TIMEOUT;
+    let (head, mut body) = tokio::time::timeout_at(deadline, client.request_stream(req))
+        .await
+        .map_err(|_| Failed::in_entries(format!("{url}: timed out")))?
+        .map_err(|e| Failed::in_entries(format!("{url}: {}", e.message)))?;
+    let mut data = Vec::new();
+    loop {
+        let chunk = match tokio::time::timeout_at(deadline, body.next_chunk()).await {
+            Err(_) => return Err(Failed::after_sign_in(format!("{url}: timed out"))),
+            Ok(None) => return Ok((head.status, data)),
+            Ok(Some(Err(e))) => return Err(Failed::after_sign_in(format!("{url}: {}", e.message))),
+            Ok(Some(Ok(chunk))) => chunk,
+        };
+        if data.len() as u64 + chunk.len() as u64 > max {
+            return Err(Failed::after_sign_in(format!(
+                "{url}: the answer is larger than {max} bytes"
+            )));
+        }
+        data.extend_from_slice(&chunk);
+    }
+}
+
+/// One poll of a MikroTik router (RouterOS v7.1+, the `www-ssl` or `www` service). REQ: T8.2,
+/// FLT-006 (ADR-224) — a failure before any request (no password file) is asked again in every
+/// round; how a failed request backs off: [`mikrotik_answer`].
 async fn poll_mikrotik(
     client: &wayline_filter::fetch::Client,
     c: &RouterConfig,
-) -> Result<Polled, String> {
+) -> Result<Polled, Failed> {
     let base = c.url.trim_end_matches('/');
     let user = c
         .username
         .as_deref()
-        .ok_or("set username and password_file")?;
-    let pass = secret(c.password_file.as_ref())?.ok_or("set password_file")?;
+        .ok_or_else(|| Failed::before("set username and password_file".to_owned()))?;
+    let pass = secret(c.password_file.as_ref())
+        .map_err(Failed::before)?
+        .ok_or_else(|| Failed::before("set password_file".to_owned()))?;
     let auth = format!("Basic {}", base64(format!("{user}:{pass}").as_bytes()));
+    let leases = format!("{base}/rest/ip/dhcp-server/lease");
     // Only the fields used, so a router with thousands of leases answers less.
-    let url = format!(
-        "{base}/rest/ip/dhcp-server/lease?.proplist=address,active-address,mac-address,active-mac-address,host-name,comment,status,dynamic,disabled,last-seen"
-    );
-    let req = http::Request::get(url.as_str())
-        .header("authorization", auth.as_str())
-        .header("accept", "application/json")
-        .body(Vec::new())
-        .map_err(|e| e.to_string())?;
-    let (status, _, v) = call(client, req).await?;
+    let req = http::Request::get(format!(
+        "{leases}?.proplist=address,active-address,mac-address,active-mac-address,host-name,comment,status,dynamic,disabled,last-seen"
+    ))
+    .header("authorization", auth.as_str())
+    .header("accept", "application/json")
+    .body(Vec::new())
+    .map_err(|e| Failed::before(e.to_string()))?;
+    let (status, body) = mikrotik_answer(client, req, &leases, MAX_ANSWER).await?;
+    // REQ: T8.2, FLT-006 (ADR-224) — the router answered: every failure from here backs off.
     if status == http::StatusCode::UNAUTHORIZED || status == http::StatusCode::FORBIDDEN {
-        return Err(format!(
+        return Err(Failed::after_sign_in(format!(
             "{base}: HTTP {status} (check the username, the password, and that the user's group has the read, api and rest-api policies)"
-        ));
+        )));
     }
     if status == http::StatusCode::NOT_FOUND {
-        return Err(format!(
+        return Err(Failed::after_sign_in(format!(
             "{base}/rest: HTTP 404 (the REST API needs RouterOS v7.1 or later)"
-        ));
+        )));
     }
+    let v: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
     if !status.is_success() || !v.is_array() {
-        return Err(format!("{base}/rest/ip/dhcp-server/lease: HTTP {status}"));
+        return Err(Failed::after_sign_in(format!("{leases}: HTTP {status}")));
     }
     let max_age = (c.offline_days > 0).then(|| u64::from(c.offline_days) * 86_400);
     Ok(mikrotik_leases(&v, max_age))
@@ -1121,7 +1173,12 @@ pub(crate) async fn run(
             let result = match r.kind {
                 RouterKind::Unifi => poll_unifi(&client, r).await,
                 RouterKind::Opnsense => poll_opnsense(&client, r).await,
-                RouterKind::Mikrotik => poll_mikrotik(&client, r).await,
+                // REQ: T8.2, FLT-006 (ADR-224) — a failed read backs off as a FRITZ!Box's does.
+                RouterKind::Mikrotik => poll_mikrotik(&client, r).await.map_err(|failed| {
+                    in_entries = failed.in_entries;
+                    sign_in = failed.sign_in;
+                    failed.message
+                }),
                 RouterKind::Fritzbox => fritzbox::poll(&client, r)
                     .await
                     .map(|(polled, n)| {
@@ -1221,6 +1278,10 @@ pub(crate) async fn run(
         }
     }
 }
+
+#[cfg(test)]
+#[path = "routers/mikrotik_tests.rs"]
+mod mikrotik_tests;
 
 #[cfg(test)]
 mod tests {
