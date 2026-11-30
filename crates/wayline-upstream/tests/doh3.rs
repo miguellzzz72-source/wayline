@@ -1,16 +1,20 @@
 //! UPS-002 (T7.8) — DoH over HTTP/3 upstreams (`h3://`) against Wayline's own HTTP/3
-//! listener with the test CA: answers, ID 0, custom paths, certificate checks.
+//! listener with the test CA: answers, ID 0, custom paths, certificate checks; and (ADR-213),
+//! against a small local HTTP/3 server that closes connections on cue, a request that finds
+//! its reused connection gone is sent once more on a new one.
 
 #![allow(clippy::unwrap_used)]
 
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
-use rustls::pki_types::CertificateDer;
+use bytes::{Buf, Bytes};
+use quinn::crypto::rustls::QuicServerConfig;
 use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use wayline_net::{CertStore, Doh3Config, Doh3Server, RequestMeta, Response};
 use wayline_proto::{NameBuf, ResponseBuilder, parse_query, rcode, rtype, summarize};
 use wayline_upstream::{Endpoint, Protocol, Question, TlsOptions, Upstream, UpstreamOptions};
@@ -107,4 +111,138 @@ async fn ups_002_doh3_upstream() {
             .is_err()
     );
     server.shutdown().await;
+}
+
+fn answer(req: &[u8]) -> Option<Vec<u8>> {
+    let q = parse_query(req).ok()?;
+    let mut out = [0u8; 512];
+    let mut b = ResponseBuilder::new(&q, &mut out, rcode::NOERROR).ok()?;
+    b.answer_a(60, Ipv4Addr::new(192, 0, 2, 33)).ok()?;
+    let len = b.finish(None).ok()?;
+    Some(out[..len].to_vec())
+}
+
+/// What the closing server saw: handshakes completed, requests accepted.
+#[derive(Debug, Default)]
+struct Seen {
+    conns: AtomicU32,
+    requests: AtomicU32,
+}
+
+/// A small HTTP/3 DoH server (a throwaway certificate for `dns.test`) that closes a connection
+/// when it accepts that connection's `close_on`-th request (1-based), and answers the requests
+/// before it. Returns its address, what it saw, and the certificate to trust.
+fn closing_h3_server(close_on: u32) -> (SocketAddr, Arc<Seen>, CertificateDer<'static>) {
+    let c = rcgen::generate_simple_self_signed(vec!["dns.test".into()]).unwrap();
+    let der = c.cert.der().clone();
+    let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(c.signing_key.serialize_der()));
+    let mut tls = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_protocol_versions(&[&rustls::version::TLS13])
+    .unwrap()
+    .with_no_client_auth()
+    .with_single_cert(vec![der.clone()], key)
+    .unwrap();
+    tls.alpn_protocols = vec![b"h3".to_vec()];
+    let cfg = quinn::ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tls).unwrap()));
+    let ep = quinn::Endpoint::server(cfg, "127.0.0.1:0".parse().unwrap()).unwrap();
+    let addr = ep.local_addr().unwrap();
+    let seen = Arc::new(Seen::default());
+    let counts = Arc::clone(&seen);
+    tokio::spawn(async move {
+        while let Some(incoming) = ep.accept().await {
+            let counts = Arc::clone(&counts);
+            tokio::spawn(async move {
+                let Ok(conn) = incoming.await else { return };
+                counts.conns.fetch_add(1, Ordering::SeqCst);
+                let Ok(mut h3c) = h3::server::builder()
+                    .build::<_, Bytes>(h3_quinn::Connection::new(conn.clone()))
+                    .await
+                else {
+                    return;
+                };
+                let mut nth = 0;
+                while let Ok(Some(resolver)) = h3c.accept().await {
+                    nth += 1;
+                    counts.requests.fetch_add(1, Ordering::SeqCst);
+                    if nth == close_on {
+                        conn.close(quinn::VarInt::from_u32(0x100), b"going away");
+                        return;
+                    }
+                    tokio::spawn(async move {
+                        let Ok((_, mut stream)) = resolver.resolve_request().await else {
+                            return;
+                        };
+                        let mut body = Vec::new();
+                        while let Ok(Some(mut chunk)) = stream.recv_data().await {
+                            while chunk.has_remaining() {
+                                let part = chunk.chunk();
+                                body.extend_from_slice(part);
+                                let n = part.len();
+                                chunk.advance(n);
+                            }
+                        }
+                        let Some(a) = answer(&body) else { return };
+                        let resp = http::Response::builder()
+                            .status(200)
+                            .header("content-type", "application/dns-message")
+                            .body(())
+                            .unwrap();
+                        if stream.send_response(resp).await.is_ok() {
+                            let _ = stream.send_data(Bytes::from(a)).await;
+                            let _ = stream.finish().await;
+                        }
+                    });
+                }
+            });
+        }
+    });
+    (addr, seen, der)
+}
+
+fn closing_upstream(addr: SocketAddr, der: CertificateDer<'static>) -> Upstream {
+    let ep = Endpoint::parse(&format!("h3://{addr}/dns-query")).unwrap();
+    let trusted = TlsOptions {
+        extra_roots: vec![der],
+    };
+    Upstream::build(1, "h3", ep, &opts("dns.test"), &trusted).unwrap()
+}
+
+/// REQ: UPS-002 (ADR-213) — a reused HTTP/3 connection the server closes when the request
+/// arrives: the request is sent again, once, on a new connection, within the same attempt.
+#[tokio::test]
+async fn ups_002_doh3_a_connection_the_server_closes_on_a_request_is_retried_on_a_new_one() {
+    let (addr, seen, der) = closing_h3_server(2);
+    let up = closing_upstream(addr, der);
+    let first = up.exchange(&question(), Duration::from_secs(2)).await;
+    assert!(first.is_ok(), "{first:?}");
+    let resp = up
+        .exchange(&question(), Duration::from_secs(2))
+        .await
+        .expect("answered on a new connection");
+    assert_eq!(summarize(&resp).unwrap().answers, 1);
+    assert_eq!(seen.conns.load(Ordering::SeqCst), 2, "two connections");
+    assert_eq!(seen.requests.load(Ordering::SeqCst), 3);
+}
+
+/// REQ: UPS-002 (ADR-213) — a new HTTP/3 connection is never retried: a server that closes
+/// each connection on its first request sees each request once.
+#[tokio::test]
+async fn ups_002_doh3_a_new_connection_the_server_closes_is_not_retried() {
+    let (addr, seen, der) = closing_h3_server(1);
+    let up = closing_upstream(addr, der);
+    for _ in 0..3 {
+        assert!(
+            up.exchange(&question(), Duration::from_secs(2))
+                .await
+                .is_err()
+        );
+    }
+    assert_eq!(seen.conns.load(Ordering::SeqCst), 3);
+    assert_eq!(
+        seen.requests.load(Ordering::SeqCst),
+        3,
+        "each request sent once"
+    );
 }
