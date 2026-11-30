@@ -1972,6 +1972,51 @@ fn t8_2_fritzbox_url_is_an_origin_and_subnets_are_fritzbox_only() {
     assert!(paths(&load_str(unifi).unwrap_err()).contains(&"router[0].client_subnets"));
 }
 
+/// REQ: FLT-006 (ADR-207) — a FRITZ!Box client network wider than /16 or outside the private ranges
+/// is warned about at load, and still loads; a private network of /16 or narrower isn't.
+#[test]
+fn t8_2_fritzbox_wide_or_public_client_networks_are_warned() {
+    let warned = |subnets: &str| -> Vec<String> {
+        let config = format!(
+            "[[router]]\nname = \"box\"\ntype = \"fritzbox\"\nurl = \"http://192.168.40.1:49000\"\nclient_subnets = {subnets}\n"
+        );
+        load_str(&config)
+            .unwrap_or_else(|e| panic!("{subnets}: {e:?}"))
+            .warnings
+            .into_iter()
+            .filter(|w| w.starts_with("router[0].client_subnets:"))
+            .collect()
+    };
+    for quiet in [
+        r#"["192.168.40.0/24"]"#,
+        r#"["10.20.0.0/16"]"#,
+        r#"["172.16.5.0/24", "192.168.0.0/16"]"#,
+    ] {
+        assert_eq!(warned(quiet), Vec::<String>::new(), "{quiet}");
+    }
+    for (subnets, why) in [
+        (r#"["10.0.0.0/8"]"#, "wider than /16"),
+        (r#"["0.0.0.0/0"]"#, "wider than /16"),
+        (r#"["192.168.0.0/15"]"#, "wider than /16"),
+        (r#"["203.0.113.0/24"]"#, "outside the private ranges"),
+        (r#"["100.64.0.0/24"]"#, "outside the private ranges"),
+        (r#"["172.32.0.0/24"]"#, "outside the private ranges"),
+    ] {
+        let w = warned(subnets);
+        assert_eq!(w.len(), 1, "{subnets}: {w:?}");
+        assert!(w[0].contains(why), "{subnets}: {w:?}");
+        assert!(
+            w[0].contains("list only the networks behind this box"),
+            "{w:?}"
+        );
+    }
+    // One warning for each network that needs one.
+    assert_eq!(
+        warned(r#"["192.168.40.0/24", "198.51.100.0/24", "10.0.0.0/12"]"#).len(),
+        2
+    );
+}
+
 /// A TLS `doh` listener on all addresses, for the ADR-194 tests to add keys to.
 const DOH_TLS: &str = "[[listen]]\nproto = \"doh\"\naddr = \"0.0.0.0:443\"\ntls = { cert = \"/etc/wayline/tls.crt\", key = \"/etc/wayline/tls.key\" }\n";
 

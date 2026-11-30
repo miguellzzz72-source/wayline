@@ -316,6 +316,22 @@ fn routers(cfg: &Config, r: &mut Report<'_>) {
     }
 }
 
+/// REQ: FLT-006 (ADR-207) — why a FRITZ!Box client network is warned about: wider than /16, or
+/// outside the private ranges (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16). From /16 on, the first
+/// 16 bits decide that for every address of the network.
+fn wide_or_public(net: &crate::Cidr) -> Option<&'static str> {
+    let std::net::IpAddr::V4(addr) = net.addr else {
+        return None;
+    };
+    if net.prefix < 16 {
+        Some("is wider than /16")
+    } else if !addr.is_private() {
+        Some("is outside the private ranges (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16)")
+    } else {
+        None
+    }
+}
+
 // REQ: FLT-006 — match a routed query only against its configured FRITZ!Box network.
 fn fritzbox(
     router: &crate::RouterConfig,
@@ -353,6 +369,15 @@ fn fritzbox(
                 subnets.clone(),
                 "must not overlap another FRITZ!Box's networks",
             );
+        }
+        // REQ: FLT-006 (ADR-207) — the box's list names, and can identify, devices at every
+        // address of its networks: one wider than /16 or outside the private ranges is warned
+        // about (never refused).
+        if let Some(why) = wide_or_public(&net) {
+            report.warn(format!(
+                "{subnets}: `{}` {why}; this box's list names, and can identify, devices at every address in it (list only the networks behind this box)",
+                subnet.as_str()
+            ));
         }
         networks.push((index, net));
     }

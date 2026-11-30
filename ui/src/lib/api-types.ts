@@ -2218,7 +2218,8 @@ export interface paths {
          * Add or change a router integration (T8.2, API-002).
          * @description The body has the same fields as `[[router]]` (the name comes from the path), e.g. a UniFi
          *     console: `{"type": "unifi", "url": "https://192.168.1.1", "api_key": "…",
-         *     "tls_insecure_skip_verify": true}`. The UniFi API key, the OPNsense key and secret, or a
+         *     "tls_insecure_skip_verify": true}`. `type = "fritzbox"` is refused (configuration file only).
+         *     The UniFi API key, the OPNsense key and secret, or a
          *     UniFi password are sent as `api_key`, `api_secret`, and `password`: Wayline writes
          *     each to a new file only it can read under `<data_dir>/secrets/` on this node and stores that
          *     file's path. The value itself is never stored, logged, or returned; with an `Idempotency-Key`,
@@ -13315,7 +13316,7 @@ export interface operations {
                     "application/json": components["schemas"]["Problem"];
                 };
             };
-            /** @description A field is wrong (the URL, missing credentials, a key file named, a pasted key for an http:// address or, with an unchecked certificate, for a host name, the key not entered again for a new address, a node whose data_dir isn't a plain absolute path), or the configuration wouldn't be valid. */
+            /** @description A field is wrong (the URL, missing credentials, `type` `fritzbox`, a key file named, a pasted key for an http:// address or, with an unchecked certificate, for a host name, the key not entered again for a new address, a node whose data_dir isn't a plain absolute path), or the configuration wouldn't be valid. */
             422: {
                 headers: {
                     [name: string]: unknown;
