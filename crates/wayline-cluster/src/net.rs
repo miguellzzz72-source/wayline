@@ -46,6 +46,14 @@ use crate::wire::{
 /// Heartbeat interval; a peer silent for three intervals is down.
 pub const HEARTBEAT: Duration = Duration::from_secs(5);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// REQ: CLU-001 (ADR-212) — the cluster listener's HTTP/2 reset limits, set explicitly so a
+/// hyper or h2 update can't move them (the values it had before: h2's and hyper's defaults).
+/// Streams a peer may open and reset before the listener takes them up; one more and the
+/// connection is closed (GOAWAY `ENHANCE_YOUR_CALM`).
+const H2_MAX_PENDING_ACCEPT_RESET_STREAMS: usize = 20;
+/// Streams the listener may reset for a peer's protocol errors in one connection's life; one
+/// more and the connection is closed.
+const H2_MAX_LOCAL_ERROR_RESET_STREAMS: usize = 1024;
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
 /// REQ: CLU-001 (ADR-051, GitHub issue #4) — how soon a replica whose stream is to another
 /// replica first looks for the primary again, and the longest it waits between looks (each
@@ -3007,9 +3015,13 @@ pub async fn serve(
                 let (cluster, peer) = (Arc::clone(&cluster), peer.clone());
                 async move { Ok::<_, Infallible>(handle(cluster, peer, req).await) }
             });
+            // REQ: CLU-001 (ADR-212) — the reset limits are the listener's own; a peer needs
+            // one long-lived stream and a few fetches, far under hyper's stream limit (200).
             let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
                 .timer(TokioTimer::new())
                 .keep_alive_interval(Some(HEARTBEAT * 2))
+                .max_pending_accept_reset_streams(H2_MAX_PENDING_ACCEPT_RESET_STREAMS)
+                .max_local_error_reset_streams(H2_MAX_LOCAL_ERROR_RESET_STREAMS)
                 .serve_connection(TokioIo::new(stream), svc)
                 .await;
         });
