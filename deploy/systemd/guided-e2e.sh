@@ -131,9 +131,9 @@ printf '2\n\n\n\n\n\n\n\n\nn\n' | sh deploy/systemd/install.sh --interactive --c
 [ -f "$E/no.toml" ] && fail "a config was written after 'no'"
 grep -q 'Nothing was installed' "$E/no.out" || fail "no 'Nothing was installed'"
 
-# REQ: OPS-004 — the installer's language: --lang zh-Hans gives the Simplified Chinese catalog
-# (prompts, summary, and the config's own comments); a zh_CN locale does too when neither --lang
-# nor WAYLINE_LANG says otherwise; a tag with no catalog yet is a placeholder and prints English.
+# REQ: OPS-004 — the installer's language: --lang zh-Hans (or WAYLINE_LANG) gives the Simplified
+# Chinese catalog (prompts, summary, and the config's own comments); the locale alone doesn't (below);
+# a tag with no catalog yet is a placeholder and prints English.
 i18n_keys() { # file en|zh_hans
   sed -n '/^# BEGIN i18n/,/^# END i18n/p' "$1" \
     | sed -n "/^msg_$2() {/,/^}/p" \
@@ -195,9 +195,6 @@ grep -q '欢迎使用 Wayline' "$E/lower-zh.out" || { cat "$E/lower-zh.out"; fai
 printf '\n' | WAYLINE_LANG=zh-Hans sh deploy/systemd/install.sh --interactive --config-only "$E/env-zh.toml" > "$E/env-zh.out" 2>&1 \
   || { cat "$E/env-zh.out"; fail "WAYLINE_LANG: install.sh exited non-zero"; }
 grep -q '欢迎使用 Wayline' "$E/env-zh.out" || { cat "$E/env-zh.out"; fail "WAYLINE_LANG: not Chinese"; }
-printf '\n' | env -u WAYLINE_LANG -u LC_ALL -u LC_MESSAGES LANG=zh_CN.UTF-8 sh deploy/systemd/install.sh --interactive --config-only "$E/locale-zh.toml" > "$E/locale-zh.out" 2>&1 \
-  || { cat "$E/locale-zh.out"; fail "zh_CN locale: install.sh exited non-zero"; }
-grep -q '欢迎使用 Wayline' "$E/locale-zh.out" || { cat "$E/locale-zh.out"; fail "zh_CN locale: not Chinese"; }
 # A placeholder language falls back to English, and an explicit --lang beats the environment.
 printf '\n' | WAYLINE_LANG=zh-Hans sh deploy/systemd/install.sh --lang ja --interactive --config-only "$E/placeholder.toml" > "$E/placeholder.out" 2>&1 \
   || { cat "$E/placeholder.out"; fail "placeholder language: install.sh exited non-zero"; }
@@ -211,6 +208,26 @@ if sh deploy/systemd/install.sh --lang --help > "$E/lang-bad.out" 2>&1; then
   cat "$E/lang-bad.out"; fail "--lang took --help as a language tag"
 fi
 grep -q 'unknown language --help' "$E/lang-bad.out" || { cat "$E/lang-bad.out"; fail "--lang --help: not refused as a language"; }
+# REQ: OPS-004 — the language is chosen with --lang or WAYLINE_LANG: the locale alone (LANG, LC_ALL,
+# LC_MESSAGES) keeps English, --help too, until the web UI offers the language. The detection stays
+# in install.sh for then: switched on in a copy, a zh_CN locale picks Chinese and zh_TW doesn't.
+for loc in LANG=zh_CN.UTF-8 LC_ALL=zh_CN.UTF-8 LC_MESSAGES=zh_SG.UTF-8 LANG=zh_Hans LANG=zh; do
+  printf '\n' | env -u WAYLINE_LANG -u LC_ALL -u LC_MESSAGES -u LANG "$loc" sh deploy/systemd/install.sh --interactive --config-only "$E/loc.toml" > "$E/loc.out" 2>&1 \
+    || { cat "$E/loc.out"; fail "ops_004_locale_alone_keeps_english: $loc: install.sh exited non-zero"; }
+  { grep -qF 'Welcome to Wayline.' "$E/loc.out" && ! grep -q '欢迎' "$E/loc.out"; } \
+    || { cat "$E/loc.out"; fail "ops_004_locale_alone_keeps_english: $loc chose Chinese"; }
+  env -u WAYLINE_LANG -u LC_ALL -u LC_MESSAGES -u LANG "$loc" sh deploy/systemd/install.sh --help > "$E/loc-help.out" 2>&1 \
+    || { cat "$E/loc-help.out"; fail "ops_004_locale_alone_keeps_english: $loc: --help exited non-zero"; }
+  { grep -q '^# Options:' "$E/loc-help.out" && ! grep -q '用法' "$E/loc-help.out"; } \
+    || { cat "$E/loc-help.out"; fail "ops_004_locale_alone_keeps_english: $loc: --help isn't English"; }
+done
+sed 's/^LOCALE_LANGS=$/LOCALE_LANGS=zh-Hans/' deploy/systemd/install.sh > "$E/locale-on.sh"
+grep -qx 'LOCALE_LANGS=zh-Hans' "$E/locale-on.sh" || fail "ops_004_locale_alone_keeps_english: install.sh has no empty LOCALE_LANGS= line to switch on"
+env -u WAYLINE_LANG -u LC_ALL -u LC_MESSAGES LANG=zh_CN.UTF-8 sh "$E/locale-on.sh" --help > "$E/locale-on.out" 2>&1 || true
+grep -q '用法：sudo sh install.sh' "$E/locale-on.out" || { cat "$E/locale-on.out"; fail "ops_004_locale_alone_keeps_english: switched on, a zh_CN locale didn't pick Chinese"; }
+env -u WAYLINE_LANG -u LC_ALL -u LC_MESSAGES LANG=zh_TW.UTF-8 sh "$E/locale-on.sh" --help > "$E/locale-tw.out" 2>&1 || true
+grep -q '^# Options:' "$E/locale-tw.out" || { cat "$E/locale-tw.out"; fail "ops_004_locale_alone_keeps_english: switched on, a zh_TW locale didn't keep English"; }
+echo "ok ops_004_locale_alone_keeps_english"
 
 # Without a terminal (piped or automated) nothing is asked: the starter config.
 sh deploy/systemd/install.sh --config-only "$E/piped.toml" < /dev/null > "$E/piped.out" 2>&1
