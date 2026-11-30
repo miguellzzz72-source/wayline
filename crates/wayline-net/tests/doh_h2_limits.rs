@@ -1,7 +1,8 @@
 //! DNS-003 (ADR-212): the DoH listener's HTTP/2 limits are its own, end to end against a real
 //! listener with a test CA. A raw HTTP/2 client (frames written by hand) reads what the listener
 //! advertises and finds each reset bound exactly where the listener sets it; hyper's client
-//! sends a proxy's burst. A hyper or h2 update that moved a limit fails here.
+//! sends a proxy's burst. A hyper or h2 update that moved one of the advertised limits or reset
+//! limits fails here (the send buffer has no test).
 
 #![allow(
     clippy::unwrap_used,
