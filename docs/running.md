@@ -2062,9 +2062,10 @@ negative_trust_anchors = ["corp.example"]   # internal zones that aren't signed
     validated. Domains forwarded from the UI's "Send a domain to another server" set that
     automatically. An entry in `negative_trust_anchors` that isn't a domain name is left out
     (and logged); write internationalised names in their `xn--` form.
-- **Changing the setting:** a reload that changes `mode` empties the cache, and one that adds
-  or removes a negative trust anchor drops the cached names under it. An answer still being
-  fetched at that moment is served to its client but not cached.
+- **Changing the setting:** a reload that changes `mode`, or the trust anchors
+  (`trust_anchors_file`, or the keys in it), empties the cache, and one that adds or removes a
+  negative trust anchor drops the cached names under it. An answer still being fetched at that
+  moment is served to its client but not cached.
 - **Speed:** it works on cache misses only, and a validated answer is cached with its AD bit.
   The first lookup in a new zone fetches its keys, and a cold start fetches the root's and
   the TLD's; after that the proofs of the keys are cached, and so are the validator's own
