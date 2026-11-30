@@ -1,0 +1,676 @@
+// REQ: T8.2, FLT-006 — tests of `fritzbox.rs`, in a file of their own (CodeQL ignores test paths).
+use super::*;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+/// Polls a fake box that reports `count` hosts and answers entry `i` with `entry(i)`.
+async fn poll_fake(count: usize, entry: fn(usize) -> (u16, String)) -> Result<Polled, String> {
+    poll_fake_with(advertised, count, entry)
+        .await
+        .map(|(polled, _)| polled)
+        .map_err(|f| f.message)
+}
+
+/// What the fake box sends for `body`: its bytes, with each `%FF%` as the byte 0xFF (which is
+/// never UTF-8).
+fn wire(body: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(body.len());
+    for (i, part) in body.split("%FF%").enumerate() {
+        if i > 0 {
+            out.push(0xFF);
+        }
+        out.extend_from_slice(part.as_bytes());
+    }
+    out
+}
+
+/// The fake box's description: the Hosts service at `/hosts`.
+fn advertised() -> (u16, String) {
+    (
+        200,
+        format!(
+            "<root><device><serviceList><service><serviceType>{HOSTS}</serviceType><controlURL>/hosts</controlURL></service></serviceList></device></root>"
+        ),
+    )
+}
+
+/// [`poll_fake`], with the description `description` gives.
+async fn poll_fake_with(
+    description: fn() -> (u16, String),
+    count: usize,
+    entry: fn(usize) -> (u16, String),
+) -> Result<(Polled, usize), Failed> {
+    use axum::{
+        Router,
+        http::{HeaderMap, StatusCode},
+        routing::{get, post},
+    };
+    use std::sync::Arc;
+    use wayline_filter::fetch::SystemResolver;
+
+    let app = Router::new()
+        .route("/tr64desc.xml", get(move || async move {
+            let (status, body) = description();
+            (StatusCode::from_u16(status).unwrap(), body)
+        }))
+        .route("/hosts", post(move |headers: HeaderMap, body: String| async move {
+            let action = headers["soapaction"].to_str().unwrap();
+            let envelope = |name: &str, output: &str| {
+                format!("<s:Envelope xmlns:s=\"{SOAP}\"><s:Body><u:{name}Response xmlns:u=\"{HOSTS}\">{output}</u:{name}Response></s:Body></s:Envelope>")
+            };
+            if action == format!("\"{HOSTS}#GetHostNumberOfEntries\"") {
+                let output = format!("<NewHostNumberOfEntries>{count}</NewHostNumberOfEntries>");
+                return (StatusCode::OK, wire(&envelope("GetHostNumberOfEntries", &output)));
+            }
+            assert_eq!(action, format!("\"{HOSTS}#GetGenericHostEntry\""));
+            let index = body.split("<NewIndex>").nth(1).and_then(|s| s.split('<').next());
+            let (status, output) = entry(index.unwrap().parse().unwrap());
+            let body = if status == 200 {
+                envelope("GetGenericHostEntry", &output)
+            } else {
+                format!("<s:Envelope xmlns:s=\"{SOAP}\"><s:Body><s:Fault><detail><UPnPError xmlns=\"urn:dslforum-org:control-1-0\"><errorCode>{output}</errorCode></UPnPError></detail></s:Fault></s:Body></s:Envelope>")
+            };
+            (StatusCode::from_u16(status).unwrap(), wire(&body))
+        }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let router: RouterConfig = serde_json::from_value(serde_json::json!({
+        "name": "site-a",
+        "type": "fritzbox",
+        "url": format!("http://{}", listener.local_addr().unwrap()),
+        "client_subnets": ["192.168.40.0/24"]
+    }))
+    .unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let client = Client::new(Arc::new(SystemResolver), &[]).unwrap();
+    let result = poll(&client, &router).await;
+    server.abort();
+    result
+}
+
+fn tablet(_: usize) -> (u16, String) {
+    (200, "<NewIPAddress>192.168.40.2</NewIPAddress><NewActive>1</NewActive><NewHostName>Tablet</NewHostName><NewMACAddress>02:AA:BB:CC:DD:EE</NewMACAddress>".into())
+}
+
+#[tokio::test]
+async fn flt_006_fritzbox_polls_the_advertised_hosts_service() {
+    let result = poll_fake(1, tablet).await.unwrap();
+    assert_eq!(
+        result.now,
+        [(
+            "02:aa:bb:cc:dd:ee".into(),
+            Ipv4Addr::new(192, 168, 40, 2),
+            Some("Tablet".into())
+        )]
+    );
+}
+
+#[tokio::test]
+async fn flt_006_fritzbox_ends_the_list_at_a_713_fault_and_fails_on_others() {
+    let shrunk = |i| {
+        if i < 2 {
+            tablet(i)
+        } else {
+            (500, "713".into())
+        }
+    };
+    assert_eq!(poll_fake(5, shrunk).await.unwrap().now.len(), 2);
+    let broken = |i| {
+        if i < 2 {
+            tablet(i)
+        } else {
+            (500, "501".into())
+        }
+    };
+    assert!(poll_fake(5, broken).await.is_err());
+}
+
+/// REQ: T8.2, FLT-006 (ADR-207) — a box that claims more than [`MAX_HOSTS`] hosts fails the
+/// read before any entry is asked for (the fake counts the entry requests it answers).
+#[tokio::test]
+async fn flt_006_fritzbox_over_the_host_cap_fails_closed() {
+    static READ: AtomicUsize = AtomicUsize::new(0);
+    fn counted(i: usize) -> (u16, String) {
+        READ.fetch_add(1, Ordering::SeqCst);
+        tablet(i)
+    }
+    let err = poll_fake(MAX_HOSTS + 1, counted).await.unwrap_err();
+    assert_eq!(READ.load(Ordering::SeqCst), 0, "no entry is read: {err}");
+    assert!(err.contains("host count"), "{err}");
+}
+
+/// REQ: T8.2, FLT-006 (ADR-207) — an error names the step of the read it comes from (the
+/// description, the count, or entry N), never what the box answered.
+#[tokio::test]
+async fn flt_006_fritzbox_errors_name_the_step() {
+    fn missing() -> (u16, String) {
+        (404, "no description here".into())
+    }
+    let err = poll_fake_with(missing, 1, tablet)
+        .await
+        .unwrap_err()
+        .message;
+    assert!(err.starts_with("tr64desc.xml: TR-064 HTTP 404"), "{err}");
+    assert!(!err.contains("no description here"), "{err}");
+    let err = poll_fake(MAX_HOSTS + 1, tablet).await.unwrap_err();
+    assert!(
+        err.starts_with("GetHostNumberOfEntries: invalid TR-064 host count"),
+        "{err}"
+    );
+    let err = poll_fake(3, fault_on_1).await.unwrap_err();
+    assert!(
+        err.starts_with("GetGenericHostEntry 1: TR-064 HTTP 500"),
+        "{err}"
+    );
+    assert!(!err.contains("UPnPError") && !err.contains("501"), "{err}");
+}
+
+/// Entry 0 is the tablet; every later entry faults with `UPnP` error 501.
+fn fault_on_1(i: usize) -> (u16, String) {
+    if i < 1 {
+        tablet(i)
+    } else {
+        (500, "501".into())
+    }
+}
+
+/// REQ: T8.2, FLT-006 (ADR-207) — a read that fails before the host entries (the description,
+/// the count) is told apart from one that fails in them (an entry, or the whole read's
+/// ceiling), which is asked again only after a backoff.
+#[tokio::test]
+async fn flt_006_fritzbox_tells_a_failure_in_the_entries_apart() {
+    fn missing() -> (u16, String) {
+        (404, String::new())
+    }
+    assert!(
+        !poll_fake_with(missing, 1, tablet)
+            .await
+            .unwrap_err()
+            .in_entries
+    );
+    assert!(
+        !poll_fake_with(advertised, MAX_HOSTS + 1, tablet)
+            .await
+            .unwrap_err()
+            .in_entries
+    );
+    assert!(
+        poll_fake_with(advertised, 3, fault_on_1)
+            .await
+            .unwrap_err()
+            .in_entries
+    );
+}
+
+/// REQ: T8.2, FLT-006 (ADR-207) — a box with exactly [`MAX_HOSTS`] hosts is read in full.
+#[tokio::test]
+async fn flt_006_fritzbox_at_the_host_cap_is_read() {
+    static READ: AtomicUsize = AtomicUsize::new(0);
+    fn counted(i: usize) -> (u16, String) {
+        READ.fetch_add(1, Ordering::SeqCst);
+        tablet(i)
+    }
+    let polled = poll_fake(MAX_HOSTS, counted).await.unwrap();
+    assert_eq!(polled.now.len(), MAX_HOSTS);
+    assert_eq!(READ.load(Ordering::SeqCst), MAX_HOSTS);
+}
+
+/// RFC 2617 §3.5's example, and RFC 2069's form when the box offers no `qop`.
+#[test]
+fn t8_2_fritzbox_digest_answers_the_challenge() {
+    let login = ("Mufasa".to_owned(), "Circle Of Life".to_owned());
+    let digest = challenge(
+        "Digest realm=\"testrealm@host.com\", qop=\"auth,auth-int\", nonce=\"dcd98b7102dd2f0e8b11d0f600bfb0c093\", opaque=\"5ccc069c403ebaf9f0171e9517f40e41\"",
+    )
+    .unwrap();
+    let header = authorization(&login, "GET", "/dir/index.html", &digest, "0a4f113b").unwrap();
+    assert!(
+        header.contains("response=\"6629fae49393a05397450978507c4ef1\""),
+        "{header}"
+    );
+    assert!(
+        header.contains("qop=auth, nc=00000001, cnonce=\"0a4f113b\""),
+        "{header}"
+    );
+    assert!(
+        header.contains("opaque=\"5ccc069c403ebaf9f0171e9517f40e41\""),
+        "{header}"
+    );
+    let plain = challenge("Digest realm=\"r\", nonce=\"n\", algorithm=MD5").unwrap();
+    let header = authorization(&login, "POST", "/x", &plain, "c").unwrap();
+    let ha1 = md5_hex("Mufasa:r:Circle Of Life");
+    let expected = md5_hex(&format!("{ha1}:n:{}", md5_hex("POST:/x")));
+    assert!(
+        header.contains(&format!("response=\"{expected}\"")),
+        "{header}"
+    );
+    assert!(!header.contains("qop"), "{header}");
+    let sha = challenge("Digest realm=\"r\", nonce=\"n\", algorithm=SHA-256").unwrap();
+    assert!(authorization(&login, "POST", "/x", &sha, "c").is_err());
+    assert!(challenge("Basic realm=\"r\"").is_none());
+    let escaped = challenge(r#"Digest realm="a \"b\", c", nonce=n"#).unwrap();
+    assert_eq!(escaped["realm"], "a \"b\", c");
+    assert_eq!(escaped["nonce"], "n");
+}
+
+/// A signed-in box: the Hosts action answers 401 with a Digest challenge until signed in
+/// with `secret`, then gives the host list's path, which needs no sign-in and answers `list`.
+async fn poll_signed_in(password: &str, list: Vec<u8>) -> Result<(Polled, usize), Failed> {
+    use axum::{
+        Router,
+        extract::RawQuery,
+        http::{HeaderMap, StatusCode, header},
+        response::IntoResponse,
+        routing::{get, post},
+    };
+    use std::sync::Arc;
+    use wayline_filter::fetch::SystemResolver;
+
+    let app = Router::new()
+        .route("/tr64desc.xml", get(|| async {
+            format!("<root><device><serviceList><service><serviceType>{HOSTS}</serviceType><controlURL>/upnp/control/hosts</controlURL></service></serviceList></device></root>")
+        }))
+        .route("/upnp/control/hosts", post(|headers: HeaderMap| async move {
+            let refuse = (
+                StatusCode::UNAUTHORIZED,
+                [(header::WWW_AUTHENTICATE, "Digest realm=\"F!Box SOAP-Auth\", nonce=\"5E1F\", algorithm=MD5, qop=\"auth\"")],
+            )
+                .into_response();
+            let Some(auth) = headers.get(header::AUTHORIZATION) else {
+                return refuse;
+            };
+            let got = challenge(auth.to_str().unwrap()).unwrap();
+            let ha1 = md5_hex("wayline:F!Box SOAP-Auth:secret");
+            let ha2 = md5_hex("POST:/upnp/control/hosts");
+            let want = md5_hex(&format!("{ha1}:5E1F:00000001:{}:auth:{ha2}", got["cnonce"]));
+            if got["response"] != want || got["uri"] != "/upnp/control/hosts" {
+                return refuse;
+            }
+            assert_eq!(headers["soapaction"], format!("\"{HOSTS}#X_AVM-DE_GetHostListPath\"").as_str());
+            let body = format!("<s:Envelope xmlns:s=\"{SOAP}\"><s:Body><u:X_AVM-DE_GetHostListPathResponse xmlns:u=\"{HOSTS}\"><NewX_AVM-DE_HostListPath>/devicehostlist.lua?sid=0123</NewX_AVM-DE_HostListPath></u:X_AVM-DE_GetHostListPathResponse></s:Body></s:Envelope>");
+            body.into_response()
+        }))
+        .route("/devicehostlist.lua", get(move |RawQuery(query): RawQuery| {
+            let list = list.clone();
+            async move {
+                assert_eq!(query.as_deref(), Some("sid=0123"));
+                list
+            }
+        }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dir = std::env::temp_dir().join(format!(
+        "wayline-fritz-{}",
+        crate::router_secrets::random_hex().unwrap()
+    ));
+    std::fs::create_dir(&dir).unwrap();
+    let file = dir.join("password");
+    std::fs::write(&file, format!("{password}\n")).unwrap();
+    let router: RouterConfig = serde_json::from_value(serde_json::json!({
+        "name": "site-a",
+        "type": "fritzbox",
+        "url": format!("http://{}", listener.local_addr().unwrap()),
+        "client_subnets": ["192.168.40.0/24"],
+        "username": "wayline",
+        "password_file": file.to_str().unwrap(),
+    }))
+    .unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let client = Client::new(Arc::new(SystemResolver), &[]).unwrap();
+    let result = poll(&client, &router).await;
+    server.abort();
+    std::fs::remove_dir_all(&dir).unwrap();
+    result
+}
+
+/// The box closes the list's connection without ending it cleanly (TLS: no
+/// `close_notify`): a whole document still counts, one cut short doesn't.
+#[tokio::test]
+async fn t8_2_fritzbox_host_list_ending_in_an_error_counts_only_whole() {
+    use std::sync::Arc;
+    use wayline_filter::fetch::SystemResolver;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    for (body, whole) in [("<List><Item/></List>", true), ("<List><Item/>", false)] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0u8; 1024];
+            let _ = socket.read(&mut request).await.unwrap();
+            // The length promises more than is sent: the read ends in an error.
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len() + 10
+            );
+            socket.write_all(head.as_bytes()).await.unwrap();
+            socket.write_all(body.as_bytes()).await.unwrap();
+        });
+        let client = Client::new(Arc::new(SystemResolver), &[]).unwrap();
+        let req = http::Request::get(format!("http://{addr}/devicehostlist.lua?sid=1"))
+            .body(Vec::new())
+            .unwrap();
+        let got = list_body(&client, req).await;
+        server.await.unwrap();
+        assert_eq!(got.is_ok(), whole, "{body}: {got:?}");
+    }
+}
+
+/// A host list row at 192.168.`net`.`last`.
+fn item(net: u8, last: u8, active: u8, name: &str) -> String {
+    format!(
+        "<Item><IPAddress>192.168.{net}.{last}</IPAddress><MACAddress>02:AA:BB:CC:DD:{last:02X}</MACAddress><Active>{active}</Active><HostName>{name}</HostName></Item>"
+    )
+}
+
+fn list(rows: &[String]) -> Vec<u8> {
+    wire(&format!("<List>\n{}\n</List>", rows.join("\n")))
+}
+
+#[tokio::test]
+async fn t8_2_fritzbox_signed_in_reads_the_whole_host_list() {
+    let rows = [
+        item(40, 2, 1, "Tablet"),
+        item(40, 3, 0, "Away"),
+        item(50, 2, 1, "Elsewhere"),
+    ];
+    let (polled, left_out) = poll_signed_in("secret", list(&rows)).await.unwrap();
+    assert_eq!(left_out, 0);
+    assert_eq!(
+        polled.now,
+        [(
+            "02:aa:bb:cc:dd:02".into(),
+            Ipv4Addr::new(192, 168, 40, 2),
+            Some("Tablet".into())
+        )]
+    );
+    let refused = poll_signed_in("wrong", list(&rows)).await.unwrap_err();
+    assert!(!refused.in_entries, "{refused:?}");
+    assert!(
+        refused.message.starts_with("X_AVM-DE_GetHostListPath: ")
+            && refused.message.contains("username and password"),
+        "{refused:?}"
+    );
+}
+
+/// REQ: T8.2, FLT-006 (ADR-208, ADR-207) — the size limits hold for the signed-in list too: a
+/// row over [`ANSWER_MAX`] bytes or not UTF-8 leaves out only that row, and a list that leaves
+/// out every row, or is over the list's own limits, fails in the entries (so it backs off).
+#[tokio::test]
+async fn t8_2_fritzbox_signed_in_list_is_held_to_the_size_limits() {
+    let long = "a".repeat(usize::try_from(ANSWER_MAX).unwrap());
+    for bad in [long.as_str(), "Tablet%FF%"] {
+        let rows = [item(40, 2, 1, bad), item(40, 3, 1, "Phone")];
+        let (polled, left_out) = poll_signed_in("secret", list(&rows)).await.unwrap();
+        assert_eq!((polled.now.len(), left_out), (1, 1));
+        let failed = poll_signed_in("secret", list(&rows[..1]))
+            .await
+            .unwrap_err();
+        assert!(failed.in_entries, "{failed:?}");
+        assert!(
+            failed.message.contains("no usable host entries"),
+            "{failed:?}"
+        );
+    }
+    let many = |n: usize| vec![item(40, 2, 1, "Tablet"); n];
+    let (polled, _) = poll_signed_in("secret", list(&many(MAX_HOSTS)))
+        .await
+        .unwrap();
+    assert_eq!(polled.now.len(), MAX_HOSTS);
+    let nodes = "<a/>".repeat(usize::try_from(LIST_NODES_MAX).unwrap());
+    let attributes = "=".repeat(LIST_ATTRIBUTES_MAX + 1);
+    for (body, why) in [
+        (list(&many(MAX_HOSTS + 1)), "host count"),
+        (list(&[nodes]), "XML nodes"),
+        (list(&[attributes]), "attributes"),
+        (vec![b' '; LIST_MAX + 1], "bytes"),
+    ] {
+        let failed = poll_signed_in("secret", body).await.unwrap_err();
+        assert!(failed.in_entries, "{failed:?}");
+        assert!(
+            failed.message.starts_with("host list: ") && failed.message.contains(why),
+            "{failed:?}"
+        );
+    }
+}
+
+#[test]
+fn flt_006_fritzbox_uses_only_active_hosts_in_the_configured_network() {
+    let doc = xml("<rows>
+        <row><NewIPAddress>192.168.40.2</NewIPAddress><NewActive>1</NewActive><NewHostName>Tablet &amp; keyboard</NewHostName><NewMACAddress>02:AA:BB:CC:DD:EE</NewMACAddress></row>
+        <row><NewIPAddress>192.168.40.3</NewIPAddress><NewActive>true</NewActive><NewHostName>Phone</NewHostName></row>
+        <row><NewIPAddress>192.168.40.4</NewIPAddress><NewActive>0</NewActive></row>
+        <row><NewIPAddress>192.168.50.2</NewIPAddress><NewActive>1</NewActive></row>
+    </rows>").unwrap();
+    let networks = [Cidr::parse("192.168.40.0/24").unwrap()];
+    let rows: Vec<_> = doc
+        .root_element()
+        .children()
+        .filter_map(|node| host(node, "New", &networks))
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            (
+                "02:aa:bb:cc:dd:ee".into(),
+                Ipv4Addr::new(192, 168, 40, 2),
+                Some("Tablet & keyboard".into())
+            ),
+            (
+                String::new(),
+                Ipv4Addr::new(192, 168, 40, 3),
+                Some("Phone".into())
+            ),
+        ]
+    );
+}
+
+/// REQ: T8.2, FLT-006 (ADR-207) — size limits on what the box sends: a document with more
+/// than [`NAMESPACES_MAX`] namespace declarations is refused before it is parsed.
+#[test]
+fn flt_006_fritzbox_refuses_a_document_with_many_namespace_declarations() {
+    use std::fmt::Write as _;
+    let nested = |n: usize| {
+        let mut doc = String::new();
+        for i in 0..n {
+            let _ = write!(doc, "<p{i}:e xmlns:p{i}=\"urn:example:{i}\">");
+        }
+        for i in (0..n).rev() {
+            let _ = write!(doc, "</p{i}:e>");
+        }
+        doc
+    };
+    assert!(xml(&nested(NAMESPACES_MAX)).is_ok());
+    let err = xml(&nested(NAMESPACES_MAX + 1)).unwrap_err();
+    assert!(err.contains("namespace declarations"), "{err}");
+}
+
+/// REQ: T8.2, FLT-006 (ADR-207) — size limits on what the box sends: a document with more than
+/// [`ATTRIBUTES_MAX`] attributes is refused before it is parsed.
+#[test]
+fn flt_006_fritzbox_refuses_a_document_with_many_attributes() {
+    use std::fmt::Write as _;
+    let element = |n: usize| {
+        let mut doc = String::from("<r");
+        for i in 0..n {
+            let _ = write!(doc, " a{i}=\"\"");
+        }
+        doc + "/>"
+    };
+    assert!(xml(&element(ATTRIBUTES_MAX)).is_ok());
+    let err = xml(&element(ATTRIBUTES_MAX + 1)).unwrap_err();
+    assert!(err.contains("attributes"), "{err}");
+}
+
+/// REQ: T8.2, FLT-006 (ADR-207) — size limits on what the box sends: a document of more than
+/// [`NODES_MAX`] nodes is refused.
+#[test]
+fn flt_006_fritzbox_refuses_a_document_over_the_node_limit() {
+    let doc = |n: usize| format!("<r>{}</r>", "<a/>".repeat(n));
+    assert!(xml(&doc(1_000)).is_ok());
+    let err = xml(&doc(usize::try_from(NODES_MAX).unwrap())).unwrap_err();
+    assert!(err.contains("XML nodes"), "{err}");
+}
+
+/// An entry answer over [`ANSWER_MAX`] bytes.
+fn padded(_: usize) -> (u16, String) {
+    let pad = "x".repeat(usize::try_from(ANSWER_MAX).unwrap());
+    (
+        200,
+        format!(
+            "<NewIPAddress>192.168.40.2</NewIPAddress><NewActive>1</NewActive><NewX>{pad}</NewX>"
+        ),
+    )
+}
+
+/// Entry 0 is over [`ANSWER_MAX`] bytes; the others are the tablet.
+fn padded_first(i: usize) -> (u16, String) {
+    if i == 0 { padded(i) } else { tablet(i) }
+}
+
+/// REQ: T8.2, FLT-006 (ADR-207) — size limits on what the box sends: a SOAP answer over
+/// [`ANSWER_MAX`] bytes is refused (a host entry's leaves out only that entry), and a
+/// description over [`DESCRIPTION_MAX`] fails the read.
+#[tokio::test]
+async fn flt_006_fritzbox_refuses_an_answer_over_16_kib() {
+    fn huge() -> (u16, String) {
+        let (status, body) = advertised();
+        let pad = " ".repeat(usize::try_from(DESCRIPTION_MAX).unwrap());
+        (status, body + &pad)
+    }
+    let (polled, left_out) = poll_fake_with(advertised, 2, padded_first).await.unwrap();
+    assert_eq!((polled.now.len(), left_out), (1, 1));
+    let err = poll_fake_with(huge, 1, tablet).await.unwrap_err().message;
+    assert!(
+        err.starts_with("tr64desc.xml: ")
+            && err.contains(&format!(
+                "over the size limits: more than {DESCRIPTION_MAX} bytes"
+            )),
+        "{err}"
+    );
+}
+
+/// Entry 1 is over the size limits by its host name: 40 `xmlns`.
+fn named_xmlns(i: usize) -> (u16, String) {
+    named(i, &"xmlns".repeat(40))
+}
+
+/// Entry 1 is over the size limits by its host name: 300 `=`.
+fn named_equals(i: usize) -> (u16, String) {
+    named(i, &"=".repeat(300))
+}
+
+/// Entry `i` at 192.168.40.(10 + i), entry 1 named `name`, the others by their index.
+fn named(i: usize, name: &str) -> (u16, String) {
+    let name = if i == 1 {
+        name.to_owned()
+    } else {
+        format!("host-{i}")
+    };
+    (
+        200,
+        format!(
+            "<NewIPAddress>192.168.40.{}</NewIPAddress><NewActive>1</NewActive><NewHostName>{name}</NewHostName><NewMACAddress>02:00:00:00:00:{i:02x}</NewMACAddress>",
+            10 + i
+        ),
+    )
+}
+
+/// REQ: T8.2, FLT-006 (ADR-207) — a host entry over the size limits leaves out only that entry:
+/// the read succeeds with every other host, and says how many were left out.
+#[tokio::test]
+async fn flt_006_fritzbox_a_host_entry_over_the_limits_leaves_out_only_its_row() {
+    let entries: [fn(usize) -> (u16, String); 2] = [named_xmlns, named_equals];
+    for entry in entries {
+        let (polled, left_out) = poll_fake_with(advertised, 3, entry).await.unwrap();
+        let names: Vec<_> = polled.now.iter().map(|d| d.2.clone()).collect();
+        assert_eq!(
+            names,
+            [Some("host-0".to_owned()), Some("host-2".to_owned())],
+            "{polled:?}"
+        );
+        assert_eq!(left_out, 1);
+    }
+}
+
+/// Every entry is inactive: read, with no row.
+fn inactive(_: usize) -> (u16, String) {
+    (
+        200,
+        "<NewIPAddress>192.168.40.2</NewIPAddress><NewActive>0</NewActive>".into(),
+    )
+}
+
+/// REQ: T8.2, FLT-006 (ADR-207) — a read that leaves out every entry it asked for fails (in the
+/// entries), so the box keeps its last list and the backoff applies; a box that reports no hosts,
+/// or whose entries give no row (inactive), still reads as an empty list.
+#[tokio::test]
+async fn flt_006_fritzbox_a_read_that_leaves_out_every_entry_fails() {
+    let failed = poll_fake_with(advertised, 2, padded).await.unwrap_err();
+    assert!(failed.in_entries, "{failed:?}");
+    assert!(
+        failed.message.contains("no usable host entries"),
+        "{failed:?}"
+    );
+    let (polled, left_out) = poll_fake_with(advertised, 0, padded).await.unwrap();
+    assert_eq!((polled.now.len(), left_out), (0, 0));
+    let (polled, left_out) = poll_fake_with(advertised, 2, inactive).await.unwrap();
+    assert_eq!((polled.now.len(), left_out), (0, 0));
+}
+
+/// Entry 1's host name holds a raw control character, which XML doesn't allow.
+fn named_control(i: usize) -> (u16, String) {
+    named(i, "Tablet\u{1}")
+}
+
+/// Entry 1's host name holds a byte that is never UTF-8 (the fake sends `%FF%` as 0xFF).
+fn named_not_utf8(i: usize) -> (u16, String) {
+    named(i, "Tablet%FF%")
+}
+
+/// REQ: T8.2, FLT-006 (ADR-207) — a host entry whose answer can't be read (not XML, or not
+/// UTF-8) leaves out only that entry, as one over the size limits does: the read succeeds with
+/// every other host, and says how many were left out.
+#[tokio::test]
+async fn flt_006_fritzbox_an_unreadable_host_entry_leaves_out_only_its_row() {
+    let entries: [fn(usize) -> (u16, String); 2] = [named_control, named_not_utf8];
+    for entry in entries {
+        let (polled, left_out) = poll_fake_with(advertised, 3, entry).await.unwrap();
+        let names: Vec<_> = polled.now.iter().map(|d| d.2.clone()).collect();
+        assert_eq!(
+            names,
+            [Some("host-0".to_owned()), Some("host-2".to_owned())],
+            "{polled:?}"
+        );
+        assert_eq!(left_out, 1);
+    }
+}
+
+/// REQ: T8.2, FLT-006 (ADR-207) — size limits on host names: a name of up to 253 bytes is kept,
+/// a longer one (bytes, not characters) is not, and the row stays with its address and MAC; a
+/// MAC field longer than [`MAC_MAX`] bytes is kept as no MAC.
+#[test]
+fn flt_006_fritzbox_host_name_is_bounded() {
+    let networks = [Cidr::parse("192.168.40.0/24").unwrap()];
+    let one = |name: &str, mac: &str| {
+        let body = format!(
+            "<row><NewIPAddress>192.168.40.2</NewIPAddress><NewActive>1</NewActive><NewHostName>{name}</NewHostName><NewMACAddress>{mac}</NewMACAddress></row>"
+        );
+        let doc = xml(&body).unwrap();
+        host(doc.root_element(), "New", &networks).unwrap()
+    };
+    let mac = "02:AA:BB:CC:DD:EE";
+    let longest = "a".repeat(HOST_NAME_MAX);
+    assert_eq!(one(&longest, mac).2.as_deref(), Some(longest.as_str()));
+    let row = one(&"a".repeat(HOST_NAME_MAX + 1), mac);
+    assert_eq!(
+        row,
+        (
+            "02:aa:bb:cc:dd:ee".into(),
+            Ipv4Addr::new(192, 168, 40, 2),
+            None
+        )
+    );
+    // 127 two-byte characters are 254 bytes.
+    assert_eq!(one(&"\u{e9}".repeat(127), mac).2, None);
+    assert_eq!(one("Tablet", &"0".repeat(MAC_MAX)).0.len(), MAC_MAX);
+    let row = one("Tablet", &"0".repeat(MAC_MAX + 1));
+    assert_eq!((row.0.as_str(), row.2.as_deref()), ("", Some("Tablet")));
+}
