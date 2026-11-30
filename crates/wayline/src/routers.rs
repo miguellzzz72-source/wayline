@@ -60,7 +60,9 @@ pub(crate) struct Polled {
     pub(crate) offline: Seen,
     /// REQ: FLT-006 (ADR-183) — UniFi: the MACs of connected clients whose address isn't
     /// `ip` (UniFi gave `last_ip` or `fixed_ip`): the client is connected, but where it is now
-    /// isn't known, so that address can't identify a device. Empty for other routers.
+    /// isn't known, so that address can't identify a device. MikroTik (ADR-224): the MACs of bound
+    /// leases reported without their `active-address` or `active-mac-address`. Empty for other
+    /// routers.
     pub(crate) not_current: HashSet<String>,
 }
 
@@ -755,12 +757,15 @@ pub(crate) fn mikrotik_rows(body: &[u8]) -> Result<Vec<LeaseRow>, String> {
 /// `max_age` seconds (`None`: none of them), are the offline devices it knows, most recently seen
 /// first, at most [`OFFLINE_MAX`]. Disabled leases are skipped. A lease is named by its comment
 /// (its first line), else the host name the device sent, each at most [`MIKROTIK_NAME_MAX`]
-/// bytes. More than [`MIKROTIK_BOUND_MAX`] bound leases fail the read.
+/// bytes. More than [`MIKROTIK_BOUND_MAX`] bound leases fail the read. A bound lease without its
+/// `active-address` or `active-mac-address` names its address but can't identify a device there
+/// (`not_current`).
 pub(crate) fn mikrotik_leases(rows: &[LeaseRow], max_age: Option<u64>) -> Result<Polled, String> {
     fn text(field: Option<&str>) -> Option<&str> {
         field.map(str::trim).filter(|s| !s.is_empty())
     }
     let mut now = Seen::new();
+    let mut not_current = HashSet::new();
     let mut known: Vec<(u64, Device)> = Vec::new();
     for l in rows {
         if l.disabled.as_deref() == Some("true") {
@@ -802,6 +807,13 @@ pub(crate) fn mikrotik_leases(rows: &[LeaseRow], max_age: Option<u64>) -> Result
             if now.len() == MIKROTIK_BOUND_MAX {
                 return Err(format!("more than {MIKROTIK_BOUND_MAX} bound leases"));
             }
+            // REQ: FLT-006 (ADR-183, ADR-224) — `address` and `mac-address` are where the lease
+            // was given, not necessarily where the device is now (as UniFi's last-known address).
+            if text(l.active_address.as_deref()).is_none()
+                || text(l.active_mac_address.as_deref()).is_none()
+            {
+                not_current.insert(dev.0.clone());
+            }
             now.push(dev);
             continue;
         }
@@ -818,10 +830,10 @@ pub(crate) fn mikrotik_leases(rows: &[LeaseRow], max_age: Option<u64>) -> Result
     }
     known.sort_by_key(|k| k.0);
     known.truncate(OFFLINE_MAX);
-    Ok(split_known(
-        now,
-        known.into_iter().map(|(_, d)| d).collect(),
-    ))
+    Ok(Polled {
+        not_current,
+        ..split_known(now, known.into_iter().map(|(_, d)| d).collect())
+    })
 }
 
 /// REQ: T8.2, FLT-006 (ADR-224) — the time one MikroTik read has: its request, the answer's head
@@ -915,7 +927,8 @@ async fn poll_mikrotik(
 /// - an address that more than one MAC is reported at (by two routers, or two rows of one);
 /// - every address of a MAC that is reported at two or more addresses (a range extender or a
 ///   bridge that shares its MAC);
-/// - an address UniFi gave a connected client from its last-known address (`not_current`).
+/// - an address UniFi gave a connected client from its last-known address, or MikroTik a bound
+///   lease from the lease's own address (`not_current`).
 ///
 /// A stale router's data marks nothing (it is no longer trusted at all: see `rebuild`).
 fn unsure_addresses(
@@ -1707,7 +1720,8 @@ mod tests {
         }
     }
 
-    fn parts(routers: Vec<(&str, Polled)>) -> HashMap<String, Polled> {
+    /// (Also used by the MikroTik tests.)
+    pub(super) fn parts(routers: Vec<(&str, Polled)>) -> HashMap<String, Polled> {
         routers
             .into_iter()
             .map(|(name, p)| (name.to_owned(), p))
@@ -1715,7 +1729,7 @@ mod tests {
     }
 
     /// The view `rebuild` makes of `parts`, with `stale` routers.
-    fn view_of(parts: &HashMap<String, Polled>, stale: &[&str]) -> Leases {
+    pub(super) fn view_of(parts: &HashMap<String, Polled>, stale: &[&str]) -> Leases {
         let view = ArcSwap::from_pointee(Leases::new());
         let stale: HashSet<String> = stale.iter().map(|s| (*s).to_owned()).collect();
         rebuild(parts, &view, &stale);
@@ -1723,7 +1737,7 @@ mod tests {
     }
 
     /// The lease at `ip` and whether it can identify a device.
-    fn at(v: &Leases, ip: [u8; 4]) -> (Option<String>, bool, bool) {
+    pub(super) fn at(v: &Leases, ip: [u8; 4]) -> (Option<String>, bool, bool) {
         let l = &v[&Ipv4Addr::from(ip)];
         (
             l.hostname.clone(),
