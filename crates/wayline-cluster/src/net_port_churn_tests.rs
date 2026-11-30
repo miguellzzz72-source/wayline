@@ -36,8 +36,14 @@ fn sources() -> Vec<IpAddr> {
 /// a pool's worth may be closing at once), plus some for the listener itself and the members.
 const LISTENER_FDS: usize = 2 * (256 + 64) + 32;
 
-/// The slowest churn that still says something: far below what the test machine does.
-const MIN_PER_SECOND: u64 = 500;
+/// The slowest churns that still say something, far below what the test machine does. Connections
+/// that send nothing (or only a `ClientHello`) are held 5 s, so 100 a second keep the 256 TLS
+/// places full; this client shares its runtime and the kernel's accept queue with the listener,
+/// and its rate swings with the machine's load (between about 230 and 1,400 a second in a debug
+/// build), so beyond this floor it is only reported. TLS handshakes are steadier (about 1,900 a
+/// second).
+const MIN_CONNECTIONS_PER_SECOND: u64 = 100;
+const MIN_HANDSHAKES_PER_SECOND: u64 = 500;
 
 /// The process's open file descriptors.
 fn open_fds() -> usize {
@@ -307,12 +313,12 @@ async fn join_and_reconnect(url: &str, member: &Arc<ClientConfig>) -> (Option<u3
 }
 
 /// REQ: CLU-001, CLU-004 — 5 s of connections from sixteen other addresses (as fast as the test
-/// machine opens them; reported, and at least 500 a second), half of them sending nothing and
+/// machine opens them; reported, and at least 100 a second), half of them sending nothing and
 /// half a TLS `ClientHello` only, filling the TLS pool: a node joining the way a resolver pod does
 /// (the CA, then the join) and a member reconnecting, both from 127.0.0.1, each get through within
 /// 3 attempts, and the listener's open sockets stay within what its places allow.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "5 s of thousands of connections a second; run with --ignored --test-threads 1 and a raised fd limit"]
+#[ignore = "5 s of a full-speed connection churn; run with --ignored --test-threads 1 and a raised fd limit"]
 async fn clu_001_a_join_and_a_member_get_through_a_connection_churn() {
     let (dir, mdir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let (primary, url, addr, _stop) = primary(dir.path()).await;
@@ -370,7 +376,7 @@ async fn clu_001_a_join_and_a_member_get_through_a_connection_churn() {
         "the member didn't get through in 3 attempts"
     );
     assert!(
-        rate >= MIN_PER_SECOND,
+        rate >= MIN_CONNECTIONS_PER_SECOND,
         "the churn ran at {rate} connections a second"
     );
     assert!(peak <= LISTENER_FDS, "the listener held {peak} descriptors");
@@ -438,7 +444,10 @@ async fn clu_001_connections_that_finish_tls_stay_within_the_ports_places() {
         reconnected.is_some(),
         "the member didn't get through in 3 attempts"
     );
-    assert!(rate >= MIN_PER_SECOND, "{rate} handshakes a second");
+    assert!(
+        rate >= MIN_HANDSHAKES_PER_SECOND,
+        "{rate} handshakes a second"
+    );
     assert!(peak <= LISTENER_FDS, "the listener held {peak} descriptors");
     assert!(ended(&primary, "unauthenticated_limit") > 0);
 }
