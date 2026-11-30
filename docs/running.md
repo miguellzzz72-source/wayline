@@ -3692,9 +3692,10 @@ chat_id = "-1001234567890"               # a group's ID starts with -; a public 
 bot_token_file = "/run/secrets/telegram-bot-token"
 ```
 - **The bot:** make one with [@BotFather](https://t.me/BotFather) and put the token it gives you in `bot_token_file`. Then add the bot to the group or channel (with permission to post), or open a private chat with it and press Start: a bot can't write first.
-- **The message** is plain text, the title and the summary, when an alert fires and when it clears. Over 4096 characters it isn't sent, and the delivery says so.
-- **When Telegram refuses a message,** the Alerts page, **Send test** and the log say why in its words (`chat not found`, `bot was blocked by the user`, `Too Many Requests: retry after 5`). The token is never shown.
-- **In a cluster, upgrade every node first.** An older node doesn't know `telegram`: a replica refuses a shared configuration that has it and keeps serving the last one it had, and an older build won't start with it in its own file. Remove the destination before going back to an older version.
+- **The token file** is a regular file of at most 4 KiB (a token is about 46 characters). The node checks that before it opens the file, and reads it on a thread of its own within the delivery's 10 seconds: a FIFO, a device or a larger file is refused, and the delivery says why without showing what the file holds.
+- **The message** is plain text, the title and the summary, when an alert fires and when it clears, sent with link previews off: a name in an alert (a device's, a domain a device asked for) doesn't make Telegram fetch that site. Over 4096 characters it isn't sent, and the delivery says so.
+- **When Telegram refuses a message,** the Alerts page, **Send test** and the log show the status code and why, in its words (`HTTP 400: Bad Request: chat not found`, `bot was blocked by the user`, `Too Many Requests: retry after 5`), on one line of at most 200 characters, without control characters or bidirectional text controls. The token is never shown.
+- **In a cluster, upgrade every node before adding a Telegram destination:** `[alerts]` is shared, and a node on an earlier version refuses a shared configuration with `type = "telegram"` (it keeps serving the last one it had). Remove the destination before going back to an earlier version: an older node with it in its own file doesn't start, and an older replica takes no further shared change until it is upgraded.
 
 ### Email
 Any mail account that allows SMTP sign-in works; you don't need a mail server of your own:
