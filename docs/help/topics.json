@@ -141,7 +141,7 @@
       "summary": "Wayline watches your cluster's pods and names each pod address by its workload (media/deploy/jellyfin): a Deployment's replicas are one device, so its queries, anomalies, rhythm, and timeline survive every rollout.",
       "when": "You run apps in Kubernetes and want to see which workload asked for which domain, or give a namespace its own lists.",
       "example": "media/deploy/jellyfin talks to api.themoviedb.org every 15 minutes; label the media namespace wayline.io/group=media and every pod in it gets the media group's lists.",
-      "caution": "Pods show up as themselves only when they ask Wayline directly (the cluster's DNS pointed at it, or a workload's dnsConfig); through CoreDNS they all look like CoreDNS.",
+      "caution": "Pods show up as themselves only when they ask Wayline directly (the cluster's DNS pointed at it, or a workload's dnsConfig); through CoreDNS they all look like CoreDNS, unless it sends each pod's address and you trust it (clients.trust_edns_ecs_from).",
       "docs": "kubernetes-workloads-as-devices"
     },
     {

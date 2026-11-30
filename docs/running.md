@@ -473,8 +473,10 @@ doesn't get it, since it can't reach CoreDNS, and answers `cluster.local` like a
 Set Kubernetes options through these values, not as a `[kubernetes]` table in `config`: the
 chart writes that table.
 
-**Pods must ask Wayline directly.** If they ask CoreDNS and CoreDNS forwards to
-Wayline, every query comes from CoreDNS's address. Two ways to do it:
+**Pods should ask Wayline directly.** If they ask CoreDNS and CoreDNS forwards to
+Wayline, every query comes from CoreDNS's address, unless CoreDNS sends the pod's address
+and Wayline trusts it (`[clients] trust_edns_ecs_from`, with its conditions: see
+[Groups and devices](#groups-and-devices)). Two ways to ask directly:
 1. **The whole cluster (recommended).** Point the kubelet's cluster DNS at Wayline's DNS
    Service first and CoreDNS second. On k3s, in `/etc/rancher/k3s/config.yaml` on every
    node, then restart k3s:
@@ -575,6 +577,7 @@ Common causes and fixes:
 - **Kubernetes, `externalTrafficPolicy: Cluster`**: the node rewrites the sender. Use `Local` (the chart's default) or `hostNetwork: true`.
 - **Docker with a userland proxy** (IPv6 or `127.0.0.1` port publishing): run with `network_mode: host`, or publish on the LAN address.
 - **A router that forwards DNS** (its own resolver points at Wayline and clients use the router): hand out Wayline's address in DHCP instead. If you can't, enable the router's EDNS MAC option (dnsmasq `add-mac`) and list the router in `[clients] trust_edns_mac_from` so devices are recognized by MAC.
+- **CoreDNS or another forwarder that can send ECS**: let its clients ask Wayline directly. If they can't, have it send each client's whole address and list it in `[clients] trust_edns_ecs_from` ([conditions](#groups-and-devices)).
 
 ## Upstream presets
 Instead of looking up addresses, start from a preset:
@@ -1199,6 +1202,25 @@ match = ["10.0.5.0/24"]                  # no groups: its network's group, else 
   [clients]
   trust_edns_mac_from = ["192.168.1.1/32"]
   ```
+- If CoreDNS (or another forwarder that can send each client's address in EDNS Client Subnet, ECS) asks Wayline for its clients, trust its addresses explicitly. Any device could send that option and impersonate another, so it's ignored by default:
+  ```toml
+  [clients]
+  trust_edns_ecs_from = ["192.168.1.10/32"]
+  ```
+  In CoreDNS, replace the option with the client's whole address, and leave `cache` out:
+  ```
+  . {
+      rewrite edns0 subnet set 32 128
+      forward . 192.168.1.53
+  }
+  ```
+  A client is named by one ECS option with a whole address (/32 for IPv4, /128 for IPv6) and scope 0. That address then selects the device, group, filters and Kubernetes workload, and is the one in the query log and statistics. If the option is missing, partial, repeated or invalid, or names an address that can't be a client (unspecified, loopback, multicast, broadcast, `100::/64`), the query is the forwarder's own. Before you turn it on:
+  - **List only the forwarders' own addresses**, and only forwarders that replace the option their clients send. Every address listed can claim to be any client: with a pod network in the list, every pod can, by asking Wayline directly. A network is a warning in `config check`, and `0.0.0.0/0` or `::/0` is refused. CoreDNS pods whose addresses change need fixed ones (`hostNetwork`, for example), or a NetworkPolicy that lets only them reach Wayline.
+  - **Turn off CoreDNS's `cache` for what it forwards here.** It caches by name and type, not by client, so one client would get the answer filtered for another, and a cached answer never reaches the query log. Wayline caches anyway.
+  - **Give the forwarder's own address the strictest group.** CoreDNS replaces only the first ECS option of a query. A client that sends two is treated as the forwarder, with the forwarder's group.
+  - **The forwarder's address still decides** the access list, the rate limit, trust in `add-mac`, the outgoing `ecs = "client"` subnet, and the peer in dnstap. All its clients share one rate limit: add it to `[ratelimit] exempt`, or raise the limit. A query refused by the access list is logged under the client it was sent for.
+  - **A client ID and a trusted EDNS MAC still come first.** List a forwarder in both `trust_edns_mac_from` and `trust_edns_ecs_from` only if it replaces both options.
+  - The list is shared by the cluster and applied on reload. Set it only after every node is upgraded: an older replica refuses a shared configuration that has it (it keeps serving the last one it had), and an older build won't start with it in its own file. An empty list isn't written into what the primary shares.
 - `$client=` rules match the device's name (`$client='Kids tablet'`), its client ID, or its IP or CIDR.
 - A group can also send its questions to its own upstream servers (for example, a family-filtering resolver): see [Upstream servers per group](#upstream-servers-per-group).
 - Changes apply on reload (`SIGHUP`). Metrics: `wayline_neighbors` (entries from the kernel's neighbor table, 0 while it isn't read), `wayline_router_macs{source="router"|"peer"}` (the bindings in use that this node's routers, and other full members' routers, report: 0 until a device is named by its MAC), and `wayline_router_macs_unsure` (bindings withheld, each address once).

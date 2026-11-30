@@ -526,6 +526,7 @@ pub struct ClientTable {
     single: Vec<[u16; 1]>,
     single_names: Vec<[Box<str>; 1]>,
     trust_mac: Vec<Cidr>,
+    trust_ecs: Vec<Cidr>,
     /// REQ: FLT-006 (ADR-183) — `[clients] router_macs`: a router's or a member's entry in the
     /// MAC table identifies a device (the kernel's always does).
     router_macs: bool,
@@ -654,6 +655,7 @@ impl ClientTable {
                 .collect(),
             single: Vec::new(),
             single_names: Vec::new(),
+            trust_ecs: cfg.clients.trust_edns_ecs_from.clone(),
             trust_mac: cfg.clients.trust_edns_mac_from.clone(),
             router_macs: cfg.clients.router_macs,
             default_group: [u16::try_from(default_idx).unwrap_or(0)],
@@ -755,6 +757,14 @@ impl ClientTable {
         self.group_index.get(name).copied()
     }
 
+    /// REQ: FLT-006 (ADR-216) — whether `sender` (the listener's peer, never an address from an
+    /// option) may name its client in an ECS option.
+    pub fn trusts_ecs(&self, sender: IpAddr) -> bool {
+        self.trust_ecs
+            .iter()
+            .any(|net| net.contains(sender.to_canonical()))
+    }
+
     /// Identifies the sender of a query.
     pub fn identify(
         &self,
@@ -764,7 +774,21 @@ impl ClientTable {
         neighbors: &Neighbors,
         workloads: &crate::workloads::Workloads,
     ) -> Identity {
-        let peer = peer.to_canonical();
+        self.identify_from(peer, peer, client_id, edns_mac, neighbors, workloads)
+    }
+
+    /// REQ: FLT-006 (ADR-216) — identifies `client`, whose query `sender` (the listener's peer)
+    /// sent: the EDNS MAC is trusted by `sender`, everything else is looked up by `client`.
+    pub fn identify_from(
+        &self,
+        client: IpAddr,
+        sender: IpAddr,
+        client_id: Option<&str>,
+        edns_mac: Option<[u8; 6]>,
+        neighbors: &Neighbors,
+        workloads: &crate::workloads::Workloads,
+    ) -> Identity {
+        let peer = client.to_canonical();
         // A short scan (a home has a handful of networks), no allocation: query path.
         let net = self
             .group_nets
@@ -784,7 +808,10 @@ impl ClientTable {
         if !self.by_mac.is_empty() {
             // An EDNS MAC is only as trustworthy as whoever added it.
             if let Some(mac) = edns_mac
-                && self.trust_mac.iter().any(|n| n.contains(peer))
+                && self
+                    .trust_mac
+                    .iter()
+                    .any(|n| n.contains(sender.to_canonical()))
                 && let Some(&c) = self.by_mac.get(&mac)
             {
                 return found(c, IdSource::EdnsMac);

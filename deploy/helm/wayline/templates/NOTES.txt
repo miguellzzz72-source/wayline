@@ -64,7 +64,8 @@ WARNING (mode: scaled): service.dns.alsoServe puts the {{ if .Values.service.dns
 
 Kubernetes workloads (FLT-017): the {{ if include "wayline.scaled" . }}controller{{ else }}pod{{ end }} watches pods and namespaces (read-only) and
 names each pod address by its workload, e.g. media/deploy/jellyfin. Pods are seen as themselves
-only when they ask Wayline directly; through CoreDNS they all look like CoreDNS. Either:
+only when they ask Wayline directly; through CoreDNS they all look like CoreDNS (unless it
+sends their addresses: clients.trust_edns_ecs_from in docs/running.md). Either:
   1. Cluster-wide: point the kubelet's cluster DNS at the DNS Service{{ with .Values.service.dns.clusterIP }} ({{ . }}){{ end }}.
      k3s, in /etc/rancher/k3s/config.yaml on every node, then restart k3s:
        kubelet-arg: ["cluster-dns={{ .Values.service.dns.clusterIP | default "<the DNS Service's ClusterIP>" }}"]

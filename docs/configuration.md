@@ -66,7 +66,7 @@ Byte sizes accept an integer number of bytes or a string with a unit: `"32MiB"`,
 | `[[list]]` | filter lists: a `url`, a local `path`, or inline `rules`; `kind` (`block`/`allow`), `match` (`subtree`/`exact`), `mode` (`enforce`/`shadow`: counted, never blocks), per-list refresh, size limit, and `stale_after_days` | `docs/running.md` |
 | `[[group]]` | client groups: which lists apply, priority, answer filtering, DNS64, `filter_aaaa` (no IPv6 addresses), `device_classes` (kinds of device suggested for the group) | `docs/running.md`, FLT-016, OBS-025 |
 | `[[client]]` | known devices: name, how to recognize them (IP, CIDR, MAC, `id:`), groups, `kind` (what it is, over any guess) | `docs/running.md`, OBS-025 |
-| `[clients]` | neighbor table on/off and refresh interval; which forwarders' EDNS MAC to trust; `infrastructure` networks for the masked-client-IP check | FLT-006, OPS-003 |
+| `[clients]` | neighbor table on/off and refresh interval; which forwarders' EDNS MAC (`trust_edns_mac_from`) and EDNS Client Subnet (`trust_edns_ecs_from`) to trust; `infrastructure` networks for the masked-client-IP check | FLT-006, OPS-003 |
 | `[filter]` | list refresh interval, download concurrency, timeout, retries, size limit; compile threads and memory; `stale_after_days` (when an unchanged URL list counts as stale) | `spec/05` §3.4, OBS-023 |
 | `[access]` | networks allowed to query (everyone else is refused) | `spec/08` §6 |
 | `[ratelimit]` | per-client query budget, action, exemptions, IPv4/IPv6 grouping | DNS-014 |
