@@ -466,6 +466,25 @@ impl QuestionCache {
         (g.kept, g.kept_bytes)
     }
 
+    /// Test support: the kept answers as they will be `by` from now, kept and holding that much
+    /// earlier (a test's clock: they are served with their TTLs lowered by that age, and expire
+    /// that much sooner). One that can't be moved that far back goes.
+    pub(crate) fn age(&self, by: Duration) {
+        let mut g = self.inner.lock();
+        let mut gone = Vec::new();
+        for (key, slot) in &mut g.map {
+            if let Slot::Ready(k) = slot {
+                match (k.stored.checked_sub(by), k.until.checked_sub(by)) {
+                    (Some(stored), Some(until)) => (k.stored, k.until) = (stored, until),
+                    _ => gone.push(*key),
+                }
+            }
+        }
+        for key in &gone {
+            g.remove(key, &self.stats);
+        }
+    }
+
     fn bounds(&self) -> (usize, usize) {
         (self.max_entries, self.max_bytes)
     }

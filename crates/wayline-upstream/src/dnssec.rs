@@ -856,6 +856,28 @@ impl Validator {
         self.retries.age(by);
     }
 
+    /// Test support (`tests/`): the answers kept in the question caches (ADR-217) and the zones
+    /// proven unsigned (ADR-184), as they will be `by` from now: a test's clock for both, so a test
+    /// needn't sleep. (The validation library's own cache keeps the real clock.)
+    #[doc(hidden)]
+    pub fn age_kept_answers_and_zones(&self, by: Duration) {
+        for h in self.handles.lock().values() {
+            h.inner().cache.age(by);
+        }
+        for h in self.retry_handles.lock().values() {
+            h.inner().cache.age(by);
+        }
+        self.insecure
+            .lock()
+            .retain(|_, until| match until.checked_sub(by) {
+                Some(earlier) => {
+                    *until = earlier;
+                    true
+                }
+                None => false,
+            });
+    }
+
     /// Whether `name` is validated: not at or under a negative trust anchor, compared label by
     /// label (as routes are matched).
     pub fn covers(&self, name: &NameBuf) -> bool {
@@ -2579,7 +2601,8 @@ fn ds_kept_for(handle: &DnssecDnsHandle<GroupHandle>, apex: &Name, ttl: Duration
 }
 
 /// REQ: DNS-011 (ADR-184) — how long the records of a DS answer hold: the smallest TTL in its
-/// authority section (hickory lowers a validated record's TTL to what its signature allows).
+/// authority section (hickory sets a validated record's TTL to what its signature allowed when it
+/// first validated that record set; [`ds_kept_for`] bounds a reused one).
 fn proof_ttl(m: &Message) -> Duration {
     Duration::from_secs(u64::from(
         m.authorities.iter().map(|r| r.ttl).min().unwrap_or(0),
