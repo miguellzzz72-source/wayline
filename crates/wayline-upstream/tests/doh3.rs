@@ -129,10 +129,25 @@ struct Seen {
     requests: AtomicU32,
 }
 
+/// What the small HTTP/3 server does to one request of each connection.
+#[derive(Clone, Copy, Debug)]
+enum Act {
+    /// Closes the connection with this HTTP/3 error code.
+    Close(u32),
+    /// Rejects the request (stops and resets its stream with `H3_REQUEST_REJECTED`) and keeps
+    /// the connection.
+    Reset,
+}
+
 /// A small HTTP/3 DoH server (a throwaway certificate for `dns.test`) that closes a connection
-/// when it accepts that connection's `close_on`-th request (1-based), and answers the requests
-/// before it. Returns its address, what it saw, and the certificate to trust.
+/// (`H3_NO_ERROR`) when it accepts that connection's `close_on`-th request (1-based), and
+/// answers the others. Returns its address, what it saw, and the certificate to trust.
 fn closing_h3_server(close_on: u32) -> (SocketAddr, Arc<Seen>, CertificateDer<'static>) {
+    h3_server(close_on, Act::Close(0x100))
+}
+
+/// As [`closing_h3_server`], doing `act` to the `on`-th request of each connection.
+fn h3_server(on: u32, act: Act) -> (SocketAddr, Arc<Seen>, CertificateDer<'static>) {
     let c = rcgen::generate_simple_self_signed(vec!["dns.test".into()]).unwrap();
     let der = c.cert.der().clone();
     let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(c.signing_key.serialize_der()));
@@ -166,9 +181,22 @@ fn closing_h3_server(close_on: u32) -> (SocketAddr, Arc<Seen>, CertificateDer<'s
                 while let Ok(Some(resolver)) = h3c.accept().await {
                     nth += 1;
                     counts.requests.fetch_add(1, Ordering::SeqCst);
-                    if nth == close_on {
-                        conn.close(quinn::VarInt::from_u32(0x100), b"going away");
-                        return;
+                    if nth == on {
+                        match act {
+                            Act::Close(code) => {
+                                conn.close(quinn::VarInt::from_u32(code), b"going away");
+                                return;
+                            }
+                            Act::Reset => {
+                                tokio::spawn(async move {
+                                    if let Ok((_, mut stream)) = resolver.resolve_request().await {
+                                        stream.stop_sending(h3::error::Code::H3_REQUEST_REJECTED);
+                                        stream.stop_stream(h3::error::Code::H3_REQUEST_REJECTED);
+                                    }
+                                });
+                                continue;
+                            }
+                        }
                     }
                     tokio::spawn(async move {
                         let Ok((_, mut stream)) = resolver.resolve_request().await else {
@@ -245,4 +273,37 @@ async fn ups_002_doh3_a_new_connection_the_server_closes_is_not_retried() {
         3,
         "each request sent once"
     );
+}
+
+/// REQ: UPS-002 (ADR-213) — an HTTP/3 connection the server closes with `H3_EXCESSIVE_LOAD`
+/// (RFC 9114 §8.1) is not answered by sending its requests again at once on a new connection.
+#[tokio::test]
+async fn ups_002_doh3_a_connection_closed_for_excessive_load_is_not_retried() {
+    let (addr, seen, der) = h3_server(2, Act::Close(0x107));
+    let up = closing_upstream(addr, der);
+    let first = up.exchange(&question(), Duration::from_secs(2)).await;
+    assert!(first.is_ok(), "{first:?}");
+    let second = up.exchange(&question(), Duration::from_secs(2)).await;
+    assert!(second.is_err(), "not sent again: {second:?}");
+    assert_eq!(seen.conns.load(Ordering::SeqCst), 1);
+    assert_eq!(seen.requests.load(Ordering::SeqCst), 2);
+}
+
+/// REQ: UPS-002 (ADR-213) — a request the server rejects by resetting its stream is its answer
+/// to that request: a failure, not retried, and the connection stays in use.
+#[tokio::test]
+async fn ups_002_doh3_a_request_stream_the_server_reset_is_not_retried() {
+    let (addr, seen, der) = h3_server(2, Act::Reset);
+    let up = closing_upstream(addr, der);
+    let q = question();
+    let wait = Duration::from_secs(2);
+    assert!(up.exchange(&q, wait).await.is_ok());
+    let second = up.exchange(&q, wait).await;
+    assert!(second.is_err(), "{second:?}");
+    assert_eq!(seen.requests.load(Ordering::SeqCst), 2, "sent once");
+    assert!(
+        up.exchange(&q, wait).await.is_ok(),
+        "the connection still answers"
+    );
+    assert_eq!(seen.conns.load(Ordering::SeqCst), 1);
 }
