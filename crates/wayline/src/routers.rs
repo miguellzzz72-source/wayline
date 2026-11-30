@@ -759,6 +759,27 @@ pub(crate) fn read_here(resolver_pod: bool, kind: RouterKind) -> bool {
     !(resolver_pod && kind == RouterKind::Fritzbox)
 }
 
+/// REQ: T8.2, FLT-006 (ADR-208) — a router whose `username` or `password_file` changed since the
+/// routers were last read (a password pasted again is saved as a new file) forgets its backoff and
+/// its last read, so a corrected password is tried in the next round rather than after the wait.
+/// A password file edited in place keeps the wait (at most 240 s).
+fn new_sign_in(
+    read_with: &[RouterConfig],
+    routers: &[RouterConfig],
+    backoff: &mut HashMap<String, Backoff>,
+    read_at: &mut HashMap<String, u64>,
+) {
+    for r in routers {
+        let changed = read_with.iter().any(|w| {
+            w.name == r.name && (w.username != r.username || w.password_file != r.password_file)
+        });
+        if changed {
+            backoff.remove(r.name.as_str());
+            read_at.remove(r.name.as_str());
+        }
+    }
+}
+
 /// Why this router's answers aren't authenticated, and the fix; `None` when they are.
 fn unauthenticated(r: &RouterConfig) -> Option<(&'static str, &'static str)> {
     if r.url.starts_with("http://") {
@@ -856,6 +877,8 @@ pub(crate) async fn run(
         failing.retain(|n, _| kept(n));
         read_at.retain(|n, _| kept(n));
         entry_failures.retain(|n, _| kept(n));
+        // REQ: T8.2, FLT-006 (ADR-208) — a new username or password file ends the wait.
+        new_sign_in(&read_with, &routers, &mut entry_failures, &mut read_at);
         read_with.clone_from(&routers);
         let interval = routers
             .iter()
@@ -2132,5 +2155,73 @@ mod tests {
         let e = chain_only.request(get(), 1024).await.unwrap_err();
         assert!(e.message.contains("TLS"), "{}", e.message);
         server.abort();
+    }
+
+    /// REQ: T8.2, FLT-006 (ADR-208) — a FRITZ!Box whose `username` or `password_file` changed (a
+    /// password pasted again is a new file) forgets its backoff and its last read, so it is read
+    /// in the next round, not after the wait; another change, or none, keeps the wait.
+    #[test]
+    fn t8_2_a_new_fritzbox_password_is_tried_at_once() {
+        let signed = |user: &str, file: &str, interval: u32| -> RouterConfig {
+            serde_json::from_value(serde_json::json!({
+                "name": "box",
+                "type": "fritzbox",
+                "url": "https://192.168.40.1:49443",
+                "client_subnets": ["192.168.40.0/24"],
+                "username": user,
+                "password_file": file,
+                "interval_secs": interval,
+            }))
+            .unwrap()
+        };
+        let before = [signed(
+            "wayline",
+            "/data/secrets/router-box.password.0a",
+            300,
+        )];
+        for (now, forgets) in [
+            (
+                signed("wayline", "/data/secrets/router-box.password.1b", 300),
+                true,
+            ),
+            (
+                signed("admin", "/data/secrets/router-box.password.0a", 300),
+                true,
+            ),
+            (
+                signed("wayline", "/data/secrets/router-box.password.0a", 600),
+                false,
+            ),
+            (before[0].clone(), false),
+        ] {
+            // Five failed sign-ins: the next read was due 240 s after the last, at 600 s.
+            let mut backoff = HashMap::from([(
+                "box".to_owned(),
+                Backoff {
+                    failures: 5,
+                    sign_in: true,
+                },
+            )]);
+            let mut read_at = HashMap::from([("box".to_owned(), 600_u64)]);
+            new_sign_in(
+                &before,
+                std::slice::from_ref(&now),
+                &mut backoff,
+                &mut read_at,
+            );
+            assert_eq!(
+                (backoff.is_empty(), read_at.is_empty()),
+                (forgets, forgets),
+                "{now:?}"
+            );
+            // The round at 615 s reads it only when it forgot the wait.
+            let b = backoff.get("box").copied().unwrap_or_default();
+            let last = read_at.get("box").copied();
+            assert_eq!(
+                read_in_round(&now, true, b, last, 615, 15, false),
+                forgets,
+                "{now:?}"
+            );
+        }
     }
 }
