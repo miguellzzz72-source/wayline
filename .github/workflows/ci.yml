@@ -203,7 +203,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with: { fetch-depth: 0 }
-      - uses: azure/setup-helm@v4
+      - uses: azure/setup-helm@v5
       - uses: actions/setup-python@v5
         with: { python-version: "3.12" }
       - uses: helm/chart-testing-action@v2.9.0
