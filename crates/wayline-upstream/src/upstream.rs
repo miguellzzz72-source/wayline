@@ -428,7 +428,8 @@ pub struct Upstream {
     /// REQ: UPS-009 (ADR-192), OBS-020 — whether queries carry the loop tag: decided once, when
     /// the upstream is built ([`UpstreamOptions::loop_tag`], never for a self-probe).
     loop_tag: bool,
-    /// REQ: UPS-008 — connections opened and closed (TCP, DoT, DoH, and UDP's TCP fallback).
+    /// REQ: UPS-008 — connections opened and closed (TCP, DoT, DoH, UDP's TCP fallback, and
+    /// (ADR-213) DoQ).
     conns: Arc<ConnStats>,
 }
 

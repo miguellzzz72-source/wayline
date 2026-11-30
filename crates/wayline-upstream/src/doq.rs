@@ -10,17 +10,20 @@
 //! (a server that refuses isn't asked twice), and neither is one whose stream the server reset:
 //! that is the server's answer to that query. A new connection's handshake runs in a task of
 //! its own, one at a time, so it outlives a query that runs out of time while waiting for it.
+//!
+//! REQ: UPS-008 (ADR-213) — its connections are counted like the stream pool's: opens, connect
+//! time, retries, why each one ended, and whether one is open.
 
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use quinn::crypto::rustls::QuicClientConfig;
 use rustls::pki_types::ServerName;
 use tokio::sync::{Mutex, watch};
 use tokio::task::JoinHandle;
 
-use crate::conn::ConnStats;
+use crate::conn::{Close, ConnStats};
 use crate::upstream::ExchangeError;
 
 /// A query's length prefix plus the largest DNS message.
@@ -67,7 +70,8 @@ pub(crate) struct Doq {
     slot: Mutex<Slot>,
     /// REQ: UPS-008 — the upstream's connection counters.
     stats: Arc<ConnStats>,
-    /// Dropped with the upstream (a reload): a handshake still running stops.
+    /// Dropped with the upstream (a reload): a handshake still running stops, and the open
+    /// connection is closed (counted as `unused`).
     gone: watch::Sender<()>,
 }
 
@@ -165,8 +169,10 @@ impl Doq {
     /// or when the upstream is dropped.
     fn open(&self) -> JoinHandle<Result<quinn::Connection, ExchangeError>> {
         let opener = self.opener.clone();
+        let stats = Arc::clone(&self.stats);
         let mut gone = self.gone.subscribe();
         tokio::spawn(async move {
+            let start = Instant::now();
             let done = tokio::select! {
                 r = tokio::time::timeout(opener.limit, opener.connect()) => Some(r),
                 _ = gone.changed() => None,
@@ -174,7 +180,16 @@ impl Doq {
             let Some(r) = done else {
                 return Err(io(&"the upstream was removed"));
             };
-            r.unwrap_or(Err(ExchangeError::Timeout))
+            let r = r.unwrap_or(Err(ExchangeError::Timeout));
+            // REQ: UPS-008 (ADR-213) — counted as the stream pool counts its connections.
+            match &r {
+                Ok(conn) => {
+                    stats.quic_opened(start.elapsed());
+                    track(conn.clone(), stats, gone);
+                }
+                Err(_) => stats.quic_open_failed(),
+            }
+            r
         })
     }
 
@@ -245,6 +260,33 @@ impl Opener {
             .map_err(|e| io(&e))?
             .await
             .map_err(|e| io(&e))
+    }
+}
+
+/// REQ: UPS-008 (ADR-213) — waits for `conn` to end and counts why; closes it when the upstream
+/// is dropped (a reload), counted as `unused`.
+fn track(conn: quinn::Connection, stats: Arc<ConnStats>, mut gone: watch::Receiver<()>) {
+    tokio::spawn(async move {
+        let why = tokio::select! {
+            e = conn.closed() => ended(&e),
+            _ = gone.changed() => Close::Unused,
+        };
+        if why == Close::Unused {
+            conn.close(quinn::VarInt::from_u32(0), b"");
+        }
+        stats.quic_ended(why);
+        tracing::debug!(why = why.label(), "DoQ upstream connection ended");
+    });
+}
+
+/// Why a QUIC connection ended, in the stream pool's terms: QUIC's idle timeout (ours, or the
+/// server's if shorter) is `idle`, our own close `unused`, anything else came from the server
+/// (a close, a stateless reset, a protocol error).
+fn ended(e: &quinn::ConnectionError) -> Close {
+    match e {
+        quinn::ConnectionError::TimedOut => Close::Idle,
+        quinn::ConnectionError::LocallyClosed => Close::Unused,
+        _ => Close::Server,
     }
 }
 

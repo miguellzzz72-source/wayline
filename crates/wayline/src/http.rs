@@ -1616,8 +1616,9 @@ fn render_upstreams(w: &mut PromWriter, router: &Router) {
 }
 
 /// REQ: UPS-008, OBS-011 — connections to stream upstreams (TCP, DoT, DoH, UDP's TCP
-/// fallback): how often they open, how long that takes, TLS resumption, and why they end.
-/// Upstreams that never opened one (UDP-only so far, DoQ, plugins) are left out.
+/// fallback) and (ADR-213) DoQ upstreams: how often they open, how long that takes, TLS
+/// resumption, and why they end. Upstreams that never opened one (UDP-only so far, plugins)
+/// are left out.
 fn render_upstream_connections(w: &mut PromWriter, router: &Router) {
     let snaps: Vec<_> = router
         .upstreams()
@@ -1642,7 +1643,7 @@ fn render_upstream_connections(w: &mut PromWriter, router: &Router) {
     w.family(
         "wayline_upstream_connect_seconds_total",
         "counter",
-        "Time spent opening connections (TCP and TLS): divide by the ok opens for the mean.",
+        "Time spent opening connections (TCP and TLS, or the QUIC handshake for DoQ): divide by the ok opens for the mean.",
     );
     for (name, c) in &snaps {
         #[allow(clippy::cast_precision_loss)] // microseconds, far below 2^52
@@ -1669,7 +1670,7 @@ fn render_upstream_connections(w: &mut PromWriter, router: &Router) {
     w.family(
         "wayline_upstream_connections_closed_total",
         "counter",
-        "Pooled connections ended, by reason: idle, server (closed or reset by it), write_failed, unanswered (queries waited 3 s with nothing coming back), unused.",
+        "Pooled connections and DoQ connections ended, by reason: idle (for DoQ, QUIC's idle timeout), server (closed or reset by it), write_failed, unanswered (queries waited 3 s with nothing coming back), unused.",
     );
     for (name, c) in &snaps {
         for (why, n) in wayline_upstream::Close::ALL.iter().zip(c.closed) {
@@ -1683,7 +1684,7 @@ fn render_upstream_connections(w: &mut PromWriter, router: &Router) {
     w.family(
         "wayline_upstream_connection_retries_total",
         "counter",
-        "Queries sent again on a fresh connection because the pooled one closed first.",
+        "Queries sent again on a fresh connection because the pooled one closed first, or the reused DoQ connection was gone.",
     );
     for (name, c) in &snaps {
         w.sample(
@@ -1695,7 +1696,7 @@ fn render_upstream_connections(w: &mut PromWriter, router: &Router) {
     w.family(
         "wayline_upstream_connections",
         "gauge",
-        "Open pooled connections (TCP and DoT; DoH keeps one HTTP/2 connection outside the pool).",
+        "Open pooled connections (TCP and DoT) and DoQ connections (one per upstream); DoH keeps one HTTP/2 connection outside the pool.",
     );
     for (name, c) in &snaps {
         w.sample(
