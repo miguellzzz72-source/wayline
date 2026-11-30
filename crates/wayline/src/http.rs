@@ -2075,6 +2075,17 @@ fn write_doh_metrics(w: &mut PromWriter, src: &Sources) {
             "DoH requests refused with a 4xx status (path, method, media type, message).",
             dsum(|s| s.bad_requests.load(Relaxed)),
         ),
+        // REQ: DNS-003, OBS-005 (ADR-215) — slow and silent DoH clients, like the TCP counters.
+        (
+            "wayline_doh_stalled_closed_total",
+            "DoH connections closed because a request waited on its client past the deadline (its body unfinished, or no room for its answer).",
+            dsum(|s| s.stalled_closed.load(Relaxed)),
+        ),
+        (
+            "wayline_doh_idle_closed_total",
+            "DoH connections closed after the idle limit with no request on them.",
+            dsum(|s| s.idle_closed.load(Relaxed)),
+        ),
     ] {
         w.family(name, "counter", help).sample(name, &[], v);
     }
