@@ -4,8 +4,9 @@
 # the offline clients it knows), OPNsense leases with an API key, MikroTik's DHCP leases over REST with a RouterOS user
 # (bound, then static ones offline), the leases in the API, a device named from the router in the query log, and a
 # device named by the MAC its router reports: a rule for it blocks at the address the router gives it, and the
-# explanation, the identity and the metrics say so. Needs python3, dig, curl. Nothing leaves this machine: the routers
-# are fakes on loopback, and the upstream below is a closed port.
+# explanation, the identity and the metrics say so (for a UniFi client and for a MikroTik bound lease); a MikroTik router
+# whose password is refused is logged without the password. Needs python3, dig, curl. Nothing leaves this machine: the
+# routers are fakes on loopback, and the upstream below is a closed port.
 # Usage: deploy/routers-e2e.sh [path/to/wayline]   (default: target/debug/wayline)
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -95,7 +96,11 @@ class MikroTik(UniFi):
             {".id": "*2", "address": "192.168.88.20", "mac-address": "02:00:00:00:01:02", "comment": "Hall thermostat",
              "status": "waiting", "dynamic": "false", "disabled": "false", "last-seen": "3d2h"},
             {".id": "*3", "address": "192.168.88.21", "mac-address": "02:00:00:00:01:03", "comment": "Old tablet",
-             "status": "waiting", "dynamic": "false", "disabled": "false", "last-seen": "20w"}])
+             "status": "waiting", "dynamic": "false", "disabled": "false", "last-seen": "20w"},
+            # A bound lease at a loopback address a query can come from (dig -b 127.0.0.3).
+            {".id": "*4", "address": "127.0.0.3", "active-address": "127.0.0.3", "mac-address": "02:00:00:00:01:04",
+             "active-mac-address": "02:00:00:00:01:04", "host-name": "mt-laptop", "status": "bound", "dynamic": "false",
+             "disabled": "false"}])
 class Fritz(http.server.BaseHTTPRequestHandler):
     HOSTS = "urn:dslforum-org:service:Hosts:1"
     def xml(self, code, text):
@@ -135,6 +140,7 @@ echo -n s3cret > "$E/unifi-pass"
 echo -n key1 > "$E/opn-key"
 echo -n secret1 > "$E/opn-secret"
 echo -n ros-pass > "$E/mt-pass"
+echo -n not-the-ros-pass > "$E/mt-wrong-pass"
 
 cat > "$E/wayline.toml" <<EOF
 [node]
@@ -182,6 +188,12 @@ type = "mikrotik"
 url = "http://127.0.0.1:26984"
 username = "wayline"
 password_file = "$E/mt-pass"
+[[router]]
+name = "mikrotik-wrong"
+type = "mikrotik"
+url = "http://127.0.0.1:26984"
+username = "wayline"
+password_file = "$E/mt-wrong-pass"
 [clients]
 mdns = true
 mdns_port = 25353
@@ -280,6 +292,29 @@ assert r["macRandomized"] is True and not r.get("macShared"), r
 assert r["device"] == "desk" and r["identifiedBy"] == "router_mac", r
 print("identity: recognition offers the router MAC, a made-up (private) one")
 ' || fail "the identity's recognition"
+
+# REQ: FLT-006 (ADR-183, ADR-224) — the MAC a MikroTik router's bound lease gives 127.0.0.3 identifies the [[client]]
+# that lists it: its rule blocks there.
+put /api/v1/clients/mt-laptop '{"match":["02:00:00:00:01:04"],"groups":["default"]}'
+put /api/v1/rules/mt-laptop-block '{"action":"block","domain":"blocked.routers.test","devices":["mt-laptop"]}'
+ok=
+for _ in $(seq 60); do [ "$(ask -b 127.0.0.3)" = 0.0.0.0 ] && { ok=1; break; }; sleep 0.5; done
+[ -n "$ok" ] || fail "the rule for mt-laptop (the MAC the MikroTik router gives 127.0.0.3) doesn't block 127.0.0.3 within 30 s"
+curl -sf -b "$E/jar" "$API/api/v1/explain?name=blocked.routers.test&client=127.0.0.3" | python3 -c '
+import json, sys
+c = json.load(sys.stdin)["client"]
+assert c["identifiedBy"] == "router_mac" and c["macFrom"] == "router" and c["device"] == "mt-laptop", c
+assert c["mac"] == "02:00:00:00:01:04", c
+print("explain: mt-laptop, by router_mac, the MAC from the MikroTik router")
+' || fail "explain doesn't say the MikroTik router's MAC identified the client"
+
+# REQ: T8.2 (ADR-224) — a MikroTik router whose password is refused is logged, with its status, and the log holds neither
+# the password nor the Basic header that carried it.
+grep -Eq 'mikrotik-wrong.*HTTP 401|HTTP 401.*mikrotik-wrong' "$E/node.log" || fail "the refused MikroTik router isn't logged"
+for secret in not-the-ros-pass "$(printf 'wayline:not-the-ros-pass' | base64)"; do
+  ! grep -qF -- "$secret" "$E/node.log" || fail "the node log holds the refused MikroTik password"
+done
+echo "MikroTik: a refused password is logged without the password"
 
 ok=
 for _ in $(seq 20); do
