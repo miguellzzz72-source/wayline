@@ -4143,3 +4143,67 @@ REQ: T8.2, API-002, FLT-006.
 **Verification:** `obs_010_destination_formats`, `obs_010_telegram_payload_preserves_text_and_checks_character_limit`, `obs_010_telegram_url_takes_only_a_bot_token`, `obs_010_telegram_error_says_why`; `bot_token_file` in `obs_010_only_an_admin_sets_a_credential_file`, `obs_010_credential_files_must_be_in_a_place_for_secrets` and `obs_010_refused_are_destinations_not_the_nodes_own_outside_the_secrets_folders`; the validation in `wayline-config`'s tests; Playwright `obs_010 alerts page`. Against a local fake of the Bot API: `obs_010_telegram_asks_the_bot_api_for_no_link_preview` (the token in the path, the chat, the text, link previews off). The token file: `obs_010_a_telegram_token_file_must_be_a_regular_file` (a FIFO, `/dev/null` and a folder, each refused at once; bounded, so a delivery that waits fails the test) and `obs_010_a_telegram_token_file_over_4_kib_is_refused`. The refusal's text: `obs_010_telegram_error_leaves_out_bidirectional_controls`, and against the fake `obs_010_telegram_refusal_is_cleaned_then_cut` and `obs_010_telegram_refusal_never_shows_the_token`. No test sends to Telegram itself. Two guards: `obs_010_every_alert_credential_field_is_guarded` (each credential file of each kind at every place that lists them: `credential_fields`, `credential_place`, `refused`, the fail-closed `Refusals::take`, and the support package's table, which also keeps `chat_id` and `username` out; its table is held to the configuration's schema, so a new kind or field fails it until placed) and `clu_010_alert_destinations_serialize_unchanged_without_telegram_fields` (alerts without a Telegram destination share the bytes the build before this decision shared).
 
 REQ: OBS-010, API-002.
+
+## ADR-212 — The DoH and cluster listeners set their HTTP/2 limits explicitly (Proposed)
+
+**Context:** The DoH listener (DNS-003) serves HTTP/2 with hyper and set only a timer and a keep-alive, so each of its other HTTP/2 limits was a default of hyper or h2. Those defaults aren't part of either library's stability promise (hyper's documentation says so for the stream limit), and an update can change them: h2 0.4.21 changes some of its reset-stream defaults. A listener's limits should be the project's choice, written next to the listener, and change only when we change them.
+
+**Decision:**
+- The DoH listener sets the limits in the table below, as named constants next to the builder (`crates/wayline-net/src/doh.rs`), each at the value it had before (the defaults of hyper 1.12.0 and h2 0.4.20), so no client sees a change.
+- The cluster listener (CLU-001) sets the two reset limits the same way, at the same values (20 and 1,024). Its stream limit stays hyper's (200): a peer uses one long-lived stream, and a fetch at most 8 requests at a time on a connection of its own.
+- These values stay with the library, and each is bounded per connection:
+  - the HPACK table size: the protocol's 4,096 bytes, not advertised (hyper offers a setter; it is left alone);
+  - how many streams the listener reset itself a connection remembers, and for how long: h2 0.4.20 keeps 50 for 1 s, h2 0.4.21 keeps twice the stream limit below (400) for 5 s; hyper's server builder has no setter for either;
+  - empty DATA frames: 100 per connection, and since h2 0.4.21 one more per stream, given back by any DATA frame that carries data; hyper's server builder has no setter.
+- No configuration keys: no operator has needed one, and constants keep the surface small.
+
+| Limit | Value | Why |
+| --- | --- | --- |
+| Streams open at once on one connection | 200 | a proxy multiplexes its clients' queries; 200 in flight on one connection keep working |
+| Streams the client opened and reset that wait at once to be taken up | 20 | a 21st closes the connection; the count drops as the listener takes them up |
+| Requests the listener refuses or resets in one connection's life: malformed ones, and ones over the stream limit (a 431 for headers over the header list isn't counted) | 1,024 | the 1,025th closes the connection |
+| Header list | 16 KiB | a GET's `?dns=` query is a few hundred bytes |
+| Frame size | 16 KiB | the protocol's minimum; a POST of up to 64 KiB comes in several frames |
+| Stream and connection windows | 1 MiB each | request body read ahead of the listener |
+| Send buffer per stream | 400 KiB | an answer is at most 64 KiB |
+
+**Alternatives considered:**
+- *Leave the defaults, and read each hyper and h2 release's notes.* A default can move in a patch release, and nothing would fail. Not chosen.
+- *Lower values than before.* Not chosen here: no client should see a change. A later decision can lower one with a measurement.
+
+**Consequences:**
+- A hyper or h2 update can't move these limits. A test fails if one of the advertised limits or reset limits moves; the send buffer has no test.
+- Nothing a client sees changes, and nothing on the query path changes: the builder is set up once per connection, as before.
+
+**Verification:** in `crates/wayline-net/tests/doh_h2_limits.rs`, a client that writes HTTP/2 frames by hand: `dns_003_h2_settings_advertise_the_listeners_own_limits` (the stream limit, windows, frame and header list sizes as the listener advertises them), `dns_003_h2_resets_past_the_bound_close_only_that_connection` (20 streams opened and reset at once keep the connection, 21 close it with `ENHANCE_YOUR_CALM`, another connection is answered), `dns_003_h2_protocol_error_resets_past_the_bound_close_the_connection` (1,024 malformed requests are reset and the connection stays, the next closes it); and `dns_003_h2_a_burst_of_200_streams_on_one_connection_is_answered` (200 queries in flight at once on one connection, all answered); in `crates/wayline-cluster/src/net_tests.rs`, `clu_001_h2_resets_past_the_bound_close_the_connection` (the same two reset bounds on the cluster listener, on a join-time connection).
+
+REQ: DNS-003, CLU-001.
+
+## ADR-215 — DoH requests have a deadline and idle connections close, like the DoT listener's (Proposed)
+
+**Context:** The `tcp` and `dot` listeners close a connection that sends nothing for 10 s, and one whose client stops taking its answers (RFC 7766 §6.2.3; "Slow and silent clients" in `docs/running.md`). The `doh` listener follows the same contract over HTTP/2 and HTTP/1.1: a deadline for what a request waits on from its client, an idle limit for its connections, and a grace for the requests of a connection it ends. hyper has no per-request deadline for HTTP/2, and while an answer waits for flow-control room hyper doesn't poll its body again, so a deadline inside the body can't end that request.
+
+**Decision:**
+- A POST has 10 s (the `tcp` listener's idle timeout, the same constant) to send its whole body. Past that it is answered 408 (Request Timeout) on its own stream, and the connection's other requests go on. On HTTP/1.1 the same request gets the same 408.
+- Each `doh` connection, HTTP/2 or HTTP/1.1, has a watch: one timer per connection that looks every second, and a few atomic counters its requests update. A request is open from its headers until hyper has taken the last part of its answer. Answers go to hyper in parts of at most 16 KiB; an answer waits while hyper holds a part it has no room to hand to the connection, and the wait starts again with each part, so a client that keeps taking its answer, however slowly, isn't cut off.
+- An answer whose next part waits more than 10 s for room ends its connection: the listener sends GOAWAY, gives the connection's other requests 10 s to finish, then closes it. hyper can't reset a single stream from outside it, so the connection goes; the client opens a new one, as after any GOAWAY.
+- A connection with no open request for 30 s is ended the same way, whether or not it answers PINGs. 30 s rather than DoT's 10 s: browsers keep one DoH connection between page loads, and a new one costs a TLS handshake. It is also the QUIC idle timeout of the `doq` and `doh3` listeners, and the HTTP/2 keep-alive interval, so an idle connection needs no PING. An HTTP/1.1 connection closes after 10 s without a request (hyper's header read timeout, the listener's `handshake_timeout`).
+- A listener that stops also gives its connections 10 s, then closes them.
+- All of these are constants next to the listener (`REAL` in `doh.rs`), not keys.
+- What each limit counts: the POST deadline, the time from a request's headers to the end of its body; the answer deadline, the time each part of an answer waits before hyper takes it; the idle limit, the time since a connection's last open request closed.
+
+**Alternatives considered:**
+- *A deadline inside the answer's body, or a timer per request for the answer:* hyper doesn't poll the body while it waits for flow-control room, so neither would see that wait. Not chosen; a timer per request is used for the POST body only, where it does see the wait.
+- *Ending the connection for a slow POST body too:* every request multiplexed on that connection would be ended with it. Not chosen.
+- *Resetting only the stream whose answer waits:* hyper's server API has no way to do it. Not chosen.
+- *An idle limit of 10 s, as on DoT:* a browser would make a new connection after most pauses. Not chosen.
+
+**Consequences:**
+- What a request now does extra: one reference count taken and given back, and a few atomic adds and stores; a POST also one timer while its body is read. No lock; no allocation for an answer up to 16 KiB (a larger one is handed to hyper in parts, and the first split shares its buffer: one small allocation).
+- Per connection: one timer that fires every second.
+- Each connection-level limit holds to within a second.
+- The connection closures are counted in `wayline_doh_stalled_closed_total` and `wayline_doh_idle_closed_total` (OBS-005), next to the TCP listener's `wayline_tcp_stalled_closed_total` and `wayline_tcp_idle_closed_total`; a 408 counts in `wayline_doh_bad_requests_total`.
+
+**Verification:** in `crates/wayline-net/src/doh_deadline_tests.rs` (the limits scaled down under `cfg(test)`: 1 s, 3 s, 1 s of grace, a 50 ms tick), with a client that writes HTTP/2 frames by hand, and hyper's client: `dns_003_a_post_whose_body_never_ends_gets_408_and_its_connection_stays` (4 POSTs that send 1,000 bytes and stop: each gets 408, not before the deadline; a GET meanwhile and one after them are answered on the same connection), `dns_003_an_http1_post_whose_body_never_ends_gets_408`; `dns_003_a_connection_whose_client_never_makes_room_for_its_answers_is_closed` (20 GETs, stream window 0, PINGs answered), `dns_003_large_answers_the_client_never_makes_room_for_close_the_connection` (60,000-byte answers), `dns_003_an_answer_whose_next_part_gets_no_room_ends_its_connection` (1 byte of room once: the 16 KiB part, then the deadline), `dns_003_an_idle_connection_that_answers_pings_is_closed`: each ends its connection within the bound and not before its limits, the connection's state is dropped and the address's one place is free again; `dns_003_a_stopping_listener_gives_its_connections_the_grace`; `dns_003_a_request_open_longer_than_the_idle_limit_keeps_its_connection`; `dns_003_the_doh_limits_follow_the_dot_listeners` (the real values); and `dns_003_a_slow_reader_that_keeps_taking_its_answer_gets_all_of_it`, `dns_003_a_connection_kept_between_requests_is_used_again`, and with the real limits, `dns_003_doh_connection_used_again_after_a_pause` in `crates/wayline-net/tests/tls.rs` and the 200-stream burst of ADR-212, are not cut off.
+
+REQ: DNS-003.
