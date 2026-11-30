@@ -478,6 +478,76 @@ async fn t8_2_fritzbox_signed_in_list_is_held_to_the_size_limits() {
     }
 }
 
+/// A host list of `n` rows shaped like the file `X_AVM-DE_GetHostListPath` names: the XML
+/// declaration, one element a line, and every element of an item (AVM's TR-064 Hosts
+/// documentation), with realistic values at the long end: names of 40 characters, a repeater's
+/// model, URLs (one with a query, so an `=` counted against the attributes), two MACs in the list.
+/// Row `i` is at 192.168.40.0 + i + 1 (so from 192.168.40.1 into 192.168.44.0), active.
+fn real_shaped_list(n: usize) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::from("<?xml version=\"1.0\" ?>\n<List>\n");
+    for i in 0..n {
+        let host = u32::try_from(i + 1).unwrap();
+        let ip = Ipv4Addr::from(u32::from(Ipv4Addr::new(192, 168, 40, 0)) + host);
+        let [_, _, c, d] = ip.octets();
+        let mac = format!("3C:A6:2F:{:02X}:{c:02X}:{d:02X}", i % 251);
+        let name = format!("Galaxy-S23-Ultra-von-Maximilian-{i:08}");
+        let _ = write!(
+            out,
+            "<Item>\n<Index>{index}</Index>\n<IPAddress>{ip}</IPAddress>\n<MACAddress>{mac}</MACAddress>\n<Active>1</Active>\n<HostName>{name}</HostName>\n<InterfaceType>802.11</InterfaceType>\n<X_AVM-DE_Port>0</X_AVM-DE_Port>\n<X_AVM-DE_Speed>1201</X_AVM-DE_Speed>\n<X_AVM-DE_UpdateAvailable>0</X_AVM-DE_UpdateAvailable>\n<X_AVM-DE_UpdateSuccessful>unknown</X_AVM-DE_UpdateSuccessful>\n<X_AVM-DE_InfoURL>http://{ip}/?lp=overview</X_AVM-DE_InfoURL>\n<X_AVM-DE_MACAddressList>{mac},3C:A6:2F:00:{c:02X}:{d:02X}</X_AVM-DE_MACAddressList>\n<X_AVM-DE_Model>FRITZ!Repeater 6000</X_AVM-DE_Model>\n<X_AVM-DE_URL>http://{ip}</X_AVM-DE_URL>\n<X_AVM-DE_Guest>0</X_AVM-DE_Guest>\n<X_AVM-DE_RequestClient>0</X_AVM-DE_RequestClient>\n<X_AVM-DE_VPN>0</X_AVM-DE_VPN>\n<X_AVM-DE_WANAccess>granted</X_AVM-DE_WANAccess>\n<X_AVM-DE_Disallow>0</X_AVM-DE_Disallow>\n<X_AVM-DE_IsMeshable>1</X_AVM-DE_IsMeshable>\n<X_AVM-DE_Priority>0</X_AVM-DE_Priority>\n<X_AVM-DE_FriendlyName>{name}</X_AVM-DE_FriendlyName>\n<X_AVM-DE_FriendlyNameIsWriteable>1</X_AVM-DE_FriendlyNameIsWriteable>\n</Item>\n",
+            index = i + 1,
+        );
+    }
+    out + "</List>\n"
+}
+
+/// REQ: T8.2, FLT-006 (ADR-208) — the documented 1,024-host limit is the one that binds: a list
+/// of 1,024 rows shaped like a real one is within the list's byte, node and attribute limits and
+/// is read whole (its rows in `client_subnets` kept); one of 1,025 rows, still within those
+/// limits, fails on the host count. Prints the counts against the limits.
+#[tokio::test]
+async fn t8_2_fritzbox_reads_1024_real_shaped_rows() {
+    let full = real_shaped_list(MAX_HOSTS);
+    let doc = list_xml(&full).unwrap();
+    let nodes = doc.descendants().count();
+    let equals = full.bytes().filter(|b| *b == b'=').count();
+    eprintln!(
+        "1,024 real-shaped rows: {} bytes of {LIST_MAX}, {nodes} nodes of {LIST_NODES_MAX}, {equals} attributes (each `=`) of {LIST_ATTRIBUTES_MAX}, the longest row {} bytes of {ANSWER_MAX}",
+        full.len(),
+        doc.root_element()
+            .children()
+            .filter(|n| n.has_tag_name("Item"))
+            .map(|n| n.range().len())
+            .max()
+            .unwrap_or(0),
+    );
+    assert!(full.len() <= LIST_MAX);
+    assert!(nodes <= usize::try_from(LIST_NODES_MAX).unwrap());
+    assert!(equals <= LIST_ATTRIBUTES_MAX);
+    // The rows in 192.168.40.0/24 (the fake's `client_subnets`): 192.168.40.1 to .255.
+    let (polled, left_out) = poll_signed_in("secret", full.clone().into_bytes())
+        .await
+        .unwrap();
+    assert_eq!((polled.now.len(), left_out), (255, 0));
+    assert!(
+        polled.now.iter().all(|(mac, ip, name)| ip.octets()[2] == 40
+            && mac.len() == 17
+            && name.as_deref().is_some_and(|n| n.len() == 40)),
+        "{:?}",
+        polled.now.first()
+    );
+    let over = real_shaped_list(MAX_HOSTS + 1);
+    assert!(
+        list_xml(&over).is_ok(),
+        "1,025 rows are within the list's limits"
+    );
+    let failed = poll_signed_in("secret", over.into_bytes())
+        .await
+        .unwrap_err();
+    assert!(failed.in_entries, "{failed:?}");
+    assert_eq!(failed.message, "host list: invalid TR-064 host count");
+}
+
 #[test]
 fn flt_006_fritzbox_uses_only_active_hosts_in_the_configured_network() {
     let doc = xml("<rows>
