@@ -4073,16 +4073,19 @@ REQ: T8.2, API-010, FLT-006, API-002, CLU-009.
 **Context:** The DoH listener (DNS-003) serves HTTP/2 with hyper and set only a timer and a keep-alive, so each of its other HTTP/2 limits was a default of hyper or h2. Those defaults aren't part of either library's stability promise (hyper's documentation says so for the stream limit), and an update can change them: h2 0.4.21 changes some of its reset-stream defaults. A listener's limits should be the project's choice, written next to the listener, and change only when we change them.
 
 **Decision:**
-- The DoH listener sets every HTTP/2 limit hyper's server builder offers, as named constants next to the builder (`crates/wayline-net/src/doh.rs`), each at the value it had before (the defaults of hyper 1.12.0 and h2 0.4.20), so no client sees a change. The values are in the table below.
+- The DoH listener sets the limits in the table below, as named constants next to the builder (`crates/wayline-net/src/doh.rs`), each at the value it had before (the defaults of hyper 1.12.0 and h2 0.4.20), so no client sees a change.
 - The cluster listener (CLU-001) sets the two reset limits the same way, at the same values (20 and 1,024). Its stream limit stays hyper's (200): a peer uses one long-lived stream, and a fetch at most 8 requests at a time on a connection of its own.
-- Two reset-stream settings that hyper's server builder doesn't offer stay with the library: how many reset streams a connection remembers, and for how long (h2 0.4.20: 50, for 1 s; h2 0.4.21: twice the stream limit, so 400, for 5 s). Both stay bounded per connection, the first by the stream limit below.
+- These values stay with the library, and each is bounded per connection:
+  - the HPACK table size: the protocol's 4,096 bytes, not advertised (hyper offers a setter; it is left alone);
+  - how many streams the listener reset itself a connection remembers, and for how long: h2 0.4.20 keeps 50 for 1 s, h2 0.4.21 keeps twice the stream limit below (400) for 5 s; hyper's server builder has no setter for either;
+  - empty DATA frames: 100 per connection, and since h2 0.4.21 one more per stream, given back by any DATA frame that carries data; hyper's server builder has no setter.
 - No configuration keys: no operator has needed one, and constants keep the surface small.
 
 | Limit | Value | Why |
 | --- | --- | --- |
 | Streams open at once on one connection | 200 | a proxy multiplexes its clients' queries; 200 in flight on one connection keep working |
-| Streams a client opens and resets before the listener takes them up | 20 | one more closes the connection |
-| Streams the listener resets for a client's protocol errors in one connection's life | 1,024 | one more closes the connection |
+| Streams the client opened and reset that wait at once to be taken up | 20 | a 21st closes the connection; the count drops as the listener takes them up |
+| Requests the listener refuses or resets in one connection's life: malformed ones, and ones over the stream limit (a 431 for headers over the header list isn't counted) | 1,024 | one more closes the connection |
 | Header list | 16 KiB | a GET's `?dns=` query is a few hundred bytes |
 | Frame size | 16 KiB | the protocol's minimum; a POST of up to 64 KiB comes in several frames |
 | Stream and connection windows | 1 MiB each | request body read ahead of the listener |
@@ -4093,9 +4096,9 @@ REQ: T8.2, API-010, FLT-006, API-002, CLU-009.
 - *Lower values than before.* Not chosen here: no client should see a change. A later decision can lower one with a measurement.
 
 **Consequences:**
-- A hyper or h2 update can't move these limits; a test fails if one moves.
+- A hyper or h2 update can't move these limits. A test fails if one of the advertised limits or reset limits moves; the send buffer has no test.
 - Nothing a client sees changes, and nothing on the query path changes: the builder is set up once per connection, as before.
 
-**Verification:** in `crates/wayline-net/tests/doh_h2_limits.rs`, a client that writes HTTP/2 frames by hand: `dns_003_h2_settings_advertise_the_listeners_own_limits` (the stream limit, windows, frame and header list sizes as the listener advertises them), `dns_003_h2_resets_past_the_bound_close_only_that_connection` (20 opened and reset streams keep the connection, 21 close it with `ENHANCE_YOUR_CALM`, another connection is answered), `dns_003_h2_protocol_error_resets_past_the_bound_close_the_connection` (1,024 malformed requests are reset and the connection stays, the next closes it); and `dns_003_h2_a_burst_of_200_streams_on_one_connection_is_answered` (200 queries in flight at once on one connection, all answered); in `crates/wayline-cluster/src/net_tests.rs`, `clu_001_h2_resets_past_the_bound_close_the_connection` (the same two reset bounds on the cluster listener, on a join-time connection).
+**Verification:** in `crates/wayline-net/tests/doh_h2_limits.rs`, a client that writes HTTP/2 frames by hand: `dns_003_h2_settings_advertise_the_listeners_own_limits` (the stream limit, windows, frame and header list sizes as the listener advertises them), `dns_003_h2_resets_past_the_bound_close_only_that_connection` (20 streams opened and reset at once keep the connection, 21 close it with `ENHANCE_YOUR_CALM`, another connection is answered), `dns_003_h2_protocol_error_resets_past_the_bound_close_the_connection` (1,024 malformed requests are reset and the connection stays, the next closes it); and `dns_003_h2_a_burst_of_200_streams_on_one_connection_is_answered` (200 queries in flight at once on one connection, all answered); in `crates/wayline-cluster/src/net_tests.rs`, `clu_001_h2_resets_past_the_bound_close_the_connection` (the same two reset bounds on the cluster listener, on a join-time connection).
 
 REQ: DNS-003, CLU-001.

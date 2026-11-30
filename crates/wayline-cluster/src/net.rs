@@ -48,11 +48,12 @@ pub const HEARTBEAT: Duration = Duration::from_secs(5);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// REQ: CLU-001 (ADR-212) — the cluster listener's HTTP/2 reset limits, set explicitly so a
 /// hyper or h2 update can't move them (the values it had before: h2's and hyper's defaults).
-/// Streams a peer may open and reset before the listener takes them up; one more and the
-/// connection is closed (GOAWAY `ENHANCE_YOUR_CALM`).
+/// Streams the peer opened and reset that may wait at once to be taken up (the count drops as
+/// the listener takes them up); one more and the connection is closed (GOAWAY
+/// `ENHANCE_YOUR_CALM`).
 const H2_MAX_PENDING_ACCEPT_RESET_STREAMS: usize = 20;
-/// Streams the listener may reset for a peer's protocol errors in one connection's life; one
-/// more and the connection is closed.
+/// Requests the listener may refuse or reset in one connection's life (malformed ones, and ones
+/// over the stream limit); one more and the connection is closed.
 const H2_MAX_LOCAL_ERROR_RESET_STREAMS: usize = 1024;
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
 /// REQ: CLU-001 (ADR-051, GitHub issue #4) — how soon a replica whose stream is to another

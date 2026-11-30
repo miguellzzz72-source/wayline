@@ -39,16 +39,19 @@ pub(crate) const MAX_MSG: usize = u16::MAX as usize;
 
 // REQ: DNS-003 (ADR-212) — the listener's HTTP/2 limits, set explicitly so a hyper or h2 update
 // can't move them. Each is the value the listener had before it set them (hyper 1.12's and h2
-// 0.4.20's defaults), so no client sees a change.
+// 0.4.20's defaults), so no client sees a change. ADR-212, `docs/running.md` and the site's
+// encrypted-DNS guide quote these values: change them together.
 
 /// Streams one connection may have open at once: a proxy sends up to this many of its clients'
 /// queries at a time on one connection.
 pub const H2_MAX_CONCURRENT_STREAMS: u32 = 200;
-/// Streams a client may open and reset before the listener has taken them up; one more and the
-/// connection is closed (GOAWAY `ENHANCE_YOUR_CALM`).
+/// Streams the client opened and reset that may wait at once to be taken up (the count drops as
+/// the listener takes them up); one more and the connection is closed (GOAWAY
+/// `ENHANCE_YOUR_CALM`).
 pub const H2_MAX_PENDING_ACCEPT_RESET_STREAMS: usize = 20;
-/// Streams the listener may reset for a client's protocol errors in one connection's life; one
-/// more and the connection is closed (GOAWAY `ENHANCE_YOUR_CALM`).
+/// Requests the listener may refuse or reset in one connection's life (malformed ones, and ones
+/// over the stream limit; a 431 isn't one); one more and the connection is closed (GOAWAY
+/// `ENHANCE_YOUR_CALM`).
 pub const H2_MAX_LOCAL_ERROR_RESET_STREAMS: usize = 1024;
 /// Largest header list a request may carry, a GET's `?dns=` included (a query is a few hundred
 /// bytes).
