@@ -497,7 +497,8 @@ die_msg() { _i18n_key=$1; shift; die "$(msg "$_i18n_key" "$@")"; }
 # END i18n
 
 # The --help text in Simplified Chinese. The English one is the comment block at the top of this
-# file; keep the two in step when an option or an environment variable changes.
+# file; keep the two in step when an option or an environment variable changes (deploy/systemd/
+# guided-e2e.sh checks that both name the same ones).
 usage_zh_hans() {
   cat <<'EOF'
 用法：sudo sh install.sh [选项]

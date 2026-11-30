@@ -228,6 +228,25 @@ grep -q '用法：sudo sh install.sh' "$E/locale-on.out" || { cat "$E/locale-on.
 env -u WAYLINE_LANG -u LC_ALL -u LC_MESSAGES LANG=zh_TW.UTF-8 sh "$E/locale-on.sh" --help > "$E/locale-tw.out" 2>&1 || true
 grep -q '^# Options:' "$E/locale-tw.out" || { cat "$E/locale-tw.out"; fail "ops_004_locale_alone_keeps_english: switched on, a zh_TW locale didn't keep English"; }
 echo "ok ops_004_locale_alone_keeps_english"
+# REQ: OPS-004 — the two --help texts are written by hand: every option and environment variable the
+# English one names, the Chinese one names too, and the other way round. Checked on install.sh, and on
+# a copy whose Chinese text lacks an option, which must fail.
+help_names() { # install.sh tag: the --options and WAYLINE_ variables its --help names, one per line
+  sh "$1" --lang "$2" --help 2>&1 | grep -oE -- '--[a-z][a-z-]*[a-z]|WAYLINE_[A-Z_]*[A-Z]' | LC_ALL=C sort -u
+}
+help_match() { # install.sh: "<" names only the English --help has, ">" only the Chinese one
+  diff <(help_names "$1" en) <(help_names "$1" zh-Hans)
+}
+help_match deploy/systemd/install.sh > "$E/help-names.out" 2>&1 \
+  || { cat "$E/help-names.out"; fail "ops_004_help_options_match: the English and Chinese --help name different options (<: English only, >: Chinese only)"; }
+[ "$(help_names deploy/systemd/install.sh en | wc -l)" -ge 15 ] \
+  || { help_names deploy/systemd/install.sh en; fail "ops_004_help_options_match: the English --help names too few options to compare"; }
+sed -e '/^usage_zh_hans() {/,/^}/{' -e '/^  --keep-resolver /d' -e '}' deploy/systemd/install.sh > "$E/help-missing.sh"
+if help_match "$E/help-missing.sh" > "$E/help-missing.out" 2>&1; then
+  fail "ops_004_help_options_match: a copy whose Chinese --help lacks --keep-resolver passed"
+fi
+grep -q -- '< --keep-resolver' "$E/help-missing.out" || { cat "$E/help-missing.out"; fail "ops_004_help_options_match: the option the Chinese --help lacks isn't named"; }
+echo "ok ops_004_help_options_match"
 
 # Without a terminal (piped or automated) nothing is asked: the starter config.
 sh deploy/systemd/install.sh --config-only "$E/piped.toml" < /dev/null > "$E/piped.out" 2>&1
