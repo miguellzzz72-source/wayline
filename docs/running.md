@@ -2828,6 +2828,18 @@ upgradeHook:
   15 minutes per node and 45 in all (`activeDeadlineSeconds: 2700`: two native nodes, the pre-flight and the pod's start; raise it for more): run `helm upgrade --timeout 45m` (or more), and give Argo CD's sync at least as long.
 - A NetworkPolicy that limits the API (`networkPolicy.apiFrom`) gets a rule that lets the hook in
   (only while the hook is on).
+- **The hook's pod is never an endpoint of a Service.** Its `app.kubernetes.io/name` is
+  `<name>-upgrade-hook` (`wayline-upgrade-hook` by default), not the chart's own name; with the
+  release (`app.kubernetes.io/instance`), `app.kubernetes.io/component: upgrade-hook` and
+  `app.kubernetes.io/managed-by`, that matches no Service of the chart. Charts 0.8.0 to 0.9.0, and
+  edge charts built before this fix, gave it the chart's own name: in `mode: scaled` it was then a
+  ready endpoint of the DNS Service while it ran, without any of that Service's ports, and with
+  `externalTrafficPolicy: Local` a load balancer can announce the DNS address from the hook pod's
+  node, which drops DNS and the cluster port (`alsoServe.cluster`) at that address until the hook
+  ends (GitHub issue #128). With one of those charts, running `wayline ctl upgrade --to <version>`
+  before the sync only shortens that window: the hook then finds nothing to do and ends in seconds.
+  To avoid it, keep the hook on the controller's node with a `nodeSelector` that matches that one
+  node (for example `kubernetes.io/hostname`): it pins the controller to that node too.
 - **A native primary whose replicas are the chart's pods:** the hook upgrades native nodes first,
   so it would upgrade that primary before its pod replicas. In that shape, run `wayline ctl
   upgrade` by hand instead of the hook.
