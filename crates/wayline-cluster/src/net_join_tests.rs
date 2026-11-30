@@ -345,6 +345,49 @@ async fn clu_009_the_listener_counts_refused_joins_by_reason() {
     );
 }
 
+/// REQ: CLU-009, OBS-005 — the line a refused join writes: the first refusal of each reason writes
+/// one at once, with its count and the counter it's in; a second one within the minute writes
+/// none; a request's line says why it was refused.
+#[test]
+fn clu_009_a_refused_join_writes_its_reasons_line() {
+    let dir = tempfile::tempdir().unwrap();
+    let id = Identity::init(
+        dir.path(),
+        "home",
+        vec!["https://127.0.0.1:8443".into()],
+        "k8s",
+    )
+    .unwrap();
+    let c = Cluster::new(id, "0.1.0");
+    let secret = c.join_refused(JoinRefusal::Secret, "").unwrap();
+    assert!(
+        secret.starts_with("cluster: refused 1 join(s) whose secret is no join token still valid")
+            && secret.contains("wayline_cluster_join_refused_total"),
+        "{secret}"
+    );
+    assert_eq!(
+        c.join_refused(JoinRefusal::Secret, ""),
+        None,
+        "not again within the minute"
+    );
+    let limit = c.join_refused(JoinRefusal::Limit, "").unwrap();
+    assert!(
+        limit.contains("because 30 joins were accepted in the last minute"),
+        "{limit}"
+    );
+    let request = c
+        .join_refused(JoinRefusal::Request, "bad join request")
+        .unwrap();
+    assert!(
+        request.contains("the latest: bad join request"),
+        "{request}"
+    );
+    assert_eq!(
+        c.join_refusals(),
+        [("secret", 2), ("limit", 1), ("request", 1)]
+    );
+}
+
 /// Runs `each` for every item of `items` on threads of their own, all started at the same
 /// moment; their results, in order.
 fn all_at_once<I: Sync, T: Send>(items: &[I], each: impl Fn(&I) -> T + Sync) -> Vec<T> {

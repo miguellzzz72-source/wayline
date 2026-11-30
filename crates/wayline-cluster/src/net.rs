@@ -722,8 +722,9 @@ pub enum JoinRefusal {
     Secret,
     /// Its secret was accepted, but the minute's accepted joins (30) were all taken (`429`).
     Limit,
-    /// Anything else: too large, unreadable, it asks for more than its join token allows, or
-    /// its certificate request can't be signed.
+    /// The rest, on the node that holds the cluster CA: too large, unreadable, it asks for more
+    /// than its join token allows, or its certificate request can't be signed. (A join sent to a
+    /// node that doesn't hold the CA isn't counted.)
     Request,
 }
 
@@ -1536,29 +1537,23 @@ impl Cluster {
 
     /// REQ: CLU-009, OBS-005 — counts a join refused for `why` and logs it: the first one, then
     /// at most one line a minute for each reason, with how many were refused since the last.
-    /// `detail` says why for [`JoinRefusal::Request`] (text this node wrote).
-    fn join_refused(&self, why: JoinRefusal, detail: &str) {
-        let Some(n) = self.join_refusals.record(why, lines_ms()) else {
-            return;
-        };
-        let reason = why.label();
-        match why {
-            JoinRefusal::Secret => warn!(
-                reason,
-                refused = n,
+    /// `detail` says why for [`JoinRefusal::Request`] (text this node wrote). Returns the line it
+    /// wrote, or `None` when none was due.
+    fn join_refused(&self, why: JoinRefusal, detail: &str) -> Option<String> {
+        let n = self.join_refusals.record(why, lines_ms())?;
+        let line = match why {
+            JoinRefusal::Secret => format!(
                 "cluster: refused {n} join(s) whose secret is no join token still valid and isn't the bootstrap secret, since the last such line (counted in wayline_cluster_join_refused_total; logged at most once a minute)"
             ),
-            JoinRefusal::Limit => warn!(
-                reason,
-                refused = n,
+            JoinRefusal::Limit => format!(
                 "cluster: refused {n} join(s) because {MAX_JOINS_PER_MINUTE} joins were accepted in the last minute, since the last such line (counted in wayline_cluster_join_refused_total; logged at most once a minute)"
             ),
-            JoinRefusal::Request => warn!(
-                reason,
-                refused = n,
+            JoinRefusal::Request => format!(
                 "cluster: refused {n} join request(s) since the last such line, the latest: {detail} (counted in wayline_cluster_join_refused_total; logged at most once a minute)"
             ),
-        }
+        };
+        warn!(reason = why.label(), refused = n, "{line}");
+        Some(line)
     }
 
     /// REQ: CLU-009, OBS-005 — the joins this node refused since it started, by reason
