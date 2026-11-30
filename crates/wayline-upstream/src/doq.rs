@@ -9,8 +9,9 @@
 //! query on a connection it just opened is not (a server that refuses isn't asked twice);
 //! neither is one whose stream the server reset or stopped (its answer to that query), nor one
 //! on a connection the server closed for excessive load (it asked for relief). A new
-//! connection's handshake runs in a task of its own, one at a time and for at most
-//! `HANDSHAKE_LIMIT` (3 s), so it outlives a query that runs out of time while waiting for it.
+//! connection's handshake runs in a task of its own, one at a time, after the address lookup
+//! and for at most `HANDSHAKE_LIMIT` (3 s, or a longer caller's timeout), so it outlives a query
+//! that runs out of time while waiting for it.
 //!
 //! REQ: UPS-008 (ADR-213) — its connections are counted like the stream pool's: opens, connect
 //! time, retries, why each one ended, and whether one is open.
@@ -30,12 +31,15 @@ use crate::upstream::ExchangeError;
 /// A query's length prefix plus the largest DNS message.
 const MAX_RESPONSE: usize = 2 + 65_535;
 
-/// How long a handshake (with the address lookup) may take: the stream pool's `conn::STALE`,
-/// the time after which it gives up on a connection that sends nothing back (3 s). Longer than
-/// any attempt (at most 1 s, or the 2 s budget for a last member), so a slow handshake still
+/// How long the QUIC handshake may take (the address lookup before it keeps its own bounds:
+/// bootstrap waits 2 s per server and question): the stream pool's `conn::STALE`, the time
+/// after which it gives up on a connection that sends nothing back (3 s). Longer than any query
+/// attempt (at most 1 s, or the 2 s budget for a last member), so a slow handshake still
 /// outlives the query that started it; short, so one begun during an outage doesn't keep the
 /// upstream silent while QUIC backs off its retransmissions after the path is back (the next
-/// query starts a new one).
+/// query starts a new one). A caller with a longer timeout gives the handshake that instead:
+/// the pre-save check of a draft upstream (5 s) and the synthetic probes (`probe.timeout_ms`)
+/// build upstreams of their own, so no query waits on their handshakes.
 const HANDSHAKE_LIMIT: Duration = crate::conn::STALE;
 
 /// RFC 9250 §4.3 `DOQ_EXCESSIVE_LOAD`: the server closed the connection because of load.
@@ -163,8 +167,13 @@ impl Doq {
         })
     }
 
-    /// The open connection and `true` (reused), or a new one and `false`.
-    async fn connection(&self) -> Result<(quinn::Connection, bool), ExchangeError> {
+    /// The open connection and `true` (reused), or a new one and `false`. `attempt` is the
+    /// caller's timeout: a handshake this call starts gets the longer of it and
+    /// `HANDSHAKE_LIMIT`.
+    async fn connection(
+        &self,
+        attempt: Duration,
+    ) -> Result<(quinn::Connection, bool), ExchangeError> {
         let mut slot = self.slot.lock().await;
         if let Some(c) = slot.conn.as_ref().filter(|c| c.close_reason().is_none()) {
             return Ok((c.clone(), true));
@@ -186,7 +195,9 @@ impl Doq {
         // REQ: UPS-002 (ADR-213) — the handshake runs in a task of its own: if this query's
         // time runs out while it waits here, the handshake goes on, and the next query (in
         // line for the slot) waits for it instead of starting another.
-        let opening = slot.opening.get_or_insert_with(|| self.open());
+        let opening = slot
+            .opening
+            .get_or_insert_with(|| self.open(HANDSHAKE_LIMIT.max(attempt)));
         let done = opening.await;
         slot.opening = None;
         let conn = done.map_err(|e| io(&e))??;
@@ -194,22 +205,21 @@ impl Doq {
         Ok((conn, false))
     }
 
-    /// Starts a handshake in a task of its own. It ends with the handshake, after
-    /// `HANDSHAKE_LIMIT`, or when the upstream is dropped.
-    fn open(&self) -> JoinHandle<Result<quinn::Connection, ExchangeError>> {
+    /// Starts the address lookup and a handshake in a task of its own. It ends with the
+    /// handshake, when the handshake has taken `limit`, or when the upstream is dropped.
+    fn open(&self, limit: Duration) -> JoinHandle<Result<quinn::Connection, ExchangeError>> {
         let opener = self.opener.clone();
         let stats = Arc::clone(&self.stats);
         let mut gone = self.gone.subscribe();
         tokio::spawn(async move {
             let start = Instant::now();
             let done = tokio::select! {
-                r = tokio::time::timeout(HANDSHAKE_LIMIT, opener.connect()) => Some(r),
+                r = opener.connect(limit) => Some(r),
                 _ = gone.changed() => None,
             };
             let Some(r) = done else {
                 return Err(io(&"the upstream was removed"));
             };
-            let r = r.unwrap_or(Err(ExchangeError::Timeout));
             // REQ: UPS-008 (ADR-213) — counted as the stream pool counts its connections.
             match &r {
                 Ok(conn) => {
@@ -222,15 +232,20 @@ impl Doq {
         })
     }
 
-    /// One query (its ID already 0) and its answer.
-    pub(crate) async fn exchange(&self, query: &[u8]) -> Result<Vec<u8>, ExchangeError> {
+    /// One query (its ID already 0) and its answer; `attempt` is the caller's timeout (the
+    /// caller applies it).
+    pub(crate) async fn exchange(
+        &self,
+        query: &[u8],
+        attempt: Duration,
+    ) -> Result<Vec<u8>, ExchangeError> {
         let len = u16::try_from(query.len()).map_err(|_| ExchangeError::BadResponse)?;
         let mut framed = Vec::with_capacity(2 + query.len());
         framed.extend_from_slice(&len.to_be_bytes());
         framed.extend_from_slice(query);
         let mut retried = false;
         let data = loop {
-            let (conn, reused) = self.connection().await?;
+            let (conn, reused) = self.connection(attempt).await?;
             match ask(&conn, &framed).await {
                 Ok(data) => break data,
                 Err(Failed::Connection(e)) => {
@@ -264,15 +279,21 @@ impl Doq {
 }
 
 impl Opener {
-    /// Looks up the address and makes the connection (the QUIC and TLS handshake).
-    async fn connect(&self) -> Result<quinn::Connection, ExchangeError> {
+    /// Looks up the address and makes the connection (the QUIC and TLS handshake), giving the
+    /// handshake `limit`.
+    async fn connect(&self, limit: Duration) -> Result<quinn::Connection, ExchangeError> {
+        // REQ: UPS-002, UPS-009 (ADR-213) — the lookup keeps its own bounds (bootstrap: 2 s per
+        // server and question, then cached), so a bootstrap server that doesn't answer doesn't
+        // use up the handshake's time; only the handshake is cut at `limit`.
         let addr = (self.resolve)().await?;
         let endpoint = self.endpoints.for_addr(addr).await?;
-        endpoint
+        let connecting = endpoint
             .connect_with(self.client.clone(), addr, &self.name)
-            .map_err(|e| io(&e))?
-            .await
-            .map_err(|e| io(&e))
+            .map_err(|e| io(&e))?;
+        match tokio::time::timeout(limit, connecting).await {
+            Ok(done) => done.map_err(|e| io(&e)),
+            Err(_) => Err(ExchangeError::Timeout),
+        }
     }
 }
 

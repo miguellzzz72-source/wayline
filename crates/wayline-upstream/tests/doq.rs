@@ -13,7 +13,7 @@ use quinn::crypto::rustls::QuicServerConfig;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use wayline_proto::{NameBuf, ResponseBuilder, parse_query, rcode, rtype, summarize};
 use wayline_upstream::{
-    Close, Endpoint, ExchangeError, Question, TlsOptions, Upstream, UpstreamOptions,
+    Bootstrap, Close, Endpoint, ExchangeError, Question, TlsOptions, Upstream, UpstreamOptions,
 };
 use tokio::sync::Notify;
 
@@ -632,4 +632,91 @@ async fn ups_002_doq_answers_soon_after_an_outage_ends() {
         answered < Duration::from_millis(4_500),
         "first answer {answered:?} after the outage ended"
     );
+}
+
+/// A plain DNS server on loopback for bootstrap lookups: A questions get 127.0.0.1, any other
+/// question an empty answer.
+async fn bootstrap_server() -> SocketAddr {
+    let sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let addr = sock.local_addr().unwrap();
+    tokio::spawn(async move {
+        let mut buf = [0u8; 1500];
+        while let Ok((n, from)) = sock.recv_from(&mut buf).await {
+            let Ok(q) = parse_query(&buf[..n]) else {
+                continue;
+            };
+            let mut out = [0u8; 512];
+            let Ok(mut b) = ResponseBuilder::new(&q, &mut out, rcode::NOERROR) else {
+                continue;
+            };
+            if q.qtype == rtype::A {
+                let _ = b.answer_a(300, Ipv4Addr::LOCALHOST);
+            }
+            let Ok(len) = b.finish(None) else { continue };
+            let _ = sock.send_to(&out[..len], from).await;
+        }
+    });
+    addr
+}
+
+/// REQ: UPS-002, UPS-009 (ADR-213) — the 3 s bound covers the QUIC handshake only, not the
+/// address lookup: a hostname upstream whose first bootstrap server never answers (each
+/// lookup waits 2 s for it before asking the next, A and then AAAA) connects on its first
+/// handshake, instead of having every handshake cut before its lookup is done.
+#[tokio::test]
+async fn ups_002_doq_a_slow_bootstrap_lookup_does_not_use_up_the_handshake_bound() {
+    let c = cert();
+    let srv = doq_server(&c, Behave::Answer, None);
+    // Bound and never read: queries to it go unanswered (no port-unreachable either).
+    let dead = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let good = bootstrap_server().await;
+    let ep = Endpoint::parse(&format!("quic://dns.test:{}", srv.addr.port())).unwrap();
+    let o = UpstreamOptions {
+        bootstrap: Some(Arc::new(Bootstrap::new(vec![
+            dead.local_addr().unwrap(),
+            good,
+        ]))),
+        ..opts("dns.test")
+    };
+    let up = Upstream::build(1, "doq", ep, &o, &trusted(&c)).unwrap();
+    // The lookup takes about 4 s; queries of 2 s run out of time meanwhile.
+    let start = Instant::now();
+    let answered = loop {
+        if ask(&up).await.is_ok() {
+            break start.elapsed();
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(12),
+            "never connected: {:?}",
+            up.connections().snapshot()
+        );
+    };
+    assert!(
+        answered < Duration::from_secs(8),
+        "answered after {answered:?}"
+    );
+    let s = up.connections().snapshot();
+    assert_eq!((s.opened, s.open_failed), (1, 0), "one handshake, not cut");
+    assert_eq!(srv.seen.incoming.load(Ordering::SeqCst), 1);
+}
+
+/// REQ: UPS-002 (ADR-213) — a caller with a longer timeout than any query attempt (the pre-save
+/// check of a draft upstream, the synthetic probes) gives a new connection's handshake that
+/// long, not 3 s.
+#[tokio::test]
+async fn ups_002_doq_a_longer_timeout_gives_the_handshake_that_long() {
+    let c = cert();
+    let hold = Arc::new(Notify::new());
+    let srv = doq_server(&c, Behave::Answer, Some(Arc::clone(&hold)));
+    let up = upstream(&c, srv.addr);
+    // The server holds the handshake for 4 s, past the 3 s a query's handshake gets.
+    let release = Arc::clone(&hold);
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        release.notify_one();
+    });
+    let r = up.exchange(&question(), Duration::from_secs(6)).await;
+    assert!(r.is_ok(), "{r:?}");
+    let s = up.connections().snapshot();
+    assert_eq!((s.opened, s.open_failed), (1, 0));
 }
