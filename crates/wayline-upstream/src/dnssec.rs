@@ -1085,6 +1085,11 @@ impl Validator {
         // A retry (ADR-201) gets what the deadline leaves, at most the same.
         let lookup = (budget * LOOKUP_SHARE.0 / LOOKUP_SHARE.1).min(left(deadline));
         let result = tokio::time::timeout(lookup, stream.next()).await;
+        // REQ: DNS-011, NFR-004 (ADR-217) — the lookup is over: a lookup that ran out of time stops
+        // here, with the questions it was asking. A question of the question cache it was leading
+        // would otherwise stay in flight, unasked, while the proof below runs, and the proof (or
+        // another validation) asking the same question would wait for it in vain.
+        drop(stream);
         // REQ: OBS-019 (ADR-201) — the member that answered this question, not another
         // validation's last lookup.
         let (upstream_id, attempts) = answered();
