@@ -985,7 +985,7 @@ impl Upstream {
                 timed(tokio::time::timeout(timeout, doh.exchange(query)).await)?
             }
             Transport::Quic(doq) => {
-                timed(tokio::time::timeout(timeout, doq.exchange(query)).await)?
+                timed(tokio::time::timeout(timeout, doq.exchange(query, timeout)).await)?
             }
             Transport::H3(h3) => timed(tokio::time::timeout(timeout, h3.exchange(query)).await)?,
             Transport::DnsCrypt(d) => d.exchange(query, timeout).await?,
