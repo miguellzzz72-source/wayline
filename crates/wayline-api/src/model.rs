@@ -375,7 +375,8 @@ pub struct TopParams {
     /// `current` (default), `previous`, or `rolling` (the last hour, 60–65 minutes;
     /// `kind=clients` only).
     pub hour: Option<TopHour>,
-    /// Only this client's domains (an IP address; `kind=domains` only).
+    /// Only this client's domains (an IP address, or the name of a device recognized by client
+    /// ID; `kind=domains` only). A client ID itself is refused (`client_id_given`).
     pub client: Option<String>,
     /// Only this group's queries (a group name; not with `client`, not for `nxdomain`).
     pub group: Option<String>,
@@ -411,6 +412,12 @@ pub struct TopItem {
     /// is other statuses (local, special, refused, …) and that error bound.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub by_status: Option<ClientStatusCounts>,
+    /// For clients (REQ: OBS-001, API-010; ADR-218): a device recognized by client ID, counted
+    /// under its name whatever address its queries came from. `key` is then the device's name
+    /// (give it as `client`); the query log, which keeps those addresses, can't be searched by it
+    /// yet.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub by_client_id: bool,
 }
 
 /// A top-list client's queries by how they were answered.
@@ -955,7 +962,9 @@ pub struct DeviceIdentity {
     pub client: String,
     /// False when identification is off or not allowed (`reason`).
     pub available: bool,
-    /// `disabled`, `privacy_level`, or `not_seen` (no queries from it in the last day).
+    /// `disabled`, `privacy_level`, `not_seen` (no queries from it in the last day), or
+    /// `client_id` (a device recognized by client ID, given by its name: it isn't classified;
+    /// ADR-218).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
     /// The product (`Roku player`), when it's at least `possibly`.

@@ -73,9 +73,43 @@ fn mute_table(cfg: &Config) -> MuteTable {
     let mut t = MuteTable::default();
     for m in wayline_config::mute::resolve(cfg) {
         let kinds: Vec<Kind> = m.kinds.iter().map(|k| kind(*k)).collect();
-        t.add(&m.name, m.nets.iter().map(mapped), &kinds, m.expires_unix);
+        // REQ: OBS-038, OBS-001 (ADR-218) — a device recognized by client ID is counted under its
+        // own key: a mute that names it, or a group it is in, covers that key too.
+        let keys = cfg
+            .anomaly_mute
+            .iter()
+            .find(|x| x.name.as_str() == m.name)
+            .map(|x| client_id_keys(cfg, x))
+            .unwrap_or_default();
+        t.add(
+            &m.name,
+            m.nets
+                .iter()
+                .map(mapped)
+                .chain(keys.into_iter().map(|k| (k, 128))),
+            &kinds,
+            m.expires_unix,
+        );
     }
     t
+}
+
+/// The keys of the devices recognized by client ID that the mute `m` names, by name or by group.
+fn client_id_keys(cfg: &Config, m: &wayline_config::AnomalyMuteConfig) -> Vec<[u8; 16]> {
+    cfg.client
+        .iter()
+        .filter(|c| {
+            c.match_keys
+                .iter()
+                .any(|k| crate::client_ids::is_id_value(k))
+        })
+        .filter(|c| {
+            m.devices.iter().any(|d| d.eq_ignore_ascii_case(&c.name))
+                || c.groups.iter().any(|g| m.groups.iter().any(|x| x == g))
+        })
+        .filter(|c| crate::client_ids::keyable(&c.name))
+        .map(|c| wayline_telemetry::client_id::key(&c.name))
+        .collect()
 }
 
 impl Anomalies {

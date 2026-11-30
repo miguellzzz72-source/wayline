@@ -228,7 +228,7 @@ pub fn from_rows(table: &VqlogResult) -> (BTreeMap<String, u64>, u64) {
     responses(
         (status = 200, body = QueryFlow, description = "Nodes and links."),
         (status = 400, body = Problem, description = "Invalid request: problem+json says which parameter and how to fix it."),
-        (status = 422, body = Problem, description = "`privacy_level`: the privacy level hides devices."),
+        (status = 422, body = Problem, description = "`privacy_level`: the privacy level hides devices; `client_id_device_unsupported`: a device recognized by client ID (its flow is read from the query log, which keeps the addresses its queries came from); `client_id_given`: a client ID was given."),
         (status = 503, body = Problem, description = "A device's flow needs the query log, which is off.")))]
 pub(crate) async fn stats_flow(
     State(b): State<Shared>,
@@ -238,10 +238,26 @@ pub(crate) async fn stats_flow(
     let now = b.now_unix_seconds();
     let client = match p.client.as_deref().map(str::trim).filter(|c| !c.is_empty()) {
         None => None,
-        Some(c) => Some(c.parse::<std::net::IpAddr>().map_err(|_| {
-            Problem::invalid(format!("`client`: `{c}` isn't an address"))
-                .hint("Give the device's IP address (the Clients page lists them).")
-        })?),
+        Some(c) => {
+            // REQ: API-010, OBS-032 (ADR-218, condition 9) — a device's flow is read from the
+            // query log, which can't follow a device recognized by client ID yet: refused with the
+            // reason (after the privacy level, as for an address). An ID names nothing.
+            if let Some((_, name)) = crate::client_ids::analytics(b.as_ref(), c)? {
+                let privacy = b.qlog_privacy_level();
+                if privacy >= 2 {
+                    return Err(Problem::new(
+                        Code::PrivacyLevel,
+                        format!("the query log's privacy level ({privacy}) hides devices"),
+                    )
+                    .hint("The network's flow works at every level."));
+                }
+                return Err(crate::client_ids::query_log_refused(&name));
+            }
+            Some(c.parse::<std::net::IpAddr>().map_err(|_| {
+                Problem::invalid(format!("`client`: `{c}` isn't an address"))
+                    .hint("Give the device's IP address (the Clients page lists them).")
+            })?)
+        }
     };
     let back = if client.is_some() {
         DEVICE_WINDOW_S

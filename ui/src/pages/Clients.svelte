@@ -162,7 +162,13 @@
   };
   const notLately = t('not in the last day');
   // The words of the rows: one call for each place the English stood.
-  const seenLinks = { queries: t('Queries'), when: t('When'), rhythm: t('Rhythm'), day: t('Day') };
+  const seenLinks = {
+    queries: t('Queries'),
+    when: t('When'),
+    rhythm: t('Rhythm'),
+    day: t('Day'),
+    notInLog: t("The query log keeps the addresses this device's queries came from, so its queries and its day can't be shown by its name yet."),
+  };
   const workloadLinks = { queries: t('Queries'), day: t('Day') };
   const rowWords = { ownGroup: t("its network's group, wherever it's seen"), forget: t('Forget'), notNamed: t('not named yet') };
 
@@ -241,8 +247,9 @@
             <tbody>
               {#each seen as c (c.key)}
                 <tr>
-                  <td class="mono"><ClientChip ip={c.key} onchanged={load} /></td>
-                  <td><span translate="no">{c.name ?? ''}</span><IdentityLine identity={identities[c.key]} /></td>
+                  <!-- REQ: OBS-001, API-010 (ADR-218) — a device recognized by client ID: its name, a tag, no address to name. -->
+                  <td class="mono"><ClientChip ip={c.key} name={c.byClientId ? c.name : null} byClientId={!!c.byClientId} onchanged={load} /></td>
+                  <td><span translate="no">{c.name ?? ''}</span>{#if !c.byClientId}<IdentityLine identity={identities[c.key]} />{/if}</td>
                   <td class="small">
                     {#each c.groups ?? [] as g, i (i)}<span class="group-chip" translate="no" style:--gc={groupColor(g)}>{g}</span>{/each}
                   </td>
@@ -251,7 +258,12 @@
                     <td class="small" data-testid="affinity" title={a ? a.nodes.map((n) => `${n.node}: ${num(n.queries)}`).join('\n') : ''}><span translate="no">{a?.label ?? ''}</span></td>
                   {/if}
                   <td class="num">{num(c.count)}</td>
-                  <td class="num"><a href={href('/queries', { client: c.key })}>{seenLinks.queries}</a> · <a href={href('/heatmap', { kind: 'client', key: c.key })}>{seenLinks.when}</a> · <button type="button" class="link small" onclick={() => openDevice(c.key, 'rhythm')} data-testid="open-rhythm">{seenLinks.rhythm}</button> · <button type="button" class="link small" onclick={() => openDevice(c.key, 'timeline')} data-testid="open-timeline">{seenLinks.day}</button></td>
+                  {#if c.byClientId}
+                    <!-- The query log keeps the addresses its queries came from: no Queries or Day by its name yet. -->
+                    <td class="num" title={seenLinks.notInLog}><a href={href('/heatmap', { kind: 'client', key: c.key })}>{seenLinks.when}</a> · <button type="button" class="link small" onclick={() => openDevice(c.key, 'rhythm')} data-testid="open-rhythm">{seenLinks.rhythm}</button></td>
+                  {:else}
+                    <td class="num"><a href={href('/queries', { client: c.key })}>{seenLinks.queries}</a> · <a href={href('/heatmap', { kind: 'client', key: c.key })}>{seenLinks.when}</a> · <button type="button" class="link small" onclick={() => openDevice(c.key, 'rhythm')} data-testid="open-rhythm">{seenLinks.rhythm}</button> · <button type="button" class="link small" onclick={() => openDevice(c.key, 'timeline')} data-testid="open-timeline">{seenLinks.day}</button></td>
+                  {/if}
                 </tr>
               {/each}
             </tbody>

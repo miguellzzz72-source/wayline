@@ -48,9 +48,11 @@ pub struct HeatmapParams {
     /// `hour`. A device or a name: `hour` only.
     #[param(example = "15m")]
     pub grain: Option<String>,
-    /// `network` (default), `client` (with `key` an address), or `name` (with `key` a name).
+    /// `network` (default), `client` (with `key` an address, or the name of a device recognized
+    /// by client ID), or `name` (with `key` a name).
     pub kind: Option<String>,
-    /// The device's address or the name.
+    /// The device's address (or, for a device recognized by client ID, its name: the answer's
+    /// `key` is that name), or the name.
     pub key: Option<String>,
     /// `queries` (default) or `blocked` (the network and names; a device's blocked queries
     /// aren't kept per hour).
@@ -288,7 +290,7 @@ fn check_key(kind: &str, key: Option<&str>, slot: u64, blocked: bool) -> Result<
     responses(
         (status = 200, body = Heatmap, description = "Queries per slot."),
         (status = 400, body = Problem, description = "Invalid request: problem+json says which parameter and how to fix it."),
-        (status = 422, body = Problem, description = "`heatmap_window`: the window is too long for the grain, or a device or a name with a finer grain than hours; `privacy_level`: the privacy level hides names or devices.")))]
+        (status = 422, body = Problem, description = "`heatmap_window`: the window is too long for the grain, or a device or a name with a finer grain than hours; `privacy_level`: the privacy level hides names or devices; `client_id_given`: a client ID was given (a device is given by its name).")))]
 pub(crate) async fn stats_heatmap(
     State(b): State<Shared>,
     Query(p): Query<HeatmapParams>,
@@ -352,8 +354,22 @@ pub(crate) async fn stats_heatmap(
             out.values.resize(n, 0);
         }
         "client" | "name" => {
-            let key = check_key(&kind, p.key.as_deref(), slot, blocked)?;
-            out.key = Some(key.clone());
+            // REQ: API-010, OBS-029 (ADR-218) — a device recognized by client ID is given by its
+            // name: its hours are read by its key (the hourly lists keep that), and the answer
+            // names it, never by its key. An ID names nothing.
+            let device = match (kind.as_str(), p.key.as_deref()) {
+                ("client", Some(k)) => crate::client_ids::analytics(b.as_ref(), k)?,
+                _ => None,
+            };
+            let key = match &device {
+                Some((k, _)) => check_key(&kind, Some(&k.to_string()), slot, blocked)?,
+                None => check_key(&kind, p.key.as_deref(), slot, blocked)?,
+            };
+            out.key = Some(
+                device
+                    .as_ref()
+                    .map_or_else(|| key.clone(), |(_, n)| n.clone()),
+            );
             let q = KeyQuery {
                 from_s,
                 to_s: to,

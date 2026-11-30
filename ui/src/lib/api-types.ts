@@ -1020,7 +1020,8 @@ export interface paths {
          *     name when there is none). The answer carries the evidence: the signature's domains the device talked to and their weights, the
          *     MAC prefix and vendor, the announced name that matched, every name and domain seen, and a
          *     runner-up within 0.1 ("could also be …"). `available: false` with `reason`: `disabled`,
-         *     `privacy_level`, or `not_seen` (no queries from it in the last day).
+         *     `privacy_level`, `not_seen` (no queries from it in the last day), or `client_id` (a device
+         *     recognized by client ID, given by its name: it isn't classified; REQ: API-010, ADR-218).
          */
         get: operations["identity"];
         put?: never;
@@ -1049,7 +1050,9 @@ export interface paths {
          *     `regularHours` how long the beacon detector has found it regular (4 reports a new beacon).
          *     Every node's, summed by domain. `id` is an address, or a named device's name: its first address
          *     key, or, for a device named only by its MAC, an address where that MAC is recognized as the
-         *     device now (REQ: FLT-006, ADR-211; `client` says which; 404 when there is none). Needs the
+         *     device now (REQ: FLT-006, ADR-211; `client` says which; 404 when there is none). A device
+         *     recognized by client ID is given by its name and read under its own key, whatever addresses its
+         *     queries came from (REQ: API-010, ADR-218; `client` is its name). Needs the
          *     anomaly engine (`available: false`, `reason: disabled` without it), which runs only at
          *     query-log privacy level 0. `bins=false` leaves the bins out. Example:
          *     `GET /api/v1/clients/192.168.2.14/rhythm`.
@@ -2753,7 +2756,9 @@ export interface paths {
          *     5-minute slots) rather than of the clock hour, with exact counts (`errorBound` 0); with
          *     `group`, the clients whose settings come from that group.
          *     With `from=-24h`, the hours the window overlaps, summed per key (stored hours and the
-         *     current one).
+         *     current one). A device recognized by client ID is one client row under its name
+         *     (`byClientId`), whatever addresses its queries came from, and is given by that name as
+         *     `client` (REQ: OBS-001, API-010; ADR-218).
          */
         get: operations["stats_top"];
         put?: never;
@@ -4467,7 +4472,7 @@ export interface components {
          * @description Stable error codes.
          * @enum {string}
          */
-        Code: "invalid_parameter" | "not_found" | "unsupported_scope" | "unavailable" | "internal" | "unauthorized" | "totp_required" | "forbidden" | "csrf_rejected" | "conflict" | "version_conflict" | "invalid_config" | "rate_limited" | "gitops_managed" | "maintenance_too_long" | "maintenance_invalid" | "node_unreachable" | "node_unknown" | "simulation_busy" | "simulation_window" | "cluster_pinned" | "no_rollout" | "version_unknown" | "version_blobs_missing" | "annotation_text" | "annotation_time" | "method_not_allowed" | "heatmap_window" | "privacy_level" | "kubernetes_disabled" | "drill_refused" | "drill_active" | "drill_targets" | "node_is_primary" | "node_is_up" | "change_in_progress" | "update_unsupported" | "update_not_enabled" | "update_downgrade" | "update_invalid" | "update_channel" | "update_in_progress" | "update_failed_recently";
+        Code: "invalid_parameter" | "not_found" | "unsupported_scope" | "unavailable" | "internal" | "unauthorized" | "totp_required" | "forbidden" | "csrf_rejected" | "conflict" | "version_conflict" | "invalid_config" | "rate_limited" | "gitops_managed" | "maintenance_too_long" | "maintenance_invalid" | "node_unreachable" | "node_unknown" | "simulation_busy" | "simulation_window" | "cluster_pinned" | "no_rollout" | "version_unknown" | "version_blobs_missing" | "annotation_text" | "annotation_time" | "method_not_allowed" | "heatmap_window" | "privacy_level" | "kubernetes_disabled" | "drill_refused" | "drill_active" | "drill_targets" | "node_is_primary" | "node_is_up" | "change_in_progress" | "update_unsupported" | "update_not_enabled" | "update_downgrade" | "update_invalid" | "update_channel" | "update_in_progress" | "update_failed_recently" | "client_id_given" | "client_id_device_unsupported";
         /** @description What a change to local names or forwarded domains did (or would do, with `dryRun`). */
         ConfigChange: {
             /** @description The entry after (absent after a delete). */
@@ -4612,7 +4617,11 @@ export interface components {
             product?: string | null;
             /** @description The signature's ID (`roku-player`). */
             productId?: string | null;
-            /** @description `disabled`, `privacy_level`, or `not_seen` (no queries from it in the last day). */
+            /**
+             * @description `disabled`, `privacy_level`, `not_seen` (no queries from it in the last day), or
+             *     `client_id` (a device recognized by client ID, given by its name: it isn't classified;
+             *     ADR-218).
+             */
             reason?: string | null;
             recognition?: components["schemas"]["DeviceRecognition"] | null;
             /**
@@ -5765,7 +5774,11 @@ export interface components {
                 product?: string | null;
                 /** @description The signature's ID (`roku-player`). */
                 productId?: string | null;
-                /** @description `disabled`, `privacy_level`, or `not_seen` (no queries from it in the last day). */
+                /**
+                 * @description `disabled`, `privacy_level`, `not_seen` (no queries from it in the last day), or
+                 *     `client_id` (a device recognized by client ID, given by its name: it isn't classified;
+                 *     ADR-218).
+                 */
                 reason?: string | null;
                 recognition?: components["schemas"]["DeviceRecognition"] | null;
                 /**
@@ -6313,6 +6326,13 @@ export interface components {
         /** @description A list wrapper used by every collection endpoint. */
         Items_TopItem: {
             items: {
+                /**
+                 * @description For clients (REQ: OBS-001, API-010; ADR-218): a device recognized by client ID, counted
+                 *     under its name whatever address its queries came from. `key` is then the device's name
+                 *     (give it as `client`); the query log, which keeps those addresses, can't be searched by it
+                 *     yet.
+                 */
+                byClientId?: boolean;
                 byStatus?: components["schemas"]["ClientStatusCounts"] | null;
                 /** Format: int64 */
                 count: number;
@@ -8338,6 +8358,13 @@ export interface components {
          *     `[count - errorBound, count]`.
          */
         TopItem: {
+            /**
+             * @description For clients (REQ: OBS-001, API-010; ADR-218): a device recognized by client ID, counted
+             *     under its name whatever address its queries came from. `key` is then the device's name
+             *     (give it as `client`); the query log, which keeps those addresses, can't be searched by it
+             *     yet.
+             */
+            byClientId?: boolean;
             byStatus?: components["schemas"]["ClientStatusCounts"] | null;
             /** Format: int64 */
             count: number;
@@ -9298,6 +9325,15 @@ export interface operations {
             };
             /** @description Invalid request: problem+json says what's wrong in the query and how to fix it. */
             400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description `client_id_device_unsupported`: a `client` condition names a device recognized by client ID (the query log keeps the addresses its queries came from); `client_id_given`: a client ID was given. */
+            422: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -10439,6 +10475,15 @@ export interface operations {
                     "application/json": components["schemas"]["Problem"];
                 };
             };
+            /** @description `client_id_given`: a client ID was given (a device is given by its name). */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
         };
     };
     client_rhythm: {
@@ -10474,7 +10519,7 @@ export interface operations {
                     "application/json": components["schemas"]["Problem"];
                 };
             };
-            /** @description `privacy_level`: the query log's privacy level hides devices and names. */
+            /** @description `privacy_level`: the query log's privacy level hides devices and names; `client_id_given`: a client ID was given (a device is given by its name). */
             422: {
                 headers: {
                     [name: string]: unknown;
@@ -10527,7 +10572,7 @@ export interface operations {
                     "application/json": components["schemas"]["Problem"];
                 };
             };
-            /** @description `privacy_level`: the query log's privacy level hides devices. */
+            /** @description `privacy_level`: the query log's privacy level hides devices; `client_id_device_unsupported`: a device recognized by client ID (the query log keeps the addresses its queries came from); `client_id_given`: a client ID was given (a device is given by its name). */
             422: {
                 headers: {
                     [name: string]: unknown;
@@ -13159,6 +13204,15 @@ export interface operations {
                     "application/json": components["schemas"]["Problem"];
                 };
             };
+            /** @description `client_id_device_unsupported`: `client` names a device recognized by client ID (the query log keeps the addresses its queries came from); `client_id_given`: a client ID was given. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
             /** @description The query log is off. */
             503: {
                 headers: {
@@ -13228,6 +13282,15 @@ export interface operations {
             };
             /** @description Invalid request: problem+json says which parameter and how to fix it. */
             400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description `client_id_device_unsupported`: `client` names a device recognized by client ID (the stream shows the addresses its queries came from); `client_id_given`: a client ID was given. */
+            422: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -14278,7 +14341,7 @@ export interface operations {
                     "application/json": components["schemas"]["Problem"];
                 };
             };
-            /** @description `privacy_level`: the privacy level hides devices. */
+            /** @description `privacy_level`: the privacy level hides devices; `client_id_device_unsupported`: a device recognized by client ID (its flow is read from the query log, which keeps the addresses its queries came from); `client_id_given`: a client ID was given. */
             422: {
                 headers: {
                     [name: string]: unknown;
@@ -14314,9 +14377,15 @@ export interface operations {
                  * @example 15m
                  */
                 grain?: string;
-                /** @description `network` (default), `client` (with `key` an address), or `name` (with `key` a name). */
+                /**
+                 * @description `network` (default), `client` (with `key` an address, or the name of a device recognized
+                 *     by client ID), or `name` (with `key` a name).
+                 */
                 kind?: string;
-                /** @description The device's address or the name. */
+                /**
+                 * @description The device's address (or, for a device recognized by client ID, its name: the answer's
+                 *     `key` is that name), or the name.
+                 */
                 key?: string;
                 /**
                  * @description `queries` (default) or `blocked` (the network and names; a device's blocked queries
@@ -14350,7 +14419,7 @@ export interface operations {
                     "application/json": components["schemas"]["Problem"];
                 };
             };
-            /** @description `heatmap_window`: the window is too long for the grain, or a device or a name with a finer grain than hours; `privacy_level`: the privacy level hides names or devices. */
+            /** @description `heatmap_window`: the window is too long for the grain, or a device or a name with a finer grain than hours; `privacy_level`: the privacy level hides names or devices; `client_id_given`: a client ID was given (a device is given by its name). */
             422: {
                 headers: {
                     [name: string]: unknown;
@@ -14673,7 +14742,10 @@ export interface operations {
                  *     `kind=clients` only).
                  */
                 hour?: components["schemas"]["TopHour"];
-                /** @description Only this client's domains (an IP address; `kind=domains` only). */
+                /**
+                 * @description Only this client's domains (an IP address, or the name of a device recognized by client
+                 *     ID; `kind=domains` only). A client ID itself is refused (`client_id_given`).
+                 */
                 client?: string;
                 /** @description Only this group's queries (a group name; not with `client`, not for `nxdomain`). */
                 group?: string;
@@ -14708,6 +14780,15 @@ export interface operations {
             };
             /** @description Invalid request: problem+json says which parameter and how to fix it. */
             400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description `client_id_given`: a client ID was given as `client` (a device recognized by client ID is given by its name). */
+            422: {
                 headers: {
                     [name: string]: unknown;
                 };

@@ -127,6 +127,7 @@ mod tests {
                 error_bound: 0,
                 groups: Vec::new(),
                 by_status: None,
+                by_client_id: false,
             })
             .collect()
     }

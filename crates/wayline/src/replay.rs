@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 
 use wayline_config::{Config, TelemetryMode};
 use wayline_store::qlog::search::{Cursor, Filter, Row, search};
+use wayline_telemetry::client_id::{self, Spans};
 use wayline_telemetry::event::{Name, QueryEvent};
 use tracing::{info, warn};
 
@@ -54,6 +55,10 @@ pub(crate) fn spawn(cfg: &Config, pipeline: &Arc<Pipeline>) {
     let excluded = crate::server::exclusions(cfg);
     // REQ: FLT-017 — pods' queries come back under their workloads, as they were counted live.
     let workloads_dir = crate::kubernetes::wanted(cfg).then(|| cfg.node.data_dir.to_string());
+    // REQ: OBS-004, OBS-001 (ADR-218) — devices recognized by client ID come back under their keys,
+    // by the node's own history of which `client_ref` was which device when (never by today's
+    // list: ADR-040); without a usable history their rows keep their addresses.
+    let data_dir = std::path::PathBuf::from(cfg.node.data_dir.as_str());
     let spawned = std::thread::Builder::new()
         .name("qlog-replay".into())
         .spawn(move || {
@@ -62,6 +67,7 @@ pub(crate) fn spawn(cfg: &Config, pipeline: &Arc<Pipeline>) {
             let workloads = workloads_dir
                 .as_deref()
                 .and_then(crate::kubernetes::persisted);
+            let ids = crate::client_ids::load(&data_dir).filter(Spans::any);
             let fold = |events: &[(QueryEvent, Name)]| {
                 let mut agg = pipeline.telemetry.aggregates();
                 for (e, name) in events {
@@ -71,16 +77,22 @@ pub(crate) fn spawn(cfg: &Config, pipeline: &Arc<Pipeline>) {
                     {
                         continue;
                     }
-                    match workloads.as_ref().and_then(|w| {
-                        crate::kubernetes::key_at(w, e.client_ip, e.ts_us / 1_000_000)
-                    }) {
-                        Some(key) => {
-                            let mut keyed = *e;
-                            keyed.client_ip = key;
-                            agg.replay_hours(started_us / 1_000_000, &keyed, name);
-                        }
-                        None => agg.replay_hours(started_us / 1_000_000, e, name),
+                    let mut keyed = *e;
+                    // REQ: OBS-001 (ADR-218, condition 4) — as the drainer does: a transport
+                    // address in a key prefix is the forged value, then the device's key.
+                    keyed.client_ip = client_id::unforged(e.client_ip);
+                    if let Some(key) = ids
+                        .as_ref()
+                        .and_then(|s| s.key_at(e.client_ref, e.ts_us))
+                        .or_else(|| {
+                            workloads.as_ref().and_then(|w| {
+                                crate::kubernetes::key_at(w, e.client_ip, e.ts_us / 1_000_000)
+                            })
+                        })
+                    {
+                        keyed.client_ip = key;
                     }
+                    agg.replay_hours(started_us / 1_000_000, &keyed, name);
                 }
             };
             match replay(&dir, started_us, fold) {
@@ -266,5 +278,201 @@ mod tests {
             names(HourSel::Previous),
             [("before.example".to_owned(), 10)]
         );
+    }
+
+    // ---- REQ: OBS-004, OBS-001 (ADR-218) — devices recognized by client ID after a restart ----
+
+    const MIN_US: u64 = 60_000_000;
+    /// The proxy the devices' queries came through (made up).
+    const PROXY: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 10, 0, 0, 1];
+
+    /// The analytics key ADR-218 gives the device `name`, computed here on its own.
+    fn device_key(name: &str) -> [u8; 16] {
+        let h = blake3::hash(name.to_ascii_lowercase().as_bytes());
+        let mut k = [0u8; 16];
+        k[..8].copy_from_slice(&[1, 0, 0, 0, 0, 0, 0, 1]);
+        k[8..].copy_from_slice(&h.as_bytes()[..8]);
+        k
+    }
+
+    /// This node's query log in `data/qlog`: `(time, transport address, client_ref, how many)`.
+    fn log_rows(data: &std::path::Path, rows: &[(u64, [u8; 16], u32, u64)]) {
+        let mut b = Builder::spawn(Settings {
+            dir: data.join("qlog"),
+            node: 0,
+            privacy: 0,
+            flush_interval: Duration::from_secs(3600),
+            fsync: false,
+            retention_days: 30,
+            retention_bytes: u64::MAX,
+            rotate_after: None,
+        })
+        .unwrap();
+        let wire = wayline_proto::NameBuf::from_presentation("example.com").unwrap();
+        for (ts, ip, client_ref, n) in rows {
+            for i in 0..*n {
+                let mut e = ev(ts + i);
+                e.client_ip = *ip;
+                e.client_ref = *client_ref;
+                b.push(&e, wire.as_wire());
+            }
+        }
+    }
+
+    /// `client-refs.json` with these spans: (from, to, [(client_ref, key)]).
+    fn snapshot(data: &std::path::Path, spans: &[(u64, Option<u64>, Vec<(u32, [u8; 16])>)]) {
+        let spans: Vec<serde_json::Value> = spans
+            .iter()
+            .map(|(from, to, refs)| {
+                let refs: Vec<serde_json::Value> = refs
+                    .iter()
+                    .map(|(r, k)| serde_json::json!([r, std::net::Ipv6Addr::from(*k).to_string()]))
+                    .collect();
+                serde_json::json!({"from_us": from, "to_us": to, "refs": refs})
+            })
+            .collect();
+        std::fs::write(
+            data.join("client-refs.json"),
+            serde_json::json!({"version": 1, "spans": spans}).to_string(),
+        )
+        .unwrap();
+    }
+
+    /// A node whose query log is on, at privacy level 0, in `data`.
+    fn qlog_config(data: &std::path::Path) -> Config {
+        let mut cfg = Config::default();
+        cfg.node.data_dir = wayline_config::SafeString::new(data.to_str().unwrap()).unwrap();
+        cfg.telemetry.qlog.enabled = true;
+        cfg.telemetry.qlog.privacy_level = 0;
+        cfg
+    }
+
+    /// The clients' counts over the current and previous hours, by key.
+    fn clients(p: &Pipeline) -> std::collections::BTreeMap<String, u64> {
+        let agg = p.telemetry.aggregates();
+        let mut out = std::collections::BTreeMap::new();
+        for sel in [HourSel::Current, HourSel::Previous] {
+            for t in agg.top_names(TopKind::Clients, sel, 50) {
+                *out.entry(t.key).or_default() += t.count;
+            }
+        }
+        out
+    }
+
+    /// Replays `data`'s log into a fresh node and waits (at most 10 s) until its clients are `want`.
+    fn replayed(
+        data: &std::path::Path,
+        want: &std::collections::BTreeMap<String, u64>,
+    ) -> std::collections::BTreeMap<String, u64> {
+        let src = crate::http::tests::sources_in(data);
+        spawn(&qlog_config(data), &src.pipeline);
+        let mut got = clients(&src.pipeline);
+        for _ in 0..200 {
+            if got == *want {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+            got = clients(&src.pipeline);
+        }
+        got
+    }
+
+    fn text(k: [u8; 16]) -> String {
+        wayline_telemetry::agg::client_text(k)
+    }
+
+    /// REQ: OBS-004, OBS-001 (ADR-218) — after a restart, the devices recognized by client ID come
+    /// back under their own keys, as they were counted live: each logged row's `client_ref` is read
+    /// through the span of `client-refs.json` that covers the row's time. A row whose device has no
+    /// ID keeps its address.
+    #[test]
+    fn obs_004_replay_restores_client_id_devices_from_the_snapshot() {
+        let tmp = tempfile::tempdir().unwrap();
+        let t0 = now_us() - 50 * MIN_US;
+        log_rows(
+            tmp.path(),
+            &[
+                (t0 + 5 * MIN_US, PROXY, 1, 3),
+                (t0 + 6 * MIN_US, PROXY, 2, 2),
+                (t0 + 7 * MIN_US, PROXY, 3, 4),
+            ],
+        );
+        snapshot(
+            tmp.path(),
+            &[(
+                t0,
+                None,
+                vec![(1, device_key("phone-a")), (2, device_key("phone-b"))],
+            )],
+        );
+        let want = [
+            (text(device_key("phone-a")), 3),
+            (text(device_key("phone-b")), 2),
+            (text(PROXY), 4),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(replayed(tmp.path(), &want), want);
+    }
+
+    /// REQ: OBS-004 (ADR-218, ADR-040) — a device list that changed in the replayed hours doesn't
+    /// mislabel: a `client_ref` means the device of the span that covers the row's time, never the
+    /// one today's list gives it; a row no span covers keeps its address.
+    #[test]
+    fn obs_004_replay_after_a_device_list_change_does_not_mislabel() {
+        let tmp = tempfile::tempdir().unwrap();
+        let t0 = now_us() - 50 * MIN_US;
+        let t1 = t0 + 20 * MIN_US;
+        log_rows(
+            tmp.path(),
+            &[
+                // Before any span: unknown, so the address.
+                (t0 - 5 * MIN_US, PROXY, 1, 4),
+                // phone-a was the first device, phone-b the second.
+                (t0 + 5 * MIN_US, PROXY, 1, 3),
+                (t0 + 6 * MIN_US, PROXY, 2, 1),
+                // phone-a was removed: phone-b is the first now.
+                (t1 + 5 * MIN_US, PROXY, 1, 2),
+            ],
+        );
+        snapshot(
+            tmp.path(),
+            &[
+                (
+                    t0,
+                    None,
+                    vec![(1, device_key("phone-a")), (2, device_key("phone-b"))],
+                ),
+                (t1, None, vec![(1, device_key("phone-b"))]),
+            ],
+        );
+        let want = [
+            (text(device_key("phone-a")), 3),
+            (text(device_key("phone-b")), 3),
+            (text(PROXY), 4),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(replayed(tmp.path(), &want), want);
+    }
+
+    /// REQ: OBS-004 (ADR-218, condition 7) — without the snapshot, or with one that doesn't parse,
+    /// every row keeps its address: a `client_ref` is never read through today's device list.
+    #[test]
+    fn obs_004_replay_without_a_usable_snapshot_keeps_the_address() {
+        for broken in [
+            None,
+            Some("{not json"),
+            Some(r#"{"version": 9, "spans": []}"#),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let t0 = now_us() - 30 * MIN_US;
+            log_rows(tmp.path(), &[(t0, PROXY, 1, 3), (t0 + MIN_US, PROXY, 2, 2)]);
+            if let Some(b) = broken {
+                std::fs::write(tmp.path().join("client-refs.json"), b).unwrap();
+            }
+            let want = [(text(PROXY), 5)].into_iter().collect();
+            assert_eq!(replayed(tmp.path(), &want), want, "{broken:?}");
+        }
     }
 }

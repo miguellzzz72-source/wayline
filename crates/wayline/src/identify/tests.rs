@@ -687,3 +687,55 @@ fn obs_025_a_routers_mac_beats_the_kernels_behind_an_extender() {
         "the router's, before mDNS's"
     );
 }
+
+// REQ: OBS-025, OBS-001 (ADR-218, condition 8) — a client-ID device's key and the forged-source
+// value are no address: the identifier never takes them in (never classified, never read from the
+// query log, never looked up by MAC); a workload's key and a real address are taken in as before.
+#[test]
+fn obs_025_client_id_key_is_never_classified_or_read_from_the_log() {
+    use wayline_telemetry::event::{Name, Record};
+    use wayline_telemetry::{Proto, QueryEvent, Status};
+    let mut agg = Aggregates::new();
+    let real = std::net::Ipv4Addr::new(10, 0, 0, 5)
+        .to_ipv6_mapped()
+        .octets();
+    let workload = wayline_telemetry::workload::key("media/deploy/jellyfin");
+    for ip in [
+        wayline_telemetry::client_id::key("phone-a"),
+        wayline_telemetry::client_id::FORGED,
+        workload,
+        real,
+    ] {
+        let e = QueryEvent {
+            ts_us: 1_791_460_800_000_000,
+            client_ip: ip,
+            client_ref: 0,
+            group: 0,
+            qtype: 1,
+            qclass: 1,
+            rcode: Some(0),
+            status: Status::Forwarded,
+            proto: Proto::Udp,
+            flags: 0,
+            rule: None,
+            upstream: 0,
+            attempts: 1,
+            t_total_us: 10,
+            t_dnssec_us: 0,
+            t_upstream_us: 5,
+            resp_size: 60,
+            answers: 1,
+        };
+        agg.record(&Record::Query(e, Name::from_wire(b"\x04roku\x03com\x00")));
+    }
+    let observed = observe(&agg, 1024);
+    let keys: Vec<&String> = observed.keys().collect();
+    assert_eq!(
+        keys,
+        [
+            &wayline_telemetry::agg::client_text(real),
+            &wayline_telemetry::agg::client_text(workload)
+        ],
+        "{observed:?}"
+    );
+}
