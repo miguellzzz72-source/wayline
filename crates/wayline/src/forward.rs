@@ -104,6 +104,10 @@ pub(crate) struct WireProblem {
     /// that. Absent from older primaries, and when the hint says nothing of the tables.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     fuller_hint: Option<String>,
+    /// REQ: FLT-004 (ADR-206) — the `Retry-After` seconds of a refusal that has them (a list
+    /// checked or refreshed too often on the primary). Absent from older nodes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    retry_after: Option<u64>,
 }
 
 impl From<Problem> for WireProblem {
@@ -114,6 +118,7 @@ impl From<Problem> for WireProblem {
             hint: p.hint,
             diff: p.diff,
             fuller_hint: p.fuller_hint.map(|b| *b),
+            retry_after: p.retry_after,
         }
     }
 }
@@ -124,6 +129,7 @@ impl From<WireProblem> for Problem {
         p.hint = w.hint;
         p.diff = w.diff;
         p.fuller_hint = w.fuller_hint.map(Box::new);
+        p.retry_after = w.retry_after;
         p
     }
 }

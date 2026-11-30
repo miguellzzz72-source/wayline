@@ -413,6 +413,15 @@ pub(crate) fn rpc_handler(
                 }
                 return crate::node_removal::handle(src, cluster, peer, body).await;
             }
+            if kind == crate::list_now::KIND {
+                // REQ: FLT-004 (ADR-206) — a replica's Check now or Refresh now of a list (a user
+                // or an agent acted there). An ephemeral member serves no UI: nothing comes
+                // through it.
+                if ephemeral {
+                    return Err("an ephemeral member can't check or refresh lists".into());
+                }
+                return crate::list_now::handle(src, cluster, peer, body).await;
+            }
             if kind == crate::devices::KIND {
                 // REQ: CLU-002 (ADR-125) — the device names this node's routers and mDNS know.
                 return crate::devices::own(&src.pipeline);
@@ -2312,6 +2321,39 @@ impl Backend for Federated {
         body: serde_json::Value,
     ) -> wayline_api::BoxFuture<Result<wayline_api::model::CheckResult, Problem>> {
         self.local.check_list(body)
+    }
+    // REQ: FLT-004, API-002 (ADR-206) — lists are downloaded on the primary (a synced replica
+    // takes its compiled lists and downloads none: `server.rs`, `replication::follows_primary`),
+    // so a replica sends Check now and Refresh now there, also in a cluster configured from Git
+    // (neither changes the configuration). The answer names the node that ran it.
+    fn list_now(
+        &self,
+        w: wayline_api::ListNowWrite,
+    ) -> wayline_api::BoxFuture<Result<wayline_api::model::ListNowResult, Problem>> {
+        if self.cluster.is_primary() {
+            let (here, label) = (self.local.list_now(w), self.own_label());
+            return Box::pin(async move {
+                here.await.map(|mut r| {
+                    r.node = label;
+                    r
+                })
+            });
+        }
+        let primary = self.cluster.reachable_primary().map(|p| {
+            let label = self.label_of(&p);
+            (p, label)
+        });
+        // The primary's own limit, and the time the answer takes to come back.
+        let deadline = self.local.list_now_deadline() + Duration::from_secs(15);
+        Box::pin(crate::list_now::send(
+            Arc::clone(&self.cluster),
+            primary,
+            w,
+            deadline,
+        ))
+    }
+    fn list_now_deadline(&self) -> Duration {
+        self.local.list_now_deadline()
     }
     // REQ: OBS-024 — the local backend asks the other nodes itself (`sim.run`).
     fn simulate(
@@ -4279,6 +4321,80 @@ mod bridge_tests {
             _stop: stop_tx,
             _dirs: (a, b),
         }
+    }
+
+    /// REQ: FLT-004, CLU-002 (ADR-206) — a replica sends Check now and Refresh now to the primary,
+    /// which downloads the lists, and the answer names the primary as the replica knows it; a
+    /// refusal keeps its code and its Retry-After across the channel; without a reachable primary
+    /// it is 503 `node_unreachable`.
+    #[test]
+    fn flt_004_a_replica_sends_check_now_to_the_primary_and_names_it() {
+        use wayline_api::problem::Code;
+        let handler: RpcHandler = Arc::new(|_peer, kind, body| {
+            Box::pin(async move {
+                if kind != crate::list_now::KIND {
+                    return Err(format!("not a list request: {kind}"));
+                }
+                let w: wayline_api::ListNowWrite =
+                    serde_json::from_slice(&body).map_err(|e| e.to_string())?;
+                // What a primary that doesn't know the call answers (`rpc_handler`).
+                if w.name == "older" {
+                    return Err(format!("unknown call `{}`", crate::list_now::KIND));
+                }
+                if w.name == "busy" {
+                    return crate::forward::encode_answer::<()>(Err(Problem::new(
+                        Code::RateLimited,
+                        "`busy` was checked or refreshed 2 s ago",
+                    )
+                    .retry_after(8)));
+                }
+                crate::forward::encode_answer(Ok(wayline_api::model::ListNowResult {
+                    op: if w.refresh { "refresh" } else { "check" }.into(),
+                    list: w.name,
+                    node: "the primary's own name for itself".into(),
+                    ok: true,
+                    outcome: "unchanged".into(),
+                    ..wayline_api::model::ListNowResult::default()
+                }))
+            })
+        });
+        let n = two_nodes_answering(handler);
+        let w = |name: &str, refresh: bool| wayline_api::ListNowWrite {
+            name: name.into(),
+            refresh,
+            by: "admin".into(),
+            by_admin: false,
+        };
+        let r = n.rt.block_on(n.fed.list_now(w("ads", false))).unwrap();
+        assert_eq!(
+            (r.list.as_str(), r.op.as_str(), r.outcome.as_str()),
+            ("ads", "check", "unchanged")
+        );
+        assert_eq!(r.node, n.fed.label_of(&n.primary), "{r:?}");
+        let r = n.rt.block_on(n.fed.list_now(w("ads", true))).unwrap();
+        assert_eq!(r.op, "refresh");
+        let e = n.rt.block_on(n.fed.list_now(w("busy", true))).unwrap_err();
+        assert_eq!(
+            (e.code, e.retry_after),
+            (Code::RateLimited, Some(8)),
+            "{e:?}"
+        );
+        // A primary that answers but doesn't know the call runs an older version.
+        let e =
+            n.rt.block_on(n.fed.list_now(w("older", false)))
+                .unwrap_err();
+        assert_eq!(e.code, Code::Unavailable, "{e:?}");
+        assert!(e.detail.contains("older version"), "{e:?}");
+        let e =
+            n.rt.block_on(crate::list_now::send(
+                Arc::clone(&n.fed.cluster),
+                None,
+                w("ads", true),
+                Duration::from_secs(1),
+            ))
+            .unwrap_err();
+        assert_eq!(e.code, Code::NodeUnreachable, "{e:?}");
+        assert_eq!(e.code_status().as_u16(), 503);
     }
 
     /// Parks the runtime's only worker on a gate (a send on the returned sender opens it), and

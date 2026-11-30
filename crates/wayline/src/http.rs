@@ -658,6 +658,8 @@ pub(crate) fn render(src: &Sources) -> String {
         render_lists(&mut w, &l.fetcher, &src.config.load());
         render_filter(&mut w, &l);
     }
+    // REQ: FLT-004, OBS-005 (ADR-206) — Check now and Refresh now run on this node.
+    crate::list_now::render_metrics(&mut w);
     render_shadow(&mut w, &src.shadow);
     render_traces(&mut w, src);
     render_lookup_mode(&mut w, src);

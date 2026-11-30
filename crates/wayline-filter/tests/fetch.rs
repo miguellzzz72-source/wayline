@@ -1300,6 +1300,615 @@ async fn flt_004_a_list_that_shrank_a_lot_is_held_until_seen_again() {
     assert_eq!(f.refresh_one(&s).await, Outcome::Updated);
 }
 
+// ---------------------------------------------------------------- Check now and Refresh now (ADR-206)
+
+/// A list served with an `ETag` (`"v1"`), answered 304 when it's sent back.
+fn etag_handler(body: &'static str) -> Handler {
+    handler(move |req, _| {
+        if req.headers.get("if-none-match").map(String::as_str) == Some("\"v1\"") {
+            status(304)
+        } else {
+            ok(body).header("ETag", "\"v1\"")
+        }
+    })
+}
+
+/// REQ: FLT-004 (ADR-206) — Refresh now refreshes the one list it names, with the stored copy's
+/// validators: an unchanged list costs one conditional request and changes no content; the other
+/// lists aren't asked for or touched.
+#[tokio::test]
+async fn flt_004_refresh_now_refreshes_one_list_and_leaves_the_others() {
+    let srv = serve(etag_handler("a.com\nb.com\n"), None).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let f = fetcher(tmp.path(), settings(), &[]);
+    let a = spec("a", srv.url("http", "h", "/a"));
+    let b = spec("b", srv.url("http", "h", "/b"));
+    let first = f.refresh(&[a.clone(), b.clone()]).await;
+    assert_eq!(
+        first,
+        [
+            ("a".to_owned(), Outcome::Updated),
+            ("b".to_owned(), Outcome::Updated)
+        ]
+    );
+    let (a_before, b_before) = (meta_of(&f, "a"), meta_of(&f, "b"));
+
+    assert_eq!(f.refresh_now(&a).await, Outcome::Unchanged);
+    let reqs = srv.requests();
+    assert_eq!(reqs.len(), 3, "one request, for a");
+    assert_eq!(reqs[2].path, "/a");
+    assert_eq!(
+        reqs[2].headers["if-none-match"], "\"v1\"",
+        "a conditional request"
+    );
+    let a_after = meta_of(&f, "a");
+    assert_eq!(
+        (a_after.content_hash.clone(), a_after.last_changed),
+        (a_before.content_hash.clone(), a_before.last_changed),
+        "unchanged content stays as it was"
+    );
+    assert!(a_after.last_success.is_some() && a_after.last_error.is_none());
+    assert_eq!(meta_of(&f, "b"), b_before, "the other list is untouched");
+}
+
+/// REQ: FLT-004 (ADR-206) — Refresh now makes one attempt (someone waits for the answer); the
+/// schedule's refresh keeps `fetch_retries` with backoff.
+#[tokio::test]
+async fn flt_004_refresh_now_makes_one_attempt_and_the_schedule_keeps_its_retries() {
+    let srv = serve(handler(|_, _| status(503)), None).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let f = fetcher(tmp.path(), settings(), &[]);
+    let s = spec("l", srv.url("http", "h", "/l"));
+    assert!(matches!(f.refresh_now(&s).await, Outcome::Failed(_)));
+    assert_eq!(srv.requests().len(), 1, "Refresh now: one attempt");
+    assert!(matches!(f.refresh_one(&s).await, Outcome::Failed(_)));
+    assert_eq!(
+        srv.requests().len(),
+        1 + 3,
+        "the schedule's refresh: one attempt and two retries"
+    );
+}
+
+/// REQ: FLT-004 (ADR-206) — two refreshes of one list at the same time (two Refresh nows, or one
+/// and the schedule's) make one download, and each gets its outcome; once it's done, the next
+/// refresh asks again.
+#[tokio::test]
+async fn flt_004_two_refreshes_of_one_list_make_one_download() {
+    let srv = serve(
+        handler(|_, _| Reply {
+            delay: Duration::from_millis(400),
+            ..ok("a.com\n")
+        }),
+        None,
+    )
+    .await;
+    let tmp = tempfile::tempdir().unwrap();
+    let f = fetcher(tmp.path(), settings(), &[]);
+    let s = spec("l", srv.url("http", "h", "/l"));
+    let outcomes = tokio::join!(f.refresh_now(&s), f.refresh_now(&s), f.refresh_one(&s));
+    assert_eq!(
+        outcomes,
+        (Outcome::Updated, Outcome::Updated, Outcome::Updated)
+    );
+    assert_eq!(srv.requests().len(), 1, "one download for the three");
+    assert_eq!(meta_of(&f, "l").lines, 1);
+    assert_eq!(f.refresh_now(&s).await, Outcome::Unchanged);
+    assert_eq!(srv.requests().len(), 2, "a later refresh asks again");
+}
+
+/// REQ: FLT-004 (ADR-206) — Refresh now of a failed list whose source works again stores it and
+/// clears the error and the failure count, as a scheduled success does.
+#[tokio::test]
+async fn flt_004_refresh_now_of_a_failed_list_that_works_again_clears_it() {
+    let srv = serve(
+        handler(|_, n| if n == 1 { status(404) } else { ok("a.com\n") }),
+        None,
+    )
+    .await;
+    let tmp = tempfile::tempdir().unwrap();
+    let f = fetcher(tmp.path(), settings(), &[]);
+    let s = spec("l", srv.url("http", "h", "/l"));
+    assert!(matches!(f.refresh_one(&s).await, Outcome::Failed(_)));
+    let failed = meta_of(&f, "l");
+    assert_eq!(failed.consecutive_failures, 1);
+    assert!(failed.last_error.is_some() && !failed.has_content());
+    assert_eq!(f.refresh_now(&s).await, Outcome::Updated);
+    let m = meta_of(&f, "l");
+    assert_eq!(m.consecutive_failures, 0);
+    assert!(m.last_error.is_none() && m.has_content() && m.last_success.is_some());
+}
+
+/// REQ: FLT-004 (ADR-147, ADR-206) — a list held for shrinking is taken by Refresh now while the
+/// source still serves the same content, as its message says.
+#[tokio::test]
+async fn flt_004_refresh_now_takes_a_held_list_on_the_second_look() {
+    let srv = serve(
+        handler(|_, n| {
+            ok(&if n == 1 {
+                names(2000, "a")
+            } else {
+                names(600, "b")
+            })
+        }),
+        None,
+    )
+    .await;
+    let tmp = tempfile::tempdir().unwrap();
+    let f = fetcher(tmp.path(), settings(), &[]);
+    let s = ListSpec {
+        max_bytes: 1 << 20,
+        ..spec("l", srv.url("http", "h", "/list"))
+    };
+    assert_eq!(f.refresh_one(&s).await, Outcome::Updated);
+    let Outcome::Held(why) = f.refresh_one(&s).await else {
+        panic!("a 70 % shrink was used at once");
+    };
+    assert!(
+        why.contains("Refresh now on the Lists page, or SIGUSR1, takes it at once"),
+        "{why}"
+    );
+    // Check now says what Refresh now will do, and changes nothing.
+    let body = f.read_now(&s).await.unwrap();
+    assert_eq!(f.judge(&s, &body), Outcome::Updated);
+    assert_eq!(meta_of(&f, "l").lines, 2000, "the check stored nothing");
+    assert_eq!(f.refresh_now(&s).await, Outcome::Updated);
+    let m = meta_of(&f, "l");
+    assert_eq!(m.lines, 600);
+    assert!(m.last_error.is_none() && m.held_hash.is_none());
+}
+
+/// REQ: FLT-004 (ADR-206) — Check now reads the source once without validators, says what a
+/// refresh would do with it, and changes nothing: no stored copy, no state. A source that fails
+/// gives the error, and the list keeps its copy and its state.
+#[tokio::test]
+async fn flt_004_check_now_changes_nothing() {
+    let down = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let body = Arc::new(Mutex::new("a.com\nb.com\n".to_owned()));
+    let (is_down, served) = (Arc::clone(&down), Arc::clone(&body));
+    let srv = serve(
+        handler(move |_, _| {
+            if is_down.load(Ordering::SeqCst) {
+                status(503)
+            } else {
+                ok(&served.lock().unwrap()).header("ETag", "\"v1\"")
+            }
+        }),
+        None,
+    )
+    .await;
+    let tmp = tempfile::tempdir().unwrap();
+    let fetcher = fetcher(tmp.path(), settings(), &[]);
+    let list = spec("l", srv.url("http", "h", "/l"));
+    assert_eq!(fetcher.refresh_one(&list).await, Outcome::Updated);
+    let stored = meta_of(&fetcher, "l");
+
+    // The same content: unchanged; asked without validators.
+    let got = fetcher.read_now(&list).await.unwrap();
+    assert_eq!(fetcher.judge(&list, &got), Outcome::Unchanged);
+    assert!(!srv.requests()[1].headers.contains_key("if-none-match"));
+    // New content: a refresh would store it; nothing is stored now.
+    *body.lock().unwrap() = "c.com\n".to_owned();
+    let got = fetcher.read_now(&list).await.unwrap();
+    assert_eq!(fetcher.judge(&list, &got), Outcome::Updated);
+    // A page that isn't a list: a refresh would refuse it.
+    assert!(matches!(
+        fetcher.judge(&list, b"<!doctype html><title>portal</title>"),
+        Outcome::Failed(why) if why.contains("HTML")
+    ));
+    // The source fails: the error, one attempt (no retries).
+    down.store(true, Ordering::SeqCst);
+    let before = srv.requests().len();
+    let error = fetcher.read_now(&list).await.unwrap_err();
+    assert!(error.contains("503"), "{error}");
+    assert_eq!(srv.requests().len(), before + 1);
+    assert_eq!(meta_of(&fetcher, "l"), stored, "no state changed");
+    assert_eq!(fetcher.store().read_source("l").unwrap(), b"a.com\nb.com\n");
+}
+
+/// REQ: FLT-004 (ADR-206) — a disabled list is refreshed by Refresh now (its copy is kept for
+/// when it's switched on), while the rounds still leave it out.
+#[tokio::test]
+async fn flt_004_refresh_now_refreshes_a_disabled_list_too() {
+    let srv = serve(handler(|_, _| ok("a.com\n")), None).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let f = fetcher(tmp.path(), settings(), &[]);
+    let off = ListSpec {
+        enabled: false,
+        ..spec("off", srv.url("http", "h", "/off"))
+    };
+    assert_eq!(f.refresh(std::slice::from_ref(&off)).await, Vec::new());
+    assert_eq!(f.refresh_now(&off).await, Outcome::Updated);
+    assert_eq!(f.store().read_source("off").unwrap(), b"a.com\n");
+    assert_eq!(srv.requests().len(), 1);
+}
+
+/// REQ: FLT-004 (ADR-206) — Refresh now beside the running schedule: one request of its own, the
+/// loop doesn't refresh again because of it, and the list's next scheduled refresh is a refresh
+/// interval after the last attempt, as for any refresh.
+#[tokio::test]
+async fn flt_004_the_schedule_keeps_its_cadence_beside_refresh_now() {
+    let srv = serve(etag_handler("a.com\n"), None).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let f = fetcher(tmp.path(), settings(), &[]);
+    let a = spec("a", srv.url("http", "h", "/a"));
+    let (_specs_tx, specs_rx) = watch::channel(Arc::new(vec![a.clone()]));
+    let (changed_tx, mut changed_rx) = watch::channel(0u64);
+    let task = tokio::spawn(Arc::clone(&f).run(specs_rx, changed_tx));
+    changed("the first round", &mut changed_rx).await;
+    assert_eq!(srv.requests().len(), 1);
+
+    assert_eq!(f.refresh_now(&a).await, Outcome::Unchanged);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        srv.requests().len(),
+        2,
+        "Refresh now's request, and none from the loop"
+    );
+    assert!(!changed_rx.has_changed().unwrap(), "nothing new to compile");
+    let now = unix_now();
+    let (due, next) = f.due(std::slice::from_ref(&a), now);
+    assert_eq!(due, Vec::new());
+    let last = meta_of(&f, "a").last_attempt.unwrap();
+    assert_eq!(
+        next,
+        Some(Duration::from_secs(last + 86_400 - now)),
+        "a day after the last attempt"
+    );
+    task.abort();
+}
+
+/// REQ: FLT-004 (ADR-206) — a Refresh now that fails records why at once: the failure count, the
+/// last attempt and the stored copy are as they were, and the next automatic refresh is never
+/// later than it was (on a healthy list it comes 5 minutes after the press); the schedule's own
+/// failure still counts, and presses on a failing list leave its ladder as it was. A press that
+/// works clears the error and the count, as a scheduled success does.
+#[tokio::test]
+async fn flt_004_a_failed_refresh_now_records_why_and_leaves_the_schedule() {
+    let down = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let is_down = Arc::clone(&down);
+    let srv = serve(
+        handler(move |_, _| {
+            if is_down.load(Ordering::SeqCst) {
+                status(503)
+            } else {
+                ok("a.com\nb.com\n")
+            }
+        }),
+        None,
+    )
+    .await;
+    let tmp = tempfile::tempdir().unwrap();
+    let fetcher = fetcher(tmp.path(), settings(), &[]);
+    let list = spec("l", srv.url("http", "h", "/l"));
+    assert_eq!(fetcher.refresh_one(&list).await, Outcome::Updated);
+    let healthy = meta_of(&fetcher, "l");
+    // A second apart, so a moved attempt would show.
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    down.store(true, Ordering::SeqCst);
+
+    // A healthy list: the press fails; it shows why, and nothing else moves.
+    assert!(matches!(
+        fetcher.refresh_now(&list).await,
+        Outcome::Failed(_)
+    ));
+    let pressed = meta_of(&fetcher, "l");
+    assert!(pressed.last_error.is_some(), "shown at once");
+    assert_eq!(
+        (
+            pressed.consecutive_failures,
+            pressed.last_attempt,
+            pressed.last_success,
+            pressed.content_hash.clone()
+        ),
+        (
+            0,
+            healthy.last_attempt,
+            healthy.last_success,
+            healthy.content_hash.clone()
+        )
+    );
+    let now = unix_now();
+    let (_, next) = fetcher.due(std::slice::from_ref(&list), now);
+    let next = next.unwrap();
+    assert!(
+        next <= Duration::from_secs(300)
+            && next < Duration::from_secs(healthy.last_attempt.unwrap() + 86_400 - now),
+        "the next refresh comes 5 minutes after the press, earlier than the schedule's: {next:?}"
+    );
+
+    // A failing list: the schedule's refresh counts; three presses don't climb the ladder.
+    assert!(matches!(
+        fetcher.refresh_one(&list).await,
+        Outcome::Failed(_)
+    ));
+    let failing = meta_of(&fetcher, "l");
+    assert_eq!(failing.consecutive_failures, 1);
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    for _ in 0..3 {
+        assert!(matches!(
+            fetcher.refresh_now(&list).await,
+            Outcome::Failed(_)
+        ));
+    }
+    let pressed = meta_of(&fetcher, "l");
+    assert_eq!(
+        (pressed.consecutive_failures, pressed.last_attempt),
+        (1, failing.last_attempt),
+        "no step up the ladder"
+    );
+    let now = unix_now();
+    let (_, next) = fetcher.due(std::slice::from_ref(&list), now);
+    assert_eq!(
+        next,
+        Some(Duration::from_secs(
+            failing.last_attempt.unwrap() + 300 - now
+        )),
+        "the retry is 5 minutes after the schedule's failure, as before the presses"
+    );
+
+    // The source works again: a press clears the error and the count.
+    down.store(false, Ordering::SeqCst);
+    assert_eq!(fetcher.refresh_now(&list).await, Outcome::Unchanged);
+    let cleared = meta_of(&fetcher, "l");
+    assert!(
+        cleared.last_error.is_none() && cleared.consecutive_failures == 0,
+        "{cleared:?}"
+    );
+}
+
+/// REQ: FLT-004 (ADR-206) — after a Refresh now that fails on a healthy list, the schedule
+/// refreshes it again within 5 minutes (not a refresh interval later): when the source is back,
+/// that refresh clears the error; when it isn't, it counts, and the list is on the ladder. A
+/// second press doesn't push that refresh out. A list that was already failing keeps its ladder.
+#[tokio::test]
+async fn flt_004_a_failed_press_on_a_healthy_list_is_refreshed_again_within_5_minutes() {
+    let down = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let is_down = Arc::clone(&down);
+    let srv = serve(
+        handler(move |_, _| {
+            if is_down.load(Ordering::SeqCst) {
+                status(503)
+            } else {
+                ok("a.com\nb.com\n")
+            }
+        }),
+        None,
+    )
+    .await;
+    let tmp = tempfile::tempdir().unwrap();
+    let fetcher = fetcher(tmp.path(), settings(), &[]);
+    let list = spec("l", srv.url("http", "h", "/l"));
+    let lists = std::slice::from_ref(&list);
+    let due_at = |at: u64| !fetcher.due(lists, at).0.is_empty();
+    assert_eq!(fetcher.refresh_one(&list).await, Outcome::Updated);
+    assert!(!due_at(unix_now() + 3600), "healthy: a day away");
+
+    // A blip: the press fails, and the list is due within 5 minutes, not now.
+    down.store(true, Ordering::SeqCst);
+    assert!(matches!(
+        fetcher.refresh_now(&list).await,
+        Outcome::Failed(_)
+    ));
+    let pressed_at = unix_now();
+    assert!(!due_at(pressed_at), "not at once");
+    assert!(due_at(pressed_at + 300), "within 5 minutes");
+    // Kept on disk too: a restart within those minutes keeps it.
+    let reopened = fetcher_in(tmp.path());
+    assert!(
+        is_due(&reopened, lists, pressed_at + 300),
+        "after a restart"
+    );
+    // A second press a little later doesn't push it out.
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    assert!(matches!(
+        fetcher.refresh_now(&list).await,
+        Outcome::Failed(_)
+    ));
+    assert!(
+        due_at(pressed_at + 300),
+        "still within 5 minutes of the first press"
+    );
+
+    // The source is back: the schedule's refresh (the loop runs it once it is due) clears the
+    // error, and the list is on its normal schedule again.
+    down.store(false, Ordering::SeqCst);
+    assert_eq!(fetcher.refresh_one(&list).await, Outcome::Unchanged);
+    let cleared = meta_of(&fetcher, "l");
+    assert!(
+        cleared.last_error.is_none() && cleared.consecutive_failures == 0,
+        "{cleared:?}"
+    );
+    assert!(!due_at(unix_now() + 3600), "a day away again");
+
+    // Another blip that lasts: the press, then the schedule's refresh fails too, and counts.
+    down.store(true, Ordering::SeqCst);
+    assert!(matches!(
+        fetcher.refresh_now(&list).await,
+        Outcome::Failed(_)
+    ));
+    assert!(matches!(
+        fetcher.refresh_one(&list).await,
+        Outcome::Failed(_)
+    ));
+    let failing = meta_of(&fetcher, "l");
+    assert_eq!(failing.consecutive_failures, 1, "{failing:?}");
+    let ladder = failing.last_attempt.unwrap() + 300;
+    assert!(!due_at(ladder - 1) && due_at(ladder), "on the ladder");
+
+    // A failing list: a press leaves its ladder as it was.
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    assert!(matches!(
+        fetcher.refresh_now(&list).await,
+        Outcome::Failed(_)
+    ));
+    assert!(
+        !due_at(ladder - 1) && due_at(ladder),
+        "the ladder, not 5 minutes after the press"
+    );
+}
+
+/// The fetcher of a node that started again on `dir`.
+fn fetcher_in(dir: &std::path::Path) -> Arc<Fetcher> {
+    fetcher(dir, settings(), &[])
+}
+
+/// Whether `fetcher`'s schedule has one of `lists` due at `at` (unix seconds).
+fn is_due(fetcher: &Fetcher, lists: &[ListSpec], at: u64) -> bool {
+    !fetcher.due(lists, at).0.is_empty()
+}
+
+/// REQ: FLT-004 (ADR-147, ADR-206) — a Refresh now that brings a download which shrank too much
+/// holds it for a second look without counting a failure or moving the last attempt. The second
+/// look stays deliberate: the next scheduled try is unchanged (a held press schedules no early
+/// refresh, as a failed one does), and a press that brings the same content takes it.
+#[tokio::test]
+async fn flt_004_a_held_refresh_now_leaves_the_schedule_and_the_next_press_takes_it() {
+    let srv = serve(
+        handler(|_, n| {
+            ok(&if n == 1 {
+                names(2000, "a")
+            } else {
+                names(600, "b")
+            })
+        }),
+        None,
+    )
+    .await;
+    let tmp = tempfile::tempdir().unwrap();
+    let fetcher = fetcher(tmp.path(), settings(), &[]);
+    let list = ListSpec {
+        max_bytes: 1 << 20,
+        ..spec("l", srv.url("http", "h", "/list"))
+    };
+    assert_eq!(fetcher.refresh_one(&list).await, Outcome::Updated);
+    let stored = meta_of(&fetcher, "l");
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    assert!(matches!(fetcher.refresh_now(&list).await, Outcome::Held(_)));
+    let held = meta_of(&fetcher, "l");
+    assert!(
+        held.held_hash.is_some() && held.last_error.is_some(),
+        "{held:?}"
+    );
+    assert_eq!(
+        (held.last_attempt, held.lines, held.consecutive_failures),
+        (stored.last_attempt, 2000, 0),
+        "the last attempt, the copy and the count are as they were"
+    );
+    // The next scheduled try is where it was: a refresh interval after the last attempt.
+    let lists = std::slice::from_ref(&list);
+    let next = stored.last_attempt.unwrap() + 86_400;
+    assert!(
+        !is_due(&fetcher, lists, unix_now() + 300),
+        "no refresh within 5 minutes"
+    );
+    assert!(
+        !is_due(&fetcher, lists, next - 1) && is_due(&fetcher, lists, next),
+        "the schedule's next try, unchanged"
+    );
+    assert_eq!(fetcher.refresh_now(&list).await, Outcome::Updated);
+    let taken = meta_of(&fetcher, "l");
+    assert_eq!(taken.lines, 600);
+    assert!(taken.last_error.is_none() && taken.held_hash.is_none());
+}
+
+/// REQ: FLT-004 (ADR-147, ADR-206) — a press that fails on a healthy list brings the next refresh
+/// within 5 minutes; a press soon after that is held drops it again: the source answered, and
+/// the held download's second look stays the next scheduled refresh (or another press).
+#[tokio::test]
+async fn flt_004_a_held_press_after_a_failed_one_leaves_the_second_look_to_the_schedule() {
+    let srv = serve(
+        handler(|_, n| match n {
+            1 => ok(&names(2000, "a")),
+            2 => status(503),
+            _ => ok(&names(600, "b")),
+        }),
+        None,
+    )
+    .await;
+    let tmp = tempfile::tempdir().unwrap();
+    let fetcher = fetcher(tmp.path(), settings(), &[]);
+    let list = ListSpec {
+        max_bytes: 1 << 20,
+        ..spec("l", srv.url("http", "h", "/list"))
+    };
+    let lists = std::slice::from_ref(&list);
+    assert_eq!(fetcher.refresh_one(&list).await, Outcome::Updated);
+    let stored = meta_of(&fetcher, "l");
+    let next = stored.last_attempt.unwrap() + 86_400;
+
+    assert!(matches!(
+        fetcher.refresh_now(&list).await,
+        Outcome::Failed(_)
+    ));
+    assert!(
+        is_due(&fetcher, lists, unix_now() + 300),
+        "the failed press: within 5 minutes"
+    );
+    assert!(matches!(fetcher.refresh_now(&list).await, Outcome::Held(_)));
+    let held = meta_of(&fetcher, "l");
+    assert!(held.held_hash.is_some(), "{held:?}");
+    assert!(
+        !is_due(&fetcher, lists, unix_now() + 300),
+        "the held press: nothing within 5 minutes"
+    );
+    assert!(
+        !is_due(&fetcher, lists, next - 1) && is_due(&fetcher, lists, next),
+        "the schedule's next try, as it was"
+    );
+    // Kept on disk too.
+    assert!(!is_due(&fetcher_in(tmp.path()), lists, unix_now() + 300));
+}
+
+/// REQ: FLT-004 (ADR-147, ADR-206) — a failed press on a list the schedule holds for a second
+/// look brings nothing forward: the second look stays the next scheduled refresh (or another
+/// press), also after a restart.
+#[tokio::test]
+async fn flt_004_a_failed_press_on_a_held_list_leaves_the_second_look_to_the_schedule() {
+    let srv = serve(
+        handler(|_, n| match n {
+            1 => ok(&names(2000, "a")),
+            2 => ok(&names(600, "b")),
+            _ => status(503),
+        }),
+        None,
+    )
+    .await;
+    let tmp = tempfile::tempdir().unwrap();
+    let fetcher = fetcher(tmp.path(), settings(), &[]);
+    let list = ListSpec {
+        max_bytes: 1 << 20,
+        ..spec("l", srv.url("http", "h", "/list"))
+    };
+    let lists = std::slice::from_ref(&list);
+    assert_eq!(fetcher.refresh_one(&list).await, Outcome::Updated);
+    // The schedule holds the shrunk download.
+    assert!(matches!(fetcher.refresh_one(&list).await, Outcome::Held(_)));
+    let held = meta_of(&fetcher, "l");
+    assert!(
+        held.held_hash.is_some() && held.consecutive_failures == 0,
+        "{held:?}"
+    );
+    let next = held.last_attempt.unwrap() + 86_400;
+
+    // A press while the source is down fails, and leaves the second look where it was.
+    assert!(matches!(
+        fetcher.refresh_now(&list).await,
+        Outcome::Failed(_)
+    ));
+    assert!(
+        !is_due(&fetcher, lists, unix_now() + 300),
+        "nothing within 5 minutes"
+    );
+    assert!(
+        !is_due(&fetcher, lists, next - 1) && is_due(&fetcher, lists, next),
+        "the schedule's next try, as it was"
+    );
+    assert!(
+        !is_due(&fetcher_in(tmp.path()), lists, unix_now() + 300),
+        "after a restart too"
+    );
+}
+
 /// REQ: FLT-004 — a disabled list is never fetched, not even by a manual refresh, and its
 /// stored copy survives a prune; enabling it again needs no download.
 #[tokio::test]

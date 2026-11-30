@@ -15,7 +15,7 @@
           "stats"
         ],
         "summary": "Alerts now (OBS-010).",
-        "description": "The alerts firing at this moment and the last delivery to each destination (with its\nerror, if it failed). Rules are checked on the cluster's primary; on another node\n`evaluating` is false. The destinations and rules themselves are configuration:\n`GET /api/v1/config/entries?kind=alert_destination` and `kind=alert_rule`.",
+        "description": "The alerts firing at this moment and the last delivery to each destination (with its\nerror, if it failed). Rules are checked on the cluster's primary; on another node\n`evaluating` is false. The destinations and rules themselves are configuration:\n`GET /api/v1/config/entries?kind=alert_destination` and `kind=alert_rule`. An agent reads a\nfailing list's alert without the text of a line it quotes (AGT-009); the messages sent to the\ndestinations are unchanged.",
         "operationId": "alerts_status",
         "responses": {
           "200": {
@@ -4865,7 +4865,7 @@
           "config"
         ],
         "summary": "Filter lists and their download state.",
-        "description": "Every configured list with its kind (block/allow), source, download state (`ok`, `failed`,\n`pending`) and last error, size, and how many names it contributes to the active snapshot.\n`hits` adds up every node's in a cluster. For a list read from a local file, the error is\nshown in full to an administrator; anyone else sees a generic reason (ADR-180).",
+        "description": "Every configured list with its kind (block/allow), source, download state (`ok`, `failed`,\n`pending`) and last error, size, and how many names it contributes to the active snapshot.\n`hits` adds up every node's in a cluster. For a list read from a local file, the error is\nshown in full to an administrator; anyone else sees a generic reason (ADR-180). An agent\nreads any other list's error without the text of a line it quotes (AGT-009): why a body was\nrefused keeps only the reason, as the parser names it.",
         "operationId": "lists",
         "responses": {
           "200": {
@@ -5098,6 +5098,142 @@
           },
           "503": {
             "description": "Too many configuration changes are running at once (`Retry-After`: retry shortly).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/lists/{name}/check": {
+      "post": {
+        "tags": [
+          "config"
+        ],
+        "summary": "Check one configured list now, changing nothing (FLT-004, ADR-206).",
+        "description": "Downloads the saved list's source once, the way its refresh would (the same size limit,\ntimeout and refusal of link-local addresses, one attempt, without validators), or reads its\nfile or rules, then makes a refresh's checks and parses it as the compiler would. Answers with\n`ok`, what a refresh would do now (`outcome`), the rules, the lines it couldn't use (up to 10,\nwith why), the size and the time, and the node that ran it. Nothing is stored and the list's\nstate is unchanged. Runs where lists are downloaded: in a cluster, the primary (a replica asks\nit). A list that is off is checked too, and the answer says so (`enabled`). At most one check\nof a list every 10 seconds, and two checks or refreshes at once, per node (429 with\n`Retry-After`). Needs the operator role (agents: `config:write:lists`; an agent gets how many\nlines couldn't be used and why, never text of the lines, nor why a download failed); audited\nas `list.check`. For a list read from a local file, only an administrator sees its lines and\nwhat went wrong reading it (ADR-180): anyone else is told only whether it worked.",
+        "operationId": "check_now",
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "description": "The configured list, as `GET /api/v1/lists` names it.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Checked: `ok`, or why not.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ListNowResult"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No configured list by that name.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "This list was checked less than 10 seconds ago, or two checks or refreshes are running on the node (`rate_limited`, with `Retry-After`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "This node doesn't download lists, or the primary runs an older version (`unavailable`); or it is a cluster replica and the primary can't be reached (`node_unreachable`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/lists/{name}/refresh": {
+      "post": {
+        "tags": [
+          "config"
+        ],
+        "summary": "Refresh one configured list now (FLT-004, ADR-206).",
+        "description": "The list's own refresh, as the schedule makes it, at once and for this list only: a\nconditional request (an unchanged list costs one small request), stored and compiled into the\nfilter only when the content changed. One attempt: no retries (the schedule's refreshes keep\nthem). A success is recorded as a scheduled one is: it clears the list's error, its failure\ncount and its retry backoff. A failure or a held download records only why (shown at once)\nand counts no failure: the failure count and the retry ladder stay as they were, and the next\nautomatic refresh or retry is never later than it was. After a failure on a list that was\nhealthy and isn't held, the schedule refreshes it again 5 minutes after the press, which\nclears the error if the source is back and counts as a failure if it isn't. A held download\nschedules nothing and cancels a refresh an earlier failed press brought forward, and a failed\npress on a held list schedules nothing either (the second look is the next scheduled refresh,\nor another press). A list held for\nshrinking (ADR-147) is taken while its source still serves the content that was held. A file\nlist is read again, inline rules are taken again. The other lists are left alone. Answers with\n`outcome` (`updated`, `unchanged`, `held`, `failed`), the list's `state` afterwards, the stored\ncopy's size and lines, the time, and the node that ran it. Runs where lists are downloaded: in\na cluster, the primary (a replica asks it). A list that is off is refreshed too (its copy is\nkept for when it's switched on). At most one refresh of a list every 10 seconds, and two\nchecks or refreshes at once, per node (429 with `Retry-After`). If a refresh of the list was\nalready under way, the answer waits for it, at most a download's time limit and a minute: then\n503 with `Retry-After: 30` (it goes on). Needs the operator role; agent tokens are refused (it\nis an operator's button). Audited as `list.refresh`. For a list read from a local file, only an\nadministrator sees what went wrong reading it (ADR-180).",
+        "operationId": "refresh_now",
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "description": "The configured list, as `GET /api/v1/lists` names it.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Refreshed, or why not (`outcome`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ListNowResult"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The caller isn't an operator, or is an agent token (Refresh now is an operator's button).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No configured list by that name.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "This list was refreshed less than 10 seconds ago, or two checks or refreshes are running on the node (`rate_limited`, with `Retry-After`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "This node doesn't download lists, the primary runs an older version, or a refresh of the list already under way hasn't ended (`unavailable`, the last with `Retry-After`); or it is a cluster replica and the primary can't be reached (`node_unreachable`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -8222,7 +8358,7 @@
           "system"
         ],
         "summary": "How Wayline is doing: healthy, degraded, or severe, and why.",
-        "description": "`severe`: DNS is failing for some devices (every upstream of a group down, no node serving,\nSERVFAIL for 25% or more of the last 5 minutes' queries). `degraded`: DNS answers, but\nsomething needs a look (one upstream down, a cluster node unreachable or behind, a list\nfailing to download, devices rate-limited in the last 5 minutes, SERVFAIL for 5% or more, a\ndata disk over 90% full). Each reason names its node and where to look in the web UI. In a\ncluster every node is asked; one that doesn't answer is listed in `missingNodes`. Each\ncondition is judged over its own window (the circuit breaker, the last 5 minutes, the\ncluster heartbeat), so a brief blip doesn't change the level. Device anomalies don't count.",
+        "description": "`severe`: DNS is failing for some devices (every upstream of a group down, no node serving,\nSERVFAIL for 25% or more of the last 5 minutes' queries). `degraded`: DNS answers, but\nsomething needs a look (one upstream down, a cluster node unreachable or behind, a list\nfailing to download, devices rate-limited in the last 5 minutes, SERVFAIL for 5% or more, a\ndata disk over 90% full). Each reason names its node and where to look in the web UI. In a\ncluster every node is asked; one that doesn't answer is listed in `missingNodes`. Each\ncondition is judged over its own window (the circuit breaker, the last 5 minutes, the\ncluster heartbeat), so a brief blip doesn't change the level. Device anomalies don't count.\nAn agent reads a failing list's reason without the text of a line it quotes (AGT-009).",
         "operationId": "system_health",
         "responses": {
           "200": {
@@ -17508,6 +17644,140 @@
             "description": "REQ: OBS-009 (T7.14) — names no other list has (what removing it would lose).",
             "minimum": 0
           }
+        }
+      },
+      "ListNowResult": {
+        "type": "object",
+        "description": "REQ: FLT-004, API-002 (ADR-206) — what Check now or Refresh now did with one configured list,\non the node that downloads lists (this node, or in a cluster the primary).",
+        "required": [
+          "list",
+          "node",
+          "op",
+          "ok",
+          "outcome",
+          "detail",
+          "elapsedMs",
+          "enabled"
+        ],
+        "properties": {
+          "bytes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Check: the size of what the source answered. Refresh: the stored copy's. Absent when there\nis none.",
+            "minimum": 0
+          },
+          "detail": {
+            "type": "string",
+            "description": "What was seen, in words."
+          },
+          "elapsedMs": {
+            "type": "integer",
+            "format": "int64",
+            "description": "How long it took.",
+            "minimum": 0
+          },
+          "enabled": {
+            "type": "boolean",
+            "description": "The list is switched on. A list that is off is checked and refreshed too (its copy is kept\nfor when it's switched on) but isn't used for blocking."
+          },
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why not: the server's, the file's, or the parser's own message where there is one (for a\nheld list, why it was held). An agent is told only that a download didn't arrive, and why\na body was refused without the text of its lines; for a list read from a local file,\nanyone but an administrator gets the Lists page's generic reason (AGT-009, ADR-180)."
+          },
+          "invalidLines": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Check: lines that are neither rules nor comments.",
+            "minimum": 0
+          },
+          "lines": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Check: the lines of what the source answered. Refresh: the stored copy's.",
+            "minimum": 0
+          },
+          "list": {
+            "type": "string",
+            "description": "The list."
+          },
+          "node": {
+            "type": "string",
+            "description": "The node that downloaded (or read) it: this node, or in a cluster the primary, where lists\nare downloaded."
+          },
+          "ok": {
+            "type": "boolean",
+            "description": "The list is current now: `outcome` is `updated` or `unchanged` (for a check: the source\nanswered with a list a refresh would take, with rules in it)."
+          },
+          "op": {
+            "type": "string",
+            "description": "`check` (changes nothing) or `refresh`."
+          },
+          "outcome": {
+            "type": "string",
+            "description": "What the refresh did, or for a check what a refresh would do now: `updated` (new content\nstored, and the filter compiled again; a check: new content a refresh would store),\n`unchanged` (the stored copy is current: a 304, or the same content), `held` (it lost more\nlines than `[filter] max_shrink_percent` allows: kept for a second look, the previous copy\nstays in use; ADR-147), or `failed` (nothing stored; the previous copy stays in use)."
+          },
+          "rules": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Check: the rules the compiler would use.",
+            "minimum": 0
+          },
+          "state": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Refresh: the list's state afterwards, as `GET /api/v1/lists` shows it (`ok`, `failed`,\n`pending`)."
+          },
+          "unsupportedLines": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Check: rules of a kind DNS filtering doesn't do (cosmetic rules, modifiers it ignores).",
+            "minimum": 0
+          },
+          "warnings": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Check: up to 10 lines it couldn't use, with why. An agent gets how many and why instead,\nnever text of the lines. For a list read from a local file, anyone but an administrator\ngets that when the file works, and nothing (nor `detail` or the counts) when it doesn't\n(AGT-009, ADR-180)."
+          }
+        },
+        "example": {
+          "bytes": 5049934,
+          "detail": "227434 rules from 227512 lines (12 invalid, 0 unsupported), 5049934 bytes: the same as the stored copy",
+          "elapsedMs": 840,
+          "enabled": true,
+          "invalidLines": 12,
+          "lines": 227512,
+          "list": "hagezi-pro",
+          "node": "home-dns",
+          "ok": true,
+          "op": "check",
+          "outcome": "unchanged",
+          "rules": 227434,
+          "unsupportedLines": 0,
+          "warnings": [
+            "line 17: example..com (not a domain)"
+          ]
         }
       },
       "ListShare": {

@@ -255,6 +255,23 @@ fn obs_005_render_includes_core_families() {
     assert!(text.contains("wayline_local_records 0"));
 }
 
+/// REQ: FLT-004, OBS-005 (ADR-206) — Check now and Refresh now are one counter by op and result,
+/// every series there from the start, on a node with lists or without.
+#[test]
+fn flt_004_the_manual_list_counter_is_exported() {
+    let text = render(&sources());
+    assert!(
+        text.contains("# TYPE wayline_list_manual_total counter\n"),
+        "{text}"
+    );
+    for op in ["check", "refresh"] {
+        for result in ["updated", "unchanged", "held", "failed", "refused"] {
+            let series = format!("wayline_list_manual_total{{op=\"{op}\",result=\"{result}\"}}");
+            assert!(sample_value(&text, &series).is_some(), "{series}");
+        }
+    }
+}
+
 /// REQ: DNS-020 (ADR-039) — connections whose PROXY header named no client address are one
 /// counter with a `kind` label, summed over the `tcp`, `dot` and `doh` listeners; with no such
 /// connection every kind is there, at 0.
@@ -580,10 +597,8 @@ fn flt_004_disabled_lists_are_left_out_of_the_list_metrics() {
     });
     let _ = fetcher.due(&specs, 1_000_000);
     let src = sources();
-    src.lists.store(Some(Arc::new(ListsShared {
-        fetcher,
-        compiled: std::sync::Mutex::new(None),
-    })));
+    src.lists
+        .store(Some(Arc::new(ListsShared::detached(fetcher))));
     let list_lines = |src: &Sources, name: &str| -> Vec<String> {
         render(src)
             .lines()
