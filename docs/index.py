@@ -31,8 +31,20 @@ import os
 import re
 import subprocess
 import sys
-import tomllib
-from collections import Counter
+
+
+def python_problem(version=None):
+    """What to tell someone whose Python is older than 3.11, which added tomllib (topics.toml), or None."""
+    have = tuple((version or sys.version_info)[:2])
+    return None if have >= (3, 11) else "docs/index.py needs Python 3.11 or newer (this is Python {}.{}): try python3.11 docs/index.py".format(*have)
+
+
+if __name__ == "__main__" and python_problem():
+    print(python_problem(), file=sys.stderr)
+    sys.exit(2)
+
+import tomllib  # noqa: E402  (after the check above, so an older Python gets a line, not a traceback)
+from collections import Counter  # noqa: E402
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
