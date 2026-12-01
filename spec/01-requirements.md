@@ -181,7 +181,7 @@ Requested by the owner on 2026-10-02. A GitHub Pages site that introduces the pr
 | DOC-003 | P0 | **Technical track:** architecture (data/control plane, threading, query pipeline with per-stage timing), clustering/HA topology and failover, performance methodology with published harness numbers only (`09 §3` rule), configuration reference (from the JSON Schema), API/MCP overview. |
 | DOC-004 | P0 | **Standards page:** every RFC Wayline implements, each with its support status (supported / partial / planned, tied to requirement IDs), a one-line summary, and a diagram of the behavior it adds (e.g., packet layout for EDNS/EDE, sequence diagrams for TCP pipelining, serve-stale, DNSSEC chain of trust). Status comes from one data file so the page can't drift from the code. |
 | DOC-005 | P1 | Site quality gates in CI: HTML validation, broken-link check, accessibility (WCAG 2.1 AA via axe), page weight ≤ 500 KiB per page excluding screenshots. |
-| DOC-006 | P1 | Each task that changes user-visible behavior updates the relevant site page in the same PR (extends AGENTS.md "Done means"). |
+| DOC-006 | P1 | Each task that changes user-visible behavior updates the relevant site page in the same PR (extends AGENTS.md "Done means"). The running guide is a start page (`docs/running.md`) and topic pages (`docs/running/`), each paired with its site guide in the table in CONTRIBUTING.md; links into the docs, the stubs of moved headings and the frozen anchors are checked in CI (ADR-226). |
 
 ## Non-functional (NFR)
 | ID | Pri | Requirement |
