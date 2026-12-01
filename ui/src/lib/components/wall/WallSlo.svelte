@@ -41,7 +41,7 @@
         {@const left = o.budgetRemainingPercent}
         {@const r = burn(o)}
         <figure class="ring {tone(left)}" data-testid="wall-ring">
-          <svg viewBox="0 0 100 100" style:width="{ring}px" style:height="{ring}px" aria-label={t('{name}: {state}', { name: o.name, state: left == null ? t('no data') : t('{n} % of the budget left', { n: Math.round(left) }) })}>
+          <svg viewBox="0 0 100 100" style:width="{ring}px" style:height="{ring}px" aria-label={t('{name}: {state}', { name: objectiveTitle(o.name), state: left == null ? t('no data') : t('{n} % of the budget left', { n: Math.round(left) }) })}>
             <circle cx="50" cy="50" r={R} class="track" />
             <circle cx="50" cy="50" r={R} class="left" stroke-dasharray="{(Math.max(0, Math.min(100, left ?? 0)) / 100) * C} {C}" transform="rotate(-90 50 50)" />
             <text x="50" y="62" text-anchor="middle" class="big">{left == null ? '–' : `${Math.round(left)}%`}</text>
