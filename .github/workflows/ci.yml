@@ -295,6 +295,11 @@ jobs:
       # OPS-010 (T13.4): a node in maintenance isn't elected; the primary hands over.
       - name: Cluster automatic failover (primary, replica, witness)
         run: bash deploy/cluster/failover-e2e.sh target/bench-fast/wayline
+      # REQ: CLU-005, CLU-001 (ADR-228, GitHub issue #144) — voters that joined before any version
+      # was applied still give the primary its first lease: they join while it runs in manual
+      # mode and don't start, the primary restarts into automatic failover, then they start.
+      - name: Cluster automatic failover (voters that joined before the first version)
+        run: E2E_ORDER=joined-first E2E_STOP_AFTER=1 bash deploy/cluster/failover-e2e.sh target/bench-fast/wayline
       # REQ: CLU-005 (ADR-154, GitHub issue #3) — the GitOps authority with automatic failover:
       # a node that isn't Git-managed becomes the emergency primary, and when the Git-managed
       # node returns it asks for the handover and is elected, with DNS answered throughout.
