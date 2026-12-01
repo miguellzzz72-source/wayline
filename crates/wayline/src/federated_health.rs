@@ -133,6 +133,23 @@ impl Federated {
                 r
             }));
         }
+        let reporting = parts.len();
+        // REQ: CLU-007, OBS-040 (ADR-225) — minutes shipped here by nodes that aren't answering
+        // (a pod a rollout replaced, a shipping node that is down), for the whole cluster's view
+        // only, as the Dashboard and `GET /system/health` count them: one more part, without a
+        // node, in the series, the last 5 minutes, and the SLO counts.
+        if self.only.is_none() {
+            let mut live = vec![me.clone()];
+            live.extend(answered.iter().cloned());
+            if let Some(part) = crate::health_overview::shipped(self.local.as_ref(), &q, now, &live)
+            {
+                parts.push(LabelledPart {
+                    id: String::new(),
+                    label: "shipped".into(),
+                    part,
+                });
+            }
+        }
         let view = self.local.cluster();
         let slo_settings = self.local.slo_settings();
         let slo = crate::health::slo_reasons_from(
@@ -142,7 +159,7 @@ impl Federated {
         );
         let health = crate::health::cluster_health(
             reasons,
-            parts.len(),
+            reporting,
             missing.iter().map(|m| m.node.clone()).collect(),
             &view,
             slo,

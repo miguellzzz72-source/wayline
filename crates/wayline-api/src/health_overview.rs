@@ -15,9 +15,10 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use axum::Router;
+use axum::body::Bytes;
 use axum::extract::{Query, State};
 use axum::response::{IntoResponse, Response};
-use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use utoipa::{IntoParams, ToSchema};
 
@@ -209,7 +210,9 @@ impl Plan {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct Coded {
-    /// Stable, e.g. `all_healthy`, `upstream_down`, `servfail_rate`.
+    /// Stable, e.g. `all_healthy`, `upstream_down`, `servfail_rate`. Left out only in a
+    /// summary's events (an event's sentence is coded by its `kind`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     #[schema(example = "upstream_down")]
     pub code: String,
     /// The numbers and names the sentence needs. Names (nodes, upstreams, lists) are data: show
@@ -457,7 +460,8 @@ pub struct NodesSignal {
     pub not_answering: u32,
     /// Not heard from by any node that could be asked: nothing says whether they answer DNS.
     pub unreachable: u32,
-    /// Not heard from by this node, but by another: a link problem, not a node problem.
+    /// Linked to this node but not heard from here, heard by another node: a link problem,
+    /// not a node problem.
     pub no_contact: u32,
     pub maintenance: u32,
 }
@@ -533,7 +537,8 @@ pub struct CauseSeries {
     /// `upstream`, `resolver`, or `other` (see `servfailCauses`).
     #[schema(example = "resolver")]
     pub cause: String,
-    pub counts: Vec<u64>,
+    /// One per bucket; null before any node has data, as `answers`.
+    pub counts: Vec<Option<u64>>,
 }
 
 /// REQ: OBS-040, OBS-042 — one node. Whether it answers DNS comes from its own checks, carried
@@ -557,15 +562,23 @@ pub struct NodeRow {
     pub this_node: bool,
     /// `answering` (heard from, ready, its own probes pass), `not_answering` (heard from, and
     /// it says it can't: not ready, or its listener probes fail), `unreachable` (no node that
-    /// could be asked hears it: nothing says whether it answers DNS), `no_contact` (this node
-    /// doesn't hear it, another does), `maintenance`, `reachable` (a witness that is heard), or
-    /// `left` (a resolver pod that went away). Reachability alone never makes `not_answering`.
+    /// could be asked hears it: nothing says whether it answers DNS), `no_contact` (linked to
+    /// this node and not heard here, heard by another), `maintenance`, `reachable` (a witness
+    /// that is heard), or `left` (a resolver pod that went away). Reachability alone never
+    /// makes `not_answering`.
     #[schema(example = "answering")]
     pub state: String,
-    /// `heard` (by this node), `partial` (not by this node, by another), or `silent` (by none
-    /// that answered).
+    /// `heard` (see `observer`), `partial` (linked to this node and not heard here, heard by
+    /// another), or `silent` (by none that answered). A member this node has no link to by
+    /// design (known from the registry only) isn't judged by this node: another's observation
+    /// counts.
     #[schema(example = "heard")]
     pub contact: String,
+    /// Whose observation `contact` and `state` come from: this node (it hears it, or its part
+    /// of the read arrived over this node's link), or the node that heard it most recently;
+    /// absent when no node that answered hears it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observer: Option<String>,
     /// Since the freshest heartbeat any node had from it (0 for this node).
     pub seen_ago_seconds: Option<u64>,
     /// What its last heartbeat said: answers in the last minute, its listener probes failing,
@@ -616,7 +629,8 @@ pub struct NodeRun {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct UpstreamRow {
-    /// Its configured name (never its address or URL); `other` for the rows past the cap.
+    /// Its configured name (never its address or URL); `other` for the row past the cap (see
+    /// `folded`).
     #[schema(example = "quad9")]
     pub name: String,
     /// `udp`, `tcp`, `dot`, `doh`, `doh3`, `doq`, `dnscrypt`, `recursive`, `unix`, `exec`, or
@@ -624,16 +638,25 @@ pub struct UpstreamRow {
     #[schema(example = "dot")]
     pub transport: String,
     pub groups: Vec<String>,
-    /// Its worst circuit breaker over the nodes: `closed`, `half_open` (probing), or `open`
-    /// (benched).
+    /// Its worst circuit breaker over the nodes: `closed`, `half_open` (probing), `open`
+    /// (benched), or `unknown` (no node is configured with it any more).
     #[schema(example = "closed")]
     pub breaker: String,
+    /// Some node is configured with it. False: it answered within the range and was removed
+    /// since (it isn't counted in `signals.upstreams`).
+    pub configured: bool,
+    /// The quietest upstreams past a cap, summed: not one upstream. An upstream really named
+    /// `other` is a row of its own.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub folded: bool,
     /// The nodes where it isn't `closed`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub benched_on: Vec<String>,
-    /// Answers it was asked for, per bucket (`full` only).
+    /// Answers it was asked for, per bucket (`full` only); null in a bucket no node has data
+    /// for. Left out when a node that counted it didn't send its answers per bucket (each node
+    /// sends them for its 8 busiest upstreams): `answersTotal` still holds every answer.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub answers: Vec<u64>,
+    pub answers: Vec<Option<u64>>,
     /// Answers it was asked for over the range.
     pub answers_total: u64,
     /// Its share of the answers an upstream was asked for, percent.
@@ -648,7 +671,8 @@ pub struct UpstreamRow {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct OverviewEvent {
-    /// When, RFC 3339 and Unix milliseconds.
+    /// When, RFC 3339 (left out in a summary) and Unix milliseconds.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub t: String,
     pub t_unix_ms: u64,
     /// The change marker's kind (`config.applied`, `upstream.breaker`, ...).
@@ -661,7 +685,8 @@ pub struct OverviewEvent {
     /// The node it happened on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub node: Option<String>,
-    /// Where the web UI shows more: always a `#/…` path (anything else is left out).
+    /// Where the web UI shows more: always a `#/…` path (anything else is left out; none in a
+    /// summary, whose events carry their English sentence only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub href: Option<String>,
 }
@@ -723,34 +748,62 @@ pub(crate) async fn health_overview(
 ) -> Result<Response, Problem> {
     let range = Range::parse(p.range.as_deref())?;
     let detail = Detail::parse(p.detail.as_deref())?;
-    let scope = p.scope.clone().unwrap_or_default();
     let b = pick(&b, p.scope.as_deref())?;
+    // Kept per the nodes the scope resolves to, not per its spelling.
+    let scope = b.scope_key();
     let agent = crate::auth::routes::principal(&ext).is_ok_and(|p| p.agent.is_some());
-    // REQ: OBS-045, CLU-004 (ADR-225) — worked out once per range, detail, and scope every 10 s,
-    // however many pages, walls, and agents ask at the same time.
-    let o = memo
+    // REQ: OBS-045, CLU-004 (ADR-225) — worked out once per range, detail, and nodes every 10 s,
+    // however many pages, walls, and agents ask at the same time; serialized once, on the
+    // blocking thread that worked it out, so a request kept costs a reference count.
+    let a = memo
         .get((range, detail, scope), move || async move {
-            blocking(move || b.health_overview(range, detail)).await
+            blocking(move || Answer::of(b.health_overview(range, detail)?)).await
         })
         .await?;
-    let mut o = (*o).clone();
-    if agent {
-        // REQ: AGT-009, FLT-004 (ADR-206) — as `GET /system/health`: a failing list's reason
-        // without the text of a line it quotes.
+    let body = if agent {
+        a.agent.clone()
+    } else {
+        a.user.clone()
+    };
+    Ok((
+        [
+            (axum::http::header::CONTENT_TYPE, "application/json"),
+            (axum::http::header::CACHE_CONTROL, "private, max-age=10"),
+        ],
+        body,
+    )
+        .into_response())
+}
+
+/// One overview as JSON: as a user reads it, and as an agent does.
+#[derive(Debug)]
+pub(crate) struct Answer {
+    user: Bytes,
+    agent: Bytes,
+}
+
+impl Answer {
+    fn of(mut o: HealthOverview) -> Result<Self, Problem> {
+        let json = |o: &HealthOverview| {
+            serde_json::to_vec(o)
+                .map(Bytes::from)
+                .map_err(|e| Problem::internal(format!("the overview doesn't serialize: {e}")))
+        };
+        let user = json(&o)?;
+        // REQ: AGT-009, FLT-004 (ADR-206) — as `GET /system/health`: an agent reads a failing
+        // list's reason without the text of a line it quotes, and the sentences made from it.
         for r in &mut o.status.reasons {
             r.summary = crate::config_api::error_without_text(&r.summary);
         }
-        // The sentences made from those reasons, too.
         let s = &mut o.status;
         for c in std::iter::once(&mut s.headline).chain(s.detail.iter_mut()) {
             c.text = crate::config_api::error_without_text(&c.text);
         }
+        Ok(Self {
+            user,
+            agent: json(&o)?,
+        })
     }
-    Ok((
-        [(axum::http::header::CACHE_CONTROL, "private, max-age=10")],
-        Json(o),
-    )
-        .into_response())
 }
 
 /// The route, with its own store of recent answers.
@@ -769,43 +822,65 @@ pub(crate) fn routes_with(backend: Shared, memo: Arc<Memo>) -> Router {
 
 type MemoKey = (Range, Detail, String);
 
+/// What a computation ends with (`None` while it runs).
+type Outcome = Option<Result<Arc<Answer>, Problem>>;
+
 /// One answer being worked out, or kept.
 #[derive(Debug)]
 struct Slot {
     made: Instant,
-    cell: tokio::sync::OnceCell<Arc<HealthOverview>>,
+    done: tokio::sync::watch::Receiver<Outcome>,
 }
 
-/// REQ: OBS-045, CLU-004 (ADR-225) — recent answers, by range, detail, and scope, each kept
-/// [`MEMO_TTL`]: the first caller works one out and everyone who asks meanwhile waits for that
-/// one (a single flight), so a page, several walls, and an agent cost one cluster read. At most
-/// [`MEMO_SLOTS`] are kept (scopes are names the cluster knows; an unknown one was refused
-/// before).
-#[derive(Debug, Default)]
+impl Slot {
+    fn failed(&self) -> bool {
+        self.done.borrow().as_ref().is_some_and(Result::is_err)
+    }
+}
+
+/// REQ: OBS-045, CLU-004 (ADR-225) — recent answers, by range, detail, and the nodes a scope
+/// resolves to, each kept [`MEMO_TTL`]: the first caller starts working one out and everyone
+/// who asks meanwhile waits for that one (a single flight), so a page, several walls, and an
+/// agent cost one cluster read. The work is detached from the request that started it: a caller
+/// that goes away doesn't stop it, and the next caller waits for it instead of starting another.
+/// At most [`MAX_COMPUTING`] are worked out at once on a node, whatever the keys; at most
+/// [`MEMO_SLOTS`] are kept.
+#[derive(Debug)]
 pub(crate) struct Memo {
     slots: Mutex<HashMap<MemoKey, Arc<Slot>>>,
+    computing: Arc<tokio::sync::Semaphore>,
     /// Callers waiting on an answer now (tests count them).
     #[cfg(test)]
     pub(crate) waiting: std::sync::atomic::AtomicUsize,
 }
 
+/// The most overviews a node works out at the same time (others wait their turn).
+const MAX_COMPUTING: usize = 2;
+
+impl Default for Memo {
+    fn default() -> Self {
+        Self {
+            slots: Mutex::default(),
+            computing: Arc::new(tokio::sync::Semaphore::new(MAX_COMPUTING)),
+            #[cfg(test)]
+            waiting: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+}
+
 impl Memo {
     /// The answer for `key`: kept, being worked out (wait for it), or worked out now by
-    /// `compute`. A failure isn't kept: the next caller tries again.
-    pub(crate) async fn get<F, Fut>(
-        &self,
-        key: MemoKey,
-        compute: F,
-    ) -> Result<Arc<HealthOverview>, Problem>
+    /// `compute` on a task of its own. A failure isn't kept: the next caller tries again.
+    pub(crate) async fn get<F, Fut>(&self, key: MemoKey, compute: F) -> Result<Arc<Answer>, Problem>
     where
-        F: FnOnce() -> Fut,
-        Fut: std::future::Future<Output = Result<HealthOverview, Problem>>,
+        F: FnOnce() -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = Result<Answer, Problem>> + Send + 'static,
     {
-        let slot = {
+        let mut done = {
             let mut m = self.slots.lock().unwrap_or_else(PoisonError::into_inner);
-            m.retain(|_, s| s.made.elapsed() < MEMO_TTL);
+            m.retain(|_, s| s.made.elapsed() < MEMO_TTL && !s.failed());
             if let Some(s) = m.get(&key) {
-                Arc::clone(s)
+                s.done.clone()
             } else {
                 if m.len() >= MEMO_SLOTS
                     && let Some(oldest) =
@@ -813,22 +888,40 @@ impl Memo {
                 {
                     m.remove(&oldest);
                 }
-                let s = Arc::new(Slot {
-                    made: Instant::now(),
-                    cell: tokio::sync::OnceCell::new(),
+                let (tx, rx) = tokio::sync::watch::channel(None);
+                m.insert(
+                    key,
+                    Arc::new(Slot {
+                        made: Instant::now(),
+                        done: rx.clone(),
+                    }),
+                );
+                let computing = Arc::clone(&self.computing);
+                tokio::spawn(async move {
+                    let r = match computing.acquire_owned().await {
+                        Ok(permit) => {
+                            let r = compute().await.map(Arc::new);
+                            drop(permit);
+                            r
+                        }
+                        Err(_) => Err(Problem::unavailable("the overview isn't available now")),
+                    };
+                    let _ = tx.send(Some(r));
                 });
-                m.insert(key, Arc::clone(&s));
-                s
+                rx
             }
         };
         #[cfg(test)]
         self.waiting
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let got = slot
-            .cell
-            .get_or_try_init(|| async move { compute().await.map(Arc::new) })
-            .await
-            .map(Arc::clone);
+        let got = match done.wait_for(Option::is_some).await {
+            Ok(r) => r
+                .clone()
+                .unwrap_or_else(|| Err(Problem::unavailable("the overview isn't available now"))),
+            Err(_) => Err(Problem::unavailable(
+                "the overview's computation stopped before it finished",
+            )),
+        };
         #[cfg(test)]
         self.waiting
             .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);

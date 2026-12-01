@@ -4012,7 +4012,8 @@ export interface components {
              * @example resolver
              */
             cause: string;
-            counts: number[];
+            /** @description One per bucket; null before any node has data, as `answers`. */
+            counts: (number | null)[];
         };
         /** @description REQ: API-002 (T9.12) — a pre-save check of a draft upstream or list. */
         CheckResult: {
@@ -4541,10 +4542,11 @@ export interface components {
          */
         Coded: {
             /**
-             * @description Stable, e.g. `all_healthy`, `upstream_down`, `servfail_rate`.
+             * @description Stable, e.g. `all_healthy`, `upstream_down`, `servfail_rate`. Left out only in a
+             *     summary's events (an event's sentence is coded by its `kind`).
              * @example upstream_down
              */
-            code: string;
+            code?: string;
             /**
              * @description The numbers and names the sentence needs. Names (nodes, upstreams, lists) are data: show
              *     them as written, never as markup.
@@ -7270,8 +7272,10 @@ export interface components {
             /** Format: int64 */
             configLag: number;
             /**
-             * @description `heard` (by this node), `partial` (not by this node, by another), or `silent` (by none
-             *     that answered).
+             * @description `heard` (see `observer`), `partial` (linked to this node and not heard here, heard by
+             *     another), or `silent` (by none that answered). A member this node has no link to by
+             *     design (known from the registry only) isn't judged by this node: another's observation
+             *     counts.
              * @example heard
              */
             contact: string;
@@ -7294,6 +7298,12 @@ export interface components {
             link?: string | null;
             /** @description Its pod, else its site, else its ID: as every other page names it. */
             name: string;
+            /**
+             * @description Whose observation `contact` and `state` come from: this node (it hears it, or its part
+             *     of the read arrived over this node's link), or the node that heard it most recently;
+             *     absent when no node that answered hears it.
+             */
+            observer?: string | null;
             probeFailing?: boolean | null;
             /** @description Answers per second, one per bucket (`full` only; null where it has no data). */
             qps?: (number | null)[];
@@ -7329,9 +7339,10 @@ export interface components {
             /**
              * @description `answering` (heard from, ready, its own probes pass), `not_answering` (heard from, and
              *     it says it can't: not ready, or its listener probes fail), `unreachable` (no node that
-             *     could be asked hears it: nothing says whether it answers DNS), `no_contact` (this node
-             *     doesn't hear it, another does), `maintenance`, `reachable` (a witness that is heard), or
-             *     `left` (a resolver pod that went away). Reachability alone never makes `not_answering`.
+             *     could be asked hears it: nothing says whether it answers DNS), `no_contact` (linked to
+             *     this node and not heard here, heard by another), `maintenance`, `reachable` (a witness
+             *     that is heard), or `left` (a resolver pod that went away). Reachability alone never
+             *     makes `not_answering`.
              * @example answering
              */
             state: string;
@@ -7488,7 +7499,8 @@ export interface components {
             maintenance: number;
             /**
              * Format: int32
-             * @description Not heard from by this node, but by another: a link problem, not a node problem.
+             * @description Linked to this node but not heard from here, heard by another node: a link problem,
+             *     not a node problem.
              */
             noContact: number;
             /**
@@ -7585,7 +7597,10 @@ export interface components {
         };
         /** @description REQ: OBS-040, OBS-033 — one change in the range. */
         OverviewEvent: {
-            /** @description Where the web UI shows more: always a `#/…` path (anything else is left out). */
+            /**
+             * @description Where the web UI shows more: always a `#/…` path (anything else is left out; none in a
+             *     summary, whose events carry their English sentence only).
+             */
             href?: string | null;
             /**
              * @description The change marker's kind (`config.applied`, `upstream.breaker`, ...).
@@ -7599,8 +7614,8 @@ export interface components {
             level: string;
             /** @description The node it happened on. */
             node?: string | null;
-            /** @description When, RFC 3339 and Unix milliseconds. */
-            t: string;
+            /** @description When, RFC 3339 (left out in a summary) and Unix milliseconds. */
+            t?: string;
             /** Format: int64 */
             tUnixMs: number;
             text: components["schemas"]["Coded"];
@@ -8996,8 +9011,12 @@ export interface components {
         };
         /** @description REQ: OBS-040 — one upstream, by its configured name, every node together. */
         UpstreamRow: {
-            /** @description Answers it was asked for, per bucket (`full` only). */
-            answers?: number[];
+            /**
+             * @description Answers it was asked for, per bucket (`full` only); null in a bucket no node has data
+             *     for. Left out when a node that counted it didn't send its answers per bucket (each node
+             *     sends them for its 8 busiest upstreams): `answersTotal` still holds every answer.
+             */
+            answers?: (number | null)[];
             /**
              * Format: int64
              * @description Answers it was asked for over the range.
@@ -9006,14 +9025,25 @@ export interface components {
             /** @description The nodes where it isn't `closed`. */
             benchedOn?: string[];
             /**
-             * @description Its worst circuit breaker over the nodes: `closed`, `half_open` (probing), or `open`
-             *     (benched).
+             * @description Its worst circuit breaker over the nodes: `closed`, `half_open` (probing), `open`
+             *     (benched), or `unknown` (no node is configured with it any more).
              * @example closed
              */
             breaker: string;
+            /**
+             * @description Some node is configured with it. False: it answered within the range and was removed
+             *     since (it isn't counted in `signals.upstreams`).
+             */
+            configured: boolean;
+            /**
+             * @description The quietest upstreams past a cap, summed: not one upstream. An upstream really named
+             *     `other` is a row of its own.
+             */
+            folded?: boolean;
             groups: string[];
             /**
-             * @description Its configured name (never its address or URL); `other` for the rows past the cap.
+             * @description Its configured name (never its address or URL); `other` for the row past the cap (see
+             *     `folded`).
              * @example quad9
              */
             name: string;

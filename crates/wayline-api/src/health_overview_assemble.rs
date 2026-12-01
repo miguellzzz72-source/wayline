@@ -163,6 +163,7 @@ pub fn assemble(i: Inputs) -> HealthOverview {
 
     // The series, every node together.
     let mut answers: Vec<Option<u64>> = vec![None; n];
+    let mut queries = vec![0u64; n];
     let mut servfail = vec![0u64; n];
     let mut stale = vec![0u64; n];
     let mut sf_up = vec![0u64; n];
@@ -175,6 +176,7 @@ pub fn assemble(i: Inputs) -> HealthOverview {
                 *sum = Some(sum.unwrap_or(0) + a);
             }
             let at = |v: &Vec<u64>| v.get(b).copied().unwrap_or(0);
+            queries[b] += at(&s.queries);
             servfail[b] += at(&s.servfail);
             stale[b] += at(&s.stale);
             sf_up[b] += at(&s.servfail_upstream);
@@ -191,19 +193,20 @@ pub fn assemble(i: Inputs) -> HealthOverview {
         answers: answers.clone(),
         servfail: (0..n).map(|b| present(b, servfail[b])).collect(),
         stale: (0..n).map(|b| present(b, stale[b])).collect(),
+        // Null where no node has data, as the other series (never a 0 that wasn't counted).
         servfail_causes: vec![
             CauseSeries {
                 cause: "upstream".into(),
-                counts: sf_up.clone(),
+                counts: (0..n).map(|b| present(b, sf_up[b])).collect(),
             },
             CauseSeries {
                 cause: "resolver".into(),
-                counts: sf_res.clone(),
+                counts: (0..n).map(|b| present(b, sf_res[b])).collect(),
             },
             CauseSeries {
                 cause: "other".into(),
                 counts: (0..n)
-                    .map(|b| servfail[b].saturating_sub(sf_up[b] + sf_res[b]))
+                    .map(|b| present(b, servfail[b].saturating_sub(sf_up[b] + sf_res[b])))
                     .collect(),
             },
         ],
@@ -246,6 +249,13 @@ pub fn assemble(i: Inputs) -> HealthOverview {
     } else {
         HEALTHY
     };
+    // REQ: OBS-015, OBS-040 (ADR-225) — never healthier than the banner: OBS-015 judges SERVFAIL
+    // per node, so a node's own `servfail_rate` raises the tile even when the cluster's sum is
+    // under the thresholds (a small node failing beside a busy one).
+    let per_node = worst(reasons, &["servfail_rate"]);
+    if rank(per_node) > rank(res_level) {
+        res_level = per_node;
+    }
     let avail_burn = burning("availability");
     if avail_burn && rank(res_level) < 1 {
         res_level = DEGRADED;
@@ -312,7 +322,7 @@ pub fn assemble(i: Inputs) -> HealthOverview {
 
     let markers = checked_markers(&parts);
     let events = events(&markers, if full { MAX_EVENTS } else { SUMMARY_EVENTS });
-    let status = status(&i, &times, &answers, &servfail, &markers);
+    let status = status(&i, &times, &queries, &servfail, &stale, &markers);
     let checks = if full {
         checks(&i, &parts, reasons)
     } else {
@@ -347,9 +357,24 @@ pub fn assemble(i: Inputs) -> HealthOverview {
         truncated: false,
     };
     if !full {
+        brief(&mut o);
         fit_summary(&mut o);
     }
     o
+}
+
+/// REQ: OBS-045 (ADR-225) — a summary says each thing once, so a small cluster's fits whole:
+/// no `detail` (it repeats `reasons`), and each event as its English sentence for an agent: its
+/// `kind`, `level`, `node` and `tUnixMs` stay; its RFC 3339 time, its sentence's code (its
+/// `kind`), the parameters (the sentence's own words and numbers), and its web UI link go.
+fn brief(o: &mut HealthOverview) {
+    o.status.detail.clear();
+    for e in &mut o.events {
+        e.t.clear();
+        e.text.code.clear();
+        e.text.params.clear();
+        e.href = None;
+    }
 }
 
 /// What the freshest observer of a node heard from it.
@@ -360,6 +385,8 @@ struct Heard {
     probe_failing: Option<bool>,
     answers: Option<u64>,
     sync_error: Option<String>,
+    /// The node that heard from it most recently, among those that hear it now.
+    observer: Option<String>,
 }
 
 fn heard_of(id: &str, parts: &[&LabelledPart]) -> Heard {
@@ -370,11 +397,17 @@ fn heard_of(id: &str, parts: &[&LabelledPart]) -> Heard {
         probe_failing: None,
         answers: None,
         sync_error: None,
+        observer: None,
     };
     let mut best: Option<u64> = None;
+    let mut best_up: Option<u64> = None;
     for p in parts.iter().filter(|p| p.id != id) {
         for r in p.part.peers.iter().filter(|r| r.node_id == id) {
             h.up_anywhere |= r.up;
+            if r.up && best_up.is_none_or(|b| r.seen_ago_seconds < b) {
+                best_up = Some(r.seen_ago_seconds);
+                h.observer = Some(p.label.clone());
+            }
             if best.is_none_or(|b| r.seen_ago_seconds < b) {
                 best = Some(r.seen_ago_seconds);
                 h.ready = Some(r.ready);
@@ -461,6 +494,7 @@ fn node_rows(i: &Inputs, parts: &[&LabelledPart], full: bool) -> (Vec<NodeRow>, 
             }
             .into(),
             contact: "heard".into(),
+            observer: Some(i.this_label.clone()),
             seen_ago_seconds: Some(0),
             answers_last_minute: me.answers_last_minute,
             probe_failing: Some(me.probe_failing),
@@ -488,12 +522,21 @@ fn node_rows(i: &Inputs, parts: &[&LabelledPart], full: bool) -> (Vec<NodeRow>, 
             let label = label_of(n);
             let p = part_of(&n.node_id);
             let heard = heard_of(&n.node_id, parts);
-            let contact = if n.this_node || n.up {
-                "heard"
+            // REQ: OBS-042 (ADR-225) — whose observation it is. A member this node
+            // has no link to by design (`link: none`: known from the registry only, as other
+            // replicas are on a replica in a star) isn't observed here, so not hearing it here
+            // says nothing; another node's observation counts instead. A part that arrived came
+            // over this node's link: it answered.
+            let linked = n.this_node || n.link != "none";
+            let (contact, observer) = if n.this_node || (linked && n.up) || p.is_some() {
+                ("heard", Some(i.this_label.clone()))
             } else if heard.up_anywhere {
-                "partial"
+                (
+                    if linked { "partial" } else { "heard" },
+                    heard.observer.clone(),
+                )
             } else {
-                "silent"
+                ("silent", None)
             };
             // Its own report when its part arrived (the freshest), else its peers'.
             let (ready, probe_failing, answers, sync_error) = match p {
@@ -559,6 +602,7 @@ fn node_rows(i: &Inputs, parts: &[&LabelledPart], full: bool) -> (Vec<NodeRow>, 
                 this_node: n.this_node,
                 state: state.into(),
                 contact: contact.into(),
+                observer,
                 seen_ago_seconds: seen_ago,
                 answers_last_minute: answers,
                 probe_failing,
@@ -610,7 +654,14 @@ struct UpAcc {
     /// 0 closed, 1 half-open, 2 open.
     breaker: u8,
     benched_on: BTreeSet<String>,
-    answers: Vec<u64>,
+    /// Configured on some node.
+    configured: bool,
+    /// The quietest upstreams past a cap, summed.
+    folded: bool,
+    /// Per bucket: null where no node that sent its answers per bucket has data.
+    answers: Vec<Option<u64>>,
+    /// A node counted it without sending its answers per bucket: they aren't known.
+    partial: bool,
     total: u64,
     servfail: u64,
     hist: Vec<u64>,
@@ -620,11 +671,15 @@ impl UpAcc {
     fn absorb(&mut self, o: Self) {
         self.breaker = self.breaker.max(o.breaker);
         self.benched_on.extend(o.benched_on);
+        self.configured |= o.configured;
+        self.partial |= o.partial;
         if self.answers.len() < o.answers.len() {
-            self.answers.resize(o.answers.len(), 0);
+            self.answers.resize(o.answers.len(), None);
         }
         for (x, v) in self.answers.iter_mut().zip(&o.answers) {
-            *x += v;
+            if let Some(v) = v {
+                *x = Some(x.unwrap_or(0) + v);
+            }
         }
         self.total += o.total;
         self.servfail += o.servfail;
@@ -633,8 +688,10 @@ impl UpAcc {
 }
 
 /// REQ: OBS-040, OBS-011 — every upstream by its name, every node together, busiest first: at
-/// most [`MAX_UPSTREAMS`] rows, the quietest past the cap summed into one named `other`; and the
-/// signal, over every upstream before the cap.
+/// most [`MAX_UPSTREAMS`] rows, the quietest past the cap summed into one row named `other` and
+/// marked `folded` (an upstream really named `other` stays its own row); and the signal, over
+/// the configured upstreams the nodes name.
+#[allow(clippy::too_many_lines)] // per node, then per row
 fn upstream_rows(
     parts: &[&LabelledPart],
     n: usize,
@@ -645,72 +702,112 @@ fn upstream_rows(
         "half_open" => 1,
         _ => 0,
     };
-    let mut by: BTreeMap<String, UpAcc> = BTreeMap::new();
+    let mut by: BTreeMap<(bool, String), UpAcc> = BTreeMap::new();
     for p in parts {
+        let data = &p.part.series.answers;
         for u in &p.part.upstreams {
             let r = breaker_rank(&u.breaker);
+            // REQ: OBS-040 (ADR-225; C12) — per bucket only where the node sent them, and null
+            // in a bucket the node has no data for: never a 0 that wasn't counted.
+            let sent = !u.answers.is_empty();
+            let answers = if sent {
+                (0..n)
+                    .map(|b| {
+                        data.get(b)
+                            .copied()
+                            .flatten()
+                            .map(|_| u.answers.get(b).copied().unwrap_or(0))
+                    })
+                    .collect()
+            } else {
+                vec![None; n]
+            };
             let mut one = UpAcc {
                 name: u.name.clone(),
                 transport: u.transport.clone(),
                 groups: u.groups.iter().cloned().collect(),
                 breaker: r,
                 benched_on: BTreeSet::new(),
-                answers: u.answers.clone(),
+                configured: u.configured,
+                folded: u.folded,
+                answers,
+                partial: !sent && u.total > 0,
                 total: u.total,
                 servfail: u.servfail,
                 hist: u.hist.clone(),
             };
-            one.answers.resize(n, 0);
             if r > 0 {
                 one.benched_on.insert(p.label.clone());
             }
-            match by.get_mut(&u.name) {
+            match by.get_mut(&(u.folded, u.name.clone())) {
                 Some(a) => {
                     a.groups.extend(std::mem::take(&mut one.groups));
+                    if a.transport.is_empty() || (!a.configured && one.configured) {
+                        a.transport = std::mem::take(&mut one.transport);
+                    }
                     a.absorb(one);
                 }
                 None => {
-                    by.insert(u.name.clone(), one);
+                    by.insert((u.folded, u.name.clone()), one);
                 }
             }
         }
     }
+    // REQ: OBS-040 (ADR-225) — the signal counts the upstreams some node is configured with (not
+    // one removed that still has answers in the range, nor a node's sum past its cap).
+    let named = || by.values().filter(|a| a.configured && !a.folded);
+    let count = |k: usize| u32::try_from(k).unwrap_or(u32::MAX);
     let signal = UpstreamsSignal {
         level: HEALTHY.into(),
-        total: u32::try_from(by.len()).unwrap_or(u32::MAX),
-        healthy: u32::try_from(by.values().filter(|a| a.breaker == 0).count()).unwrap_or(u32::MAX),
-        benched: u32::try_from(by.values().filter(|a| a.breaker > 0).count()).unwrap_or(u32::MAX),
+        total: count(named().count()),
+        healthy: count(named().filter(|a| a.breaker == 0).count()),
+        benched: count(named().filter(|a| a.breaker > 0).count()),
     };
     let all: u64 = by.values().map(|a| a.total).sum();
-    let mut accs: Vec<UpAcc> = by.into_values().collect();
+    let (mut accs, folds): (Vec<UpAcc>, Vec<UpAcc>) = by.into_values().partition(|a| !a.folded);
     accs.sort_by(|a, b| b.total.cmp(&a.total).then_with(|| a.name.cmp(&b.name)));
-    if accs.len() > MAX_UPSTREAMS {
-        let rest = accs.split_off(MAX_UPSTREAMS - 1);
-        let mut other = UpAcc {
+    let mut fold = folds.into_iter().reduce(|mut a, b| {
+        a.absorb(b);
+        a
+    });
+    if accs.len() + usize::from(fold.is_some()) > MAX_UPSTREAMS {
+        let rest = accs.split_off((MAX_UPSTREAMS - 1).min(accs.len()));
+        let f = fold.get_or_insert_with(|| UpAcc {
             name: "other".into(),
             transport: "other".into(),
-            answers: vec![0; n],
+            folded: true,
+            answers: vec![None; n],
             ..UpAcc::default()
-        };
+        });
         for a in rest {
-            other.absorb(a);
+            f.absorb(a);
         }
-        accs.push(other);
     }
+    accs.extend(fold);
     let rows = accs
         .into_iter()
         .map(|a| UpstreamRow {
+            breaker: if !a.configured && !a.folded {
+                "unknown"
+            } else {
+                match a.breaker {
+                    2 => "open",
+                    1 => "half_open",
+                    _ => "closed",
+                }
+            }
+            .into(),
             name: a.name,
             transport: a.transport,
             groups: a.groups.into_iter().collect(),
-            breaker: match a.breaker {
-                2 => "open",
-                1 => "half_open",
-                _ => "closed",
-            }
-            .into(),
+            configured: a.configured,
+            folded: a.folded,
             benched_on: a.benched_on.into_iter().collect(),
-            answers: if full { a.answers } else { Vec::new() },
+            answers: if full && !a.partial {
+                a.answers
+            } else {
+                Vec::new()
+            },
             answers_total: a.total,
             share_pct: pct(a.total, all),
             success_pct: pct(a.total.saturating_sub(a.servfail), a.total),
@@ -800,8 +897,9 @@ fn events(markers: &[Annotation], cap: usize) -> Vec<OverviewEvent> {
 fn status(
     i: &Inputs,
     times: &[u64],
-    answers: &[Option<u64>],
+    queries: &[u64],
     servfail: &[u64],
+    stale: &[u64],
     markers: &[Annotation],
 ) -> OverviewStatus {
     let h = &i.health;
@@ -829,22 +927,24 @@ fn status(
         level: h.level.clone(),
         headline,
         detail: h.reasons.iter().skip(1).take(2).map(coded).collect(),
-        earlier: earlier(i, times, answers, servfail, markers),
+        earlier: earlier(i, times, queries, servfail, stale, markers),
         reasons: h.reasons.clone(),
         maintenance: h.maintenance.clone(),
     }
 }
 
 /// REQ: OBS-040, OBS-015 (ADR-225) — the newest problem in the range that has cleared: a stretch
-/// where the SERVFAIL share of answers passed OBS-015's thresholds over its 5-minute window (an
-/// hour per bucket over 7 days), from the stored minutes; or an upstream benched and answering
-/// again, from its change markers. `None` while the same problem is still on.
+/// where the share of queries answered SERVFAIL or served stale (the Resolution tile's measure)
+/// passed OBS-015's thresholds over its 5-minute window (an hour per bucket over 7 days), every
+/// node together, from the stored minutes; or an upstream benched and answering again, from its
+/// change markers. `None` while the same problem is still on.
 #[allow(clippy::too_many_lines, clippy::many_single_char_names)] // two scans, short-lived counters
 fn earlier(
     i: &Inputs,
     times: &[u64],
-    answers: &[Option<u64>],
+    queries: &[u64],
     servfail: &[u64],
+    stale: &[u64],
     markers: &[Annotation],
 ) -> Option<OverviewIncident> {
     let mut best: Option<OverviewIncident> = None;
@@ -869,12 +969,12 @@ fn earlier(
                 return None;
             }
             let window = b + 1 - w..=b;
-            let a: u64 = answers[window.clone()].iter().map(|x| x.unwrap_or(0)).sum();
-            let s: u64 = servfail[window].iter().sum();
-            let p = pct(s, a)?;
-            if a < t.min_queries {
+            let sum = |v: &[u64]| -> u64 { v.get(window.clone()).map_or(0, |x| x.iter().sum()) };
+            let q = sum(queries);
+            if q < t.min_queries {
                 return None;
             }
+            let p = pct(sum(servfail) + sum(stale), q)?;
             if p >= t.servfail_severe_pct {
                 Some((SEVERE, p))
             } else if p >= t.servfail_degraded_pct {
@@ -914,7 +1014,7 @@ fn earlier(
                 to_unix_seconds: to,
                 text: Coded::new(
                     "earlier_servfail_rate",
-                    format!("SERVFAIL reached {peak:.1}% of answers"),
+                    format!("SERVFAIL and stale answers reached {peak:.1}% of queries"),
                 )
                 .with("pct", peak)
                 .with("from", from)
@@ -1098,17 +1198,38 @@ fn checks(i: &Inputs, parts: &[&LabelledPart], reasons: &[HealthReason]) -> Vec<
             href: "#/alerts".into(),
         });
     }
-    // Configuration: pins, stuck rollouts, the Git source.
+    // Configuration: pins, stuck rollouts, nodes behind, the Git source. The words come from
+    // the reasons that set the level, the most telling first.
     if i.view.enabled {
         let git = i.view.source.as_ref();
-        let value = match git {
-            Some(s) if s.refused => {
-                Coded::new("config_git_refused", "the newest Git commit was refused")
+        let behind = reasons.iter().filter(|r| r.code == "sync_lag").count();
+        let has = |code: &str| reasons.iter().any(|r| r.code == code);
+        let value = if has("cluster_pinned") {
+            Coded::new(
+                "config_pinned",
+                "the cluster is pinned: configuration changes wait until it's unpinned",
+            )
+        } else if has("rollout_stuck") {
+            Coded::new(
+                "config_rollout_stuck",
+                "no canary is online: changes reach every node without a staged rollout",
+            )
+        } else if behind > 0 {
+            Coded::new(
+                "config_behind",
+                format!("{behind} node(s) behind the primary's configuration"),
+            )
+            .with("nodes", behind as u64)
+        } else {
+            match git {
+                Some(s) if s.refused => {
+                    Coded::new("config_git_refused", "the newest Git commit was refused")
+                }
+                Some(s) if s.error.is_some() => {
+                    Coded::new("config_git_failing", "the Git source can't be read")
+                }
+                _ => Coded::new("config_ok", "every node takes the primary's configuration"),
             }
-            Some(s) if s.error.is_some() => {
-                Coded::new("config_git_failing", "the Git source can't be read")
-            }
-            _ => Coded::new("config_ok", "every node takes the primary's configuration"),
         };
         out.push(OverviewCheck {
             key: "config".into(),

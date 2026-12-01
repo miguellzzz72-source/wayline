@@ -76,8 +76,8 @@ fn obs_040_coded_sentences_carry_numbers_and_names() {
 // ---- The overview from parts (ADR-225).
 
 use super::parts::{
-    LAT_BUCKETS, OverviewPart, PART_MARKERS, PART_PEERS, PART_REASONS, PART_TEXT, PART_UPSTREAMS,
-    PartRecent, PartUpstream, PeerReport, SLO_MINUTES, SelfReport,
+    LAT_BUCKETS, OverviewPart, PART_BYTES, PART_MARKERS, PART_PEERS, PART_REASONS, PART_TEXT,
+    PART_UPSTREAMS, PartQuery, PartRecent, PartUpstream, PeerReport, SLO_MINUTES, SelfReport,
 };
 use crate::model::{Annotation, ClusterNode, ClusterView, Health, TimeBucket};
 
@@ -273,12 +273,42 @@ fn obs_040_signal_levels_follow_obs_015() {
     );
 }
 
+// REQ: OBS-040, OBS-015 (ADR-225) — the tile is never healthier than
+// the banner: OBS-015 judges SERVFAIL per node, so a small node at 30 % beside a busy one at 0 %
+// makes the banner severe (its `servfail_rate`), and the tile too, though the cluster's sum is 3 %.
+#[test]
+fn obs_040_the_tile_is_never_healthier_than_the_banner() {
+    let mut pi = part("pi");
+    pi.recent = recent(1000, 300, 0);
+    let mut hl = part("hl");
+    hl.recent = recent(9000, 0, 0);
+    let banner = health(vec![reason("severe", "servfail_rate", Some("pi"))]);
+    let o = assemble(inputs(
+        vec![("pi", pi.clone()), ("hl", hl.clone())],
+        view(false, vec![]),
+        banner,
+    ));
+    assert_eq!(o.signals.resolution.servfail_pct, Some(3.0), "the sum");
+    assert_eq!(
+        (o.status.level.as_str(), o.signals.resolution.level.as_str()),
+        ("severe", "severe")
+    );
+    let degraded = health(vec![reason("degraded", "servfail_rate", Some("pi"))]);
+    let o = assemble(inputs(
+        vec![("pi", pi), ("hl", hl)],
+        view(false, vec![]),
+        degraded,
+    ));
+    assert_eq!(o.signals.resolution.level, "degraded");
+}
+
 // REQ: OBS-040, OBS-042 (ADR-225) — a node's state says what was
 // measured: its own checks carried by heartbeats, from more than one observer. Not heard here but
 // heard by another node: "no contact" (a link, not the node). Heard by nobody: "unreachable",
 // never "not answering" (reachability alone never draws that). Its own probes failing: "not
 // answering". A witness is "reachable"; a node in maintenance is "maintenance".
 #[test]
+#[allow(clippy::too_many_lines)] // one cluster, every state
 fn obs_040_nodes_say_what_was_measured() {
     let mut me = node("a1", "primary", true);
     me.this_node = true;
@@ -292,6 +322,11 @@ fn obs_040_nodes_say_what_was_measured() {
         until: "2026-10-04T02:00:00Z".into(),
         ..NodeMaintenance::default()
     });
+    // Known here from the registry only (no link by design): not judged by this node.
+    let mut far = node("far", "replica", false);
+    far.link = "none".into();
+    // Its heartbeat here is older than 15 s, but its part of the read arrived.
+    let late = node("late", "replica", false);
     let mut a1 = part("a1");
     a1.peers = vec![PeerReport {
         node_id: "pi".into(),
@@ -299,21 +334,22 @@ fn obs_040_nodes_say_what_was_measured() {
         seen_ago_seconds: 40,
         ..PeerReport::default()
     }];
-    // `sick` hears pi, whose last report says it answers 120 a minute.
+    // `sick` hears pi, whose last report says it answers 120 a minute, and `far`.
     let mut sick_part = part("sick");
     sick_part.me.probe_failing = true;
-    sick_part.peers = vec![PeerReport {
-        node_id: "pi".into(),
+    let heard = |id: &str, ago: u64| PeerReport {
+        node_id: id.into(),
         up: true,
-        seen_ago_seconds: 3,
+        seen_ago_seconds: ago,
         ready: true,
         probe_failing: false,
         answers_last_minute: 120,
         sync_error: None,
-    }];
+    };
+    sick_part.peers = vec![heard("pi", 3), heard("far", 4)];
     let mut i = inputs(
-        vec![("a1", a1), ("sick", sick_part)],
-        view(true, vec![me, pi, gone, sick, w, m]),
+        vec![("a1", a1), ("sick", sick_part), ("late", part("late"))],
+        view(true, vec![me, pi, gone, sick, w, m, far, late]),
         health(vec![reason("degraded", "node_down", Some("gone"))]),
     );
     i.missing = vec![
@@ -333,11 +369,13 @@ fn obs_040_nodes_say_what_was_measured() {
         (row("a1").state.as_str(), row("a1").contact.as_str()),
         ("answering", "heard")
     );
+    assert_eq!(row("a1").observer.as_deref(), Some("a1"));
     let pi = row("pi");
     assert_eq!(
         (pi.state.as_str(), pi.contact.as_str()),
         ("no_contact", "partial")
     );
+    assert_eq!(pi.observer.as_deref(), Some("sick"), "whose observation");
     assert_eq!(pi.answers_last_minute, Some(120));
     assert_eq!(pi.seen_ago_seconds, Some(3), "the freshest observer");
     assert_eq!(pi.history, "older_version", "not \"missing\"");
@@ -347,7 +385,22 @@ fn obs_040_nodes_say_what_was_measured() {
         (gone.state.as_str(), gone.contact.as_str()),
         ("unreachable", "silent")
     );
+    assert_eq!(gone.observer, None);
     assert_eq!(gone.history, "missing");
+    // Not linked here by design, heard by `sick`: what `sick` hears, not "no contact".
+    let far = row("far");
+    assert_eq!(
+        (far.state.as_str(), far.contact.as_str()),
+        ("answering", "heard")
+    );
+    assert_eq!(far.observer.as_deref(), Some("sick"));
+    // Its part arrived over this node's link: heard, whatever its heartbeat's age.
+    let late = row("late");
+    assert_eq!(
+        (late.state.as_str(), late.contact.as_str()),
+        ("answering", "heard")
+    );
+    assert_eq!(late.observer.as_deref(), Some("a1"));
     assert_eq!(row("sick").state, "not_answering");
     assert_eq!(row("w").state, "reachable");
     assert_eq!(row("w").role, "witness");
@@ -363,7 +416,7 @@ fn obs_040_nodes_say_what_was_measured() {
             s.not_answering,
             s.maintenance
         ),
-        (5, 1, 1, 1, 1, 1),
+        (7, 3, 1, 1, 1, 1),
         "the witness isn't counted"
     );
     assert_eq!(s.level, "degraded", "node_down's own level");
@@ -377,23 +430,31 @@ fn obs_040_nodes_say_what_was_measured() {
 // together: answers summed, the worst breaker and where it isn't closed, shares; never an address
 // or a URL; past 16, the quietest fold into `other`.
 #[test]
+#[allow(clippy::too_many_lines)] // one fixture, several rules
 fn obs_045_upstreams_by_name_never_by_address() {
     let up = |name: &str, total: u64, breaker: &str| PartUpstream {
         name: name.into(),
         transport: "dot".into(),
         groups: vec!["default".into()],
         breaker: breaker.into(),
+        configured: true,
         answers: vec![total; 60],
         total,
         servfail: total / 10,
         hist: vec![total; LAT_BUCKETS],
+        ..PartUpstream::default()
     };
-    let mut a = part("a");
+    // Every bucket has data, but the first ten (a new install).
+    let with_data = |mut p: OverviewPart| {
+        p.series.answers = (0..60).map(|b| (b >= 10).then_some(1)).collect();
+        p
+    };
+    let mut a = with_data(part("a"));
     a.upstreams = vec![up("quad9", 600, "closed"), up("cloudflare", 200, "closed")];
-    let mut b = part("b");
+    let mut b = with_data(part("b"));
     b.upstreams = vec![up("quad9", 400, "open")];
     let mut i = inputs(
-        vec![("a", a), ("b", b)],
+        vec![("a", a.clone()), ("b", b)],
         view(false, vec![]),
         health(vec![]),
     );
@@ -405,7 +466,10 @@ fn obs_045_upstreams_by_name_never_by_address() {
     assert_eq!(q.share_pct, Some(83.33));
     assert_eq!(q.success_pct, Some(90.0));
     assert_eq!(q.answers.len(), 60);
+    assert_eq!(q.answers[10], Some(1000), "both nodes, per bucket");
+    assert_eq!(q.answers[9], None, "no data there: null, not 0");
     assert_eq!(q.transport, "dot");
+    assert!(q.configured && !q.folded);
     assert_eq!(
         (o.signals.upstreams.total, o.signals.upstreams.benched),
         (2, 1)
@@ -413,6 +477,62 @@ fn obs_045_upstreams_by_name_never_by_address() {
     assert_eq!(o.signals.upstreams.level, "degraded");
     let text = serde_json::to_string(&o).unwrap();
     assert!(!text.contains("://"), "no URL: {text}");
+    // REQ: OBS-040 — a node that counted quad9 without sending its answers per
+    // bucket: they aren't known, so none are drawn; the total still holds them.
+    let mut c = with_data(part("c"));
+    c.upstreams = vec![PartUpstream {
+        answers: Vec::new(),
+        ..up("quad9", 50, "closed")
+    }];
+    let o = assemble(inputs(
+        vec![("a", a.clone()), ("c", c)],
+        view(false, vec![]),
+        health(vec![]),
+    ));
+    let q = o.upstreams.iter().find(|u| u.name == "quad9").unwrap();
+    assert_eq!(q.answers_total, 650);
+    assert!(q.answers.is_empty(), "{:?}", q.answers);
+    // REQ: OBS-040 — an upstream really named `other` stays its own row beside a
+    // node's sum past its cap; one no node is configured with any more still shows its answers,
+    // with its state unknown, and isn't counted among the upstreams.
+    let mut d = with_data(part("d"));
+    d.upstreams = vec![
+        up("other", 300, "closed"),
+        PartUpstream {
+            folded: true,
+            ..up("other", 70, "closed")
+        },
+        PartUpstream {
+            configured: false,
+            breaker: String::new(),
+            transport: "other".into(),
+            ..up("retired", 20, "closed")
+        },
+    ];
+    let o = assemble(inputs(vec![("d", d)], view(false, vec![]), health(vec![])));
+    let named: Vec<(&str, bool, u64)> = o
+        .upstreams
+        .iter()
+        .map(|u| (u.name.as_str(), u.folded, u.answers_total))
+        .collect();
+    assert_eq!(
+        named,
+        [
+            ("other", false, 300),
+            ("retired", false, 20),
+            ("other", true, 70)
+        ],
+        "the folded row last"
+    );
+    let retired = o.upstreams.iter().find(|u| u.name == "retired").unwrap();
+    assert_eq!(
+        (retired.breaker.as_str(), retired.configured),
+        ("unknown", false)
+    );
+    assert_eq!(
+        o.signals.upstreams.total, 1,
+        "only `other`, the configured one"
+    );
     // Past the cap.
     let mut many = part("a");
     many.upstreams = (0..20)
@@ -425,7 +545,7 @@ fn obs_045_upstreams_by_name_never_by_address() {
     ));
     assert_eq!(o.upstreams.len(), MAX_UPSTREAMS);
     let other = o.upstreams.last().unwrap();
-    assert_eq!(other.name, "other");
+    assert_eq!((other.name.as_str(), other.folded), ("other", true));
     assert_eq!(other.answers_total, (15..20).map(|k| 100 - k).sum::<u64>());
     assert_eq!(o.signals.upstreams.total, 20, "the signal counts them all");
 }
@@ -476,6 +596,11 @@ fn obs_040_series_are_summed_and_start_with_the_data() {
     assert_eq!(s.answers[51], Some(201));
     assert_eq!((s.servfail_upstream[50], s.servfail_resolver[50]), (3, 2));
     assert_eq!(s.stale[50], 4);
+    assert_eq!(
+        (s.queries[50], s.queries[51]),
+        (100, 201),
+        "queries per bucket"
+    );
     assert_eq!(ups.len(), 1);
     assert_eq!(ups[0].name, "quad9");
     assert_eq!(ups[0].total, 95 + 195 + 1);
@@ -503,7 +628,20 @@ fn obs_040_series_are_summed_and_start_with_the_data() {
     };
     assert_eq!(
         (cause("upstream"), cause("resolver"), cause("other")),
-        (6, 4, 0)
+        (Some(6), Some(4), Some(0))
+    );
+    let before = |c: &str| {
+        series
+            .servfail_causes
+            .iter()
+            .find(|x| x.cause == c)
+            .unwrap()
+            .counts[10]
+    };
+    assert_eq!(
+        before("upstream"),
+        None,
+        "before the first data: null, not 0"
     );
     assert_eq!(series.p95_ms[50], Some(10.0));
     assert_eq!(series.clients[50], None, "not recorded yet");
@@ -534,6 +672,7 @@ fn part_at_the_caps() -> OverviewPart {
     let mut p = part(&named(0));
     p.series = parts::PartSeries {
         answers: vec![Some(hour); n],
+        queries: vec![hour; n],
         servfail: vec![hour; n],
         stale: vec![hour; n],
         servfail_upstream: vec![hour; n],
@@ -546,6 +685,8 @@ fn part_at_the_caps() -> OverviewPart {
             transport: "dnscrypt".into(),
             groups: (0..PART_GROUPS).map(named).collect(),
             breaker: "half_open".into(),
+            configured: true,
+            folded: false,
             answers: vec![hour; n],
             total: hour * 168,
             servfail: hour * 168,
@@ -606,7 +747,7 @@ fn part_at_the_caps() -> OverviewPart {
 }
 
 // REQ: OBS-045, CLU-004 (ADR-225) — what a peer sends is already summed: a 7-day
-// part at every cap (300 buckets, 32 upstreams, 64 peers, 50 markers, 64 reasons, the longest
+// part at every cap (300 buckets, 32 upstreams, 64 peers, 50 markers, 48 reasons, the longest
 // texts) is at most 256 KiB, well under the cluster channel's 1 MiB frame; and a part that came
 // bigger is cut back to the caps before it is used.
 #[test]
@@ -633,6 +774,156 @@ fn obs_045_a_part_at_the_caps_is_small() {
     assert_eq!(cut.reasons[0].summary.chars().count(), PART_TEXT);
     let bytes = serde_json::to_vec(&cut).unwrap().len();
     assert!(bytes <= 256 * 1024, "{bytes} bytes once cut");
+}
+
+/// Every text of `p` (names, sentences, parameters) filled with `c`, as long as its cap allows
+/// in characters.
+fn filled(mut p: OverviewPart, c: char) -> OverviewPart {
+    let fill = |s: &mut String| *s = std::iter::repeat_n(c, s.chars().count().max(1)).collect();
+    fill(&mut p.node_id);
+    fill(&mut p.version);
+    for u in &mut p.upstreams {
+        fill(&mut u.name);
+        u.groups.iter_mut().for_each(fill);
+    }
+    for r in &mut p.reasons {
+        fill(&mut r.level);
+        fill(&mut r.code);
+        fill(&mut r.summary);
+        r.node.iter_mut().for_each(fill);
+        r.link.iter_mut().for_each(fill);
+        let params = std::mem::take(&mut r.params);
+        r.params = params
+            .into_iter()
+            .enumerate()
+            .map(|(k, (_, _))| {
+                let key: String = std::iter::repeat_n(c, 60)
+                    .chain(format!("{k}").chars())
+                    .collect();
+                (key, CodedParam::Text(std::iter::repeat_n(c, 64).collect()))
+            })
+            .collect();
+    }
+    for a in &mut p.markers {
+        a.t = std::iter::repeat_n(c, 64).collect();
+        fill(&mut a.kind);
+        fill(&mut a.summary);
+        for s in [
+            &mut a.source,
+            &mut a.version,
+            &mut a.stage,
+            &mut a.upstream,
+            &mut a.state,
+            &mut a.href,
+        ] {
+            s.iter_mut().for_each(fill);
+        }
+    }
+    for peer in &mut p.peers {
+        fill(&mut peer.node_id);
+        peer.sync_error.iter_mut().for_each(fill);
+    }
+    p.me.sync_error = Some(std::iter::repeat_n(c, PART_TEXT).collect());
+    p
+}
+
+// REQ: OBS-045, CLU-004 (ADR-225) — the 256 KiB bound holds whatever the texts hold:
+// names and sentences are cut by bytes (at a character boundary), and a part whose texts take 4
+// bytes a character, or 6 once escaped (control characters), is trimmed to the budget (the oldest
+// markers, then the least serious reasons, ...), keeping its most serious reason.
+#[test]
+fn obs_045_the_part_bound_holds_for_any_text() {
+    for c in ['\u{1D11E}', '\u{1}', 'é'] {
+        let p = filled(part_at_the_caps(), c).bounded(MAX_BUCKETS);
+        let bytes = serde_json::to_vec(&p).unwrap().len();
+        eprintln!("obs_045: a part of {c:?} at every cap is {bytes} bytes once bounded");
+        assert!(bytes <= PART_BYTES, "{c:?}: {bytes} bytes");
+        assert!(
+            !p.reasons.is_empty(),
+            "{c:?}: the most serious reason stays"
+        );
+        assert!(p.reasons.iter().all(|r| r.summary.len() <= PART_TEXT));
+        assert!(
+            p.upstreams.iter().all(|u| u.name.len() <= parts::PART_NAME),
+            "{c:?}"
+        );
+        assert_eq!(p.series.answers.len(), MAX_BUCKETS, "the counts stay");
+    }
+    // A cut never splits a character.
+    let p = filled(part_at_the_caps(), '\u{1D11E}').bounded(MAX_BUCKETS);
+    assert!(
+        p.peers
+            .iter()
+            .all(|x| x.node_id.chars().all(|c| c == '\u{1D11E}'))
+    );
+}
+
+// REQ: CLU-004 (ADR-225) — a node answers a peer's part only for a plan the overview
+// makes: a minute, 5 minutes, or an hour a bucket, at most 7 days and a bucket, ending at most a
+// bucket (and a minute of clock difference) after now.
+#[test]
+fn clu_004_a_part_is_answered_only_for_a_plan_the_overview_makes() {
+    for range in [Range::Hour, Range::SixHours, Range::Day, Range::Week] {
+        let q = PartQuery {
+            plan: Plan::new(range, NOW),
+            series: true,
+        };
+        assert_eq!(q.check(NOW), Ok(()), "{range:?}");
+        assert_eq!(q.check(NOW - 30), Ok(()), "{range:?}: a clock 30 s behind");
+    }
+    let ok = Plan::new(Range::Hour, NOW);
+    for (bad, what) in [
+        (Plan { step_s: 1, ..ok }, "a second a bucket"),
+        (Plan { step_s: 0, ..ok }, "no bucket"),
+        (
+            Plan {
+                from_s: ok.to_s - 400 * 86_400,
+                step_s: 3600,
+                ..ok
+            },
+            "400 days",
+        ),
+        (
+            Plan {
+                from_s: ok.to_s + 60,
+                ..ok
+            },
+            "ends before it starts",
+        ),
+        (
+            Plan {
+                to_s: NOW + 86_400,
+                from_s: NOW + 86_400 - 3600,
+                ..ok
+            },
+            "tomorrow",
+        ),
+    ] {
+        let q = PartQuery {
+            plan: bad,
+            series: true,
+        };
+        assert!(q.check(NOW).is_err(), "{what}");
+    }
+}
+
+// REQ: OBS-011 (ADR-225) — the transport comes from the scheme only, and a DNSCrypt
+// upstream is `dnscrypt` (its endpoint shows as `dnscrypt://…`).
+#[test]
+fn obs_045_the_transport_comes_from_the_scheme() {
+    for (endpoint, transport) in [
+        ("udp://192.0.2.1:53", "udp"),
+        ("tls://192.0.2.1:853", "dot"),
+        ("https://192.0.2.1:443/dns-query", "doh"),
+        ("h3://192.0.2.1:443/dns-query", "doh3"),
+        ("quic://192.0.2.1:853", "doq"),
+        ("dnscrypt://192.0.2.1:443", "dnscrypt"),
+        ("sdns://AQcAAAAAAAAA", "dnscrypt"),
+        ("recursive://", "recursive"),
+        ("192.0.2.1", "other"),
+    ] {
+        assert_eq!(parts::transport_of(endpoint), transport, "{endpoint}");
+    }
 }
 
 // REQ: OBS-045 (ADR-225) — a summary (what the MCP tool reads) is at most 4 KB,
@@ -667,6 +958,108 @@ fn obs_045_a_summary_fits_4_kb() {
     i.detail = Detail::Summary;
     let o = assemble(i);
     assert!(!o.truncated);
+}
+
+// REQ: OBS-045 (ADR-225) — a summary says each thing once, so a small cluster's fits
+// whole: two nodes with every upstream down and both objectives burning, twelve configuration
+// changes and a note, and no reason or newest event is left out. No `detail` (it repeats
+// `reasons`); each event as its English sentence (no RFC 3339 time, code, parameters, or link).
+#[test]
+fn obs_045_a_small_clusters_summary_isnt_cut() {
+    let change = |seq: u64, node_ms: u64| Annotation {
+        t: "2026-12-01T02:17:13.123Z".into(),
+        t_unix_ms: NOW * 1000 - node_ms,
+        kind: "config.applied".into(),
+        summary: format!("configuration {seq} applied: rules +1, upstreams 0, lists 0"),
+        seq: Some(seq),
+        source: Some("api".into()),
+        rules_delta: Some(1),
+        href: Some("#/settings?tab=history".into()),
+        ..Annotation::default()
+    };
+    let mut parts = Vec::new();
+    for (id, offset) in [("default", 0), ("r", 500)] {
+        let mut p = part(id);
+        p.recent = recent(60, 60, 0);
+        p.markers = (1..=6).map(|s| change(s, offset + s * 1000)).collect();
+        parts.push((id, p));
+    }
+    parts[1].1.markers.push(Annotation {
+        t: "2026-12-01T02:17:00.000Z".into(),
+        t_unix_ms: NOW * 1000 - 100,
+        kind: "note".into(),
+        summary: "e2e moved the AP".into(),
+        ..Annotation::default()
+    });
+    let down = |node: &str| {
+        let mut r = reason("severe", "upstream_group_down", Some(node));
+        r.summary =
+            "no upstream in group default is answering (nowhere): its devices' lookups fail".into();
+        r.params.insert("group".into(), "default".into());
+        r.params.insert("upstreams".into(), "nowhere".into());
+        r.link = Some("#/upstreams".into());
+        r
+    };
+    let slo = |objective: &str| {
+        let mut r = reason("degraded", "slo_burn", None);
+        r.summary = format!(
+            "the {objective} objective spends its error budget 14.4 times too fast (the last hour and 5 minutes)"
+        );
+        r.params.insert("objective".into(), objective.into());
+        r.params.insert("alert".into(), "fast".into());
+        r
+    };
+    let mut i = inputs(
+        parts,
+        view(false, vec![]),
+        health(vec![
+            down("default"),
+            down("r"),
+            slo("availability"),
+            slo("latency"),
+        ]),
+    );
+    i.detail = Detail::Summary;
+    i.missing = vec![MissingNode {
+        node: "w".into(),
+        reason: "older_version".into(),
+    }];
+    let o = assemble(i);
+    let bytes = serde_json::to_vec(&o).unwrap().len();
+    eprintln!("obs_045: a two-node summary is {bytes} bytes");
+    assert!(!o.truncated, "{bytes} bytes");
+    assert_eq!(o.events.len(), SUMMARY_EVENTS);
+    assert_eq!(o.status.reasons.len(), 4);
+    assert!(o.status.detail.is_empty(), "it repeats reasons");
+    assert_eq!(o.status.headline.code, "upstream_group_down");
+    let v = serde_json::to_value(&o).unwrap();
+    for e in v["events"].as_array().unwrap() {
+        assert!(e.get("t").is_none() && e.get("tUnixMs").is_some(), "{e}");
+        assert!(
+            e["text"].get("code").is_none() && e.get("kind").is_some(),
+            "{e}"
+        );
+        assert!(
+            e["text"].get("params").is_none() && e.get("node").is_some(),
+            "{e}"
+        );
+        assert!(
+            e.get("href").is_none() && e["text"]["text"].is_string(),
+            "{e}"
+        );
+    }
+    // A full answer keeps them all.
+    let mut parts = Vec::new();
+    let mut p = part("default");
+    p.markers = vec![change(1, 0)];
+    parts.push(("default", p));
+    let o = assemble(inputs(parts, view(false, vec![]), health(vec![])));
+    let e = &o.events[0];
+    assert!(!e.t.is_empty() && e.text.code == "config.applied");
+    assert_eq!(
+        e.text.params.get("node"),
+        Some(&CodedParam::from("default"))
+    );
 }
 
 // REQ: OBS-040, OBS-033 (ADR-225) — markers from every node are checked like this
@@ -717,10 +1110,27 @@ fn obs_040_an_earlier_problem_comes_from_what_is_stored() {
     let mut p = part("local");
     let n = plan.buckets();
     p.series.answers = vec![Some(100); n];
+    p.series.queries = vec![100; n];
     p.series.servfail = vec![0; n];
+    p.series.stale = vec![0; n];
     for b in 20..25 {
         p.series.servfail[b] = 30; // 30 %: severe
     }
+    // Judged as the tile is: SERVFAIL and stale over queries. 3 % SERVFAIL
+    // and 3 % stale is 6 %: degraded.
+    let mut tile = p.clone();
+    tile.series.servfail = vec![0; n];
+    for b in 40..45 {
+        tile.series.servfail[b] = 3;
+        tile.series.stale[b] = 3;
+    }
+    let o = assemble(inputs(
+        vec![("local", tile)],
+        view(false, vec![]),
+        health(vec![]),
+    ));
+    let e = o.status.earlier.expect("SERVFAIL and stale together");
+    assert_eq!(e.level, "degraded");
     let o = assemble(inputs(
         vec![("local", p.clone())],
         view(false, vec![]),
@@ -795,4 +1205,44 @@ fn obs_045_slo_counts_rebuild_what_the_burn_rates_read() {
         let (a, b) = sum(&buckets);
         assert_eq!(sum(&rebuilt), (2 * a, 2 * b), "{kind:?}");
     }
+}
+
+// REQ: OBS-040 (ADR-225) — the configuration check's words come from
+// the reasons that set its level: nodes behind, a pin, a stuck rollout; "every node takes the
+// primary's configuration" only when none of them is on.
+#[test]
+fn obs_040_the_config_check_says_what_sets_its_level() {
+    let check = |reasons: Vec<HealthReason>| {
+        let mut me = node("a1", "primary", true);
+        me.this_node = true;
+        let o = assemble(inputs(
+            vec![("a1", part("a1"))],
+            view(true, vec![me]),
+            health(reasons),
+        ));
+        let c = o.checks.into_iter().find(|c| c.key == "config").unwrap();
+        (c.level, c.value.code, c.value.params.get("nodes").cloned())
+    };
+    assert_eq!(check(vec![]), ("healthy".into(), "config_ok".into(), None));
+    let behind = |n: &str| reason("degraded", "sync_lag", Some(n));
+    assert_eq!(
+        check(vec![behind("pi"), behind("nas")]),
+        (
+            "degraded".into(),
+            "config_behind".into(),
+            Some(CodedParam::from(2_u64))
+        )
+    );
+    assert_eq!(
+        check(vec![
+            reason("degraded", "cluster_pinned", None),
+            behind("pi")
+        ])
+        .1,
+        "config_pinned"
+    );
+    assert_eq!(
+        check(vec![reason("degraded", "rollout_stuck", None)]).1,
+        "config_rollout_stuck"
+    );
 }

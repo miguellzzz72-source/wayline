@@ -32,14 +32,20 @@ pub const PART_MARKERS: usize = 50;
 /// The most health reasons a part carries (the most serious first), and parameters per reason.
 pub const PART_REASONS: usize = 48;
 pub const PART_PARAMS: usize = 4;
-/// The longest sentence kept from a part (a reason's summary, a sync error, a link).
+/// The longest sentence kept from a part, in bytes (a reason's summary, a sync error, a link).
 pub const PART_TEXT: usize = 200;
-/// The longest name kept from a part (an upstream, a group, a node, a parameter).
+/// The longest name kept from a part, in bytes (an upstream, a group, a node, a parameter).
 pub const PART_NAME: usize = 64;
+/// The most bytes a part takes as JSON, whatever its texts hold: what a node sends, and what
+/// is kept of a peer's.
+pub const PART_BYTES: usize = 256 * 1024;
 /// Minutes of SLO counts a part carries (6 hours: the longest burn window read from minutes).
 pub const SLO_MINUTES: usize = 360;
 /// The window the signals judge: OBS-015's last 5 minutes.
 pub const RECENT_S: u64 = 300;
+/// How far past now (beyond its last bucket) a peer's plan may end: the asking node's clock
+/// may run ahead of this one's by a little (heartbeats measure the offset).
+pub const PLAN_CLOCK_SLACK_S: u64 = 60;
 
 /// What each node is asked for its part.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -47,6 +53,29 @@ pub struct PartQuery {
     pub plan: Plan,
     /// The series over the range (`detail=full`); a summary needs only the last minutes.
     pub series: bool,
+}
+
+impl PartQuery {
+    /// REQ: CLU-004 (ADR-225) — what a node answers for a peer: only a plan the overview makes
+    /// (a minute, 5 minutes, or an hour per bucket; at most 7 days and one bucket; ending at
+    /// most one bucket, and a minute of clock difference, after now). Anything else is refused
+    /// before a row is read.
+    pub fn check(&self, now_s: u64) -> Result<(), String> {
+        let p = &self.plan;
+        if ![60, 300, 3600].contains(&p.step_s) {
+            return Err(format!(
+                "a bucket of {} s isn't one the overview uses",
+                p.step_s
+            ));
+        }
+        if p.to_s < p.from_s || p.to_s - p.from_s > 7 * 86_400 + p.step_s {
+            return Err("the range isn't within 7 days".into());
+        }
+        if p.to_s > now_s.saturating_add(p.step_s + PLAN_CLOCK_SLACK_S) {
+            return Err("the range ends after now".into());
+        }
+        Ok(())
+    }
 }
 
 /// REQ: OBS-040 — one node's part.
@@ -87,6 +116,8 @@ pub struct OverviewPart {
 pub struct PartSeries {
     /// Answers; `None` where the node has no data for the bucket.
     pub answers: Vec<Option<u64>>,
+    /// Queries (OBS-015's denominator: answers and those dropped or held back by a drill).
+    pub queries: Vec<u64>,
     pub servfail: Vec<u64>,
     pub stale: Vec<u64>,
     /// SERVFAIL answers an upstream gave and that were passed on, and this resolver's own.
@@ -103,9 +134,14 @@ pub struct PartUpstream {
     pub name: String,
     pub transport: String,
     pub groups: Vec<String>,
-    /// `closed`, `half_open`, or `open`.
+    /// `closed`, `half_open`, or `open` (empty when it isn't configured).
     pub breaker: String,
-    /// Answers it was asked for, per bucket (empty without `series`).
+    /// It is configured on the node (false: it answered in the range and was removed since).
+    pub configured: bool,
+    /// The quietest upstreams past the cap, summed: not one upstream (its name is `other`).
+    pub folded: bool,
+    /// Answers it was asked for, per bucket (empty when not sent: without `series`, or past
+    /// the [`PART_UPSTREAM_SERIES`] busiest).
     pub answers: Vec<u64>,
     /// Over the range: answers it was asked for, those that were SERVFAIL, and the latency of
     /// the answers it gave.
@@ -186,8 +222,17 @@ pub struct AlertsBrief {
     pub failing: u32,
 }
 
+/// At most `n` bytes of `s`, cut at a character boundary: a name or a sentence is never longer
+/// in bytes than its cap, whatever its script.
 fn cut(s: &str, n: usize) -> String {
-    s.chars().take(n).collect()
+    if s.len() <= n {
+        return s.to_owned();
+    }
+    let mut end = n;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s.get(..end).unwrap_or_default().to_owned()
 }
 
 fn name(s: &str) -> String {
@@ -200,12 +245,14 @@ fn sentence(s: &str) -> String {
 
 impl OverviewPart {
     /// REQ: CLU-004, CLU-002 (ADR-225) — the part with every list cut to its cap, every series to
-    /// `buckets`, every text to its length, and the change markers to the fields the overview
-    /// uses: what this node sends, and what it keeps from a peer (never trusted to be small).
+    /// `buckets`, every text to its length in bytes, and the change markers to the fields the
+    /// overview uses; then at most [`PART_BYTES`] as JSON. What this node sends, and what it keeps
+    /// from a peer (never trusted to be small).
     #[must_use]
     pub fn bounded(mut self, buckets: usize) -> Self {
         let s = &mut self.series;
         s.answers.truncate(buckets);
+        s.queries.truncate(buckets);
         s.servfail.truncate(buckets);
         s.stale.truncate(buckets);
         s.servfail_upstream.truncate(buckets);
@@ -287,7 +334,35 @@ impl OverviewPart {
             p.sync_error = p.sync_error.as_deref().map(sentence);
         }
         self.me.sync_error = self.me.sync_error.as_deref().map(sentence);
+        self.within(PART_BYTES);
         self
+    }
+
+    /// REQ: CLU-004 (ADR-225) — at most `budget` bytes as JSON. The caps hold a part to about
+    /// 240 KiB in plain ASCII, but a character can take 4 bytes and a control character 6 once
+    /// escaped: then the oldest markers go first, then the least serious reasons (the most
+    /// serious stays, so the level doesn't change), then the peers, then the upstreams' answers
+    /// per bucket, then the quietest upstreams, each by halves. What is left (the counts per
+    /// bucket, the SLO minutes) is bounded by the plan.
+    fn within(&mut self, budget: usize) {
+        let size = |p: &Self| serde_json::to_vec(p).map_or(usize::MAX, |v| v.len());
+        while size(self) > budget {
+            if !self.markers.is_empty() {
+                self.markers.truncate(self.markers.len() / 2);
+            } else if self.reasons.len() > 1 {
+                self.reasons.truncate((self.reasons.len() / 2).max(1));
+            } else if !self.peers.is_empty() {
+                self.peers.truncate(self.peers.len() / 2);
+            } else if self.upstreams.iter().any(|u| !u.answers.is_empty()) {
+                for u in &mut self.upstreams {
+                    u.answers.clear();
+                }
+            } else if !self.upstreams.is_empty() {
+                self.upstreams.truncate(self.upstreams.len() / 2);
+            } else {
+                break;
+            }
+        }
     }
 }
 
@@ -346,7 +421,8 @@ pub fn transport_of(endpoint: &str) -> &'static str {
         Some("https") => "doh",
         Some("h3") => "doh3",
         Some("quic") => "doq",
-        Some("sdns") => "dnscrypt",
+        // An upstream's endpoint shows as `dnscrypt://…`; a stamp is `sdns://…`.
+        Some("dnscrypt" | "sdns") => "dnscrypt",
         Some("recursive") => "recursive",
         Some("unix") => "unix",
         Some("exec") => "exec",
@@ -360,6 +436,7 @@ pub fn part_series(buckets: &[TimeBucket], plan: &Plan) -> (PartSeries, Vec<Part
     let n = plan.buckets();
     let mut s = PartSeries {
         answers: vec![None; n],
+        queries: vec![0; n],
         servfail: vec![0; n],
         stale: vec![0; n],
         servfail_upstream: vec![0; n],
@@ -373,6 +450,7 @@ pub fn part_series(buckets: &[TimeBucket], plan: &Plan) -> (PartSeries, Vec<Part
         };
         let got = |m: &BTreeMap<String, u32>, k: &str| u64::from(m.get(k).copied().unwrap_or(0));
         s.answers[i] = Some(s.answers[i].unwrap_or(0) + answered(b));
+        s.queries[i] += u64::from(b.total);
         s.servfail[i] += got(&b.by_rcode, "SERVFAIL");
         s.stale[i] += got(&b.by_status, "stale");
         s.servfail_upstream[i] += got(&b.servfail_by_status, "forwarded");
@@ -411,7 +489,8 @@ pub fn part_series(buckets: &[TimeBucket], plan: &Plan) -> (PartSeries, Vec<Part
 }
 
 /// REQ: CLU-004 (ADR-225) — at most `cap` upstreams, busiest first: the quietest past the cap
-/// summed into one named `other` (benched when any of them is).
+/// summed into one row named `other` and marked `folded` (so an upstream really named `other`
+/// stays itself), benched when any of them is.
 pub fn cap_upstreams(mut ups: Vec<PartUpstream>, cap: usize) -> Vec<PartUpstream> {
     ups.sort_by(|a, b| b.total.cmp(&a.total).then_with(|| a.name.cmp(&b.name)));
     if ups.len() <= cap {
@@ -422,10 +501,12 @@ pub fn cap_upstreams(mut ups: Vec<PartUpstream>, cap: usize) -> Vec<PartUpstream
         name: "other".into(),
         transport: "other".into(),
         breaker: "closed".into(),
+        folded: true,
         ..PartUpstream::default()
     };
     for u in rest {
-        if u.breaker != "closed" {
+        other.configured |= u.configured;
+        if u.configured && u.breaker != "closed" {
             other.breaker = "open".into();
         }
         if other.answers.len() < u.answers.len() {

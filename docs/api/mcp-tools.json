@@ -498,7 +498,7 @@
       "openWorldHint": false,
       "readOnlyHint": true
     },
-    "description": "Read-only. Is everything OK, and if not, what and since when? The Service health overview in brief (at most 4 KB): the health level (healthy, degraded, or severe) and its reasons in one sentence, a problem that started and cleared within the range, five signals (resolution and latency over the last 5 minutes against the service-level objectives, nodes answering DNS by their own checks, upstreams serving, distinct clients), the nodes whose part of the read is missing and why, and the 10 newest changes (configuration applied, restarts, upstreams benched, ...). Every sentence is a code with parameters and the same in English; upstreams are named, never addressed. Complements health (every reason), cluster_status, upstream_health, and compare_nodes.",
+    "description": "Read-only. Is everything OK, and if not, what and since when? The Service health overview in brief (at most 4 KB): the health level (healthy, degraded, or severe) and its reasons in one sentence, a problem that started and cleared within the range, five signals (resolution and latency over the last 5 minutes against the service-level objectives, nodes answering DNS by their own checks, upstreams serving, distinct clients), the nodes whose part of the read is missing and why, and the 10 newest changes (configuration applied, restarts, upstreams benched, ...), each as its kind, node, time, and English sentence. Every reason is a code with parameters and the same in English; upstreams are named, never addressed. Complements health (every reason), cluster_status, upstream_health, and compare_nodes.",
     "inputSchema": {
       "additionalProperties": false,
       "properties": {

@@ -73,10 +73,11 @@ pub(crate) fn part(src: &Sources, b: &dyn Backend, q: &PartQuery) -> (OverviewPa
         ups[i].transport = parts::transport_of(&u.endpoint).into();
         ups[i].groups = u.groups;
         ups[i].breaker = u.breaker;
+        ups[i].configured = true;
     }
-    // Answers by an upstream no longer configured keep their name; its state is unknown.
-    for u in ups.iter_mut().filter(|u| u.breaker.is_empty()) {
-        u.breaker = "closed".into();
+    // Answers by an upstream no longer configured keep their name; its state is unknown (and
+    // it isn't counted among the upstreams).
+    for u in ups.iter_mut().filter(|u| !u.configured) {
         "other".clone_into(&mut u.transport);
     }
     let health = b.health();
@@ -205,6 +206,51 @@ pub(crate) fn part(src: &Sources, b: &dyn Backend, q: &PartQuery) -> (OverviewPa
     (part.bounded(plan.buckets()), health)
 }
 
+/// REQ: CLU-007, OBS-040 (ADR-225) — the minutes other nodes shipped here that no node answering
+/// now holds (a resolver pod a rollout replaced, a shipping node that is down), as one more part
+/// without a node: in the series, the last 5 minutes, and the SLO counts, as the Dashboard and
+/// `GET /system/health` count them. `live` is this node and the peers whose parts arrived (their
+/// own minutes are in their parts). `None` when there are none.
+pub(crate) fn shipped(
+    b: &dyn Backend,
+    q: &PartQuery,
+    now: u64,
+    live: &[String],
+) -> Option<OverviewPart> {
+    let plan = q.plan;
+    let six_hours_ago = now.saturating_sub(wayline_api::slo::MINUTE_SPAN_S);
+    let buckets = if q.series {
+        b.shipped_timeseries(plan.read_step(), plan.from_s, plan.to_s, live)
+    } else {
+        Vec::new()
+    };
+    let minutes = if q.series && plan.read_step() == Step::Minute && plan.from_s <= six_hours_ago {
+        buckets
+            .iter()
+            .filter(|x| x.start_unix_seconds >= six_hours_ago)
+            .cloned()
+            .collect()
+    } else {
+        b.shipped_timeseries(Step::Minute, six_hours_ago, now + 1, live)
+    };
+    if buckets.is_empty() && minutes.is_empty() {
+        return None;
+    }
+    let (series, mut ups) = parts::part_series(&buckets, &plan);
+    // Named as they were; whether they are still configured is the live nodes' to say.
+    for u in &mut ups {
+        "other".clone_into(&mut u.transport);
+    }
+    let part = OverviewPart {
+        series,
+        upstreams: parts::cap_upstreams(ups, PART_UPSTREAMS),
+        recent: parts::part_recent(&minutes, now),
+        slo_minutes: parts::part_slo_minutes(&minutes),
+        ..OverviewPart::default()
+    };
+    Some(part.bounded(plan.buckets()))
+}
+
 /// REQ: OBS-040 (ADR-225) — this node's own overview: a standalone node's, or a cluster member's
 /// alone (`scope=node:local`): its own part and its own health, its row only.
 pub(crate) fn own(src: &Sources, b: &dyn Backend, range: Range, detail: Detail) -> HealthOverview {
@@ -282,5 +328,102 @@ mod tests {
             .unwrap();
         assert_eq!(part.series.answers.len(), 168);
         assert_eq!(part.node_id, "local");
+    }
+
+    // REQ: CLU-007, OBS-040 (ADR-225) — minutes shipped here by a node that didn't
+    // answer count as the Dashboard counts them: in the series, the last 5 minutes, and the SLO
+    // counts; a node that answers holds its own minutes and isn't counted twice.
+    #[test]
+    fn obs_040_minutes_shipped_by_a_node_that_is_gone_still_count() {
+        let mut src = crate::http::tests::sources();
+        let db = Arc::new(wayline_store::rollup::Rollups::in_memory().unwrap());
+        src.rollups = Some(Arc::clone(&db));
+        let api = crate::api_backend::ApiBackend { src: Arc::new(src) };
+        let now = api.now_unix_seconds();
+        let minute = now - now % 60 - 60;
+        let counts = wayline_telemetry::agg::Counts {
+            total: 7,
+            ..Default::default()
+        };
+        db.put_shipped(
+            "gone-pod",
+            &[(minute, wayline_store::rollup::encode(&counts))],
+        )
+        .unwrap();
+        let query = PartQuery {
+            plan: Plan::new(Range::Hour, now),
+            series: true,
+        };
+        let part = super::shipped(&api, &query, now, &["me".to_owned()]).unwrap();
+        let at = query.plan.index(minute).unwrap();
+        assert_eq!(part.series.answers[at], Some(7));
+        assert_eq!(part.series.queries[at], 7);
+        assert_eq!(part.recent.queries, 7, "in the last 5 minutes");
+        assert!(
+            part.slo_minutes
+                .iter()
+                .any(|row| row[0] == minute && row[3] == 7)
+        );
+        // A summary has no series, but the last minutes and the SLO counts.
+        let brief = PartQuery {
+            series: false,
+            ..query
+        };
+        let part = super::shipped(&api, &brief, now, &["me".to_owned()]).unwrap();
+        assert_eq!(part.recent.queries, 7);
+        // The node answers: its part has them.
+        assert!(super::shipped(&api, &query, now, &["gone-pod".to_owned()]).is_none());
+    }
+
+    // REQ: OBS-045, OBS-011 (ADR-225) — an upstream configured by
+    // address, and one by a URL with a path, are named, never addressed: neither address, the
+    // path, nor `://` reaches this node's part or its overview; the transport is the scheme's.
+    #[test]
+    fn obs_045_no_upstream_address_reaches_a_part_or_the_overview() {
+        let src = crate::http::tests::sources();
+        let toml = "[[upstream]]\nname = \"dot-by-address\"\nurl = \"tls://192.0.2.1:853\"\ntls_server_name = \"dns.example\"\n\
+            [[upstream]]\nname = \"doh-with-path\"\nurl = \"https://192.0.2.2/dns-query\"\n\
+            [[upstream_group]]\nname = \"default\"\nmembers = [\"dot-by-address\", \"doh-with-path\"]\n";
+        let cfg = wayline_config::Loader::new()
+            .toml_str("t.toml", toml)
+            .env(Vec::<(String, String)>::new())
+            .load()
+            .unwrap()
+            .config;
+        src.pipeline.reload(
+            Arc::new(wayline_upstream::Router::from_config(&cfg).unwrap()),
+            crate::pipeline::Policy::from_config(&cfg, wayline_policy::LocalData::default()),
+        );
+        let api = crate::api_backend::ApiBackend { src: Arc::new(src) };
+        let endpoints: Vec<String> = api.upstreams().into_iter().map(|u| u.endpoint).collect();
+        assert!(
+            endpoints.iter().any(|e| e.contains("192.0.2.2")),
+            "the fixture has the addresses: {endpoints:?}"
+        );
+        let now = api.now_unix_seconds();
+        let part = api
+            .health_overview_part(&PartQuery {
+                plan: Plan::new(Range::Hour, now),
+                series: true,
+            })
+            .unwrap();
+        let transport = |name: &str| {
+            part.upstreams
+                .iter()
+                .find(|u| u.name == name)
+                .map(|u| u.transport.clone())
+        };
+        assert_eq!(transport("dot-by-address").as_deref(), Some("dot"));
+        assert_eq!(transport("doh-with-path").as_deref(), Some("doh"));
+        let overview = api.health_overview(Range::Hour, Detail::Full).unwrap();
+        assert_eq!(overview.upstreams.len(), 2);
+        for text in [
+            serde_json::to_string(&part).unwrap(),
+            serde_json::to_string(&overview).unwrap(),
+        ] {
+            for leak in ["://", "192.0.2.1", "192.0.2.2", "dns-query", "dns.example"] {
+                assert!(!text.contains(leak), "{leak} in {text}");
+            }
+        }
     }
 }

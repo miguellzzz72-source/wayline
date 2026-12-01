@@ -534,9 +534,12 @@ if mode == "both":
 if mode == "summary":
     # The body as sent (compact JSON), not Python's re-encoding with its added spaces.
     size = os.path.getsize(sys.argv[1])
-    ok = size <= 4096 and "series" not in d and "nodes" not in d and d["detail"] == "summary"
+    # Two nodes fit whole: nothing is left out.
+    ok = (size <= 4096 and "series" not in d and "nodes" not in d and d["detail"] == "summary"
+          and not d.get("truncated") and len(d["events"]) == 10)
+    print(f"the summary is {size} bytes with {len(d['events'])} events", file=sys.stderr)
     if not ok:
-        print(f"the summary is {size} bytes; its fields: {sorted(d)}", file=sys.stderr)
+        print(f"its fields: {sorted(d)}, truncated: {d.get('truncated')}", file=sys.stderr)
     sys.exit(0 if ok else 1)
 if mode == "stopped":
     # Its history is missing, and its row still says what heartbeats said: in maintenance.

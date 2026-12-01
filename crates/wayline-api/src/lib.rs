@@ -441,6 +441,11 @@ pub trait Backend: Send + Sync + 'static {
             "the Service health overview isn't available on this node",
         ))
     }
+    /// REQ: OBS-045 (ADR-225) — the nodes this backend's reads cover, as a key: two scopes that
+    /// name the same nodes in other words have the same key (empty: this node's own data).
+    fn scope_key(&self) -> String {
+        String::new()
+    }
     /// REQ: API-010 (T8.2, T8.3) — devices named by the routers' DHCP and by mDNS.
     fn dhcp_leases(&self) -> Vec<DhcpLease> {
         Vec::new()

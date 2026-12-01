@@ -267,3 +267,78 @@ async fn obs_045_ten_requests_at_once_are_one_cluster_read() {
     );
     assert_eq!(backend.calls.load(Ordering::SeqCst), 2);
 }
+
+// REQ: OBS-045, CLU-004 (ADR-225) — the work is detached from the request that started
+// it: callers that go away while it runs (a tab closed, a connect-and-drop loop) start no second
+// cluster read, and the answer is kept for the next caller; a scope that names the same nodes in
+// other words shares it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn obs_045_callers_that_go_away_start_no_second_read() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let backend = Arc::new(Held {
+        inner: Fake::default(),
+        calls: AtomicUsize::new(0),
+        gate: Mutex::new(rx),
+    });
+    let memo = Arc::new(crate::health_overview::Memo::default());
+    let router =
+        crate::health_overview::routes_with(Arc::clone(&backend) as Shared, Arc::clone(&memo));
+    let ask = |uri: &str| {
+        router
+            .clone()
+            .oneshot(Request::get(uri).body(Body::empty()).unwrap())
+    };
+    for _ in 0..5 {
+        let gave_up = tokio::time::timeout(
+            std::time::Duration::from_millis(50),
+            ask("/api/v1/health/overview?range=1h"),
+        )
+        .await;
+        assert!(gave_up.is_err(), "the answer is still being worked out");
+    }
+    // Bounded wait until the one computation runs.
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while backend.calls.load(Ordering::SeqCst) == 0 {
+        assert!(std::time::Instant::now() < until, "no computation started");
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    tx.send(()).unwrap();
+    let r = ask("/api/v1/health/overview?range=1h&scope=cluster")
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    assert_eq!(
+        backend.calls.load(Ordering::SeqCst),
+        1,
+        "five callers gone, one cluster read, kept for the next"
+    );
+}
+
+// REQ: OBS-045, OBS-035 (ADR-225) — a wall display's session reads the
+// overview over HTTP, and nothing outside the wall's allow-list.
+#[tokio::test]
+async fn obs_045_a_wall_display_reads_the_overview() {
+    let backend = Arc::new(Overviewing::default());
+    let app = app_over(Arc::clone(&backend) as Shared);
+    let code = bearer_for(&app, "wall-owner", auth::Role::Admin, "read");
+    app.auth
+        .state()
+        .set_token_display(&code[3..19], None)
+        .unwrap();
+    let (s, name) = app
+        .auth
+        .open_display(&code, "127.0.0.1".parse().unwrap(), auth_now())
+        .unwrap();
+    assert_eq!(name, "tests");
+    let as_wall = |uri: &str| {
+        Request::get(uri)
+            .header("cookie", format!("{}={}", auth::routes::COOKIE, s.cookie))
+            .body(Body::empty())
+            .unwrap()
+    };
+    let (status, _, v) = send(&app, as_wall("/api/v1/health/overview?range=6h")).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(v["range"], "6h");
+    let (status, _, v) = send(&app, as_wall("/api/v1/tokens")).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{v}");
+}
