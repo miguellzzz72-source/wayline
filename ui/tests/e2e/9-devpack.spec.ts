@@ -583,17 +583,29 @@ test('api_013 a second sign-out while the first waits for its answer leaves the 
   // server). The first answer gives a provider's address, and the provider's page is slow to come; an answer to a
   // second request would come after it, with no address. The second click asks nothing and changes nothing: the page
   // reaches the provider's address, loads once (there), and that page is paused.
+  // The first answer is held until the test has made the second click (no time window the click has to land in, so
+  // how busy the machine is changes nothing); an answer to a second request would follow the first.
   const s = await fresh(browser, { signedOut: true });
   await storePack(s.page, FR_TEXT);
   await s.page.goto('/');
   await signInHere(s.page);
   await expect(s.page.locator('html')).toHaveAttribute('lang', 'fr', { timeout: 30_000 });
   let asked = 0;
+  let letGo: () => void = () => undefined;
+  const clicked = new Promise<void>((go) => (letGo = go));
+  let firstDone: () => void = () => undefined;
+  const answeredFirst = new Promise<void>((go) => (firstDone = go));
   await s.page.route('**/api/v1/auth/logout', async (r) => {
     const first = ++asked === 1;
     const res = await r.fetch();
-    await new Promise((go) => setTimeout(go, first ? 1000 : 1500));
-    await r.fulfill(first ? { response: res, status: 200, json: { logoutUrl: '/?devpack-test=provider-logout' } } : { response: res });
+    if (first) {
+      await clicked;
+      await r.fulfill({ response: res, status: 200, json: { logoutUrl: '/?devpack-test=provider-logout' } });
+      firstDone();
+    } else {
+      await answeredFirst;
+      await r.fulfill({ response: res });
+    }
   });
   await s.page.route(
     (u) => u.searchParams.get('devpack-test') === 'provider-logout',
@@ -607,6 +619,7 @@ test('api_013 a second sign-out while the first waits for its answer leaves the 
   const out = s.page.getByRole('button', { name: 'Sign out' });
   await out.click();
   await out.click();
+  letGo();
   await expect(s.page).toHaveURL(/\?devpack-test=provider-logout(#|$)/, { timeout: 15_000 });
   await expect(s.page.getByRole('heading', { name: 'Sign in' })).toBeVisible();
   await expect(s.page.locator('html')).toHaveAttribute('lang', 'en');
