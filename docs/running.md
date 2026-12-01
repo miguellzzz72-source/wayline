@@ -1022,7 +1022,8 @@ networks = ["192.168.10.0/24"]
   network are in `default`.
 - **Filtering doesn't change** unless you give the group `lists`: a group without `lists` uses
   every list, like `default`.
-- **A network belongs to one group:** the same CIDR in two groups is a configuration error.
+- **A network belongs to one group:** the same CIDR in two groups is a configuration error,
+  unless both groups apply at different sites (see [Several sites on one cluster](#several-sites-on-one-cluster)).
   Nested networks are fine; the most specific wins.
 - **Where it shows:**
   - the dashboard's **Traffic by group** chart (in the Advanced view), and a group selector for its top lists;
@@ -1034,7 +1035,67 @@ networks = ["192.168.10.0/24"]
   - the metric `wayline_group_queries_total{group,status}`, a series for each group.
 - **At most 63 `[[group]]` entries** (plus the implicit `default`): a configuration with more is refused.
 - **In a cluster**, groups and networks are shared configuration, so every node attributes devices
-  the same way.
+  the same way, except for groups that apply at some sites only (next section).
+
+### Several sites on one cluster
+One cluster can serve several sites (homes, offices) that reuse a private range such as
+`192.168.1.0/24`. Their devices have the same addresses, so one network can't say which group a
+device is in. Give each site its own group for the range, with `nodes`:
+```toml
+[[group]]
+name = "home1"
+nodes = ["site:home1"]
+networks = ["192.168.1.0/24"]
+
+[[group]]
+name = "home2"
+nodes = ["site:home2"]
+networks = ["192.168.1.0/24"]
+
+[[group]]
+name = "home1-rest"               # no networks: the default of the site
+nodes = ["site:home1"]
+```
+- **A selector is `site:<name>`.** A node's site is the one it announced when it created or joined
+  the cluster (its `[cluster] site` then): the one the Cluster page shows, and the one rollouts'
+  `site:<name>` canaries and `scope=site:<name>` reads match. A node that is standalone, or hasn't
+  joined yet, uses its own `[cluster] site`. Changing `[cluster] site` afterwards doesn't change
+  the site: the node says so in its log, and in its health (`site_differs`).
+- **`nodes` and `networks` both have to match.** A group with `nodes` and no `networks` is the
+  default of those sites: a device that no `[[client]]` entry with groups and no network group
+  places gets it there, in place of `default`. A Kubernetes workload without a group of its own
+  gets it too.
+- **Decided when each node builds its groups**, so it costs nothing per query. No group is ever left
+  out: the numbers the query log and the per-group statistics are kept under are the same on every
+  node.
+- **What is allowed:** the same network in two groups only when both have `nodes` and no site is in
+  both; at most one default group per site; `default` itself can't have `nodes`. A mistake in a
+  site's name shows on the Cluster page (the **group_sites** check): a `site:` no node announces
+  gives its group to nobody, and a node whose site no group names has the groups without `nodes`.
+- **The group follows the node that answers.** Devices must reach their site's node with their own
+  address: one LoadBalancer for each site, with `externalTrafficPolicy: Local`, announced from that
+  site's node (with `Cluster` Kubernetes can send a query to a pod on another node, with another
+  source address). A device that is moved to another site's LoadBalancer gets that site's group.
+- **Address identity stays cluster-wide.** A `[[client]]` entry keyed by an address or network is
+  the same device at every site (the configuration check warns about one inside a reused network),
+  and per-device rows (top lists, a device's page) merge the sites' queries of one address. Name
+  such devices by a client ID instead where you can.
+- **MAC addresses that routers report identify devices only at the site of the router that listed
+  them.** Inside a network that a group with `nodes` lists, a router's MAC list identifies no
+  device; the configuration check warns about a site's default group while `[clients]
+  router_macs` is on, because it lists no network.
+- **Reads say which site they are for.** The Clients page lists each site's group for an address
+  whose group depends on the site (a token restricted to a group sees such a device only when every
+  site gives it that group). `explain` takes a `site` (`GET /api/v1/explain?site=`, and the MCP tool
+  `explain_decision`): without one it answers for this node's site, says so, and lists every site's
+  group. The change simulator decides each logged query with the group of the site of the node that
+  logged it. A row of a top list names every group its address gets at a site.
+- **Set it only once every node runs a version that has it.** An older node refuses a configuration
+  that sets `nodes` and keeps serving its last version. A write that sets `nodes` (the UI, the API
+  and the MCP plan) warns, naming the members on an earlier version.
+- **In Helm**, `resolvers.siteFromNode: true` gives each resolver pod its Kubernetes node's name as
+  its site (see [Scaling in Kubernetes](running/kubernetes.md#scaling-in-kubernetes) for what a
+  site decides for a pod): the controller keeps `cluster.site`.
 
 ### Upstream servers per group
 Each group can send its questions to its own `[[upstream_group]]` instead of `default`: a
