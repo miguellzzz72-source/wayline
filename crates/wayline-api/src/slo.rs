@@ -163,6 +163,9 @@ fn objective(
     minutes: &[TimeBucket],
     hours: &[TimeBucket],
 ) -> SloObjective {
+    // The web UI writes these two sentences itself, in the page's language (`objectiveMeans` in
+    // ui/src/lib/objectives.ts), and shows `good_means` only for an objective it does not know: change the
+    // words in both places, so an English page and the API keep saying one thing.
     let (name, target, good_means) = match kind {
         Kind::Availability => (
             "availability",

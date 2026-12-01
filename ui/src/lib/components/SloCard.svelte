@@ -7,7 +7,7 @@
   import HelpButton from './HelpButton.svelte';
   import Tip from './Tip.svelte';
   import { own, tr } from '../i18n';
-  import { objectiveTitle } from '../objectives';
+  import { objectiveMeans, objectiveTitle } from '../objectives';
   import T from '../i18n/T.svelte';
   const { t } = tr('sloCard');
 
@@ -74,7 +74,7 @@
               <span class="badge ok">{t('on track')}</span>
             {/if}
           </div>
-          <div class="muted small">{t('{means} · target {target}%', { means: o.goodMeans, target: o.targetPercent })}</div>
+          <div class="muted small">{t('{means} · target {target}%', { means: objectiveMeans(o), target: o.targetPercent })}</div>
           <div class="figure">
             <span class="big">{percent(o.sliPercent, 3)}</span>
             <span class="muted small">{t('of {n} answers', { n: short(o.total) })}</span>
