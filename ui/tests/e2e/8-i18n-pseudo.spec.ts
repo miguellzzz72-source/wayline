@@ -546,6 +546,41 @@ test('api_012 the service-level sentence is written by the ui for the two known 
   await clean(page, sent);
 });
 
+// Several small groups in one stage: the wall's diagram folds them into one node, which the UI names itself.
+const SMALL = ['a', 'b', 'c', 'd', 'e'].map((n) => `kid-${n}`);
+const FLOW_FOLDED = {
+  from: T0, to: T0, total: 1000, missingNodes: [],
+  nodes: [fnode('group', 'default', 955), ...SMALL.map((n) => fnode('group', n, 9)), fnode('status', 'forwarded', 1000), fnode('upstream', 'quad9', 1000), fnode('rcode', 'NOERROR', 1000)],
+  links: [flink('group:default', 'status:forwarded', 955), ...SMALL.map((n) => flink(`group:${n}`, 'status:forwarded', 9)), flink('status:forwarded', 'upstream:quad9', 1000), flink('upstream:quad9', 'rcode:NOERROR', 1000)],
+};
+
+test('api_012 the wall says an objective by its title and a folded flow node in the language of the page', async ({ page }) => {
+  const sent = await watch(page);
+  await page.route(/\/api\/v1\/stats\/slo(\?.*)?$/, (r) => r.fulfill({ json: SLO }));
+  await page.route('**/api/v1/stats/slo/attribution?**', (r) => r.fulfill({ json: ATTRIBUTION }));
+  await page.route('**/api/v1/stats/flow?**', (r) => r.fulfill({ json: FLOW_FOLDED }));
+  await signIn(page);
+  // The ring's label, which a screen reader says, names the objective by its title as the caption under it does; one the UI does
+  // not know, by the name the server gave it.
+  await open(page, '/wall?layout=single&panels=slo', '[data-testid="wall-panel-slo"]');
+  await expect(page.getByTestId('wall-ring')).toHaveCount(3);
+  const labels = await page.locator('[data-testid="wall-ring"] svg').evaluateAll((els) => els.map((e) => e.getAttribute('aria-label') ?? ''));
+  expect(labels.map((l) => l.split(': ')[0])).toEqual([pseudo('Answers that work'), pseudo('Answers that are quick'), 'custom-slo']);
+  expect(labels.join('\n')).not.toMatch(/availability|latency/);
+  expect(await leftovers(page), "the wall's service-level panel").toEqual([]);
+  // The node the diagram folds small ones into is the UI's own word, "other", and says it in the page's language.
+  await open(page, '/wall?layout=single&panels=flow', '[data-testid="wall-panel-flow"]');
+  const texts = () => page.locator('[data-testid="wall-flow"] svg text').evaluateAll((els) => els.map((e) => e.textContent ?? ''));
+  await expect.poll(texts).toContain('default');
+  expect(await texts()).toContain(pseudo('other'));
+  expect(await texts()).not.toContain('other');
+  expect(await leftovers(page), "the wall's flow panel with a folded node").toEqual([]);
+  // English keeps the word.
+  await page.goto('/?lang=en#/wall?layout=single&panels=flow');
+  await expect.poll(texts).toContain('other');
+  await clean(page, sent);
+});
+
 const pnode = (o: Record<string, unknown>) => ({ ...node({}), ...o });
 const CLUSTER3 = {
   ...CLUSTER,
