@@ -39,7 +39,16 @@ export function topic(id: string): Topic {
   );
 }
 
-/** Where a topic's full documentation lives. */
+const DOCS = 'https://github.com/miguellzzz72-source/wayline/blob/main/docs/';
+
+/**
+ * Where a topic's full documentation lives. REQ: DOC-006 (ADR-226): `docs` is an anchor of the
+ * start page (docs/running.md), or `page#anchor` for a topic page (docs/running/<page>.md, for
+ * example `monitoring#alerts`). The site's glossary builds the same link, and `python3
+ * site/build.py --check` proves that each topic's anchor is a heading.
+ */
 export function docsUrl(t: Topic): string | undefined {
-  return t.docs ? `https://github.com/miguellzzz72-source/wayline/blob/main/docs/running.md#${t.docs}` : undefined;
+  if (!t.docs) return undefined;
+  const at = t.docs.indexOf('#');
+  return at < 0 ? `${DOCS}running.md#${t.docs}` : `${DOCS}running/${t.docs.slice(0, at)}.md#${t.docs.slice(at + 1)}`;
 }

@@ -212,7 +212,7 @@ where name under roku.com | by client | stats count, distinct(name)
 from -1h  | where latency &gt; 200 | by upstream | stats count, p50(latency), p99(latency)
 from -1d  | where status = blocked and (client = 192.168.1.20 or name under roku.com) | top 10 name
 from -180d | where status = blocked | bucket 1d | stats count</code></pre>
-  <p class="muted">Agents can check the cost first (<code>estimateOnly</code>). Over-broad questions are refused with a hint on how to narrow them, and long scans stop and say so instead of slowing DNS down. Full syntax: <a href="https://github.com/miguellzzz72-source/wayline/blob/main/docs/running.md#analytics-in-one-query-vqlog">Analytics in one query</a>.</p>
+  <p class="muted">Agents can check the cost first (<code>estimateOnly</code>). Over-broad questions are refused with a hint on how to narrow them, and long scans stop and say so instead of slowing DNS down. Full syntax: <a href="https://github.com/miguellzzz72-source/wayline/blob/main/docs/running/web-ui-api-and-agents.md#analytics-in-one-query-vqlog">Analytics in one query</a>.</p>
 </section>
 
 <section>
@@ -233,7 +233,7 @@ from -180d | where status = blocked | bucket 1d | stats count</code></pre>
   <div class="cta">
     <a class="btn primary" href="start.html">Get started</a>
     <a class="btn" href="guide-users.html#agents">Guide: tokens for AI agents</a>
-    <a class="btn" href="https://github.com/miguellzzz72-source/wayline/blob/main/docs/running.md#ai-agents-and-automation">Agent documentation</a>
+    <a class="btn" href="https://github.com/miguellzzz72-source/wayline/blob/main/docs/running/web-ui-api-and-agents.md#ai-agents-and-automation">Agent documentation</a>
     <a class="btn" href="https://github.com/miguellzzz72-source/wayline/blob/main/docs/api/openapi.json">OpenAPI document</a>
   </div>
 </section>
