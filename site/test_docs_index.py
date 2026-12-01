@@ -12,6 +12,7 @@ import importlib.util
 import io
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -484,6 +485,31 @@ class DocsIndex(unittest.TestCase):
         self.write("docs/help/topics.json", '{"topics": [{"id": "a", "docs": "monitoring#alerts"}, {"id": "b", "docs": "stop"}]}\n')
         self.assertEqual(build.docs_link_errors(self.root, warnings), [])
         self.assertEqual(warnings, [])
+
+
+class DocsIndexPython(unittest.TestCase):
+    """docs/index.py reads topics.toml with tomllib, which Python 3.11 added: an older Python gets one line, not a traceback."""
+    SCRIPT = os.path.join(HERE, "..", "docs", "index.py")
+
+    @unittest.skipIf(index is None, "docs/index.py needs Python 3.11 (tomllib)")
+    def test_doc_006_c_the_message_names_the_python_it_needs(self):
+        self.assertIsNone(index.python_problem((3, 11, 0)))
+        self.assertIsNone(index.python_problem((3, 12, 3, "final", 0)))
+        self.assertIsNone(index.python_problem())               # this interpreter runs the tests
+        message = index.python_problem((3, 10, 12, "final", 0))
+        self.assertIn("Python 3.11 or newer", message)
+        self.assertIn("this is Python 3.10", message)
+        self.assertNotIn("\n", message)
+
+    def test_doc_006_c_an_old_python_gets_one_line_and_exit_code_2(self):
+        code = "import runpy, sys; sys.version_info = (3, 10, 12, 'final', 0); runpy.run_path(sys.argv[1], run_name='__main__')"
+        got = subprocess.run([sys.executable, "-c", code, self.SCRIPT, "--check"], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                             universal_newlines=True)
+        self.assertEqual(got.returncode, 2, got.stderr)
+        self.assertEqual(got.stdout, "")
+        self.assertEqual(got.stderr.count("\n"), 1, got.stderr)
+        self.assertIn("needs Python 3.11 or newer", got.stderr)
+        self.assertNotIn("Traceback", got.stderr)
 
 
 if __name__ == "__main__":
