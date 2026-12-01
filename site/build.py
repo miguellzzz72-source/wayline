@@ -13,7 +13,7 @@ No dependencies beyond the Python standard library (3.6+). It:
 
 Usage: python3 site/build.py [--check] [--selftest]
   --check     builds into a temp dir and only validates
-  --selftest  runs the tests of the docs link and size check (site/test_docs_links.py)
+  --selftest  runs the tests of the docs checks (site/test_docs_links.py, site/test_docs_index.py)
 """
 import datetime
 import difflib
@@ -1351,10 +1351,11 @@ def docs_link_errors(root=ROOT, warnings=None):
 
 
 def selftest():
-    """Runs site/test_docs_links.py (the tests of the docs link and size check)."""
+    """Runs the tests of the docs checks: site/test_docs_links.py (links, anchors, size) and
+    site/test_docs_index.py (docs/index.py: the start page's contents list and stubs)."""
     import unittest
     sys.path.insert(0, SITE)
-    suite = unittest.defaultTestLoader.loadTestsFromName("test_docs_links")
+    suite = unittest.defaultTestLoader.loadTestsFromNames(["test_docs_links", "test_docs_index"])
     result = unittest.TextTestRunner(verbosity=2).run(suite)
     sys.exit(0 if result.wasSuccessful() else 1)
 
