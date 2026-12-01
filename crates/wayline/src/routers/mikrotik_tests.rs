@@ -591,3 +591,132 @@ async fn t8_2_mikrotik_an_odd_value_affects_only_its_row() {
         );
     }
 }
+
+/// REQ: T8.2, FLT-006 (ADR-224) — control characters are dropped from a name (C0 and C1, the
+/// line break of a comment's first line included); a name of nothing else is no name, and the
+/// host name stands in for a comment that was.
+#[tokio::test]
+async fn t8_2_mikrotik_names_drop_control_characters() {
+    let lease = |n: u8, comment: Option<&str>, host: Option<&str>| {
+        let mut l = bound(usize::from(n));
+        if let Some(c) = comment {
+            l["comment"] = c.into();
+        }
+        if let Some(h) = host {
+            l["host-name"] = h.into();
+        }
+        l
+    };
+    let rows = [
+        lease(0, Some("Desk\u{7}\u{1b}[1m lamp"), None),
+        lease(1, Some("\u{85}Tab\tbed\r\nsecond line"), None),
+        lease(2, Some("\u{1}\u{2}"), Some("host-2")),
+        lease(3, None, Some("\u{1}\u{1f}")),
+    ];
+    let fake = poll_fake(PASS, 200, answer(&rows)).await;
+    let names: Vec<Option<String>> = fake.result.unwrap().now.into_iter().map(|d| d.2).collect();
+    assert_eq!(
+        names,
+        [
+            Some("Desk[1m lamp".to_owned()),
+            Some("Tabbed".to_owned()),
+            Some("host-2".to_owned()),
+            None
+        ]
+    );
+}
+
+/// `n` bound and `n` offline static leases for router `r` (0..), at addresses of 15 characters
+/// (200.2rr.1xx.1yy), each with the MAC `mac(k)` and the name `name(k)` (`k` unique across routers).
+fn rows_at_every_cap(
+    r: usize,
+    mac: &dyn Fn(usize) -> String,
+    name: &dyn Fn(usize) -> String,
+) -> Vec<serde_json::Value> {
+    (0..2_048)
+        .map(|j| {
+            let k = r * 2_048 + j;
+            let ip = format!("200.{}.{}.{}", 200 + r, 100 + j / 150, 100 + j % 150);
+            if j < 1_024 {
+                serde_json::json!({"active-address": ip, "active-mac-address": mac(k),
+                    "status": "bound", "comment": name(k)})
+            } else {
+                serde_json::json!({"address": ip, "mac-address": mac(k), "status": "waiting",
+                    "dynamic": "false", "comment": name(k), "last-seen": "1m"})
+            }
+        })
+        .collect()
+}
+
+/// A 17-byte "MAC" of control characters (each 6 bytes in JSON, the most), unique for `k`.
+fn control_mac(k: usize) -> String {
+    (0..17)
+        .map(|i| {
+            let digit = if i < 4 { (k / 18_usize.pow(i)) % 18 } else { 0 };
+            char::from(u8::try_from(0x0e + digit).unwrap())
+        })
+        .collect()
+}
+
+/// A real-looking MAC, unique for `k`.
+fn plain_mac(k: usize) -> String {
+    format!(
+        "02:00:00:{:02x}:{:02x}:{:02x}",
+        k / 65_536,
+        (k / 256) % 256,
+        k % 256
+    )
+}
+
+/// The size of this node's answer to `devices.names` with these routers' leases, as
+/// `devices::own` writes it.
+fn names_answer(parts: &HashMap<String, Polled>) -> usize {
+    let names = crate::devices::Names {
+        routers: view_of(parts, &[]),
+        mdns: crate::devices::Leases::new(),
+        vetted: true,
+    };
+    serde_json::to_vec(&names).unwrap().len()
+}
+
+/// REQ: T8.2, FLT-006, CLU-002 (ADR-224) — a MikroTik router at every cap (1,024 bound and 1,024
+/// offline leases, 253-byte names) takes at most 512 KiB of this node's answer to
+/// `devices.names`, whatever the names and MACs hold (names of `"`, MACs of control characters:
+/// the most JSON escaping), so two such routers fit the cluster channel's answer limit (1 MiB less
+/// 1 KiB). Past the router's budget, names are left out and the rows stay. With real-looking names
+/// and MACs every lease keeps its name. Prints the sizes.
+#[tokio::test]
+async fn t8_2_mikrotik_names_fit_the_cluster_frame() {
+    const HALF: usize = 512 << 10;
+    const MAX_RPC: usize = (1 << 20) - 1024;
+    let quotes = |_: usize| "\"".repeat(253);
+    let worst = |r: usize| answer(&rows_at_every_cap(r, &control_mac, &quotes));
+    let a = poll_fake(PASS, 200, worst(0)).await.result.unwrap();
+    let b = poll_fake(PASS, 200, worst(1)).await.result.unwrap();
+    assert_eq!((a.now.len(), a.offline.len()), (1_024, 1_024));
+    let kept = a
+        .now
+        .iter()
+        .chain(&a.offline)
+        .filter(|d| d.2.is_some())
+        .count();
+    let mut one = parts(vec![("a", a)]);
+    let one_size = names_answer(&one);
+    let two_size = {
+        one.insert("b".to_owned(), b);
+        names_answer(&one)
+    };
+    eprintln!(
+        "devices.names: one router at every cap {one_size} bytes ({kept} of 2048 names kept), two {two_size} bytes"
+    );
+    assert!(one_size <= HALF, "{one_size}");
+    assert!(two_size <= MAX_RPC, "{two_size}");
+    assert!(kept > 0 && kept < 2_048, "{kept}");
+    // Real-looking leases: every name kept.
+    let real = |k: usize| format!("Living room smart speaker {k:04}, shelf");
+    let fake = poll_fake(PASS, 200, answer(&rows_at_every_cap(2, &plain_mac, &real))).await;
+    let p = fake.result.unwrap();
+    assert!(p.now.iter().chain(&p.offline).all(|d| d.2.is_some()));
+    let size = names_answer(&parts(vec![("c", p)]));
+    eprintln!("devices.names: 2048 real-looking leases {size} bytes");
+}
