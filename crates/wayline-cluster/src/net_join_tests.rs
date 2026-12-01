@@ -595,3 +595,105 @@ async fn clu_009_a_join_after_a_ca_switch_is_signed_by_the_ca_now_in_use() {
         Ok(())
     );
 }
+
+/// REQ: CLU-001 (ADR-228) — a join over the cluster port names the node that answered: the joining
+/// side's `issuer` is the node ID in the certificate the cluster port presented (the one the token's
+/// CA fingerprint pinned), not the new node's own, and the identity stored from the answer keeps it.
+#[tokio::test(flavor = "multi_thread")]
+async fn clu_001_a_join_over_the_cluster_port_names_the_node_that_answered() {
+    let dir = tempfile::tempdir().unwrap();
+    let (primary, url, _stop) = primary_on_loopback(dir.path()).await;
+    let token = primary
+        .identity
+        .create_token_for(
+            600,
+            Some(vec![url.clone()]),
+            crate::node::TokenGrants {
+                eligible: true,
+                witness: false,
+            },
+        )
+        .unwrap();
+    let key = pki::new_node_key().unwrap();
+    let req = JoinRequest {
+        witness: false,
+        ephemeral: false,
+        secret: token.secret.clone(),
+        csr_pem: key.csr_pem.clone(),
+        advertise: vec![],
+        site: "pi".into(),
+        eligible: true,
+        version: "0.1.0".into(),
+    };
+    let resp = join(&token, &req).await.unwrap();
+    let answering = primary.identity.meta.node_id.clone();
+    assert_eq!(resp.issuer, answering);
+    assert_ne!(resp.node_id, answering, "the new node's own ID is another");
+    let rdir = tempfile::tempdir().unwrap();
+    let joiner =
+        Identity::save_joined(rdir.path(), &key.key_pem, &resp, "pi", true, vec![]).unwrap();
+    assert_eq!(joiner.meta.joined_via.as_deref(), Some(answering.as_str()));
+}
+
+/// REQ: CLU-001, CLU-005 (ADR-228) — a node's ID in its certificate is the one the cluster's CA
+/// chose, whatever the node asked for: a join request whose advertised URL spells another node's
+/// name (`<id>.node.wayline.invalid`) gets a certificate that still names the new node first, so
+/// the node ID read from it (`peer_node_id`, which takes the first such name) is its own. The same
+/// for the first node of a cluster, whose advertised URL is its own choice.
+#[test]
+fn clu_001_a_join_request_cannot_choose_the_node_id_in_its_certificate() {
+    let spelled = "0123456789abcdef.node.wayline.invalid";
+    let dns_names = |cert_pem: &str| -> Vec<String> {
+        let der = pki::der_of(cert_pem).unwrap();
+        let (_, c) = x509_parser::parse_x509_certificate(&der).unwrap();
+        let san = c.subject_alternative_name().unwrap().unwrap();
+        san.value
+            .general_names
+            .iter()
+            .filter_map(|n| match n {
+                x509_parser::extensions::GeneralName::DNSName(d) => Some((*d).to_owned()),
+                _ => None,
+            })
+            .collect()
+    };
+    let node_id_of = |cert_pem: &str| {
+        let der = pki::der_of(cert_pem).unwrap();
+        peer_node_id(&CertificateDer::from(der))
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let id = Identity::init(
+        dir.path(),
+        "home",
+        vec!["https://127.0.0.1:1".into()],
+        "k8s",
+    )
+    .unwrap();
+    let mut req = join_request(SECRET);
+    req.advertise = vec![format!("https://{spelled}:8443")];
+    let resp = id.accept_join(&req, Some(SECRET)).unwrap();
+    assert!(
+        dns_names(&resp.cert_pem).contains(&spelled.to_owned()),
+        "the request's host is in the certificate (the test is about the order): {:?}",
+        dns_names(&resp.cert_pem)
+    );
+    assert_ne!(resp.node_id, "0123456789abcdef");
+    assert_eq!(
+        node_id_of(&resp.cert_pem).as_deref(),
+        Some(resp.node_id.as_str())
+    );
+
+    let other = tempfile::tempdir().unwrap();
+    let first = Identity::init(
+        other.path(),
+        "home",
+        vec![format!("https://{spelled}:8443")],
+        "k8s",
+    )
+    .unwrap();
+    assert!(dns_names(&first.cert_pem).contains(&spelled.to_owned()));
+    assert_eq!(
+        node_id_of(&first.cert_pem).as_deref(),
+        Some(first.meta.node_id.as_str())
+    );
+}
