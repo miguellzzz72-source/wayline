@@ -1493,10 +1493,15 @@ async fn obs_045_a_computation_past_its_limit_answers_503() {
     // Stuck in the work.
     let turns = Arc::new(tokio::sync::Semaphore::new(1));
     let (tx, rx) = tokio::sync::watch::channel(None);
-    compute_into(Arc::clone(&turns), limit, tx, |_turn| async {
-        std::future::pending::<Result<Answer, Problem>>().await
-    })
-    .await;
+    // Without its limit it would never end: that is a failure, not a hang.
+    tokio::time::timeout(
+        Duration::from_secs(20),
+        compute_into(Arc::clone(&turns), limit, tx, |_turn| async {
+            std::future::pending::<Result<Answer, Problem>>().await
+        }),
+    )
+    .await
+    .expect("it ends within its limit");
     let outcome = rx.borrow();
     let Some(Err(p)) = &*outcome else {
         panic!("the callers must get an error: {:?}", outcome.is_some());
@@ -1506,7 +1511,12 @@ async fn obs_045_a_computation_past_its_limit_answers_503() {
     // Stuck in the queue: another computation holds the only turn.
     let held = Arc::clone(&turns).acquire_owned().await.unwrap();
     let (tx, rx) = tokio::sync::watch::channel(None);
-    compute_into(Arc::clone(&turns), limit, tx, |_turn| async { an_answer() }).await;
+    tokio::time::timeout(
+        Duration::from_secs(20),
+        compute_into(Arc::clone(&turns), limit, tx, |_turn| async { an_answer() }),
+    )
+    .await
+    .expect("it ends within its limit");
     assert!(matches!(&*rx.borrow(), Some(Err(_))), "no turn, no answer");
     drop(held);
 }
