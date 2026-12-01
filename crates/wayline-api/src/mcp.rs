@@ -232,7 +232,7 @@ pub fn tools() -> Vec<Tool> {
             input_schema: || {
                 json!({"type": "object", "properties": {
                 "name": {"type": "string", "description": "The domain name."},
-                "client": {"type": "string", "description": "Client IP (default: as if from the API caller)."},
+                "client": {"type": "string", "description": "Client IP (default: as if from the API caller). A device recognized by client ID (DoT/DoH), given by its name, is refused with the reason (client_id_device_unsupported)."},
                 "qtype": {"type": "string", "description": "Query type (default A)."}
             }, "required": ["name"], "additionalProperties": false})
             },
@@ -679,7 +679,7 @@ pub fn tools() -> Vec<Tool> {
             input_schema: || {
                 json!({"type": "object", "properties": {
                 "since": {"type": "string", "description": "First seen since (relative like -24h, or RFC 3339). Default -24h."},
-                "client": {"type": "string", "description": "Only this device's address."},
+                "client": {"type": "string", "description": "Only this device: its address, or the name of a device recognized by client ID (DoT/DoH). A client ID itself is refused (client_id_given)."},
                 "limit": {"type": "integer", "minimum": 1, "maximum": 2000, "description": "At most this many (default 200)."}
             }, "additionalProperties": false})
             },

@@ -9203,7 +9203,10 @@ export interface operations {
             query?: {
                 /** @description Only domains first seen after this (RFC 3339 or relative, default `-24h`). */
                 since?: string;
-                /** @description Only this device (its address). */
+                /**
+                 * @description Only this device: its address, or the name of a device recognized by client ID. A client
+                 *     ID itself is refused (`client_id_given`).
+                 */
                 client?: string;
                 /** @description At most this many (default 200, at most 2000). */
                 limit?: number;
@@ -9225,6 +9228,15 @@ export interface operations {
             };
             /** @description Invalid request: problem+json says which parameter and how to fix it. */
             400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description `client_id_given`: a client ID was given as `client` (a device recognized by client ID is given by its name). */
+            422: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -11748,6 +11760,15 @@ export interface operations {
                     "application/json": components["schemas"]["Problem"];
                 };
             };
+            /** @description `client_id_device_unsupported`: `client` names a device recognized by client ID (an explanation is asked as if from an address); `client_id_given`: a client ID was given. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
         };
     };
     forwards: {
@@ -12749,7 +12770,7 @@ export interface operations {
                     "application/json": components["schemas"]["Problem"];
                 };
             };
-            /** @description Unusable targets, length, or reason (`drill_targets`). */
+            /** @description Unusable targets, length, or reason (`drill_targets`; a device recognized by client ID can't be a target yet), or a client ID given as a target (`client_id_given`). */
             422: {
                 headers: {
                     [name: string]: unknown;
@@ -13130,7 +13151,11 @@ export interface operations {
                  *     `name`. Default: false.
                  */
                 nameNot?: boolean;
-                /** @description Client IP address. */
+                /**
+                 * @description Client IP address. A device recognized by client ID, given by its name, is refused with
+                 *     the reason (`client_id_device_unsupported`: the query log keeps the addresses its queries
+                 *     came from); a client ID itself too (`client_id_given`).
+                 */
                 client?: string;
                 /** @description Keep the rows from every client except `client`. Needs `client`. Default: false. */
                 clientNot?: boolean;

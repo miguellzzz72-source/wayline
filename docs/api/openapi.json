@@ -676,7 +676,7 @@
           {
             "name": "client",
             "in": "query",
-            "description": "Only this device (its address).",
+            "description": "Only this device: its address, or the name of a device recognized by client ID. A client\nID itself is refused (`client_id_given`).",
             "required": false,
             "schema": {
               "type": "string"
@@ -706,6 +706,16 @@
           },
           "400": {
             "description": "Invalid request: problem+json says which parameter and how to fix it.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "`client_id_given`: a client ID was given as `client` (a device recognized by client ID is given by its name).",
             "content": {
               "application/json": {
                 "schema": {
@@ -4049,6 +4059,16 @@
                 }
               }
             }
+          },
+          "422": {
+            "description": "`client_id_device_unsupported`: `client` names a device recognized by client ID (an explanation is asked as if from an address); `client_id_given`: a client ID was given.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
           }
         }
       }
@@ -5386,7 +5406,7 @@
             }
           },
           "422": {
-            "description": "Unusable targets, length, or reason (`drill_targets`).",
+            "description": "Unusable targets, length, or reason (`drill_targets`; a device recognized by client ID can't be a target yet), or a client ID given as a target (`client_id_given`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -5893,7 +5913,7 @@
           {
             "name": "client",
             "in": "query",
-            "description": "Client IP address.",
+            "description": "Client IP address. A device recognized by client ID, given by its name, is refused with\nthe reason (`client_id_device_unsupported`: the query log keeps the addresses its queries\ncame from); a client ID itself too (`client_id_given`).",
             "required": false,
             "schema": {
               "type": "string"

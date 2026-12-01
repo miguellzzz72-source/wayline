@@ -190,7 +190,7 @@
       "additionalProperties": false,
       "properties": {
         "client": {
-          "description": "Client IP (default: as if from the API caller).",
+          "description": "Client IP (default: as if from the API caller). A device recognized by client ID (DoT/DoH), given by its name, is refused with the reason (client_id_device_unsupported).",
           "type": "string"
         },
         "name": {
@@ -841,7 +841,7 @@
       "additionalProperties": false,
       "properties": {
         "client": {
-          "description": "Only this device's address.",
+          "description": "Only this device: its address, or the name of a device recognized by client ID (DoT/DoH). A client ID itself is refused (client_id_given).",
           "type": "string"
         },
         "limit": {

@@ -2013,7 +2013,8 @@ async fn queries(
 /// every matching rule in every list (with the list line), which rule decides, and where the
 /// query would be forwarded. Example: `GET /api/v1/explain?name=ads.example.com&client=192.168.1.20`.
 #[utoipa::path(get, path = "/api/v1/explain", tag = "queries", params(ExplainParams),
-    responses((status = 200, body = Explanation, description = "The result."), (status = 400, body = Problem, description = "Invalid request: problem+json says which parameter and how to fix it.")))]
+    responses((status = 200, body = Explanation, description = "The result."), (status = 400, body = Problem, description = "Invalid request: problem+json says which parameter and how to fix it."),
+        (status = 422, body = Problem, description = "`client_id_device_unsupported`: `client` names a device recognized by client ID (an explanation is asked as if from an address); `client_id_given`: a client ID was given.")))]
 async fn explain(
     State(b): State<Shared>,
     ext: axum::http::Extensions,
@@ -2216,7 +2217,8 @@ async fn dhcp_leases(State(b): State<Shared>) -> Json<Items<DhcpLease>> {
 /// in an hour also shows up in `/analytics/anomalies` as `dga`.
 #[utoipa::path(get, path = "/api/v1/analytics/new-domains", tag = "stats",
     params(NewDomainParams),
-    responses((status = 200, body = Items<NewDomain>, description = "The result."), (status = 400, body = Problem, description = "Invalid request: problem+json says which parameter and how to fix it.")))]
+    responses((status = 200, body = Items<NewDomain>, description = "The result."), (status = 400, body = Problem, description = "Invalid request: problem+json says which parameter and how to fix it."),
+        (status = 422, body = Problem, description = "`client_id_given`: a client ID was given as `client` (a device recognized by client ID is given by its name).")))]
 async fn new_domains(
     State(b): State<Shared>,
     Query(p): Query<NewDomainParams>,
