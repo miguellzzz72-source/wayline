@@ -2647,6 +2647,31 @@ wayline cluster status
   is in a cluster. Only the first node's port must be reachable: joining nodes connect out
   to it, so they can sit behind NAT. If you also serve DoH on 8443, change one of them
   (`wayline config check` warns about the clash).
+- **Connections on the cluster port:** a new connection has 5 s to send its TLS `ClientHello`
+  and 10 s to finish its handshake. Then a connection whose client certificate is a member's (a
+  cluster certificate naming a node that wasn't removed) keeps the port's HTTP/2 limits: up to 200
+  requests at once, 1 MiB request windows, 16 KiB of request headers. Any other connection, a node
+  joining or asking for the CA (it has no certificate yet) or a removed node, gets limits sized
+  for a join: 2 requests at once, a 64 KiB request window (128 KiB for the connection), 4 KiB of
+  request headers. It has 5 s from the end of its TLS handshake to send its first request, and 10
+  s in all, a request body still coming in included: it is then sent GOAWAY and closed, and a
+  request whose answer is still being made gets 2 s more. It may make 2 requests: after the
+  second it is sent GOAWAY, and at a further request it is closed at once, without that request
+  being handled or answered. A join takes one request and well under a second. These are
+  constants, not keys.
+- **Places on the cluster port:** it holds at most 256 connections whose TLS handshake isn't done
+  (32 from one address: an IPv4 address, or an IPv6 /64) and 64 connections without a member
+  certificate after theirs (16 from one address). A new connection that finds no room isn't
+  turned away: an older one is closed at once to make room. When the new connection's address
+  already holds its share, it is that address's oldest; otherwise it is the oldest connection of
+  the address that holds the most places (of addresses that hold as many, the oldest of their
+  connections). The rule is the same in both pools, whatever a
+  connection has sent so far (its `ClientHello`, or a request). A closed connection counts until
+  its socket is closed (only when the connections that could make room are all closing already is
+  the new one closed instead). A member's connection holds a place only during its
+  TLS handshake, so members behind one address (NAT, or a load balancer that hides client
+  addresses) share that address's places only for that moment, and established member
+  connections are never closed to make room.
 - **Trust:** the token carries the fingerprint of the cluster's CA, so a joining node can't be
   tricked into joining another server; the token's secret proves the node may join. Each node
   gets a certificate valid for 90 days.
@@ -2696,7 +2721,16 @@ wayline cluster status
     minute); `limit`: 30 joins were accepted in the last minute; `request`: the rest (too large,
     unreadable, asking for more than its join token allows, or a certificate request that can't
     be signed). The log says the same, at most once a minute for each reason, with how many
-    since its last line.
+    since its last line;
+  - the cluster port's connections: `wayline_cluster_port_connections{kind}`, a gauge of those
+    open now (`handshake`: its TLS handshake isn't done; `unauthenticated`: without a member
+    certificate; `member`), and `wayline_cluster_port_ended_total{reason}`, a counter of those
+    the port ended. `handshake`: its TLS handshake didn't finish in time; `unauthenticated_lifetime`:
+    a connection without a member certificate reached its time limit (5 s to its first request,
+    10 s in all); `request_budget`: such a connection made its 2 requests; `unauthenticated_limit`:
+    such a connection, or one whose TLS handshake wasn't done, was closed for lack of room (see
+    "Places on the cluster port"). The log says the same, at most once a minute for each reason,
+    with how many since its last line.
 
   The Helm chart's PrometheusRule alerts on a peer down for over a minute, configuration behind
   for over 30 s, failing syncs, and a certificate within 14 days of expiry.

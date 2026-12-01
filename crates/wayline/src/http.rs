@@ -529,11 +529,37 @@ fn peer_maintenance_metrics(
     }
 }
 
-/// REQ: CLU-004 (ADR-174), CLU-009, OBS-005 — what this node refused, by reason: the federated
-/// reads (`wayline_federated_refused_total`) and the joins (`wayline_cluster_join_refused_total`).
+/// REQ: CLU-004 (ADR-174), CLU-009, CLU-001, OBS-005 — what this node refused, by reason: the
+/// federated reads (`wayline_federated_refused_total`) and the joins
+/// (`wayline_cluster_join_refused_total`); and the cluster port's connections, open and ended.
 fn refusal_metrics(c: &wayline_cluster::net::Cluster, w: &mut PromWriter) {
     crate::federated::render_metrics(w);
     join_refusal_metrics(&c.join_refusals(), w);
+    port_metrics(c, w);
+}
+
+/// REQ: CLU-001, OBS-005 — `wayline_cluster_port_connections{kind}` (open now) and
+/// `wayline_cluster_port_ended_total{reason}` (ended by the port since this node started), every
+/// kind and reason (zeros included).
+fn port_metrics(c: &wayline_cluster::net::Cluster, w: &mut PromWriter) {
+    let name = "wayline_cluster_port_connections";
+    w.family(
+        name,
+        "gauge",
+        "Connections open on the cluster port, by kind: handshake (its TLS handshake isn't done), unauthenticated (without a member certificate: a node joining or asking for the CA, a removed node, anything else), member (a cluster member's).",
+    );
+    for (kind, n) in c.port_connections() {
+        w.sample(name, &[("kind", kind)], n);
+    }
+    let name = "wayline_cluster_port_ended_total";
+    w.family(
+        name,
+        "counter",
+        "Connections the cluster port ended since this node started, by reason: handshake (its TLS handshake didn't finish in time), unauthenticated_lifetime (a connection without a member certificate reached its time limit: no request within 5 s of its TLS handshake, or 10 s since it), request_budget (such a connection made its 2 requests), unauthenticated_limit (a connection without a member certificate, or one whose TLS handshake isn't done, was closed for lack of room: to make room for a newer one, or a new one when no room could be made).",
+    );
+    for (reason, n) in c.port_ended() {
+        w.sample(name, &[("reason", reason)], n);
+    }
 }
 
 /// REQ: CLU-009, OBS-005 — `wayline_cluster_join_refused_total{reason}`: the joins this node

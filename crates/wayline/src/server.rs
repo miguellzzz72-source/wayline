@@ -3712,3 +3712,7 @@ mod tests {
 #[cfg(test)]
 #[path = "server_doh_tests.rs"]
 mod doh_tests;
+
+#[cfg(test)]
+#[path = "server_cluster_port_tests.rs"]
+mod cluster_port_tests;

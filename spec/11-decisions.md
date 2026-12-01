@@ -4150,7 +4150,7 @@ REQ: OBS-010, API-002.
 
 **Decision:**
 - The DoH listener sets the limits in the table below, as named constants next to the builder (`crates/wayline-net/src/doh.rs`), each at the value it had before (the defaults of hyper 1.12.0 and h2 0.4.20), so no client sees a change.
-- The cluster listener (CLU-001) sets the two reset limits the same way, at the same values (20 and 1,024). Its stream limit stays hyper's (200): a peer uses one long-lived stream, and a fetch at most 8 requests at a time on a connection of its own.
+- The cluster listener (CLU-001) sets the two reset limits the same way, at the same values (20 and 1,024), on every connection. Its other HTTP/2 limits are set per kind of connection: a member's connection keeps the values it had (hyper's: 200 streams, 1 MiB windows, 16 KiB header lists, a 400 KiB send buffer), written out the same way; a peer uses one long-lived stream, and a fetch at most 8 requests at a time on a connection of its own. A connection without a member certificate (a node joining or asking for the CA) gets tighter ones (`docs/running.md`, Clusters).
 - These values stay with the library, and each is bounded per connection:
   - the HPACK table size: the protocol's 4,096 bytes, not advertised (hyper offers a setter; it is left alone);
   - how many streams the listener reset itself a connection remembers, and for how long: h2 0.4.20 keeps 50 for 1 s, h2 0.4.21 keeps twice the stream limit below (400) for 5 s; hyper's server builder has no setter for either;
@@ -4173,9 +4173,9 @@ REQ: OBS-010, API-002.
 
 **Consequences:**
 - A hyper or h2 update can't move these limits. A test fails if one of the advertised limits or reset limits moves; the send buffer has no test.
-- Nothing a client sees changes, and nothing on the query path changes: the builder is set up once per connection, as before.
+- Nothing a client sees changes (except on the cluster listener's connections without a member certificate, which get tighter limits: see ADR-221), and nothing on the query path changes: the builder is set up once per connection, as before.
 
-**Verification:** in `crates/wayline-net/tests/doh_h2_limits.rs`, a client that writes HTTP/2 frames by hand: `dns_003_h2_settings_advertise_the_listeners_own_limits` (the stream limit, windows, frame and header list sizes as the listener advertises them), `dns_003_h2_resets_past_the_bound_close_only_that_connection` (20 streams opened and reset at once keep the connection, 21 close it with `ENHANCE_YOUR_CALM`, another connection is answered), `dns_003_h2_protocol_error_resets_past_the_bound_close_the_connection` (1,024 malformed requests are reset and the connection stays, the next closes it); and `dns_003_h2_a_burst_of_200_streams_on_one_connection_is_answered` (200 queries in flight at once on one connection, all answered); in `crates/wayline-cluster/src/net_tests.rs`, `clu_001_h2_resets_past_the_bound_close_the_connection` (the same two reset bounds on the cluster listener, on a join-time connection).
+**Verification:** in `crates/wayline-net/tests/doh_h2_limits.rs`, a client that writes HTTP/2 frames by hand: `dns_003_h2_settings_advertise_the_listeners_own_limits` (the stream limit, windows, frame and header list sizes as the listener advertises them), `dns_003_h2_resets_past_the_bound_close_only_that_connection` (20 streams opened and reset at once keep the connection, 21 close it with `ENHANCE_YOUR_CALM`, another connection is answered), `dns_003_h2_protocol_error_resets_past_the_bound_close_the_connection` (1,024 malformed requests are reset and the connection stays, the next closes it); and `dns_003_h2_a_burst_of_200_streams_on_one_connection_is_answered` (200 queries in flight at once on one connection, all answered); in `crates/wayline-cluster/src/net_tests.rs`, `clu_001_h2_resets_past_the_bound_close_the_connection` (the same two reset bounds on the cluster listener, on a member's connection; on a connection without a member certificate at most two requests reach the handler: `clu_001_rapid_resets_without_a_member_certificate_reach_the_handler_at_most_twice` in `net_port_tests.rs`), and `clu_001_the_listener_announces_each_kinds_h2_limits`.
 
 REQ: DNS-003, CLU-001.
 
@@ -4207,3 +4207,75 @@ REQ: DNS-003, CLU-001.
 **Verification:** in `crates/wayline-net/src/doh_deadline_tests.rs` (the limits scaled down under `cfg(test)`: 1 s, 3 s, 1 s of grace, a 50 ms tick), with a client that writes HTTP/2 frames by hand, and hyper's client: `dns_003_a_post_whose_body_never_ends_gets_408_and_its_connection_stays` (4 POSTs that send 1,000 bytes and stop: each gets 408, not before the deadline; a GET meanwhile and one after them are answered on the same connection), `dns_003_an_http1_post_whose_body_never_ends_gets_408`; `dns_003_a_connection_whose_client_never_makes_room_for_its_answers_is_closed` (20 GETs, stream window 0, PINGs answered), `dns_003_large_answers_the_client_never_makes_room_for_close_the_connection` (60,000-byte answers), `dns_003_an_answer_whose_next_part_gets_no_room_ends_its_connection` (1 byte of room once: the 16 KiB part, then the deadline), `dns_003_an_idle_connection_that_answers_pings_is_closed`: each ends its connection within the bound and not before its limits, the connection's state is dropped and the address's one place is free again; `dns_003_a_stopping_listener_gives_its_connections_the_grace`; `dns_003_a_request_open_longer_than_the_idle_limit_keeps_its_connection`; `dns_003_the_doh_limits_follow_the_dot_listeners` (the real values); and `dns_003_a_slow_reader_that_keeps_taking_its_answer_gets_all_of_it`, `dns_003_a_connection_kept_between_requests_is_used_again`, and with the real limits, `dns_003_doh_connection_used_again_after_a_pause` in `crates/wayline-net/tests/tls.rs` and the 200-stream burst of ADR-212, are not cut off.
 
 REQ: DNS-003.
+
+## ADR-221 — The cluster port gives connections without a member certificate their own limits, time and places (Proposed)
+
+**Context:** The cluster port (CLU-001) serves members, which present a cluster certificate, and nodes that can't present one yet: a node joining with a join token or the bootstrap secret, and one asking for the CA. Client certificates therefore stay optional on the port. ADR-212 set the port's two HTTP/2 reset limits; its other HTTP/2 limits were the library's, and it set no limit on how many connections it held or for how long, unlike the DNS listeners (DNS-003, ADR-215).
+
+**Decision:**
+- **Two kinds of connection, fixed after the TLS handshake:** a **member** connection, whose client certificate is a cluster certificate naming a node that wasn't removed (the removed list is read once per connection), and a connection **without a member certificate**: anything else, a removed node included (it is still told why its stream is refused, ADR-155).
+- **HTTP/2 limits per kind:**
+  - a member connection keeps the values the port had, written out: 200 streams, 1 MiB stream and connection windows, 16 KiB header lists, 16 KiB frames, a 400 KiB send buffer;
+  - a connection without a member certificate gets 2 streams, a 64 KiB stream and a 128 KiB connection window, 4 KiB header lists, 16 KiB frames, a 64 KiB send buffer;
+  - both: a keep-alive PING after 10 s without a frame and 20 s for its answer, and ADR-212's reset limits.
+- **Time and requests:**
+  - every connection has 5 s from its accept to send its whole TLS ClientHello and 10 s to finish its handshake;
+  - a connection without a member certificate has 5 s from the end of its handshake to send its first request and 10 s in all, a request body still coming in included. It is then sent GOAWAY, a request whose answer is still being made gets 2 s more, and the connection is closed whatever the client does;
+  - such a connection may make 2 requests: when the second comes in it is sent GOAWAY, and at a further request it is closed at once, without that request being handled or answered.
+- **Places:**
+  - Every connection holds a place in the TLS pool from its accept until its handshake is done (256 places, 32 for one address group), a member's too.
+  - A connection without a member certificate then holds one in the unauthenticated pool for the rest of its life (64 places, 16 for one address group). A member's connection gives its place back after its handshake and holds none.
+  - An address group is an IPv4 address (an IPv4-mapped IPv6 address counts as its IPv4 address) or an IPv6 /64, as for the DNS listeners' per-address limit.
+- **Which place ends:** when a pool has no room, the new connection is admitted and an older one is closed at once, with no grace.
+  - The per-address check comes first: when the new connection's address group already holds its share, that group's oldest place ends.
+  - Otherwise, when the pool is full, the oldest place of the address group that holds the most places ends (of groups that hold as many, the oldest of their places).
+  - The rule is the same in both pools, whatever a connection has sent so far.
+- **The count of a closed connection:** it keeps its place until its socket is closed and isn't chosen again. Only when the places that could make room are all closing already is the new connection closed instead.
+- **Counters:** `wayline_cluster_port_connections{kind="handshake|unauthenticated|member"}` and `wayline_cluster_port_ended_total{reason="handshake|unauthenticated_lifetime|request_budget|unauthenticated_limit"}`. A connection counts once, for the first reason, and a close for lack of room counts as that. One log line per reason at most once a minute, with a count (`handshake` at info, the others at warn).
+- **No keys:** the values are constants, not configuration keys. `[cluster]` refuses unknown keys, so a key would stop an older node from reading a newer file, and no operator has needed one.
+- **Clients:** the cluster's own clients send their small writes at once (`TCP_NODELAY`).
+- ADR-212's cluster bullet and its consequences point here.
+
+**Planned (stage B), intentions only:**
+- the chart and the docs on where the cluster port should be reachable;
+- liveness on the client side for blob fetches, joins and CA requests;
+- bounds on what one member connection may hold and ask for;
+- liveness of long-lived cluster streams.
+
+**Alternatives considered:**
+- *Client certificates required on the port:* a joining node and a CA request have none yet. Not chosen.
+- *A separate port for joins:* join tokens and the Helm chart name one port, and older joining nodes would stop working. Not chosen.
+- *Refusing a new connection when a pool is full:* a full pool would keep members from reconnecting. Not chosen.
+- *Closing the oldest connection by arrival alone:* every address would share one order. Not chosen: the address holding the most places goes first.
+- *Ranking connections by how far they have come* (a ClientHello read, a handshake under way, a request made): a newcomer would rank lowest until each of its steps is done, whatever its address. Not chosen: one rule, address weight and then age, in both pools.
+- *A grace period for a connection closed to make room:* it would keep its socket past the limit. Not chosen.
+- *Answering requests past the budget until the lifetime:* each would still take a request task. Not chosen: the connection is closed at the first.
+- *Counting members by address:* members behind one address would share one limit. Not chosen: a member holds a place only during its handshake.
+- *A per-address rate limit on joins and CA requests:* clients behind one address would share it, and a refused join costs little. Not chosen.
+- *Configuration keys:* not chosen.
+
+**Consequences:**
+- **Fit:**
+  - A join or a CA request (one request, well under a second) and a member's reconnect fit well within the limits.
+  - Established member connections are never counted or closed by the places.
+  - Nodes on older versions keep working both ways: their clients make one request per join or CA connection, and their member connections are served as before.
+- **Bounds:**
+  - The port's sockets for connections without a member certificate, and their memory, are bounded: at most twice the places while closed connections finish closing.
+  - Per connection: two timers and a few atomics; nothing changes on the DNS path.
+- **Residuals:**
+  - An address that holds more places than the others loses its oldest place first. That address may be a NAT, a load balancer that hides client addresses, or a /64 that clients share (some pod networks). Its members' and joining nodes' handshakes are among those places.
+  - Behind a load balancer that hides client addresses, all connections without a member certificate share one address group per balancer address.
+  - **Many address groups:** an IPv6 prefix wider than a /64 against a listener on `[::]`, or a large pool of IPv4 sources, gives many groups holding a place or two each. Their weights tie and the oldest place goes.
+    - A member's or a joining node's handshake then lasts only as long as it takes as many newer connections to arrive as the pool holds: over a link with a 0.8 s round trip, 256 TLS places outlast about 320 new connections a second.
+    - Those newer connections need not send anything.
+  - Each connection that sends a TLS ClientHello costs the port a key exchange and a signature, even when the same bytes are sent again. The places bound how many handshakes are held at once, not how many are made.
+  - When as many places as a pool holds are closing at once (which takes a runtime so busy that closed connections aren't put away), every new connection is closed at its accept, a member's included, and counted; it is retried with the usual backoff.
+
+**Verification:**
+- `crates/wayline-cluster/src/net_port_tests.rs`: `clu_001_the_listener_announces_each_kinds_h2_limits`, `clu_001_a_connection_without_a_member_certificate_that_sends_nothing_ends_at_its_first_request_limit`, `clu_001_a_slow_join_body_ends_at_the_unauthenticated_lifetime`, `clu_001_a_connection_without_a_member_certificate_gets_two_requests`, `clu_001_rapid_resets_without_a_member_certificate_reach_the_handler_at_most_twice`, `clu_001_a_client_that_ignores_goaway_is_closed_at_its_lifetime`, `clu_001_a_removed_node_gets_the_limits_without_a_member_certificate_and_its_403`, `clu_001_joins_and_member_streams_work_under_the_port_limits`, `clu_001_a_request_a_round_trip_after_tls_is_answered_while_the_places_are_full`, `clu_001_a_connection_before_its_client_hello_outlives_handshakes_of_heavier_addresses`.
+- `crates/wayline-cluster/src/admission_tests.rs`: address weight, then age, in both pools; address groups; closing places; the pools under races.
+- `crates/wayline-cluster/src/net_port_churn_tests.rs` (run with `--ignored --test-threads 1` and a raised descriptor limit): `clu_001_a_join_and_a_member_get_through_a_connection_churn`, `clu_001_connections_that_finish_tls_stay_within_the_ports_places`.
+- `crates/wayline/src/server_cluster_port_tests.rs` (run with `--ignored`): `clu_004_dns_answers_while_the_cluster_port_is_busy`.
+- `crates/wayline/src/http_tests.rs`: `clu_001_cluster_port_connections_and_endings_are_exported`.
+
+REQ: CLU-001, CLU-004.
