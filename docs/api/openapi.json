@@ -11308,10 +11308,14 @@
           "counts": {
             "type": "array",
             "items": {
-              "type": "integer",
+              "type": [
+                "integer",
+                "null"
+              ],
               "format": "int64",
               "minimum": 0
-            }
+            },
+            "description": "One per bucket; null before any node has data, as `answers`."
           }
         }
       },
@@ -12638,13 +12642,12 @@
         "type": "object",
         "description": "A sentence as a stable code with its parameters, for the web UI to put in the reader's\nlanguage, and the same sentence in English (`text`) for agents and logs.",
         "required": [
-          "code",
           "text"
         ],
         "properties": {
           "code": {
             "type": "string",
-            "description": "Stable, e.g. `all_healthy`, `upstream_down`, `servfail_rate`.",
+            "description": "Stable, e.g. `all_healthy`, `upstream_down`, `servfail_rate`. Left out only in a\nsummary's events (an event's sentence is coded by its `kind`).",
             "example": "upstream_down"
           },
           "params": {
@@ -19113,7 +19116,7 @@
           },
           "contact": {
             "type": "string",
-            "description": "`heard` (by this node), `partial` (not by this node, by another), or `silent` (by none\nthat answered).",
+            "description": "`heard` (see `observer`), `partial` (linked to this node and not heard here, heard by\nanother), or `silent` (by none that answered). A member this node has no link to by\ndesign (known from the registry only) isn't judged by this node: another's observation\ncounts.",
             "example": "heard"
           },
           "history": {
@@ -19154,6 +19157,13 @@
           "name": {
             "type": "string",
             "description": "Its pod, else its site, else its ID: as every other page names it."
+          },
+          "observer": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Whose observation `contact` and `state` come from: this node (it hears it, or its part\nof the read arrived over this node's link), or the node that heard it most recently;\nabsent when no node that answered hears it."
           },
           "probeFailing": {
             "type": [
@@ -19221,7 +19231,7 @@
           },
           "state": {
             "type": "string",
-            "description": "`answering` (heard from, ready, its own probes pass), `not_answering` (heard from, and\nit says it can't: not ready, or its listener probes fail), `unreachable` (no node that\ncould be asked hears it: nothing says whether it answers DNS), `no_contact` (this node\ndoesn't hear it, another does), `maintenance`, `reachable` (a witness that is heard), or\n`left` (a resolver pod that went away). Reachability alone never makes `not_answering`.",
+            "description": "`answering` (heard from, ready, its own probes pass), `not_answering` (heard from, and\nit says it can't: not ready, or its listener probes fail), `unreachable` (no node that\ncould be asked hears it: nothing says whether it answers DNS), `no_contact` (linked to\nthis node and not heard here, heard by another), `maintenance`, `reachable` (a witness\nthat is heard), or `left` (a resolver pod that went away). Reachability alone never\nmakes `not_answering`.",
             "example": "answering"
           },
           "syncError": {
@@ -19582,7 +19592,7 @@
           "noContact": {
             "type": "integer",
             "format": "int32",
-            "description": "Not heard from by this node, but by another: a link problem, not a node problem.",
+            "description": "Linked to this node but not heard from here, heard by another node: a link problem,\nnot a node problem.",
             "minimum": 0
           },
           "notAnswering": {
@@ -19746,7 +19756,6 @@
         "type": "object",
         "description": "REQ: OBS-040, OBS-033 — one change in the range.",
         "required": [
-          "t",
           "tUnixMs",
           "kind",
           "level",
@@ -19758,7 +19767,7 @@
               "string",
               "null"
             ],
-            "description": "Where the web UI shows more: always a `#/…` path (anything else is left out)."
+            "description": "Where the web UI shows more: always a `#/…` path (anything else is left out; none in a\nsummary, whose events carry their English sentence only)."
           },
           "kind": {
             "type": "string",
@@ -19779,7 +19788,7 @@
           },
           "t": {
             "type": "string",
-            "description": "When, RFC 3339 and Unix milliseconds."
+            "description": "When, RFC 3339 (left out in a summary) and Unix milliseconds."
           },
           "tUnixMs": {
             "type": "integer",
@@ -23018,17 +23027,21 @@
           "transport",
           "groups",
           "breaker",
+          "configured",
           "answersTotal"
         ],
         "properties": {
           "answers": {
             "type": "array",
             "items": {
-              "type": "integer",
+              "type": [
+                "integer",
+                "null"
+              ],
               "format": "int64",
               "minimum": 0
             },
-            "description": "Answers it was asked for, per bucket (`full` only)."
+            "description": "Answers it was asked for, per bucket (`full` only); null in a bucket no node has data\nfor. Left out when a node that counted it didn't send its answers per bucket (each node\nsends them for its 8 busiest upstreams): `answersTotal` still holds every answer."
           },
           "answersTotal": {
             "type": "integer",
@@ -23045,8 +23058,16 @@
           },
           "breaker": {
             "type": "string",
-            "description": "Its worst circuit breaker over the nodes: `closed`, `half_open` (probing), or `open`\n(benched).",
+            "description": "Its worst circuit breaker over the nodes: `closed`, `half_open` (probing), `open`\n(benched), or `unknown` (no node is configured with it any more).",
             "example": "closed"
+          },
+          "configured": {
+            "type": "boolean",
+            "description": "Some node is configured with it. False: it answered within the range and was removed\nsince (it isn't counted in `signals.upstreams`)."
+          },
+          "folded": {
+            "type": "boolean",
+            "description": "The quietest upstreams past a cap, summed: not one upstream. An upstream really named\n`other` is a row of its own."
           },
           "groups": {
             "type": "array",
@@ -23056,7 +23077,7 @@
           },
           "name": {
             "type": "string",
-            "description": "Its configured name (never its address or URL); `other` for the rows past the cap.",
+            "description": "Its configured name (never its address or URL); `other` for the row past the cap (see\n`folded`).",
             "example": "quad9"
           },
           "p95Ms": {

@@ -324,6 +324,9 @@ fn answer(b: &dyn Backend, r: Read) -> Result<Vec<u8>, String> {
         // REQ: OPS-011 (ADR-172) — already compressed bytes, not a JSON value.
         Read::SupportCollect { req } => return b.support_part(&req).map_err(text),
         Read::MonitoringParts { q } => {
+            // REQ: CLU-004 (ADR-225) — only a plan the overview itself makes, checked before a
+            // row is read: a peer's plan isn't trusted to be small.
+            q.check(b.now_unix_seconds())?;
             serde_json::to_vec(&b.health_overview_part(&q).map_err(text)?)
         }
     }
@@ -1272,6 +1275,17 @@ impl Backend for Federated {
     }
     fn local(&self) -> Option<Shared> {
         Some(Arc::clone(&self.local))
+    }
+    // REQ: OBS-045 (ADR-225) — `cluster`, `site:x` and `node:y` naming the same nodes share one.
+    fn scope_key(&self) -> String {
+        match &self.only {
+            None => "*".into(),
+            Some(o) => {
+                let mut ids = o.peers.clone();
+                ids.sort();
+                format!("{}|{}", u8::from(o.me), ids.join(","))
+            }
+        }
     }
     fn missing_nodes(&self) -> Vec<String> {
         self.missing
