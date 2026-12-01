@@ -16,8 +16,9 @@ sections out of `running.md` unchanged (only the links that now cross files are 
 the page (title, one sentence, a link back) and writes the stubs. `--check` fails when a generated
 part is out of date, when `topics.toml` names a heading that doesn't exist or gives one heading to
 two pages, or when an anchor of `docs/running/legacy-anchors.txt` no longer resolves in `running.md`
-(as text or as a stub). That list is frozen: an anchor is never removed, and a renamed heading
-leaves a stub.
+(as text or as a stub), or when a stub region holds anything but stubs (text edited into a moved
+section's old place is reported, with the page it belongs on, and never overwritten). That list is
+frozen: an anchor is never removed, and a renamed heading leaves a stub.
 
 Usage: python3 docs/index.py [--check | --freeze-anchors | --lossless <git revision>]
   (no option)       moves the topics marked `moved` and rewrites the generated parts
@@ -43,6 +44,7 @@ TOPICS = PAGES + "/topics.toml"
 LEGACY = PAGES + "/legacy-anchors.txt"
 BACK = "Back to [running.md](../running.md)."
 MARK = re.compile(r"^<!-- (stubs|index):(begin|end)(?: (.+?))? -->$")
+MOVED_LINE = re.compile(r"^Moved to \[.+\]\(.+\)\.$")
 INDEX_INTRO = ("Some topics have a page of their own, listed here; the rest is on this page, below. "
                "The headings of a topic that moved stay on this page and point to its new place.")
 
@@ -150,6 +152,18 @@ def stubs(p, lines, first, end):
     return out[:-1]
 
 
+def text_in_stubs(p, lines, first, end):
+    """The problem, or None, when the stub region on lines first..end-1 of the start page holds more than
+    stubs (a heading, its "Moved to" line, blank lines): that text would be lost the next time the stubs are written."""
+    loose = [(i + 1, l) for i, l in enumerate(lines[first:end], first)
+             if l.strip() and not build.MD_HEADING.match(l) and not MOVED_LINE.match(l)]
+    if not loose:
+        return None
+    shown = ["  {}: {}".format(n, l[:100]) for n, l in loose[:8]] + (["  and {} more".format(len(loose) - 8)] if len(loose) > 8 else [])
+    return "\n".join(["{}:{}: this section moved to {}: make the change there; these lines are not part of a stub:".format(
+        START, loose[0][0], page_path(p))] + shown)
+
+
 # --- links that cross files ---------------------------------------------------------------------
 
 
@@ -212,6 +226,8 @@ def generate(root):
 
     lines = running.split("\n")
     regions = find_regions(lines, errors)
+    stray = [text_in_stubs(p, lines, regions[k][0] + 1, regions[k][1]) for p in moved for k in ("stubs:" + s for s in p["sections"]) if k in regions]
+    errors += [e for e in stray if e]       # the line numbers are those of the file, so this comes before anything moves
     secs = h2_sections(lines, regions)
     heads = build.md_headings(running)
     where = {anchor: (None, anchor) for _, _, _, anchor in heads}       # old anchor -> where it lives now
@@ -287,7 +303,7 @@ def generate(root):
                 lines[sections[after][1]:sections[after][1]] = block + [""]
             else:
                 errors.append("{}: [index] after = \"{}\" is not a section of {}".format(TOPICS, after, START))
-    files = {START: "\n".join(lines)}
+    files = {} if any(stray) else {START: "\n".join(lines)}     # not "out of date": regenerating it would lose that text
     for p in moved:
         if p["file"] in taken:
             files[page_path(p)] = "\n".join(pages[p["file"]]).rstrip("\n") + "\n"

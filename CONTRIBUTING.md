@@ -133,6 +133,14 @@ after you add, rename or move a heading, and commit the result; CI checks it wit
 in `docs/help/topics.json` name an anchor of `docs/running.md`, or `page#anchor` for a page under
 `docs/running/` (`monitoring#alerts`).
 
+A branch that edited a section before it moved conflicts once in `docs/running.md`. Don't keep your
+lines in the start page (they would sit inside a stub, and `python3 docs/index.py --check` names
+them): keep the start page as it is on the branch you merge into, and apply your change to the topic
+page. Save it first with `git diff <base> HEAD -- docs/running.md > my.patch` (`<base>` is the commit
+your branch started from), then run
+`patch -N -r - --no-backup-if-mismatch docs/running/<page>.md < my.patch` for each page: a hunk for
+a section of another page fails there and applies to that page, at an offset of some thousands of lines.
+
 A change to a topic edits its page and, where one exists, the matching guide of the site:
 
 | Docs page | Site pages |

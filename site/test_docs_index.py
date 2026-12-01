@@ -7,7 +7,9 @@ tests need Python 3.11 (docs/index.py reads topics.toml with tomllib).
 
 Usage: python3 site/build.py --selftest   (or: python3 site/test_docs_index.py)
 """
+import contextlib
 import importlib.util
+import io
 import os
 import shutil
 import sys
@@ -316,6 +318,56 @@ class DocsIndex(unittest.TestCase):
         self.assertEqual(index.update(self.root), [])
         self.assertEqual(self.read("docs/running.md"), RUNNING)
         self.assertFalse(os.path.exists(os.path.join(self.root, "docs", "running", "monitoring.md")))
+
+    # --- text where only stubs belong ----------------------------------------------------------
+
+    def text_in_a_region(self, text="My extra paragraph about alerts.\n", where="Alerts"):
+        """The fixture after a move, with `text` inside the stub region of `where` (a merge can leave it there)."""
+        running, _ = self.moved()
+        anchor = where.lower()
+        stub = "## {}\nMoved to [Monitoring and alerts](running/monitoring.md#{}).\n".format(where, anchor)
+        self.assertIn(stub, running)
+        self.write("docs/running.md", running.replace(stub, stub + "\n" + text, 1))
+        return self.read("docs/running.md")
+
+    def test_doc_006_c_text_in_a_stub_region_is_reported_with_its_line_and_page(self):
+        running = self.text_in_a_region()
+        line = running.split("\n").index("My extra paragraph about alerts.") + 1
+        errors = index.check(self.root)
+        self.assertEqual(len(errors), 1, errors)
+        self.assertIn("docs/running.md:{}:".format(line), errors[0])
+        self.assertIn("this section moved to docs/running/monitoring.md: make the change there", errors[0])
+        self.assertIn("{}: My extra paragraph about alerts.".format(line), errors[0])
+        # A second region, on the same page, is named by its own lines.
+        stub = "## Monitoring\nMoved to [Monitoring and alerts](running/monitoring.md#monitoring).\n"
+        self.write("docs/running.md", running.replace(stub, stub + "And a line here.\n", 1))
+        self.assertEqual(len([e for e in index.check(self.root) if "make the change there" in e]), 2)
+
+    def test_doc_006_c_an_update_does_not_overwrite_text_in_a_stub_region(self):
+        self.text_in_a_region()
+        before = {p: self.read(p) for p in ("docs/running.md", "docs/running/monitoring.md")}
+        errors = index.update(self.root)
+        self.assertEqual(len(errors), 1, errors)
+        self.assertIn("make the change there", errors[0])
+        self.assertEqual({p: self.read(p) for p in before}, before)
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            self.assertEqual(index.main([], self.root), 1)
+            self.assertEqual(index.main(["--check"], self.root), 1)
+        self.assertEqual(out.getvalue(), "")                     # nothing written, nothing "OK"
+        self.assertIn("My extra paragraph about alerts.", err.getvalue())
+        self.assertEqual({p: self.read(p) for p in before}, before)
+
+    def test_doc_006_c_text_outside_the_stub_regions_is_left_alone(self):
+        running, _ = self.moved()
+        end = "<!-- stubs:end Monitoring -->\n"
+        last = "<!-- stubs:end Alerts -->\n"
+        self.assertIn(end, running)
+        self.write("docs/running.md", running.replace(end, end + "\nBetween two regions.\n").replace(last, last + "\nAfter the last.\n"))
+        self.assertEqual(index.check(self.root), [])
+        self.assertEqual(index.update(self.root), [])
+        self.assertIn("Between two regions.\n", self.read("docs/running.md"))
+        self.assertIn("After the last.\n", self.read("docs/running.md"))
 
     # --- the frozen list -----------------------------------------------------------------------
 
