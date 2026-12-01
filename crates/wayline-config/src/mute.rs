@@ -18,7 +18,8 @@ pub struct ResolvedMute {
 }
 
 /// A device name's addresses and networks: the `match` entries that are an IP or a CIDR. A MAC
-/// address or a client ID (`id:`) matches no network here.
+/// address or a client ID (`id:`) matches no network here (a device recognized by client ID is
+/// muted by its own key, which the server adds: `keyed_device`).
 fn device_nets(cfg: &Config, name: &str) -> Option<Vec<Cidr>> {
     let c = cfg
         .client
@@ -52,6 +53,23 @@ fn group_nets(cfg: &Config, name: &str) -> Option<Vec<Cidr>> {
     Some(v)
 }
 
+/// REQ: OBS-038, OBS-001 (ADR-218) — whether a device named `name` is counted under a key of its
+/// own (a device recognized by client ID): the engine mutes it by that key.
+fn keyed_device(cfg: &Config, name: &str) -> bool {
+    cfg.client
+        .iter()
+        .find(|c| c.name.eq_ignore_ascii_case(name))
+        .is_some_and(crate::client_id_keyed)
+}
+
+/// REQ: OBS-038, OBS-001 (ADR-218) — whether some device naming group `name` is counted under a
+/// key of its own.
+fn group_has_keyed_device(cfg: &Config, name: &str) -> bool {
+    cfg.client
+        .iter()
+        .any(|c| c.groups.iter().any(|x| x.as_str() == name) && crate::client_id_keyed(c))
+}
+
 /// What is wrong with one mute, as `(field, message)`; empty when it is fine.
 #[must_use]
 pub fn problems(cfg: &Config, m: &AnomalyMuteConfig) -> Vec<(&'static str, String)> {
@@ -76,10 +94,10 @@ pub fn problems(cfg: &Config, m: &AnomalyMuteConfig) -> Vec<(&'static str, Strin
                 format!("`{d}` is a MAC address: a mute matches addresses, and a device's address changes with its lease. Name the device (`[[client]]`) or its IP"),
             ));
         } else if let Some(nets) = device_nets(cfg, d) {
-            if nets.is_empty() {
+            if nets.is_empty() && !keyed_device(cfg, d) {
                 out.push((
                     "devices",
-                    format!("device `{d}` has no IP or network in its `match` (a MAC address or client ID can't be muted by); add one, or give the IP here"),
+                    format!("device `{d}` has no IP or network in its `match` (a MAC address can't be muted by); add one, or give the IP here"),
                 ));
             }
         } else if Cidr::parse(d).is_err() {
@@ -96,7 +114,7 @@ pub fn problems(cfg: &Config, m: &AnomalyMuteConfig) -> Vec<(&'static str, Strin
                 "`default` is whatever matches no other group, so it has no addresses to mute: name the devices".to_owned(),
             ));
         } else if let Some(nets) = group_nets(cfg, g) {
-            if nets.is_empty() {
+            if nets.is_empty() && !group_has_keyed_device(cfg, g) {
                 out.push((
                     "groups",
                     format!("group `{g}` has no networks and no device naming it, so there is nothing to mute"),

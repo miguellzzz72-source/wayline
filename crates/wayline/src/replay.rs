@@ -341,9 +341,28 @@ mod tests {
         .unwrap();
     }
 
-    /// A node whose query log is on, at privacy level 0, in `data`.
+    /// The replaying node's device list today: both by client ID (the IDs are made up), in the
+    /// other order than the logged hours had them, so a `client_ref` read through today's list
+    /// would name the wrong device (ADR-040).
+    const TODAY: &str = r#"
+[[client]]
+name = "phone-b"
+match = ["id:fake-beta-2"]
+
+[[client]]
+name = "phone-a"
+match = ["id:fake-alpha-1"]
+"#;
+
+    /// A node with today's device list ([`TODAY`]) whose query log is on, at privacy level 0, in
+    /// `data`.
     fn qlog_config(data: &std::path::Path) -> Config {
-        let mut cfg = Config::default();
+        let mut cfg = wayline_config::Loader::new()
+            .toml_str("t.toml", TODAY)
+            .env(Vec::<(String, String)>::new())
+            .load()
+            .unwrap()
+            .config;
         cfg.node.data_dir = wayline_config::SafeString::new(data.to_str().unwrap()).unwrap();
         cfg.telemetry.qlog.enabled = true;
         cfg.telemetry.qlog.privacy_level = 0;
@@ -362,13 +381,24 @@ mod tests {
         out
     }
 
-    /// Replays `data`'s log into a fresh node and waits (at most 10 s) until its clients are `want`.
+    /// Replays `data`'s log into a fresh node running today's device list ([`TODAY`]) and waits (at
+    /// most 10 s) until its clients are `want`.
     fn replayed(
         data: &std::path::Path,
         want: &std::collections::BTreeMap<String, u64>,
     ) -> std::collections::BTreeMap<String, u64> {
         let src = crate::http::tests::sources_in(data);
-        spawn(&qlog_config(data), &src.pipeline);
+        let cfg = qlog_config(data);
+        src.pipeline.reload(
+            Arc::new(wayline_upstream::Router::default()),
+            crate::pipeline::Policy::from_config(&cfg, wayline_policy::LocalData::default()),
+        );
+        assert_eq!(
+            crate::client_ids::refs(&src.pipeline.current().policy.clients).len(),
+            2,
+            "today's list has devices by client ID at refs 1 and 2"
+        );
+        spawn(&cfg, &src.pipeline);
         let mut got = clients(&src.pipeline);
         for _ in 0..200 {
             if got == *want {
@@ -460,7 +490,8 @@ mod tests {
     }
 
     /// REQ: OBS-004 (ADR-218, condition 7) — without the snapshot, or with one that doesn't parse,
-    /// every row keeps its address: a `client_ref` is never read through today's device list.
+    /// every row keeps its address: a `client_ref` is never read through today's device list, which
+    /// here has devices by client ID at the logged refs 1 and 2.
     #[test]
     fn obs_004_replay_without_a_usable_snapshot_keeps_the_address() {
         for broken in [

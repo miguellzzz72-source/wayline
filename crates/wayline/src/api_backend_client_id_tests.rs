@@ -212,11 +212,11 @@ async fn obs_001_two_client_ids_behind_one_proxy_are_two_devices() {
     }
 }
 
-// REQ: OBS-001 (ADR-218, condition 4) — a query whose transport address is a device's key (a
-// forged UDP source in `100:0:0:1::/64`) never counts under that device: the device's row holds
-// its own queries only, and no row shows the key.
+// REQ: OBS-001 (ADR-218, condition 4) — a query whose source address is a device's key (inside
+// `100:0:0:1::/64`; no real device has such an address) never counts under that device: the
+// device's row holds its own queries only, and no row shows the key.
 #[tokio::test]
-async fn obs_001_a_forged_source_in_the_device_prefix_never_counts_as_the_device() {
+async fn obs_001_a_source_inside_the_device_prefix_counts_as_one_fixed_value() {
     let n = node(BASE);
     feed(
         &n,
@@ -595,8 +595,8 @@ async fn api_010_client_id_device_reads_work_or_refuse_with_the_reason() {
 
 // REQ: API-010, OBS-001 (ADR-218, condition 8) — the analytics name a client-ID key by its device
 // and the device's own groups, and look nothing up by it; the query log's and the tail's naming of
-// a transport address (`device_name`) never names one (a forged source in the prefix stays
-// unnamed); a drill report's group for one is none.
+// a transport address (`device_name`) never names one (a source inside the prefix, counted as the
+// one fixed value, stays unnamed); a drill report's group for one is none.
 #[tokio::test]
 async fn api_010_client_id_key_is_named_by_its_device_and_looked_up_nowhere() {
     let n = node(BASE);
@@ -692,4 +692,47 @@ async fn obs_001_a_renamed_device_leaves_no_key_behind() {
         assert!(!r.iter().any(|x| x.0 == "phone-a"), "{hour}: {r:?}");
         no_key_or_id(&v.to_string());
     }
+}
+
+// REQ: OBS-005, OBS-001 (ADR-218) — the opt-in per-client series (`wayline_client_queries_total`)
+// label a device recognized by client ID by its name, never by its key or an ID; once the device
+// is renamed, its earlier count is in `client="other"` (a key no device has now is never shown).
+#[tokio::test]
+async fn obs_005_per_client_metrics_name_a_client_id_device() {
+    let n = node(BASE);
+    n.src.pipeline.telemetry.aggregates().exported.client_cap = 10;
+    feed(
+        &n,
+        &[
+            (v4(PROXY), PHONE_A, 3),
+            (v4(TV), TV_REF, 2),
+            (v4(PROXY), 0, 1),
+        ],
+    );
+    let sample = |text: &str, client: &str| -> Option<u64> {
+        let prefix = format!("wayline_client_queries_total{{client=\"{client}\"}} ");
+        text.lines()
+            .find_map(|l| l.strip_prefix(prefix.as_str()))
+            .and_then(|v| v.trim().parse().ok())
+    };
+    let text = crate::http::render(&n.src);
+    assert_eq!(sample(&text, "phone-a"), Some(3), "{text}");
+    assert_eq!(sample(&text, "10.0.0.20"), Some(2), "{text}");
+    assert_eq!(sample(&text, "10.0.0.1"), Some(1), "{text}");
+    assert_eq!(sample(&text, "other"), Some(0), "{text}");
+    no_key_or_id(&text);
+    let cfg = config(&BASE.replace("name = \"phone-a\"", "name = \"phone-a2\""));
+    n.src.pipeline.reload(
+        std::sync::Arc::new(wayline_upstream::Router::default()),
+        crate::pipeline::Policy {
+            allowed: crate::pipeline::Policy::open().allowed,
+            ..crate::pipeline::Policy::from_config(&cfg, wayline_policy::LocalData::default())
+        },
+    );
+    let text = crate::http::render(&n.src);
+    assert_eq!(sample(&text, "phone-a"), None, "{text}");
+    assert_eq!(sample(&text, "phone-a2"), None, "{text}");
+    assert_eq!(sample(&text, "other"), Some(3), "{text}");
+    assert_eq!(sample(&text, "10.0.0.20"), Some(2), "{text}");
+    no_key_or_id(&text);
 }

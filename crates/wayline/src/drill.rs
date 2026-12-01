@@ -465,7 +465,12 @@ fn build_targets(src: &Sources, spec: &DrillTargets) -> Result<Targets, Problem>
                              holds queries back by address"
                         ),
                     )
-                    .hint("Use the address its queries come from, or a group."));
+                    .hint(
+                        "A device recognized by client ID can't be drilled yet. A drill counts \
+                         devices by the address their queries come from, and this device's \
+                         queries count under its name instead, so a drill by that address leaves \
+                         them out of its report.",
+                    ));
                 }
                 if let Ok(ip) = c.parse::<IpAddr>() {
                     t.ips.insert(ip.to_canonical());

@@ -1109,12 +1109,12 @@ fn api_005_record_and_replay_fill_the_last_hour() {
     assert_eq!(hourly, ["10.0.0.2"]);
 }
 
-// REQ: FLT-017, OBS-001 (ADR-218, condition 4) — a query whose transport address lies in the
-// workload keys' prefix (`100::/64`: a forged source, or one routed there by mistake) is never
-// counted under a workload: the workload's counts and its top-client row hold its pods' queries
-// only, and no top-client row is the forged address.
+// REQ: FLT-017, OBS-001 (ADR-218, condition 4) — a query whose source address lies in the
+// workload keys' prefix (`100::/64`; no real device has such an address) is never counted under a
+// workload: the workload's counts and its top-client row hold its pods' queries only, and such
+// queries count under the one fixed value `100:0:0:ffff::`.
 #[test]
-fn flt_017_a_forged_source_in_the_workload_prefix_is_never_counted_as_the_workload() {
+fn flt_017_a_source_inside_the_workload_prefix_counts_as_one_fixed_value() {
     let hub = Hub::new(1 << 16);
     let mut drainer = hub.drainer();
     let key = crate::workload::key("media/deploy/jellyfin");
@@ -1146,6 +1146,12 @@ fn flt_017_a_forged_source_in_the_workload_prefix_is_never_counted_as_the_worklo
     assert_eq!(
         tops.iter().find(|t| t.key == key_text).map(|t| t.count),
         Some(3),
+        "{tops:?}"
+    );
+    let fixed = crate::agg::client_text(crate::client_id::FORGED);
+    assert_eq!(
+        tops.iter().find(|t| t.key == fixed).map(|t| t.count),
+        Some(5),
         "{tops:?}"
     );
 }

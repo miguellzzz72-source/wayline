@@ -337,7 +337,9 @@ fn flt_017_workload_refs() {
 }
 
 // REQ: FLT-017, OBS-001 (ADR-218, condition 8) — only a workload's key names a workload: a
-// client-ID device's key and the forged-source value never do, in a table that has workloads.
+// client-ID device's key and the fixed value for sources inside the key prefixes never do, in a
+// table that has workloads. The code before ADR-218 answered the same (neither is in `100::/64`),
+// so this can't fail there: it keeps the site on the one shared check if a prefix ever moves.
 #[test]
 fn flt_017_client_id_key_is_not_a_workload() {
     let mut m = Model::default();
