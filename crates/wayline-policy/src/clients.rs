@@ -532,13 +532,55 @@ pub struct ClientTable {
     /// REQ: FLT-006 (ADR-183) — `[clients] router_macs`: a router's or a member's entry in the
     /// MAC table identifies a device (the kernel's always does).
     router_macs: bool,
-    /// Index of the `default` group, and its name for unknown clients.
+    /// Index of the `default` group, for what can't be attributed to a device at all.
     default_group: [u16; 1],
-    default_names: Vec<Box<str>>,
+    /// REQ: FLT-005 (ADR-220) — what a device nothing else places gets: its site's default group,
+    /// else the `default` group (the same as `default_group` unless a group with `nodes` and no
+    /// `networks` selects this table's site). It is not a network match: [`Identity::net`] stays
+    /// empty for such a device.
+    unplaced: [u16; 1],
+    unplaced_names: [Box<str>; 1],
+    /// The site this table was built for: the one the node announces.
+    site: Box<str>,
+    /// REQ: FLT-005 (ADR-220) — what the groups' site selectors decide, kept so the table can be
+    /// read for another site. `None` while no group has a selector.
+    scoped: Option<Arc<Scoped>>,
     /// REQ: FLT-015 — some group filters answer addresses (else the check is skipped).
     any_answers: bool,
     /// REQ: DNS-016 — some group has DNS64.
     any_dns64: bool,
+}
+
+/// REQ: FLT-005 (ADR-220) — the part of the group table that depends on the site: every group
+/// network with the sites its group applies at, and each site's default group.
+#[derive(Debug)]
+struct Scoped {
+    /// Every group network, most specific first.
+    nets: Vec<ScopedNet>,
+    /// A site's default: a group with `nodes` and no `networks`, by site.
+    defaults: Vec<(Box<str>, u16)>,
+    /// Every site a selector names, sorted.
+    sites: Vec<Box<str>>,
+    /// Every network a group with selectors lists.
+    listed: Arc<[Cidr]>,
+}
+
+#[derive(Debug)]
+struct ScopedNet {
+    net: Cidr,
+    group: u16,
+    /// `None`: the group has no selector and applies at every site.
+    sites: Option<Box<[Box<str>]>>,
+}
+
+impl ScopedNet {
+    /// Whether the group applies at `site` (`None`: a site no selector names).
+    fn selects(&self, site: Option<&str>) -> bool {
+        match &self.sites {
+            None => true,
+            Some(list) => site.is_some_and(|s| !s.is_empty() && list.iter().any(|x| &**x == s)),
+        }
+    }
 }
 
 impl Default for ClientTable {
@@ -611,11 +653,71 @@ impl Group {
     }
 }
 
+/// REQ: FLT-005 (ADR-220) — what the groups' site selectors decide, `None` while no group has one.
+/// Groups are numbered as `cfg.group` lists them, which is how [`ClientTable`] numbers them too.
+fn scoped_of(cfg: &Config) -> Option<Arc<Scoped>> {
+    if cfg.group.iter().all(|g| g.nodes.is_empty()) {
+        return None;
+    }
+    let mut nets = Vec::new();
+    let mut defaults: Vec<(Box<str>, u16)> = Vec::new();
+    let mut sites: Vec<Box<str>> = Vec::new();
+    let mut listed: Vec<Cidr> = Vec::new();
+    for (i, g) in cfg.group.iter().enumerate() {
+        let Ok(gi) = u16::try_from(i) else { break };
+        // A group with selectors applies at the sites they name; a selector that names none (a
+        // configuration that wasn't checked) makes the group apply nowhere.
+        let own: Option<Vec<Box<str>>> = (!g.nodes.is_empty()).then(|| {
+            g.nodes
+                .iter()
+                .filter_map(|n| wayline_config::group_site(n.as_str()))
+                .map(Box::from)
+                .collect()
+        });
+        if let Some(own) = &own {
+            sites.extend(own.iter().cloned());
+            if g.networks.is_empty() && g.name.as_str() != "default" {
+                for s in own {
+                    if !defaults.iter().any(|(d, _)| d == s) {
+                        defaults.push((s.clone(), gi));
+                    }
+                }
+            }
+            listed.extend(g.networks.iter().copied());
+        }
+        nets.extend(g.networks.iter().map(|n| ScopedNet {
+            net: *n,
+            group: gi,
+            sites: own.clone().map(Vec::into_boxed_slice),
+        }));
+    }
+    nets.sort_by_key(|n| std::cmp::Reverse(n.net.prefix));
+    sites.sort();
+    sites.dedup();
+    listed.sort_by_key(ToString::to_string);
+    listed.dedup();
+    Some(Arc::new(Scoped {
+        nets,
+        defaults,
+        sites,
+        listed: listed.into(),
+    }))
+}
+
 impl ClientTable {
     /// Builds the table. The config is assumed validated (`wayline config check` rules);
     /// unparseable keys and unknown groups are skipped.
-    #[allow(clippy::too_many_lines)] // one pass over the groups, then the clients, then the keys
     pub fn from_config(cfg: &Config) -> Self {
+        Self::for_site(cfg, cfg.cluster.site.as_str())
+    }
+
+    /// REQ: FLT-005 (ADR-220) — [`Self::from_config`] for a node of `site`: the groups with `nodes`
+    /// apply only where one of their `site:` selectors names `site`, and a group with `nodes` and no
+    /// `networks` is what a device nothing else places gets. The decision is made here, once, so
+    /// [`Self::identify`] is the code it always was. No group is ever left out of the table: the
+    /// group numbers are the same for every site.
+    #[allow(clippy::too_many_lines)] // one pass over the groups, then the clients, then the keys
+    pub fn for_site(cfg: &Config, site: &str) -> Self {
         let mut groups: Vec<Group> = cfg.group.iter().map(Group::from_config).collect();
         let default_idx = if let Some(i) = groups.iter().position(|g| &*g.name == "default") {
             i
@@ -661,7 +763,10 @@ impl ClientTable {
             trust_mac: cfg.clients.trust_edns_mac_from.clone(),
             router_macs: cfg.clients.router_macs,
             default_group: [u16::try_from(default_idx).unwrap_or(0)],
-            default_names: vec!["default".into()],
+            unplaced: [u16::try_from(default_idx).unwrap_or(0)],
+            unplaced_names: ["default".into()],
+            site: site.into(),
+            scoped: scoped_of(cfg),
             clients: Vec::new(),
             groups: Vec::new(),
             any_answers,
@@ -718,7 +823,141 @@ impl ClientTable {
         t.group_nets
             .sort_by_key(|(n, _)| std::cmp::Reverse(n.prefix));
         t.groups = groups;
+        // REQ: FLT-005 (ADR-220) — with site selectors, the networks and the default are the ones
+        // of this site's groups.
+        if t.scoped.is_some() {
+            t.retarget(site);
+        }
         t
+    }
+
+    /// REQ: FLT-005 (ADR-220) — this table as a node of `site` has it: the networks of the groups
+    /// that apply there, and the site's default group. The groups, their numbers and every other
+    /// part are the same.
+    fn retarget(&mut self, site: &str) {
+        self.site = site.into();
+        let Some(s) = &self.scoped else {
+            return;
+        };
+        let at = Some(site);
+        self.group_nets = s
+            .nets
+            .iter()
+            .filter(|n| n.selects(at))
+            .map(|n| (n.net, n.group))
+            .collect();
+        let unplaced = s
+            .defaults
+            .iter()
+            .find(|(d, _)| !site.is_empty() && &**d == site)
+            .map_or(self.default_group[0], |(_, g)| *g);
+        self.unplaced = [unplaced];
+        self.unplaced_names = [self
+            .groups
+            .get(usize::from(unplaced))
+            .map_or_else(|| "default".into(), |g| g.name.clone())];
+    }
+
+    /// REQ: FLT-005, OBS-024 (ADR-220) — this table as a node of `site` would have it: for reading
+    /// what another site gives a device (the Clients page, `explain`, the change simulator). The
+    /// group numbers are this table's.
+    #[must_use]
+    pub fn at_site(&self, site: &str) -> Self {
+        let mut t = self.clone();
+        t.retarget(site);
+        t
+    }
+
+    /// The site this table was built for.
+    pub fn site(&self) -> &str {
+        &self.site
+    }
+
+    /// REQ: FLT-005 (ADR-220) — whether any group has `nodes`: whether what a device gets can
+    /// depend on the site.
+    pub fn site_scoped(&self) -> bool {
+        self.scoped.is_some()
+    }
+
+    /// REQ: FLT-005 (ADR-220) — the sites the groups' selectors name, sorted.
+    pub fn sites(&self) -> Vec<&str> {
+        self.scoped
+            .as_ref()
+            .map(|s| s.sites.iter().map(|x| &**x).collect())
+            .unwrap_or_default()
+    }
+
+    /// REQ: FLT-006, FLT-005 (ADR-183, ADR-220) — every network a group with `nodes` lists: the
+    /// MAC addresses routers report identify no device inside them. Empty without selectors.
+    pub fn site_scoped_networks(&self) -> Arc<[Cidr]> {
+        // One empty list for every table without selectors: a few atomic operations to take.
+        static NONE: std::sync::OnceLock<Arc<[Cidr]>> = std::sync::OnceLock::new();
+        if let Some(s) = &self.scoped {
+            return Arc::clone(&s.listed);
+        }
+        Arc::clone(NONE.get_or_init(|| Arc::from(Vec::new())))
+    }
+
+    /// REQ: FLT-005 (ADR-220) — whether a group with `nodes` selects `site`.
+    pub fn selects_site(&self, site: &str) -> bool {
+        !site.is_empty()
+            && self
+                .scoped
+                .as_ref()
+                .is_some_and(|s| s.sites.iter().any(|x| &**x == site))
+    }
+
+    /// REQ: FLT-005, OBS-024 (ADR-220) — the group (its number) that the address alone gives a
+    /// device at `site` (`None`: a site no selector names): the group of the most specific network
+    /// that applies there, else the site's default, else `default`.
+    pub fn address_group_at(&self, ip: IpAddr, site: Option<&str>) -> u16 {
+        let ip = ip.to_canonical();
+        let Some(s) = &self.scoped else {
+            return self.network_group(ip).unwrap_or(self.default_group[0]);
+        };
+        s.nets
+            .iter()
+            .find(|n| n.net.contains(ip) && n.selects(site))
+            .map(|n| n.group)
+            .or_else(|| {
+                site.filter(|x| !x.is_empty())
+                    .and_then(|x| s.defaults.iter().find(|(d, _)| &**d == x).map(|(_, g)| *g))
+            })
+            .unwrap_or(self.default_group[0])
+    }
+
+    /// REQ: FLT-005, OBS-024 (ADR-220) — whether the group an address gives a device is not the
+    /// same at every site.
+    pub fn depends_on_site(&self, ip: IpAddr) -> bool {
+        let Some(s) = &self.scoped else {
+            return false;
+        };
+        let first = self.address_group_at(ip, None);
+        s.sites
+            .iter()
+            .any(|x| self.address_group_at(ip, Some(x)) != first)
+    }
+
+    /// REQ: FLT-005, OBS-024 (ADR-220) — the group (its number) the address alone gives a device at
+    /// each site a selector names, and at any other site (`None`): what a page that reads groups for
+    /// every site lists. One entry (`None`) without selectors.
+    pub fn address_groups_by_site(&self, ip: IpAddr) -> Vec<(Option<&str>, u16)> {
+        let mut out: Vec<(Option<&str>, u16)> = self
+            .sites()
+            .into_iter()
+            .map(|s| (Some(s), self.address_group_at(ip, Some(s))))
+            .collect();
+        out.push((None, self.address_group_at(ip, None)));
+        out
+    }
+
+    /// REQ: FLT-005, OBS-024 (ADR-220) — `id` with the group nothing placed it in made explicit
+    /// (in this table's numbers), for the code that reads an identity made by another table.
+    pub fn pin(&self, id: Identity) -> Identity {
+        Identity {
+            net: id.net.or(Some(self.unplaced[0])),
+            ..id
+        }
     }
 
     /// True if some client is identified by MAC, so the neighbor table is worth reading.
@@ -858,7 +1097,7 @@ impl ClientTable {
             _ => id
                 .net
                 .and_then(|g| self.single.get(usize::from(g)))
-                .map_or(&self.default_group, |s| s.as_slice()),
+                .map_or(&self.unplaced, |s| s.as_slice()),
         }
     }
 
@@ -869,7 +1108,7 @@ impl ClientTable {
             _ => id
                 .net
                 .and_then(|g| self.single_names.get(usize::from(g)))
-                .map_or(&self.default_names, |s| s.as_slice()),
+                .map_or(&self.unplaced_names, |s| s.as_slice()),
         }
     }
 

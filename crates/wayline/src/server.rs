@@ -342,6 +342,9 @@ pub(crate) struct MacInputs {
     router_macs: bool,
     own: Arc<crate::devices::Leases>,
     peers: Arc<crate::devices::PeerMacs>,
+    /// REQ: FLT-006, FLT-005 (ADR-183, ADR-220) — the networks groups with `nodes` list: inside
+    /// them, the MAC addresses routers report identify no device.
+    scoped: Arc<[wayline_config::Cidr]>,
 }
 
 impl MacInputs {
@@ -353,6 +356,7 @@ impl MacInputs {
             router_macs: state.policy.clients.router_macs(),
             own: p.router_leases.load_full(),
             peers: p.peer_router_macs.load_full(),
+            scoped: state.policy.clients.site_scoped_networks(),
         }
     }
 
@@ -375,7 +379,9 @@ pub(crate) fn should_rebuild(kernel_read: bool, last: Option<&MacInputs>, now: &
         || last.uses_macs != now.uses_macs
         || last.router_macs != now.router_macs
         || (now.uses_routers()
-            && (!Arc::ptr_eq(&last.own, &now.own) || !Arc::ptr_eq(&last.peers, &now.peers)))
+            && (!Arc::ptr_eq(&last.own, &now.own)
+                || !Arc::ptr_eq(&last.peers, &now.peers)
+                || last.scoped != now.scoped))
 }
 
 /// REQ: FLT-006 (ADR-183) — builds the table from the kernel's entries and, while they are in
@@ -388,7 +394,7 @@ pub(crate) fn rebuild_now(
 ) -> Arc<wayline_policy::MacTable> {
     let bindings = inputs
         .uses_routers()
-        .then(|| crate::devices::router_bindings(&inputs.own, &inputs.peers));
+        .then(|| crate::devices::router_bindings_for(&inputs.own, &inputs.peers, &inputs.scoped));
     p.neighbors
         .swap(crate::devices::build_table(kernel, bindings.as_ref()))
 }
@@ -2633,6 +2639,7 @@ mod tests {
             router_macs: true,
             own: Arc::default(),
             peers: Arc::default(),
+            scoped: Arc::from(Vec::new()),
         };
         assert!(should_rebuild(false, None, &base), "the first look");
         assert!(!should_rebuild(false, Some(&base), &base.clone()), "idle");
@@ -2687,6 +2694,29 @@ mod tests {
             &MacInputs {
                 own: Arc::default(),
                 ..setting_off.clone()
+            }
+        ));
+        // REQ: FLT-005, FLT-006 (ADR-220) — the networks groups with `nodes` list: a reload that
+        // changes them builds the table again, but only while router entries are in use.
+        let net = wayline_config::Cidr::parse("10.0.0.0/28").unwrap();
+        let scoped = MacInputs {
+            scoped: Arc::from(vec![net]),
+            ..base.clone()
+        };
+        assert!(
+            should_rebuild(false, Some(&base), &scoped),
+            "networks listed"
+        );
+        assert!(
+            !should_rebuild(false, Some(&scoped), &scoped.clone()),
+            "unchanged"
+        );
+        assert!(!should_rebuild(
+            false,
+            Some(&off),
+            &MacInputs {
+                scoped: Arc::from(vec![net]),
+                ..off.clone()
             }
         ));
     }
