@@ -34,6 +34,7 @@
 <section id="what">
   <h2>What a language pack is</h2>
   <p>The web UI is written in English, and English never waits for a translation. A language pack is a plain data file, <code>&lt;tag&gt;.json</code>, with your translation of the UI's texts. A text you have not translated, or one the check cannot accept, shows in English.</p>
+  <p><b>Some English is plain on purpose, so leave it.</b> The in-app help, which is the tooltip and the panel of each <b class="ui">?</b> button, and what the server says (error details and alert text) are not in a pack: they stay in English on a translated page, the help marked as English text, and the card's count of translated texts leaves them out. So do the test pack's own banner, confirmation and buttons, and names and values.</p>
   <p>Inside, each part of the UI is a list of pairs: the English first, your translation second. A part (a <i>context</i>) is named after the page or component that shows it, such as <code>cache</code>.</p>
 <pre><code>{
   "cache": [
@@ -246,7 +247,7 @@ i18n: 2 failure(s)</code></pre>
     <li><b>Long text.</b> Buttons, table headings and menus at a phone's width of about 360 px.</li>
     <li><b>Counts.</b> A page that shows 0, 1, 2, 5 or 21 of something: does each form read right?</li>
     <li><b>Right to left.</b> Not ready. The card says <q>The layout isn't ready for right-to-left languages yet.</q> for such a language, so judge the words, not the layout.</li>
-    <li><b>Text that is still English.</b> Open the UI with <code>?lang=en-XA</code>. The translation layer is the code that looks each text up in the language pack. Every text that goes through it shows with accented letters and a few dots at the end, about a third longer, so <code>Holds {n}</code> reads <code>Ĥóļðš {n}···</code>. A text in plain English is not on the layer yet, and a translation cannot reach it: tell the maintainers in an issue. Some English is plain on purpose, so leave it. That is the test pack's own banner, confirmation and buttons, what the server says (error details and alert text), the in-app help, and names and values.</li>
+    <li><b>Text that is still English.</b> Open the UI with <code>?lang=en-XA</code>. The translation layer is the code that looks each text up in the language pack. Every text that goes through it shows with accented letters and a few dots at the end, about a third longer, so <code>Holds {n}</code> reads <code>Ĥóļðš {n}···</code>. A text in plain English is not on the layer yet, and a translation cannot reach it: tell the maintainers in an issue. Some English is plain on purpose: see <a href="#what">What a language pack is</a> for which.</li>
   </ul>
   <p>A developer with a checkout has a second way. A language that is in the manifest is built into the UI with <code>"offered": false</code>. Then <code>?lang=&lt;tag&gt;</code> shows it for one page load, though it is not offered. <code>ui/README.md</code> has the commands to run the UI from the repository.</p>
 </section>

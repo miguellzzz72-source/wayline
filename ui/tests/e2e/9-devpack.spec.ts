@@ -6,7 +6,7 @@
 // alone, as 1-ui.spec.ts does), keep the cookies only, and give each test a fresh context: no pack reaches another
 // test. On the server they create one viewer of their own and sign in and out; nothing about a pack reaches it.
 // (The parts that need no browser are 7-devpack.spec.ts.)
-import { expect, test, type Browser, type BrowserContext, type Page, type Route } from '@playwright/test';
+import { expect, test, type Browser, type BrowserContext, type Locator, type Page, type Route } from '@playwright/test';
 import { createHash } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
@@ -1352,6 +1352,75 @@ test('api_013 the check screen shows pack text inert', async ({ browser }) => {
   await expect(list.filter({ hasText: 'connecter' }).first()).toContainText('<b>Se</b> connecter');
   expect(await s.page.getByTestId('devpack-broken').locator('li b').count()).toBe(0);
   await done(s);
+});
+
+// REQ: API-013 (ADR-190) — "N of M texts translated" counts the messages of the layer: the card says what it leaves out, in the language of the page.
+test('api_013 the card says what its count of translated texts leaves out', async ({ browser }) => {
+  const s = await fresh(browser);
+  await openCard(s.page);
+  await chooseFile(s.page, FR_TEXT);
+  await expect(s.page.getByTestId('devpack-summary')).toContainText('texts translated');
+  await expect(s.page.getByTestId('devpack-not-counted')).toHaveText("Not in this count: the in-app help, and the server's own messages. They stay in English.");
+  await done(s);
+});
+
+// REQ: API-012 (ADR-189) — the in-app help's topic text is English text on a page in another language, and the page says so (`lang="en"` on the
+// title and on each element that shows topic text); the panel's own words (its headings, the sentence around the DNS term, the flow diagram, the
+// documentation link) are the page's and keep its language. On an English page, and under the pseudo-locale (English computed from the messages),
+// nothing in the help is marked. The topic is one that has every part and a diagram.
+test("api_012 the help's topic text and its title are marked as English text on a page in another language, the panel's own words are not", async ({ browser }) => {
+  const open = async (page: Page) => {
+    await page.locator('button[data-help="how-it-works"]').first().click();
+    const panel = page.getByTestId('help-panel');
+    await expect(panel).toBeVisible();
+    // The parts the topic has: a lead, a diagram, three headings each with a paragraph, the term and the link.
+    await expect(panel.locator('h3')).toHaveCount(3);
+    await expect(panel.locator('h3 + p')).toHaveCount(3);
+    await expect(panel.locator('figure.flow')).toHaveCount(1);
+    await expect(panel.locator('p.muted b')).toHaveCount(1);
+    await expect(panel.locator('a[target="_blank"]')).toHaveCount(1);
+    return panel;
+  };
+  // The language of an element as a reader of the page takes it: its own `lang`, or the nearest one above it.
+  const effective = (el: Locator) => el.evaluate((e) => e.closest('[lang]')?.getAttribute('lang') ?? null);
+  const own = (el: Locator) => el.evaluate((e) => e.getAttribute('lang'));
+  const english = await fresh(browser);
+  await english.page.goto('/#/');
+  await expect(english.page.locator('html')).toHaveAttribute('lang', 'en');
+  await open(english.page);
+  await expect(english.page.locator('.drawer [lang]'), 'English').toHaveCount(0);
+  await done(english);
+  const pseudo = await fresh(browser);
+  await pseudo.page.goto('/?lang=en-XA#/');
+  await expect(pseudo.page.locator('html')).toHaveAttribute('lang', 'en-XA');
+  await open(pseudo.page);
+  await expect(pseudo.page.locator('.drawer [lang]'), 'the pseudo-locale').toHaveCount(0);
+  await done(pseudo);
+  const french = await fresh(browser);
+  await storePack(french.page, FR_TEXT);
+  await french.page.goto('/#/');
+  await expect(french.page.locator('html')).toHaveAttribute('lang', 'fr');
+  const panel = await open(french.page);
+  const drawer = french.page.locator('.drawer');
+  // The topic's text, and the title: English.
+  expect(await effective(french.page.locator('.drawer header h2')), 'title').toBe('en');
+  expect(await own(french.page.locator('.drawer header h2')), 'title, its own mark').toBe('en');
+  expect(await effective(panel.locator('p.lead')), 'summary').toBe('en');
+  const paragraphs = panel.locator('h3 + p');
+  for (let i = 0; i < 3; i++) expect(await effective(paragraphs.nth(i)), `the paragraph after heading ${i + 1}`).toBe('en');
+  expect(await effective(panel.locator('p.muted b')), 'the term').toBe('en');
+  // The panel's own words and the diagram: the page's language.
+  expect(await effective(panel), 'the panel').toBe('fr');
+  const headings = panel.locator('h3');
+  for (let i = 0; i < 3; i++) expect(await effective(headings.nth(i)), `heading ${i + 1}`).toBe('fr');
+  expect(await effective(panel.locator('p.muted')), 'the sentence around the term').toBe('fr');
+  expect(await effective(panel.locator('figure.flow')), 'the diagram').toBe('fr');
+  expect(await effective(panel.locator('figure.flow figcaption')), 'the diagram sentence').toBe('fr');
+  expect(await effective(panel.locator('a[target="_blank"]')), 'the documentation link').toBe('fr');
+  // Marks sit on the title and the topic text only: the title, the summary, three paragraphs and the term.
+  await expect(drawer.locator('[lang]')).toHaveCount(6);
+  expect(await own(drawer), 'the dialog').toBeNull();
+  await done(french);
 });
 
 test('api_013 a refused file says why and stores nothing', async ({ browser }) => {
