@@ -12,7 +12,7 @@
 //! hour rollups, the cluster's heartbeats, the change markers, the probes).
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use axum::Router;
@@ -32,7 +32,8 @@ mod assemble;
 pub mod parts;
 pub use assemble::{Inputs, LabelledPart, Thresholds, assemble, bound_ms, fit_summary};
 
-/// How long an answer is kept for the same range, detail, and scope.
+/// How long an answer is kept for the same range, detail, and scope, counted from the moment it
+/// is worked out (a computation that is still running is kept as long as it runs).
 pub const MEMO_TTL: Duration = Duration::from_secs(10);
 /// The most answers kept at once (the oldest goes first): 16 full answers of a few hundred KiB
 /// at most, for 10 s.
@@ -951,7 +952,11 @@ type Outcome = Option<Result<Arc<Answer>, Problem>>;
 /// One answer being worked out, or kept.
 #[derive(Debug)]
 struct Slot {
+    /// When it was asked for (the oldest goes first when the store is full).
     made: Instant,
+    /// When its outcome arrived, set once just before the outcome is sent. An answer is kept from
+    /// then; until then the slot is still running, and the limit is what ends that.
+    ended: Arc<OnceLock<Instant>>,
     done: tokio::sync::watch::Receiver<Outcome>,
 }
 
@@ -964,11 +969,19 @@ impl Slot {
             None => self.done.has_changed().is_err(),
         }
     }
+
+    /// REQ: OBS-045, CLU-004 (ADR-225) — whether the next caller shares this slot: it is still
+    /// being worked out (a second read of the same thing would only take the other turn on a
+    /// disk that is already slow), or it came in with an answer less than `ttl` ago.
+    fn keeps(&self, ttl: Duration) -> bool {
+        !self.failed() && self.ended.get().is_none_or(|t| t.elapsed() < ttl)
+    }
 }
 
 /// REQ: OBS-045, CLU-004 (ADR-225) — recent answers, by range, detail, and the nodes a scope
-/// resolves to, each kept [`MEMO_TTL`]: the first caller starts working one out and everyone
-/// who asks meanwhile waits for that one (a single flight), so a page, several walls, and an
+/// resolves to, each kept [`MEMO_TTL`] from the moment it arrives: the first caller starts
+/// working one out and everyone who asks meanwhile waits for that one (a single flight, however
+/// long it takes: one still running is never started again), so a page, several walls, and an
 /// agent cost one cluster read. The work is detached from the request that started it: a caller
 /// that goes away doesn't stop it, and the next caller waits for it instead of starting another.
 /// At most [`MAX_COMPUTING`] are worked out at once on a node, whatever the keys, and one that
@@ -979,6 +992,8 @@ pub(crate) struct Memo {
     slots: Mutex<HashMap<MemoKey, Arc<Slot>>>,
     computing: Arc<tokio::sync::Semaphore>,
     limit: Duration,
+    /// How long an answer is kept once it is in.
+    ttl: Duration,
     /// Callers waiting on an answer now (tests count them).
     #[cfg(test)]
     pub(crate) waiting: std::sync::atomic::AtomicUsize,
@@ -997,6 +1012,7 @@ impl Default for Memo {
             slots: Mutex::default(),
             computing: Arc::new(tokio::sync::Semaphore::new(MAX_COMPUTING)),
             limit: COMPUTE_LIMIT,
+            ttl: MEMO_TTL,
             #[cfg(test)]
             waiting: std::sync::atomic::AtomicUsize::new(0),
         }
@@ -1012,6 +1028,7 @@ async fn compute_into<F, Fut>(
     computing: Arc<tokio::sync::Semaphore>,
     limit: Duration,
     tx: tokio::sync::watch::Sender<Outcome>,
+    ended: Arc<OnceLock<Instant>>,
     compute: F,
 ) where
     F: FnOnce(tokio::sync::OwnedSemaphorePermit) -> Fut,
@@ -1036,6 +1053,8 @@ async fn compute_into<F, Fut>(
             "the overview couldn't be worked out in time: try again in a moment",
         ))
     });
+    // The answer's age counts from here, and before anyone can see it.
+    let _ = ended.set(Instant::now());
     let _ = tx.send(Some(r));
 }
 
@@ -1045,6 +1064,15 @@ impl Memo {
     pub(crate) fn with_limit(limit: Duration) -> Self {
         Self {
             limit,
+            ..Self::default()
+        }
+    }
+
+    /// The same, keeping an answer for another time (tests).
+    #[cfg(test)]
+    pub(crate) fn with_ttl(ttl: Duration) -> Self {
+        Self {
+            ttl,
             ..Self::default()
         }
     }
@@ -1064,7 +1092,7 @@ impl Memo {
     {
         let mut done = {
             let mut m = self.slots.lock().unwrap_or_else(PoisonError::into_inner);
-            m.retain(|_, s| s.made.elapsed() < MEMO_TTL && !s.failed());
+            m.retain(|_, s| s.keeps(self.ttl));
             if let Some(s) = m.get(&key) {
                 s.done.clone()
             } else {
@@ -1075,10 +1103,12 @@ impl Memo {
                     m.remove(&oldest);
                 }
                 let (tx, rx) = tokio::sync::watch::channel(None);
+                let ended = Arc::new(OnceLock::new());
                 m.insert(
                     key,
                     Arc::new(Slot {
                         made: Instant::now(),
+                        ended: Arc::clone(&ended),
                         done: rx.clone(),
                     }),
                 );
@@ -1086,6 +1116,7 @@ impl Memo {
                     Arc::clone(&self.computing),
                     self.limit,
                     tx,
+                    ended,
                     compute,
                 ));
                 rx

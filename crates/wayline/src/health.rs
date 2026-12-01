@@ -868,7 +868,7 @@ mod tests {
         assert_eq!(ns.params.get("listeners"), Some(&P::from(2_u64)));
     }
 
-    // REQ: OBS-040, OBS-015, DOC-001 (ADR-225) — the page's author finds every reason's parameters
+    // REQ: OBS-040, OBS-015, DOC-006 (ADR-225) — the page's author finds every reason's parameters
     // in one place: `docs/running.md` has a row for each of the 18 codes that names each of its
     // parameters (the ones the code really sets, from the fixtures of the other tests).
     #[test]
