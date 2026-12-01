@@ -61,7 +61,7 @@
       <p>Each node asks its own listeners a question every 30 seconds. The <b>Upstreams</b> page's <b>Answer quality</b> card shows each upstream's DNSSEC verdicts and the error codes it attaches.</p>
     </div>
   </div>
-  <p class="muted">The same health answer is at <code>GET /api/v1/system/health</code>; <code>GET /api/v1/health/overview</code> puts it in one sentence with the signals, each node's and upstream's state, and what changed over a range. Details: <a href="https://github.com/miguellzzz72-source/wayline/blob/main/docs/running.md#service-health-overview">Service health overview</a>, <a href="https://github.com/miguellzzz72-source/wayline/blob/main/docs/running.md#health">Health</a>, <a href="https://github.com/miguellzzz72-source/wayline/blob/main/docs/running.md#query-log">Query log</a>, <a href="https://github.com/miguellzzz72-source/wayline/blob/main/docs/running.md#host-resources">Host resources</a>.</p>
+  <p class="muted">The same health answer is at <code>GET /api/v1/system/health</code>; <code>GET /api/v1/health/overview</code> puts it in one sentence with the signals, each node's and upstream's state, and what changed over a range. Details: <a href="https://github.com/miguellzzz72-source/wayline/blob/main/docs/running/web-ui-api-and-agents.md#service-health-overview">Service health overview</a>, <a href="https://github.com/miguellzzz72-source/wayline/blob/main/docs/running/web-ui-api-and-agents.md#health">Health</a>, <a href="https://github.com/miguellzzz72-source/wayline/blob/main/docs/running/monitoring.md#query-log">Query log</a>, <a href="https://github.com/miguellzzz72-source/wayline/blob/main/docs/running/monitoring.md#host-resources">Host resources</a>.</p>
 </section>
 
 <section id="prometheus">
@@ -105,9 +105,9 @@ grafanaDashboard:
     </div>
   </div>
   <div class="callout">
-    <p><b>From a latency spike to the query behind it.</b> Each bucket of <code>wayline_query_duration_seconds</code> carries an exemplar. Start Prometheus with <code>--enable-feature=exemplar-storage</code>, and the bundled dashboard shows them as dots. In Grafana's Prometheus data source, under <i>Exemplars</i>, add a link with label name <code>trace_id</code> and URL <code>https://&lt;your Wayline&gt;/#/queries?trace=${__value.raw}</code>. <a href="https://github.com/miguellzzz72-source/wayline/blob/main/docs/running.md#exemplars-and-traces">Exemplars and traces</a>.</p>
+    <p><b>From a latency spike to the query behind it.</b> Each bucket of <code>wayline_query_duration_seconds</code> carries an exemplar. Start Prometheus with <code>--enable-feature=exemplar-storage</code>, and the bundled dashboard shows them as dots. In Grafana's Prometheus data source, under <i>Exemplars</i>, add a link with label name <code>trace_id</code> and URL <code>https://&lt;your Wayline&gt;/#/queries?trace=${__value.raw}</code>. <a href="https://github.com/miguellzzz72-source/wayline/blob/main/docs/running/monitoring.md#exemplars-and-traces">Exemplars and traces</a>.</p>
   </div>
-  <p class="muted">The main metric names are in the <a href="https://github.com/miguellzzz72-source/wayline/blob/main/docs/running.md#monitoring">Monitoring docs</a>.</p>
+  <p class="muted">The main metric names are in the <a href="https://github.com/miguellzzz72-source/wayline/blob/main/docs/running/monitoring.md#monitoring">Monitoring docs</a>.</p>
 </section>
 
 <section id="slo">
@@ -141,7 +141,7 @@ window_days = 30             # 1 to 90</code></pre>
     <li><b>When it warns:</b> a <b>fast</b> burn (14.4× over 1 hour and 5 minutes) or a <b>slow</b> burn (6× over 6 hours and 30 minutes) turns the health icon amber and fires <code>slo_burn</code> alert rules. A pair needs at least 50 answers in its short window and 10 bad ones in its long window, so one SERVFAIL on a quiet night stays quiet.</li>
     <li><b>Where to look:</b> the dashboard's <b>Service level</b> card (Advanced view), the Grafana dashboard's <b>Service level</b> row, <code>GET /api/v1/stats/slo</code>, and the MCP tool <code>slo_status</code>.</li>
   </ul>
-  <p class="muted">What counts and how burn rates work: <a href="https://github.com/miguellzzz72-source/wayline/blob/main/docs/running.md#service-level-objectives">Service-level objectives</a>.</p>
+  <p class="muted">What counts and how burn rates work: <a href="https://github.com/miguellzzz72-source/wayline/blob/main/docs/running/monitoring.md#service-level-objectives">Service-level objectives</a>.</p>
 </section>
 
 <section id="alerts">
@@ -189,7 +189,7 @@ to = ["phone"]</code></pre>
       <p class="muted"><b>Where the file lives:</b> a path set in the UI or the API is under <code>/run/secrets/</code> (Docker and Compose secrets), <code>/etc/wayline-secrets/</code> (the Helm chart's <code>secretMounts</code>), or the data directory's <code>secrets/</code> folder; anything else is refused. After an upgrade, a destination made in the UI whose file is elsewhere stops sending (the log and the Alerts page say why) until an admin saves it with a file in one of those folders; then review the UI-made destinations that have a credential file. Paths in a node's own config files can be anywhere; a destination a node took from another (a replica, a promoted primary) is checked unless its own files define it the same way, so after a failover the new primary doesn't send to one whose file is elsewhere until the file moves into a folder or that node's files define it too. Prefer <code>https://</code> for a destination with a token: an <code>http://</code> host can be pointed elsewhere by anyone who may add local names.</p>
     </div>
   </div>
-  <p><b>Rules worth starting with:</b> <code>upstream_down</code>, <code>servfail_rate</code>, <code>list_failing</code>, <code>disk_full</code>, <code>slo_burn</code>, <code>probe_failing</code>, and <code>cert_expiring</code> if you serve encrypted DNS. In a cluster add <code>node_down</code>, and <code>sync_lag</code> with <code>for_secs</code> around 300 so a normal sync stays quiet. Every condition, and what each sends one alert per, is in the <a href="https://github.com/miguellzzz72-source/wayline/blob/main/docs/running.md#alerts">Alerts docs</a>.</p>
+  <p><b>Rules worth starting with:</b> <code>upstream_down</code>, <code>servfail_rate</code>, <code>list_failing</code>, <code>disk_full</code>, <code>slo_burn</code>, <code>probe_failing</code>, and <code>cert_expiring</code> if you serve encrypted DNS. In a cluster add <code>node_down</code>, and <code>sync_lag</code> with <code>for_secs</code> around 300 so a normal sync stays quiet. Every condition, and what each sends one alert per, is in the <a href="https://github.com/miguellzzz72-source/wayline/blob/main/docs/running/monitoring.md#alerts">Alerts docs</a>.</p>
   <ul>
     <li>A condition must hold for <code>for_secs</code> (60 by default) before it alerts, and a "Resolved" message follows when it clears. Anomalies, updates, new devices, pending plans, and failed rollouts go out once each.</li>
     <li><code>upstream_down</code> follows the open state only: while a benched upstream is probed again (by a query, or on a node without queries by a health check) it shows as half-open for that one attempt, so a check of the rules that lands then resolves the alert, and it fires again <code>for_secs</code> later if the upstream is still down.</li>
@@ -248,7 +248,7 @@ name = "siem"
 type = "syslog"                           # RFC 5424
 address = "udp://192.168.1.20:514"        # or tcp://, or tls://host:6514
 statuses = ["blocked"]                    # only blocks; empty means every event</code></pre>
-  <p class="muted">A destination that's slow or down drops events and counts them (<code>wayline_sink_dropped_total</code>, <code>wayline_dnstap_dropped_total</code>, <code>wayline_traces_total{result="dropped"}</code>). Webhook sinks can keep refused batches on disk with <code>spill_max_bytes</code>. Every option: <a href="https://github.com/miguellzzz72-source/wayline/blob/main/docs/running.md#opentelemetry-otlp">OpenTelemetry</a>, <a href="https://github.com/miguellzzz72-source/wayline/blob/main/docs/running.md#event-sinks">Event sinks</a>, <a href="https://github.com/miguellzzz72-source/wayline/blob/main/docs/running.md#dnstap">dnstap</a>.</p>
+  <p class="muted">A destination that's slow or down drops events and counts them (<code>wayline_sink_dropped_total</code>, <code>wayline_dnstap_dropped_total</code>, <code>wayline_traces_total{result="dropped"}</code>). Webhook sinks can keep refused batches on disk with <code>spill_max_bytes</code>. Every option: <a href="https://github.com/miguellzzz72-source/wayline/blob/main/docs/running/monitoring.md#opentelemetry-otlp">OpenTelemetry</a>, <a href="https://github.com/miguellzzz72-source/wayline/blob/main/docs/running/monitoring.md#event-sinks">Event sinks</a>, <a href="https://github.com/miguellzzz72-source/wayline/blob/main/docs/running/monitoring.md#dnstap">dnstap</a>.</p>
 </section>
 
 <section id="exclusions">
@@ -277,7 +277,7 @@ clients = ["192.168.1.10", "10.20.0.0/24"]               # addresses or networks
     <li>It applies from the next query on, on every node of a cluster (<code>[exclusions]</code> is shared). Queries logged before stay.</li>
     <li>The dashboard's totals leave excluded queries out, so they'll be lower than Prometheus's. <code>wayline_queries_excluded_total</code> counts them.</li>
   </ul>
-  <div class="callout"><p><b>Hiding names or devices for privacy instead?</b> Use <code>[telemetry.qlog] privacy_level</code>: <code>1</code> hashes names, <code>2</code> also drops client addresses, <code>3</code> keeps no per-query log. Counts, graphs, and latency keep working, but anomaly detection and new-device alerts are off at 1 and above. <a href="https://github.com/miguellzzz72-source/wayline/blob/main/docs/running.md#query-log">Privacy levels</a>.</p></div>
+  <div class="callout"><p><b>Hiding names or devices for privacy instead?</b> Use <code>[telemetry.qlog] privacy_level</code>: <code>1</code> hashes names, <code>2</code> also drops client addresses, <code>3</code> keeps no per-query log. Counts, graphs, and latency keep working, but anomaly detection and new-device alerts are off at 1 and above. <a href="https://github.com/miguellzzz72-source/wayline/blob/main/docs/running/monitoring.md#query-log">Privacy levels</a>.</p></div>
 </section>
 
 <section id="internal-names">
@@ -301,14 +301,14 @@ internal_names = ["lan", "home.arpa"]</code></pre>
     <li>Press <b>Acknowledge</b> on the card (or <b>Acknowledge all</b>). It stops counting as new: the sidebar badge and anomaly alerts skip it. <b>Show acknowledged</b> shows it again with who acknowledged it, when, and the note; <b>Undo acknowledge</b> takes it back.</li>
   </ol>
   <p class="muted">It needs the operator role and is recorded in the audit log. API: <code>POST /api/v1/analytics/anomalies/acknowledge</code> with the finding's <code>id</code>; MCP: <code>acknowledge_anomalies</code>. An acknowledgement on any node reaches every node within seconds.</p>
-  <p><b>A TV or NAS that looks up every address on your network?</b> That is a <b>Sweep of local addresses</b>, a kind of finding of its own. Choose <b>Mute for this device…</b> on it: its hourly sweep stops counting, and a real burst of failed lookups from the same device still does. A mute made for it before 0.9 names <b>Burst of failed lookups</b> and no longer covers it; the finding points that mute out. Details: <a href="https://github.com/miguellzzz72-source/wayline/blob/main/docs/running.md#muting-a-kind-of-finding-for-a-device">Muting a kind of finding</a>.</p>
+  <p><b>A TV or NAS that looks up every address on your network?</b> That is a <b>Sweep of local addresses</b>, a kind of finding of its own. Choose <b>Mute for this device…</b> on it: its hourly sweep stops counting, and a real burst of failed lookups from the same device still does. A mute made for it before 0.9 names <b>Burst of failed lookups</b> and no longer covers it; the finding points that mute out. Details: <a href="https://github.com/miguellzzz72-source/wayline/blob/main/docs/running/monitoring.md#muting-a-kind-of-finding-for-a-device">Muting a kind of finding</a>.</p>
   <p><b>Too noisy, or too quiet?</b> Tune detection, or ignore domains you expect:</p>
 <pre><code>[telemetry.anomaly]
 enabled = true
 learning_days = 7
 sensitivity = "normal"         # low | normal | high
 ignore_domains = ["apple.com"] # never reported (e.g. expected connectivity checks)</code></pre>
-  <p class="muted">To hear about findings, add an alert rule with <code>when = "anomaly"</code>. Details: <a href="https://github.com/miguellzzz72-source/wayline/blob/main/docs/running.md#device-anomalies">Device anomalies</a>.</p>
+  <p class="muted">To hear about findings, add an alert rule with <code>when = "anomaly"</code>. Details: <a href="https://github.com/miguellzzz72-source/wayline/blob/main/docs/running/monitoring.md#device-anomalies">Device anomalies</a>.</p>
 </section>
 
 <section id="probes">
@@ -326,7 +326,7 @@ targets = ["udp://192.168.5.112:53"]     # extra: by IP, e.g. a load balancer's 
     <li>Two failures in a row turn the health icon amber; an expired certificate turns it red. Alert on it with <code>probe_failing</code> and <code>cert_expiring</code> rules.</li>
     <li>Probe queries stay out of the query log, top lists, device analytics, and event sinks.</li>
   </ul>
-  <p class="muted">Details: <a href="https://github.com/miguellzzz72-source/wayline/blob/main/docs/running.md#listener-checks">Listener checks</a>.</p>
+  <p class="muted">Details: <a href="https://github.com/miguellzzz72-source/wayline/blob/main/docs/running/monitoring.md#listener-checks">Listener checks</a>.</p>
 </section>
 
 <section id="which">
