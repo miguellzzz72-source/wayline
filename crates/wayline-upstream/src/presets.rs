@@ -391,4 +391,99 @@ mod tests {
         assert_eq!(exp.upstream.len(), 2);
         assert!(exp.upstream.iter().all(|u| u.url.starts_with("udp://1.")));
     }
+
+    #[test]
+    fn ups_004_names_are_unique() {
+        let c = catalog().unwrap();
+        let mut names: Vec<_> = c.iter().map(|p| p.name.as_str()).collect();
+        names.sort_unstable();
+        let n = names.len();
+        names.dedup();
+        assert_eq!(names.len(), n, "duplicate preset names");
+    }
+
+    fn urls(p: &Preset) -> Vec<&str> {
+        p.endpoint.iter().map(|e| e.url.as_str()).collect()
+    }
+
+    #[test]
+    fn ups_004_alidns_lists_the_documented_free_service_addresses() {
+        let p = find("alidns").expect("missing alidns");
+        // Plain DNS only: the addresses the provider documents for its free service.
+        assert_eq!(
+            urls(p),
+            [
+                "udp://223.5.5.5",
+                "udp://223.6.6.6",
+                "udp://[2400:3200::1]",
+                "udp://[2400:3200:baba::1]",
+            ]
+        );
+        assert_eq!(p.filtering, Filtering::None);
+        assert!(p.params.is_empty());
+        assert!(p.name.contains("mainland China"), "{}", p.name);
+        // Not stated in the documentation: neither claimed.
+        assert!(!p.dnssec && !p.ecs);
+    }
+
+    #[test]
+    fn ups_004_dnspod_lists_the_documented_public_dns_endpoints() {
+        let p = find("dnspod").expect("missing dnspod");
+        assert_eq!(
+            urls(p),
+            [
+                "udp://119.29.29.29",
+                "udp://[2402:4e00::]",
+                "udp://[2402:4e00:1::]",
+                "tls://dot.pub",
+                "https://doh.pub/dns-query",
+            ]
+        );
+        assert_eq!(p.filtering, Filtering::None);
+        assert!(p.params.is_empty());
+        assert!(p.name.contains("mainland China"), "{}", p.name);
+        // The documentation says its resolvers support ECS; it says nothing about DNSSEC.
+        assert!(p.ecs && !p.dnssec);
+    }
+
+    #[test]
+    fn ups_004_alidns_and_dnspod_expand_to_valid_config() {
+        // (preset, number of transports it offers, number of hostname endpoints)
+        for (id, transports, hostnames) in [("alidns", 1, 0), ("dnspod", 3, 2)] {
+            let p = find(id).unwrap();
+            let exp = p.expand(&ExpandOptions::default()).unwrap();
+            assert!(exp.skipped.is_empty(), "{id}: {:?}", exp.skipped);
+            // One group named after the preset, every endpoint a member.
+            assert_eq!(exp.upstream_group[0].name, id);
+            assert_eq!(exp.upstream_group[0].members.len(), exp.upstream.len());
+            // Only hostname endpoints are bootstrapped, from the provider's own IPv4 address.
+            let bootstrapped: Vec<_> = exp
+                .upstream
+                .iter()
+                .filter(|u| !u.bootstrap.is_empty())
+                .collect();
+            assert_eq!(bootstrapped.len(), hostnames, "{id}");
+            if id == "dnspod" {
+                assert!(bootstrapped.iter().all(|u| u.bootstrap == ["119.29.29.29"]));
+                // Names on the certificate are the host names themselves: no pinned name.
+                assert!(exp.upstream.iter().all(|u| u.tls_server_name.is_none()));
+            }
+            let text = exp.to_toml().unwrap();
+            let loaded = wayline_config::Loader::new()
+                .toml_str("preset.toml", text.clone())
+                .env(Vec::<(String, String)>::new())
+                .load()
+                .unwrap_or_else(|e| panic!("{id}: {e:?}\n{text}"));
+            assert_eq!(loaded.config.upstream_group[0].name.as_str(), id);
+            // IPv6 off leaves the IPv4 and hostname endpoints.
+            let opts = ExpandOptions {
+                no_ipv6: true,
+                ..ExpandOptions::default()
+            };
+            let v4 = p.expand(&opts).unwrap();
+            assert_eq!(v4.upstream.len(), exp.upstream.len() - 2, "{id}");
+            let schemes: std::collections::BTreeSet<_> = p.protocols().into_iter().collect();
+            assert_eq!(schemes.len(), transports, "{id}: {schemes:?}");
+        }
+    }
 }
