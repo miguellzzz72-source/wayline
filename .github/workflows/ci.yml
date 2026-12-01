@@ -88,11 +88,13 @@ jobs:
           if-no-files-found: ignore
 
   # REQ: DOC-004/005 — the site builds, links resolve, and Standards covers ticked tasks.
+  # REQ: DOC-006 — links into docs/*.md#anchors resolve (the same --check), and the check's own tests pass.
   site:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - run: python3 site/build.py --check
+      - run: python3 site/build.py --selftest
       # REQ: OBS-005 — the Grafana dashboard is regenerated from deploy/grafana/build.py.
       - run: python3 deploy/grafana/build.py --check
       # T10.6 — every P0 requirement has tests or evidence, and docs/v1-requirements.md is current.
