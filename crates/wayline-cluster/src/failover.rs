@@ -83,9 +83,19 @@ fn load_ballot(cluster: &Cluster, now: u64) -> Ballot {
     b
 }
 
+/// REQ: CLU-005 (T10.7) — what a voter answers a node it won't give a vote to (the candidate side
+/// recognises it by this text).
+pub const NOT_ELIGIBLE: &str = "only an eligible node can ask for votes";
+
 /// Answers `peer`'s vote request. Without a running election (a witness, or a node in manual
 /// mode) the stored ballot answers, with nothing applied.
 pub fn answer(cluster: &Cluster, peer: &str, body: &[u8]) -> Result<Vec<u8>, String> {
+    answer_at(cluster, peer, body, now_ms())
+}
+
+/// [`answer`] with the time on the election clock given, so a test drives both sides of an
+/// election on one clock.
+fn answer_at(cluster: &Cluster, peer: &str, body: &[u8], now: u64) -> Result<Vec<u8>, String> {
     let ask: Ask = serde_json::from_slice(body).map_err(|e| format!("bad vote request: {e}"))?;
     if ask.candidate != peer {
         return Err("a node can only ask for votes for itself".into());
@@ -99,9 +109,8 @@ pub fn answer(cluster: &Cluster, peer: &str, body: &[u8]) -> Result<Vec<u8>, Str
         .iter()
         .any(|n| n.node_id == peer && n.eligible && !n.witness)
     {
-        return Err("only an eligible node can ask for votes".into());
+        return Err(NOT_ELIGIBLE.into());
     }
-    let now = now_ms();
     let mut guard = cluster
         .election
         .lock()
@@ -481,3 +490,7 @@ mod tests {
         assert_eq!(recorded(), 2);
     }
 }
+
+#[cfg(test)]
+#[path = "failover_tests.rs"]
+mod vote_tests;

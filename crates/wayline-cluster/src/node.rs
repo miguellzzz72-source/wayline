@@ -44,6 +44,12 @@ pub struct Meta {
     /// How the cluster fails over (ADR-056): `manual` or `auto` (from the primary's manifests).
     #[serde(default = "default_failover")]
     pub failover: String,
+    /// REQ: CLU-005 (ADR-228) — the node ID in the certificate of the node this node joined
+    /// through (`None` for the node that created the cluster, and for a node that joined with a
+    /// build from before this field). While this node has applied no version (it holds no
+    /// `nodes.json`), a vote request from that node is answered ([`crate::failover::answer`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub joined_via: Option<String>,
 }
 
 fn default_authority() -> String {
@@ -152,6 +158,10 @@ pub struct JoinResponse {
     pub cert_pem: String,
     pub ca_pem: String,
     pub primary_urls: Vec<String>,
+    /// The node ID in the certificate of the node that answered, set by the joining side
+    /// ([`crate::net::join`]); not part of the wire format.
+    #[serde(default, skip_serializing)]
+    pub issuer: String,
 }
 
 /// REQ: CLU-001, CLU-005 (ADR-177) — the file beside `ca.crt` that says which manifest this
@@ -378,6 +388,15 @@ impl Identity {
             );
         }
         v
+    }
+
+    /// REQ: CLU-005 (ADR-228) — whether this node holds a member list it took from a version it
+    /// applied: `nodes.json` is there, whatever it holds (an empty list, or one that doesn't parse,
+    /// counts). Any answer but "not found" counts as there, so a file that can't be looked at never
+    /// switches off what a member list shuts. A caller that also reads [`Self::registry`] reads
+    /// that first, so a file that appears between the two reads gives a refusal, not a grant.
+    pub fn has_registry(&self) -> bool {
+        !matches!(self.dir.join("nodes.json").try_exists(), Ok(false))
     }
 
     /// Replaces the registry (a promoted node takes over the one it last received).
@@ -788,6 +807,7 @@ impl Identity {
             config_authority: config_authority.to_owned(),
             witness: false,
             failover: default_failover(),
+            joined_via: None,
         };
         let e = |e: std::io::Error| e.to_string();
         // REQ: CLU-001 (ADR-177) — a trust mark left here belongs to an identity before this one.
@@ -1000,6 +1020,7 @@ impl Identity {
             cert_pem,
             ca_pem: self.ca_pem.clone(),
             primary_urls,
+            issuer: String::new(),
         })
     }
 
@@ -1033,6 +1054,7 @@ impl Identity {
             config_authority: default_authority(),
             witness: false,
             failover: default_failover(),
+            joined_via: None,
         };
         let e = |e: std::io::Error| e.to_string();
         // REQ: CLU-001 (ADR-177) — a trust mark left here belongs to an identity before this one.
@@ -1185,6 +1207,170 @@ mod tests {
             ]),
             ["pi.lan", "fd00::1", "10.0.0.1"]
         );
+    }
+
+    /// A cluster's first node in `a`, and a node that joined it as a plain member in `b` through the
+    /// node whose ID is `issuer` (what `net::join` puts in the response; empty: none).
+    fn joined_through(a: &Path, b: &Path, issuer: &str) -> (Identity, Identity) {
+        let p = Identity::init(a, "home", vec!["https://p:8443".into()], "x").unwrap();
+        let t = p
+            .create_token_for(60, None, TokenGrants::default())
+            .unwrap();
+        let key = pki::new_node_key().unwrap();
+        let mut resp = p
+            .accept_join(
+                &JoinRequest {
+                    witness: false,
+                    ephemeral: false,
+                    secret: t.secret,
+                    csr_pem: key.csr_pem,
+                    advertise: vec![],
+                    site: "r".into(),
+                    eligible: false,
+                    version: "0.1.0".into(),
+                },
+                None,
+            )
+            .unwrap();
+        resp.issuer = issuer.to_owned();
+        let r = Identity::save_joined(b, &key.key_pem, &resp, "r", false, vec![]).unwrap();
+        (p, r)
+    }
+
+    // REQ: CLU-001 (ADR-228) — a node that joined keeps the ID of the node whose certificate it
+    // joined through, in `cluster.json`, from the join on (also after the file is read again). The
+    // node that created the cluster, and a join whose answer names no node, have none, and write no
+    // such key.
+    #[test]
+    fn clu_001_a_joined_node_keeps_the_id_of_the_node_whose_certificate_it_joined_through() {
+        let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (p, r) = joined_through(a.path(), b.path(), "0123456789abcdef");
+        assert_eq!(r.meta.joined_via.as_deref(), Some("0123456789abcdef"));
+        let again = Identity::load(b.path()).unwrap().unwrap();
+        assert_eq!(again.meta.joined_via.as_deref(), Some("0123456789abcdef"));
+        assert_eq!(
+            p.meta.joined_via, None,
+            "the first node joined through no one"
+        );
+        let text = |id: &Identity| std::fs::read_to_string(id.dir.join("cluster.json")).unwrap();
+        assert!(!text(&p).contains("joined_via"), "{}", text(&p));
+
+        let (c, d) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (_, none) = joined_through(c.path(), d.path(), "");
+        assert_eq!(none.meta.joined_via, None, "an answer that names no node");
+        assert!(!text(&none).contains("joined_via"), "{}", text(&none));
+    }
+
+    // REQ: CLU-001 (ADR-228) — a `cluster.json` from before `joined_via` (the key absent, or null)
+    // loads, as a node that joined through no one.
+    #[test]
+    fn clu_001_a_cluster_json_without_joined_via_loads() {
+        let a = tempfile::tempdir().unwrap();
+        let p = Identity::init(a.path(), "home", vec!["https://p:8443".into()], "x").unwrap();
+        let path = p.dir.join("cluster.json");
+        let mut json: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let object = json.as_object_mut().unwrap();
+        assert!(object.remove("joined_via").is_none());
+        std::fs::write(&path, serde_json::to_string_pretty(&json).unwrap()).unwrap();
+        let loaded = Identity::load(a.path()).unwrap().unwrap();
+        assert_eq!(loaded.meta.joined_via, None);
+        assert_eq!(loaded.meta.node_id, p.meta.node_id);
+        let object = json.as_object_mut().unwrap();
+        object.insert("joined_via".into(), serde_json::Value::Null);
+        std::fs::write(&path, serde_json::to_string_pretty(&json).unwrap()).unwrap();
+        assert_eq!(
+            Identity::load(a.path()).unwrap().unwrap().meta.joined_via,
+            None
+        );
+    }
+
+    // REQ: CLU-001 (ADR-228) — the answer to a join carries no `issuer` on the wire: the joining
+    // side reads the node ID from the certificate that answered. The answer of a node without the
+    // field (an older build) parses, with no issuer.
+    #[test]
+    fn clu_001_the_join_response_carries_no_issuer_on_the_wire() {
+        let a = tempfile::tempdir().unwrap();
+        let p = Identity::init(a.path(), "home", vec!["https://p:8443".into()], "x").unwrap();
+        let t = p
+            .create_token_for(60, None, TokenGrants::default())
+            .unwrap();
+        let req = JoinRequest {
+            witness: false,
+            ephemeral: false,
+            secret: t.secret,
+            csr_pem: pki::new_node_key().unwrap().csr_pem,
+            advertise: vec![],
+            site: "r".into(),
+            eligible: false,
+            version: "0.1.0".into(),
+        };
+        let mut resp = p.accept_join(&req, None).unwrap();
+        assert_eq!(resp.issuer, "", "the answering side sets none");
+        resp.issuer = "0123456789abcdef".into();
+        let wire = serde_json::to_string(&resp).unwrap();
+        assert!(!wire.contains("issuer"), "{wire}");
+        assert!(wire.contains("primary_urls"), "the rest is there: {wire}");
+        let parsed: JoinResponse = serde_json::from_str(&wire).unwrap();
+        assert_eq!(parsed.issuer, "", "an answer without the key parses");
+        assert_eq!(parsed.node_id, resp.node_id);
+    }
+
+    // REQ: CLU-001 (ADR-228) — `joined_via` is in `cluster.json` after every rewrite of that file:
+    // a new failover mode, authority, role, and a node marked a witness. The one the join wrote
+    // would otherwise be lost to the next of them.
+    #[test]
+    fn clu_001_joined_via_survives_every_rewrite_of_cluster_json() {
+        let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (_, r) = joined_through(a.path(), b.path(), "0123456789abcdef");
+        let via = |id: &Identity| id.reload().meta.joined_via;
+        let kept = Some("0123456789abcdef".to_owned());
+        r.save_failover("auto").unwrap();
+        assert_eq!(via(&r), kept, "after save_failover");
+        r.save_authority("gitops").unwrap();
+        assert_eq!(via(&r), kept, "after save_authority");
+        let mut r = r.reload();
+        r.save_role(Role::Emergency, 3).unwrap();
+        assert_eq!(via(&r), kept, "after save_role");
+        let mut r = r.reload();
+        r.mark_witness().unwrap();
+        assert_eq!(via(&r), kept, "after mark_witness");
+        assert_eq!(r.reload().meta.failover, "auto", "the other fields stayed");
+    }
+
+    // REQ: CLU-005 (ADR-228) — a node holds a member list when `nodes.json` is there, whatever the
+    // file holds: nothing there is none; a list, an empty list, text that isn't a list and a
+    // directory are each one. Where the file can't be looked at for another reason than being
+    // absent, the answer is that it is there.
+    #[test]
+    fn clu_005_a_member_list_file_of_any_kind_counts_as_a_member_list() {
+        let a = tempfile::tempdir().unwrap();
+        let p = Identity::init(a.path(), "home", vec!["https://p:8443".into()], "x").unwrap();
+        let file = p.dir.join("nodes.json");
+        assert!(!p.has_registry(), "a node that has none");
+        std::fs::write(&file, b"[]").unwrap();
+        assert!(p.has_registry(), "an empty list");
+        std::fs::write(&file, b"{ not json").unwrap();
+        assert!(p.has_registry(), "text that isn't a list");
+        std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        assert!(p.has_registry(), "a directory");
+        std::fs::remove_dir(&file).unwrap();
+        p.save_registry(&p.registry()).unwrap();
+        assert!(p.has_registry(), "a list that was saved");
+        // A directory that can't be searched: the file can't be looked at, and it counts as there.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::remove_file(&file).unwrap();
+            let sealed = std::fs::Permissions::from_mode(0o0);
+            std::fs::set_permissions(&p.dir, sealed).unwrap();
+            let looked_at = file.try_exists();
+            let has = p.has_registry();
+            std::fs::set_permissions(&p.dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+            // A user that isn't stopped by permissions (root) sees that the file isn't there.
+            assert_eq!(has, looked_at.is_err(), "{looked_at:?}");
+        }
     }
 }
 
