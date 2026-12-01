@@ -26,7 +26,7 @@
     <li><a href="#files">The files</a></li>
     <li><a href="#trouble">Why does this name still show a letter?</a></li>
   </ul>
-  <p class="muted">The user's view is in <a href="https://github.com/miguellzzz72-source/wayline/blob/main/docs/running.md#domain-icons">Domain icons</a>, the decision and its numbers in ADR-167 on the <a href="decisions.html">Decisions</a> page.</p>
+  <p class="muted">The user's view is in <a href="https://github.com/miguellzzz72-source/wayline/blob/main/docs/running/web-ui-api-and-agents.md#domain-icons">Domain icons</a>, the decision and its numbers in ADR-167 on the <a href="decisions.html">Decisions</a> page.</p>
 </section>
 
 <section id="how">
@@ -73,7 +73,7 @@ node scripts/brand-icons.mjs</code></pre>
     <li class="step"><b>Review the diff</b> of <code>brands.ts</code> and <code>map.data.ts</code>. A new domain should be there, and nothing else should have moved.</li>
     <li class="step"><b>Add the names to the test</b> in <code>ui/tests/e2e/4-icons.spec.ts</code> (it runs without a browser): a name you added and the slug it must map to, and a look-alike that must not.</li>
     <li class="step"><b>Look at it</b> in the light and the dark theme at 16 and 20 px. A glyph that is a thin outline can vanish on a tile; a near-black brand flips to a light tile in the dark theme by itself.</li>
-    <li class="step"><b>Update the docs</b> if the list of missing brands changed (<code>docs/running.md</code>, ADR-167's note), and the roadmap entry.</li>
+    <li class="step"><b>Update the docs</b> if the list of missing brands changed (<code>docs/running/web-ui-api-and-agents.md</code>, ADR-167's note), and the roadmap entry.</li>
   </ol>
 </section>
 
