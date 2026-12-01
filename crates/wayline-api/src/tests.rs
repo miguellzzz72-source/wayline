@@ -1685,7 +1685,8 @@ async fn api_001_openapi_is_served_and_documents_every_route() {
     // 114 with OBS-038's /anomaly-mutes/{name}; 116 with OPS-011's /system/support-package and
     // /system/support-package/{id}/map; 117 with T8.2's router routes; 118 with OPS-014's
     // /nodes/{id}/update; 120 with FLT-004's /lists/{name}/check and /lists/{name}/refresh.
-    assert_eq!(paths.len(), 120);
+    // 121 with OBS-045's /health/overview.
+    assert_eq!(paths.len(), 121);
     for (path, ops) in paths {
         for (method, op) in ops.as_object().unwrap() {
             // AGT-001: every operation has a summary and a description for agents.
@@ -4795,3 +4796,7 @@ async fn agt_007_a_busy_apply_leaves_the_plan_to_apply_again() {
     assert_eq!(v["result"]["isError"], false, "{v}");
     assert_eq!(v["result"]["structuredContent"]["state"], "applied", "{v}");
 }
+
+// REQ: OBS-040, OBS-045 (ADR-225) — the Service health overview's tests, in their own file.
+#[path = "health_overview_tests.rs"]
+mod health_overview_tests;

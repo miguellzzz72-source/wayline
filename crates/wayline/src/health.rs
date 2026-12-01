@@ -46,6 +46,7 @@ fn reason(level: &str, code: &str, summary: String, link: &str) -> HealthReason 
         level: level.to_owned(),
         code: code.to_owned(),
         summary,
+        params: std::collections::BTreeMap::new(),
         node: None,
         link: Some(link.to_owned()),
     }
