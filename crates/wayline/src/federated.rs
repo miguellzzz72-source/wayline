@@ -3313,6 +3313,7 @@ mod mac_only_clients_tests {
             source: "api".into(),
             effective_groups: Vec::new(),
             groups_from: "default".into(),
+            groups_by_site: Vec::new(),
             kind: None,
             identity,
         }

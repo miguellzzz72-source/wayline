@@ -2211,7 +2211,14 @@ async fn clients(
         let mut items = b.clients();
         if let Some(g) = &group {
             items.retain(|c| {
-                c.groups.iter().any(|x| x == g) || c.effective_groups.iter().any(|x| x == g)
+                c.groups.iter().any(|x| x == g)
+                    || c.effective_groups.iter().any(|x| x == g)
+                    // REQ: AGT-004, FLT-005 (ADR-220) — a device whose group depends on the site of the
+                    // node that answers is the token's only when every site gives it that group.
+                    || (!c.groups_by_site.is_empty()
+                        && c.groups_by_site
+                            .iter()
+                            .all(|s| s.groups.iter().any(|x| x == g)))
             });
         }
         Ok((version, items))

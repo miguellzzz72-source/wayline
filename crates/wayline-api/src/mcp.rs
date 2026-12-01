@@ -233,7 +233,8 @@ pub fn tools() -> Vec<Tool> {
                 json!({"type": "object", "properties": {
                 "name": {"type": "string", "description": "The domain name."},
                 "client": {"type": "string", "description": "Client IP (default: as if from the API caller). A device recognized by client ID (DoT/DoH), given by its name, is refused with the reason (client_id_device_unsupported)."},
-                "qtype": {"type": "string", "description": "Query type (default A)."}
+                "qtype": {"type": "string", "description": "Query type (default A)."},
+                "site": {"type": "string", "description": "The site of the node that would answer (groups with `nodes` apply at their sites only: an address can be in another group at another site). Default: this node's own site; the answer names the site, and lists the groups of every site when they differ."}
             }, "required": ["name"], "additionalProperties": false})
             },
             calls: |a| {
@@ -245,7 +246,12 @@ pub fn tools() -> Vec<Tool> {
                     query(
                         "/api/v1/explain",
                         a,
-                        &[("name", "name"), ("client", "client"), ("qtype", "qtype")],
+                        &[
+                            ("name", "name"),
+                            ("client", "client"),
+                            ("qtype", "qtype"),
+                            ("site", "site"),
+                        ],
                     ),
                 )])
             },
@@ -1423,6 +1429,7 @@ pub fn write_tools() -> Vec<WriteTool> {
                 json!({"type": "object", "properties": {
                 "name": {"type": "string", "description": "The group."},
                 "networks": {"type": "array", "items": {"type": "string"}, "description": "CIDRs whose devices belong to it."},
+                "nodes": {"type": "array", "items": {"type": "string", "pattern": "^site:.+$"}, "description": "The sites it applies at, each as `site:<name>` (the site a node announced when it joined: see the Cluster page). With networks, only at those sites; with none, it is those sites' default group. Several sites may give one network a group each. Set it only once every node runs a version that has it: an older node refuses it (the plan's warnings name such nodes)."},
                 "lists": {"type": "array", "items": {"type": "string"}, "description": "List names that apply (default: every enabled list)."},
                 "blockMode": {"type": "string", "enum": ["null_ip", "nxdomain", "nodata", "refused", "custom_ip"], "description": "How blocked names are answered."},
                 "priority": {"type": "integer", "description": "Higher wins when a device matches several groups."},
@@ -1439,6 +1446,7 @@ pub fn write_tools() -> Vec<WriteTool> {
                     a,
                     &[
                         ("networks", "networks"),
+                        ("nodes", "nodes"),
                         ("lists", "lists"),
                         ("blockMode", "block_mode"),
                         ("priority", "priority"),
