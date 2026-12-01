@@ -170,6 +170,7 @@ impl Lab {
             serving: Some(Arc::clone(&self.serving)),
             sources,
             dirs: vec![self.qlog()],
+            dir_sites: Vec::new(),
             window: Window {
                 from_us: (t0_s() - 86_400) * 1_000_000,
                 to_us: (t0_s() + 1) * 1_000_000,
@@ -600,6 +601,7 @@ fn dns_019_private_ptr_pipeline_explain_and_simulation_agree() {
                             client: ip,
                             mac: None,
                             client_id: None,
+                            site: None,
                         },
                         |_| None,
                     )
@@ -627,6 +629,7 @@ fn dns_019_private_ptr_pipeline_explain_and_simulation_agree() {
                         name,
                         qtype: rtype::PTR,
                         group: None,
+                        site: None,
                     },
                     &mut Scratch::default(),
                     &mut BTreeSet::new(),
@@ -941,4 +944,120 @@ fn obs_024_deterministic_and_mergeable() {
     i.dirs.push(other.path().to_owned());
     let both = run(i).unwrap();
     assert_eq!(merged.finish(None), both.finish(None));
+}
+
+/// Logs `n` queries for `name` from `ip` (last octet), one second apart, ending at `end_s`, into
+/// the log directory `dir` of another node (as the logs shipped here are).
+fn log_into(dir: &Path, name: &str, ip: u8, n: u64, end_s: u64) {
+    let mut b = Builder::spawn(Settings {
+        dir: dir.to_owned(),
+        node: 2,
+        privacy: 0,
+        flush_interval: Duration::from_secs(3600),
+        fsync: false,
+        retention_days: 30,
+        retention_bytes: u64::MAX,
+        rotate_after: None,
+    })
+    .unwrap();
+    let wire = NameBuf::from_presentation(name).unwrap();
+    for i in 0..n {
+        b.push(
+            &event((end_s - i) * 1_000_000, [10, 0, 0, ip], false),
+            wire.as_wire(),
+        );
+    }
+}
+
+/// Two homes that reuse `10.0.0.0/24`: this node's is `home1`; `ads.example` is blocked for the
+/// group of `home1` and, in the candidate, also for the group of `home2`.
+const HOMES: &str = "\n[cluster]\nsite = \"home1\"\n\n\
+    [[group]]\nname = \"pop1\"\nnodes = [\"site:home1\"]\nnetworks = [\"10.0.0.0/24\"]\nlists = [\"ads\"]\n\n\
+    [[group]]\nname = \"pop2\"\nnodes = [\"site:home2\"]\nnetworks = [\"10.0.0.0/24\"]\nlists = []\n";
+
+// REQ: OBS-024, FLT-005 (ADR-220) — a logged query is decided with the groups of the
+// site of the node that logged it: the device at `10.0.0.9` of the log shipped from a node of
+// `home2` is in `pop2` there, whatever this node's own site gives the address. Rows of the other
+// site are decided and counted apart from this node's, though the address is the same.
+#[test]
+fn obs_024_simulation_uses_the_rows_site() {
+    let _s = serial();
+    let lab = Lab::new(HOMES);
+    lab.log("ads.example", 9, 5, t0_s(), false);
+    let shipped = tempfile::tempdir().unwrap();
+    log_into(shipped.path(), "ads.example", 9, 7, t0_s());
+    let candidate = lab.candidate(&HOMES.replace("lists = []", "lists = [\"ads\"]"));
+    let sources = inline_sources(&lab.current, &candidate);
+    let mut i = lab.inputs(candidate, sources);
+    i.dirs.push(shipped.path().to_owned());
+    i.dir_sites = vec![None, Some("home2".to_owned())];
+    let s = run(i).unwrap().finish(None);
+    assert_eq!(s.rows, 12);
+    // Only the home2 rows change: there the device is in `pop2`, which now blocks the list.
+    assert_eq!(s.newly_blocked.queries, 7, "{s:?}");
+    assert_eq!(s.unchanged, 5);
+    assert_eq!(s.by_group[0].group, "pop2");
+    // A node that isn't in the registry: its rows have no site any group selects, and the run says so.
+    let candidate = lab.candidate(&HOMES.replace("lists = []", "lists = [\"ads\"]"));
+    let sources = inline_sources(&lab.current, &candidate);
+    let mut i = lab.inputs(candidate, sources);
+    i.dirs.push(shipped.path().to_owned());
+    i.dir_sites = vec![None, Some(String::new())];
+    let s = run(i).unwrap().finish(None);
+    assert_eq!(s.newly_blocked.queries, 0, "{s:?}");
+    assert!(
+        s.notes.contains(&"site_unknown".to_owned()),
+        "{:?}",
+        s.notes
+    );
+}
+
+// REQ: OBS-024, FLT-005 (ADR-220) — the replay for a change to devices only answers per
+// site and address: the same address asked at two sites is two devices.
+#[test]
+fn obs_024_the_devices_only_replay_keeps_its_answers_by_site_and_address() {
+    let _s = serial();
+    let privacy = "[telemetry.qlog]\nprivacy_level = 1\n";
+    let lab = Lab::new(&format!("{privacy}{HOMES}"));
+    lab.log("a.example", 9, 3, t0_s(), false);
+    let shipped = tempfile::tempdir().unwrap();
+    log_into(shipped.path(), "a.example", 9, 4, t0_s());
+    // A device entry puts `10.0.0.9` in `pop2`: at home1 that is a move (from `pop1`, whose
+    // settings differ), at home2 it is where the address already was.
+    let candidate = lab.candidate(&format!(
+        "{privacy}{HOMES}\n[[client]]\nname = \"tv\"\nmatch = [\"10.0.0.9\"]\ngroups = [\"pop2\"]\n"
+    ));
+    let mut i = lab.inputs(candidate, Vec::new());
+    i.dirs.push(shipped.path().to_owned());
+    i.dir_sites = vec![None, Some("home2".to_owned())];
+    let t = run_devices_only(&i).unwrap();
+    assert_eq!((t.unchanged, t.undetermined), (4, 3));
+}
+
+// REQ: FLT-005, OBS-024 (ADR-220) — a site's default is not a network match: a row
+// logged for a device recognized by MAC or client ID keeps the group it was logged with, as it does
+// where no site has a default.
+#[test]
+fn flt_005_site_default_keeps_logged_group_in_simulation() {
+    let _s = serial();
+    let extra = "\n[cluster]\nsite = \"home1\"\n\n[[group]]\nname = \"site1\"\nnodes = [\"site:home1\"]\nlists = []\n";
+    let lab = Lab::new(extra);
+    let strict = ClientTable::for_site(&lab.current, "home1")
+        .group_id("strict")
+        .unwrap();
+    // 10.0.0.20 is nobody's by address; it was logged in `strict` (a MAC recognized it then).
+    let mut b = lab.writer();
+    let wire = NameBuf::from_presentation("social.example").unwrap();
+    let mut ev = event(t0_s() * 1_000_000, [10, 0, 0, 20], false);
+    ev.group = strict;
+    b.push(&ev, wire.as_wire());
+    drop(b);
+    let candidate = lab.candidate(&format!(
+        "{extra}\n[[rule]]\nid = \"r\"\naction = \"allow\"\ndomain = \"social.example\"\n"
+    ));
+    let s = lab.simulate(candidate).finish(None);
+    // Decided in `strict` (its list `social` blocks the name), not in the site's default (no lists).
+    assert_eq!(s.newly_allowed.queries, 1, "{s:?}");
+    assert_eq!(s.newly_allowed.top_names[0].list.as_deref(), Some("social"));
+    assert!(s.notes.contains(&"identity_from_event".to_owned()));
 }

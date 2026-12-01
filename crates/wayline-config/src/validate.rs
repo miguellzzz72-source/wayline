@@ -2209,7 +2209,12 @@ fn clients(cfg: &Config, r: &mut Report<'_>) {
     let lists: HashSet<&str> = cfg.list.iter().map(|l| l.name.as_str()).collect();
     let mut groups = HashSet::from(["default"]);
     let mut declared = HashSet::new();
-    let mut networks: std::collections::HashMap<String, &str> = std::collections::HashMap::new();
+    // REQ: FLT-005 (ADR-220) — each network and the groups that list it, and the sites of every
+    // group's selectors (empty: the group applies at every site).
+    let mut networks: std::collections::HashMap<String, (crate::Cidr, Vec<usize>)> =
+        std::collections::HashMap::new();
+    let mut group_sites: Vec<Vec<&str>> = Vec::new();
+    let mut site_defaults: std::collections::HashMap<&str, &str> = std::collections::HashMap::new();
     for (i, g) in cfg.group.iter().enumerate() {
         let p = format!("group[{i}]");
         if g.name.is_empty() {
@@ -2247,15 +2252,51 @@ fn clients(cfg: &Config, r: &mut Report<'_>) {
         {
             r.err(format!("{p}.color"), "must be a color like #3b82f6");
         }
+        // REQ: FLT-005 (ADR-220) — `nodes`: site selectors.
+        let sites = group_site_selectors(&p, g, r);
+        if !g.nodes.is_empty() && g.name.as_str() == "default" {
+            r.err(
+                format!("{p}.nodes"),
+                "`default` is what no other group places: it can't be limited to a site (a group with `nodes` and no `networks` is the default of its sites)",
+            );
+        }
         for (j, n) in g.networks.iter().enumerate() {
-            if let Some(other) = networks.insert(n.to_string(), g.name.as_str()) {
+            let (_, listed) = networks.entry(n.to_string()).or_insert((*n, Vec::new()));
+            // A network may be listed by more than one group only when each of them has site
+            // selectors, and no site is in two of them (ADR-220).
+            let clash = listed.iter().copied().find(|&o| {
+                o == i
+                    || g.nodes.is_empty()
+                    || cfg.group[o].nodes.is_empty()
+                    || group_sites
+                        .get(o)
+                        .is_some_and(|theirs| theirs.iter().any(|s| sites.contains(s)))
+            });
+            if let Some(o) = clash {
                 r.err(
                     format!("{p}.networks[{j}]"),
-                    format!("{n} is already a network of group `{other}`"),
+                    format!("{n} is already a network of group `{}`", cfg.group[o].name),
                 );
             }
+            listed.push(i);
         }
+        // At most one group is the default of a site: one with `nodes` and no `networks`.
+        if g.networks.is_empty() {
+            for (j, s) in g.nodes.iter().enumerate() {
+                let Some(site) = group_site(s.as_str()) else {
+                    continue;
+                };
+                if let Some(other) = site_defaults.insert(site, g.name.as_str()) {
+                    r.err(
+                        format!("{p}.nodes[{j}]"),
+                        format!("site `{site}` is already the default of group `{other}`"),
+                    );
+                }
+            }
+        }
+        group_sites.push(sites);
     }
+    group_site_warnings(cfg, &networks, r);
     if cfg.group.len() > 63 {
         r.err("group", "at most 63 groups (plus `default`)");
     }
@@ -2318,6 +2359,87 @@ fn clients(cfg: &Config, r: &mut Report<'_>) {
     }
     if cfg.clients.neighbor_refresh_secs < 5 {
         r.err("clients.neighbor_refresh_secs", "must be at least 5");
+    }
+}
+
+/// REQ: FLT-005 (ADR-220) — the site a `[[group]] nodes` selector names: `site:<name>`, the name
+/// not empty and without a space at either end. Nothing else is a selector.
+#[must_use]
+pub fn group_site(selector: &str) -> Option<&str> {
+    let name = selector.strip_prefix("site:")?;
+    (!name.is_empty() && name.trim() == name).then_some(name)
+}
+
+/// REQ: FLT-005 (ADR-220) — checks the selectors of `g` and gives the sites they name.
+fn group_site_selectors<'a>(
+    p: &str,
+    g: &'a crate::GroupConfig,
+    r: &mut Report<'_>,
+) -> Vec<&'a str> {
+    let mut sites: Vec<&str> = Vec::new();
+    for (j, s) in g.nodes.iter().enumerate() {
+        match group_site(s.as_str()) {
+            None => r.err(
+                format!("{p}.nodes[{j}]"),
+                format!("`{s}` isn't a selector: use `site:<name>`, the site's name without spaces at its ends"),
+            ),
+            Some(site) if sites.contains(&site) => {
+                r.err(format!("{p}.nodes[{j}]"), format!("`{s}` is listed twice"));
+            }
+            Some(site) => sites.push(site),
+        }
+    }
+    sites
+}
+
+/// REQ: FLT-005, FLT-006 (ADR-220) — what a set-up with groups for sites does that the person who made it may not
+/// expect, without being invalid: a device keyed by an address in a network that groups list for
+/// different sites is the same device at every site, and a site's default doesn't limit what a
+/// router's MAC list identifies.
+fn group_site_warnings(
+    cfg: &Config,
+    networks: &std::collections::HashMap<String, (crate::Cidr, Vec<usize>)>,
+    r: &mut Report<'_>,
+) {
+    let mut reused: Vec<crate::Cidr> = networks
+        .values()
+        .filter(|(_, listed)| listed.len() > 1)
+        .map(|(n, _)| *n)
+        .collect();
+    reused.sort_by_key(ToString::to_string);
+    if !reused.is_empty() {
+        for (i, c) in cfg.client.iter().enumerate() {
+            for (j, k) in c.match_keys.iter().enumerate() {
+                let inside = match MatchKey::parse(k) {
+                    Ok(MatchKey::Ip(ip)) => reused.iter().find(|n| n.contains(ip)),
+                    Ok(MatchKey::Cidr(x)) => reused
+                        .iter()
+                        .find(|n| n.contains(x.addr) || x.contains(n.addr)),
+                    _ => None,
+                };
+                if let Some(n) = inside {
+                    r.warn(format!(
+                        "client[{i}].match[{j}]: `{k}` is inside {n}, which groups list for different sites: a device keyed by an address is the same device at every site"
+                    ));
+                }
+            }
+        }
+    }
+    // Only a device named by its MAC address is recognized by a router's MAC list.
+    let named_by_mac = cfg.client.iter().any(|c| {
+        c.match_keys
+            .iter()
+            .any(|k| matches!(MatchKey::parse(k), Ok(MatchKey::Mac(_))))
+    });
+    if cfg.clients.router_macs && named_by_mac {
+        for (i, g) in cfg.group.iter().enumerate() {
+            if !g.nodes.is_empty() && g.networks.is_empty() {
+                r.warn(format!(
+                    "group[{i}]: `{}` is a site default, a `[[client]]` is named by a MAC address, and `[clients] router_macs` is on: MAC addresses that routers report identify devices only at the site of the router that listed them; a router's MAC list identifies no device inside a network that a group with `nodes` lists, so list each site's networks in groups with `nodes`, or set `router_macs = false`",
+                    g.name
+                ));
+            }
+        }
     }
 }
 

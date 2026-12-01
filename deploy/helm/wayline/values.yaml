@@ -54,6 +54,16 @@ resolvers:
   replicas: 2
   # Seconds the controller keeps a resolver pod it no longer hears from.
   ephemeralTtlSeconds: 600
+  # REQ: FLT-005, CLU-009 (ADR-220) — a site for each resolver pod: its Kubernetes node's name
+  # instead of `cluster.site`. A group with `nodes = ["site:<node name>"]` then applies to the pods
+  # of that node, so the devices of each LoadBalancer (one per site, `externalTrafficPolicy:
+  # Local`, announced from that site's node) get that site's groups: two sites can reuse one
+  # network. The controller keeps `cluster.site`, and a `WAYLINE_CLUSTER_SITE` in `extraEnv`
+  # replaces the node's name in the resolver pods. A site decides, for each pod: its groups, the
+  # canaries `site:<name>` of staged rollouts, `scope=site:<name>` of the API's cluster reads, the
+  # `to` of a shipped query log, and the `site` label of alerts and metrics. Needs a controller and
+  # nodes that run a version with groups that have `nodes`.
+  siteFromNode: false
   resources:
     requests:
       cpu: 50m

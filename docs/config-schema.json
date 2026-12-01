@@ -2203,6 +2203,14 @@
             "type": "string"
           }
         },
+        "nodes": {
+          "description": "REQ: FLT-005 (ADR-220) — the nodes this group applies at: `site:<name>`, the site a node\nannounces to the cluster (`[cluster] site` when it joined). Empty: every node. With\n`networks`, a device gets the group only at a node of one of these sites; with none, the\ngroup is the default of those sites: what a device nothing else places gets there, in\nplace of `default`. The same network may be listed by two groups when their sites differ,\nwhich is how two sites that reuse one address range each get a group for it. Set it only\nonce every node runs this version (an older node refuses the key).",
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[^\\u0000-\\u001F\\u007F-\\u009F]*$"
+          }
+        },
         "priority": {
           "description": "When a client is in several groups, the union of their lists applies and other\nsettings come from the highest-priority group.",
           "type": "integer",

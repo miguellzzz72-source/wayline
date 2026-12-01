@@ -185,7 +185,8 @@ pub(crate) fn build_dynamic(
         info!(records = local.len(), "local records loaded");
     }
     let zones = load_zones(cfg)?;
-    let mut policy = Policy::from_config(cfg, local);
+    // REQ: FLT-005 (ADR-220) — the groups follow the site this node announces.
+    let mut policy = Policy::from_config_for_site(cfg, local, &crate::site_scope::announced(cfg));
     policy.zones = Arc::new(zones);
     Ok((router, policy))
 }
@@ -207,7 +208,7 @@ pub(crate) fn build_candidate(cfg: &Config) -> Result<(Arc<Router>, Policy), Vec
             .collect());
     }
     let zones = load_zones(cfg)?;
-    let mut policy = Policy::from_config(cfg, local);
+    let mut policy = Policy::from_config_for_site(cfg, local, &crate::site_scope::announced(cfg));
     policy.zones = Arc::new(zones);
     Ok((router, policy))
 }
@@ -342,6 +343,9 @@ pub(crate) struct MacInputs {
     router_macs: bool,
     own: Arc<crate::devices::Leases>,
     peers: Arc<crate::devices::PeerMacs>,
+    /// REQ: FLT-006, FLT-005 (ADR-183, ADR-220) — the networks groups with `nodes` list: inside
+    /// them, the MAC addresses routers report identify no device.
+    scoped: Arc<[wayline_config::Cidr]>,
 }
 
 impl MacInputs {
@@ -353,6 +357,7 @@ impl MacInputs {
             router_macs: state.policy.clients.router_macs(),
             own: p.router_leases.load_full(),
             peers: p.peer_router_macs.load_full(),
+            scoped: state.policy.clients.site_scoped_networks(),
         }
     }
 
@@ -375,7 +380,9 @@ pub(crate) fn should_rebuild(kernel_read: bool, last: Option<&MacInputs>, now: &
         || last.uses_macs != now.uses_macs
         || last.router_macs != now.router_macs
         || (now.uses_routers()
-            && (!Arc::ptr_eq(&last.own, &now.own) || !Arc::ptr_eq(&last.peers, &now.peers)))
+            && (!Arc::ptr_eq(&last.own, &now.own)
+                || !Arc::ptr_eq(&last.peers, &now.peers)
+                || last.scoped != now.scoped))
 }
 
 /// REQ: FLT-006 (ADR-183) — builds the table from the kernel's entries and, while they are in
@@ -388,7 +395,7 @@ pub(crate) fn rebuild_now(
 ) -> Arc<wayline_policy::MacTable> {
     let bindings = inputs
         .uses_routers()
-        .then(|| crate::devices::router_bindings(&inputs.own, &inputs.peers));
+        .then(|| crate::devices::router_bindings_for(&inputs.own, &inputs.peers, &inputs.scoped));
     p.neighbors
         .swap(crate::devices::build_table(kernel, bindings.as_ref()))
 }
@@ -1724,6 +1731,20 @@ pub(crate) async fn serve(files: Vec<PathBuf>, cfg: Config) -> io::Result<()> {
         shadow,
         traces,
     });
+    // REQ: FLT-005, CLU-002 (ADR-220) — the groups follow the site this node announces, read from its
+    // identity file whenever a policy is built (at start and on every reload). A node that created or
+    // joined the cluster while it started (the Helm chart's pods) built its first policy before the
+    // identity existed; the identity it made carries its `[cluster] site`, so the two agree, and this
+    // guard builds the policy again only if they don't (the reload runs in the loop below). Nothing
+    // in a running node writes the identity.
+    {
+        let built_for = sources.pipeline.current().policy.clients.site().to_owned();
+        if crate::site_scope::stale(&built_for, &cfg) {
+            let (done, _) = tokio::sync::oneshot::channel();
+            let _ = sources.reload.try_send(done);
+        }
+        note_sites(&cfg, &sources, true);
+    }
     http::serve_peers(&sources);
     // REQ: OBS-025 — device identification, on a thread of its own.
     sources.identify.spawn(Arc::clone(&sources));
@@ -2060,6 +2081,26 @@ fn save_cache(cfg: &Config, cache: &Cache) {
     }
 }
 
+/// REQ: FLT-005, CLU-002 (ADR-220) — says in the log what is wrong with the sites the groups name
+/// and the node announces (each line once; see [`crate::site_scope::note`]). At start-up (`start`)
+/// the primary doesn't say that a site has no member: the members that join later (a resolver pod
+/// takes a while to come up) aren't in its registry yet.
+fn note_sites(cfg: &Config, sources: &http::Sources, start: bool) {
+    let clients = Arc::clone(&sources.pipeline.current().policy.clients);
+    let (primary, members) = match &sources.cluster {
+        Some(c) => (
+            c.is_primary() && !start,
+            c.identity
+                .registry()
+                .into_iter()
+                .map(|n| n.site)
+                .collect::<Vec<_>>(),
+        ),
+        None => (false, Vec::new()),
+    };
+    crate::site_scope::note(cfg, &clients, primary, &members);
+}
+
 /// REQ: OPS-009 — validate the whole new config, then swap; on any error keep serving the
 /// running configuration.
 // Everything a reload swaps; grouping it would only rename the parameters.
@@ -2126,6 +2167,7 @@ async fn reload(
         *health = spawn_health_checks(&router);
     }
     pipeline.reload(router, policy);
+    note_sites(&new, sources, false);
     // REQ: OBS-004 (ADR-218) — the device list in force from now on, in the client-ID history (a
     // span is added only when the list of devices with an ID changed).
     crate::client_ids::record_change(
@@ -2633,6 +2675,7 @@ mod tests {
             router_macs: true,
             own: Arc::default(),
             peers: Arc::default(),
+            scoped: Arc::from(Vec::new()),
         };
         assert!(should_rebuild(false, None, &base), "the first look");
         assert!(!should_rebuild(false, Some(&base), &base.clone()), "idle");
@@ -2687,6 +2730,29 @@ mod tests {
             &MacInputs {
                 own: Arc::default(),
                 ..setting_off.clone()
+            }
+        ));
+        // REQ: FLT-005, FLT-006 (ADR-220) — the networks groups with `nodes` list: a reload that
+        // changes them builds the table again, but only while router entries are in use.
+        let net = wayline_config::Cidr::parse("10.0.0.0/28").unwrap();
+        let scoped = MacInputs {
+            scoped: Arc::from(vec![net]),
+            ..base.clone()
+        };
+        assert!(
+            should_rebuild(false, Some(&base), &scoped),
+            "networks listed"
+        );
+        assert!(
+            !should_rebuild(false, Some(&scoped), &scoped.clone()),
+            "unchanged"
+        );
+        assert!(!should_rebuild(
+            false,
+            Some(&off),
+            &MacInputs {
+                scoped: Arc::from(vec![net]),
+                ..off.clone()
             }
         ));
     }

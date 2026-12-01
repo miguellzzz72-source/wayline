@@ -117,6 +117,8 @@ const TABLE: &[(&str, Class)] = &[
     ("group[].lists[]", Plain),
     ("group[].name", Name(C::Group)),
     ("group[].networks[]", Scan),
+    // REQ: FLT-005 (ADR-220) — `site:<name>` selectors, as the rollout canaries are.
+    ("group[].nodes[]", Name(C::Node)),
     ("group[].rebinding_allow[]", Free),
     ("group[].rewrite[].answer", Scan),
     ("group[].rewrite[].domain", Free),

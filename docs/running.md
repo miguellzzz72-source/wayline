@@ -1022,7 +1022,8 @@ networks = ["192.168.10.0/24"]
   network are in `default`.
 - **Filtering doesn't change** unless you give the group `lists`: a group without `lists` uses
   every list, like `default`.
-- **A network belongs to one group:** the same CIDR in two groups is a configuration error.
+- **A network belongs to one group:** the same CIDR in two groups is a configuration error,
+  unless both groups apply at different sites (see [Several sites on one cluster](#several-sites-on-one-cluster)).
   Nested networks are fine; the most specific wins.
 - **Where it shows:**
   - the dashboard's **Traffic by group** chart (in the Advanced view), and a group selector for its top lists;
@@ -1034,7 +1035,84 @@ networks = ["192.168.10.0/24"]
   - the metric `wayline_group_queries_total{group,status}`, a series for each group.
 - **At most 63 `[[group]]` entries** (plus the implicit `default`): a configuration with more is refused.
 - **In a cluster**, groups and networks are shared configuration, so every node attributes devices
-  the same way.
+  the same way, except for groups that apply at some sites only (next section).
+
+### Several sites on one cluster
+One cluster can serve several sites (homes, offices) that reuse an address range such as
+`192.168.1.0/24`. Their devices have the same addresses, so one network can't say which group a
+device is in. Give each site its own group for the range, with `nodes`:
+```toml
+[[group]]
+name = "home1"
+nodes = ["site:home1"]
+networks = ["192.168.1.0/24"]
+
+[[group]]
+name = "home2"
+nodes = ["site:home2"]
+networks = ["192.168.1.0/24"]
+
+[[group]]
+name = "home1-rest"               # no networks: the default of the site
+nodes = ["site:home1"]
+```
+- **A selector is `site:<name>`.** A node's site is the one it announced when it created or joined
+  the cluster (its `[cluster] site` then): the one the Cluster page shows, and the one rollouts'
+  `site:<name>` canaries and `scope=site:<name>` reads match. A node that is standalone, or hasn't
+  joined yet, uses its own `[cluster] site`. Changing `[cluster] site` afterwards doesn't change
+  the site: while a group has `nodes`, the node says so in its log, and in its health
+  (`site_differs`). A site is matched without the spaces at its ends.
+- **`nodes` and `networks` both have to match.** A group with `nodes` and no `networks` is the
+  default of those sites: a device that no `[[client]]` entry with groups and no network group
+  places gets it there, in place of `default`. A Kubernetes workload without a group of its own
+  gets it too.
+- **Decided when each node builds its groups**, so it costs nothing per query. No group is ever left
+  out: the numbers the query log and the per-group statistics are kept under are the same on every
+  node.
+- **What is allowed:** the same network in two groups only when both have `nodes` and no site is in
+  both; at most one default group per site; `default` itself can't have `nodes`. A mistake in a
+  site's name shows on the Cluster page (the **group_sites** check): a `site:` no node announces
+  gives its group to nobody (an ephemeral pod that left can make a site vanish until it is
+  replaced), and a node whose site no group names has the groups without `nodes`.
+- **`nodes` says where a network counts, not who may use the group.** A `[[client]]` with `groups`
+  puts its device in them at every site, and a token restricted to a group acts at every site.
+- **The group follows the node that answers.** Devices must reach their site's node with their own
+  address: one LoadBalancer for each site, with `externalTrafficPolicy: Local`, announced from that
+  site's node (with `Cluster` Kubernetes can send a query to a pod on another node, with another
+  source address). A device that is moved to another site's LoadBalancer gets that site's group.
+- **Address identity stays cluster-wide.** A `[[client]]` entry keyed by an address or network is
+  the same device at every site (the configuration check warns about one inside a reused network),
+  and per-device rows (top lists, a device's page) merge the sites' queries of one address. Name
+  such devices by a client ID instead where you can.
+- **MAC addresses that routers report identify devices only at the site of the router that listed
+  them.** Inside a network that a group with `nodes` lists, a router's MAC list identifies no
+  device; the configuration check warns about a site's default group while `[clients]
+  router_macs` is on and a `[[client]]` is named by a MAC address, because the default lists no
+  network.
+- **Reads say which site they are for.** A device with no group of its own, at an address whose
+  group depends on the site, has no one group. A site's default is also what a Kubernetes workload
+  without a group gets, and a device named by client ID with none. Where a read decides who may see
+  a device by its group, the device is in a group only when every site gives it that group:
+  - `GET /api/v1/clients` (the Clients page) lists each site's group for such a device, and shows it
+    to a token restricted to a group only then;
+  - `GET /api/v1/stats/top?kind=clients&hour=rolling&group=` (the last hour's top clients of a
+    group, which a token restricted to a group always reads) keeps such a device only then;
+  - in `GET /api/v1/stats/top?kind=clients&group=` for the current or previous hour, a row is in the
+    group's list because a node counted its query in the group, which each node decides for its own
+    site; such a row names that group only.
+
+  The list of the last hour and the Clients page, without a group, name every group an address
+  gets at a site, once each. `explain` takes a `site` (`GET /api/v1/explain?site=`, and the MCP tool
+  `explain_decision`): without one it answers for this node's site, says so, and lists every site's
+  group; a site no group names is said. The change simulator decides each logged query with the
+  group of the site of the node that logged it. The same routes serve the MCP tools that read them.
+- **Set it only once every node runs a version that has it.** An older node refuses a configuration
+  that sets `nodes` and keeps serving its last version. A write that sets `nodes` (the UI, the API
+  and the MCP plan) warns, naming the members on an earlier version, and the sites it names that no
+  member announces.
+- **In Helm**, `resolvers.siteFromNode: true` gives each resolver pod its Kubernetes node's name as
+  its site (see [Scaling in Kubernetes](running/kubernetes.md#scaling-in-kubernetes) for what a
+  site decides for a pod): the controller keeps `cluster.site`.
 
 ### Upstream servers per group
 Each group can send its questions to its own `[[upstream_group]]` instead of `default`: a
@@ -1417,7 +1495,7 @@ tls_ca = "/etc/wayline/mikrotik-ca.crt"   # the CA that signed the router's cert
   - **Check the router's certificate.** A router's list is now something that decides which rules a device gets, so `tls_insecure_skip_verify = true` matters more than it did: anything on your network that poses as the console can bind any address to any MAC. The node logs a warning when a router with an unchecked certificate starts to recognize devices. Use `tls_ca` and `tls_server_name`.
   - **Plain `http://` is warned about for every router type.** The configuration check (at start, on reload, in `wayline check`, and in the plan of every change made in the UI or the API) warns about each router whose `url` is `http://`, UniFi and OPNsense as well as FRITZ!Box, as it does for `tls_insecure_skip_verify = true`, and the node logs a warning when such a router starts to recognize devices. Prefer `https://` with `tls_ca`, or keep the route to the router private.
   - **High availability needs the key on two nodes, and the pods hear only the primary.** What the router says reaches the other nodes through the node that reads it, and only the nodes that have a direct stream to it: a replica's router reaches the primary (and, under automatic failover, the other voters), but a resolver pod connects to the primary alone and gets the primary's own router view. So the key belongs on the primary, and, for a failover, on the node that would be promoted. If the reading node goes away, devices named only by MAC fall back to recognition by address 15 minutes later. Put the router's key in `/etc/wayline-secrets/` or `/run/secrets/` on both, with the router defined in the configuration file. A key pasted in the UI stays on the node that saved it. While two nodes read one router they poll out of phase, so a device that has just moved can be withheld on both until both have polled (a MAC then sits at two addresses in their combined view). If one of the two loses its router (a key that stops working, a changed address), its old rows stop counting after 15 minutes of silence and withhold nothing on the other nodes.
-  - **Sites that reuse one private range.** Every full member's router counts, so in a cluster that spans sites using the same range (two homes both on 192.168.1.0/24), a member at another site can bind a local address to a MAC. Keep such clusters on one site's routers, or set `router_macs = false` (after every node is upgraded).
+  - **Sites that reuse one address range.** Every full member's router counts. In a cluster that spans sites using the same range (two homes both on 192.168.1.0/24), MAC addresses that routers report identify devices only at the site of the router that listed them: list each site's networks in groups with `nodes` (the networks listed in a group with `nodes` are covered: no router's MAC list identifies a device inside them), or set `router_macs = false` (after every node is upgraded).
 - Credentials stay in files, out of the configuration (a key pasted in the UI is saved to a file too). Keep them in `/etc/wayline-secrets/<router>/` (mode 0600, owned by the service user; the folder 0700), as above, or in `/run/secrets/` for Docker: in a cluster those are the folders a replica reads a key from (below). Routers in the file apply at start and on reload (`SIGHUP`), within 5 seconds after the reads in progress end, as do ones added or changed in the UI, and a router made in the UI with the name of one in the file replaces it until it's removed (**Revert to the file**).
 - In a cluster, only one node needs to read the router (or hear mDNS) for the names. Every node asks the nodes it has a direct stream to for the device names they know, once a minute, so a resolver pod without the router's key names devices the way the primary does (a pod hears only the primary: for MAC addresses see above).
 - **Which key files a node sends.** A node reads a router with a key file only if, for each of its key files: the file is in `/run/secrets/` (Docker, Compose) or `/etc/wayline-secrets/` (the Helm chart's `secretMounts`), on any node, links followed; or this node's own configuration files define that router with that file at the same address; or this node saved that key itself, through the UI, for that router and address. A key in those folders is read whatever the node's own file says (a replica's older copy of the primary's `[[router]]`, which it ignores anyway, doesn't stop it). A router made or changed in the UI may name only a key pasted there (in the data folder's `secrets/`) or the very key file and address the config file gives that router. So an override made in the UI that kept a key from the config file (in those folders or anywhere else) is used only while the config file gives that router the same key file and address: once the file moves the router to another address or removes it, the node that applies the UI's changes (a standalone node, or the primary) leaves the override out, logs a warning saying why, and the config file's router (if any) is the one in effect; the configuration it shares never carries the override, so no replica sends the key to the old address. (On a primary promoted after a failover, the configuration it was promoted with stands in for the config file.) Edit the router in the UI to save it for the new address, or remove the override (`DELETE /api/v1/routers/{name}`). An entry from the UI that names some other file in the data folder's `secrets/` (restored from a backup or edited in `state.db`, say) isn't left out: it stays in effect in place of the config file's router of that name, but no node reads it unless that node saved that key for that router and address itself; it is held back as below. A router held back is logged once as a warning, with why and what to do (information on a Helm resolver pod, which has no keys by design). On the node that takes configuration changes, its row says **key not used: enter it again** (or, when the file isn't there, **key missing** or **key file missing**). **A replica's Routers page shows the primary's status** (its own only while the primary can't be reached), not what the replica does: that is in the replica's log.

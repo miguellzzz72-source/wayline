@@ -4037,6 +4037,16 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "name": "site",
+            "in": "query",
+            "description": "REQ: FLT-005, FLT-013 (ADR-220) — the site of the node that would answer: a group with\n`nodes` applies at its sites only, so the same address can be in another group at another\nsite. Default: this node's own site (the answer says which, and the groups of every site\nwhen they differ).",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "example": "home1"
           }
         ],
         "responses": {
@@ -11534,9 +11544,16 @@
             },
             "description": "Highest priority first."
           },
+          "groupsBySite": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SiteGroups"
+            },
+            "description": "REQ: FLT-005, AGT-004 (ADR-220) — set when the groups that apply depend on the site of the\nnode that answers (groups with `nodes`, and the device has no groups of its own): the\ngroups at each site a group names, and, without a `site`, at any other. `effectiveGroups`\nis then empty, and a token restricted to a group sees the device only when every one of\nthese has that group."
+          },
           "groupsFrom": {
             "type": "string",
-            "description": "Where `effectiveGroups` comes from: `device`, `network`, or `default`.",
+            "description": "Where `effectiveGroups` comes from: `device`, `network`, `default`, or `site` (it depends\non the site of the node that answers: see `groupsBySite`).",
             "example": "network"
           },
           "identity": {
@@ -13990,6 +14007,13 @@
             },
             "description": "Highest priority first."
           },
+          "groupsBySite": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SiteGroups"
+            },
+            "description": "REQ: FLT-005 (ADR-220) — when the group depends on the site (and the device has none of its\nown), the groups at each site a group names and at any other, whichever `site` was asked."
+          },
           "identifiedBy": {
             "type": "string",
             "description": "`client_id`, `edns_mac`, `neighbor_mac` (a MAC the kernel's table gave, or the request),\n`router_mac` (a MAC a router reported, this node's or another full member's),\n`kubernetes`, `ip`, `cidr`, or `default`."
@@ -14010,6 +14034,14 @@
               "null"
             ],
             "description": "REQ: FLT-006 (ADR-183) — where the MAC comes from: `given` (the request's), `neighbor`\n(this host's kernel table), `router` (this node's router) or `peer` (another full cluster\nmember's router). Withheld with `mac`."
+          },
+          "site": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "REQ: FLT-005, FLT-013 (ADR-220) — the site `groups` are for, when groups have `nodes`: the\nrequest's `site`, else this node's own.",
+            "example": "home1"
           },
           "workload": {
             "oneOf": [
@@ -14542,6 +14574,16 @@
             },
             "description": "Networks (CIDRs) whose devices belong to this group (ADR-050)."
           },
+          "nodes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "REQ: FLT-005 (ADR-220) — the sites the group applies at, each as `site:<name>`: with\n`networks`, only at those sites; with none, it is those sites' default group. Empty: every\nsite.",
+            "example": [
+              "site:home1"
+            ]
+          },
           "pausedUntilUnixSeconds": {
             "type": [
               "integer",
@@ -14824,7 +14866,7 @@
         "properties": {
           "code": {
             "type": "string",
-            "description": "Stable: `upstream_down`, `upstream_group_down`, `not_serving`, `node_down`,\n`sync_lag`, `list_failing`, `list_stale`, `rate_limited`, `servfail_rate`, `disk_full`,\n`slo_burn`, `probe_failing`, `cert_expiring`, `cert_expired`, `cluster_pinned`,\n`rollout_stuck`, `kubernetes_stale`, `history_unavailable` (a node's history store fails:\ndegraded, never severe).",
+            "description": "Stable: `upstream_down`, `upstream_group_down`, `not_serving`, `node_down`,\n`sync_lag`, `list_failing`, `list_stale`, `rate_limited`, `servfail_rate`, `disk_full`,\n`slo_burn`, `probe_failing`, `cert_expiring`, `cert_expired`, `cluster_pinned`,\n`rollout_stuck`, `kubernetes_stale`, `history_unavailable` (a node's history store fails:\ndegraded, never severe), `site_differs` (a node's groups follow the site it announced, not\nthe one `[cluster] site` says now).",
             "example": "upstream_down"
           },
           "level": {
@@ -15891,9 +15933,16 @@
                   },
                   "description": "Highest priority first."
                 },
+                "groupsBySite": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/SiteGroups"
+                  },
+                  "description": "REQ: FLT-005, AGT-004 (ADR-220) — set when the groups that apply depend on the site of the\nnode that answers (groups with `nodes`, and the device has no groups of its own): the\ngroups at each site a group names, and, without a `site`, at any other. `effectiveGroups`\nis then empty, and a token restricted to a group sees the device only when every one of\nthese has that group."
+                },
                 "groupsFrom": {
                   "type": "string",
-                  "description": "Where `effectiveGroups` comes from: `device`, `network`, or `default`.",
+                  "description": "Where `effectiveGroups` comes from: `device`, `network`, `default`, or `site` (it depends\non the site of the node that answers: see `groupsBySite`).",
                   "example": "network"
                 },
                 "identity": {
@@ -16363,6 +16412,16 @@
                     "type": "string"
                   },
                   "description": "Networks (CIDRs) whose devices belong to this group (ADR-050)."
+                },
+                "nodes": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  },
+                  "description": "REQ: FLT-005 (ADR-220) — the sites the group applies at, each as `site:<name>`: with\n`networks`, only at those sites; with none, it is those sites' default group. Empty: every\nsite.",
+                  "example": [
+                    "site:home1"
+                  ]
                 },
                 "pausedUntilUnixSeconds": {
                   "type": [
@@ -21846,6 +21905,30 @@
             "format": "int64",
             "description": "At privacy level 1 (names hashed), queries of devices whose group changes to one with\ndifferent settings: they can't be decided again without the names.",
             "minimum": 0
+          }
+        }
+      },
+      "SiteGroups": {
+        "type": "object",
+        "description": "REQ: FLT-005 (ADR-220) — the groups a device gets at one site: the one a node of that site\nannounces (`[cluster] site` as it was when the node created or joined the cluster).",
+        "required": [
+          "groups"
+        ],
+        "properties": {
+          "groups": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Highest priority first."
+          },
+          "site": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The site; absent: any other site, one that no group's `nodes` names.",
+            "example": "home1"
           }
         }
       },

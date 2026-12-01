@@ -56,6 +56,8 @@
       help: t('IANA time zone. Default: the node\u2019s.') },
   ]);
   const serviceName = (id: string) => services.find((s) => s.id === id)?.name ?? id;
+  // REQ: FLT-005 (ADR-220) — the sites a group applies at, as `site:<name>` selectors, shown as names.
+  const sitesOf = (g: S['GroupInfo']) => (g.nodes ?? []).map((n) => n.replace(/^site:/, '')).join(', ');
   // The words of the cards and the settings rows are read once, here: language is fixed for the page.
   const words = { none: t('none'), every: t('every enabled list'), only: t('named devices only'), mixed: t('named devices and Kubernetes workloads'), rest: t('devices that match nothing else') };
   const rebinding = t('Rebinding protection on');
@@ -83,6 +85,9 @@
   const groupFields = $derived<Field[]>([
     { key: 'networks', label: t('Networks'), type: 'lines', placeholder: '192.168.2.0/24',
       help: t('One per line. Every device on these networks belongs to the group.') },
+    // REQ: FLT-005 (ADR-220)
+    { key: 'nodes', label: t('Only at sites'), type: 'lines', placeholder: 'site:home1', advanced: true,
+      help: t('One per line, as site:<name>: the site a node announced when it joined (the Cluster page shows each node’s). The group then applies only at nodes of these sites; with no networks it is the default group of these sites. Two sites that reuse one network can each have a group for it. Set it only once every node runs a version that has it.') },
     { key: 'lists', label: t('Lists'), type: 'multi', options: listNames,
       help: t('Leave all unticked on a new group to use every enabled list.') },
     // REQ: UPS-007 (T9.25)
@@ -171,12 +176,18 @@
         <div class="muted small mono">
           {g.networks.length
             ? g.networks.join(', ')
-            : g.name === 'default'
-              ? words.rest
-              : workloadsIn(g.name).length
-                ? words.mixed
-                : words.only}
+            : g.nodes?.length
+              ? t('devices at {sites} that match nothing else', { sites: sitesOf(g) })
+              : g.name === 'default'
+                ? words.rest
+                : workloadsIn(g.name).length
+                  ? words.mixed
+                  : words.only}
         </div>
+        <!-- REQ: FLT-005 (ADR-220) — a group for some sites only. -->
+        {#if g.nodes?.length && g.networks.length}
+          <div class="small" data-testid="group-sites">{t('Only at {sites}', { sites: sitesOf(g) })}</div>
+        {/if}
         {#if g.safeSearch}
           <div class="small" data-testid="group-safe-search">
             {g.youtubeRestrict === 'off' ? card.safeNotYt : g.youtubeRestrict === 'moderate' ? card.safeModerate : card.safeOn}<HelpButton id="safe-search" />

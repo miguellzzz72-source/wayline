@@ -4079,7 +4079,16 @@ export interface components {
             /** @description Highest priority first. */
             groups: string[];
             /**
-             * @description Where `effectiveGroups` comes from: `device`, `network`, or `default`.
+             * @description REQ: FLT-005, AGT-004 (ADR-220) — set when the groups that apply depend on the site of the
+             *     node that answers (groups with `nodes`, and the device has no groups of its own): the
+             *     groups at each site a group names, and, without a `site`, at any other. `effectiveGroups`
+             *     is then empty, and a token restricted to a group sees the device only when every one of
+             *     these has that group.
+             */
+            groupsBySite?: components["schemas"]["SiteGroups"][];
+            /**
+             * @description Where `effectiveGroups` comes from: `device`, `network`, `default`, or `site` (it depends
+             *     on the site of the node that answers: see `groupsBySite`).
              * @example network
              */
             groupsFrom?: string;
@@ -5104,6 +5113,11 @@ export interface components {
             /** @description Highest priority first. */
             groups: string[];
             /**
+             * @description REQ: FLT-005 (ADR-220) — when the group depends on the site (and the device has none of its
+             *     own), the groups at each site a group names and at any other, whichever `site` was asked.
+             */
+            groupsBySite?: components["schemas"]["SiteGroups"][];
+            /**
              * @description `client_id`, `edns_mac`, `neighbor_mac` (a MAC the kernel's table gave, or the request),
              *     `router_mac` (a MAC a router reported, this node's or another full member's),
              *     `kubernetes`, `ip`, `cidr`, or `default`.
@@ -5122,6 +5136,12 @@ export interface components {
              *     member's router). Withheld with `mac`.
              */
             macFrom?: string | null;
+            /**
+             * @description REQ: FLT-005, FLT-013 (ADR-220) — the site `groups` are for, when groups have `nodes`: the
+             *     request's `site`, else this node's own.
+             * @example home1
+             */
+            site?: string | null;
             workload?: components["schemas"]["ExplainWorkload"] | null;
         };
         ExplainFilter: {
@@ -5337,6 +5357,15 @@ export interface components {
             /** @description Networks (CIDRs) whose devices belong to this group (ADR-050). */
             networks: string[];
             /**
+             * @description REQ: FLT-005 (ADR-220) — the sites the group applies at, each as `site:<name>`: with
+             *     `networks`, only at those sites; with none, it is those sites' default group. Empty: every
+             *     site.
+             * @example [
+             *       "site:home1"
+             *     ]
+             */
+            nodes?: string[];
+            /**
              * Format: int64
              * @description Blocking is paused for this group until then (Unix seconds).
              */
@@ -5478,7 +5507,8 @@ export interface components {
              *     `sync_lag`, `list_failing`, `list_stale`, `rate_limited`, `servfail_rate`, `disk_full`,
              *     `slo_burn`, `probe_failing`, `cert_expiring`, `cert_expired`, `cluster_pinned`,
              *     `rollout_stuck`, `kubernetes_stale`, `history_unavailable` (a node's history store fails:
-             *     degraded, never severe).
+             *     degraded, never severe), `site_differs` (a node's groups follow the site it announced, not
+             *     the one `[cluster] site` says now).
              * @example upstream_down
              */
             code: string;
@@ -5895,7 +5925,16 @@ export interface components {
                 /** @description Highest priority first. */
                 groups: string[];
                 /**
-                 * @description Where `effectiveGroups` comes from: `device`, `network`, or `default`.
+                 * @description REQ: FLT-005, AGT-004 (ADR-220) — set when the groups that apply depend on the site of the
+                 *     node that answers (groups with `nodes`, and the device has no groups of its own): the
+                 *     groups at each site a group names, and, without a `site`, at any other. `effectiveGroups`
+                 *     is then empty, and a token restricted to a group sees the device only when every one of
+                 *     these has that group.
+                 */
+                groupsBySite?: components["schemas"]["SiteGroups"][];
+                /**
+                 * @description Where `effectiveGroups` comes from: `device`, `network`, `default`, or `site` (it depends
+                 *     on the site of the node that answers: see `groupsBySite`).
                  * @example network
                  */
                 groupsFrom?: string;
@@ -6084,6 +6123,15 @@ export interface components {
                 name: string;
                 /** @description Networks (CIDRs) whose devices belong to this group (ADR-050). */
                 networks: string[];
+                /**
+                 * @description REQ: FLT-005 (ADR-220) — the sites the group applies at, each as `site:<name>`: with
+                 *     `networks`, only at those sites; with none, it is those sites' default group. Empty: every
+                 *     site.
+                 * @example [
+                 *       "site:home1"
+                 *     ]
+                 */
+                nodes?: string[];
                 /**
                  * Format: int64
                  * @description Blocking is paused for this group until then (Unix seconds).
@@ -8521,6 +8569,19 @@ export interface components {
              *     different settings: they can't be decided again without the names.
              */
             undetermined: number;
+        };
+        /**
+         * @description REQ: FLT-005 (ADR-220) — the groups a device gets at one site: the one a node of that site
+         *     announces (`[cluster] site` as it was when the node created or joined the cluster).
+         */
+        SiteGroups: {
+            /** @description Highest priority first. */
+            groups: string[];
+            /**
+             * @description The site; absent: any other site, one that no group's `nodes` names.
+             * @example home1
+             */
+            site?: string | null;
         };
         /** @description REQ: OBS-027 — who and what spent an objective's error budget. */
         SloAttribution: {
@@ -12422,6 +12483,14 @@ export interface operations {
                 qtype?: string;
                 /** @description The client's MAC address (default: from the neighbor table). */
                 mac?: string;
+                /**
+                 * @description REQ: FLT-005, FLT-013 (ADR-220) — the site of the node that would answer: a group with
+                 *     `nodes` applies at its sites only, so the same address can be in another group at another
+                 *     site. Default: this node's own site (the answer says which, and the groups of every site
+                 *     when they differ).
+                 * @example home1
+                 */
+                site?: string;
             };
             header?: never;
             path?: never;
