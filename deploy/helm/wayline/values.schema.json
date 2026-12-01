@@ -289,6 +289,10 @@
         "ephemeralTtlSeconds": {
           "type": "integer",
           "minimum": 60
+        },
+        "siteFromNode": {
+          "description": "REQ: FLT-005, CLU-009 (ADR-220) — each resolver pod's site is its Kubernetes node's name (the controller keeps cluster.site).",
+          "type": "boolean"
         }
       }
     },
