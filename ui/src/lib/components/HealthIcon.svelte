@@ -103,6 +103,8 @@
         <p class="small muted">{t("Didn't answer: {nodes}", { nodes: h.missingNodes.join(', ') })}</p>
       {/if}
       {#if h?.checkedAt}<p class="small muted">{t('Checked {when}', { when: dateTime(Date.parse(h.checkedAt) / 1000) })}</p>{/if}
+      <!-- REQ: OBS-040 — the page that puts the verdict, its evidence and what changed in one place. -->
+      <p class="small"><a href="#/health" data-testid="health-open-page" onclick={() => (open = false)}>{t('Open Service health')}</a></p>
     </div>
   {/if}
 </span>

@@ -599,6 +599,25 @@ test('obs_040 on a phone and in the dark nothing scrolls sideways, and the lesse
   expect(new Set(charts).size).toBe(2);
 });
 
+// ---- From the health icon
+
+test('obs_040 the health icon opens the Service health page, and the page is neither on the wall nor in a display', async ({ page }) => {
+  await mockOverview(page, answer(overview()));
+  await signIn(page);
+  await page.goto('/#/');
+  await page.getByTestId('health-icon').click();
+  const open = page.getByTestId('health-panel').getByRole('link', { name: 'Open Service health' });
+  await expect(open).toHaveAttribute('href', '#/health');
+  await open.click();
+  await expect(page).toHaveURL(/#\/health$/);
+  await expect(page.getByTestId('mon-status')).toBeVisible();
+  await expect(page.getByTestId('health-panel')).toHaveCount(0);
+  // The wall has no navigation and no such page: the address shows the wall.
+  await page.goto('/#/wall');
+  await expect(page.getByTestId('wall-area')).toBeVisible();
+  await expect(page.getByTestId('mon-status')).toHaveCount(0);
+});
+
 // ---- The real one
 
 test('obs_040 the page shows the real overview of a one-node server', async ({ page }) => {
