@@ -720,3 +720,58 @@ async fn t8_2_mikrotik_names_fit_the_cluster_frame() {
     let size = names_answer(&parts(vec![("c", p)]));
     eprintln!("devices.names: 2048 real-looking leases {size} bytes");
 }
+
+/// REQ: T8.2, FLT-006 (ADR-224) — a router that takes the request and never answers: after 15 s
+/// the read fails as one with no answer ("timed out"), which backs off up to the router's
+/// interval: at `interval_secs = 30` it is tried after 15 s, then every 30 s. On tokio's paused
+/// clock, held still while the sockets work (as the FRITZ!Box list's budget test).
+#[tokio::test(start_paused = true)]
+async fn t8_2_mikrotik_a_read_with_no_answer_times_out() {
+    use tokio::io::AsyncReadExt as _;
+    let (stop, gate) = std::sync::mpsc::channel::<()>();
+    let holder = tokio::task::spawn_blocking(move || {
+        let _ = gate.recv();
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let (asked_tx, mut asked) = tokio::sync::mpsc::unbounded_channel();
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut request = [0u8; 2048];
+        let _ = socket.read(&mut request).await;
+        let _ = asked_tx.send(());
+        std::future::pending::<()>().await;
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("password");
+    std::fs::write(&file, PASS).unwrap();
+    let router = mikrotik("mt", &base, file.to_str().unwrap(), 30);
+    let poll = tokio::spawn(async move {
+        let client = wayline_filter::fetch::Client::new(
+            Arc::new(wayline_filter::fetch::SystemResolver),
+            &[],
+        )
+        .unwrap();
+        poll_mikrotik(&client, &router).await
+    });
+    asked.recv().await.unwrap();
+    tokio::time::advance(Duration::from_secs(16)).await;
+    let failed = poll.await.unwrap().unwrap_err();
+    assert_eq!(
+        failed.message,
+        format!("{base}/rest/ip/dhcp-server/lease: timed out")
+    );
+    assert!(failed.in_entries && !failed.sign_in, "{failed:?}");
+    let ended = read_of(&failed);
+    let reads = simulate(
+        &[mikrotik("mt", "https://192.0.2.1", "/p", 30)],
+        false,
+        3_599,
+        &|_, _| ended,
+    );
+    let got = gaps(&reads["mt"]);
+    assert_eq!(got.get(..4), Some(&[15, 30, 30, 30][..]), "{got:?}");
+    server.abort();
+    drop(stop);
+    holder.await.unwrap();
+}
