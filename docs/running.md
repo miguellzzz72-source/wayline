@@ -3139,6 +3139,9 @@ primary kept can't be pinned there.
 ## Monitoring
 Moved to [Monitoring and alerts](running/monitoring.md#monitoring).
 
+### Service health page
+Moved to [Monitoring and alerts](running/monitoring.md#service-health-page).
+
 ### Traffic map
 Moved to [Monitoring and alerts](running/monitoring.md#traffic-map).
 
