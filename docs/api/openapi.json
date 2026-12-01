@@ -14752,7 +14752,7 @@
         "properties": {
           "code": {
             "type": "string",
-            "description": "Stable: `upstream_down`, `upstream_group_down`, `not_serving`, `node_down`,\n`sync_lag`, `list_failing`, `list_stale`, `rate_limited`, `servfail_rate`, `disk_full`,\n`slo_burn`, `probe_failing`, `cert_expiring`, `cert_expired`, `cluster_pinned`,\n`rollout_stuck`.",
+            "description": "Stable: `upstream_down`, `upstream_group_down`, `not_serving`, `node_down`,\n`sync_lag`, `list_failing`, `list_stale`, `rate_limited`, `servfail_rate`, `disk_full`,\n`slo_burn`, `probe_failing`, `cert_expiring`, `cert_expired`, `cluster_pinned`,\n`rollout_stuck`, `kubernetes_stale`, `history_unavailable` (a node's history store fails:\ndegraded, never severe).",
             "example": "upstream_down"
           },
           "level": {
@@ -19729,7 +19729,7 @@
           },
           "key": {
             "type": "string",
-            "description": "`certificates`, `blocklists`, `storage`, `listeners`, `alerts`, `config`, `clocks`, or\n`kubernetes`.",
+            "description": "`certificates`, `blocklists`, `storage`, `listeners`, `telemetry`, `alerts`, `config`,\n`clocks`, or `kubernetes`.",
             "example": "certificates"
           },
           "level": {

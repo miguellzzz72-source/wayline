@@ -11,17 +11,31 @@
 //! Nothing here touches the query path: it reads what the nodes already keep (the minute and
 //! hour rollups, the cluster's heartbeats, the change markers, the probes).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
-use axum::Json;
 use axum::extract::{Query, State};
 use axum::response::{IntoResponse, Response};
+use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use utoipa::{IntoParams, ToSchema};
 
 use crate::model::{HealthReason, NodeMaintenance, Step};
 use crate::problem::Problem;
 use crate::{Shared, blocking, pick};
+
+#[path = "health_overview_assemble.rs"]
+mod assemble;
+#[path = "health_overview_parts.rs"]
+pub mod parts;
+pub use assemble::{Inputs, LabelledPart, Thresholds, assemble, bound_ms, fit_summary};
+
+/// How long an answer is kept for the same range, detail, and scope.
+pub const MEMO_TTL: Duration = Duration::from_secs(10);
+/// The most answers kept at once (the oldest goes first): 16 full answers of a few hundred KiB
+/// at most, for 10 s.
+const MEMO_SLOTS: usize = 16;
 
 /// The most buckets a series has (7 days of hours is 168, 24 hours of 5 minutes 288).
 pub const MAX_BUCKETS: usize = 300;
@@ -656,8 +670,8 @@ pub struct OverviewEvent {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct OverviewCheck {
-    /// `certificates`, `blocklists`, `storage`, `listeners`, `alerts`, `config`, `clocks`, or
-    /// `kubernetes`.
+    /// `certificates`, `blocklists`, `storage`, `listeners`, `telemetry`, `alerts`, `config`,
+    /// `clocks`, or `kubernetes`.
     #[schema(example = "certificates")]
     pub key: String,
     /// `healthy`, `degraded`, or `severe` from the OBS-015 reasons the check covers; `info`
@@ -703,20 +717,33 @@ pub struct MissingNode {
         (status = 400, body = Problem, description = "Invalid request: problem+json says which parameter and how to fix it."),
         (status = 503, body = Problem, description = "The overview isn't available on this node.")))]
 pub(crate) async fn health_overview(
-    State(b): State<Shared>,
+    State((b, memo)): State<(Shared, Arc<Memo>)>,
     Query(p): Query<OverviewParams>,
     ext: axum::http::Extensions,
 ) -> Result<Response, Problem> {
     let range = Range::parse(p.range.as_deref())?;
     let detail = Detail::parse(p.detail.as_deref())?;
+    let scope = p.scope.clone().unwrap_or_default();
     let b = pick(&b, p.scope.as_deref())?;
     let agent = crate::auth::routes::principal(&ext).is_ok_and(|p| p.agent.is_some());
-    let mut o = blocking(move || b.health_overview(range, detail)).await?;
+    // REQ: OBS-045, CLU-004 (ADR-225) — worked out once per range, detail, and scope every 10 s,
+    // however many pages, walls, and agents ask at the same time.
+    let o = memo
+        .get((range, detail, scope), move || async move {
+            blocking(move || b.health_overview(range, detail)).await
+        })
+        .await?;
+    let mut o = (*o).clone();
     if agent {
         // REQ: AGT-009, FLT-004 (ADR-206) — as `GET /system/health`: a failing list's reason
         // without the text of a line it quotes.
         for r in &mut o.status.reasons {
             r.summary = crate::config_api::error_without_text(&r.summary);
+        }
+        // The sentences made from those reasons, too.
+        let s = &mut o.status;
+        for c in std::iter::once(&mut s.headline).chain(s.detail.iter_mut()) {
+            c.text = crate::config_api::error_without_text(&c.text);
         }
     }
     Ok((
@@ -724,6 +751,89 @@ pub(crate) async fn health_overview(
         Json(o),
     )
         .into_response())
+}
+
+/// The route, with its own store of recent answers.
+pub(crate) fn routes(backend: Shared) -> Router {
+    routes_with(backend, Arc::new(Memo::default()))
+}
+
+pub(crate) fn routes_with(backend: Shared, memo: Arc<Memo>) -> Router {
+    Router::new()
+        .route(
+            "/api/v1/health/overview",
+            axum::routing::get(health_overview),
+        )
+        .with_state((backend, memo))
+}
+
+type MemoKey = (Range, Detail, String);
+
+/// One answer being worked out, or kept.
+#[derive(Debug)]
+struct Slot {
+    made: Instant,
+    cell: tokio::sync::OnceCell<Arc<HealthOverview>>,
+}
+
+/// REQ: OBS-045, CLU-004 (ADR-225) — recent answers, by range, detail, and scope, each kept
+/// [`MEMO_TTL`]: the first caller works one out and everyone who asks meanwhile waits for that
+/// one (a single flight), so a page, several walls, and an agent cost one cluster read. At most
+/// [`MEMO_SLOTS`] are kept (scopes are names the cluster knows; an unknown one was refused
+/// before).
+#[derive(Debug, Default)]
+pub(crate) struct Memo {
+    slots: Mutex<HashMap<MemoKey, Arc<Slot>>>,
+    /// Callers waiting on an answer now (tests count them).
+    #[cfg(test)]
+    pub(crate) waiting: std::sync::atomic::AtomicUsize,
+}
+
+impl Memo {
+    /// The answer for `key`: kept, being worked out (wait for it), or worked out now by
+    /// `compute`. A failure isn't kept: the next caller tries again.
+    pub(crate) async fn get<F, Fut>(
+        &self,
+        key: MemoKey,
+        compute: F,
+    ) -> Result<Arc<HealthOverview>, Problem>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<HealthOverview, Problem>>,
+    {
+        let slot = {
+            let mut m = self.slots.lock().unwrap_or_else(PoisonError::into_inner);
+            m.retain(|_, s| s.made.elapsed() < MEMO_TTL);
+            if let Some(s) = m.get(&key) {
+                Arc::clone(s)
+            } else {
+                if m.len() >= MEMO_SLOTS
+                    && let Some(oldest) =
+                        m.iter().min_by_key(|(_, s)| s.made).map(|(k, _)| k.clone())
+                {
+                    m.remove(&oldest);
+                }
+                let s = Arc::new(Slot {
+                    made: Instant::now(),
+                    cell: tokio::sync::OnceCell::new(),
+                });
+                m.insert(key, Arc::clone(&s));
+                s
+            }
+        };
+        #[cfg(test)]
+        self.waiting
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let got = slot
+            .cell
+            .get_or_try_init(|| async move { compute().await.map(Arc::new) })
+            .await
+            .map(Arc::clone);
+        #[cfg(test)]
+        self.waiting
+            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        got
+    }
 }
 
 #[cfg(test)]

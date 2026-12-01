@@ -26,6 +26,7 @@ mod federated;
 mod forward;
 mod gitsource;
 mod health;
+mod health_overview;
 mod host;
 mod http;
 mod identify;

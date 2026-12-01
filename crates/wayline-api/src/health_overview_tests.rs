@@ -22,7 +22,10 @@ impl Backend for Overviewing {
             detail: detail.label().into(),
             status: OverviewStatus {
                 level: "degraded".into(),
-                headline: Coded::new("list_failing", "list x fails to update"),
+                headline: Coded::new(
+                    "list_failing",
+                    "pi: list x fails to update: not a usable list: 0 rules, 3 invalid lines (first: `bad!line-7f3a`: invalid character in name)",
+                ),
                 reasons: vec![crate::model::HealthReason {
                     level: "degraded".into(),
                     code: "list_failing".into(),
@@ -133,6 +136,8 @@ async fn obs_045_overview_access_viewer_agent_display() {
     assert_eq!(status, StatusCode::OK, "agent with analytics:read: {v}");
     let summary = v["status"]["reasons"][0]["summary"].as_str().unwrap();
     assert!(!summary.contains("bad!line-7f3a"), "{summary}");
+    let headline = v["status"]["headline"]["text"].as_str().unwrap();
+    assert!(!headline.contains("bad!line-7f3a"), "{headline}");
     let other = agent_token(&app, "config-reader", &["config:read"]).await;
     let (status, _, v) = get_as(&app, &other, path).await;
     assert_eq!(
@@ -140,4 +145,84 @@ async fn obs_045_overview_access_viewer_agent_display() {
         StatusCode::FORBIDDEN,
         "agent without analytics:read: {v}"
     );
+}
+
+/// The fake backend, holding each overview until the test lets it go, counting the calls.
+struct Held {
+    inner: Fake,
+    calls: AtomicUsize,
+    gate: Mutex<std::sync::mpsc::Receiver<()>>,
+}
+
+impl Backend for Held {
+    fake_reads!();
+    fn health_overview(&self, range: Range, detail: Detail) -> Result<HealthOverview, Problem> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let _ = self
+            .gate
+            .lock()
+            .unwrap()
+            .recv_timeout(std::time::Duration::from_secs(5));
+        Ok(HealthOverview {
+            range: range.label().into(),
+            detail: detail.label().into(),
+            ..HealthOverview::default()
+        })
+    }
+}
+
+// REQ: OBS-045, CLU-004 (ADR-225) — a single flight: ten requests at once for the
+// same range, detail, and scope cost one cluster read, and every one gets its answer; for 10 s the
+// answer is kept; another range is its own read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn obs_045_ten_requests_at_once_are_one_cluster_read() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let backend = Arc::new(Held {
+        inner: Fake::default(),
+        calls: AtomicUsize::new(0),
+        gate: Mutex::new(rx),
+    });
+    let memo = Arc::new(crate::health_overview::Memo::default());
+    let router =
+        crate::health_overview::routes_with(Arc::clone(&backend) as Shared, Arc::clone(&memo));
+    let ask = |uri: &'static str| {
+        let r = router.clone();
+        tokio::spawn(async move {
+            r.oneshot(Request::get(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap()
+                .status()
+        })
+    };
+    let tasks: Vec<_> = (0..10)
+        .map(|_| ask("/api/v1/health/overview?range=1h"))
+        .collect();
+    // Bounded wait until all ten wait on the one answer being worked out.
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while memo.waiting.load(Ordering::SeqCst) < 10 {
+        assert!(
+            std::time::Instant::now() < until,
+            "only {} requests waiting",
+            memo.waiting.load(Ordering::SeqCst)
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    tx.send(()).unwrap();
+    for t in tasks {
+        assert_eq!(t.await.unwrap(), StatusCode::OK);
+    }
+    assert_eq!(backend.calls.load(Ordering::SeqCst), 1, "one cluster read");
+    // Kept: the same question again is answered without a read.
+    assert_eq!(
+        ask("/api/v1/health/overview?range=1h").await.unwrap(),
+        StatusCode::OK
+    );
+    assert_eq!(backend.calls.load(Ordering::SeqCst), 1, "kept for 10 s");
+    // Another range is another read.
+    tx.send(()).unwrap();
+    assert_eq!(
+        ask("/api/v1/health/overview?range=7d").await.unwrap(),
+        StatusCode::OK
+    );
+    assert_eq!(backend.calls.load(Ordering::SeqCst), 2);
 }

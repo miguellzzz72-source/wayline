@@ -179,6 +179,17 @@ const ALLOWED: &[Allowed] = &[
               local backend alone and never federates, so it isn't counted: ADR-183)",
     },
     Allowed {
+        file: "wayline/src/health_overview.rs",
+        in_fn: "part",
+        method: "*",
+        count: 5,
+        why: "REQ: OBS-040 (ADR-225) — this node's own part of the Service health overview: `b` \
+              is this node's own backend (`ApiBackend::health_overview_part`, which the federating \
+              backend reaches through `self.local`, and a peer's cluster read through `answer`); \
+              every caller runs on a blocking thread (the API's `blocking`, the read's \
+              `spawn_blocking`). Its reads: the time buckets twice, the health, the markers twice",
+    },
+    Allowed {
         file: "wayline/src/health.rs",
         in_fn: "slo_reasons",
         method: "timeseries",
@@ -746,6 +757,16 @@ fn crates_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("..")
 }
 
+/// The `impl Federated` blocks outside `federated.rs`: the cluster support package's and (REQ:
+/// OBS-040, ADR-225) the Service health overview's.
+fn federated_parts() -> String {
+    [
+        include_str!("federated_support.rs"),
+        include_str!("federated_health.rs"),
+    ]
+    .concat()
+}
+
 // ---- the tests -------------------------------------------------------------------------------
 
 fn set(names: &[&str]) -> BTreeSet<String> {
@@ -1017,10 +1038,7 @@ fn clu_004_the_federating_methods_are_derived_from_the_bridge() {
     assert_eq!(seed, set(&["start_calls"]));
     assert_eq!(methods, set(&["alpha", "beta"]));
 
-    let (methods, seed) = federating_methods(
-        include_str!("federated.rs"),
-        include_str!("federated_support.rs"),
-    );
+    let (methods, seed) = federating_methods(include_str!("federated.rs"), &federated_parts());
     assert_eq!(
         seed,
         set(&["start_calls"]),
@@ -1045,6 +1063,8 @@ fn clu_004_the_federating_methods_are_derived_from_the_bridge() {
         "exemplars",
         "probes",
         "annotations",
+        // REQ: OBS-040 (ADR-225) — through `overview` in `federated_health.rs`.
+        "health_overview",
     ] {
         assert!(
             methods.contains(m),
@@ -1071,10 +1091,7 @@ fn clu_004_the_federating_methods_are_derived_from_the_bridge() {
 // keeps it true for the next one.
 #[test]
 fn clu_004_every_federating_backend_call_sits_behind_blocking() {
-    let (fan, _) = federating_methods(
-        include_str!("federated.rs"),
-        include_str!("federated_support.rs"),
-    );
+    let (fan, _) = federating_methods(include_str!("federated.rs"), &federated_parts());
     let root = crates_dir();
     let mut paths = Vec::new();
     for dir in ["wayline-api/src", "wayline/src"] {

@@ -3065,7 +3065,8 @@ pub struct HealthReason {
     /// Stable: `upstream_down`, `upstream_group_down`, `not_serving`, `node_down`,
     /// `sync_lag`, `list_failing`, `list_stale`, `rate_limited`, `servfail_rate`, `disk_full`,
     /// `slo_burn`, `probe_failing`, `cert_expiring`, `cert_expired`, `cluster_pinned`,
-    /// `rollout_stuck`.
+    /// `rollout_stuck`, `kubernetes_stale`, `history_unavailable` (a node's history store fails:
+    /// degraded, never severe).
     #[schema(example = "upstream_down")]
     pub code: String,
     /// In words, with the numbers.

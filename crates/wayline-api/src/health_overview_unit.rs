@@ -1,5 +1,8 @@
 //! REQ: OBS-040, OBS-045 (ADR-225) — unit tests of the Service health overview's pure parts.
 
+// Fixtures name nodes and parts with their one-letter labels.
+#![allow(clippy::many_single_char_names)]
+
 use super::*;
 
 const NOW: u64 = 1_791_072_000 + 1234; // 2026-10-04T00:20:34Z
@@ -68,4 +71,728 @@ fn obs_040_coded_sentences_carry_numbers_and_names() {
     // No parameters: none sent.
     let bare = serde_json::to_value(Coded::new("all_healthy", "all good")).unwrap();
     assert!(bare.get("params").is_none(), "{bare}");
+}
+
+// ---- The overview from parts (ADR-225).
+
+use super::parts::{
+    LAT_BUCKETS, OverviewPart, PART_MARKERS, PART_PEERS, PART_REASONS, PART_TEXT, PART_UPSTREAMS,
+    PartRecent, PartUpstream, PeerReport, SLO_MINUTES, SelfReport,
+};
+use crate::model::{Annotation, ClusterNode, ClusterView, Health, TimeBucket};
+
+/// OBS-015's own thresholds (the server hands in its constants).
+fn obs015() -> Thresholds {
+    Thresholds {
+        servfail_degraded_pct: 5.0,
+        servfail_severe_pct: 25.0,
+        min_queries: 50,
+    }
+}
+
+fn reason(level: &str, code: &str, node: Option<&str>) -> HealthReason {
+    HealthReason {
+        level: level.into(),
+        code: code.into(),
+        summary: format!("{code} in words"),
+        params: BTreeMap::new(),
+        node: node.map(Into::into),
+        link: Some("#/".into()),
+    }
+}
+
+fn health(reasons: Vec<HealthReason>) -> Health {
+    let level = if reasons.iter().any(|r| r.level == "severe") {
+        "severe"
+    } else if reasons.is_empty() {
+        "healthy"
+    } else {
+        "degraded"
+    };
+    Health {
+        level: level.into(),
+        reasons,
+        checked_at: String::new(),
+        missing_nodes: Vec::new(),
+        maintenance: Vec::new(),
+    }
+}
+
+fn view(enabled: bool, nodes: Vec<ClusterNode>) -> ClusterView {
+    ClusterView {
+        enabled,
+        cluster_id: None,
+        name: None,
+        this_node: None,
+        newest_config_seq: 1,
+        healthy: true,
+        checks: Vec::new(),
+        nodes,
+        events: Vec::new(),
+        authority: None,
+        conflicts: Vec::new(),
+        failover: None,
+        source: None,
+        host: None,
+        rollout: None,
+    }
+}
+
+fn node(id: &str, role: &str, up: bool) -> ClusterNode {
+    ClusterNode {
+        node_id: id.into(),
+        site: id.into(),
+        role: role.into(),
+        version: "0.9.0".into(),
+        up,
+        connected: up,
+        last_seen_seconds_ago: if up { 2 } else { 40 },
+        ..ClusterNode::default()
+    }
+}
+
+fn recent(queries: u64, servfail: u64, stale: u64) -> PartRecent {
+    let mut hist = vec![0; LAT_BUCKETS];
+    hist[2] = queries; // every answer within 0.25 ms
+    PartRecent {
+        queries,
+        answered: queries,
+        servfail,
+        stale,
+        slow: 0,
+        hist,
+    }
+}
+
+fn part(id: &str) -> OverviewPart {
+    OverviewPart {
+        node_id: id.into(),
+        version: "0.9.0".into(),
+        me: SelfReport {
+            ready: true,
+            ..SelfReport::default()
+        },
+        ..OverviewPart::default()
+    }
+}
+
+fn inputs(parts: Vec<(&str, OverviewPart)>, v: ClusterView, h: Health) -> Inputs {
+    let this = parts.first().map_or("local", |(id, _)| *id).to_owned();
+    Inputs {
+        range: Range::Hour,
+        detail: Detail::Full,
+        plan: Plan::new(Range::Hour, NOW),
+        now_s: NOW,
+        this_id: this.clone(),
+        this_label: this,
+        parts: parts
+            .into_iter()
+            .map(|(id, p)| LabelledPart {
+                id: id.into(),
+                label: id.into(),
+                part: p,
+            })
+            .collect(),
+        view: v,
+        health: h,
+        missing: Vec::new(),
+        thresholds: obs015(),
+        slo: crate::slo::Settings::default(),
+        in_scope: None,
+    }
+}
+
+// REQ: OBS-040, OBS-015 (ADR-225) — one health model: the Resolution signal takes
+// OBS-015's own SERVFAIL thresholds over the same 5 minutes, so at 4 % SERVFAIL the banner and the
+// signal are both healthy, at 6 % both degraded, at 30 % both severe; under 50 queries nothing is
+// judged; answers served stale count against resolution; a burning objective degrades its signal.
+#[test]
+fn obs_040_signal_levels_follow_obs_015() {
+    let at = |servfail: u64, stale: u64, reasons: Vec<HealthReason>| {
+        let mut p = part("local");
+        p.recent = recent(1000, servfail, stale);
+        assemble(inputs(
+            vec![("local", p)],
+            view(false, vec![]),
+            health(reasons),
+        ))
+    };
+    let o = at(40, 0, vec![]);
+    assert_eq!(
+        (o.status.level.as_str(), o.signals.resolution.level.as_str()),
+        ("healthy", "healthy"),
+        "4 %"
+    );
+    assert_eq!(o.signals.resolution.servfail_pct, Some(4.0));
+    assert_eq!(o.signals.resolution.success_pct, Some(96.0));
+    assert_eq!(o.status.headline.code, "all_healthy");
+    let o = at(60, 0, vec![reason("degraded", "servfail_rate", None)]);
+    assert_eq!(
+        (o.status.level.as_str(), o.signals.resolution.level.as_str()),
+        ("degraded", "degraded"),
+        "6 %"
+    );
+    assert_eq!(o.status.headline.code, "servfail_rate");
+    let o = at(300, 0, vec![reason("severe", "servfail_rate", None)]);
+    assert_eq!(
+        (o.status.level.as_str(), o.signals.resolution.level.as_str()),
+        ("severe", "severe"),
+        "30 %"
+    );
+    // Stale answers count against resolution (the banner's servfail_rate counts SERVFAIL only).
+    let o = at(30, 30, vec![]);
+    assert_eq!(o.signals.resolution.level, "degraded", "3 % + 3 % stale");
+    assert_eq!(o.signals.resolution.stale_pct, Some(3.0));
+    // Too few to judge.
+    let mut p = part("local");
+    p.recent = recent(20, 20, 0);
+    let o = assemble(inputs(
+        vec![("local", p)],
+        view(false, vec![]),
+        health(vec![]),
+    ));
+    assert_eq!(o.signals.resolution.level, "healthy");
+    // A burning objective: its signal at least degraded, and no thresholds of their own.
+    let burn = |objective: &str| {
+        let mut r = reason("degraded", "slo_burn", None);
+        r.params.insert("objective".into(), objective.into());
+        r
+    };
+    let o = at(1, 0, vec![burn("availability"), burn("latency")]);
+    assert_eq!(o.signals.resolution.level, "degraded");
+    assert!(o.signals.resolution.burning);
+    assert_eq!(o.signals.latency.level, "degraded");
+    assert_eq!(o.signals.resolution.target_pct, Some(99.9));
+    assert_eq!(o.signals.latency.target_ms, Some(250));
+    let o = at(1, 0, vec![]);
+    assert_eq!(o.signals.latency.level, "healthy");
+    assert_eq!(
+        o.signals.latency.p95_ms,
+        Some(0.25),
+        "the bucket's upper edge"
+    );
+}
+
+// REQ: OBS-040, OBS-042 (ADR-225) — a node's state says what was
+// measured: its own checks carried by heartbeats, from more than one observer. Not heard here but
+// heard by another node: "no contact" (a link, not the node). Heard by nobody: "unreachable",
+// never "not answering" (reachability alone never draws that). Its own probes failing: "not
+// answering". A witness is "reachable"; a node in maintenance is "maintenance".
+#[test]
+fn obs_040_nodes_say_what_was_measured() {
+    let mut me = node("a1", "primary", true);
+    me.this_node = true;
+    let pi = node("pi", "replica", false);
+    let gone = node("gone", "replica", false);
+    let sick = node("sick", "replica", true);
+    let mut w = node("w", "replica", true);
+    w.witness = true;
+    let mut m = node("m", "replica", false);
+    m.maintenance = Some(NodeMaintenance {
+        until: "2026-10-04T02:00:00Z".into(),
+        ..NodeMaintenance::default()
+    });
+    let mut a1 = part("a1");
+    a1.peers = vec![PeerReport {
+        node_id: "pi".into(),
+        up: false,
+        seen_ago_seconds: 40,
+        ..PeerReport::default()
+    }];
+    // `sick` hears pi, whose last report says it answers 120 a minute.
+    let mut sick_part = part("sick");
+    sick_part.me.probe_failing = true;
+    sick_part.peers = vec![PeerReport {
+        node_id: "pi".into(),
+        up: true,
+        seen_ago_seconds: 3,
+        ready: true,
+        probe_failing: false,
+        answers_last_minute: 120,
+        sync_error: None,
+    }];
+    let mut i = inputs(
+        vec![("a1", a1), ("sick", sick_part)],
+        view(true, vec![me, pi, gone, sick, w, m]),
+        health(vec![reason("degraded", "node_down", Some("gone"))]),
+    );
+    i.missing = vec![
+        MissingNode {
+            node: "gone".into(),
+            reason: "not_connected".into(),
+        },
+        MissingNode {
+            node: "pi".into(),
+            reason: "older_version".into(),
+        },
+    ];
+    let o = assemble(i);
+    let row = |id: &str| o.nodes.iter().find(|n| n.id == id).unwrap().clone();
+    assert_eq!(o.nodes[0].id, "a1", "this node first");
+    assert_eq!(
+        (row("a1").state.as_str(), row("a1").contact.as_str()),
+        ("answering", "heard")
+    );
+    let pi = row("pi");
+    assert_eq!(
+        (pi.state.as_str(), pi.contact.as_str()),
+        ("no_contact", "partial")
+    );
+    assert_eq!(pi.answers_last_minute, Some(120));
+    assert_eq!(pi.seen_ago_seconds, Some(3), "the freshest observer");
+    assert_eq!(pi.history, "older_version", "not \"missing\"");
+    assert!(pi.history_note.is_some());
+    let gone = row("gone");
+    assert_eq!(
+        (gone.state.as_str(), gone.contact.as_str()),
+        ("unreachable", "silent")
+    );
+    assert_eq!(gone.history, "missing");
+    assert_eq!(row("sick").state, "not_answering");
+    assert_eq!(row("w").state, "reachable");
+    assert_eq!(row("w").role, "witness");
+    assert_eq!(row("w").history, "none");
+    assert_eq!(row("m").state, "maintenance");
+    let s = &o.signals.nodes;
+    assert_eq!(
+        (
+            s.total,
+            s.answering,
+            s.no_contact,
+            s.unreachable,
+            s.not_answering,
+            s.maintenance
+        ),
+        (5, 1, 1, 1, 1, 1),
+        "the witness isn't counted"
+    );
+    assert_eq!(s.level, "degraded", "node_down's own level");
+    assert!(
+        o.nodes.iter().all(|n| n.link.is_none()),
+        "not available yet"
+    );
+}
+
+// REQ: OBS-040, OBS-045, OBS-011 (ADR-225) — upstreams by name, every node
+// together: answers summed, the worst breaker and where it isn't closed, shares; never an address
+// or a URL; past 16, the quietest fold into `other`.
+#[test]
+fn obs_045_upstreams_by_name_never_by_address() {
+    let up = |name: &str, total: u64, breaker: &str| PartUpstream {
+        name: name.into(),
+        transport: "dot".into(),
+        groups: vec!["default".into()],
+        breaker: breaker.into(),
+        answers: vec![total; 60],
+        total,
+        servfail: total / 10,
+        hist: vec![total; LAT_BUCKETS],
+    };
+    let mut a = part("a");
+    a.upstreams = vec![up("quad9", 600, "closed"), up("cloudflare", 200, "closed")];
+    let mut b = part("b");
+    b.upstreams = vec![up("quad9", 400, "open")];
+    let mut i = inputs(
+        vec![("a", a), ("b", b)],
+        view(false, vec![]),
+        health(vec![]),
+    );
+    i.health = health(vec![reason("degraded", "upstream_down", Some("b"))]);
+    let o = assemble(i);
+    let q = o.upstreams.iter().find(|u| u.name == "quad9").unwrap();
+    assert_eq!((q.answers_total, q.breaker.as_str()), (1000, "open"));
+    assert_eq!(q.benched_on, vec!["b".to_owned()]);
+    assert_eq!(q.share_pct, Some(83.33));
+    assert_eq!(q.success_pct, Some(90.0));
+    assert_eq!(q.answers.len(), 60);
+    assert_eq!(q.transport, "dot");
+    assert_eq!(
+        (o.signals.upstreams.total, o.signals.upstreams.benched),
+        (2, 1)
+    );
+    assert_eq!(o.signals.upstreams.level, "degraded");
+    let text = serde_json::to_string(&o).unwrap();
+    assert!(!text.contains("://"), "no URL: {text}");
+    // Past the cap.
+    let mut many = part("a");
+    many.upstreams = (0..20)
+        .map(|k| up(&format!("u{k:02}"), 100 - k, "closed"))
+        .collect();
+    let o = assemble(inputs(
+        vec![("a", many)],
+        view(false, vec![]),
+        health(vec![]),
+    ));
+    assert_eq!(o.upstreams.len(), MAX_UPSTREAMS);
+    let other = o.upstreams.last().unwrap();
+    assert_eq!(other.name, "other");
+    assert_eq!(other.answers_total, (15..20).map(|k| 100 - k).sum::<u64>());
+    assert_eq!(o.signals.upstreams.total, 20, "the signal counts them all");
+}
+
+fn bucket(start: u64, total: u32, servfail: &[(&str, u32)], stale: u32) -> TimeBucket {
+    let mut b = TimeBucket {
+        start_unix_seconds: start,
+        total,
+        ..TimeBucket::default()
+    };
+    let sf: u32 = servfail.iter().map(|(_, n)| n).sum();
+    if sf > 0 {
+        b.by_rcode.insert("SERVFAIL".into(), sf);
+    }
+    b.by_rcode.insert("NOERROR".into(), total - sf);
+    for (status, n) in servfail {
+        b.servfail_by_status.insert((*status).into(), *n);
+    }
+    if stale > 0 {
+        b.by_status.insert("stale".into(), stale);
+    }
+    b.by_status.insert("dropped".into(), 0);
+    let mut row = vec![0u32; LAT_BUCKETS];
+    row[7] = total; // ≤ 10 ms
+    b.latency_hist.insert("upstream".into(), row.clone());
+    b.latency_hist.insert("upstream:quad9".into(), row);
+    b.flow.insert("su:forwarded/quad9".into(), total - sf);
+    b.flow.insert("ur:quad9/SERVFAIL".into(), sf);
+    b
+}
+
+// REQ: OBS-040 (ADR-225) — a node sums its own buckets: answers, SERVFAIL split
+// into what an upstream said and what the resolver gave itself, stale, latency from the buckets,
+// its upstreams' answers from the flow joints; the cluster sums the parts; nothing is drawn before
+// the first data.
+#[test]
+fn obs_040_series_are_summed_and_start_with_the_data() {
+    let plan = Plan::new(Range::Hour, NOW);
+    let t = plan.times();
+    let buckets = vec![
+        bucket(t[50], 100, &[("forwarded", 3), ("servfail", 2)], 4),
+        bucket(t[51], 200, &[("servfail", 5)], 0),
+        bucket(t[51] + 30, 1, &[], 0), // a second row for the same minute: summed
+    ];
+    let (s, ups) = parts::part_series(&buckets, &plan);
+    assert_eq!(s.answers[49], None);
+    assert_eq!(s.answers[50], Some(100));
+    assert_eq!(s.answers[51], Some(201));
+    assert_eq!((s.servfail_upstream[50], s.servfail_resolver[50]), (3, 2));
+    assert_eq!(s.stale[50], 4);
+    assert_eq!(ups.len(), 1);
+    assert_eq!(ups[0].name, "quad9");
+    assert_eq!(ups[0].total, 95 + 195 + 1);
+    assert_eq!(ups[0].servfail, 10);
+    assert_eq!(ups[0].answers[51], 196);
+    let mut p = part("local");
+    p.series = s;
+    p.upstreams = ups;
+    let o = assemble(inputs(
+        vec![("local", p.clone()), ("other", p)],
+        view(false, vec![]),
+        health(vec![]),
+    ));
+    let series = o.series.unwrap();
+    assert_eq!(series.answers[50], Some(200), "two nodes");
+    assert_eq!(series.answers[10], None, "before the first data");
+    assert_eq!(o.collecting_since_unix_seconds, Some(t[50]));
+    let cause = |c: &str| {
+        series
+            .servfail_causes
+            .iter()
+            .find(|x| x.cause == c)
+            .unwrap()
+            .counts[50]
+    };
+    assert_eq!(
+        (cause("upstream"), cause("resolver"), cause("other")),
+        (6, 4, 0)
+    );
+    assert_eq!(series.p95_ms[50], Some(10.0));
+    assert_eq!(series.clients[50], None, "not recorded yet");
+    assert!(!o.signals.clients.available);
+}
+
+// REQ: OBS-040 (ADR-225) — a percentile is the edge of the bucket it falls in (5 s
+// and more is 5000); no answers, none.
+#[test]
+fn obs_040_percentiles_are_bucket_edges() {
+    let mut h = vec![0u64; LAT_BUCKETS];
+    h[3] = 90; // ≤ 0.5 ms
+    h[16] = 10; // over 5 s
+    assert_eq!(bound_ms(&h, 0.50), Some(0.5));
+    assert_eq!(bound_ms(&h, 0.95), Some(5000.0));
+    assert_eq!(bound_ms(&[0; LAT_BUCKETS], 0.5), None);
+}
+
+/// A part at every cap, each name and sentence at its longest, every count as a node answering
+/// 10,000 queries a second has them (an hour's answers in a bucket: 8 digits).
+fn part_at_the_caps() -> OverviewPart {
+    use parts::{PART_GROUPS, PART_NAME, PART_PARAMS};
+    let n = MAX_BUCKETS;
+    let hour = 36_000_000_u64;
+    let long = "x".repeat(PART_TEXT);
+    let width = PART_NAME;
+    let named = |k: usize| format!("{k:0>width$}");
+    let mut p = part(&named(0));
+    p.series = parts::PartSeries {
+        answers: vec![Some(hour); n],
+        servfail: vec![hour; n],
+        stale: vec![hour; n],
+        servfail_upstream: vec![hour; n],
+        servfail_resolver: vec![hour; n],
+        hist: vec![vec![hour; LAT_BUCKETS]; n],
+    };
+    p.upstreams = (0..PART_UPSTREAMS)
+        .map(|k| PartUpstream {
+            name: named(k),
+            transport: "dnscrypt".into(),
+            groups: (0..PART_GROUPS).map(named).collect(),
+            breaker: "half_open".into(),
+            answers: vec![hour; n],
+            total: hour * 168,
+            servfail: hour * 168,
+            hist: vec![hour * 168; LAT_BUCKETS],
+        })
+        .collect();
+    p.recent = PartRecent {
+        hist: vec![hour; LAT_BUCKETS],
+        ..recent(hour, hour, hour)
+    };
+    p.slo_minutes = (0..SLO_MINUTES as u64)
+        .map(|m| [NOW + m * 60, 600_000, 600_000, 600_000, 600_000])
+        .collect();
+    p.reasons = (0..PART_REASONS)
+        .map(|k| {
+            let mut r = HealthReason {
+                summary: long.clone(),
+                node: Some(named(k)),
+                link: Some(long.clone()),
+                ..reason("degraded", "list_failing", None)
+            };
+            for q in 0..PART_PARAMS {
+                r.params.insert(named(q), named(q).into());
+            }
+            r
+        })
+        .collect();
+    p.markers = (0..PART_MARKERS)
+        .map(|k| Annotation {
+            t: "2026-10-04T00:20:34.000Z".into(),
+            t_unix_ms: NOW * 1000 + k as u64,
+            kind: "upstream.breaker".into(),
+            summary: "x".repeat(crate::annotations_api::MAX_TEXT),
+            seq: Some(u64::MAX),
+            source: Some(named(k)),
+            version: Some(named(k)),
+            unclean_shutdown: Some(true),
+            rules_delta: Some(i64::MIN),
+            stage: Some(named(k)),
+            upstream: Some(named(k)),
+            state: Some(named(k)),
+            href: Some(long.clone()),
+            ..Annotation::default()
+        })
+        .collect();
+    p.peers = (0..PART_PEERS)
+        .map(|k| PeerReport {
+            node_id: named(k),
+            up: true,
+            seen_ago_seconds: u64::from(u32::MAX),
+            ready: true,
+            probe_failing: true,
+            answers_last_minute: 600_000,
+            sync_error: Some(long.clone()),
+        })
+        .collect();
+    p
+}
+
+// REQ: OBS-045, CLU-004 (ADR-225) — what a peer sends is already summed: a 7-day
+// part at every cap (300 buckets, 32 upstreams, 64 peers, 50 markers, 64 reasons, the longest
+// texts) is at most 256 KiB, well under the cluster channel's 1 MiB frame; and a part that came
+// bigger is cut back to the caps before it is used.
+#[test]
+fn obs_045_a_part_at_the_caps_is_small() {
+    // What a node sends: its part, bounded.
+    let p = part_at_the_caps().bounded(MAX_BUCKETS);
+    let bytes = serde_json::to_vec(&p).unwrap().len();
+    eprintln!("obs_045: a part at every cap is {bytes} bytes");
+    assert!(bytes <= 256 * 1024, "{bytes} bytes");
+    // A peer that sends more than the caps.
+    let mut big = p.clone();
+    big.series.answers = vec![Some(1); 5000];
+    big.upstreams.extend(p.upstreams.clone());
+    big.peers.extend(p.peers.clone());
+    big.markers.extend(p.markers.clone());
+    big.reasons.extend(p.reasons.clone());
+    big.reasons[0].summary = "y".repeat(50_000);
+    let cut = big.bounded(MAX_BUCKETS);
+    assert_eq!(cut.series.answers.len(), MAX_BUCKETS);
+    assert_eq!(cut.upstreams.len(), PART_UPSTREAMS);
+    assert_eq!(cut.peers.len(), PART_PEERS);
+    assert_eq!(cut.markers.len(), PART_MARKERS);
+    assert_eq!(cut.reasons.len(), PART_REASONS);
+    assert_eq!(cut.reasons[0].summary.chars().count(), PART_TEXT);
+    let bytes = serde_json::to_vec(&cut).unwrap().len();
+    assert!(bytes <= 256 * 1024, "{bytes} bytes once cut");
+}
+
+// REQ: OBS-045 (ADR-225) — a summary (what the MCP tool reads) is at most 4 KB,
+// whatever the reasons and events: the oldest events go first, then the least serious reasons; the
+// level and the headline stay.
+#[test]
+fn obs_045_a_summary_fits_4_kb() {
+    let mut p = part_at_the_caps();
+    p.recent = recent(1000, 300, 0);
+    let mut reasons: Vec<HealthReason> = (0..64)
+        .map(|k| HealthReason {
+            summary: "z".repeat(300),
+            node: Some(format!("node-{k}")),
+            ..reason("degraded", "list_failing", None)
+        })
+        .collect();
+    reasons.insert(0, reason("severe", "servfail_rate", None));
+    let mut i = inputs(vec![("a", p)], view(false, vec![]), health(reasons));
+    i.detail = Detail::Summary;
+    let o = assemble(i);
+    let bytes = serde_json::to_vec(&o).unwrap().len();
+    assert!(bytes <= SUMMARY_BYTES, "{bytes} bytes");
+    assert!(o.truncated);
+    assert_eq!(o.status.level, "severe");
+    assert_eq!(o.status.headline.code, "servfail_rate");
+    assert!(o.series.is_none() && o.nodes.is_empty() && o.upstreams.is_empty());
+    assert!(o.events.len() <= SUMMARY_EVENTS);
+    // A calm summary has room for all of it.
+    let mut quiet = part("a");
+    quiet.recent = recent(1000, 0, 0);
+    let mut i = inputs(vec![("a", quiet)], view(false, vec![]), health(vec![]));
+    i.detail = Detail::Summary;
+    let o = assemble(i);
+    assert!(!o.truncated);
+}
+
+// REQ: OBS-040, OBS-033 (ADR-225) — markers from every node are checked like this
+// node's own before they become events: a kind nobody writes is left out, a summary longer than a
+// note is cut, a link that leaves the web UI is dropped; each is labelled with its node.
+#[test]
+fn obs_040_events_from_parts_are_checked() {
+    let marker = |kind: &str, summary: &str, href: &str, ms: u64| Annotation {
+        t_unix_ms: ms,
+        kind: kind.into(),
+        summary: summary.into(),
+        href: Some(href.into()),
+        ..Annotation::default()
+    };
+    let mut p = part("b");
+    p.markers = vec![
+        marker(
+            "config.applied",
+            &"s".repeat(1000),
+            "https://example.invalid/",
+            3,
+        ),
+        marker("made.up", "anything", "#/", 2),
+        marker("upstream.breaker", "benched", "#/upstreams", 1),
+        marker("note", "hi", "javascript:alert(1)", 0),
+    ];
+    p.markers[2].state = Some("open".into());
+    p.markers[2].upstream = Some("quad9".into());
+    let o = assemble(inputs(vec![("b", p)], view(false, vec![]), health(vec![])));
+    let kinds: Vec<&str> = o.events.iter().map(|e| e.kind.as_str()).collect();
+    assert_eq!(kinds, ["config.applied", "upstream.breaker", "note"]);
+    assert_eq!(o.events[0].text.text.chars().count(), 200);
+    assert_eq!(o.events[0].href, None);
+    assert_eq!(o.events[1].href.as_deref(), Some("#/upstreams"));
+    assert_eq!(o.events[1].level, "degraded");
+    assert_eq!(o.events[2].href, None);
+    assert!(o.events.iter().all(|e| e.node.as_deref() == Some("b")));
+}
+
+// REQ: OBS-040, OBS-015 (ADR-225) — "Earlier:" comes only from what is stored: a
+// stretch of minutes whose SERVFAIL share passed OBS-015's thresholds over its 5-minute window and
+// has cleared since, or an upstream benched and answering again by its markers; a stretch that
+// runs to now isn't "earlier".
+#[test]
+fn obs_040_an_earlier_problem_comes_from_what_is_stored() {
+    let plan = Plan::new(Range::Hour, NOW);
+    let t = plan.times();
+    let mut p = part("local");
+    let n = plan.buckets();
+    p.series.answers = vec![Some(100); n];
+    p.series.servfail = vec![0; n];
+    for b in 20..25 {
+        p.series.servfail[b] = 30; // 30 %: severe
+    }
+    let o = assemble(inputs(
+        vec![("local", p.clone())],
+        view(false, vec![]),
+        health(vec![]),
+    ));
+    let e = o.status.earlier.expect("a cleared stretch");
+    assert_eq!(e.level, "severe");
+    assert_eq!(e.text.code, "earlier_servfail_rate");
+    assert_eq!(e.from_unix_seconds, t[20]);
+    assert_eq!(
+        e.to_unix_seconds,
+        t[28] + 60,
+        "the last window over it ends at minute 28"
+    );
+    // Still on at the newest complete minute: not earlier.
+    let mut on = p.clone();
+    on.series.servfail = vec![0; n];
+    for b in n - 6..n {
+        on.series.servfail[b] = 30;
+    }
+    let o = assemble(inputs(
+        vec![("local", on)],
+        view(false, vec![]),
+        health(vec![]),
+    ));
+    assert!(o.status.earlier.is_none());
+    // A breaker that opened and closed again.
+    let mut q = part("local");
+    let mk = |state: &str, at: u64| Annotation {
+        t_unix_ms: at * 1000,
+        kind: "upstream.breaker".into(),
+        upstream: Some("quad9".into()),
+        state: Some(state.into()),
+        ..Annotation::default()
+    };
+    q.markers = vec![mk("closed", t[40]), mk("open", t[30])];
+    let o = assemble(inputs(
+        vec![("local", q)],
+        view(false, vec![]),
+        health(vec![]),
+    ));
+    let e = o.status.earlier.expect("a benched stretch");
+    assert_eq!(e.text.code, "earlier_upstream_benched");
+    assert_eq!((e.from_unix_seconds, e.to_unix_seconds), (t[30], t[40]));
+}
+
+// REQ: OBS-016, OBS-040 (ADR-225) — the parts' SLO counts rebuild exactly what the burn rates read
+// from the time buckets, so the overview's `slo_burn` is the one `GET /system/health` finds.
+#[test]
+fn obs_045_slo_counts_rebuild_what_the_burn_rates_read() {
+    let mut buckets = Vec::new();
+    for m in 0..10u64 {
+        let mut b = bucket(
+            NOW - 600 + m * 60,
+            100 + u32::try_from(m).unwrap(),
+            &[("servfail", 7)],
+            0,
+        );
+        b.slow = 3;
+        b.by_status.insert("dropped".into(), 2);
+        buckets.push(b);
+    }
+    let mut p = part("a");
+    p.slo_minutes = parts::part_slo_minutes(&buckets);
+    let rebuilt = parts::slo_buckets([&p, &p]);
+    for kind in [crate::slo::Kind::Availability, crate::slo::Kind::Latency] {
+        let sum = |bs: &[TimeBucket]| {
+            bs.iter()
+                .map(|b| crate::slo::tally(b, kind))
+                .fold((0, 0), |(a, b), (x, y)| (a + x, b + y))
+        };
+        let (a, b) = sum(&buckets);
+        assert_eq!(sum(&rebuilt), (2 * a, 2 * b), "{kind:?}");
+    }
 }

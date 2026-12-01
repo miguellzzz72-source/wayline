@@ -22,7 +22,7 @@ pub(crate) const SEVERE: &str = "severe";
 pub(crate) const SERVFAIL_DEGRADED: f64 = 5.0;
 pub(crate) const SERVFAIL_SEVERE: f64 = 25.0;
 /// ...once there were at least this many queries.
-const MIN_QUERIES: u64 = 50;
+pub(crate) const MIN_QUERIES: u64 = 50;
 /// A data disk fuller than this (percent) degrades.
 pub(crate) const DISK_FULL: f64 = 90.0;
 /// A replica behind the primary's configuration for this long degrades.
@@ -237,8 +237,8 @@ pub(crate) fn local_reasons(l: &Local<'_>) -> Vec<HealthReason> {
         ));
     }
     // REQ: OBS-040 (ADR-225) — its history store fails: degraded, never severe.
-    if let Some(r) = l.history.as_ref().and_then(crate::rollup_errors::reason) {
-        out.push(r);
+    if let Some(u) = &l.history {
+        out.push(crate::rollup_errors::reason(u));
     }
     out
 }
@@ -392,10 +392,50 @@ pub(crate) fn slo_reasons(b: &dyn wayline_api::Backend, now: u64) -> Vec<HealthR
         now.saturating_sub(wayline_api::slo::MINUTE_SPAN_S),
         now + 1,
     );
-    wayline_api::slo::burning(&s, now, &minutes)
+    slo_reasons_from(&s, now, &minutes)
+}
+
+/// REQ: OBS-016 (ADR-105) — [`slo_reasons`] from minute buckets already read (the overview's
+/// parts, summed). REQ: OBS-040 (ADR-225) — each says which objective and which alert pair.
+pub(crate) fn slo_reasons_from(
+    s: &wayline_api::slo::Settings,
+    now: u64,
+    minutes: &[TimeBucket],
+) -> Vec<HealthReason> {
+    if !s.enabled {
+        return Vec::new();
+    }
+    wayline_api::slo::burning(s, now, minutes)
         .into_iter()
-        .map(|(_, _, summary)| reason(DEGRADED, "slo_burn", summary, "#/"))
+        .map(|(objective, alert, summary)| {
+            let mut r = reason(DEGRADED, "slo_burn", summary, "#/");
+            r.params.insert("objective".into(), objective.into());
+            r.params.insert("alert".into(), alert.into());
+            r
+        })
         .collect()
+}
+
+/// REQ: OBS-015 (ADR-104, ADR-118), OBS-016 — the cluster's level from every node's own reasons
+/// (each labelled with its node, `reporting` nodes in all), as this node sees the cluster: a node
+/// not serving is degraded while others serve, the cluster's own reasons (peers unreachable or
+/// behind) are added, nodes in maintenance are left out and listed, then the objectives' own
+/// (`slo`, judged over every node's answers). `GET /system/health` and the overview both use it.
+pub(crate) fn cluster_health(
+    mut reasons: Vec<HealthReason>,
+    reporting: usize,
+    mut missing: Vec<String>,
+    view: &ClusterView,
+    slo: Vec<HealthReason>,
+    checked_at: String,
+) -> Health {
+    soften_not_serving(&mut reasons, reporting);
+    reasons.extend(cluster_reasons(view));
+    let maintenance = exclude_maintenance(&mut reasons, &mut missing, view);
+    reasons.extend(slo);
+    let mut h = summarize(reasons, missing, checked_at);
+    h.maintenance = maintenance;
+    h
 }
 
 /// How the cluster page and every other reason name a node: its pod, else its site, else its ID.
@@ -522,7 +562,7 @@ mod tests {
         use crate::rollup_errors::{Op, Unavailable};
         let ups = [up("quad9", &["default"], "closed")];
         let mut l = local(&ups, &[]);
-        assert!(local_reasons(&l).is_empty());
+        assert_eq!(local_reasons(&l), vec![]);
         l.history = Some(Unavailable {
             op: Op::Write,
             failures: 3,
@@ -537,7 +577,8 @@ mod tests {
     #[test]
     fn flt_017_stale_workload_table_degrades() {
         let (ups, recent) = (Vec::new(), Vec::new());
-        assert!(local_reasons(&local(&ups, &recent)).is_empty());
+        // (`HealthReason` compares since ADR-225: clippy's `assert_is_empty`.)
+        assert_eq!(local_reasons(&local(&ups, &recent)), vec![]);
         let stale = Local {
             kubernetes_stale_s: Some(1_200),
             ..local(&ups, &recent)

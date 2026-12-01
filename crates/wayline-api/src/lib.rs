@@ -429,6 +429,18 @@ pub trait Backend: Send + Sync + 'static {
             "the Service health overview isn't available on this node",
         ))
     }
+    /// REQ: OBS-040, CLU-002 (ADR-225) — this node's own part of the overview: what it has already
+    /// summed into the overview's buckets (never its time buckets). Called on a blocking thread,
+    /// also for a peer's cluster read.
+    fn health_overview_part(
+        &self,
+        q: &health_overview::parts::PartQuery,
+    ) -> Result<health_overview::parts::OverviewPart, Problem> {
+        let _ = q;
+        Err(Problem::unavailable(
+            "the Service health overview isn't available on this node",
+        ))
+    }
     /// REQ: API-010 (T8.2, T8.3) — devices named by the routers' DHCP and by mDNS.
     fn dhcp_leases(&self) -> Vec<DhcpLease> {
         Vec::new()
@@ -1060,11 +1072,6 @@ fn rest_router(backend: Shared, auth: Arc<auth::Auth>) -> Router {
         .route("/api/v1/system/info", get(system_info))
         .route("/api/v1/system/health", get(system_health))
         .route("/api/v1/system/probes", get(system_probes))
-        // REQ: OBS-040, OBS-045 (ADR-225) — the Service health overview.
-        .route(
-            "/api/v1/health/overview",
-            get(health_overview::health_overview),
-        )
         .route("/api/v1/cluster", get(cluster))
         .route("/api/v1/cluster/compare", get(compare::cluster_compare))
         .route("/api/v1/stats/summary", get(stats_summary))
@@ -1108,6 +1115,8 @@ fn rest_router(backend: Shared, auth: Arc<auth::Auth>) -> Router {
         .route("/api/v1/config/entries", get(config_entries))
         .route("/api/v1/upstreams", get(upstreams))
         .with_state(Arc::clone(&backend))
+        // REQ: OBS-040, OBS-045 (ADR-225) — the Service health overview, with its 10 s memo.
+        .merge(health_overview::routes(Arc::clone(&backend)))
         .merge(cache_api::read_routes(Arc::clone(&backend)))
         .merge(blocking_api::read_routes(Arc::clone(&backend)))
         .merge(plans::read_routes(Arc::clone(&auth)))
