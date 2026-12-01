@@ -1060,7 +1060,8 @@ nodes = ["site:home1"]
   the cluster (its `[cluster] site` then): the one the Cluster page shows, and the one rollouts'
   `site:<name>` canaries and `scope=site:<name>` reads match. A node that is standalone, or hasn't
   joined yet, uses its own `[cluster] site`. Changing `[cluster] site` afterwards doesn't change
-  the site: the node says so in its log, and in its health (`site_differs`).
+  the site: while a group has `nodes`, the node says so in its log, and in its health
+  (`site_differs`). A site is matched without the spaces at its ends.
 - **`nodes` and `networks` both have to match.** A group with `nodes` and no `networks` is the
   default of those sites: a device that no `[[client]]` entry with groups and no network group
   places gets it there, in place of `default`. A Kubernetes workload without a group of its own
@@ -1071,7 +1072,10 @@ nodes = ["site:home1"]
 - **What is allowed:** the same network in two groups only when both have `nodes` and no site is in
   both; at most one default group per site; `default` itself can't have `nodes`. A mistake in a
   site's name shows on the Cluster page (the **group_sites** check): a `site:` no node announces
-  gives its group to nobody, and a node whose site no group names has the groups without `nodes`.
+  gives its group to nobody (an ephemeral pod that left can make a site vanish until it is
+  replaced), and a node whose site no group names has the groups without `nodes`.
+- **`nodes` says where a network counts, not who may use the group.** A `[[client]]` with `groups`
+  puts its device in them at every site, and a token restricted to a group acts at every site.
 - **The group follows the node that answers.** Devices must reach their site's node with their own
   address: one LoadBalancer for each site, with `externalTrafficPolicy: Local`, announced from that
   site's node (with `Cluster` Kubernetes can send a query to a pod on another node, with another
@@ -1083,16 +1087,29 @@ nodes = ["site:home1"]
 - **MAC addresses that routers report identify devices only at the site of the router that listed
   them.** Inside a network that a group with `nodes` lists, a router's MAC list identifies no
   device; the configuration check warns about a site's default group while `[clients]
-  router_macs` is on, because it lists no network.
-- **Reads say which site they are for.** The Clients page lists each site's group for an address
-  whose group depends on the site (a token restricted to a group sees such a device only when every
-  site gives it that group). `explain` takes a `site` (`GET /api/v1/explain?site=`, and the MCP tool
+  router_macs` is on and a `[[client]]` is named by a MAC address, because the default lists no
+  network.
+- **Reads say which site they are for.** A device with no group of its own, at an address whose
+  group depends on the site, has no one group. A site's default is also what a Kubernetes workload
+  without a group gets, and a device named by client ID with none. Where a read decides who may see
+  a device by its group, the device is in a group only when every site gives it that group:
+  - `GET /api/v1/clients` (the Clients page) lists each site's group for such a device, and shows it
+    to a token restricted to a group only then;
+  - `GET /api/v1/stats/top?kind=clients&hour=rolling&group=` (the last hour's top clients of a
+    group, which a token restricted to a group always reads) keeps such a device only then;
+  - in `GET /api/v1/stats/top?kind=clients&group=` for the current or previous hour, a row is in the
+    group's list because a node counted its query in the group, which each node decides for its own
+    site; such a row names that group only.
+
+  The list of the last hour and the Clients page, without a group, name every group an address
+  gets at a site, once each. `explain` takes a `site` (`GET /api/v1/explain?site=`, and the MCP tool
   `explain_decision`): without one it answers for this node's site, says so, and lists every site's
-  group. The change simulator decides each logged query with the group of the site of the node that
-  logged it. A row of a top list names every group its address gets at a site.
+  group; a site no group names is said. The change simulator decides each logged query with the
+  group of the site of the node that logged it. The same routes serve the MCP tools that read them.
 - **Set it only once every node runs a version that has it.** An older node refuses a configuration
   that sets `nodes` and keeps serving its last version. A write that sets `nodes` (the UI, the API
-  and the MCP plan) warns, naming the members on an earlier version.
+  and the MCP plan) warns, naming the members on an earlier version, and the sites it names that no
+  member announces.
 - **In Helm**, `resolvers.siteFromNode: true` gives each resolver pod its Kubernetes node's name as
   its site (see [Scaling in Kubernetes](running/kubernetes.md#scaling-in-kubernetes) for what a
   site decides for a pod): the controller keeps `cluster.site`.
