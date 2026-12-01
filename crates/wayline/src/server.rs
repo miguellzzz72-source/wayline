@@ -185,7 +185,8 @@ pub(crate) fn build_dynamic(
         info!(records = local.len(), "local records loaded");
     }
     let zones = load_zones(cfg)?;
-    let mut policy = Policy::from_config(cfg, local);
+    // REQ: FLT-005 (ADR-220) — the groups follow the site this node announces.
+    let mut policy = Policy::from_config_for_site(cfg, local, &crate::site_scope::announced(cfg));
     policy.zones = Arc::new(zones);
     Ok((router, policy))
 }
@@ -207,7 +208,7 @@ pub(crate) fn build_candidate(cfg: &Config) -> Result<(Arc<Router>, Policy), Vec
             .collect());
     }
     let zones = load_zones(cfg)?;
-    let mut policy = Policy::from_config(cfg, local);
+    let mut policy = Policy::from_config_for_site(cfg, local, &crate::site_scope::announced(cfg));
     policy.zones = Arc::new(zones);
     Ok((router, policy))
 }
@@ -1730,6 +1731,18 @@ pub(crate) async fn serve(files: Vec<PathBuf>, cfg: Config) -> io::Result<()> {
         shadow,
         traces,
     });
+    // REQ: FLT-005, CLU-002 (ADR-220) — the groups follow the site this node announces. A node that
+    // created or joined the cluster just now (the Helm chart's pods) built its policy before it had
+    // an identity: when the site it announces isn't the one the policy was built for, it is built
+    // again (the reload runs in the loop below).
+    {
+        let built_for = sources.pipeline.current().policy.clients.site().to_owned();
+        if crate::site_scope::stale(&built_for, &cfg) {
+            let (done, _) = tokio::sync::oneshot::channel();
+            let _ = sources.reload.try_send(done);
+        }
+        note_sites(&cfg, &sources);
+    }
     http::serve_peers(&sources);
     // REQ: OBS-025 — device identification, on a thread of its own.
     sources.identify.spawn(Arc::clone(&sources));
@@ -2066,6 +2079,24 @@ fn save_cache(cfg: &Config, cache: &Cache) {
     }
 }
 
+/// REQ: FLT-005, CLU-002 (ADR-220) — says in the log what is wrong with the sites the groups name
+/// and the node announces (each line once; see [`crate::site_scope::note`]).
+fn note_sites(cfg: &Config, sources: &http::Sources) {
+    let clients = Arc::clone(&sources.pipeline.current().policy.clients);
+    let (primary, members) = match &sources.cluster {
+        Some(c) => (
+            c.is_primary(),
+            c.identity
+                .registry()
+                .into_iter()
+                .map(|n| n.site)
+                .collect::<Vec<_>>(),
+        ),
+        None => (false, Vec::new()),
+    };
+    crate::site_scope::note(cfg, &clients, primary, &members);
+}
+
 /// REQ: OPS-009 — validate the whole new config, then swap; on any error keep serving the
 /// running configuration.
 // Everything a reload swaps; grouping it would only rename the parameters.
@@ -2132,6 +2163,7 @@ async fn reload(
         *health = spawn_health_checks(&router);
     }
     pipeline.reload(router, policy);
+    note_sites(&new, sources);
     // REQ: OBS-004 (ADR-218) — the device list in force from now on, in the client-ID history (a
     // span is added only when the list of devices with an ID changed).
     crate::client_ids::record_change(
