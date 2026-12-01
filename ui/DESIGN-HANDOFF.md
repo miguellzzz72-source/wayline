@@ -96,7 +96,7 @@ ui/
   index.html                 # shell: no inline script/style (CSP)
   vite.config.ts             # dev proxy, build to dist/, assetsInlineLimit 0
   scripts/postbuild.mjs      # gzip + the three budgets (UI with English, each language, all)
-  public/favicon.svg
+  public/favicon.svg         # the brand mark, as in site/assets/logo.svg (see section 5)
   src/
     main.ts                  # mounts App, imports app.css
     app.css                  # design tokens (light/dark) + global primitives (.card, .badge, tables, buttons, forms)
@@ -121,7 +121,7 @@ ui/
         HelpButton.svelte    # "?" beside a setting → side panel from docs/help/topics.json (API-011); data-help=<id>
         FlowDiagram.svelte   # inline-SVG query path (cache/local/blocked/route/upstream/refused), text equivalent in aria-label + caption
         ChangePreview.svelte # "What this will do" sentence + FlowDiagram before saving a change
-        Logo.svelte
+        Logo.svelte          # the brand mark (decorative; the name is printed beside it), as in site/assets/logo.svg
     pages/
       AuthShell.svelte, Login.svelte, Setup.svelte
       Dashboard.svelte, Queries.svelte, Explain.svelte, Clients.svelte, Groups.svelte,
@@ -172,6 +172,13 @@ ui/
 
 Typography: system UI font stack, 14px base, 12–12.5px for labels/meta, 20px `h1`, 15px `h2`,
 tabular numerals for numbers; monospace for domains, IPs, list lines, tokens.
+
+**Brand mark:** a white mast with a red and a green flag and a small ring at its foot, on a dark
+blue rounded square (`viewBox="0 0 64 64"`). It is drawn in four places: `../site/assets/logo.svg`
+(the reference, also the site's page icon), the inline logo in `../site/partials/header.html`,
+`src/lib/components/Logo.svelte` (navigation, sign-in and wall) and `public/favicon.svg` (the
+browser tab). `python3 site/build.py --check` fails if the shapes of the four differ, so change all
+four together.
 
 **Primitives** (global classes): `.page` (grid with gap), `.page-head`, `.row`, `.grid-2`,
 `.grid-3` (auto-fit responsive), `.card`, `.card-head`, `.muted`, `.small`, `.spacer`,
