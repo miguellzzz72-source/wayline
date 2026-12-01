@@ -3217,6 +3217,11 @@ test('obs_028 node compare', async () => {
   await expect(grid.locator('.cell.odd')).toHaveCount(0);
   await expect(page.getByTestId('compare-differs-note')).toBeVisible();
   await expect(page.getByTestId('tab-compare').locator('.count')).toHaveCount(0);
+  // The table marks it the same way, never as odd.
+  await page.getByTestId('compare-table-toggle').check();
+  await expect(page.getByTestId('compare-table').locator('td.differs')).toHaveCount(1);
+  await expect(page.getByTestId('compare-table').locator('td.odd')).toHaveCount(0);
+  await page.getByTestId('compare-table-toggle').uncheck();
   two = false;
   // One node reporting: nothing to compare.
   single = true;
@@ -3268,21 +3273,27 @@ const cmp131 = (() => {
   return { view, compare, from, to, since };
 })();
 
+// An attribution answer for the #131 tests: one client (named `client`) and one name, or, for a node
+// whose lists cover only part of the window, none and the node in `partialNodes`.
+const attribution131 = (client = 'test laptop', partial = false) => ({
+  objective: 'availability', from: cmp131.since, to: cmp131.to, budget: { targetPct: 99.9, answered: 1000, allowedBad: 1, bad: 30, remainingPct: -2900 },
+  timeline: [],
+  byClient: partial ? [] : [{ key: '192.168.2.50', name: client, bad: 28, sharePct: 93.3, exact: false, errorMax: 1 }],
+  byName: partial ? [] : [{ key: 'webex.example.com', bad: 20, sharePct: 66.7, exact: false, errorMax: 1 }],
+  byStatus: [], byUpstream: [], byRcode: [], byNode: [],
+  coverage: partial ? { topListsFromHours: 2, approximate: true, partialNodes: ['b'] } : { topListsFromHours: 7, approximate: true },
+});
+
 async function routeCluster131(attribution: URLSearchParams[]) {
   await page.route('**/api/v1/cluster', (route) => route.fulfill({ json: cmp131.view }));
   await page.route('**/api/v1/cluster/rollout', (route) => route.fulfill({ json: { fromPrimary: true, canaries: [], bakeSecs: 300, stable: '0.5.0', stage: 'none', nodes: [] } }));
   await page.route('**/api/v1/cluster/versions', (route) => route.fulfill({ json: { items: [], history: 20 } }));
   await page.route('**/api/v1/cluster/compare*', (route) => route.fulfill({ json: cmp131.compare }));
   await page.route('**/api/v1/stats/slo/attribution*', (route) => {
-    attribution.push(new URL(route.request().url()).searchParams);
-    return route.fulfill({
-      json: {
-        objective: 'availability', from: cmp131.since, to: cmp131.to, budget: { targetPct: 99.9, answered: 1000, allowedBad: 1, bad: 30, remainingPct: -2900 },
-        timeline: [], byClient: [{ key: '192.168.2.50', name: 'test laptop', bad: 28, sharePct: 93.3, exact: false, errorMax: 1 }],
-        byName: [{ key: 'webex.example.com', bad: 20, sharePct: 66.7, exact: false, errorMax: 1 }], byStatus: [], byUpstream: [], byRcode: [], byNode: [],
-        coverage: { topListsFromHours: 7, approximate: true },
-      },
-    });
+    const q = new URL(route.request().url()).searchParams;
+    attribution.push(q);
+    // The latency objective's lists for node b cover only part of the window.
+    return route.fulfill({ json: attribution131('test laptop', q.get('objective') === 'latency') });
   });
 }
 
@@ -3338,6 +3349,9 @@ test('obs_028 a finding opens the query log for its node, window and outcome', a
     }
     await expect(link('a', 'upstreamFailPct')).toContainText('approximate');
     await expect(link('c-pod', 'servfailPct')).not.toContainText('approximate');
+    // The log filters whole milliseconds: a latency under 1 ms says what its link lists.
+    await expect(link('a', 'p50Us')).toContainText('1 ms and slower');
+    await expect(link('c-pod', 'p99Us')).not.toContainText('1 ms and slower');
     // Who is behind it: nothing read until asked.
     expect(attribution).toHaveLength(0);
     const cell = grid.locator('[data-testid="compare-cell"][data-node="c-pod"][data-metric="servfailPct"]');
@@ -3348,6 +3362,39 @@ test('obs_028 a finding opens the query log for its node, window and outcome', a
     expect(Object.fromEntries(attribution[0])).toMatchObject({ objective: 'availability', scope: 'node:id-c', from: since, to });
     // No such list for the cache share (the attribution counts SERVFAIL and slow answers).
     await expect(grid.locator('[data-testid="compare-cell"][data-node="b"][data-metric="fromCachePct"]').getByTestId('compare-who')).toHaveCount(0);
+    // A node whose lists cover only part of the window says so, rather than "None recorded.".
+    const slow = grid.locator('[data-testid="compare-cell"][data-node="b"][data-metric="slowPct"]');
+    await slow.getByTestId('compare-who').click();
+    await expect(slow.getByTestId('compare-who-panel')).toContainText('only part of the window');
+    await expect(slow.getByTestId('compare-who-panel')).not.toContainText('None recorded.');
+    await slow.getByTestId('compare-who').click();
+    // A read still out when the window changes never lands in the panel opened after it.
+    const held: Route[] = [];
+    const holdFirst = (route: Route) => {
+      if (held.length === 0) {
+        held.push(route);
+        return;
+      }
+      return route.fulfill({ json: attribution131('second window') });
+    };
+    await page.route('**/api/v1/stats/slo/attribution*', holdFirst);
+    const who = cell.getByTestId('compare-who');
+    await who.click();
+    await expect(cell.getByTestId('compare-who-panel')).toHaveCount(0);
+    await who.click();
+    await expect.poll(() => held.length).toBe(1);
+    await page.getByRole('button', { name: '6 h', exact: true }).click();
+    await expect(cell.getByTestId('compare-who-panel')).toHaveCount(0);
+    await who.click();
+    await expect(cell.getByTestId('compare-who-panel')).toContainText('second window');
+    const late = page.waitForResponse((r) => r.request() === held[0].request());
+    await held[0].fulfill({ json: attribution131('first window') });
+    await late;
+    await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+    await expect(cell.getByTestId('compare-who-panel')).toContainText('second window');
+    await expect(cell.getByTestId('compare-who-panel')).not.toContainText('first window');
+    await page.unroute('**/api/v1/stats/slo/attribution*', holdFirst);
+    await page.getByRole('button', { name: '24 h', exact: true }).click();
     // The link opens the query log with all of it.
     await link('c-pod', 'servfailPct').click();
     await expect(page).toHaveURL(/#\/queries\?/);
@@ -3391,7 +3438,8 @@ test('obs_028 the query log keeps a node scope from a link and shows it', async 
     expect(page.url()).not.toContain('scope=');
     await page.getByTestId('to-remove').click();
     await expect.poll(() => asked.at(-1)?.has('to')).toBe(false);
-    // A node this cluster doesn't have, or another kind of scope, is not taken.
+    // A node this cluster doesn't have, or another kind of scope, is not taken, and the page says so.
+    await expect(page.getByTestId('scope-not-taken')).toHaveCount(0);
     for (const other of ['node%3Aid-zzz', 'site%3Ahome']) {
       const before = asked.length;
       await page.goto(`/#/queries?scope=${other}&qtype=AAAA`);
@@ -3399,8 +3447,38 @@ test('obs_028 the query log keeps a node scope from a link and shows it', async 
       expect(asked.at(-1)?.get('qtype'), other).toBe('AAAA');
       expect(asked.at(-1)?.has('scope'), other).toBe(false);
       await expect(page.getByTestId('scope-filter')).toHaveCount(0);
+      await expect(page.getByTestId('scope-not-taken')).toContainText('every node is shown');
     }
+    // A search made before the cluster's nodes are known keeps the link's scope.
+    let release = () => {};
+    const known = new Promise<void>((r) => (release = r));
+    const slowCluster = async (route: Route) => {
+      await known;
+      await route.fulfill({ json: cmp131.view });
+    };
+    await page.route('**/api/v1/cluster', slowCluster);
+    await page.goto('/#/queries?scope=node%3Aid-b&qtype=MX');
+    await page.reload();
+    await page.getByLabel('Name', { exact: true }).fill('early');
+    await page.getByRole('button', { name: 'Search', exact: true }).click();
+    await expect(page).toHaveURL(/name=early/);
+    expect(page.url()).toContain('scope=node%3Aid-b');
+    release();
+    await expect.poll(() => asked.at(-1)?.get('name')).toBe('early');
+    expect(asked.at(-1)?.get('scope')).toBe('node:id-b');
+    await expect(page.getByTestId('scope-filter')).toContainText('b');
+    await page.unroute('**/api/v1/cluster', slowCluster);
+    // The cluster's nodes can't be read: the scope goes to the server, which checks it, shown as given.
+    const failing = (route: Route) => route.fulfill({ status: 503, json: { title: 'unavailable', status: 503 } });
+    await page.route('**/api/v1/cluster', failing);
+    expectedRefusal = /status of 503/;
+    await page.goto('/#/queries?scope=node%3Aid-q');
+    await page.reload();
+    await expect(page.getByTestId('scope-filter')).toContainText('id-q');
+    await expect.poll(() => asked.at(-1)?.get('scope')).toBe('node:id-q');
+    await page.unroute('**/api/v1/cluster', failing);
   } finally {
+    expectedRefusal = null;
     await page.unroute('**/api/v1/queries?**');
     await unrouteCluster131();
   }

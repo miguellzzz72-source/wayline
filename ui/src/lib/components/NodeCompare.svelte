@@ -86,13 +86,19 @@
   }
   const logLink = (f: Finding, extra: Record<string, string> = {}) =>
     href('/queries', { scope: `node:${f.nodeId}`, ...outcome(f), ...extra, ...span(f) });
+  // The log filters whole milliseconds: a latency finding under 1 ms links to the answers of 1 ms
+  // and slower, and says so.
+  const underMs = (f: Finding) => (f.metric === 'p50Us' || f.metric === 'p99Us') && Math.min(f.observed, f.others) < 1000;
 
   // Who is behind it: the error budget's clients and names for that node and window (OBS-027), for
   // the two shares an objective counts. Read when asked, never on the tab's poll; the comparison
   // itself carries no client or name.
   const OBJECTIVE: Record<string, string> = { servfailPct: 'availability', slowPct: 'latency' };
-  type Who = { data: S['SloAttribution'] | null; error: unknown };
+  // `seq` is the read the panel waits for: an answer to an older read (another window, a panel
+  // closed and opened again) never lands in it.
+  type Who = { data: S['SloAttribution'] | null; error: unknown; seq: number };
   let who = $state<Record<string, Who>>({});
+  let whoSeq = 0;
   const whoKey = (f: Finding) => `${f.nodeId} ${f.metric}`;
   // Another window: what was read for the last one is put away.
   $effect(() => {
@@ -107,12 +113,13 @@
       who = next;
       return;
     }
-    who = { ...who, [k]: { data: null, error: null } };
+    const seq = ++whoSeq;
+    who = { ...who, [k]: { data: null, error: null, seq } };
     try {
       const a = await api.sloAttribution({ objective: OBJECTIVE[f.metric], scope: `node:${f.nodeId}`, ...span(f), limit: 5 });
-      if (who[k]) who = { ...who, [k]: { data: a, error: null } };
+      if (who[k]?.seq === seq) who = { ...who, [k]: { data: a, error: null, seq } };
     } catch (e) {
-      if (who[k]) who = { ...who, [k]: { data: null, error: e } };
+      if (who[k]?.seq === seq) who = { ...who, [k]: { data: null, error: e, seq } };
     }
   }
 
@@ -198,7 +205,7 @@
                 <td>{n.label}{#if n.thisNode} <span class="muted small">{t('(this node)')}</span>{/if}</td>
                 <td class="num">{num(n.answered)}</td>
                 {#each METRICS as m (m.key)}
-                  <td class="num" class:odd={finding(n, m.key)?.level === 'odd'}>{interval(n, m.key)}</td>
+                  <td class="num" class:odd={finding(n, m.key)?.level === 'odd'} class:differs={finding(n, m.key)?.level === 'differs'}>{interval(n, m.key)}</td>
                 {/each}
               </tr>
             {/each}
@@ -256,6 +263,8 @@
                 <div class="acts small">
                   {#if f.metric === 'upstreamFailPct'}
                     <a href={logLink(f)} data-testid="compare-log-link" title={t('The share counts exchanges with upstreams; the query log counts answers.')}>{t('Query log (approximate)')}</a>
+                  {:else if underMs(f)}
+                    <a href={logLink(f)} data-testid="compare-log-link" title={t('The query log filters by whole milliseconds.')}>{t('Query log (1 ms and slower)')}</a>
                   {:else}
                     <a href={logLink(f)} data-testid="compare-log-link">{t('Query log')}</a>
                   {/if}
@@ -269,6 +278,7 @@
                     <ErrorNote error={w.error} />
                     {#if w.data}
                       {@const hide = w.data.coverage.hidden ?? []}
+                      {@const partial = (w.data.coverage.partialNodes?.length ?? 0) > 0}
                       {#if hide.includes('timeline_only')}
                         <p class="muted">{t('The privacy level keeps no clients or names.')}</p>
                       {:else}
@@ -278,7 +288,8 @@
                             {#if list.hidden}
                               <span class="muted">{t('Hidden by the privacy level.')}</span>
                             {:else if list.rows.length === 0}
-                              <span class="muted">{t('None recorded.')}</span>
+                              <!-- Lists that cover only part of the window say so below, not "None". -->
+                              {#if !partial}<span class="muted">{t('None recorded.')}</span>{/if}
                             {:else}
                               <ul>
                                 {#each list.rows as r (r.key)}
@@ -292,6 +303,9 @@
                             {/if}
                           </div>
                         {/each}
+                        {#if partial}
+                          <p class="muted" data-testid="compare-who-partial">{t("This node's lists cover only part of the window.")}</p>
+                        {/if}
                         <p class="muted">{t('Approximate lists of the bad answers on this node in this window.')}</p>
                       {/if}
                       {#if w.data.missingNodes?.length}
@@ -418,6 +432,10 @@
   }
   td.odd {
     outline: 2px solid var(--warn);
+    outline-offset: -2px;
+  }
+  td.differs {
+    outline: 1px dashed var(--muted);
     outline-offset: -2px;
   }
   .num {
