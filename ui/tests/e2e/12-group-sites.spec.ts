@@ -56,7 +56,7 @@ test('flt_005 the Clients page lists each site’s group for an address that dep
     }),
   );
   await signIn(page);
-  await page.goto('/#/clients');
+  await page.goto('/#/clients?tab=devices');
   const rows = page.locator('section.card', { hasText: 'Devices' }).locator('tbody tr');
   const tv = rows.filter({ hasText: 'attic-tv' });
   const sites = tv.getByTestId('client-groups-by-site');
