@@ -10,6 +10,7 @@
 use std::path::Path;
 use std::sync::{Mutex, PoisonError};
 
+use rusqlite::types::ValueRef;
 use rusqlite::{Connection, OptionalExtension, params};
 use wayline_telemetry::agg::{Bad, Counts, Flow, Lat, N_LAT};
 use wayline_telemetry::clients::{self, SetBody, Sketch, StoredSet, flags, parse_section};
@@ -22,6 +23,15 @@ type Result<T> = std::result::Result<T, StateError>;
 /// Seconds kept per level (`spec/06` §3); day rows are kept forever.
 pub const MINUTE_RETENTION_S: u64 = 7 * 86_400;
 pub const HOUR_RETENTION_S: u64 = 400 * 86_400;
+
+/// REQ: OBS-041 — the most bytes a slot's set of distinct clients takes in `client_set`. The
+/// largest set is a dense sketch, 773 bytes (5 + 768); 780 keeps every row inline on its page:
+/// SQLite keeps a `WITHOUT ROWID` row of about 1,000 bytes or more partly on an overflow page, and
+/// an overflow page is a whole page.
+pub const CLIENT_SET_MAX: usize = 780;
+
+/// The width of a slot, in seconds (the analytics' 5-minute slots).
+const SLOT_S: u64 = wayline_telemetry::last_hour::SLOT_S;
 
 /// Bucket size.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -66,6 +76,17 @@ pub struct LatencyRow {
     pub p99: u64,
     pub p999: u64,
     pub max: u64,
+}
+
+/// REQ: OBS-041 — the sets stored for the slots of a range, and how many rows of `client_set`
+/// there were that could not be read (not a blob, longer than a set can be, not a valid sketch):
+/// those are left out, never fatal.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct ClientSets {
+    /// Each slot's start (Unix seconds) and its set, oldest first.
+    pub sets: Vec<(u64, StoredSet)>,
+    /// Rows skipped.
+    pub damaged: usize,
 }
 
 /// The rollup database.
@@ -341,29 +362,22 @@ const BAD_TAG: u8 = b'B';
 const LAT_TAG: u8 = b'L';
 /// Marks the flow joints (OBS-032).
 const FLOW_TAG: u8 = b'F';
-/// REQ: OBS-041 (ADR-225 decision 15) — marks a set of distinct clients: after the flow joints,
-/// so a build that predates it stops here and reads everything before. [`encode`] never writes
-/// it (a row that is shipped to another node is `encode`d); only the writer's own functions
-/// ([`encode_with_clients`], [`Rollups::put_client_set`]) do, and a rewrite of a row keeps what
-/// it has. A minute row holds a sketch, an hour or day row a count.
+/// REQ: OBS-041 (ADR-225 decision 15) — marks a count of distinct clients: after the flow joints,
+/// so a build that predates it stops here and reads everything before. Only an hour or a day row
+/// holds one, written by [`Rollups`] when it rolls the rows up. A minute row never does:
+/// [`encode`] (which is also what is shipped to another node) writes none, and a slot's set of
+/// clients is a row of its own in `client_set`. A minute row that holds one all the same reads
+/// as one without: the section is skipped, not read.
 const CLIENTS_TAG: u8 = b'C';
-
-/// Where the sections after the fixed columns lie: offsets from the start of that tail.
-#[derive(Debug, Default, Clone, Copy)]
-struct TailAt {
-    /// The clients section: its tag's offset, and the offset after the section.
-    clients: Option<(usize, usize)>,
-    /// Where reading stopped: the end of the sections this build knows.
-    end: usize,
-}
 
 /// The tagged sections after the fixed columns (see [`encode`]): the named groups and the
 /// slow-answer count. A damaged section ends the reading; what came before it is kept. The
-/// clients section is found but never materialised: only its place is returned.
-fn decode_tail(b: &[u8]) -> (Tail, TailAt) {
+/// clients section is found but never materialised: only its place (offsets from the start of
+/// `b`) is returned.
+fn decode_tail(b: &[u8]) -> (Tail, Option<std::ops::Range<usize>>) {
     let total = b.len();
     let mut b = b;
-    let mut at = TailAt::default();
+    let mut at = None;
     let mut groups = Vec::new();
     let mut slow = 0;
     let mut bad = None;
@@ -371,9 +385,9 @@ fn decode_tail(b: &[u8]) -> (Tail, TailAt) {
     let mut flow = None;
     while let Some((&tag, rest)) = b.split_first() {
         match tag {
-            CLIENTS_TAG => match wayline_telemetry::clients::split_section(rest) {
+            CLIENTS_TAG => match clients::split_section(rest) {
                 Some((_, after)) => {
-                    at.clients = Some((total - b.len(), total - after.len()));
+                    at = Some(total - b.len()..total - after.len());
                     b = after;
                 }
                 None => break,
@@ -416,7 +430,6 @@ fn decode_tail(b: &[u8]) -> (Tail, TailAt) {
             _ => break,
         }
     }
-    at.end = total - b.len();
     ((groups, slow, bad, lat, flow), at)
 }
 
@@ -449,14 +462,14 @@ fn decode_groups(b: &[u8]) -> Option<(Vec<wayline_telemetry::agg::NamedGroup>, &
     Some((out, rest))
 }
 
-/// Bytes → `Counts` (upstream exchanges come back as a single total in `upstreams[0]`). A set of
+/// Bytes → `Counts` (upstream exchanges come back as a single total in `upstreams[0]`). A count of
 /// clients in the row is skipped, not read (REQ: OBS-041: reads don't pay for it).
 pub fn decode(b: &[u8]) -> Option<Counts> {
-    decode_at(b).map(|(c, _, _)| c)
+    decode_at(b).map(|(c, _)| c)
 }
 
-/// [`decode`], and where the tail of tagged sections starts in `b` and where its sections lie.
-fn decode_at(b: &[u8]) -> Option<(Counts, usize, TailAt)> {
+/// [`decode`], and where the clients section lies in `b` (its tag included), if the row has one.
+fn decode_at(b: &[u8]) -> Option<(Counts, Option<std::ops::Range<usize>>)> {
     let (&[version, ns, nq, nr], rest) = b.split_first_chunk::<4>()?;
     let (np, rest) = match version {
         1 => (2, rest),
@@ -504,50 +517,25 @@ fn decode_at(b: &[u8]) -> Option<(Counts, usize, TailAt)> {
     c.upstream_failures = words.next()?;
     let (sections, at) = decode_tail(tail);
     (c.named_groups, c.slow, c.bad, c.lat, c.flow) = sections;
-    Some((c, tail_start, at))
+    Some((c, at.map(|a| tail_start + a.start..tail_start + a.end)))
 }
 
-/// REQ: OBS-041 — a row as `encode` writes it, then the set of distinct clients `section` (a
-/// section as [`wayline_telemetry::clients::encode_section`] makes it) after the flow joints.
-/// Only the writer's own rows get it; a row for another node is `encode`d.
-pub fn encode_with_clients(c: &Counts, section: Option<&[u8]>) -> Vec<u8> {
-    let mut out = encode(c);
-    if let Some(s) = section {
-        out.push(CLIENTS_TAG);
-        out.extend_from_slice(s);
-    }
-    out
-}
-
-/// REQ: OBS-041 — `row` with its clients section (tag included) replaced by `section`, or taken
-/// out for `None`; the row's other sections, and any a newer build wrote after it, as they were.
-/// A row that can't be read is returned as it is.
-fn splice_clients(row: &[u8], section: Option<&[u8]>) -> Vec<u8> {
-    let Some((_, start, at)) = decode_at(row) else {
-        return row.to_vec();
-    };
-    let (from, to) = at.clients.unwrap_or((at.end, at.end));
-    let (from, to) = ((start + from).min(row.len()), (start + to).min(row.len()));
-    let mut out = row.get(..from).unwrap_or_default().to_vec();
-    if let Some(s) = section {
-        out.push(CLIENTS_TAG);
-        out.extend_from_slice(s);
-    }
-    out.extend_from_slice(row.get(to..).unwrap_or_default());
-    out
-}
-
-/// REQ: OBS-041 — the clients section of an encoded row, tag included.
-fn clients_bytes(row: &[u8]) -> Option<&[u8]> {
-    let (_, start, at) = decode_at(row)?;
-    let (s, e) = at.clients?;
-    row.get(start + s..start + e)
-}
-
-/// REQ: OBS-041 — the set of distinct clients stored in an encoded row, read in full: `None` for
-/// a row without one, or whose section is damaged or invalid.
+/// REQ: OBS-041 — what is stored in an encoded row's clients section (an hour or day row's count
+/// of distinct clients), read in full: `None` for a row without one, or whose section is damaged
+/// or invalid. A minute row has none.
 pub fn clients_of(row: &[u8]) -> Option<StoredSet> {
-    parse_section(clients_bytes(row)?.get(1..)?)
+    let (_, at) = decode_at(row)?;
+    parse_section(row.get(at?)?.get(1..)?)
+}
+
+/// REQ: OBS-041 — a slot's set of distinct clients as `client_set` holds it, read in full: `None`
+/// unless the bytes are one valid sketch (a section with nothing after it, no longer than
+/// [`CLIENT_SET_MAX`]). The reader every stored set goes through.
+pub fn client_set_of(bytes: &[u8]) -> Option<StoredSet> {
+    if bytes.len() > CLIENT_SET_MAX {
+        return None;
+    }
+    parse_section(bytes).filter(|s| matches!(s.body, SetBody::Sketch(_)))
 }
 
 /// Adds `b` into `a`.
@@ -632,7 +620,12 @@ impl Rollups {
                  PRIMARY KEY (node, start)) WITHOUT ROWID;
              -- ADR-124 — shipped_range reads a time range of every node, in time order:
              -- by this index, not a scan and sort of all 7 days.
-             CREATE INDEX IF NOT EXISTS shipped_minute_start ON shipped_minute (start);",
+             CREATE INDEX IF NOT EXISTS shipped_minute_start ON shipped_minute (start);
+             -- REQ: OBS-041 (ADR-225) — one row per closed 5-minute slot: its set of distinct
+             -- clients (a keyed sketch, at most 780 bytes, so the row stays on its page), `start`
+             -- the slot's start. A table of its own: the minute rows keep the bytes they had, and
+             -- a build that predates it never looks here.
+             CREATE TABLE IF NOT EXISTS client_set (start INTEGER PRIMARY KEY, data BLOB NOT NULL) WITHOUT ROWID;",
         )?;
         Ok(Self {
             conn: Mutex::new(conn),
@@ -656,12 +649,10 @@ impl Rollups {
                 "INSERT OR REPLACE INTO rollup_minute (start, data) VALUES (?1, ?2)",
             )?;
             for (start, c) in rows {
-                // REQ: OBS-041 — a minute that is written again keeps the set of clients it
-                // holds: the writer re-flushes the last few minutes, and a slot's set is
-                // attached after its minutes were written.
-                let kept = stored_clients(&tx, *start)?;
-                let data = encode_with_clients(c, kept.as_deref());
-                put.execute(params![i64::try_from(*start).unwrap_or(i64::MAX), data])?;
+                put.execute(params![
+                    i64::try_from(*start).unwrap_or(i64::MAX),
+                    encode(c)
+                ])?;
             }
         }
         let mut hours: Vec<u64> = rows.iter().map(|(s, _)| s - s % 3600).collect();
@@ -671,60 +662,61 @@ impl Rollups {
         Ok(())
     }
 
-    /// REQ: OBS-041 (ADR-225 decision 15) — attaches the set of distinct clients of the 5-minute
-    /// slot starting at `slot_start_s` (`section`, as [`wayline_telemetry::clients::encode_section`]
-    /// makes it) to the last minute row stored in that slot, whenever it is written and whichever
-    /// minutes the writer is flushing: it reads the row from the database, so a quiet slot whose
-    /// last row is older than the flush window still gets it. Replaces a set the slot has, and
-    /// recomputes the hour and day counts. `false` when the slot has no stored minute (there was
-    /// nothing to count) or the section isn't a set.
+    /// REQ: OBS-041 (ADR-225 decision 15) — stores the set of distinct clients of the 5-minute slot
+    /// starting at `slot_start_s` (`section`, as [`wayline_telemetry::clients::encode_section`]
+    /// makes it) as the slot's row in `client_set`, replacing the one it has, and recomputes the
+    /// count of its hour and day. It reads and rewrites no minute row, so it doesn't matter
+    /// which minutes the writer is flushing or how old the slot's rows are. `false`, and nothing
+    /// stored, when `section` is not one valid sketch of at most [`CLIENT_SET_MAX`] bytes.
     pub fn put_client_set(&self, slot_start_s: u64, section: &[u8]) -> Result<bool> {
-        if !clients::split_section(section)
-            .is_some_and(|(s, rest)| rest.is_empty() && s.kind != clients::KIND_COUNT)
-        {
+        if client_set_of(section).is_none() {
             return Ok(false);
         }
-        let slot = slot_start_s - slot_start_s % 300;
+        let slot = slot_start_s - slot_start_s % SLOT_S;
         let mut conn = self.conn();
         let tx = conn.transaction()?;
-        let last: Option<(i64, Vec<u8>)> = tx
-            .prepare_cached(
-                "SELECT start, data FROM rollup_minute WHERE start >= ?1 AND start < ?2 \
-                 ORDER BY start DESC LIMIT 1",
-            )?
-            .query_row(params![sql(slot), sql(slot + 300)], |r| {
-                Ok((r.get(0)?, r.get(1)?))
-            })
-            .optional()?;
-        let Some((start, data)) = last else {
-            return Ok(false);
-        };
-        if decode(&data).is_none() {
-            return Ok(false);
-        }
-        tx.prepare_cached("UPDATE rollup_minute SET data = ?2 WHERE start = ?1")?
-            .execute(params![start, splice_clients(&data, Some(section))])?;
-        let start = unsql(start);
-        roll_up(&tx, &[start - start % 3600])?;
+        tx.prepare_cached("INSERT OR REPLACE INTO client_set (start, data) VALUES (?1, ?2)")?
+            .execute(params![sql(slot), section])?;
+        roll_up(&tx, &[slot - slot % 3600])?;
         tx.commit()?;
         Ok(true)
     }
 
-    /// REQ: OBS-041 — the sets of distinct clients stored with the rows of `level` that start in
-    /// `[from_s, to_s)`, oldest first: a sketch for a minute row (a 5-minute slot's set is on
-    /// one row of it, or the same set on several), a count for an hour or day row. Rows without a
-    /// set, and ones whose section is damaged, are left out. This is the one read that
-    /// materialises a set; [`Self::range`] never does.
-    pub fn client_sets(
+    /// REQ: OBS-041 — the sets of distinct clients of the slots that start in `[from_s, to_s)`,
+    /// oldest first, each by the slot's start. A row that cannot be read is left out and counted
+    /// (`damaged`), never an error. This is the one read that materialises a set; [`Self::range`]
+    /// never does.
+    pub fn client_sets(&self, from_s: u64, to_s: u64) -> Result<ClientSets> {
+        let conn = self.conn();
+        let mut out = ClientSets::default();
+        for (start, set) in slot_sets(&conn, from_s, to_s)? {
+            match set {
+                Some(set) => out.sets.push((start, set)),
+                None => out.damaged += 1,
+            }
+        }
+        Ok(out)
+    }
+
+    /// REQ: OBS-041 — the count of distinct clients the hour or day rows of `level` that start in
+    /// `[from_s, to_s)` hold, oldest first (a count, never a set: a minute row has none). Rows
+    /// with no count, and ones whose section is damaged, are left out.
+    pub fn client_counts(
         &self,
         level: Level,
         from_s: u64,
         to_s: u64,
     ) -> Result<Vec<(u64, StoredSet)>> {
+        if level == Level::Minute {
+            return Ok(Vec::new());
+        }
         let conn = self.conn();
         Ok(raw_rows(&conn, level, from_s, to_s)?
             .into_iter()
-            .filter_map(|(start, data)| Some((start, clients_of(&data)?)))
+            .filter_map(|(start, data)| {
+                let held = clients_of(&data)?;
+                matches!(held.body, SetBody::Count(_)).then_some((start, held))
+            })
             .collect())
     }
 
@@ -1053,44 +1045,66 @@ fn raw_rows(
     Ok(out)
 }
 
-/// REQ: OBS-041 — the clients section (without its tag) of the minute row at `start`, if it has
-/// one: what a rewrite of that row keeps.
-fn stored_clients(conn: &Connection, start: u64) -> Result<Option<Vec<u8>>> {
-    let old: Option<Vec<u8>> = conn
-        .prepare_cached("SELECT data FROM rollup_minute WHERE start = ?1")?
-        .query_row([sql(start)], |r| r.get(0))
-        .optional()?;
-    Ok(old.and_then(|d| Some(clients_bytes(&d)?.get(1..)?.to_vec())))
+/// REQ: OBS-041 — the rows of `client_set` that start in `[from_s, to_s)`, oldest first: the slot's
+/// start and its set, or `None` for a row that cannot be read (its data is not a blob, or not one
+/// valid sketch of at most [`CLIENT_SET_MAX`] bytes).
+fn slot_sets(conn: &Connection, from_s: u64, to_s: u64) -> Result<Vec<(u64, Option<StoredSet>)>> {
+    let mut q = conn.prepare_cached(
+        "SELECT start, data FROM client_set WHERE start >= ?1 AND start < ?2 ORDER BY start",
+    )?;
+    let mut rows = q.query(params![sql(from_s), sql(to_s)])?;
+    let mut out = Vec::new();
+    while let Some(r) = rows.next()? {
+        let ValueRef::Integer(start) = r.get_ref(0)? else {
+            continue;
+        };
+        let set = match r.get_ref(1)? {
+            ValueRef::Blob(b) => client_set_of(b),
+            _ => None,
+        };
+        out.push((unsql(start), set));
+    }
+    Ok(out)
 }
 
-/// Writes an hour or day row: the counts, and the count of distinct clients when there is one.
+/// Writes an hour or day row: the counts, and the count of distinct clients (a clients section
+/// without its tag) when there is one.
 fn upsert(
     conn: &Connection,
     level: Level,
     start: u64,
     c: &Counts,
-    clients: Option<&[u8]>,
+    count: Option<&[u8]>,
 ) -> Result<()> {
+    let mut data = encode(c);
+    if let Some(n) = count {
+        data.push(CLIENTS_TAG);
+        data.extend_from_slice(n);
+    }
     conn.prepare_cached(&format!(
         "INSERT OR REPLACE INTO {} (start, data) VALUES (?1, ?2)",
         level.table()
     ))?
-    .execute(params![sql(start), encode_with_clients(c, clients)])?;
+    .execute(params![sql(start), data])?;
     Ok(())
 }
 
-/// Recomputes the hour rows at `hours` (ascending) from their minutes, and the day rows they fall
-/// in from their hours.
+/// Recomputes the hour rows at `hours` (ascending) from their minutes (and the slots' sets), and
+/// the day rows they fall in from their hours. An hour with no minute row is left as it is: an
+/// hour is only ever rolled up from minutes.
 fn roll_up(conn: &Connection, hours: &[u64]) -> Result<()> {
+    let mut days: Vec<u64> = Vec::new();
     for h in hours {
-        let (sum, clients) = hour_sum(conn, *h)?;
-        upsert(conn, Level::Hour, *h, &sum, clients.as_deref())?;
+        let Some((sum, count)) = hour_sum(conn, *h)? else {
+            continue;
+        };
+        upsert(conn, Level::Hour, *h, &sum, count.as_deref())?;
+        days.push(h - h % 86_400);
     }
-    let mut days: Vec<u64> = hours.iter().map(|h| h - h % 86_400).collect();
     days.dedup();
     for d in days {
-        let (sum, clients) = day_sum(conn, d)?;
-        upsert(conn, Level::Day, d, &sum, clients.as_deref())?;
+        let (sum, count) = day_sum(conn, d)?;
+        upsert(conn, Level::Day, d, &sum, count.as_deref())?;
     }
     Ok(())
 }
@@ -1100,46 +1114,50 @@ fn roll_up(conn: &Connection, hours: &[u64]) -> Result<()> {
 struct SlotSets {
     /// A minute of the slot had answers.
     answers: bool,
-    /// The sets stored with its rows (a row with a damaged one counts as a missing set).
-    sets: Vec<StoredSet>,
+    /// The slot's set, if it has a valid one.
+    set: Option<StoredSet>,
+    /// The slot has a row in `client_set` that cannot be read (it counts as a missing set).
     damaged: bool,
 }
 
 /// An hour's counts (its minutes summed) and, REQ: OBS-041, its count of distinct clients as a
-/// count section (without its tag): the union of its slots' sets, per key; `None` when no minute
-/// of the hour holds a set. It is a lower bound (the section says so) when a slot with answers
-/// has no set, a set says it is one, or the sets were made under more than one key (the largest
-/// count of a key is kept).
-fn hour_sum(conn: &Connection, hour: u64) -> Result<(Counts, Option<Vec<u8>>)> {
+/// count section (without its tag): the union of its slots' sets (the rows of `client_set` that
+/// start in the hour), per key; no count when none of its slots has a set. It is a lower bound
+/// (the section says so) when a slot with answers has no set, a set says it is one, or the sets
+/// were made under more than one key (the largest count of a key is kept). `None` for an hour
+/// with no minute row.
+fn hour_sum(conn: &Connection, hour: u64) -> Result<Option<(Counts, Option<Vec<u8>>)>> {
     let mut sum = Counts::default();
+    let mut minutes = 0usize;
     let mut slots: std::collections::BTreeMap<u64, SlotSets> = std::collections::BTreeMap::new();
     for (start, data) in raw_rows(conn, Level::Minute, hour, hour + 3600)? {
-        let Some((c, tail_start, at)) = decode_at(&data) else {
+        let Some(c) = decode(&data) else {
             continue;
         };
         merge(&mut sum, &c);
-        let slot = slots.entry(start - start % 300).or_default();
-        slot.answers |= c.total > 0;
-        if let Some((from, to)) = at.clients {
-            match data
-                .get(tail_start + from + 1..tail_start + to)
-                .and_then(parse_section)
-            {
-                Some(set) if matches!(set.body, SetBody::Sketch(_)) => slot.sets.push(set),
-                _ => slot.damaged = true,
-            }
+        minutes += 1;
+        slots.entry(start - start % SLOT_S).or_default().answers |= c.total > 0;
+    }
+    if minutes == 0 {
+        return Ok(None);
+    }
+    for (start, set) in slot_sets(conn, hour, hour + 3600)? {
+        let slot = slots.entry(start - start % SLOT_S).or_default();
+        match set {
+            Some(set) => slot.set = Some(set),
+            None => slot.damaged = true,
         }
     }
-    if slots.values().all(|s| s.sets.is_empty()) {
-        return Ok((sum, None));
+    if slots.values().all(|s| s.set.is_none()) {
+        return Ok(Some((sum, None)));
     }
     let mut by_key: std::collections::BTreeMap<u16, Sketch> = std::collections::BTreeMap::new();
     let mut bits = 0u8;
     for slot in slots.values() {
-        if slot.damaged || (slot.answers && slot.sets.is_empty()) {
+        if slot.damaged || (slot.answers && slot.set.is_none()) {
             bits |= flags::OR_MORE;
         }
-        for set in &slot.sets {
+        if let Some(set) = &slot.set {
             bits |= set.flags;
             if let SetBody::Sketch(sketch) = &set.body {
                 by_key.entry(set.kid).or_default().union(sketch);
@@ -1155,9 +1173,9 @@ fn hour_sum(conn: &Connection, hour: u64) -> Result<(Counts, Option<Vec<u8>>)> {
         .map(|(kid, sketch)| (sketch.estimate(), std::cmp::Reverse(*kid)))
         .max();
     let Some((n, std::cmp::Reverse(kid))) = best else {
-        return Ok((sum, None));
+        return Ok(Some((sum, None)));
     };
-    Ok((sum, Some(count_row(kid, bits, n))))
+    Ok(Some((sum, Some(count_row(kid, bits, n)))))
 }
 
 /// A day's counts (its hours summed) and its count of distinct clients: the busiest hour's
@@ -1168,7 +1186,7 @@ fn day_sum(conn: &Connection, day: u64) -> Result<(Counts, Option<Vec<u8>>)> {
     let mut best: Option<(u32, u16)> = None;
     let mut bits = 0u8;
     for (_, data) in raw_rows(conn, Level::Hour, day, day + 86_400)? {
-        let Some((c, _, _)) = decode_at(&data) else {
+        let Some(c) = decode(&data) else {
             continue;
         };
         merge(&mut sum, &c);
@@ -1279,11 +1297,6 @@ mod tests {
         for (name, c) in golden_rows() {
             let (_, bytes) = want.iter().find(|(n, _)| *n == name).unwrap();
             assert_eq!(&hex(&encode(&c)), bytes, "the {name} row");
-            assert_eq!(
-                &hex(&encode_with_clients(&c, None)),
-                bytes,
-                "the {name} row, no set"
-            );
             // The old bytes read, with no set in them.
             let old: Vec<u8> = (0..bytes.len() / 2)
                 .map(|i| u8::from_str_radix(&bytes[2 * i..2 * i + 2], 16).unwrap())
@@ -1292,6 +1305,23 @@ mod tests {
             assert_eq!(back.total, c.total);
             assert_eq!(back.named_groups, c.named_groups, "the {name} row");
             assert!(clients_of(&old).is_none());
+        }
+        // A database that holds sets for those minutes stores the same bytes in its minute rows.
+        let r = Rollups::in_memory().unwrap();
+        let rows: Vec<(u64, Counts)> = (0u64..)
+            .zip(golden_rows())
+            .map(|(i, (_, c))| (slot_minute(0, i), c))
+            .collect();
+        r.put_minutes(&rows).unwrap();
+        assert!(r.put_client_set(H0, &section_of(0..500, 0)).unwrap());
+        let conn = r.conn();
+        for ((_, blob), (name, _)) in raw_rows(&conn, Level::Minute, H0, H0 + 3600)
+            .unwrap()
+            .iter()
+            .zip(golden_rows())
+        {
+            let (_, bytes) = want.iter().find(|(n, _)| *n == name).unwrap();
+            assert_eq!(&hex(blob), bytes, "the {name} row, with a set stored");
         }
     }
 
@@ -1807,59 +1837,74 @@ mod tests {
         )
     }
 
-    // REQ: OBS-041 — `encode` is what ships to other nodes, so it never writes a set: only the
-    // writer's own function does, after the flow joints, and nothing in a rewritten or merged row
-    // carries one along.
+    /// A row as `encode` writes it, then `section` after a clients tag: the way an hour or day row
+    /// holds its count.
+    fn with_section(c: &Counts, section: &[u8]) -> Vec<u8> {
+        let mut row = encode(c);
+        row.push(CLIENTS_TAG);
+        row.extend_from_slice(section);
+        row
+    }
+
+    // REQ: OBS-041 — `encode` is what ships to other nodes, so it never writes a clients section:
+    // the rows of a database that holds sets are the bytes `encode` writes, an hour or day row
+    // alone holds a count, and nothing a row is read back into carries one along.
     #[test]
     fn obs_041_encode_never_writes_the_clients_section() {
         let c = full_row();
         let plain = encode(&c);
         assert!(clients_of(&plain).is_none());
-        let with = encode_with_clients(&c, Some(&section_of(0..40, 0)));
-        assert_eq!(
-            &with[..plain.len()],
-            &plain[..],
-            "C comes after what 5af0277b wrote"
-        );
-        assert_eq!(with[plain.len()], CLIENTS_TAG);
-        assert_eq!(clients_of(&with).unwrap().estimate(), est(0..40));
-        // What reads back is Counts: encoding it again drops the set, and so does merging.
+        assert!(decode_at(&plain).unwrap().1.is_none(), "no section to find");
+        // What reads back is Counts: encoding it again drops a section it had, and so does merging.
+        let with = with_section(&c, &clients::count_section(7, 0, 40));
+        assert_eq!(clients_of(&with).unwrap().estimate(), 40);
         let back = decode(&with).unwrap();
         assert_eq!(encode(&back), encode(&decode(&plain).unwrap()));
         let mut sum = Counts::default();
         merge(&mut sum, &back);
         assert!(clients_of(&encode(&sum)).is_none());
+        // A database with sets: its minute rows are `encode`'s bytes, its hour and day rows carry a
+        // count (one section, no sketch) and nothing else.
+        let r = Rollups::in_memory().unwrap();
+        r.put_minutes(&[(slot_minute(0, 1), c.clone())]).unwrap();
+        assert!(
+            r.put_client_set(slot_minute(0, 0), &section_of(0..400, 0))
+                .unwrap()
+        );
+        let conn = r.conn();
+        for (_, blob) in raw_rows(&conn, Level::Minute, H0, H0 + 3600).unwrap() {
+            assert_eq!(blob, plain);
+        }
+        for level in [Level::Hour, Level::Day] {
+            let rows = raw_rows(&conn, level, H0, H0 + 86_400).unwrap();
+            assert_eq!(rows.len(), 1);
+            let held = clients_of(&rows[0].1).unwrap();
+            assert!(matches!(held.body, SetBody::Count(_)), "{level:?}");
+            assert_eq!(rows[0].1.len(), plain.len() + 1 + 9, "{level:?}");
+        }
     }
 
-    // REQ: OBS-041 — a build that predates the section reads a row that has one exactly as it
-    // read the row without: the same groups, slow count, bad answers, latency rows and flow
-    // joints; a section a newer build adds after it is skipped by this one.
+    // REQ: OBS-041 — a build that predates the section reads a row that has one (an hour or day
+    // row's count) exactly as it read the row without: the same groups, slow count, bad answers,
+    // latency rows and flow joints; a section a newer build adds after it is skipped by this one.
     #[test]
-    fn obs_041_an_older_reader_stops_at_the_new_section() {
+    fn obs_041_an_older_reader_stops_at_a_count_section() {
         let c = full_row();
         let plain = encode(&c);
-        let with = encode_with_clients(&c, Some(&section_of(0..40, flags::PARTIAL)));
-        let (_, tail_start, _) = decode_at(&with).unwrap();
-        let old_with = old_decode_tail(&with[tail_start..]);
-        assert_eq!(old_with, old_decode_tail(&plain[tail_start..]));
-        assert!(old_with.2.is_some() && old_with.3.is_some() && old_with.4.is_some());
-        // And this build reads the same sections, plus the set.
+        let with = with_section(&c, &clients::count_section(0x1234, flags::PARTIAL, 40));
+        let old_with = frozen_read(&with).unwrap();
+        assert_eq!(old_with, frozen_read(&plain).unwrap());
+        assert!(old_with.1.2.is_some() && old_with.1.3.is_some() && old_with.1.4.is_some());
+        // And this build reads the same sections, plus the count.
         let new = decode(&with).unwrap();
-        assert_eq!(sections_of(&new), old_with);
+        assert_eq!(sections_of(&new), old_with.1);
         assert_eq!(new.total, c.total);
+        assert_eq!(clients_of(&with).unwrap().estimate(), 40);
         // A newer build's section after ours: skipped, ours still found.
         let mut newer = with.clone();
         newer.extend_from_slice(b"Zjunk");
-        assert_eq!(sections_of(&decode(&newer).unwrap()), old_with);
-        assert_eq!(clients_of(&newer).unwrap().estimate(), est(0..40));
-        // A row rewritten by splice keeps that newer section.
-        let spliced = splice_clients(&newer, Some(&section_of(0..90, 0)));
-        assert!(spliced.ends_with(b"Zjunk"));
-        assert_eq!(clients_of(&spliced).unwrap().estimate(), est(0..90));
-        assert_eq!(
-            splice_clients(&newer, None),
-            [&plain[..], &b"Zjunk"[..]].concat()
-        );
+        assert_eq!(sections_of(&decode(&newer).unwrap()), old_with.1);
+        assert_eq!(clients_of(&newer).unwrap().estimate(), 40);
     }
 
     // REQ: OBS-041 — a damaged section ends the reading and keeps what came before it; a section
@@ -1868,7 +1913,7 @@ mod tests {
     fn obs_041_a_damaged_section_keeps_what_came_before() {
         let c = full_row();
         let plain = encode(&c);
-        let good = encode_with_clients(&c, Some(&section_of(0..40, 0)));
+        let good = with_section(&c, &section_of(0..40, 0));
         let base = sections_of(&decode(&plain).unwrap());
         for cut in 1..good.len() - plain.len() {
             let row = &good[..plain.len() + cut];
@@ -1891,18 +1936,12 @@ mod tests {
         }
         // A set with a rank of 56: the right size, so a reader finds where it ends, but the set
         // is invalid. `decode` never looks inside it.
-        let mut row = plain.clone();
-        row.push(CLIENTS_TAG);
-        row.extend_from_slice(&hostile_section());
+        let mut row = with_section(&c, &hostile_section());
         row.extend_from_slice(b"Zjunk");
         assert_eq!(sections_of(&decode(&row).unwrap()), base);
         assert!(
             clients_of(&row).is_none(),
             "the set is refused when it is asked for"
-        );
-        assert_eq!(
-            splice_clients(&row, None),
-            [&plain[..], &b"Zjunk"[..]].concat()
         );
     }
 
@@ -1914,11 +1953,11 @@ mod tests {
         s.estimate()
     }
 
-    // REQ: OBS-041 — a set reaches its slot's last stored minute row whatever the writer is
-    // flushing: a quiet slot with rows only in its first two minutes, closed minutes later, ends
-    // with exactly one set, on its last row; a slot with no row has nowhere to put one.
+    // REQ: OBS-041 — a set is stored under its slot's start whatever the writer is flushing: a
+    // quiet slot with rows only in its first two minutes, closed minutes later, ends with exactly
+    // one set; a slot with no minute row has its own row all the same, and no minute row changes.
     #[test]
-    fn obs_041_a_set_is_attached_to_the_last_row_of_its_slot_even_when_it_is_old() {
+    fn obs_041_a_set_is_stored_whatever_the_age_of_its_slots_rows() {
         let r = Rollups::in_memory().unwrap();
         r.put_minutes(&[
             (slot_minute(0, 0), counts(5, 0)),
@@ -1931,39 +1970,51 @@ mod tests {
             r.put_client_set(slot_minute(0, 0), &section_of(0..30, 0))
                 .unwrap()
         );
-        let sets = r.client_sets(Level::Minute, H0, H0 + 3600).unwrap();
-        assert_eq!(sets.len(), 1, "exactly one set readable");
-        assert_eq!(sets[0].0, slot_minute(0, 1), "on the slot's last row");
-        assert_eq!(est_of(&sets[0].1), est(0..30));
+        let got = r.client_sets(H0, H0 + 3600).unwrap();
+        assert_eq!(got.damaged, 0);
+        assert_eq!(got.sets.len(), 1, "exactly one set readable");
+        assert_eq!(got.sets[0].0, slot_minute(0, 0), "under the slot's start");
+        assert_eq!(est_of(&got.sets[0].1), est(0..30));
         let rows = r.range(Level::Minute, H0, H0 + 3600).unwrap();
         assert_eq!(
             rows.iter().map(|(_, c)| c.total).collect::<Vec<_>>(),
             [5, 7, 2]
         );
-        // Again (a retry): replaced, not doubled. Nothing in a slot without a row.
+        // Again (a retry, at another minute of the slot): replaced, not doubled.
         assert!(
             r.put_client_set(slot_minute(0, 4), &section_of(0..31, 0))
                 .unwrap()
         );
-        let sets = r.client_sets(Level::Minute, H0, H0 + 3600).unwrap();
-        assert_eq!((sets.len(), est_of(&sets[0].1)), (1, est(0..31)));
+        let got = r.client_sets(H0, H0 + 3600).unwrap();
+        assert_eq!((got.sets.len(), est_of(&got.sets[0].1)), (1, est(0..31)));
+        // A slot with no minute row has nowhere else to be counted: it has a row of its own.
         assert!(
-            !r.put_client_set(slot_minute(1, 0), &section_of(0..30, 0))
+            r.put_client_set(slot_minute(1, 0), &section_of(0..30, 0))
                 .unwrap()
+        );
+        let got = r.client_sets(H0, H0 + 3600).unwrap();
+        assert_eq!(
+            got.sets.iter().map(|(s, _)| *s).collect::<Vec<_>>(),
+            [slot_minute(0, 0), slot_minute(1, 0)]
         );
         // What isn't a set of clients is refused: a count, junk.
         let count = clients::count_section(1, 0, 9);
         assert!(!r.put_client_set(slot_minute(0, 0), &count).unwrap());
         assert!(!r.put_client_set(slot_minute(0, 0), &[1, 2, 3]).unwrap());
+        assert_eq!(r.client_sets(H0, H0 + 3600).unwrap().sets.len(), 2);
+        // The range is a half-open one on the slot's start.
         assert_eq!(
-            r.client_sets(Level::Minute, H0, H0 + 3600).unwrap().len(),
+            r.client_sets(slot_minute(1, 0), slot_minute(2, 0))
+                .unwrap()
+                .sets
+                .len(),
             1
         );
     }
 
     // REQ: OBS-041 — a slot whose only row is in its first minute, closed 310 s after it began (the
-    // writer has flushed the minutes since, none of them in this slot): one set, readable, on that
-    // row, and the hour counts it.
+    // writer has flushed the minutes since, none of them in this slot): one set, readable, and the
+    // hour counts it.
     #[test]
     fn obs_041_a_slot_with_a_row_only_in_its_first_minute_ends_with_one_set() {
         let r = Rollups::in_memory().unwrap();
@@ -1977,10 +2028,10 @@ mod tests {
                 .unwrap();
         }
         assert!(r.put_client_set(first, &section_of(0..25, 0)).unwrap());
-        let sets = r.client_sets(Level::Minute, H0, H0 + 3600).unwrap();
-        assert_eq!(sets.len(), 1, "exactly one set readable");
-        assert_eq!((sets[0].0, est_of(&sets[0].1)), (first, est(0..25)));
-        let hour = r.client_sets(Level::Hour, H0, H0 + 3600).unwrap();
+        let got = r.client_sets(H0, H0 + 3600).unwrap();
+        assert_eq!(got.sets.len(), 1, "exactly one set readable");
+        assert_eq!((got.sets[0].0, est_of(&got.sets[0].1)), (first, est(0..25)));
+        let hour = r.client_counts(Level::Hour, H0, H0 + 3600).unwrap();
         assert_eq!(
             est_of(&hour[0].1),
             est(0..25),
@@ -1989,8 +2040,8 @@ mod tests {
         assert_eq!(hour[0].1.flags & flags::OR_MORE, flags::OR_MORE);
     }
 
-    // REQ: OBS-041 — the writer re-flushes the last minutes: a row rewritten with new counts keeps
-    // the set it has.
+    // REQ: OBS-041 — the writer re-flushes the last minutes: a minute row rewritten with new counts
+    // leaves the set of its slot as it is, and the hour still counts it.
     #[test]
     fn obs_041_a_re_flushed_row_keeps_its_set() {
         let r = Rollups::in_memory().unwrap();
@@ -2004,15 +2055,15 @@ mod tests {
         r.put_minutes(&[(at, counts(9, 1))]).unwrap();
         let rows = r.range(Level::Minute, H0, H0 + 300).unwrap();
         assert_eq!(rows[0].1.total, 9, "the new counts");
-        let sets = r.client_sets(Level::Minute, H0, H0 + 300).unwrap();
-        assert_eq!(sets.len(), 1);
+        let got = r.client_sets(H0, H0 + 300).unwrap();
+        assert_eq!(got.sets.len(), 1);
         assert_eq!(
-            (est_of(&sets[0].1), sets[0].1.flags),
+            (est_of(&got.sets[0].1), got.sets[0].1.flags),
             (est(0..50), flags::LOSSY),
             "the same set"
         );
         // And its hour still counts it.
-        let hour = r.client_sets(Level::Hour, H0, H0 + 3600).unwrap();
+        let hour = r.client_counts(Level::Hour, H0, H0 + 3600).unwrap();
         assert_eq!(est_of(&hour[0].1), est(0..50));
     }
 
@@ -2041,7 +2092,7 @@ mod tests {
             r.put_client_set(H0 + 3600, &section_of(1_000..1_020, 0))
                 .unwrap()
         );
-        let tail = |level: Level, from: u64, to: u64| r.client_sets(level, from, to).unwrap();
+        let tail = |level: Level, from: u64, to: u64| r.client_counts(level, from, to).unwrap();
         let hours = tail(Level::Hour, H0, H0 + 7200);
         assert_eq!(hours.len(), 2);
         let SetBody::Count(n0) = hours[0].1.body else {
@@ -2063,6 +2114,10 @@ mod tests {
             SetBody::Count(n0),
             "the busiest hour, not a sum"
         );
+        assert!(
+            tail(Level::Minute, H0, H0 + 86_400).is_empty(),
+            "a minute row holds no count"
+        );
         // The rows are small: the fixed part, the tag, and a 9-byte count section (no sketch).
         let conn = r.conn();
         for level in [Level::Hour, Level::Day] {
@@ -2078,7 +2133,7 @@ mod tests {
     #[test]
     fn obs_041_the_hour_count_says_when_it_is_a_lower_bound() {
         let hour = |r: &Rollups| -> StoredSet {
-            r.client_sets(Level::Hour, H0, H0 + 3600)
+            r.client_counts(Level::Hour, H0, H0 + 3600)
                 .unwrap()
                 .remove(0)
                 .1
@@ -2114,21 +2169,12 @@ mod tests {
         );
         assert_eq!(h.flags & flags::OR_MORE, flags::OR_MORE);
         // A damaged set in the row of the second slot: that slot has none, and the hour says so.
-        let conn = r.conn();
-        let blob: Vec<u8> = conn
-            .query_row(
-                "SELECT data FROM rollup_minute WHERE start = ?1",
-                [sql(slot_minute(1, 1))],
-                |x| x.get(0),
+        r.conn()
+            .execute(
+                "UPDATE client_set SET data = ?2 WHERE start = ?1",
+                params![sql(slot_minute(1, 0)), hostile_section()],
             )
             .unwrap();
-        let damaged = encode_with_clients(&decode(&blob).unwrap(), Some(&hostile_section()));
-        conn.execute(
-            "UPDATE rollup_minute SET data = ?2 WHERE start = ?1",
-            params![sql(slot_minute(1, 1)), damaged],
-        )
-        .unwrap();
-        drop(conn);
         r.put_minutes(&[(slot_minute(2, 0), counts(1, 0))]).unwrap();
         let h = hour(&r);
         assert_eq!(
@@ -2142,17 +2188,137 @@ mod tests {
         lone.put_minutes(&[(slot_minute(0, 1), counts(3, 0))])
             .unwrap();
         assert!(
-            lone.client_sets(Level::Hour, H0, H0 + 3600)
+            lone.client_counts(Level::Hour, H0, H0 + 3600)
                 .unwrap()
                 .is_empty(),
             "no set in the hour, no count"
         );
         assert!(
-            lone.client_sets(Level::Day, H0, H0 + 86_400)
+            lone.client_counts(Level::Day, H0, H0 + 86_400)
                 .unwrap()
                 .is_empty(),
             "no count in the day"
         );
+    }
+
+    // REQ: OBS-041 — a build that predates the table, run on the same database, rewrites an hour or
+    // day row from its minutes and leaves no count in it; the next write of this build puts the
+    // count back, from the table that build never touched.
+    #[test]
+    fn obs_041_the_hour_count_comes_back_after_an_older_writer() {
+        let r = Rollups::in_memory().unwrap();
+        r.put_minutes(&[
+            (slot_minute(0, 1), counts(3, 0)),
+            (slot_minute(1, 1), counts(4, 0)),
+        ])
+        .unwrap();
+        for (slot, n) in [(0, 60), (1, 80)] {
+            assert!(
+                r.put_client_set(slot_minute(slot, 0), &section_of(0..n, 0))
+                    .unwrap()
+            );
+        }
+        let hour = r.client_counts(Level::Hour, H0, H0 + 3600).unwrap();
+        let day = r.client_counts(Level::Day, H0, H0 + 86_400).unwrap();
+        assert_eq!((hour.len(), day.len()), (1, 1));
+        // What 5af0277b writes for the hour and the day: the sums of the minutes, no section.
+        {
+            let conn = r.conn();
+            for table in ["rollup_hour", "rollup_day"] {
+                let data: Vec<u8> = conn
+                    .query_row(
+                        &format!("SELECT data FROM {table} WHERE start = ?1"),
+                        [sql(H0)],
+                        |x| x.get(0),
+                    )
+                    .unwrap();
+                conn.execute(
+                    &format!("UPDATE {table} SET data = ?2 WHERE start = ?1"),
+                    params![sql(H0), encode(&decode(&data).unwrap())],
+                )
+                .unwrap();
+            }
+        }
+        assert!(
+            r.client_counts(Level::Hour, H0, H0 + 3600)
+                .unwrap()
+                .is_empty(),
+            "the older writer left no count in the hour"
+        );
+        assert!(
+            r.client_counts(Level::Day, H0, H0 + 86_400)
+                .unwrap()
+                .is_empty(),
+            "or in the day"
+        );
+        // A flush of a minute of that hour: the counts are back, as they were.
+        r.put_minutes(&[(slot_minute(1, 1), counts(4, 0))]).unwrap();
+        assert_eq!(r.client_counts(Level::Hour, H0, H0 + 3600).unwrap(), hour);
+        assert_eq!(r.client_counts(Level::Day, H0, H0 + 86_400).unwrap(), day);
+    }
+
+    // REQ: OBS-041 — a row of `client_set` that cannot be read is skipped and counted, never
+    // fatal: not a blob, a blob that is cut short, a bad version, a valid set that is too long,
+    // an invalid sketch. The good rows around it still read, and the hour says it is a lower bound.
+    #[test]
+    fn obs_041_a_damaged_set_row_is_skipped_and_counted() {
+        let r = Rollups::in_memory().unwrap();
+        let rows: Vec<(u64, Counts)> = (0..6).map(|s| (slot_minute(s, 1), counts(3, 0))).collect();
+        r.put_minutes(&rows).unwrap();
+        for s in [0u64, 5] {
+            assert!(
+                r.put_client_set(slot_minute(s, 0), &section_of(0..40, 0))
+                    .unwrap()
+            );
+        }
+        let good = section_of(0..40, 0);
+        let mut bad_version = good.clone();
+        bad_version[0] = 9;
+        let mut long = vec![
+            clients::SECTION_VERSION,
+            clients::KIND_SPARSE,
+            7,
+            0,
+            0,
+            0,
+            4,
+        ];
+        for i in 0..1_024u16 {
+            long.extend_from_slice(&((i << 6) | 1).to_le_bytes());
+        }
+        {
+            use rusqlite::types::Value;
+            let conn = r.conn();
+            let put = |slot: u64, v: Value| {
+                conn.execute(
+                    "INSERT OR REPLACE INTO client_set (start, data) VALUES (?1, ?2)",
+                    params![sql(slot_minute(slot, 0)), v],
+                )
+                .unwrap();
+            };
+            put(1, Value::Text("not a blob".into()));
+            put(2, Value::Blob(good[..good.len() - 3].to_vec()));
+            put(3, Value::Blob(bad_version));
+            put(4, Value::Blob(long));
+        }
+        let got = r.client_sets(H0, H0 + 3600).unwrap();
+        assert_eq!(got.damaged, 4);
+        assert_eq!(
+            got.sets.iter().map(|(s, _)| *s).collect::<Vec<_>>(),
+            [slot_minute(0, 0), slot_minute(5, 0)]
+        );
+        // The hour is recomputed (a flush), counts the two good sets, and says it is a lower bound.
+        r.put_minutes(&[(slot_minute(5, 2), counts(1, 0))]).unwrap();
+        let h = r.client_counts(Level::Hour, H0, H0 + 3600).unwrap();
+        assert_eq!(est_of(&h[0].1), est(0..40));
+        assert_eq!(h[0].1.flags & flags::OR_MORE, flags::OR_MORE);
+        // A damaged row is replaced by the next good set put for its slot.
+        assert!(
+            r.put_client_set(slot_minute(1, 0), &section_of(0..41, 0))
+                .unwrap()
+        );
+        let got = r.client_sets(H0, H0 + 3600).unwrap();
+        assert_eq!((got.sets.len(), got.damaged), (3, 3));
     }
 
     // REQ: OBS-041, CLU-007 — rows read back as `Counts` and sent to another node carry no set: a
@@ -2165,8 +2331,8 @@ mod tests {
             r.put_client_set(slot_minute(0, 1), &section_of(0..30, 0))
                 .unwrap()
         );
-        let held = r.client_sets(Level::Minute, H0, H0 + 300).unwrap();
-        assert_eq!(held.len(), 1);
+        let held = r.client_sets(H0, H0 + 300).unwrap();
+        assert_eq!(held.sets.len(), 1);
         let shipped: Vec<(u64, Vec<u8>)> = r
             .range(Level::Minute, H0, H0 + 300)
             .unwrap()
@@ -2183,10 +2349,7 @@ mod tests {
         let there = Rollups::in_memory().unwrap();
         there.put_shipped("abc123", &shipped).unwrap();
         assert!(
-            there
-                .client_sets(Level::Minute, 0, u64::MAX / 2)
-                .unwrap()
-                .is_empty(),
+            there.client_sets(0, u64::MAX / 2).unwrap().sets.is_empty(),
             "the receiver holds no set"
         );
         assert_eq!(there.shipped_range(0, u64::MAX / 2, &[]).unwrap().len(), 1);
@@ -2196,30 +2359,222 @@ mod tests {
         decode(&encode(&full_row())).unwrap()
     }
 
-    // REQ: OBS-041 — retention takes a set with its row: minute rows go after 7 days, and with
-    // them the sketches; the hour rows keep their counts.
+    // REQ: OBS-041 — a slot's set is a row of its own in `client_set`, keyed by the slot's start,
+    // and the minute rows it was counted from are byte for byte what `encode` writes: a set put
+    // before, between or after the writer's flushes adds nothing to any of them.
     #[test]
-    fn obs_041_the_purge_removes_the_section_with_its_row() {
+    fn obs_041_a_set_lives_in_a_table_of_its_own() {
+        let r = Rollups::in_memory().unwrap();
+        let rows: Vec<(u64, Counts)> = (0..5).map(|m| (slot_minute(0, m), full_row())).collect();
+        r.put_minutes(&rows).unwrap();
+        let set = section_of(0..300, 0);
+        assert!(r.put_client_set(slot_minute(0, 0), &set).unwrap());
+        assert!(
+            r.put_client_set(slot_minute(0, 3), &set).unwrap(),
+            "a retry"
+        );
+        r.put_minutes(&rows).unwrap();
+        let conn = r.conn();
+        let stored: Vec<(i64, Vec<u8>)> = conn
+            .prepare("SELECT start, data FROM client_set ORDER BY start")
+            .unwrap()
+            .query_map([], |x| Ok((x.get(0)?, x.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(
+            stored,
+            vec![(sql(H0), set)],
+            "one row, the slot's start, the section as given"
+        );
+        let minutes = raw_rows(&conn, Level::Minute, H0, H0 + 3600).unwrap();
+        assert_eq!(minutes.len(), 5);
+        for (start, blob) in minutes {
+            assert_eq!(blob, encode(&full_row()), "the minute row at {start}");
+        }
+    }
+
+    // REQ: OBS-041 — a stored set stays inline on its page: no row of `client_set` is longer than
+    // 780 bytes (the largest set, a dense sketch, is 773), and what could be longer, or is not a
+    // set, is refused when it is written.
+    #[test]
+    fn obs_041_a_stored_set_is_never_longer_than_780_bytes() {
+        let r = Rollups::in_memory().unwrap();
+        r.put_minutes(&[(slot_minute(0, 0), counts(5, 0))]).unwrap();
+        let dense = section_of(0..4_000, 0);
+        assert_eq!(dense.len(), 773);
+        assert!(r.put_client_set(slot_minute(0, 0), &dense).unwrap());
+        // A valid sparse set with every register in it: 2,055 bytes, which no writer makes.
+        let mut long = vec![
+            clients::SECTION_VERSION,
+            clients::KIND_SPARSE,
+            7,
+            0,
+            0,
+            0,
+            4,
+        ];
+        for i in 0..1_024u16 {
+            long.extend_from_slice(&((i << 6) | 1).to_le_bytes());
+        }
+        assert_eq!(long.len(), 2_055);
+        assert!(parse_section(&long).is_some(), "valid, only too long");
+        assert!(!r.put_client_set(slot_minute(1, 0), &long).unwrap());
+        let mut trailing = section_of(0..30, 0);
+        trailing.push(0);
+        assert!(!r.put_client_set(slot_minute(1, 0), &trailing).unwrap());
+        assert!(
+            !r.put_client_set(slot_minute(1, 0), &clients::count_section(1, 0, 9))
+                .unwrap()
+        );
+        assert!(!r.put_client_set(slot_minute(1, 0), &[1, 2, 3]).unwrap());
+        let conn = r.conn();
+        let (rows, longest): (i64, i64) = conn
+            .query_row(
+                "SELECT COUNT(*), MAX(length(data)) FROM client_set",
+                [],
+                |x| Ok((x.get(0)?, x.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((rows, longest), (1, 773), "only the dense set was stored");
+    }
+
+    /// What 5af0277b read of a stored row: the total, and the sections of the five-tag tail.
+    fn frozen_read(blob: &[u8]) -> Option<(u32, Tail)> {
+        let (&[version, ns, nq, nr], rest) = blob.split_first_chunk::<4>()?;
+        assert_eq!(version, VERSION);
+        let (np, rest) = rest.split_first()?;
+        let words =
+            4 * (1 + usize::from(ns) + usize::from(nq) + usize::from(nr) + usize::from(*np) + 2);
+        let total = u32::from_le_bytes(*rest.first_chunk::<4>()?);
+        Some((total, old_decode_tail(rest.get(words..)?)))
+    }
+
+    // REQ: OBS-041, OBS-004 — a database that holds the new table is read by the code paths of
+    // 5af0277b exactly as one without it: the same rows at every level read the same, the minute
+    // rows are the bytes `encode` writes, and the old retention statements, which never name the
+    // table, run and leave it as it is.
+    #[test]
+    fn obs_041_an_older_reader_never_looks_at_the_table() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rollups.db");
+        let r = Rollups::open(&path).unwrap();
+        let rows: Vec<(u64, Counts)> = (0..12)
+            .map(|m| {
+                let mut c = if m % 2 == 0 { full_row() } else { counts(9, 2) };
+                c.total += u32::try_from(m).unwrap();
+                (slot_minute(0, m), c)
+            })
+            .collect();
+        r.put_minutes(&rows).unwrap();
+        for slot in 0..3 {
+            assert!(
+                r.put_client_set(slot_minute(slot, 0), &section_of(0..60, 0))
+                    .unwrap()
+            );
+        }
+        let seen: Vec<_> = [Level::Minute, Level::Hour, Level::Day]
+            .map(|l| r.range(l, 0, u64::MAX / 2).unwrap())
+            .into_iter()
+            .collect();
+        drop(r);
+        let conn = Connection::open(&path).unwrap();
+        let old_rows = |table: &str| -> Vec<(i64, u32, Tail)> {
+            let mut q = conn
+                .prepare(&format!("SELECT start, data FROM {table} ORDER BY start"))
+                .unwrap();
+            let all: Vec<(i64, Vec<u8>)> = q
+                .query_map([], |x| Ok((x.get(0)?, x.get(1)?)))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap();
+            all.into_iter()
+                .map(|(s, b)| {
+                    let (total, tail) = frozen_read(&b).unwrap();
+                    (s, total, tail)
+                })
+                .collect()
+        };
+        for (table, level, new) in [
+            ("rollup_minute", Level::Minute, &seen[0]),
+            ("rollup_hour", Level::Hour, &seen[1]),
+            ("rollup_day", Level::Day, &seen[2]),
+        ] {
+            let old = old_rows(table);
+            assert_eq!(old.len(), new.len(), "{level:?}");
+            for ((s, total, tail), (start, c)) in old.iter().zip(new) {
+                assert_eq!(unsql(*s), *start, "{level:?}");
+                assert_eq!(*total, c.total, "{level:?} {start}");
+                assert_eq!(*tail, sections_of(c), "{level:?} {start}");
+            }
+        }
+        let minutes: Vec<Vec<u8>> = {
+            let mut q = conn
+                .prepare("SELECT data FROM rollup_minute ORDER BY start")
+                .unwrap();
+            q.query_map([], |x| x.get(0))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap()
+        };
+        for ((_, c), blob) in seen[0].iter().zip(&minutes) {
+            assert_eq!(blob, &encode(c), "a minute row is what `encode` writes");
+        }
+        // The retention statements of 5af0277b, run a week and a day on: they succeed and the new
+        // table, which they know nothing of, is as it was.
+        let before: i64 = conn
+            .query_row("SELECT COUNT(*) FROM client_set", [], |x| x.get(0))
+            .unwrap();
+        for stmt in [
+            "DELETE FROM rollup_minute WHERE start < ?1",
+            "DELETE FROM shipped_minute WHERE start < ?1",
+            "DELETE FROM rollup_hour WHERE start < ?1",
+            "DELETE FROM hour_top WHERE start < ?1",
+            "DELETE FROM hour_latency WHERE start < ?1",
+        ] {
+            conn.execute(stmt, [sql(H0 + 8 * 86_400)]).unwrap();
+        }
+        let after: i64 = conn
+            .query_row("SELECT COUNT(*) FROM client_set", [], |x| x.get(0))
+            .unwrap();
+        assert_eq!((before, after), (3, 3));
+        drop(conn);
+        // And this build still reads its sets after the older build's statements ran.
+        let r = Rollups::open(&path).unwrap();
+        assert!(
+            r.range(Level::Minute, 0, u64::MAX / 2).unwrap().is_empty(),
+            "the older statements removed the minute rows"
+        );
+        let conn = r.conn();
+        let kept: i64 = conn
+            .query_row("SELECT COUNT(*) FROM client_set", [], |x| x.get(0))
+            .unwrap();
+        assert_eq!(kept, 3);
+    }
+
+    // REQ: OBS-041 — a set stored for an hour with no minute row (the minutes are gone, or were
+    // never written) makes no hour or day row: an hour is only ever rolled up from minutes.
+    #[test]
+    fn obs_041_a_set_for_an_hour_with_no_minutes_makes_no_hour_row() {
         let r = Rollups::in_memory().unwrap();
         r.put_minutes(&[(slot_minute(0, 1), counts(3, 0))]).unwrap();
-        assert!(
-            r.put_client_set(slot_minute(0, 1), &section_of(0..30, 0))
-                .unwrap()
-        );
-        r.purge(H0 + 6 * 86_400).unwrap();
-        assert_eq!(r.client_sets(Level::Minute, H0, H0 + 300).unwrap().len(), 1);
-        r.purge(H0 + 8 * 86_400).unwrap();
-        assert!(
-            r.client_sets(Level::Minute, 0, u64::MAX / 2)
-                .unwrap()
-                .is_empty(),
-            "the sketches went with their rows"
-        );
+        let before = r.range(Level::Hour, 0, u64::MAX / 2).unwrap();
+        // Two hours on, a slot with no minute row: its set is stored, nothing else changes.
+        assert!(r.put_client_set(H0 + 7200, &section_of(0..30, 0)).unwrap());
         assert_eq!(
-            r.client_sets(Level::Hour, 0, u64::MAX / 2).unwrap().len(),
-            1
+            r.range(Level::Hour, 0, u64::MAX / 2).unwrap().len(),
+            before.len()
         );
-        assert_eq!(r.client_sets(Level::Day, 0, u64::MAX / 2).unwrap().len(), 1);
+        assert_eq!(r.range(Level::Day, 0, u64::MAX / 2).unwrap().len(), 1);
+        // The hour of the first minute still has its counts and is unchanged by it.
+        let hour = r.range(Level::Hour, H0, H0 + 3600).unwrap();
+        assert_eq!(hour.len(), 1);
+        assert_eq!(hour[0].1.total, 3);
+        let held: i64 = r
+            .conn()
+            .query_row("SELECT COUNT(*) FROM client_set", [], |x| x.get(0))
+            .unwrap();
+        assert_eq!(held, 1);
     }
 
     // Not a test: makes a database for the downgrade run (a build before the section reads it).
@@ -2258,14 +2613,28 @@ mod tests {
     fn obs_041_print_the_sets_of_a_database() {
         let db = std::env::var("ROLLUPS_DB").unwrap();
         let r = Rollups::open(std::path::Path::new(&db)).unwrap();
-        for level in [Level::Minute, Level::Hour, Level::Day] {
-            let sets = r.client_sets(level, 0, u64::MAX / 2).unwrap();
+        let rows = r.range(Level::Minute, 0, u64::MAX / 2).unwrap();
+        let got = r.client_sets(0, u64::MAX / 2).unwrap();
+        let best = got
+            .sets
+            .iter()
+            .map(|(_, s)| s.estimate())
+            .max()
+            .unwrap_or(0);
+        eprintln!(
+            "obs_041 sets: client_set: {} minute rows, {} slots with a set ({} damaged), the largest says {best}",
+            rows.len(),
+            got.sets.len(),
+            got.damaged
+        );
+        for level in [Level::Hour, Level::Day] {
+            let counts = r.client_counts(level, 0, u64::MAX / 2).unwrap();
             let rows = r.range(level, 0, u64::MAX / 2).unwrap();
-            let best = sets.iter().map(|(_, s)| s.estimate()).max().unwrap_or(0);
+            let best = counts.iter().map(|(_, s)| s.estimate()).max().unwrap_or(0);
             eprintln!(
-                "obs_041 sets: {level:?}: {} rows, {} with a set, the largest says {best}",
+                "obs_041 sets: {level:?}: {} rows, {} with a count, the largest says {best}",
                 rows.len(),
-                sets.len()
+                counts.len()
             );
         }
     }
