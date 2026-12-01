@@ -2,7 +2,8 @@
 //! SERVFAIL, slow, from-cache, and upstream-failure shares, p50 and p99, and q/s over the same
 //! window, with the node that deviates from the others named, the bucket it started deviating
 //! in, and honest notes for small denominators. Robust statistics only: leave-one-out median and
-//! MAD for three or more nodes, Wilson 95 % intervals for two.
+//! MAD for three or more nodes, Wilson 95 % intervals for two, where a difference is `differs`,
+//! never `odd` (ADR-219).
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -103,8 +104,10 @@ pub struct NodeFinding {
     pub metric: String,
     pub node_id: String,
     pub label: String,
-    /// `odd` (it deviates from the others) or `note` (it looks worse only because its base is
-    /// smaller). Never an error: this is a lens, not a condition.
+    /// `odd` (it deviates from the others), `differs` (two nodes, ADR-219: their shares or
+    /// latencies differ by more than chance, which with two nodes usually follows which clients
+    /// each node serves; not a fault), or `note` (it looks worse only because its base is smaller).
+    /// Never an error: this is a lens, not a condition.
     pub level: String,
     /// The node's value (percent, or µs).
     pub observed: f64,
@@ -127,10 +130,14 @@ pub struct NodeCompare {
     pub to: String,
     /// `minute` or `hour`.
     pub step: String,
+    // REQ: OBS-028 (ADR-219)
+    /// The latency objective's threshold in ms (`[slo] latency_ms`): answers slower than this count
+    /// as slow. `GET /api/v1/queries?minLatencyMs=` lists the answers at least this slow.
+    pub slow_ms: u32,
     /// This node first, then the others in the cluster view's order. Witnesses don't answer
     /// DNS and aren't listed.
     pub nodes: Vec<NodeNumbers>,
-    /// `odd` findings first, then notes.
+    /// `odd` findings first, then `differs`, then notes.
     pub findings: Vec<NodeFinding>,
     /// Some node had answers without latency counts (an older build's): its percentiles are
     /// missing.
@@ -364,6 +371,9 @@ fn value(m: Metric, c: &Counts) -> Option<f64> {
 /// the other nodes' counts (at least one).
 struct Verdict {
     odd: bool,
+    /// REQ: OBS-028 (ADR-219) — decided by the two-node rule: exactly one other node has a base
+    /// for the metric in the window.
+    two: bool,
     others: f64,
     spread: f64,
 }
@@ -388,7 +398,9 @@ fn verdict(m: Metric, me: &Counts, others: &[&Counts]) -> Option<Verdict> {
     let odd = match m.ratio(me) {
         // Two nodes: the intervals must not overlap, and the worse one is the odd one.
         Some((bad, base)) if single => {
-            let (o_bad, o_base) = others.iter().find_map(|c| m.ratio(c))?;
+            // REQ: OBS-028 (ADR-219) — the other node with a base (`single` counts only those): a
+            // third live node without one, in any place in the list, is not the other node.
+            let (o_bad, o_base) = others.iter().find_map(|c| m.ratio(c).filter(|r| r.1 > 0))?;
             let (lo, hi) = wilson(bad, base);
             let (olo, ohi) = wilson(o_bad, o_base);
             let apart = hi < olo || ohi < lo;
@@ -410,6 +422,7 @@ fn verdict(m: Metric, me: &Counts, others: &[&Counts]) -> Option<Verdict> {
     };
     Some(Verdict {
         odd,
+        two: single,
         others: med,
         spread,
     })
@@ -660,17 +673,29 @@ pub fn compare(
                     let when = odd_since
                         .as_deref()
                         .map_or(String::new(), |t| format!(", since {t}"));
+                    // REQ: OBS-028 (ADR-219, GitHub issue #131) — with two nodes, every metric
+                    // compared follows who asks: clients pick their resolver, so two nodes see
+                    // different clients. The same test and evidence, as `differs`, never `odd`.
+                    let (level, why) = if v.two {
+                        (
+                            "differs",
+                            " (with two nodes, a difference like this usually follows which \
+                             clients each node serves, not a fault)",
+                        )
+                    } else {
+                        ("odd", "")
+                    };
                     findings.push(NodeFinding {
                         metric: m.name().into(),
                         node_id: me.input.node_id.clone(),
                         label: me.input.label.clone(),
-                        level: "odd".into(),
+                        level: level.into(),
                         observed: shown(x),
                         others: shown(v.others),
                         spread: shown(v.spread),
                         odd_since,
                         detail: format!(
-                            "{} {} is {}, {} than {whose} {}{when}",
+                            "{} {} is {}, {} than {whose} {}{why}{when}",
                             me.input.label,
                             m.words(),
                             text(x),
@@ -714,7 +739,11 @@ pub fn compare(
             }
         }
     }
-    findings.sort_by_key(|f| f.level != "odd");
+    findings.sort_by_key(|f| match f.level.as_str() {
+        "odd" => 0,
+        "differs" => 1,
+        _ => 2,
+    });
     (numbers, findings, partial)
 }
 
@@ -723,10 +752,13 @@ pub fn compare(
 /// Every node side by side over the same window: answered count, q/s, SERVFAIL share, slow
 /// share, from-cache share, upstream failure share (each with a Wilson 95 % interval), p50 and
 /// p99 (from the latency histograms), and per-node sparkline series. `findings` names a node
-/// that deviates from the others (`odd`: robust z ≥ 3 against the others' median and MAD with
-/// three or more nodes, non-overlapping intervals with two) with the time it started
-/// (`oddSince`), and `note`s a node that only looks worse because it has the same bad count on a
-/// much smaller base. Use it to answer "is something odd with that node?". Nodes that didn't
+/// that deviates from the others (`odd`: robust z ≥ 3 against the others' median and MAD, with
+/// three or more nodes) with the time it started (`oddSince`), and `note`s a node that only looks
+/// worse because it has the same bad count on a much smaller base. With exactly two nodes that
+/// have a base for a metric, a difference by more than chance (non-overlapping intervals and a
+/// floored gap) is `differs`, with the same evidence and `oddSince`: clients pick their resolver,
+/// so two nodes see different clients, and `differs` is not a fault. `slowMs` is the latency
+/// objective's threshold. Use it to answer "is something odd with that node?". Nodes that didn't
 /// answer are in `missingNodes`. Example: `GET /api/v1/cluster/compare?from=-24h`.
 #[utoipa::path(get, path = "/api/v1/cluster/compare", tag = "system", params(CompareParams),
     responses(
@@ -817,6 +849,7 @@ pub(crate) async fn cluster_compare(
         from: crate::time::format_us(from.saturating_mul(1_000_000)),
         to: crate::time::format_us(to.saturating_mul(1_000_000)),
         step: if step == Step::Hour { "hour" } else { "minute" }.into(),
+        slow_ms: b.slo_settings().latency_ms,
         nodes,
         findings,
         partial,
@@ -912,12 +945,12 @@ mod tests {
         ]
     }
 
-    // REQ: OBS-028 — two nodes: the same bad count on a tenth of the traffic is a note, not odd;
-    // ten times the bad count is odd.
+    // REQ: OBS-028 — two nodes: the same bad count on a tenth of the traffic is a note, not odd
+    // (ADR-128), and nothing else (ADR-219 leaves the note as it was).
     #[test]
-    fn obs_028_two_nodes_small_base_note_and_odd() {
+    fn obs_028_small_base_note_unchanged() {
         let (_, findings, _) = compare(two(15), 3600, 86_400);
-        assert!(findings.iter().all(|f| f.level != "odd"), "{findings:#?}");
+        assert!(findings.iter().all(|f| f.level == "note"), "{findings:#?}");
         let notes: Vec<_> = findings.iter().filter(|f| f.level == "note").collect();
         assert_eq!(notes.len(), 1, "{findings:#?}");
         assert_eq!(notes[0].node_id, "pi");
@@ -926,13 +959,211 @@ mod tests {
                 .detail
                 .starts_with("same bad count as pods (15 vs 14)")
         );
+    }
+
+    /// The level of each finding, by node and metric.
+    fn levels(findings: &[NodeFinding]) -> Vec<(&str, &str, &str)> {
+        findings
+            .iter()
+            .map(|f| (f.node_id.as_str(), f.metric.as_str(), f.level.as_str()))
+            .collect()
+    }
+
+    // REQ: OBS-028 (ADR-219, GitHub issue #131) — with two nodes, a SERVFAIL share that differs by
+    // more than chance follows which clients each node serves: `differs`, never `odd`. Ten times
+    // the bad count on the Pi (the design's AC 2), and the reporter's shape: many answers each, a
+    // steady gap a little over the floor.
+    #[test]
+    fn obs_028_two_nodes_with_a_different_client_mix_differ_not_odd() {
         let (_, findings, _) = compare(two(150), 3600, 86_400);
-        let odd: Vec<_> = findings.iter().filter(|f| f.level == "odd").collect();
-        assert_eq!(odd.len(), 1, "{findings:#?}");
         assert_eq!(
-            (odd[0].node_id.as_str(), odd[0].metric.as_str()),
-            ("pi", "servfailPct")
+            levels(&findings),
+            [("pi", "servfailPct", "differs")],
+            "{findings:#?}"
         );
+        assert!(
+            findings[0].detail.contains("two nodes"),
+            "{}",
+            findings[0].detail
+        );
+        // pve: 416 SERVFAIL of 122,475 answers (0.34 %); pi: 40 of 40,000 (0.10 %).
+        let day = |total: u32, bad: u32| {
+            (0..24u32)
+                .map(|h| {
+                    let n = total / 24 + u32::from(h < total % 24);
+                    let f = bad / 24 + u32::from(h < bad % 24);
+                    minute(u64::from(h) * 3600, n, f)
+                })
+                .collect::<Vec<_>>()
+        };
+        let (_, findings, _) = compare(
+            vec![node("pve", day(122_475, 416)), node("pi", day(40_000, 40))],
+            3600,
+            86_400,
+        );
+        assert_eq!(
+            levels(&findings),
+            [("pve", "servfailPct", "differs")],
+            "{findings:#?}"
+        );
+    }
+
+    /// A minute bucket with `answered` answers, `cached` of them from the cache, and `slow_tail` of
+    /// them in the 250–500 ms latency bucket (the rest in 1–2.5 ms).
+    fn shaped(start: u64, answered: u32, cached: u32, slow_tail: u32) -> TimeBucket {
+        let mut b = TimeBucket {
+            start_unix_seconds: start,
+            total: answered,
+            ..TimeBucket::default()
+        };
+        b.by_status.insert("cached".into(), cached);
+        b.by_status.insert("forwarded".into(), answered - cached);
+        b.by_rcode.insert("NOERROR".into(), answered);
+        b.upstream_queries = answered - cached;
+        let mut row = vec![0; BOUNDS_US.len() + 1];
+        row[5] = answered - slow_tail;
+        row[12] = slow_tail;
+        b.latency_hist.insert("upstream".into(), row);
+        b
+    }
+
+    // REQ: OBS-028 (ADR-219) — with two nodes, a lower from-cache share and a higher p99 are what
+    // the clients ask (names nobody else asks, a slow name), not the node: `differs`, never `odd`.
+    #[test]
+    fn obs_028_two_nodes_p99_and_cache_share_differ_not_odd() {
+        let hours = |cached: u32, slow_tail: u32| {
+            (0..24u64)
+                .map(|h| shaped(h * 3600, 2_000, cached, slow_tail))
+                .collect::<Vec<_>>()
+        };
+        let (_, findings, _) = compare(
+            vec![node("a", hours(1_200, 0)), node("b", hours(800, 60))],
+            3600,
+            86_400,
+        );
+        let mut got = levels(&findings);
+        got.sort_unstable();
+        assert_eq!(
+            got,
+            [("b", "fromCachePct", "differs"), ("b", "p99Us", "differs")],
+            "{findings:#?}"
+        );
+    }
+
+    /// Two nodes over `hours` of minutes from 00:00, 2,000 answers a minute and 1 SERVFAIL; node `b`
+    /// has 40 from 15:00.
+    fn pair(hours: u64) -> Vec<NodeInput> {
+        let series = |late: bool| {
+            (0..hours * 60)
+                .map(|m| minute(m * 60, 2000, if late && m >= 15 * 60 { 40 } else { 1 }))
+                .collect::<Vec<_>>()
+        };
+        vec![node("a", series(false)), node("b", series(true))]
+    }
+
+    // REQ: OBS-028 (ADR-219) — `differs` is the same test as `odd` and says the same: the node's
+    // value, the other's, the spread, and since when.
+    #[test]
+    fn obs_028_differs_keeps_odd_since_and_evidence() {
+        let (nodes, findings, _) = compare(pair(24), 60, 86_400);
+        assert_eq!(findings.len(), 1, "{findings:#?}");
+        let f = &findings[0];
+        assert_eq!(
+            (f.node_id.as_str(), f.metric.as_str(), f.level.as_str()),
+            ("b", "servfailPct", "differs")
+        );
+        assert_eq!(f.odd_since.as_deref(), Some("1970-01-01T15:00:00.000Z"));
+        assert_eq!(f.observed, nodes[1].servfail_pct);
+        assert_eq!(f.others, nodes[0].servfail_pct);
+        assert_eq!(f.spread, round(MAD_SCALE * RATIO_FLOOR * 100.0, 5));
+        assert!(
+            f.detail.starts_with("b SERVFAIL share is ") && f.detail.contains("higher than a's"),
+            "{}",
+            f.detail
+        );
+        assert!(f.detail.ends_with(", since 1970-01-01T15:00:00.000Z"));
+    }
+
+    /// The three nodes in every order.
+    const ORDERS: [[usize; 3]; 6] = [
+        [0, 1, 2],
+        [0, 2, 1],
+        [1, 0, 2],
+        [1, 2, 0],
+        [2, 0, 1],
+        [2, 1, 0],
+    ];
+
+    /// The findings for `nodes` (three) taken in `order`.
+    fn in_order(nodes: &[NodeInput], order: [usize; 3]) -> Vec<NodeFinding> {
+        let ordered = order.iter().map(|&i| nodes[i].clone()).collect();
+        compare(ordered, 3600, 86_400).1
+    }
+
+    // REQ: OBS-028 (ADR-219) — "two nodes" counts the nodes with a base for the metric: a third that
+    // has none (it answered nothing in the window, or asked no upstream) leaves the pair at
+    // `differs`, whatever the order of the nodes. A third with a base brings the comparison of
+    // three, which is unchanged.
+    #[test]
+    fn obs_028_a_third_node_without_a_base_does_not_bring_odd_back() {
+        // SERVFAIL share: pi and pods, and w, every query of which was dropped.
+        let mut dropped = TimeBucket {
+            start_unix_seconds: 0,
+            total: 10,
+            ..TimeBucket::default()
+        };
+        dropped.by_status.insert("dropped".into(), 10);
+        let mut nodes = two(150);
+        nodes.push(node("w", vec![dropped]));
+        for order in ORDERS {
+            let findings = in_order(&nodes, order);
+            assert_eq!(
+                levels(&findings),
+                [("pi", "servfailPct", "differs")],
+                "order {order:?}: {findings:#?}"
+            );
+        }
+        // Upstream-failure share: a (2 %) and b (0.05 %), and c, which answered everything itself
+        // and asked no upstream.
+        let hours = |fail: u32, upstream: bool| {
+            (0..24u64)
+                .map(|h| {
+                    let mut b = minute(h * 3600, 2000, 0);
+                    if upstream {
+                        b.upstream_failures = fail;
+                    } else {
+                        b.by_status.clear();
+                        b.by_status.insert("local".into(), 2000);
+                        b.upstream_queries = 0;
+                    }
+                    b
+                })
+                .collect::<Vec<_>>()
+        };
+        let nodes = vec![
+            node("a", hours(40, true)),
+            node("b", hours(1, true)),
+            node("c", hours(0, false)),
+        ];
+        for order in ORDERS {
+            let findings = in_order(&nodes, order);
+            assert_eq!(
+                levels(&findings),
+                [("a", "upstreamFailPct", "differs")],
+                "order {order:?}: {findings:#?}"
+            );
+        }
+        // A third with a base: the comparison of three, `odd` as before, in every order.
+        let mut nodes = two(150);
+        nodes.push(node("pods2", two(150).remove(1).buckets));
+        for order in ORDERS {
+            let findings = in_order(&nodes, order);
+            assert_eq!(
+                levels(&findings),
+                [("pi", "servfailPct", "odd")],
+                "order {order:?}: {findings:#?}"
+            );
+        }
     }
 
     // REQ: OBS-028 — the same input prints the same JSON; one node has nothing to compare.

@@ -283,6 +283,25 @@ panels.append({
         "thresholds": {"mode": "absolute", "steps": [{"color": "green", "value": None}]}}, "overrides": []},
 })
 advance(5)
+# REQ: OBS-001, DNS-011 (ADR-216) — the DNSSEC validator's own questions by type, and how long each
+# type waits on its upstream group.
+ts("DNSSEC validator questions by type", 0, 8, 7,
+   [(f'sum by (type) (rate(wayline_dnssec_questions_total{{{SEL}}}[$__rate_interval])) > 0', "{{type}}")],
+   "reqps", "Questions the DNSSEC validator sent to its upstream groups per second, by type: question (the "
+   "query's own), ns, ds, dnskey and soa (lookups the proof of an answer needs, and link-by-link "
+   "questions of those types), other (any other type: link-by-link validation's CNAME and end "
+   "questions). Empty while [dnssec] mode = off.", stack=True, fill=40)
+ts("DNSSEC validator question wait by type", 8, 8, 7,
+   [(f'sum by (type) (rate(wayline_dnssec_question_seconds_total{{{SEL}}}[$__rate_interval])) / '
+     f'sum by (type) (rate(wayline_dnssec_questions_total{{{SEL}}}[$__rate_interval]))', "{{type}}")],
+   "s", "The average time a DNSSEC validator question of each type waited on its upstream group.", fill=0)
+# REQ: DNS-011, NFR-001 (ADR-217) — the validator's question cache.
+ts("DNSSEC validator question cache", 16, 8, 7,
+   [(f'sum(rate(wayline_dnssec_question_cache_total{{{SEL}, result="hit"}}[$__rate_interval]))', "answered from the cache"),
+    (f'sum(rate(wayline_dnssec_question_cache_total{{{SEL}, result="miss"}}[$__rate_interval]))', "asked upstream")],
+   "reqps", "The validator's own NS, DS, DNSKEY and SOA questions per second: answered from its question "
+   "cache (a kept answer, or the same question in flight) or asked of the upstream group.", fill=10)
+advance(7)
 
 # ---- Filtering
 row("Filtering")

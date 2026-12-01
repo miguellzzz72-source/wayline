@@ -203,8 +203,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with: { fetch-depth: 0 }
-      - uses: azure/setup-helm@v4
-      - uses: actions/setup-python@v5
+      - uses: azure/setup-helm@v5
+      - uses: actions/setup-python@v7
         with: { python-version: "3.12" }
       - uses: helm/chart-testing-action@v2.9.0
       - run: ct lint --config ct.yaml --all
@@ -376,7 +376,7 @@ jobs:
       # REQ: OBS-010 (T9.4) — alert email against a scripted SMTP server (STARTTLS, TLS, AUTH).
       - name: Alert email
         run: bash deploy/email-e2e.sh target/bench-fast/wayline
-      # REQ: T8.2 — router integrations against fake UniFi and OPNsense APIs.
+      # REQ: T8.2 — router integrations against fake UniFi, OPNsense, and MikroTik APIs.
       - name: Router integrations
         run: bash deploy/routers-e2e.sh target/bench-fast/wayline
       # REQ: T8.2, API-002 (ADR-181) — a router added through the API, its key saved as a file.

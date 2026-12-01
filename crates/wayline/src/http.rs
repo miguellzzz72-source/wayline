@@ -529,6 +529,53 @@ fn peer_maintenance_metrics(
     }
 }
 
+/// REQ: CLU-004 (ADR-174), CLU-009, CLU-001, OBS-005 — what this node refused, by reason: the
+/// federated reads (`wayline_federated_refused_total`) and the joins
+/// (`wayline_cluster_join_refused_total`); and the cluster port's connections, open and ended.
+fn refusal_metrics(c: &wayline_cluster::net::Cluster, w: &mut PromWriter) {
+    crate::federated::render_metrics(w);
+    join_refusal_metrics(&c.join_refusals(), w);
+    port_metrics(c, w);
+}
+
+/// REQ: CLU-001, OBS-005 — `wayline_cluster_port_connections{kind}` (open now) and
+/// `wayline_cluster_port_ended_total{reason}` (ended by the port since this node started), every
+/// kind and reason (zeros included).
+fn port_metrics(c: &wayline_cluster::net::Cluster, w: &mut PromWriter) {
+    let name = "wayline_cluster_port_connections";
+    w.family(
+        name,
+        "gauge",
+        "Connections open on the cluster port, by kind: handshake (its TLS handshake isn't done), unauthenticated (without a member certificate: a node joining or asking for the CA, a removed node, anything else), member (a cluster member's).",
+    );
+    for (kind, n) in c.port_connections() {
+        w.sample(name, &[("kind", kind)], n);
+    }
+    let name = "wayline_cluster_port_ended_total";
+    w.family(
+        name,
+        "counter",
+        "Connections the cluster port ended since this node started, by reason: handshake (its TLS handshake didn't finish in time), unauthenticated_lifetime (a connection without a member certificate reached its time limit: no request within 5 s of its TLS handshake, or 10 s since it), request_budget (such a connection made its 2 requests), unauthenticated_limit (a connection without a member certificate, or one whose TLS handshake isn't done, was closed for lack of room: to make room for a newer one, or a new one when no room could be made).",
+    );
+    for (reason, n) in c.port_ended() {
+        w.sample(name, &[("reason", reason)], n);
+    }
+}
+
+/// REQ: CLU-009, OBS-005 — `wayline_cluster_join_refused_total{reason}`: the joins this node
+/// refused since it started, every reason (zeros included).
+fn join_refusal_metrics(counts: &[(&str, u64)], w: &mut PromWriter) {
+    let name = "wayline_cluster_join_refused_total";
+    w.family(
+        name,
+        "counter",
+        "Joins this node refused since it started, by reason: secret (the secret is no join token still valid and isn't the bootstrap secret; these don't count toward the joins accepted per minute), limit (the minute's accepted joins were all taken), request (too large, unreadable, asking for more than its join token allows, or a certificate request that can't be signed).",
+    );
+    for &(reason, n) in counts {
+        w.sample(name, &[("reason", reason)], n);
+    }
+}
+
 fn cluster_metrics(src: &Sources, w: &mut PromWriter) {
     if let Some(c) = &src.cluster {
         let now = std::time::SystemTime::now()
@@ -599,8 +646,8 @@ fn cluster_metrics(src: &Sources, w: &mut PromWriter) {
         election_metrics(c, w);
         rollout_metrics(src, w);
         git_metrics(src, w);
-        // REQ: CLU-004 (ADR-174) — the federated reads this node refused, by reason.
-        crate::federated::render_metrics(w);
+        // REQ: CLU-004 (ADR-174), CLU-009 — the federated reads and the joins this node refused.
+        refusal_metrics(c, w);
         w.family(
             "wayline_cluster_behind_seconds",
             "gauge",
@@ -1166,6 +1213,7 @@ fn render_mac_table(w: &mut PromWriter, neighbors: &wayline_policy::Neighbors) {
 /// REQ: DNS-011 — DNSSEC verdicts on forwarded answers (`spec/06` §5).
 fn render_dnssec(w: &mut PromWriter, s: &wayline_upstream::dnssec::Stats) {
     use std::sync::atomic::Ordering::Relaxed;
+    use wayline_upstream::dnssec::QuestionKind;
     let name = "wayline_dnssec_validation_total";
     let f = w.family(
         name,
@@ -1201,6 +1249,73 @@ fn render_dnssec(w: &mut PromWriter, s: &wayline_upstream::dnssec::Stats) {
     ] {
         f.sample(name, &[("result", result)], v.load(Relaxed));
     }
+    // REQ: OBS-001, DNS-011 (ADR-216) — the validator's own questions, by what they are for.
+    let name = "wayline_dnssec_questions_total";
+    let f = w.family(
+        name,
+        "counter",
+        "Questions the DNSSEC validator sent to the upstream group, by type: question (the query's own), ns, ds, dnskey and soa (lookups the proof of its answer needs, and link-by-link questions of those types), other (any other type: link-by-link validation's CNAME and end questions). Each counts once however many attempts the group makes, also when its validation ends after the client's wait.",
+    );
+    for k in QuestionKind::ALL {
+        f.sample(name, &[("type", k.label())], s.questions_of(k));
+    }
+    let name = "wayline_dnssec_question_seconds_total";
+    let f = w.family(
+        name,
+        "counter",
+        "Time the DNSSEC validator's questions waited on the upstream group, by type (as wayline_dnssec_questions_total). Rate over that family's rate: the average wait per question.",
+    );
+    for k in QuestionKind::ALL {
+        f.sample(name, &[("type", k.label())], s.question_seconds_of(k));
+    }
+    render_question_cache(w, s);
+}
+
+/// REQ: DNS-011, NFR-001 (ADR-217) — the DNSSEC validator's question cache: its answers and misses
+/// by type, and what it keeps.
+fn render_question_cache(w: &mut PromWriter, s: &wayline_upstream::dnssec::Stats) {
+    use std::sync::atomic::Ordering::Relaxed;
+    use wayline_upstream::dnssec::QuestionKind;
+    let name = "wayline_dnssec_question_cache_total";
+    let f = w.family(
+        name,
+        "counter",
+        "The DNSSEC validator's own NS, DS, DNSKEY and SOA questions, by type and by whether the validator's question cache answered them (hit: a kept answer, or the outcome of the same question another validation was asking) or they went to the upstream group (miss).",
+    );
+    for k in [
+        QuestionKind::Ns,
+        QuestionKind::Ds,
+        QuestionKind::Dnskey,
+        QuestionKind::Soa,
+    ] {
+        for (result, hit) in [("hit", true), ("miss", false)] {
+            f.sample(
+                name,
+                &[("type", k.label()), ("result", result)],
+                s.question_cache_of(k, hit),
+            );
+        }
+    }
+    w.family(
+        "wayline_dnssec_question_cache_entries",
+        "gauge",
+        "Answers kept in the DNSSEC validator's question caches (one per upstream group, and one per group and upstream a bogus answer's second validation leaves out).",
+    )
+    .sample(
+        "wayline_dnssec_question_cache_entries",
+        &[],
+        s.question_cache_entries.load(Relaxed),
+    );
+    w.family(
+        "wayline_dnssec_question_cache_bytes",
+        "gauge",
+        "Bytes of the answers kept in the DNSSEC validator's question caches.",
+    )
+    .sample(
+        "wayline_dnssec_question_cache_bytes",
+        &[],
+        s.question_cache_bytes.load(Relaxed),
+    );
 }
 
 /// REQ: CLU-007 — query-log ship mode, sending and receiving.
@@ -1861,18 +1976,25 @@ fn render_exported(w: &mut PromWriter, src: &Sources) {
         );
         let mut clients: Vec<_> = ex.clients.iter().collect();
         clients.sort();
+        // REQ: OBS-005, OBS-001 (ADR-218) — a client-ID device by its name, never its key; a key
+        // no device has now (renamed, removed) counts in `other`.
+        let ids = crate::client_ids::Names::of(&src.pipeline.current().policy.clients);
+        let mut other = ex.clients_other;
         for (ip, n) in clients {
-            let ip = wayline_telemetry::agg::client_text(*ip);
+            let Some((client, _)) = crate::api_backend::shown_client(&ids, *ip) else {
+                other = other.saturating_add(*n);
+                continue;
+            };
             w.sample(
                 "wayline_client_queries_total",
-                &[("client", ip.as_str())],
+                &[("client", client.as_str())],
                 *n,
             );
         }
         w.sample(
             "wayline_client_queries_total",
             &[("client", "other")],
-            ex.clients_other,
+            other,
         );
     }
 

@@ -26,7 +26,7 @@ proxy_protocol = false
 
 ## 3. Pipeline order (authoritative)
 1. **Parse** (§2).
-2. **Client identification** (FLT-006). The client's address is the listener's peer, or the whole address in the ECS option of a forwarder in `trust_edns_ecs_from` (ADR-216; access, rate limits, EDNS MAC trust and outgoing ECS stay on the peer). Precedence: client ID (DoH path / SNI) → EDNS MAC → MAC from the neighbor table (IP → MAC, cached and refreshed every 60 s from netlink, Linux only) → IP/CIDR match → default. Resolve to `ClientRef { id, group_ids: SmallVec<[u16; 4]> }`. Lookups use a prefix trie for CIDRs and hash maps for exact keys. They are precompiled in the snapshot.
+2. **Client identification** (FLT-006). The client's address is the listener's peer, or the whole address in the ECS option of a forwarder in `trust_edns_ecs_from` (ADR-225; access, rate limits, EDNS MAC trust and outgoing ECS stay on the peer). Precedence: client ID (DoH path / SNI) → EDNS MAC → MAC from the neighbor table (IP → MAC, cached and refreshed every 60 s from netlink, Linux only) → IP/CIDR match → default. Resolve to `ClientRef { id, group_ids: SmallVec<[u16; 4]> }`. Lookups use a prefix trie for CIDRs and hash maps for exact keys. They are precompiled in the snapshot.
 3. **Rate limit** (DNS-014). A sharded token bucket per client IP (/24 for v4 and /56 for v6 aggregation is optional).
 4. **Special names:** `use-application-dns.net` → NXDOMAIN (disables Firefox canary DoH, configurable); `*.resolver.arpa` DDR (RFC 9462) answers advertising our DoH/DoT/DoQ when configured (P1); `localhost`, RFC 6761 names; `version.bind`/`id.server` → REFUSED by default.
 5. **Local data:** local records → local zones (DNS-010/018) → per-group rewrites (FLT-014) → safe search (FLT-011). Local data is answered authoritatively (AA=1) and never filtered unless `filter_local=true`.
@@ -55,6 +55,7 @@ Each shard follows a 1-in-16 sample of keys (fingerprint bits 32–35 clear) aft
 - Modes: `off`, `validate` (default once stable), `validate_permissive` (log bogus, don't fail).
 - Set DO=1 upstream when validating. Validate the chain of trust from the configured trust anchor (root KSK; RFC 5011 auto-update P1). Cache DNSKEY/DS through the same cache.
 - Client CD=1 → return unvalidated data. Set AD=1 only when validated and the client set DO or AD.
+- Every forwarded query sets AD=1 (RFC 6840 §5.7), whatever the mode. With `off`, the upstream's AD is kept and reaches only clients that set DO or AD (§5.8); with validation on, a secure answer is cached with AD whichever client missed first, and each client's copy keeps it only if that client set DO or AD (ADR-222).
 - Bogus → SERVFAIL + EDE (6 DNSSEC Bogus, 7 Signature Expired, 9 DNSKEY Missing, …). Negative trust anchors per domain (e.g., for local AD domains forwarded conditionally).
 - Implementation: use `hickory-proto` DNSSEC verification primitives. Wrap them behind a `Validator` trait so they can be replaced.
 

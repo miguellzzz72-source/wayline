@@ -506,6 +506,7 @@ mod tests {
             error_bound: error,
             groups: Vec::new(),
             by_status: None,
+            by_client_id: false,
         }
     }
 

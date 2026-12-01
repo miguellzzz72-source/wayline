@@ -1578,6 +1578,14 @@ pub(crate) async fn serve(files: Vec<PathBuf>, cfg: Config) -> io::Result<()> {
     let _aggregator = pipeline
         .telemetry
         .spawn_aggregator(Duration::from_millis(25), sink)?;
+    // REQ: OBS-004 (ADR-218) — this process's device list joins the node's client-ID history
+    // before the replay reads it (a small file; nothing is written while no device has an ID).
+    crate::client_ids::record_change(
+        Path::new(cfg.node.data_dir.as_str()),
+        crate::client_ids::now_us(),
+        crate::client_ids::refs(&pipeline.current().policy.clients),
+        cfg.telemetry.qlog.retention_days,
+    );
     // REQ: OBS-004 (T6.16) — the current and previous hour's top lists come back after a
     // restart, from the query log (in the background; DNS doesn't wait).
     crate::replay::spawn(&cfg, &pipeline);
@@ -1939,6 +1947,12 @@ pub(crate) async fn serve(files: Vec<PathBuf>, cfg: Config) -> io::Result<()> {
     for (_, l) in listeners.udp.drain(..) {
         l.shutdown();
     }
+    // REQ: OBS-004 (ADR-218) — no query is answered after this: the client-ID history's span in
+    // force ends here, so a row logged later is never read through it.
+    crate::client_ids::record_stop(
+        Path::new(current.node.data_dir.as_str()),
+        crate::client_ids::now_us(),
+    );
     health.abort();
     mac_table.abort();
     if let Some(l) = lists {
@@ -2049,7 +2063,7 @@ fn save_cache(cfg: &Config, cache: &Cache) {
 /// REQ: OPS-009 — validate the whole new config, then swap; on any error keep serving the
 /// running configuration.
 // Everything a reload swaps; grouping it would only rename the parameters.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)] // a reload's steps, one after another
 async fn reload(
     files: &[PathBuf],
     current: &mut Config,
@@ -2112,6 +2126,14 @@ async fn reload(
         *health = spawn_health_checks(&router);
     }
     pipeline.reload(router, policy);
+    // REQ: OBS-004 (ADR-218) — the device list in force from now on, in the client-ID history (a
+    // span is added only when the list of devices with an ID changed).
+    crate::client_ids::record_change(
+        Path::new(new.node.data_dir.as_str()),
+        crate::client_ids::now_us(),
+        crate::client_ids::refs(&pipeline.current().policy.clients),
+        new.telemetry.qlog.retention_days,
+    );
     pipeline.set_dnssec(&new);
     pipeline.set_upstream_check(&new);
     let stats = listeners.stats();
@@ -3712,3 +3734,7 @@ mod tests {
 #[cfg(test)]
 #[path = "server_doh_tests.rs"]
 mod doh_tests;
+
+#[cfg(test)]
+#[path = "server_cluster_port_tests.rs"]
+mod cluster_port_tests;

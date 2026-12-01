@@ -202,7 +202,9 @@ pub fn finish(mut rows: Vec<RhythmDomain>, bins: bool) -> Vec<RhythmDomain> {
 /// `regularHours` how long the beacon detector has found it regular (4 reports a new beacon).
 /// Every node's, summed by domain. `id` is an address, or a named device's name: its first address
 /// key, or, for a device named only by its MAC, an address where that MAC is recognized as the
-/// device now (REQ: FLT-006, ADR-211; `client` says which; 404 when there is none). Needs the
+/// device now (REQ: FLT-006, ADR-211; `client` says which; 404 when there is none). A device
+/// recognized by client ID is given by its name and read under its own key, whatever addresses its
+/// queries came from (REQ: API-010, ADR-218; `client` is its name). Needs the
 /// anomaly engine (`available: false`, `reason: disabled` without it), which runs only at
 /// query-log privacy level 0. `bins=false` leaves the bins out. Example:
 /// `GET /api/v1/clients/192.168.2.14/rhythm`.
@@ -211,7 +213,7 @@ pub fn finish(mut rows: Vec<RhythmDomain>, bins: bool) -> Vec<RhythmDomain> {
     responses(
         (status = 200, body = ClientRhythm, description = "The device's rhythm per domain."),
         (status = 404, body = Problem, description = "No named device by that name and not an address, or a named device at no address now."),
-        (status = 422, body = Problem, description = "`privacy_level`: the query log's privacy level hides devices and names.")))]
+        (status = 422, body = Problem, description = "`privacy_level`: the query log's privacy level hides devices and names; `client_id_given`: a client ID was given (a device is given by its name).")))]
 pub(crate) async fn client_rhythm(
     State(b): State<Shared>,
     Path(id): Path<String>,

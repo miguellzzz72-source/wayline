@@ -136,6 +136,7 @@ impl Backend for Fake {
             name: None,
             count: 7,
             error_bound: 0,
+            by_client_id: false,
         }]
     }
     fn top_clients_rolling(
@@ -154,6 +155,7 @@ impl Backend for Fake {
             count: 3,
             error_bound: 0,
             by_status: None,
+            by_client_id: false,
         }])
     }
     fn top_range(&self, kind: TopKind, from_s: u64, to_s: u64, limit: usize) -> Vec<TopItem> {
@@ -168,6 +170,7 @@ impl Backend for Fake {
             count: 9,
             error_bound: 0,
             by_status: None,
+            by_client_id: false,
         }]
     }
     fn latency(&self, by: LatencyBy, _: Hour) -> Vec<LatencyRow> {

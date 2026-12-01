@@ -161,7 +161,7 @@
       "reqs": [
         "DNS-011"
       ],
-      "summary": "DO and CD toward upstreams, AD only for answers proven here and clients that asked, CD from the client returns unvalidated data, and NXDOMAIN or NODATA answers are checked against their NSEC/NSEC3 proofs.",
+      "summary": "DO and CD toward upstreams (and AD on every query, as RFC 6840 allows), AD only for answers proven here (with validation on; with it off, the upstream's AD) and only for clients that asked, CD from the client returns unvalidated data, and NXDOMAIN or NODATA answers are checked against their NSEC/NSEC3 proofs.",
       "diagram": "rfc4033"
     },
     {

@@ -147,7 +147,7 @@
         <div class="line">
           <span class="who">
             {#if kind === 'clients'}
-              <span class="dev"><ClientChip ip={it.key} name={it.name} display={it.name ? workloadName(it.name) : undefined} {onchanged} /></span>
+              <span class="dev"><ClientChip ip={it.key} name={it.name} display={it.name && !it.byClientId ? workloadName(it.name) : undefined} byClientId={!!it.byClientId} {onchanged} /></span>
               {#each it.groups ?? [] as g, i (i)}<i class="gdot" style:--gc={groupColor(g)} title={g} translate="no"></i>{/each}
             {:else}
               <!-- REQ: OBS-039 (ADR-167) — the name's mark; nothing when icons are off. -->
@@ -194,7 +194,10 @@
               </ul>
             {/if}
             <p class="small muted">
-              {#if kind === 'clients'}
+              {#if kind === 'clients' && it.byClientId}
+                <!-- REQ: OBS-001 (ADR-218) — the query log keeps the addresses its queries came from. -->
+                {t("{n} queries · {share} of this list · recognized by its client ID, so the query log, which keeps the addresses its queries came from, can't be searched by its name yet", { n: num(r.count), share: pctOf(r.count, total) })}
+              {:else if kind === 'clients'}
                 <T ctx="topList" msg={'{n} queries · {share} of this list · <a>Show its queries</a>'} params={{ n: num(r.count), share: pctOf(r.count, total) }}
                   >{#snippet a(text: string)}<a href={link(target, merged)}>{text}</a>{/snippet}</T
                 >

@@ -45,12 +45,14 @@ pub(crate) async fn identities(State(b): State<Shared>) -> Json<Items<DeviceIden
 /// name when there is none). The answer carries the evidence: the signature's domains the device talked to and their weights, the
 /// MAC prefix and vendor, the announced name that matched, every name and domain seen, and a
 /// runner-up within 0.1 ("could also be …"). `available: false` with `reason`: `disabled`,
-/// `privacy_level`, or `not_seen` (no queries from it in the last day).
+/// `privacy_level`, `not_seen` (no queries from it in the last day), or `client_id` (a device
+/// recognized by client ID, given by its name: it isn't classified; REQ: API-010, ADR-218).
 #[utoipa::path(get, path = "/api/v1/clients/{id}/identity", tag = "config",
     params(("id" = String, Path, description = "An address, or a named device's name (its first address, or where its MAC is recognized now).")),
     responses(
         (status = 200, body = DeviceIdentity, description = "The identity and its evidence."),
         (status = 404, body = Problem, description = "No named device by that name, and not an address."),
+        (status = 422, body = Problem, description = "`client_id_given`: a client ID was given (a device is given by its name)."),
     ))]
 pub(crate) async fn identity(
     State(b): State<Shared>,

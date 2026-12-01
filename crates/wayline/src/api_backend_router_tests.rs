@@ -367,6 +367,72 @@ async fn api_002_the_api_takes_a_fritzbox_only_signed_in() {
     assert_eq!(n.secret_files().len(), 1, "{:?}", n.secret_files());
 }
 
+/// REQ: API-002, T8.2 (ADR-181, ADR-224) — the API takes a MikroTik router with a RouterOS user
+/// and its pasted password: without the password it is refused by the name to paste; over plain
+/// `http://` (not loopback) the password isn't taken; over `https://` it is saved as
+/// `secrets/router-<name>.password.<16 hex digits>` and never returned (a caller below admin sees
+/// neither the file nor the username, as for every router).
+#[tokio::test]
+async fn api_002_the_api_takes_a_mikrotik_router_signed_in() {
+    let n = Node::new(Reload::Applies);
+    let password = marker("routeros-pass");
+    let user = marker("routeros-user");
+    let mut body = serde_json::json!({
+        "type": "mikrotik",
+        "url": "https://192.0.2.1",
+        "username": user,
+    });
+    let (s, v) = n.put("mt", &n.admin, false, body.clone()).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
+    assert!(
+        v.to_string()
+            .contains("MikroTik needs a RouterOS user: a username and its password (`password`)"),
+        "{v}"
+    );
+    assert!(n.stored("mt").is_none(), "nothing was stored");
+    body["password"] = password.clone().into();
+    body["url"] = "http://192.0.2.1".into();
+    let (s, v) = n.put("mt", &n.admin, false, body.clone()).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
+    assert!(v.to_string().contains("https://"), "{v}");
+    assert!(n.stored("mt").is_none(), "nothing was stored");
+    assert!(n.secret_files().is_empty(), "{:?}", n.secret_files());
+    body["url"] = "https://192.0.2.1".into();
+    let (s, v) = n.put("mt", &n.admin, false, body).await;
+    assert!(s.is_success(), "{v}");
+    assert!(!v.to_string().contains(&password), "{v}");
+    let files = n.secret_files();
+    assert_eq!(files.len(), 1, "{files:?}");
+    let tag = files[0]
+        .strip_prefix("router-mt.password.")
+        .unwrap_or_default();
+    assert!(
+        tag.len() == 16
+            && tag
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+        "{files:?}"
+    );
+    let stored = n.stored("mt").unwrap();
+    assert_eq!(stored.username.as_deref(), Some(user.as_str()));
+    let file = stored.password_file.unwrap();
+    assert!(file.as_str().ends_with(&files[0]), "{file:?}");
+    assert_eq!(
+        std::fs::read_to_string(file.as_str()).unwrap().trim(),
+        password
+    );
+    let admin = serde_json::to_string(&n.routers(&n.admin).await).unwrap();
+    assert!(
+        admin.contains("\"mt\"") && !admin.contains(&password),
+        "{admin}"
+    );
+    let viewer = serde_json::to_string(&n.routers(&n.viewer).await).unwrap();
+    assert!(viewer.contains("\"mt\""), "{viewer}");
+    for hidden in [password.as_str(), files[0].as_str(), user.as_str()] {
+        assert!(!viewer.contains(hidden), "{hidden}: {viewer}");
+    }
+}
+
 /// REQ: API-002, T8.2 (ADR-181, as ADR-179) — a router is added, changed or removed only by an
 /// administrator's own sign-in or an admin API token: an operator, a viewer, an operator's agent
 /// token with every write area, and an admin's agent token holding the scope an earlier build

@@ -267,6 +267,15 @@ fn routers(cfg: &Config, r: &mut Report<'_>) {
                     r.err(p.clone(), "OPNsense needs api_key_file and api_secret_file");
                 }
             }
+            crate::RouterKind::Mikrotik => {
+                if x.username.is_none() || x.password_file.is_none() {
+                    r.err(
+                        p.clone(),
+                        "MikroTik needs username and password_file (a read-only RouterOS user)",
+                    );
+                }
+                mikrotik(x, &p, r);
+            }
             crate::RouterKind::Fritzbox => {
                 fritzbox(x, i, &p, &mut fritz_networks, r);
             }
@@ -333,6 +342,39 @@ fn wide_or_public(net: &crate::Cidr) -> Option<&'static str> {
     }
 }
 
+/// Whether `url` is an origin: a scheme, a host and a port (a trailing `/` allowed), with no path,
+/// query, fragment or user. A URL without `://` is the generic check's (`routers`).
+fn origin_only(url: &str) -> bool {
+    url.split_once("://").is_none_or(|(_, rest)| {
+        let authority = rest.strip_suffix('/').unwrap_or(rest);
+        !authority.is_empty() && !authority.contains(['/', '?', '#', '@'])
+    })
+}
+
+/// REQ: T8.2 (ADR-224) — a MikroTik router: the REST path is appended to its URL, so the URL is an
+/// origin (a user in it would also be sent and shown in its errors); it signs in with a RouterOS
+/// user and its password, never an API key; HTTP Basic ends a username at its first `:`.
+fn mikrotik(router: &crate::RouterConfig, path: &str, report: &mut Report<'_>) {
+    if !origin_only(router.url.as_str()) {
+        report.err(
+            format!("{path}.url"),
+            "scheme, host and port only, e.g. https://192.168.88.1 (no path, query or user)",
+        );
+    }
+    if router.api_key_file.is_some() || router.api_secret_file.is_some() {
+        report.err(
+            path.to_owned(),
+            "MikroTik signs in with username and password_file, not an API key",
+        );
+    }
+    if router.username.as_deref().is_some_and(|u| u.contains(':')) {
+        report.err(
+            format!("{path}.username"),
+            "no `:` (HTTP Basic ends the username at the first `:`)",
+        );
+    }
+}
+
 // REQ: FLT-006 — match a routed query only against its configured FRITZ!Box network.
 fn fritzbox(
     router: &crate::RouterConfig,
@@ -342,14 +384,11 @@ fn fritzbox(
     report: &mut Report<'_>,
 ) {
     // The TR-064 paths are appended to the URL, so it is an origin and nothing else.
-    if let Some((_, rest)) = router.url.split_once("://") {
-        let authority = rest.strip_suffix('/').unwrap_or(rest);
-        if authority.is_empty() || authority.contains(['/', '?', '#', '@']) {
-            report.err(
-                format!("{path}.url"),
-                "scheme, host and port only, e.g. https://192.168.178.1:49443 (no path, query or user)",
-            );
-        }
+    if !origin_only(router.url.as_str()) {
+        report.err(
+            format!("{path}.url"),
+            "scheme, host and port only, e.g. https://192.168.178.1:49443 (no path, query or user)",
+        );
     }
     let subnets = format!("{path}.client_subnets");
     if router.client_subnets.is_empty() {
@@ -2166,6 +2205,7 @@ impl MatchKey {
 }
 
 // REQ: FLT-005, FLT-006 — groups, clients, identification.
+#[allow(clippy::too_many_lines)] // one pass over the groups, then the devices, then the routes
 fn clients(cfg: &Config, r: &mut Report<'_>) {
     let lists: HashSet<&str> = cfg.list.iter().map(|l| l.name.as_str()).collect();
     let mut groups = HashSet::from(["default"]);
@@ -2222,6 +2262,16 @@ fn clients(cfg: &Config, r: &mut Report<'_>) {
     }
     let mut names = HashSet::new();
     let mut keys: std::collections::HashMap<MatchKey, usize> = std::collections::HashMap::new();
+    // REQ: OBS-001 (ADR-218) — every configured client ID, for the names that would show one.
+    let all_ids: Vec<String> = cfg
+        .client
+        .iter()
+        .flat_map(|c| c.match_keys.iter())
+        .filter_map(|k| match MatchKey::parse(k) {
+            Ok(MatchKey::ClientId(id)) => Some(id),
+            _ => None,
+        })
+        .collect();
     for (i, c) in cfg.client.iter().enumerate() {
         let p = format!("client[{i}]");
         if c.name.is_empty() {
@@ -2256,6 +2306,7 @@ fn clients(cfg: &Config, r: &mut Report<'_>) {
                 r.err(format!("{p}.groups[{j}]"), format!("unknown group `{g}`"));
             }
         }
+        client_id_name(&p, c, &all_ids, r);
     }
     for (i, route) in cfg.route.iter().enumerate() {
         for g in &route.match_group {
@@ -2271,17 +2322,110 @@ fn clients(cfg: &Config, r: &mut Report<'_>) {
     }
 }
 
-/// REQ: FLT-006 (ADR-216) — like a proxy's `trusted_proxies`: a listed address can name any
+/// REQ: OBS-001 (ADR-218) — whether a device of this name can be counted under a key of its own:
+/// a name that is an address, or starts with `id:`, couldn't be given back as a `client` (it would
+/// read as an address, or be refused as an ID). Spaces at its ends don't count.
+#[must_use]
+pub fn client_id_keyable_name(name: &str) -> bool {
+    let n = name.trim();
+    !n.is_empty()
+        && n.parse::<std::net::IpAddr>().is_err()
+        && !n.get(..3).is_some_and(|p| p.eq_ignore_ascii_case("id:"))
+}
+
+/// REQ: OBS-001 (ADR-218) — whether the analytics count the device `c` under a key of its own: it
+/// has an `id:` key, no network wider than one address in its `match` (a network's hosts stay
+/// rows of their own), and a name that can be keyed ([`client_id_keyable_name`]).
+#[must_use]
+pub fn client_id_keyed(c: &crate::ClientConfig) -> bool {
+    let mut has_id = false;
+    for k in &c.match_keys {
+        match MatchKey::parse(k) {
+            Ok(MatchKey::ClientId(_)) => has_id = true,
+            Ok(MatchKey::Cidr(n)) if wide(&n) => return false,
+            _ => {}
+        }
+    }
+    has_id && client_id_keyable_name(&c.name)
+}
+
+/// A network wider than one address.
+fn wide(n: &crate::Cidr) -> bool {
+    n.prefix < if n.addr.is_ipv4() { 32 } else { 128 }
+}
+
+/// Shortest client ID whose appearance inside a longer name is warned about: a shorter one (`tv`)
+/// says too little on its own, and would match many ordinary names.
+const ID_IN_NAME_MIN: usize = 4;
+
+/// A name as compared with the client IDs: without spaces at its ends, in lower case, and with
+/// the Unicode hyphens and dashes that look like `-` written as `-` (an ID is only `a-z0-9-`).
+fn id_folded(name: &str) -> String {
+    name.trim()
+        .chars()
+        .map(|ch| match ch {
+            '\u{2010}'..='\u{2015}' | '\u{2212}' | '\u{FE58}' | '\u{FE63}' | '\u{FF0D}' => '-',
+            ch => ch.to_ascii_lowercase(),
+        })
+        .collect()
+}
+
+/// REQ: FLT-006, OBS-001 (ADR-218) — the analytics (`analytics:read`) show devices by their names,
+/// while client IDs are shown only to who may read the configuration: a name that is a client ID
+/// (of this device or another, in any case, with or without `id:`, with spaces at its ends or a
+/// Unicode hyphen for `-`), or contains one of [`ID_IN_NAME_MIN`] characters or more, would show
+/// the ID there. A device with an ID whose name is an address, or starts with `id:`, can't be
+/// named in a `client` parameter, and one with a network wider than one address would make the
+/// network one row, so such devices keep their addresses in the analytics. Warnings only: the
+/// device still works. Each warning names the entry's place, never the ID.
+fn client_id_name(p: &str, c: &crate::ClientConfig, all_ids: &[String], r: &mut Report<'_>) {
+    let mut has_id = false;
+    let mut has_net = false;
+    for k in &c.match_keys {
+        match MatchKey::parse(k) {
+            Ok(MatchKey::ClientId(_)) => has_id = true,
+            Ok(MatchKey::Cidr(n)) if wide(&n) => has_net = true,
+            _ => {}
+        }
+    }
+    let folded = id_folded(&c.name);
+    let bare = folded.strip_prefix("id:").unwrap_or(&folded);
+    let shows_id = all_ids
+        .iter()
+        .any(|id| id == bare || (id.len() >= ID_IN_NAME_MIN && folded.contains(id.as_str())));
+    if shows_id {
+        r.warn(format!(
+            "{p}.name: the name shows a client ID (of this device or another), and the analytics \
+             show devices by their names to everyone who may read them (client IDs only to who may \
+             read the configuration): give it another name"
+        ));
+    } else if has_id && !client_id_keyable_name(&c.name) {
+        r.warn(format!(
+            "{p}.name: a name that is an address or starts with `id:` can't name a device \
+             recognized by client ID in the analytics, so its queries stay under the addresses \
+             they came from: give it another name"
+        ));
+    }
+    if has_id && has_net {
+        r.warn(format!(
+            "{p}.match: a device with both a client ID and a network wider than one address isn't \
+             counted as one device in the analytics: each address its queries come from stays a \
+             row of its own, as the network's hosts are; for a row of its own, give the client ID \
+             a device entry without the network"
+        ));
+    }
+}
+
+/// REQ: FLT-006 (ADR-225) — like a proxy's `trusted_proxies`: a listed address can name any
 /// client.
 fn ecs_forwarders(cfg: &Config, r: &mut Report<'_>) {
     for (i, n) in cfg.clients.trust_edns_ecs_from.iter().enumerate() {
-        let host = if n.addr.is_ipv4() { 32 } else { 128 };
         if n.prefix == 0 {
             r.err(
                 format!("clients.trust_edns_ecs_from[{i}]"),
                 format!("`{n}` trusts every address: list only your forwarders"),
             );
-        } else if n.prefix < host {
+        } else if wide(n) {
             r.warn(format!(
                 "clients.trust_edns_ecs_from[{i}]: `{n}` is a network, not one forwarder: every machine in it can name any client; list only your forwarders"
             ));

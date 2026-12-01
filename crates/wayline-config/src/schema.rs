@@ -1191,8 +1191,10 @@ pub struct AnomalyMuteConfig {
     /// Unique name; the key the API and the Anomalies page use.
     pub name: SafeString,
     /// Devices it applies to: device names (`[[client]] name`), IPs, or CIDRs. A name stands for
-    /// the IPs and networks its `match` lists (a MAC address or client ID can't be muted by:
-    /// the address changes with the lease, and the engine sees addresses).
+    /// the IPs and networks its `match` lists, and for a device recognized by client ID its own
+    /// row in the analytics (so such a device can be muted by name without an address). A MAC
+    /// address can't be muted by: the address changes with the lease, and the engine sees
+    /// addresses.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub devices: Vec<SafeString>,
     /// Groups it applies to: the networks of the group and the devices that name it.
@@ -1281,13 +1283,15 @@ const fn default_zone_negative_ttl() -> u32 {
 pub struct RouterConfig {
     /// Unique name (logs, the leases' source).
     pub name: SafeString,
-    /// `unifi` (UniFi OS consoles and the Network application), `opnsense`, or `fritzbox`
-    /// (TR-064; one read without a sign-in is in the configuration file only).
+    /// `unifi` (UniFi OS consoles and the Network application), `opnsense`, `mikrotik`
+    /// (RouterOS v7, through its REST API), or `fritzbox` (TR-064; one read without a sign-in is
+    /// in the configuration file only).
     #[serde(rename = "type")]
     pub kind: RouterKind,
     /// The console or controller: `https://192.168.1.1` (UniFi OS), `https://controller:8443`
-    /// (Network application), `https://opnsense.lan`, `https://192.168.178.1:49443` (a
-    /// FRITZ!Box signed in; `http://192.168.178.1:49000` without a sign-in).
+    /// (Network application), `https://opnsense.lan`, `https://192.168.88.1` (MikroTik, the
+    /// `www-ssl` service), `https://192.168.178.1:49443` (a FRITZ!Box signed in;
+    /// `http://192.168.178.1:49000` without a sign-in).
     pub url: SafeString,
     /// FRITZ!Box: IPv4 client networks whose Hosts entries this router may supply.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1301,9 +1305,9 @@ pub struct RouterConfig {
     /// OPNsense: the API secret (a file).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_secret_file: Option<SafeString>,
-    /// UniFi without an API key: a local (read-only is enough) user and a file holding its
-    /// password. FRITZ!Box: a FRITZ!Box user and its password, to read the whole host list
-    /// at once (HTTP Digest); without them, one request a host.
+    /// UniFi without an API key, or MikroTik: a local (read-only is enough) user and a file
+    /// holding its password. FRITZ!Box: a FRITZ!Box user and its password, to read the whole host
+    /// list at once (HTTP Digest); without them, one request a host.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub username: Option<SafeString>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1325,9 +1329,9 @@ pub struct RouterConfig {
     /// holds an address, and a read that fails is asked again within that time).
     #[serde(default = "default_router_interval")]
     pub interval_secs: u32,
-    /// UniFi: also name the clients that are offline now, if UniFi saw them within this many
-    /// days (their queries then show a name, not a bare address); at most 1,024 of them, most
-    /// recently seen first. 0: only the connected clients.
+    /// UniFi and MikroTik: also name the clients that are offline now, if the router saw them
+    /// within this many days (their queries then show a name, not a bare address); at most
+    /// 1,024 of them, most recently seen first. 0: only the connected clients.
     #[serde(
         default = "default_router_offline_days",
         skip_serializing_if = "is_default_offline_days"
@@ -1356,6 +1360,9 @@ const fn is_default_offline_days(d: &u32) -> bool {
 pub enum RouterKind {
     Unifi,
     Opnsense,
+    // REQ: T8.2 (ADR-224) — MikroTik RouterOS v7: the DHCP server's leases over the REST API. (A
+    // plain comment, not a doc comment, so the published schema keeps `RouterKind` one flat enum.)
+    Mikrotik,
     Fritzbox,
 }
 
@@ -1647,7 +1654,7 @@ pub struct ClientsConfig {
     /// Forwarders whose EDNS MAC option (dnsmasq `add-mac`) is trusted. Empty = ignore the
     /// option: any client could send it and claim another device's identity.
     pub trust_edns_mac_from: Vec<Cidr>,
-    /// REQ: FLT-006 (ADR-216) — forwarders (`CoreDNS`: `rewrite edns0 subnet set 32 128`) whose
+    /// REQ: FLT-006 (ADR-225) — forwarders (`CoreDNS`: `rewrite edns0 subnet set 32 128`) whose
     /// EDNS Client Subnet option names the client: one whole address (/32 or /128). Empty (the
     /// default) = ignore the option: any client could send it and claim another device's
     /// identity. List only forwarders that replace the option their own clients send. The
@@ -2207,8 +2214,10 @@ impl Default for CacheConfig {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum DnssecMode {
-    /// Answers pass through as the upstream sent them (its AD bit is kept for clients that
-    /// ask).
+    /// Answers pass through as the upstream sent them (every query asks the upstream for the
+    /// AD bit, which is kept for clients that set DO or AD). That AD bit is the upstream's own
+    /// claim, not checked here; an upstream or a device on the path that copies a query's header
+    /// bits into its answers makes every answer carry it. Use `validate` where this matters.
     #[default]
     Off,
     /// Validate every forwarded answer against the root trust anchor: bogus answers become

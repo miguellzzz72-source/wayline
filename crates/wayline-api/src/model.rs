@@ -375,7 +375,8 @@ pub struct TopParams {
     /// `current` (default), `previous`, or `rolling` (the last hour, 60–65 minutes;
     /// `kind=clients` only).
     pub hour: Option<TopHour>,
-    /// Only this client's domains (an IP address; `kind=domains` only).
+    /// Only this client's domains (an IP address, or the name of a device recognized by client
+    /// ID; `kind=domains` only). A client ID itself is refused (`client_id_given`).
     pub client: Option<String>,
     /// Only this group's queries (a group name; not with `client`, not for `nxdomain`).
     pub group: Option<String>,
@@ -411,6 +412,12 @@ pub struct TopItem {
     /// is other statuses (local, special, refused, …) and that error bound.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub by_status: Option<ClientStatusCounts>,
+    /// For clients (REQ: OBS-001, API-010; ADR-218): a device recognized by client ID, counted
+    /// under its name whatever address its queries came from. `key` is then the device's name
+    /// (give it as `client`); the query log, which keeps those addresses, can't be searched by it
+    /// yet.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub by_client_id: bool,
 }
 
 /// A top-list client's queries by how they were answered.
@@ -497,7 +504,9 @@ pub struct QueryParams {
     /// does not contain, is not, is not under, doesn't match the wildcard or the regex. Needs
     /// `name`. Default: false.
     pub name_not: Option<bool>,
-    /// Client IP address.
+    /// Client IP address. A device recognized by client ID, given by its name, is refused with
+    /// the reason (`client_id_device_unsupported`: the query log keeps the addresses its queries
+    /// came from); a client ID itself too (`client_id_given`).
     pub client: Option<String>,
     /// Keep the rows from every client except `client`. Needs `client`. Default: false.
     pub client_not: Option<bool>,
@@ -531,7 +540,9 @@ pub struct QueryParams {
     /// Continue after a previous page (`nextCursor` from it).
     pub cursor: Option<String>,
     /// `cluster` (default, every node), `site:<name>`, `node:<name or ID>`, or `node:local`
-    /// (this node). Federated reads list nodes that didn't answer in `missingNodes`.
+    /// (this node). Federated reads list nodes that didn't answer in `missingNodes`. A node's
+    /// scope is that node's rows wherever they are kept: what a node in ship mode delivered to
+    /// another node is included, and what other nodes delivered to it is not (ADR-219).
     pub scope: Option<String>,
     /// REQ: OBS-017 (ADR-110) — the query a trace ID names (32 hex digits, from an exemplar
     /// on `/metrics` or an exported trace). Replaces `from` and `to`.
@@ -593,7 +604,7 @@ pub struct QueryRow {
 }
 
 /// A page of query-log rows, newest first.
-#[derive(Debug, Clone, Serialize, ToSchema, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, ToSchema, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct QueryPage {
     pub items: Vec<QueryRow>,
@@ -955,7 +966,9 @@ pub struct DeviceIdentity {
     pub client: String,
     /// False when identification is off or not allowed (`reason`).
     pub available: bool,
-    /// `disabled`, `privacy_level`, or `not_seen` (no queries from it in the last day).
+    /// `disabled`, `privacy_level`, `not_seen` (no queries from it in the last day), or
+    /// `client_id` (a device recognized by client ID, given by its name: it isn't classified;
+    /// ADR-218).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
     /// The product (`Roku player`), when it's at least `possibly`.
@@ -2120,7 +2133,8 @@ pub struct VqlogResult {
 pub struct NewDomainParams {
     /// Only domains first seen after this (RFC 3339 or relative, default `-24h`).
     pub since: Option<String>,
-    /// Only this device (its address).
+    /// Only this device: its address, or the name of a device recognized by client ID. A client
+    /// ID itself is refused (`client_id_given`).
     pub client: Option<String>,
     /// At most this many (default 200, at most 2000).
     pub limit: Option<usize>,

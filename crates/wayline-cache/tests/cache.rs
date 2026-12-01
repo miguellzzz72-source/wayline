@@ -146,6 +146,88 @@ fn dns_006_key_separates_do_bit_and_view() {
     assert_eq!(cache.get(&view1, &q.qname, &c, t0, &mut out), Lookup::Miss);
 }
 
+/// REQ: DNS-006, DNS-011 (RFC 6840 §5.8; ADR-222) — an answer cached with AD gives it only to the
+/// clients that set DO or AD, whichever client's query cached it: a client that set neither gets it
+/// without AD; one that set AD, with or without an OPT record, or DO, gets AD. The same from the
+/// cache, as a stale answer (serve-stale), and as a miss's answer is rendered; only that bit of the
+/// header differs between them.
+#[test]
+fn dns_006_ad_reaches_only_clients_that_ask() {
+    let cache = Cache::new(CachePolicy::default());
+    let t0 = Instant::now();
+    let stale = t0 + Duration::from_secs(400);
+    let plain = Some(EdnsOut::new(1232));
+    let with_do = Some(EdnsOut {
+        dnssec_ok: true,
+        ..EdnsOut::new(1232)
+    });
+    // A client's query for `ad.example` A: its ID, OPT record, and whether it sets AD.
+    let ask = |id: u16, edns: Option<EdnsOut<'static>>, ad: bool| {
+        let mut msg = query_bytes("ad.example", rtype::A, edns, id);
+        if ad {
+            msg[3] |= 0x20;
+        }
+        msg
+    };
+    // The upstream's answer to `q`, with AD.
+    let with_ad = |q: &Query<'_>| {
+        let mut resp = upstream_a(q, &[300]);
+        resp[3] |= 0x20;
+        resp
+    };
+    // Cached by a client that set neither (the key without DO) and by one that set DO.
+    for edns in [plain, with_do] {
+        let msg = ask(1, edns, false);
+        let q = parse_query(&msg).unwrap();
+        cache.insert(&key(&q), &q, &with_ad(&q), t0).unwrap();
+    }
+    let mut got = Vec::new();
+    let mut others = Vec::new();
+    for (id, (what, edns, ad)) in (2u16..).zip([
+        ("neither", plain, false),
+        ("AD only", plain, true),
+        ("AD only, no OPT", None, true),
+        ("DO only", with_do, false),
+        ("DO and AD", with_do, true),
+    ]) {
+        let msg = ask(id, edns, ad);
+        let q = parse_query(&msg).unwrap();
+        let client = Client::from_query(&q, edns.map(|_| EdnsOut::new(1232)));
+        let mut out = [0u8; 1500];
+        let Lookup::Hit { len, .. } = cache.get(&key(&q), &q.qname, &client, t0, &mut out) else {
+            panic!("{what}: a hit");
+        };
+        let fresh = u16::from_be_bytes([out[2], out[3]]);
+        let len_stale = cache
+            .get_stale(&key(&q), &q.qname, &client, stale, &mut out)
+            .unwrap();
+        let from_stale = u16::from_be_bytes([out[2], out[3]]);
+        let len_render = Cache::render(&q, &with_ad(&q), &client, &mut out).unwrap();
+        let rendered = u16::from_be_bytes([out[2], out[3]]);
+        assert!(len > 0 && len_stale > 0 && len_render > 0, "{what}");
+        let ad_of = |flags: u16| flags & 0x0020 != 0;
+        got.push((what, [ad_of(fresh), ad_of(from_stale), ad_of(rendered)]));
+        others.extend([fresh, from_stale, rendered].map(|f| f & !0x0020));
+    }
+    assert_eq!(
+        got,
+        [
+            ("neither", [false; 3]),
+            ("AD only", [true; 3]),
+            ("AD only, no OPT", [true; 3]),
+            ("DO only", [true; 3]),
+            ("DO and AD", [true; 3]),
+        ],
+        "for each client: AD from the cache, from a stale entry, and on a miss's answer"
+    );
+    others.dedup();
+    assert_eq!(
+        others.len(),
+        1,
+        "the other flags are the same: {others:04x?}"
+    );
+}
+
 #[test]
 fn dns_006_hash_collision_is_a_miss_not_a_wrong_answer() {
     let cache = Cache::new(CachePolicy::default());
