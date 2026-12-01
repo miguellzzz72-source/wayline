@@ -765,7 +765,7 @@ impl ClientTable {
             default_group: [u16::try_from(default_idx).unwrap_or(0)],
             unplaced: [u16::try_from(default_idx).unwrap_or(0)],
             unplaced_names: ["default".into()],
-            site: site.into(),
+            site: site.trim().into(),
             scoped: scoped_of(cfg),
             clients: Vec::new(),
             groups: Vec::new(),
@@ -835,6 +835,8 @@ impl ClientTable {
     /// that apply there, and the site's default group. The groups, their numbers and every other
     /// part are the same.
     fn retarget(&mut self, site: &str) {
+        // A site is matched without the spaces at its ends (a selector has none).
+        let site = site.trim();
         self.site = site.into();
         let Some(s) = &self.scoped else {
             return;
@@ -900,6 +902,7 @@ impl ClientTable {
 
     /// REQ: FLT-005 (ADR-220) — whether a group with `nodes` selects `site`.
     pub fn selects_site(&self, site: &str) -> bool {
+        let site = site.trim();
         !site.is_empty()
             && self
                 .scoped
@@ -915,6 +918,7 @@ impl ClientTable {
         let Some(s) = &self.scoped else {
             return self.network_group(ip).unwrap_or(self.default_group[0]);
         };
+        let site = site.map(str::trim);
         s.nets
             .iter()
             .find(|n| n.net.contains(ip) && n.selects(site))
@@ -949,6 +953,38 @@ impl ClientTable {
             .collect();
         out.push((None, self.address_group_at(ip, None)));
         out
+    }
+
+    /// REQ: FLT-005, AGT-004 (ADR-220) — the group (its number) a device nothing else places gets at
+    /// `site` (`None`: a site no selector names): that site's default, else `default`. What a
+    /// Kubernetes workload without a group, or a device named by client ID with no groups, is in.
+    pub fn unplaced_group_at(&self, site: Option<&str>) -> u16 {
+        self.scoped
+            .as_ref()
+            .zip(site.map(str::trim).filter(|x| !x.is_empty()))
+            .and_then(|(s, x)| s.defaults.iter().find(|(d, _)| &**d == x))
+            .map_or(self.default_group[0], |(_, g)| *g)
+    }
+
+    /// REQ: FLT-005, AGT-004 (ADR-220) — [`Self::unplaced_group_at`] for each site a selector names,
+    /// and for any other site (`None`), as [`Self::address_groups_by_site`] does for an address.
+    pub fn unplaced_groups_by_site(&self) -> Vec<(Option<&str>, u16)> {
+        let mut out: Vec<(Option<&str>, u16)> = self
+            .sites()
+            .into_iter()
+            .map(|s| (Some(s), self.unplaced_group_at(Some(s))))
+            .collect();
+        out.push((None, self.unplaced_group_at(None)));
+        out
+    }
+
+    /// REQ: FLT-005, AGT-004 (ADR-220) — whether what a device nothing else places gets is not the
+    /// same at every site (some site has a default of its own).
+    pub fn unplaced_depends_on_site(&self) -> bool {
+        let first = self.unplaced_group_at(None);
+        self.sites()
+            .into_iter()
+            .any(|s| self.unplaced_group_at(Some(s)) != first)
     }
 
     /// REQ: FLT-005, OBS-024 (ADR-220) — `id` with the group nothing placed it in made explicit

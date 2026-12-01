@@ -89,6 +89,45 @@ fn flt_005_a_table_can_be_seen_from_another_site() {
     assert_eq!(t.groups().len(), two.groups().len());
 }
 
+// REQ: FLT-005, AGT-004 (ADR-220) — what a device nothing else places gets (a Kubernetes workload
+// with no group, a device named by client ID with none) is the default of the site, so a read that
+// has no address to ask about can still say what each site gives it.
+#[test]
+fn flt_005_what_nothing_places_is_the_default_of_each_site() {
+    let cfg = format!("{HOMES}\n[[group]]\nname = \"home1\"\nnodes = [\"site:home1\"]\n");
+    let t = table("office", &cfg);
+    let name = |g: u16| t.groups()[usize::from(g)].name.to_string();
+    assert_eq!(name(t.unplaced_group_at(Some("home1"))), "home1");
+    assert_eq!(name(t.unplaced_group_at(Some(" home1 "))), "home1");
+    assert_eq!(name(t.unplaced_group_at(Some("home2"))), "default");
+    assert_eq!(name(t.unplaced_group_at(None)), "default");
+    assert_eq!(name(t.unplaced_group_at(Some(""))), "default");
+    let by_site: Vec<(Option<String>, String)> = t
+        .unplaced_groups_by_site()
+        .into_iter()
+        .map(|(s, g)| (s.map(str::to_owned), name(g)))
+        .collect();
+    assert_eq!(
+        by_site,
+        [
+            (Some("home1".to_owned()), "home1".to_owned()),
+            (Some("home2".to_owned()), "default".to_owned()),
+            (None, "default".to_owned()),
+        ]
+    );
+    assert!(t.unplaced_depends_on_site());
+    // Groups with networks only: what nothing places is `default` at every site.
+    let no_defaults = table("home1", HOMES);
+    assert!(!no_defaults.unplaced_depends_on_site());
+    // And with no selector at all.
+    let plain = table(
+        "home1",
+        "[[group]]\nname = \"iot\"\nnetworks = [\"10.0.0.0/8\"]\n",
+    );
+    assert!(!plain.unplaced_depends_on_site());
+    assert_eq!(plain.unplaced_groups_by_site().len(), 1);
+}
+
 // REQ: FLT-005, OBS-024 (ADR-220) — an identity made at another site and used with the table the
 // masks were built for: nothing placed it, so it is pinned to the group its site gives it.
 #[test]

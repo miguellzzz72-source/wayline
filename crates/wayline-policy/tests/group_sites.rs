@@ -80,6 +80,23 @@ fn flt_005_reused_range_at_two_sites_gets_two_groups() {
     );
 }
 
+// REQ: FLT-005 (ADR-220) — a node's site is matched without the spaces at its ends: a selector never
+// has them, so a site recorded with one still reaches its groups; nothing stored changes.
+#[test]
+fn flt_005_a_site_is_matched_without_the_spaces_at_its_ends() {
+    let t = table("home1 ", HOMES);
+    assert_eq!(t.site(), "home1");
+    assert_eq!(names(&t, "192.168.1.20"), ["pop1"]);
+    assert!(t.selects_site(" home1"));
+    assert!(!t.selects_site(" "));
+    let two = t.at_site(" home2 ");
+    assert_eq!(two.site(), "home2");
+    assert_eq!(names(&two, "192.168.1.20"), ["pop2"]);
+    let at = |site: &str| t.address_group_at(ip("192.168.1.20"), Some(site));
+    assert_eq!(at("home1"), at(" home1 "));
+    assert_ne!(at("home1"), at("home2"));
+}
+
 // REQ: FLT-005 (ADR-220) — `nodes` and `networks` are ANDed.
 #[test]
 fn flt_005_site_selector_and_networks_must_both_match() {
@@ -158,7 +175,7 @@ fn flt_005_group_indices_equal_on_every_node() {
     assert_eq!(one, order(""));
 }
 
-// REQ: FLT-005 (ADR-220, condition 3) — a site's default is not a network match: an address no
+// REQ: FLT-005 (ADR-220) — a site's default is not a network match: an address no
 // network group claims has no network group at a site with a default either (the change simulator
 // keeps the group a device was logged with by that), and `identify` says so.
 #[test]
