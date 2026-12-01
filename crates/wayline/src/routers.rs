@@ -85,7 +85,8 @@ pub(crate) const STALE_AFTER_S: u64 = 900;
 /// REQ: FLT-006 (ADR-183) — the longest a router that feeds identification waits between reads,
 /// in seconds: 10 minutes, so what an answer says is never more than about that old when the next
 /// one replaces it (silence alone doesn't bound the age of an answer from a router read once an
-/// hour), and a read that fails (asked again every 15 s) has the rest of the 15 minutes of
+/// hour), and a read that fails (asked again every 15 s, or after the backoff of a FRITZ!Box or a
+/// MikroTik router: [`read_in_round`]) has the rest of the 15 minutes of
 /// [`STALE_AFTER_S`] to succeed before the router counts as silent and every address it gave is
 /// withheld on this node and on the members.
 pub(crate) const IDENTIFY_POLL_MAX_S: u32 = 600;
@@ -1304,10 +1305,11 @@ pub(crate) async fn run(
     let mono = || started.elapsed().as_secs();
     let mut last_ok: HashMap<String, u64> = HashMap::new();
     let mut failing: HashMap<String, bool> = HashMap::new();
-    // REQ: T8.2, FLT-006 (ADR-207) — when each router's last read started (monotonic seconds), for
-    // a FRITZ!Box's own interval (`read_in_round`).
+    // REQ: T8.2, FLT-006 (ADR-207, ADR-224) — when each router's last read started (monotonic
+    // seconds), for a FRITZ!Box's or a MikroTik router's own interval (`read_in_round`).
     let mut read_at: HashMap<String, u64> = HashMap::new();
-    // REQ: T8.2, FLT-006 (ADR-207, ADR-208) — how many of a FRITZ!Box's reads since its last answer
+    // REQ: T8.2, FLT-006 (ADR-207, ADR-208, ADR-224) — how many of a FRITZ!Box's (or a MikroTik
+    // router's) reads since its last answer
     // failed in its host entries, and whether the last failed at the sign-in, for its backoff
     // (`entry_backoff_secs`); only an answer clears it.
     let mut entry_failures: HashMap<String, Backoff> = HashMap::new();
@@ -1381,8 +1383,8 @@ pub(crate) async fn run(
                 failing.remove(r.name.as_str());
                 continue;
             }
-            // REQ: T8.2, CLU-009 (ADR-207) — one box isn't polled by every resolver pod; the
-            // names it gives come from a full member (`devices.names`).
+            // REQ: T8.2, CLU-009 (ADR-207, ADR-224) — a FRITZ!Box or a MikroTik router isn't polled
+            // by every resolver pod; the names it gives come from a full member (`devices.names`).
             if !read_here(resolver_pod, r.kind) {
                 continue;
             }
@@ -1421,8 +1423,9 @@ pub(crate) async fn run(
                     continue;
                 }
             };
-            // REQ: T8.2, FLT-006 (ADR-207) — a FRITZ!Box read that failed in its host entries, and
-            // how many host entries a read left out (over the size limits).
+            // REQ: T8.2, FLT-006 (ADR-207, ADR-224) — a FRITZ!Box read that failed in its host
+            // entries (a MikroTik read: any request that failed), and how many host entries a read
+            // left out (over the size limits).
             let mut in_entries = false;
             let mut sign_in = false;
             let mut left_out = 0;
