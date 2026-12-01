@@ -581,6 +581,28 @@ test('api_012 the wall says an objective by its title and a folded flow node in 
   await clean(page, sent);
 });
 
+// A group the configuration calls `other` is the server's name, not the node the diagram folds small ones into: it stays as the
+// server gave it beside the diagram's own word (the two are different nodes, `group:other` and `group/other`).
+const FLOW_REAL_OTHER = {
+  ...FLOW_FOLDED,
+  nodes: [fnode('group', 'default', 800), fnode('group', 'other', 155), ...SMALL.map((n) => fnode('group', n, 9)), fnode('status', 'forwarded', 1000), fnode('upstream', 'quad9', 1000), fnode('rcode', 'NOERROR', 1000)],
+  links: [flink('group:default', 'status:forwarded', 800), flink('group:other', 'status:forwarded', 155), ...SMALL.map((n) => flink(`group:${n}`, 'status:forwarded', 9)), flink('status:forwarded', 'upstream:quad9', 1000), flink('upstream:quad9', 'rcode:NOERROR', 1000)],
+};
+
+test("api_012 the wall keeps the name of a group called other and says the folded node's word in the language of the page", async ({ page }) => {
+  const sent = await watch(page);
+  await page.route('**/api/v1/stats/flow?**', (r) => r.fulfill({ json: FLOW_REAL_OTHER }));
+  await signIn(page);
+  await open(page, '/wall?layout=single&panels=flow', '[data-testid="wall-panel-flow"]');
+  const texts = () => page.locator('[data-testid="wall-flow"] svg text').evaluateAll((els) => els.map((e) => e.textContent ?? ''));
+  await expect.poll(texts).toContain('default');
+  const got = await texts();
+  expect(got.filter((x) => x === 'other'), 'the group, as the server named it').toHaveLength(1);
+  expect(got.filter((x) => x === pseudo('other')), "the folded node, in the page's language").toHaveLength(1);
+  expect(await leftovers(page), "the wall's flow panel with a group called other").toEqual([]);
+  await clean(page, sent);
+});
+
 const pnode = (o: Record<string, unknown>) => ({ ...node({}), ...o });
 const CLUSTER3 = {
   ...CLUSTER,
