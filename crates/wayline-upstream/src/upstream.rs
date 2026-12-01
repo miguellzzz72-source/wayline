@@ -176,8 +176,8 @@ pub fn is_own_loop_tag(q: &wayline_proto::Query<'_>) -> bool {
     }
 }
 
-/// Builds the outbound query: fresh ID, RD=1, our own OPT (client EDNS options such as ECS,
-/// cookies, and MAC are never forwarded) with the loop tag, CD copied from the client.
+/// Builds the outbound query: fresh ID, RD=1, AD=1, our own OPT (client EDNS options such as
+/// ECS, cookies, and MAC are never forwarded) with the loop tag, CD copied from the client.
 pub fn encode_query(q: &Question, id: u16, out: &mut [u8]) -> Option<usize> {
     encode_query_with(q, id, out, &[], true)
 }
@@ -198,10 +198,14 @@ pub(crate) fn encode_query_with(
         ede: None,
     };
     let mut len = build_query(out, id, &q.name, q.qtype, q.qclass, true, Some(edns)).ok()?;
+    // REQ: DNS-011 (ADR-222) — every query asks for the AD bit (RFC 6840 §5.7): a validating
+    // upstream sets it only when the query has DO or AD (§5.8), and the cache hands it on only
+    // to clients that set one of them.
+    let mut f = header::flags(out).with(FlagBit::Ad, true);
     if q.checking_disabled {
-        let f = header::flags(out).with(FlagBit::Cd, true);
-        header::set_flags(out, f);
+        f = f.with(FlagBit::Cd, true);
     }
+    header::set_flags(out, f);
     // The OPT record is last with RDLENGTH 0 in its final two bytes: append the options.
     let rdlen_at = len - 2;
     let mut rdlen = 0u16;
@@ -1195,5 +1199,52 @@ mod tests {
         assert!(!is_own_loop_tag(
             &wayline_proto::parse_query(&buf[..len]).unwrap()
         ));
+    }
+
+    /// REQ: DNS-011 (ADR-222; RFC 6840 §5.7) — every query forwarded asks for the AD bit, with and
+    /// without DO and CD, the loop tag, or an ECS option: the header has RD and AD, CD as asked,
+    /// and nothing else; the OPT record's DO bit is as asked.
+    #[test]
+    fn dns_011_forwarded_queries_ask_for_ad() {
+        let ecs = ecs_option("203.0.113.0".parse().unwrap(), 24);
+        let mut got = Vec::new();
+        let mut want = Vec::new();
+        for (dnssec_ok, checking_disabled) in
+            [(false, false), (true, false), (false, true), (true, true)]
+        {
+            let q = Question {
+                name: wayline_proto::NameBuf::from_presentation("ad.example").unwrap(),
+                qtype: wayline_proto::rtype::A,
+                qclass: 1,
+                dnssec_ok,
+                checking_disabled,
+                client_subnet: 0,
+            };
+            let mut buf = [0u8; 512];
+            let mut sent = Vec::new();
+            let len = encode_query(&q, 7, &mut buf).unwrap();
+            sent.push(buf[..len].to_vec());
+            for (extra, tag) in [(&[][..], true), (&[][..], false), (ecs.as_slice(), true)] {
+                let len = encode_query_with(&q, 7, &mut buf, extra, tag).unwrap();
+                sent.push(buf[..len].to_vec());
+            }
+            for query in sent {
+                let parsed = wayline_proto::parse_query(&query).unwrap();
+                got.push((
+                    dnssec_ok,
+                    checking_disabled,
+                    header::flags(&query).0,
+                    parsed.header.flags.ad(),
+                    parsed.edns.is_some_and(|e| e.dnssec_ok),
+                ));
+                // RD (0x0100) and AD (0x0020), and CD (0x0010) when the client set it.
+                let flags = 0x0120 | if checking_disabled { 0x0010 } else { 0 };
+                want.push((dnssec_ok, checking_disabled, flags, true, dnssec_ok));
+            }
+        }
+        assert_eq!(
+            got, want,
+            "for each query: DO and CD asked, the header's flags, AD, and the OPT record's DO"
+        );
     }
 }

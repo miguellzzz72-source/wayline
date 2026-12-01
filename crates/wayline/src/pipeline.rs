@@ -2613,9 +2613,10 @@ impl Pipeline {
             attempts,
         });
         let mut answer = result.ok()?;
-        // REQ: DNS-011 (ADR-098) — with DNSSEC validation on, an answer not validated here (a
-        // client that set CD, a name under a negative trust anchor) never carries AD, whatever the
-        // upstream set; with it off, the upstream's AD is kept for clients that ask.
+        // REQ: DNS-011 (ADR-098, ADR-222) — with DNSSEC validation on, an answer not validated here
+        // (a client that set CD, a name under a negative trust anchor) never carries AD, whatever
+        // the upstream set; with it off, the upstream's AD (every query asks for it) is kept for
+        // clients that set DO or AD.
         if dnssec.is_some() {
             without_ad(&mut answer.bytes);
         }
@@ -2643,15 +2644,13 @@ impl Pipeline {
         let (started, epoch) = begun;
         let client_do = q.edns.is_some_and(|e| e.dnssec_ok);
         ValidationStage::started();
+        // REQ: DNS-011 (ADR-222) — AD asked for on every answer validated: a secure answer is
+        // cached with AD whichever client asked first, and each client's copy keeps it only if
+        // that client set DO or AD (`Client::ad_ok`, this miss's own client too).
+        let ask_ad = true;
         let (result, answered_at) = d
             .validator
-            .resolve_timed(
-                group,
-                *question,
-                self.settings.budget,
-                client_do,
-                q.header.flags.ad(),
-            )
+            .resolve_timed(group, *question, self.settings.budget, client_do, ask_ad)
             .await;
         // REQ: OBS-001 (ADR-202) — one clock read ends both times: the upstream
         // event's, from `started`, and the validation's own, from when its question's answer
