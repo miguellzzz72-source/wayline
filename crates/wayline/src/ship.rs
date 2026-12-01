@@ -667,4 +667,67 @@ mod tests {
             "a live node isn't counted twice"
         );
     }
+
+    /// REQ: OBS-041, CLU-007 — a node's sets of distinct clients never leave it with its minutes:
+    /// the rows `run_rollups` sends are read from a database that holds sets and written by
+    /// `encode`, which never writes one, and the receiver stores them and holds no set; nothing in
+    /// this file can write a set (the one function that does is for the writer's own rows).
+    #[test]
+    fn obs_041_shipping_never_carries_a_set() {
+        use wayline_store::rollup::{Level, Rollups, clients_of, encode};
+        use wayline_telemetry::client_key::ClientKey;
+        use wayline_telemetry::clients::{Sketch, encode_section};
+        let db = Rollups::in_memory().unwrap();
+        let start = 1_791_072_000u64;
+        let c = wayline_telemetry::agg::Counts {
+            total: 7,
+            ..Default::default()
+        };
+        db.put_minutes(&[(start, c.clone()), (start + 60, c)])
+            .unwrap();
+        let key = ClientKey::derive(&[8u8; 32]);
+        let mut s = Sketch::new();
+        for i in 0..50u8 {
+            s.insert_hash(key.hash(&[i; 16]));
+        }
+        assert!(
+            db.put_client_set(start, &encode_section(key.kid(), 0, &s))
+                .unwrap()
+        );
+        assert_eq!(
+            db.client_sets(Level::Minute, start, start + 300)
+                .unwrap()
+                .len(),
+            1
+        );
+        // The bytes `run_rollups` makes of this database's minutes.
+        let rows: Vec<(u64, Vec<u8>)> = db
+            .range(Level::Minute, start, start + 300)
+            .unwrap()
+            .iter()
+            .map(|(s, c)| (*s, encode(c)))
+            .collect();
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|(_, b)| clients_of(b).is_none()));
+        let there = Rollups::in_memory().unwrap();
+        assert_eq!(
+            receive_rollups(&there, "abc123", &encode_minutes(&rows)).unwrap(),
+            b"ok"
+        );
+        assert!(
+            there
+                .client_sets(Level::Minute, 0, u64::MAX / 2)
+                .unwrap()
+                .is_empty(),
+            "the receiver holds no set"
+        );
+        // The shipping code doesn't use the writer's encoder.
+        let own_source = include_str!("ship.rs");
+        let tests_at = own_source.find("mod tests").unwrap_or(own_source.len());
+        assert!(
+            !own_source[..tests_at].contains("encode_with_clients")
+                && !own_source[..tests_at].contains("put_client_set"),
+            "shipping must use `encode`, which never writes a set"
+        );
+    }
 }

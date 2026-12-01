@@ -80,6 +80,8 @@ pub(crate) fn spawn(
         // written once the replay is over, if nothing is stored for it.
         let mut backfill_for = extras_for;
         let mut purged_at = 0u64;
+        // REQ: OBS-041 — the newest 5-minute slot whose set of distinct clients the database has.
+        let mut attached_to: Option<u64> = None;
         let mut tick = tokio::time::interval(Duration::from_secs(60));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
@@ -87,7 +89,7 @@ pub(crate) fn spawn(
             let t = now();
             let done_to = t - t % 60; // minutes before this one are complete
             let from = flushed_to.saturating_sub(REFLUSH_S).max(started_minute);
-            let (rows, extras, backfill) = {
+            let (rows, extras, backfill, sets) = {
                 let agg = pipeline.telemetry.aggregates();
                 let mut rows = agg.series(Resolution::Minute, from, done_to);
                 // REQ: OBS-004 (T6.16) — groups by name, so stored minutes keep their meaning
@@ -121,12 +123,16 @@ pub(crate) fn spawn(
                 if replayed {
                     backfill_for = None;
                 }
-                (rows, extras, backfill)
+                // REQ: OBS-041 — the slots closed since the last flush (a few hundred bytes each).
+                let sets = agg.client_slots_since(attached_to);
+                (rows, extras, backfill, sets)
             };
             let d = Arc::clone(&db);
             let purge = t.saturating_sub(purged_at) >= 3600;
             let result = tokio::task::spawn_blocking(move || {
                 d.put_minutes(&rows)?;
+                // REQ: OBS-041 — after the minutes: a slot's set goes to its last stored row.
+                let attached = attach_client_sets(&d, &sets)?;
                 if let Some((h, (tops, lat))) = &backfill
                     && d.latency(*h)?.is_empty()
                     && d.top(*h, "domains", 1)?.is_empty()
@@ -141,15 +147,20 @@ pub(crate) fn spawn(
                     d.put_hour_extras(*h, &tops, lat)?;
                 }
                 let removed = if purge { d.purge(t)? } else { 0 };
-                Ok::<_, wayline_store::state::StateError>((extras.map(|(h, _)| h), removed))
+                Ok::<_, wayline_store::state::StateError>((
+                    extras.map(|(h, _)| h),
+                    removed,
+                    attached,
+                ))
             })
             .await;
             // REQ: OBS-040 (ADR-225) — a failed flush is counted; three in a row make this node's
             // history unavailable until one works.
             crate::rollup_errors::global().flushed(matches!(result, Ok(Ok(_))));
             match result {
-                Ok(Ok((hour, removed))) => {
+                Ok(Ok((hour, removed, attached))) => {
                     flushed_to = done_to;
+                    attached_to = attached.or(attached_to);
                     if hour.is_some() {
                         extras_for = hour;
                     }
@@ -165,6 +176,23 @@ pub(crate) fn spawn(
             }
         }
     })
+}
+
+/// REQ: OBS-041 (ADR-225 decision 15) — writes the sets of the closed slots `sets` (oldest first)
+/// to the database, each on the last minute row stored in its slot, whatever minutes this flush
+/// wrote. Returns the newest slot written, or the first error (nothing after it is written, and the
+/// caller asks again for the same slots: a set is written in place). A slot with no stored minute
+/// has nowhere to put one and is passed over.
+pub(crate) fn attach_client_sets(
+    db: &Rollups,
+    sets: &[wayline_telemetry::client_slots::ClosedSlot],
+) -> Result<Option<u64>, wayline_store::state::StateError> {
+    let mut newest = None;
+    for s in sets {
+        db.put_client_set(s.slot * wayline_telemetry::last_hour::SLOT_S, &s.section)?;
+        newest = Some(s.slot);
+    }
+    Ok(newest)
 }
 
 /// REQ: OBS-027 — this process's upstream names by ID (index 0 is "no upstream").
@@ -446,6 +474,80 @@ mod tests {
             assert_eq!(keys(&hidden, "blocked"), Some(vec![hashed.as_str()]));
             assert_eq!(keys(&hidden, "clients"), None, "level {level}");
             assert_eq!(keys(&hidden, "clients_blocked"), None, "level {level}");
+        }
+    }
+
+    /// A query from the client numbered `n` at `ts_s`.
+    fn query_from(ts_s: u64, n: u8) -> Record {
+        let mut e = query(ts_s * 1_000_000, Status::Cached);
+        e.client_ip[15] = n;
+        Record::Query(e, Name::from_wire(ADS))
+    }
+
+    /// REQ: OBS-041 (ADR-225 decision 15) — the writer puts a closed slot's set on the last minute
+    /// row stored in that slot, also when the writer has long since moved on to later minutes: a
+    /// quiet slot with rows only in its first two minutes, closed minutes after, ends with exactly
+    /// one set readable. At privacy level 2 there is no set to attach, and no row ever holds one.
+    #[test]
+    fn obs_041_the_writer_attaches_the_set_to_the_last_row_of_the_slot() {
+        use wayline_store::rollup::Level;
+        use wayline_telemetry::client_key::ClientKey;
+        const S0: u64 = 6_000_000;
+        let at = |slot: u64, off: u64| (S0 + slot) * 300 + off;
+        let key = ClientKey::derive(&[5u8; 32]);
+        for level in [0u8, 2] {
+            let mut agg = Aggregates::new();
+            agg.set_client_slots_start(at(0, 0) - 100);
+            // Seven clients, all inside the first two minutes of the slot.
+            for n in 0..7u8 {
+                agg.record_private(&query_from(at(0, 5 + u64::from(n) * 10), n), level);
+            }
+            let db = Rollups::in_memory().unwrap();
+            let first = agg.series(Resolution::Minute, at(0, 0), at(1, 0));
+            db.put_minutes(&first).unwrap();
+            // The slot closes ten seconds after it ended, at the thread's tick.
+            agg.close_client_slots_with(at(0, 100), level, || Some(key), || 0);
+            agg.close_client_slots_with(at(1, 10), level, || Some(key), || 0);
+            let sets = agg.client_slots_since(None);
+            // Minutes later the writer is flushing other minutes: this slot is far outside its window.
+            for n in 0..7u8 {
+                agg.record_private(&query_from(at(5, u64::from(n)), n), level);
+            }
+            db.put_minutes(&agg.series(Resolution::Minute, at(5, 0), at(6, 0)))
+                .unwrap();
+            let attached = attach_client_sets(&db, &sets).unwrap();
+            let held = db.client_sets(Level::Minute, at(0, 0), at(1, 0)).unwrap();
+            if level == 0 {
+                assert_eq!(attached, Some(S0));
+                assert_eq!(held.len(), 1, "exactly one set, on the slot's last row");
+                assert_eq!(held[0].0, at(0, 60), "its last row: the second minute");
+                assert_eq!(held[0].1.kid, key.kid());
+                assert!(
+                    held[0].1.estimate().abs_diff(7) <= 1,
+                    "{}",
+                    held[0].1.estimate()
+                );
+                // The counts of the minutes are untouched.
+                let rows = db.range(Level::Minute, at(0, 0), at(1, 0)).unwrap();
+                assert_eq!(rows.iter().map(|(_, c)| c.total).sum::<u32>(), 7);
+            } else {
+                assert!(
+                    sets.is_empty() && attached.is_none(),
+                    "nothing is built at level 2"
+                );
+                assert!(
+                    db.client_sets(Level::Minute, 0, u64::MAX / 2)
+                        .unwrap()
+                        .is_empty(),
+                    "no minute row holds a set at level 2"
+                );
+                assert!(
+                    db.client_sets(Level::Hour, 0, u64::MAX / 2)
+                        .unwrap()
+                        .is_empty(),
+                    "no hour row holds a count at level 2"
+                );
+            }
         }
     }
 }
