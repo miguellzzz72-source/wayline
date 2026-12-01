@@ -124,7 +124,9 @@ the chart's schema rejects a mistyped value with its path.
   - **alerts and metrics:** the `site` label of the alerts and of the cluster metrics.
 
   `extraEnv` still goes to the controller as well as the pods, so a site set there is the
-  controller's too: use `siteFromNode` for a site that follows the node.
+  controller's too: use `siteFromNode` for a site that follows the node. A
+  `WAYLINE_CLUSTER_SITE` in `extraEnv` together with `siteFromNode` is the pods' site (the pod
+  has one entry of that name).
 - **Pods that shut down leave the cluster.** On SIGTERM (scaled in, replaced by a rollout,
   or deleted) a resolver pod tells the controller it's leaving, and it's dropped from the
   Cluster page at once (event **Left**). A pod that dies without shutting down (a crash, an
