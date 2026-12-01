@@ -130,8 +130,9 @@ pub struct NodeCompare {
     pub to: String,
     /// `minute` or `hour`.
     pub step: String,
-    /// REQ: OBS-028 (ADR-219) — the latency objective's threshold (`[slo] latency_ms`): an answer
-    /// slower than this is slow. The slow share's link to the query log asks for these.
+    // REQ: OBS-028 (ADR-219)
+    /// The latency objective's threshold in ms (`[slo] latency_ms`): answers slower than this count
+    /// as slow. `GET /api/v1/queries?minLatencyMs=` lists the answers at least this slow.
     pub slow_ms: u32,
     /// This node first, then the others in the cluster view's order. Witnesses don't answer
     /// DNS and aren't listed.
@@ -397,7 +398,9 @@ fn verdict(m: Metric, me: &Counts, others: &[&Counts]) -> Option<Verdict> {
     let odd = match m.ratio(me) {
         // Two nodes: the intervals must not overlap, and the worse one is the odd one.
         Some((bad, base)) if single => {
-            let (o_bad, o_base) = others.iter().find_map(|c| m.ratio(c))?;
+            // REQ: OBS-028 (ADR-219) — the other node with a base (`single` counts only those): a
+            // third live node without one, in any place in the list, is not the other node.
+            let (o_bad, o_base) = others.iter().find_map(|c| m.ratio(c).filter(|r| r.1 > 0))?;
             let (lo, hi) = wilson(bad, base);
             let (olo, ohi) = wilson(o_bad, o_base);
             let apart = hi < olo || ohi < lo;
@@ -1081,33 +1084,86 @@ mod tests {
         assert!(f.detail.ends_with(", since 1970-01-01T15:00:00.000Z"));
     }
 
+    /// The three nodes in every order.
+    const ORDERS: [[usize; 3]; 6] = [
+        [0, 1, 2],
+        [0, 2, 1],
+        [1, 0, 2],
+        [1, 2, 0],
+        [2, 0, 1],
+        [2, 1, 0],
+    ];
+
+    /// The findings for `nodes` (three) taken in `order`.
+    fn in_order(nodes: &[NodeInput], order: [usize; 3]) -> Vec<NodeFinding> {
+        let ordered = order.iter().map(|&i| nodes[i].clone()).collect();
+        compare(ordered, 3600, 86_400).1
+    }
+
     // REQ: OBS-028 (ADR-219) — "two nodes" counts the nodes with a base for the metric: a third that
-    // has none (it answered nothing in the window) leaves the pair at `differs`. A third with a base
-    // brings the comparison of three, which is unchanged.
+    // has none (it answered nothing in the window, or asked no upstream) leaves the pair at
+    // `differs`, whatever the order of the nodes. A third with a base brings the comparison of
+    // three, which is unchanged.
     #[test]
     fn obs_028_a_third_node_without_a_base_does_not_bring_odd_back() {
-        let mut nodes = two(150);
+        // SERVFAIL share: pi and pods, and w, every query of which was dropped.
         let mut dropped = TimeBucket {
             start_unix_seconds: 0,
             total: 10,
             ..TimeBucket::default()
         };
         dropped.by_status.insert("dropped".into(), 10);
+        let mut nodes = two(150);
         nodes.push(node("w", vec![dropped]));
-        let (_, findings, _) = compare(nodes, 3600, 86_400);
-        assert_eq!(
-            levels(&findings),
-            [("pi", "servfailPct", "differs")],
-            "{findings:#?}"
-        );
+        for order in ORDERS {
+            let findings = in_order(&nodes, order);
+            assert_eq!(
+                levels(&findings),
+                [("pi", "servfailPct", "differs")],
+                "order {order:?}: {findings:#?}"
+            );
+        }
+        // Upstream-failure share: a (2 %) and b (0.05 %), and c, which answered everything itself
+        // and asked no upstream.
+        let hours = |fail: u32, upstream: bool| {
+            (0..24u64)
+                .map(|h| {
+                    let mut b = minute(h * 3600, 2000, 0);
+                    if upstream {
+                        b.upstream_failures = fail;
+                    } else {
+                        b.by_status.clear();
+                        b.by_status.insert("local".into(), 2000);
+                        b.upstream_queries = 0;
+                    }
+                    b
+                })
+                .collect::<Vec<_>>()
+        };
+        let nodes = vec![
+            node("a", hours(40, true)),
+            node("b", hours(1, true)),
+            node("c", hours(0, false)),
+        ];
+        for order in ORDERS {
+            let findings = in_order(&nodes, order);
+            assert_eq!(
+                levels(&findings),
+                [("a", "upstreamFailPct", "differs")],
+                "order {order:?}: {findings:#?}"
+            );
+        }
+        // A third with a base: the comparison of three, `odd` as before, in every order.
         let mut nodes = two(150);
         nodes.push(node("pods2", two(150).remove(1).buckets));
-        let (_, findings, _) = compare(nodes, 3600, 86_400);
-        assert_eq!(
-            levels(&findings),
-            [("pi", "servfailPct", "odd")],
-            "{findings:#?}"
-        );
+        for order in ORDERS {
+            let findings = in_order(&nodes, order);
+            assert_eq!(
+                levels(&findings),
+                [("pi", "servfailPct", "odd")],
+                "order {order:?}: {findings:#?}"
+            );
+        }
     }
 
     // REQ: OBS-028 — the same input prints the same JSON; one node has nothing to compare.

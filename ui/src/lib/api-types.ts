@@ -6901,8 +6901,8 @@ export interface components {
             partial: boolean;
             /**
              * Format: int32
-             * @description REQ: OBS-028 (ADR-219) — the latency objective's threshold (`[slo] latency_ms`): an answer
-             *     slower than this is slow. The slow share's link to the query log asks for these.
+             * @description The latency objective's threshold in ms (`[slo] latency_ms`): answers slower than this count
+             *     as slow. `GET /api/v1/queries?minLatencyMs=` lists the answers at least this slow.
              */
             slowMs: number;
             /** @description `minute` or `hour`. */
