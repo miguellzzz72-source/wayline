@@ -14,6 +14,25 @@ use wayline_config::{Cidr, RateLimitConfig};
 const SHARDS: usize = 32;
 /// Max tracked clients per shard before idle buckets are pruned.
 const MAX_PER_SHARD: usize = 4096;
+/// REQ: DNS-014, FLT-006 (ADR-223) — how many clients' limits a forwarder has for all it names.
+// ponytail: a fixed factor; make it a key if an operator needs another.
+const FORWARDER_SHARE: f64 = 10.0;
+
+/// What a bucket counts: a client's own queries, or those a forwarder names clients in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Counted {
+    Client,
+    Forwarder,
+}
+
+impl Counted {
+    fn share(self) -> f64 {
+        match self {
+            Self::Client => 1.0,
+            Self::Forwarder => FORWARDER_SHARE,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy)]
 struct Bucket {
@@ -21,11 +40,13 @@ struct Bucket {
     last: Instant,
 }
 
+type Shard = Mutex<HashMap<(u128, Counted), Bucket>>;
+
 /// Token-bucket limiter: each client may burst up to `queries` and refills at
 /// `queries / window` per second.
 #[derive(Debug)]
 pub struct RateLimiter {
-    shards: Box<[Mutex<HashMap<u128, Bucket>>]>,
+    shards: Box<[Shard]>,
     capacity: f64,
     per_sec: f64,
     exempt: Vec<Cidr>,
@@ -74,19 +95,46 @@ impl RateLimiter {
 
     /// True if the query is allowed; consumes one token.
     pub fn check(&self, ip: IpAddr, now: Instant) -> bool {
-        if self.exempt.iter().any(|n| n.contains(ip)) {
-            return true;
+        self.exempt(ip) || self.take(ip, Counted::Client, now)
+    }
+
+    /// REQ: DNS-014, FLT-006 (ADR-223) — [`RateLimiter::check`] of a query that the trusted
+    /// `forwarder` sent for `client`: the client has its own limit, and the forwarder one for all
+    /// it names, [`FORWARDER_SHARE`] times as large, so that a new name for every query doesn't
+    /// escape the limit (nor, as it comes first, fill the table). Exempting one leaves the other.
+    pub fn check_forwarded(&self, client: IpAddr, forwarder: IpAddr, now: Instant) -> bool {
+        let shared = !self.exempt(forwarder);
+        if shared && !self.take(forwarder, Counted::Forwarder, now) {
+            return false;
         }
-        let key = self.key(ip);
+        let allowed = self.check(client, now);
+        if shared && !allowed {
+            // A client over its own limit doesn't use up the others' share.
+            self.give_back(forwarder);
+        }
+        allowed
+    }
+
+    fn exempt(&self, ip: IpAddr) -> bool {
+        self.exempt.iter().any(|n| n.contains(ip))
+    }
+
+    fn shard(&self, key: u128) -> &Shard {
         // Fibonacci hashing of the key's halves picks the shard.
         let bytes = key.to_le_bytes();
         let half = |b: &[u8]| u64::from_le_bytes(b.try_into().unwrap_or([0; 8]));
         let h = (half(&bytes[..8]) ^ half(&bytes[8..])).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-        let shard = &self.shards[usize::try_from(h >> 59).unwrap_or(0) % SHARDS];
-        let mut map = shard.lock();
-        if let Some(b) = map.get_mut(&key) {
+        &self.shards[usize::try_from(h >> 59).unwrap_or(0) % SHARDS]
+    }
+
+    /// One token of the bucket of `ip`, if it has one.
+    fn take(&self, ip: IpAddr, counted: Counted, now: Instant) -> bool {
+        let key = self.key(ip);
+        let full = self.capacity * counted.share();
+        let mut map = self.shard(key).lock();
+        if let Some(b) = map.get_mut(&(key, counted)) {
             let elapsed = now.saturating_duration_since(b.last).as_secs_f64();
-            b.tokens = (b.tokens + elapsed * self.per_sec).min(self.capacity);
+            b.tokens = (b.tokens + elapsed * self.per_sec * counted.share()).min(full);
             b.last = now;
             if b.tokens >= 1.0 {
                 b.tokens -= 1.0;
@@ -97,18 +145,27 @@ impl RateLimiter {
         if map.len() >= MAX_PER_SHARD {
             let (cap, rate) = (self.capacity, self.per_sec);
             // Drop clients whose bucket would be full by now (idle long enough).
-            map.retain(|_, b| {
-                b.tokens + now.saturating_duration_since(b.last).as_secs_f64() * rate < cap
+            map.retain(|(_, c), b| {
+                let elapsed = now.saturating_duration_since(b.last).as_secs_f64();
+                b.tokens + elapsed * rate * c.share() < cap * c.share()
             });
         }
         map.insert(
-            key,
+            (key, counted),
             Bucket {
-                tokens: self.capacity - 1.0,
+                tokens: full - 1.0,
                 last: now,
             },
         );
         true
+    }
+
+    /// Returns the token just taken from the forwarder's bucket.
+    fn give_back(&self, forwarder: IpAddr) {
+        let key = self.key(forwarder);
+        if let Some(b) = self.shard(key).lock().get_mut(&(key, Counted::Forwarder)) {
+            b.tokens = (b.tokens + 1.0).min(self.capacity * FORWARDER_SHARE);
+        }
     }
 
     /// Tracked clients (for metrics).
@@ -165,6 +222,79 @@ mod tests {
             rl.check("2001:db8:1:2::a".parse().unwrap(), t),
             "different /64"
         );
+    }
+
+    #[test]
+    fn dns_014_forwarded_clients_have_their_own_limits() {
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        let fwd = ip("192.168.1.1");
+        let client = |n: u8| IpAddr::from([192, 168, 5, n]);
+        let rl = limiter(2, 60);
+        let t = Instant::now();
+        // One client over its limit: the others have theirs, however often it asks.
+        assert!((0..2).all(|_| rl.check_forwarded(client(1), fwd, t)));
+        assert!((0..100).all(|_| !rl.check_forwarded(client(1), fwd, t)));
+        // The forwarder's share is ten clients' limits: 20 queries, 2 of them used.
+        assert!((2..20).all(|n| rl.check_forwarded(client(n), fwd, t)));
+        assert!(!rl.check_forwarded(client(20), fwd, t), "share used up");
+        assert!(
+            rl.check(client(20), t),
+            "and it took nothing of the client's"
+        );
+        // The client's limit is one, directly or forwarded; the forwarder's own is another.
+        assert!(!rl.check(client(1), t));
+        assert!(rl.check(fwd, t));
+        // The share refills ten times as fast: 20 a minute.
+        let later = t + Duration::from_millis(3_100);
+        assert!(rl.check_forwarded(client(21), fwd, later));
+        assert!(!rl.check_forwarded(client(22), fwd, later));
+        // And never holds more than it starts with.
+        let idle = t + Duration::from_secs(3600);
+        let ok = (100..200).filter(|n| rl.check_forwarded(client(*n), fwd, idle));
+        assert_eq!(ok.count(), 20);
+    }
+
+    #[test]
+    fn dns_014_pruning_keeps_a_forwarders_used_share() {
+        let rl = limiter(2, 60);
+        let t = Instant::now();
+        let fwd = IpAddr::from([192, 168, 1, 1]);
+        assert!((0..15).all(|n| rl.check_forwarded(IpAddr::from([192, 168, 5, n]), fwd, t)));
+        // Its shard fills up: idle buckets are dropped, and this one isn't.
+        let shard = rl.shard(rl.key(fwd));
+        let fill = (0..)
+            .map(|n: u32| IpAddr::from((0x0A00_0000 + n).to_be_bytes()))
+            .filter(|ip| std::ptr::eq(rl.shard(rl.key(*ip)), shard))
+            .take(MAX_PER_SHARD + 1);
+        for ip in fill {
+            assert!(rl.check(ip, t));
+        }
+        let left = (100..200).filter(|n| rl.check_forwarded(IpAddr::from([10, 9, 8, *n]), fwd, t));
+        assert_eq!(left.count(), 5, "of 20");
+    }
+
+    #[test]
+    fn dns_014_exempt_forwarder_and_client() {
+        let rl = RateLimiter::new(&RateLimitConfig {
+            queries: 1,
+            window_secs: 60,
+            exempt: vec![
+                Cidr::parse("192.168.1.1").unwrap(),
+                Cidr::parse("192.168.5.9").unwrap(),
+            ],
+            ..RateLimitConfig::default()
+        })
+        .unwrap();
+        let t = Instant::now();
+        let client = |n: u8| IpAddr::from([192, 168, 5, n]);
+        let exempt = IpAddr::from([192, 168, 1, 1]);
+        let other = IpAddr::from([192, 168, 1, 2]);
+        // An exempt forwarder has no share to use up; its clients keep their limits.
+        assert!((10..100).all(|n| rl.check_forwarded(client(n), exempt, t)));
+        assert!(!rl.check_forwarded(client(10), exempt, t));
+        // An exempt client counts only in the forwarder's share.
+        assert!((0..10).all(|_| rl.check_forwarded(client(9), other, t)));
+        assert!(!rl.check_forwarded(client(9), other, t));
     }
 
     #[test]

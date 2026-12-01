@@ -316,9 +316,10 @@ pub(crate) struct FilterState {
 /// Who sent a query, as far as identification needs (carried into deferred answers).
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Who {
-    /// The listener's peer: access, rate limits, trust in EDNS options, the outgoing ECS.
+    /// The listener's peer: access, trust in EDNS options, the forwarder's share of the rate limit.
     sender: IpAddr,
-    /// The address identified and logged: `sender`, or the client a trusted forwarder names
+    /// The address identified, rate limited and logged, whose subnet `ecs = "client"` sends:
+    /// `sender`, or the client a trusted forwarder names
     /// ([`ecs_client`]).
     pub(crate) client: IpAddr,
     pub(crate) mac: Option<[u8; 6]>,
@@ -1803,9 +1804,15 @@ impl Pipeline {
                 meta,
             ));
         }
-        // REQ: DNS-014 — per-client rate limit.
+        // REQ: DNS-014 — per-client rate limit; FLT-006 (ADR-223) — of the client a forwarder
+        // names, with a larger one for all the forwarder names.
+        let (client, sender) = (oc.client_ip, meta.peer.ip());
         if let Some(rl) = &st.policy.limiter
-            && !rl.check(meta.peer.ip(), start)
+            && !(if client == sender {
+                rl.check(sender, start)
+            } else {
+                rl.check_forwarded(client, sender, start)
+            })
         {
             oc.status = Status::RateLimited;
             return Err(match st.policy.limit_action {
@@ -1916,7 +1923,7 @@ impl Pipeline {
         let mut key = self.key(&q, sel.view);
         // REQ: DNS-015 (T9.9) — a group passing clients' subnets on caches per subnet.
         if sel.group.ecs_client() {
-            key = key.with_ecs(wayline_upstream::client_subnet(who.sender));
+            key = key.with_ecs(wayline_upstream::client_subnet(who.client));
         }
         let client = Client::from_query(&q, response_edns(&q, self.settings.edns_payload, None));
         // REQ: DNS-016 (T7.21) — DNS64 for this client (AAAA only; a validating client that
