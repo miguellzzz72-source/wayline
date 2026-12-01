@@ -930,7 +930,36 @@ fn clu_004_a_part_is_answered_only_for_a_plan_the_overview_makes() {
         assert_eq!(q.check(NOW - 30), Ok(()), "{range:?}: a clock 30 s behind");
     }
     let ok = Plan::new(Range::Hour, NOW);
-    let week = Plan::new(Range::Week, NOW);
+    // What a hostile peer sends: a normal end (the end of the bucket that holds now, as the
+    // overview makes it), so that only the plan's own shape can refuse it.
+    let week_of_minutes = Plan {
+        from_s: ok.to_s - 7 * 86_400,
+        ..ok
+    };
+    let five = Plan::new(Range::Day, NOW);
+    let week_of_5_minutes = Plan {
+        from_s: five.to_s - 7 * 86_400,
+        ..five
+    };
+    for (p, what) in [
+        (week_of_minutes, "7 days of minute rows"),
+        (week_of_5_minutes, "7 days of 5-minute buckets"),
+    ] {
+        assert!(
+            p.to_s <= NOW + p.step_s + parts::PLAN_CLOCK_SLACK_S,
+            "{what}: its end is one the end rule lets through"
+        );
+        let e = PartQuery {
+            plan: p,
+            series: true,
+        }
+        .check(NOW)
+        .expect_err(what);
+        assert!(
+            e.contains("aren't a plan the overview makes"),
+            "{what}: refused for the plan's shape, not for another reason: {e}"
+        );
+    }
     for (bad, what) in [
         (Plan { step_s: 1, ..ok }, "a second a bucket"),
         (Plan { step_s: 0, ..ok }, "no bucket"),
@@ -957,15 +986,9 @@ fn clu_004_a_part_is_answered_only_for_a_plan_the_overview_makes() {
             },
             "tomorrow",
         ),
+        (week_of_minutes, "7 days of minute rows (10,080 buckets)"),
         (
-            Plan { step_s: 60, ..week },
-            "7 days of minute rows (10,080 buckets)",
-        ),
-        (
-            Plan {
-                step_s: 300,
-                ..week
-            },
+            week_of_5_minutes,
             "7 days of 5-minute buckets (2,016 buckets)",
         ),
         (
@@ -1467,6 +1490,7 @@ async fn obs_045_a_computation_nobody_waits_for_is_not_started() {
         Arc::clone(&turns),
         Duration::from_secs(30),
         tx,
+        Arc::default(),
         run(&started),
     )
     .await;
@@ -1477,6 +1501,7 @@ async fn obs_045_a_computation_nobody_waits_for_is_not_started() {
         Arc::clone(&turns),
         Duration::from_secs(30),
         tx,
+        Arc::default(),
         run(&started),
     )
     .await;
@@ -1496,9 +1521,13 @@ async fn obs_045_a_computation_past_its_limit_answers_503() {
     // Without its limit it would never end: that is a failure, not a hang.
     tokio::time::timeout(
         Duration::from_secs(20),
-        compute_into(Arc::clone(&turns), limit, tx, |_turn| async {
-            std::future::pending::<Result<Answer, Problem>>().await
-        }),
+        compute_into(
+            Arc::clone(&turns),
+            limit,
+            tx,
+            Arc::default(),
+            |_turn| async { std::future::pending::<Result<Answer, Problem>>().await },
+        ),
     )
     .await
     .expect("it ends within its limit");
@@ -1513,7 +1542,13 @@ async fn obs_045_a_computation_past_its_limit_answers_503() {
     let (tx, rx) = tokio::sync::watch::channel(None);
     tokio::time::timeout(
         Duration::from_secs(20),
-        compute_into(Arc::clone(&turns), limit, tx, |_turn| async { an_answer() }),
+        compute_into(
+            Arc::clone(&turns),
+            limit,
+            tx,
+            Arc::default(),
+            |_turn| async { an_answer() },
+        ),
     )
     .await
     .expect("it ends within its limit");

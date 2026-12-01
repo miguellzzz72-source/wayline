@@ -4411,13 +4411,23 @@ mod part_plan_tests {
             let part: OverviewPart = serde_json::from_slice(&ask(plan).unwrap()).unwrap();
             assert_eq!(part.series.answers.len(), plan.buckets(), "{range:?}");
         }
+        // Each one ends where the overview's own plan for that bucket size ends, so that nothing
+        // but the plan's shape can refuse it.
+        let minutes = Plan::new(Range::Hour, now);
+        let fives = Plan::new(Range::Day, now);
         let week = Plan::new(Range::Week, now);
         for (plan, what) in [
-            (Plan { step_s: 60, ..week }, "7 days of minutes"),
             (
                 Plan {
-                    step_s: 300,
-                    ..week
+                    from_s: minutes.to_s - 7 * 86_400,
+                    ..minutes
+                },
+                "7 days of minutes",
+            ),
+            (
+                Plan {
+                    from_s: fives.to_s - 7 * 86_400,
+                    ..fives
                 },
                 "7 days of 5 minutes",
             ),
@@ -4437,7 +4447,10 @@ mod part_plan_tests {
             ),
         ] {
             let e = ask(plan).unwrap_err();
-            assert!(e.contains("plan") || e.contains("7 days"), "{what}: {e}");
+            assert!(
+                e.contains("aren't a plan the overview makes"),
+                "{what}: {e}"
+            );
         }
     }
 }

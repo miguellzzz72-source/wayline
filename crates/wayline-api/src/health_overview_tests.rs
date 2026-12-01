@@ -318,22 +318,37 @@ fn obs_045_the_schema_says_what_an_event_and_a_summary_have() {
     );
 }
 
-/// The fake backend, holding each overview until the test lets it go, counting the calls.
+/// How long a read is held, at most, by a test that releases every read itself.
+const HELD_FOR: std::time::Duration = std::time::Duration::from_secs(5);
+/// The same for a test whose assertions come after a stuck read has kept its turn for a while: long
+/// enough that a loaded machine can't end a stuck read by itself in the middle of them.
+const HELD_LONG: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// The fake backend, holding each overview until the test lets it go (or `hold` passes), counting
+/// the calls.
 struct Held {
     inner: Fake,
     calls: AtomicUsize,
     gate: Mutex<std::sync::mpsc::Receiver<()>>,
+    hold: std::time::Duration,
+}
+
+impl Held {
+    fn holding(gate: std::sync::mpsc::Receiver<()>, hold: std::time::Duration) -> Arc<Self> {
+        Arc::new(Self {
+            inner: Fake::default(),
+            calls: AtomicUsize::new(0),
+            gate: Mutex::new(gate),
+            hold,
+        })
+    }
 }
 
 impl Backend for Held {
     fake_reads!();
     fn health_overview(&self, range: Range, detail: Detail) -> Result<HealthOverview, Problem> {
         self.calls.fetch_add(1, Ordering::SeqCst);
-        let _ = self
-            .gate
-            .lock()
-            .unwrap()
-            .recv_timeout(std::time::Duration::from_secs(5));
+        let _ = self.gate.lock().unwrap().recv_timeout(self.hold);
         Ok(HealthOverview {
             range: range.label().into(),
             detail: detail.label().into(),
@@ -348,11 +363,7 @@ impl Backend for Held {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn obs_045_ten_requests_at_once_are_one_cluster_read() {
     let (tx, rx) = std::sync::mpsc::channel();
-    let backend = Arc::new(Held {
-        inner: Fake::default(),
-        calls: AtomicUsize::new(0),
-        gate: Mutex::new(rx),
-    });
+    let backend = Held::holding(rx, HELD_FOR);
     let memo = Arc::new(crate::health_overview::Memo::default());
     let router =
         crate::health_overview::routes_with(Arc::clone(&backend) as Shared, Arc::clone(&memo));
@@ -405,11 +416,7 @@ async fn obs_045_ten_requests_at_once_are_one_cluster_read() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn obs_045_callers_that_go_away_start_no_second_read() {
     let (tx, rx) = std::sync::mpsc::channel();
-    let backend = Arc::new(Held {
-        inner: Fake::default(),
-        calls: AtomicUsize::new(0),
-        gate: Mutex::new(rx),
-    });
+    let backend = Held::holding(rx, HELD_FOR);
     let memo = Arc::new(crate::health_overview::Memo::default());
     let router =
         crate::health_overview::routes_with(Arc::clone(&backend) as Shared, Arc::clone(&memo));
@@ -459,11 +466,7 @@ async fn wait_until(what: &str, mut holds: impl FnMut() -> bool) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn obs_045_at_most_two_overviews_are_worked_out_at_once() {
     let (tx, rx) = std::sync::mpsc::channel();
-    let backend = Arc::new(Held {
-        inner: Fake::default(),
-        calls: AtomicUsize::new(0),
-        gate: Mutex::new(rx),
-    });
+    let backend = Held::holding(rx, HELD_LONG);
     let memo = Arc::new(crate::health_overview::Memo::default());
     let router =
         crate::health_overview::routes_with(Arc::clone(&backend) as Shared, Arc::clone(&memo));
@@ -507,11 +510,7 @@ async fn obs_045_at_most_two_overviews_are_worked_out_at_once() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn obs_045_an_overview_past_its_limit_answers_503_and_keeps_its_turn() {
     let (tx, rx) = std::sync::mpsc::channel();
-    let backend = Arc::new(Held {
-        inner: Fake::default(),
-        calls: AtomicUsize::new(0),
-        gate: Mutex::new(rx),
-    });
+    let backend = Held::holding(rx, HELD_LONG);
     let memo = Arc::new(crate::health_overview::Memo::with_limit(
         std::time::Duration::from_millis(400),
     ));
@@ -555,6 +554,58 @@ async fn obs_045_an_overview_past_its_limit_answers_503_and_keeps_its_turn() {
         StatusCode::OK
     );
     assert_eq!(calls(), 3);
+}
+
+// REQ: OBS-045, CLU-004 (ADR-225) — a read that is still running is not forgotten when the time an
+// answer is kept passes: a question asked after that time, while the first read is still held,
+// waits for that read instead of starting a second one on a disk that is already slow, and the
+// answer is kept for that time from the moment it arrives (not from the moment it was asked for).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn obs_045_a_read_still_running_is_waited_for_past_the_time_an_answer_is_kept() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let backend = Held::holding(rx, HELD_LONG);
+    let ttl = std::time::Duration::from_millis(500);
+    let memo = Arc::new(crate::health_overview::Memo::with_ttl(ttl));
+    let router =
+        crate::health_overview::routes_with(Arc::clone(&backend) as Shared, Arc::clone(&memo));
+    let ask = |uri: &'static str| {
+        let r = router.clone();
+        tokio::spawn(async move {
+            r.oneshot(Request::get(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap()
+                .status()
+        })
+    };
+    let calls = || backend.calls.load(Ordering::SeqCst);
+    let one_hour = "/api/v1/health/overview?range=1h";
+    let first = ask(one_hour);
+    wait_until("the read started", || calls() == 1).await;
+    // The time an answer is kept passes, and the read is still held.
+    tokio::time::sleep(ttl * 3).await;
+    let second = ask(one_hour);
+    wait_until("both callers wait", || {
+        memo.waiting.load(Ordering::SeqCst) == 2
+    })
+    .await;
+    // A second read would have started by now (a bounded look: it can only fail one way).
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert_eq!(calls(), 1, "the read in progress is waited for");
+    let released = std::time::Instant::now();
+    tx.send(()).unwrap();
+    assert_eq!(first.await.unwrap(), StatusCode::OK);
+    assert_eq!(second.await.unwrap(), StatusCode::OK);
+    // Kept from the moment it arrived: the read began more than the time ago.
+    assert_eq!(ask(one_hour).await.unwrap(), StatusCode::OK);
+    if released.elapsed() < ttl {
+        // (On a machine that stalled for longer than that, the answer may really have expired.)
+        assert_eq!(calls(), 1, "the answer is kept from the moment it arrived");
+    }
+    // Past that time it is worked out again.
+    tokio::time::sleep(ttl + std::time::Duration::from_millis(100)).await;
+    tx.send(()).unwrap();
+    assert_eq!(ask(one_hour).await.unwrap(), StatusCode::OK);
+    assert_eq!(calls(), 2);
 }
 
 // REQ: OBS-045, OBS-035 (ADR-225) — a wall display's session reads the

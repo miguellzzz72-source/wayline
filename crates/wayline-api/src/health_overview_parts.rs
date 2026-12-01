@@ -77,6 +77,7 @@ impl PartQuery {
                 p.step_s
             ));
         }
+        // Belt and braces: the four ranges bound the count already; this guards the division.
         if span / p.step_s > MAX_BUCKETS as u64 {
             return Err(format!("more than {MAX_BUCKETS} buckets"));
         }
@@ -342,10 +343,10 @@ impl OverviewPart {
 
     /// REQ: CLU-004 (ADR-225) — at most `budget` bytes as JSON: the only byte guard. The caps
     /// hold a part to about 240 KiB in plain ASCII, but a character can take 4 bytes and a
-    /// control character 6 once escaped: then the oldest markers go first, then the least serious reasons (the most
-    /// serious stays, so the level doesn't change), then the peers, then the upstreams' answers
-    /// per bucket, then the quietest upstreams, each by halves. What is left (the counts per
-    /// bucket, the SLO minutes) is bounded by the plan.
+    /// control character 6 once escaped: then the oldest markers go first, then the least
+    /// serious reasons (the most serious stays, so the level doesn't change), then the peers,
+    /// then the upstreams' answers per bucket, then the quietest upstreams, each by halves.
+    /// What is left (the counts per bucket, the SLO minutes) is bounded by the plan.
     fn within(&mut self, budget: usize) {
         let size = |p: &Self| serde_json::to_vec(p).map_or(usize::MAX, |v| v.len());
         while size(self) > budget {

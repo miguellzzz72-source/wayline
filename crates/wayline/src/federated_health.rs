@@ -282,6 +282,59 @@ mod tests {
         assert_eq!(parts.len(), 1);
     }
 
+    // REQ: CLU-007, OBS-040 (ADR-225) — through `Federated::overview`: the whole cluster's overview
+    // counts the minutes a node that isn't answering shipped here (and not this node's own), and
+    // an overview scoped to some nodes counts none of them (it is about those nodes).
+    #[test]
+    fn obs_040_only_the_whole_clusters_overview_counts_shipped_minutes() {
+        use std::collections::HashSet;
+
+        use wayline_api::health_overview::Detail;
+        use wayline_cluster::net::Cluster;
+        use wayline_cluster::node::Identity;
+
+        let mut src = crate::http::tests::sources();
+        let db = Arc::new(wayline_store::rollup::Rollups::in_memory().unwrap());
+        src.rollups = Some(Arc::clone(&db));
+        let api = crate::api_backend::ApiBackend { src: Arc::new(src) };
+        let dir = tempfile::tempdir().unwrap();
+        let id = Identity::init(
+            dir.path(),
+            "home",
+            vec!["https://127.0.0.1:1".into()],
+            "k8s",
+        )
+        .unwrap();
+        let me = id.meta.node_id.clone();
+        let now = api.now_unix_seconds();
+        let minute = now - now % 60 - 60;
+        let ship = |node: &str, total: u32| {
+            let counts = wayline_telemetry::agg::Counts {
+                total,
+                ..Default::default()
+            };
+            db.put_shipped(node, &[(minute, wayline_store::rollup::encode(&counts))])
+                .unwrap();
+        };
+        ship("gone-pod", 7);
+        ship(&me, 1_000);
+        let whole = super::Federated::new(Arc::new(api), Cluster::new(id, "0.1.0"));
+        let scoped = whole.excluding(&HashSet::new());
+        let queries = |f: &super::Federated| {
+            f.overview(Range::Hour, Detail::Full)
+                .unwrap()
+                .signals
+                .resolution
+                .queries
+        };
+        assert_eq!(
+            queries(&whole),
+            queries(&scoped) + 7,
+            "the whole cluster adds the 7 of the node that isn't answering, and not this node's \
+             own 1,000; the scoped overview adds nothing"
+        );
+    }
+
     // REQ: OBS-040, CLU-002 (ADR-225) — a peer's error becomes one of a few fixed reasons: a peer on
     // an older build that doesn't know the read is "older version", never "history missing".
     #[test]
