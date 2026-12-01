@@ -538,7 +538,7 @@ if mode == "stopped":
     sys.exit(0 if missing.get("r") in ("not_connected", "timeout") and rows["r"]["history"] == "missing"
              and rows["r"]["state"] == "maintenance" else 1)
 PY
-ovok() { get "/api/v1/health/overview?range=1h$2" > "$E/ov.json" && python3 "$E/ov.py" "$E/ov.json" "$1"; }
+ovok() { get "/api/v1/health/overview?range=1h${2:-}" > "$E/ov.json" && python3 "$E/ov.py" "$E/ov.json" "$1"; }
 ok=""
 for _ in $(seq 30); do ovok both && { ok=1; break; }; sleep 1; done
 [ -n "$ok" ] || fail "the overview over both nodes: $(cat "$E/ov.json")"
