@@ -119,6 +119,19 @@ python3 bench/bench.py sustain --rate 100000 --duration 60
 ```
 The load generator needs spare cores beyond the server's workers; run it on the homelab, not the Pi.
 
+## Many source addresses (OBS-041)
+dnsperf sends every query from one address (127.0.0.1), so anything the server keeps per client sees one client. `multisource.py` sends the same corpus from many sources at once: each source is a socket bound to its own address in 127.0.0.0/8 (Linux accepts any of them on the loopback interface; no setup, no root), and queries go round-robin over the sources at a fixed total rate.
+
+```sh
+python3 bench/multisource.py --target 127.0.0.1:5300 --sources 4096 --rate 100000 --duration 660 --workers 8
+python3 bench/bench.py sources --sources 8 --rate 1000 --duration 5      # a functional check against the stack
+```
+It reads the corpora's own format (`--corpus cache-hot`, or `--queries FILE` with `name TYPE` lines), counts replies per source, and prints one JSON line: queries sent, replies, how many sources sent and how many got a reply, the loss, the achieved rate, and `lag_max_ms`, how far behind its schedule a worker fell (a worker that cannot keep up reports it; add `--workers`). The work is split over `--workers` processes, each with its share of the sources and the rate.
+
+`bench.py sources` starts the stub upstream and a server like the other modes, runs the sender, stops the server cleanly, and then reads the server's own query log (`wayline qlog search`): it passes when the log holds exactly as many distinct clients as there are sources and every source got a reply. It is a check that the sources reach the server, at a low rate; it is not a measurement.
+
+A run that is meant to exercise something that happens once in 5 minutes needs more than `make bench-smoke`'s 40 seconds from one address: use at least two of those intervals (11 minutes or more) and as many sources as the table you are testing holds (4,096 for the per-client table of the analytics), against a binary built before the change, one built after it, and a second copy of the first as the control.
+
 ## Results JSON (schema 1)
 Top level: `mode`, `started`, `git` (rev, dirty), `host` (cpu, cores, arch, kernel), `tools`,
 `params`, `server` (version, workers, `ready_ms`, `idle_rss_kib`, `peak_rss_kib`), `runs[]`, and
