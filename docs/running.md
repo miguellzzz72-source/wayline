@@ -3823,11 +3823,42 @@ The UI is part of the binary (about 100 KiB compressed). The page is served with
 - **Upstreams** by their configured name, never their address or URL: transport, groups, the worst circuit breaker and where it isn't closed, answers, share, success, and p95. One no node is configured with any more, that still has answers in the range, shows with its breaker `unknown` and isn't counted among the upstreams. Past 16, the quietest are summed into a row named `other` and marked `folded`.
 - **What changed** is the [change markers](#change-markers) of every node, newest first (50; a summary has the 10 newest, each as its kind, node, time, and English sentence); **checks** (certificates, blocklists, storage, listeners, dropped analytics events, alerts, configuration, clocks) appear only where a source exists, each at the level of the health reasons it covers and in the words of those reasons (for example "2 node(s) behind the primary's configuration").
 
-Parameters: `range` (`1h`, `6h` by default, `24h`, `7d`), `detail` (`full` by default, or `summary`: the verdict, the signals, the nodes that didn't answer and the 10 newest changes, at most 4 KB), and `scope` as for the other reads. Viewers, agents with `analytics:read`, and wall displays may read it. In a cluster the node you ask sends one read to every other node, which answers with what it has already summed (a few KiB on a home network, at most 256 KiB, and only for a range the overview itself asks for); a node that doesn't answer within 2 s is listed in `missingNodes` with why, and its row still shows what its heartbeats say. Each answer is worked out at most once every 10 s for a range, detail, and set of nodes, however many pages or agents ask at the same time, and at most two at once on a node (`Cache-Control: private, max-age=10`), on a thread apart from DNS; a caller that goes away doesn't stop it, and the next one gets it. Nothing on the query path changed for it.
+Parameters: `range` (`1h`, `6h` by default, `24h`, `7d`), `detail` (`full` by default, or `summary`: the verdict, the signals, the nodes that didn't answer and the 10 newest changes, at most 4 KB), and `scope` as for the other reads. Viewers, agents with `analytics:read`, and wall displays may read it. In a cluster the node you ask sends one read to every other node, which answers with what it has already summed (a few KiB on a home network, at most 256 KiB, and only for a range the overview itself asks for); a node that doesn't answer within 2 s is listed in `missingNodes` with why, and its row still shows what its heartbeats say. Each answer is worked out at most once every 10 s for a range, detail, and set of nodes, however many pages or agents ask at the same time, and at most two at once on a node (`Cache-Control: private, max-age=10`), on a thread apart from DNS; a caller that goes away doesn't stop it, and the next one gets it. An answer that takes longer than 20 s, the wait for its turn included (a stalled disk), is a 503 for the callers waiting for it, and the next question tries again. Nothing on the query path changed for it.
 
 During a staged rollout, a node still on the older version answers no part: it is listed as `older_version`, and its own reasons aren't in the overview's level (the headline says the level is from the nodes that answered, `healthy_partial` when they found nothing). The health icon still includes them: it reads every node's reasons with a read older versions know. The two agree again once every node is upgraded.
 
 What it can't see: answers a client rejects while the server reports success; a standalone node's own absence (ask it from elsewhere, or watch `up` in Prometheus); whether your devices fall back to a second resolver (run a [failover drill](#failover-drills)).
+
+**Reading the answer.** For a page, a script, or an agent that binds to it:
+- **Nodes are named by a label** (its pod, else its site, else its ID) wherever an answer names one: `nodes[].name`, an event's `node`, a reason's `node`, `missingNodes[].node`, and `nodes[].observer`. Join on `nodes[].name`, not on `id`; two nodes of one site with no pod name share a label.
+- **`nodes[].seenAgoSeconds`** is the age of the freshest heartbeat any node had from the node. It is 0 for the node you ask, and for a node whose part of the read arrived: the part shows it answered just now, whatever its last heartbeat's age.
+- **`signals.nodes.level`** comes from the health reasons about nodes (`node_down`, `not_serving`, `probe_failing`), not from the rows, so the two can differ: `node_down` also fires for a member that only the registry knows and that another node hears, whose row says `answering`. Show both.
+- **`missingNodes[].reason` is `error`** also when the node refused the request because its clock differs from yours by more than a minute, and when its part couldn't be read.
+- **`upstreams[].answers` has three states.** Left out: a node that counted the upstream didn't send its answers per bucket (each node sends them for its 8 busiest upstreams; `answersTotal` still holds every answer), and a summary has no rows. An array with `null` in a bucket no node has data for (a real 0 is a number). An array of nothing but `null`: the upstream has no answers in the range. Draw nothing for the first and the last.
+- **A summary's events** (`detail=summary`, the MCP tool) are their own type, `HealthSummary` with `SummaryEvent`: `tUnixMs` (Unix milliseconds: work out "ago" from `generatedUnixSeconds` in the same answer), `kind`, `level`, `node`, and `text.text` (the English sentence), and no `t`, `code`, `params`, or `href`. In the full answer every event has `t` and every sentence a `code`.
+
+**Reasons and their parameters.** Every health reason has a `code`, its English `summary`, and `params`: the numbers and names the summary is made of, so a page can say it in the reader's language. Numbers are whole or decimal; texts are names or words as written (show them as text, never as markup) and are cut at 64 characters in the overview. A reason from a node on an older version has no `params`: treat them as optional. In the overview's headline and detail sentences the reason's node is also the parameter `node`.
+
+| Code | Level | Parameters |
+|---|---|---|
+| `servfail_rate` | degraded from 5 %, severe from 25 % | `pct` (share of the last 5 minutes' queries, one decimal), `total` (those queries) |
+| `rate_limited` | degraded | `total` (queries rate-limited in the last 5 minutes) |
+| `disk_full` | degraded | `pct` (how full the data disk is, one decimal) |
+| `upstream_group_down` | severe | `group`, `upstreams` (the group's upstreams that don't answer, in one comma-joined text) |
+| `upstream_down` | degraded | `upstream` (its name), `state` (the circuit breaker's own word, `open` or `half_open`; the English sentence says `half-open`) |
+| `not_serving` | severe, degraded while another node serves | `cause` (`not_bound`: its listeners aren't bound or it is shutting down; `probes_fail`: every listener fails its own check), `listeners` (how many; only with `probes_fail`) |
+| `probe_failing` | degraded | `kind` (`listener`, `web_ui`, or `target`), `target` (the node's own listener or a `[probe]` target), `failures` (in a row) |
+| `cert_expiring` | degraded | `kind` (`listener` or `web_ui`), `target`, `days` (days left) |
+| `cert_expired` | severe | `kind` (`listener` or `web_ui`), `target`, `days` (days since it expired: a positive number, where `cert_expiring` counts the days left) |
+| `list_failing` | degraded | `list` (its name; the error is in `summary` only) |
+| `list_stale` | degraded | `list`, `days` (since its content last changed) |
+| `kubernetes_stale` | degraded | `seconds` (how old the workload table is) |
+| `node_down` | degraded | `seconds` (since the node was last heard) |
+| `sync_lag` | degraded | `versions` (how many configuration versions behind), `seconds` (for how long) |
+| `rollout_stuck` | degraded | `seconds` (how long no canary node has been online) |
+| `cluster_pinned` | degraded | `version` (the pinned version), `since` (RFC 3339), `by`, `reason` (the words given when pinning) |
+| `slo_burn` | degraded | `objective` (`availability` or `latency`), `alert` (`fast` or `slow`: the pair of windows that burns) |
+| `history_unavailable` | degraded, never severe | `op` (`open`, `write`, or `read`: what failed), `failures` (flushes in a row for `write`; errors since start for `open` and `read`) |
 
 ### Changing the configuration in the UI
 The Upstreams page (servers and upstream groups), the Lists page, and the Groups page each end with a **Manage** table: every entry with where it comes from.

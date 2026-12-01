@@ -3072,9 +3072,11 @@ pub struct HealthReason {
     /// In words, with the numbers.
     #[schema(example = "upstream quad9 isn't answering (its circuit breaker is open)")]
     pub summary: String,
-    /// REQ: OBS-040 (ADR-225) — the numbers and names `summary` is made of, by name, so a page
-    /// can say it in the reader's language from `code` (absent from reasons that have none, and
-    /// from nodes on older builds).
+    /// REQ: OBS-040 (ADR-225) — the numbers and names `summary` is made of, by name (the table
+    /// of every code's parameters is in the running guide's Service health section), so a page
+    /// can say it in the reader's language from `code`. Every reason this build raises has them
+    /// (at most 4); one from a node on an older build has none. Texts are names or words as
+    /// written, never markup.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub params: BTreeMap<String, crate::health_overview::CodedParam>,
     /// The node it's about (cluster nodes only).

@@ -8,9 +8,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::parts::{LAT_BUCKETS, OverviewPart};
 use super::{
-    CauseSeries, ClientsSignal, Coded, Detail, HealthOverview, LatencySignal, MAX_EVENTS,
-    MAX_NODES, MAX_UPSTREAMS, MissingNode, NodeRow, NodesSignal, OverviewCheck, OverviewEvent,
-    OverviewIncident, OverviewSeries, OverviewSignals, OverviewStatus, Plan, Range,
+    CauseSeries, ClientsSignal, Coded, Detail, HealthOverview, HealthSummary, LatencySignal,
+    MAX_EVENTS, MAX_NODES, MAX_UPSTREAMS, MissingNode, NodeRow, NodesSignal, OverviewCheck,
+    OverviewEvent, OverviewIncident, OverviewSeries, OverviewSignals, OverviewStatus, Plan, Range,
     ResolutionSignal, SUMMARY_BYTES, SUMMARY_EVENTS, UpstreamRow, UpstreamsSignal,
 };
 use crate::annotations_api::{KINDS, MAX_TEXT};
@@ -364,17 +364,11 @@ pub fn assemble(i: Inputs) -> HealthOverview {
 }
 
 /// REQ: OBS-045 (ADR-225) — a summary says each thing once, so a small cluster's fits whole:
-/// no `detail` (it repeats `reasons`), and each event as its English sentence for an agent: its
-/// `kind`, `level`, `node` and `tUnixMs` stay; its RFC 3339 time, its sentence's code (its
-/// `kind`), the parameters (the sentence's own words and numbers), and its web UI link go.
+/// no `detail` (it repeats `reasons`), and each event as its English sentence for an agent (a
+/// [`SummaryEvent`](super::SummaryEvent) when it is sent: its `kind`, `level`, `node`, and
+/// `tUnixMs`; not its RFC 3339 time, its sentence's code or parameters, or its web UI link).
 fn brief(o: &mut HealthOverview) {
     o.status.detail.clear();
-    for e in &mut o.events {
-        e.t.clear();
-        e.text.code.clear();
-        e.text.params.clear();
-        e.href = None;
-    }
 }
 
 /// What the freshest observer of a node heard from it.
@@ -571,7 +565,8 @@ fn node_rows(i: &Inputs, parts: &[&LabelledPart], full: bool) -> (Vec<NodeRow>, 
             } else {
                 "answering"
             };
-            let seen_ago = if n.this_node {
+            // A part that arrived is proof it answered just now: not its last heartbeat's age.
+            let seen_ago = if n.this_node || p.is_some() {
                 Some(0)
             } else {
                 Some(
@@ -1274,10 +1269,13 @@ fn checks(i: &Inputs, parts: &[&LabelledPart], reasons: &[HealthReason]) -> Vec<
     out
 }
 
-/// REQ: OBS-045 (ADR-225) — a summary within [`SUMMARY_BYTES`]: the oldest events go first,
-/// then the least serious reasons (the level and the headline always stay).
+/// REQ: OBS-045 (ADR-225) — a summary within [`SUMMARY_BYTES`] as it is sent ([`HealthSummary`]):
+/// the oldest events go first, then the least serious reasons (the level and the headline always
+/// stay).
 pub fn fit_summary(o: &mut HealthOverview) {
-    let size = |o: &HealthOverview| serde_json::to_vec(o).map_or(usize::MAX, |v| v.len());
+    let size = |o: &HealthOverview| {
+        serde_json::to_vec(&HealthSummary::from(o)).map_or(usize::MAX, |v| v.len())
+    };
     while size(o) > SUMMARY_BYTES {
         if o.events.pop().is_some() {
             o.truncated = true;

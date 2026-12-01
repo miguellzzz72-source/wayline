@@ -401,6 +401,11 @@ fn obs_040_nodes_say_what_was_measured() {
         ("answering", "heard")
     );
     assert_eq!(late.observer.as_deref(), Some("a1"));
+    assert_eq!(
+        late.seen_ago_seconds,
+        Some(0),
+        "the part's age (now), not its heartbeat's (40 s)"
+    );
     assert_eq!(row("sick").state, "not_answering");
     assert_eq!(row("w").state, "reachable");
     assert_eq!(row("w").role, "witness");
@@ -1032,7 +1037,7 @@ fn obs_045_a_summary_fits_4_kb() {
     let mut i = inputs(vec![("a", p)], view(false, vec![]), health(reasons));
     i.detail = Detail::Summary;
     let o = assemble(i);
-    let bytes = serde_json::to_vec(&o).unwrap().len();
+    let bytes = serde_json::to_vec(&HealthSummary::from(&o)).unwrap().len();
     assert!(bytes <= SUMMARY_BYTES, "{bytes} bytes");
     assert!(o.truncated);
     assert_eq!(o.status.level, "severe");
@@ -1053,6 +1058,7 @@ fn obs_045_a_summary_fits_4_kb() {
 // changes and a note, and no reason or newest event is left out. No `detail` (it repeats
 // `reasons`); each event as its English sentence (no RFC 3339 time, code, parameters, or link).
 #[test]
+#[allow(clippy::too_many_lines)] // one cluster's worth of fixtures, then what is sent
 fn obs_045_a_small_clusters_summary_isnt_cut() {
     let change = |seq: u64, node_ms: u64| Annotation {
         t: "2026-12-01T02:17:13.123Z".into(),
@@ -1113,29 +1119,45 @@ fn obs_045_a_small_clusters_summary_isnt_cut() {
         reason: "older_version".into(),
     }];
     let o = assemble(i);
-    let bytes = serde_json::to_vec(&o).unwrap().len();
+    let bytes = serde_json::to_vec(&HealthSummary::from(&o)).unwrap().len();
     eprintln!("obs_045: a two-node summary is {bytes} bytes");
     assert!(!o.truncated, "{bytes} bytes");
     assert_eq!(o.events.len(), SUMMARY_EVENTS);
     assert_eq!(o.status.reasons.len(), 4);
     assert!(o.status.detail.is_empty(), "it repeats reasons");
     assert_eq!(o.status.headline.code, "upstream_group_down");
-    let v = serde_json::to_value(&o).unwrap();
+    // What is sent: the summary's own type, each event with exactly these five fields.
+    let v = serde_json::to_value(HealthSummary::from(&o)).unwrap();
+    assert_eq!(v["detail"], "summary");
+    assert_eq!(v["events"].as_array().unwrap().len(), SUMMARY_EVENTS);
     for e in v["events"].as_array().unwrap() {
-        assert!(e.get("t").is_none() && e.get("tUnixMs").is_some(), "{e}");
-        assert!(
-            e["text"].get("code").is_none() && e.get("kind").is_some(),
-            "{e}"
-        );
-        assert!(
-            e["text"].get("params").is_none() && e.get("node").is_some(),
-            "{e}"
-        );
-        assert!(
-            e.get("href").is_none() && e["text"]["text"].is_string(),
-            "{e}"
-        );
+        let mut keys: Vec<&str> = e.as_object().unwrap().keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(keys, ["kind", "level", "node", "tUnixMs", "text"], "{e}");
+        let text: Vec<&str> = e["text"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(text, ["text"], "{e}");
+        assert!(e["tUnixMs"].is_u64() && e["node"].is_string(), "{e}");
     }
+    for field in [
+        "times",
+        "series",
+        "nodes",
+        "upstreams",
+        "checks",
+        "collectingSinceUnixSeconds",
+    ] {
+        assert!(v.get(field).is_none(), "{field}");
+    }
+    assert_eq!(
+        serde_json::from_value::<HealthSummary>(v).unwrap(),
+        HealthSummary::from(&o),
+        "it reads back as what it is"
+    );
     // A full answer keeps them all.
     let mut parts = Vec::new();
     let mut p = part("default");
@@ -1293,6 +1315,35 @@ fn obs_045_slo_counts_rebuild_what_the_burn_rates_read() {
         let (a, b) = sum(&buckets);
         assert_eq!(sum(&rebuilt), (2 * a, 2 * b), "{kind:?}");
     }
+}
+
+// REQ: OBS-040, OBS-042 (ADR-225) — `signals.nodes.level` comes from the health reasons about
+// nodes, not from the rows, so the two can differ: `node_down` still fires for a member that only
+// the registry knows and that another node hears, whose row says `answering` (the page shows both).
+#[test]
+fn obs_040_the_nodes_level_comes_from_the_reasons_not_the_rows() {
+    let mut me = node("a1", "primary", true);
+    me.this_node = true;
+    let mut far = node("far", "replica", false);
+    far.link = "none".into();
+    let mut sick = part("sick");
+    sick.peers = vec![PeerReport {
+        node_id: "far".into(),
+        up: true,
+        seen_ago_seconds: 2,
+        ready: true,
+        answers_last_minute: 60,
+        ..PeerReport::default()
+    }];
+    let o = assemble(inputs(
+        vec![("a1", part("a1")), ("sick", sick)],
+        view(true, vec![me, far, node("sick", "replica", true)]),
+        health(vec![reason("degraded", "node_down", Some("far"))]),
+    ));
+    let far = o.nodes.iter().find(|n| n.id == "far").unwrap();
+    assert_eq!(far.state, "answering", "another node hears it");
+    assert_eq!(o.signals.nodes.level, "degraded", "the reason's level");
+    assert_eq!(o.signals.nodes.answering, 3, "every row answers");
 }
 
 // REQ: OBS-040 (ADR-225) — the configuration check's words come from

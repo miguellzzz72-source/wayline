@@ -672,13 +672,10 @@ mod tests {
         assert_eq!(h.level, "degraded");
     }
 
-    // REQ: OBS-040, OBS-015 (ADR-225) — every reason carries the numbers and names its
-    // summary is made of, by name and at most 4 (what a part keeps), so a page can say it in the
-    // reader's language; a failing list's error stays in its summary only.
-    #[test]
-    #[allow(clippy::too_many_lines)] // one table of codes
-    fn obs_040_every_reason_carries_its_parameters() {
-        use wayline_api::health_overview::CodedParam as P;
+    /// One reason of every kind a node or the cluster raises, but `not_serving`, `slo_burn` and
+    /// `history_unavailable` (the tests that need them make them).
+    #[allow(clippy::too_many_lines)] // one fixture for every code
+    fn every_reason() -> Vec<HealthReason> {
         use wayline_api::model::{ClusterNode, ClusterPin, ClusterRollout};
         let list = |name: &str, error: Option<&str>, stale_days: Option<u64>| ListInfo {
             name: name.into(),
@@ -763,6 +760,17 @@ mod tests {
             host: None,
         };
         all.extend(cluster_reasons(&view));
+        all
+    }
+
+    // REQ: OBS-040, OBS-015 (ADR-225) — every reason carries the numbers and names its
+    // summary is made of, by name and at most 4 (what a part keeps), so a page can say it in the
+    // reader's language; a failing list's error stays in its summary only.
+    #[test]
+    #[allow(clippy::too_many_lines)] // one table of codes
+    fn obs_040_every_reason_carries_its_parameters() {
+        use wayline_api::health_overview::CodedParam as P;
+        let all = every_reason();
         let want: Vec<(&str, Vec<(&str, P)>)> = vec![
             (
                 "upstream_group_down",
@@ -858,6 +866,79 @@ mod tests {
         let ns = r.iter().find(|r| r.code == "not_serving").unwrap();
         assert_eq!(ns.params.get("cause"), Some(&P::from("probes_fail")));
         assert_eq!(ns.params.get("listeners"), Some(&P::from(2_u64)));
+    }
+
+    // REQ: OBS-040, OBS-015, DOC-001 (ADR-225) — the page's author finds every reason's parameters
+    // in one place: `docs/running.md` has a row for each of the 18 codes that names each of its
+    // parameters (the ones the code really sets, from the fixtures of the other tests).
+    #[test]
+    fn obs_040_the_reason_parameters_are_in_the_docs() {
+        use crate::rollup_errors::{Op, Unavailable};
+        // The table of parameters, not the Health section's table of when each reason is raised.
+        let docs = include_str!("../../../docs/running.md")
+            .split("**Reasons and their parameters.**")
+            .nth(1)
+            .expect("the running guide has the table of parameters");
+        let mut all = every_reason();
+        let mut down = local(&[], &[]);
+        down.serving = false;
+        all.extend(local_reasons(&down));
+        let dead = [
+            probe("udp://127.0.0.1:53", true, 2, None),
+            probe("tcp://127.0.0.1:53", true, 2, None),
+        ];
+        let mut l = local(&[], &[]);
+        l.probes = &dead;
+        all.extend(local_reasons(&l));
+        let mut web = probe("https://127.0.0.1:8053", true, 0, Some(5));
+        web.proto = crate::probes::API_PROTO.into();
+        let mut l = local(&[], &[]);
+        l.probes = std::slice::from_ref(&web);
+        all.extend(local_reasons(&l));
+        all.push(crate::rollup_errors::reason(&Unavailable {
+            op: Op::Write,
+            failures: 3,
+        }));
+        let burning: Vec<TimeBucket> = (0..360)
+            .map(|m| {
+                let mut b = TimeBucket {
+                    start_unix_seconds: 1_000_000 - 60 * (m + 1),
+                    total: 100,
+                    ..TimeBucket::default()
+                };
+                b.by_rcode.insert("SERVFAIL".into(), 100);
+                b
+            })
+            .collect();
+        all.extend(slo_reasons_from(
+            &wayline_api::slo::Settings {
+                enabled: true,
+                availability_target: 99.9,
+                latency_target: 99.0,
+                latency_ms: 250,
+                window_days: 30,
+            },
+            1_000_000,
+            &burning,
+        ));
+        let mut codes: Vec<&str> = all.iter().map(|r| r.code.as_str()).collect();
+        codes.sort_unstable();
+        codes.dedup();
+        assert_eq!(codes.len(), 18, "every code of OBS-015: {codes:?}");
+        for code in codes {
+            let row = docs
+                .lines()
+                .find(|l| l.starts_with(&format!("| `{code}` |")))
+                .unwrap_or_else(|| panic!("`docs/running.md` has no row for `{code}`"));
+            for r in all.iter().filter(|r| r.code == code) {
+                for key in r.params.keys() {
+                    assert!(
+                        row.contains(&format!("`{key}`")),
+                        "the row of `{code}` doesn't name `{key}`: {row}"
+                    );
+                }
+            }
+        }
     }
 
     // REQ: FLT-017 (ADR-150) — a watcher's table older than 15 minutes degrades, with the

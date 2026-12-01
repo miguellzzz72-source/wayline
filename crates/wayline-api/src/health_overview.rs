@@ -61,7 +61,8 @@ pub struct OverviewParams {
     pub range: Option<String>,
     /// `full` (the default: every series, node and upstream row, event, and check) or `summary`
     /// (the level and its reasons, the signals, the nodes that didn't answer, and the 10 newest
-    /// events, at most 4 KB as JSON: what the MCP tool `health_overview` reads).
+    /// events, at most 4 KB as JSON, in its own shape, `HealthSummary`: what the MCP tool
+    /// `health_overview` reads).
     #[param(example = "summary")]
     pub detail: Option<String>,
     /// `cluster` (default, every node), `site:<name>`, `node:<name or ID>`, or `node:local`
@@ -213,9 +214,8 @@ impl Plan {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct Coded {
-    /// Stable, e.g. `all_healthy`, `upstream_down`, `servfail_rate`. Left out only in a
-    /// summary's events (an event's sentence is coded by its `kind`).
-    #[serde(default, skip_serializing_if = "String::is_empty")]
+    /// Stable, e.g. `all_healthy`, `upstream_down`, `servfail_rate`. Always there (a summary's
+    /// events don't use this type: see `SummaryEvent`).
     #[schema(example = "upstream_down")]
     pub code: String,
     /// The numbers and names the sentence needs. Names (nodes, upstreams, lists) are data: show
@@ -300,7 +300,7 @@ pub struct HealthOverview {
     /// `1h`, `6h`, `24h`, or `7d`.
     #[schema(example = "6h")]
     pub range: String,
-    /// `full` or `summary`.
+    /// `full`.
     #[schema(example = "full")]
     pub detail: String,
     /// The first bucket's start and the end of the last (Unix seconds). The last bucket holds
@@ -330,8 +330,7 @@ pub struct HealthOverview {
     /// row named `other`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub upstreams: Vec<UpstreamRow>,
-    /// What changed in the range, newest first: the change markers (at most 50; a summary has
-    /// the 10 newest).
+    /// What changed in the range, newest first: the change markers (at most 50).
     pub events: Vec<OverviewEvent>,
     /// The slow-moving supporting checks (`full` only).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -340,8 +339,8 @@ pub struct HealthOverview {
     /// answering or not) is still in `nodes`: their history is what's missing.
     pub missing_nodes: Vec<MissingNode>,
     /// A summary left something out to stay within 4 KB (the oldest events first, then the
-    /// least serious reasons).
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    /// least serious reasons). Carried to `HealthSummary`: a full answer never has it.
+    #[serde(skip)]
     pub truncated: bool,
 }
 
@@ -361,7 +360,8 @@ pub struct OverviewStatus {
     pub level: String,
     /// One sentence: the most serious reason, or `all_healthy`.
     pub headline: Coded,
-    /// Up to two more reasons, in order.
+    /// Up to two more reasons after the headline, in order (`full` only: a summary says each
+    /// thing once, and `reasons` has them all).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub detail: Vec<Coded>,
     /// The newest problem in the range that has since cleared, judged with OBS-015's own
@@ -452,7 +452,9 @@ pub struct LatencySignal {
 #[serde(rename_all = "camelCase")]
 pub struct NodesSignal {
     /// The worst level among the OBS-015 reasons about nodes answering (`node_down`,
-    /// `not_serving`, `probe_failing`).
+    /// `not_serving`, `probe_failing`): not worked out from the rows, so the two can differ
+    /// (`node_down` also fires for a member only the registry knows, which another node hears
+    /// and whose row says `answering`): show both.
     #[schema(example = "healthy")]
     pub level: String,
     /// Nodes that answer DNS (witnesses don't, and aren't counted).
@@ -551,7 +553,9 @@ pub struct CauseSeries {
 pub struct NodeRow {
     /// Its node ID (`local` for a standalone node).
     pub id: String,
-    /// Its pod, else its site, else its ID: as every other page names it.
+    /// Its pod, else its site, else its ID: as every other page names it. This label is also
+    /// how an event's `node`, a reason's `node`, `missingNodes[].node`, and `observer` name a
+    /// node: join on `name`, not on `id`. Two nodes of one site that have no pod name share it.
     pub name: String,
     /// `primary`, `replica`, `resolver` (a Kubernetes resolver pod), `witness` (votes only), or
     /// `standalone`.
@@ -582,7 +586,9 @@ pub struct NodeRow {
     /// absent when no node that answered hears it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub observer: Option<String>,
-    /// Since the freshest heartbeat any node had from it (0 for this node).
+    /// Since the freshest heartbeat any node had from it; 0 for this node, and for a node whose
+    /// part of the read arrived (that shows it answered just now, whatever its last heartbeat's
+    /// age).
     pub seen_ago_seconds: Option<u64>,
     /// What its last heartbeat said: answers in the last minute, its listener probes failing,
     /// ready to serve.
@@ -655,9 +661,11 @@ pub struct UpstreamRow {
     /// The nodes where it isn't `closed`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub benched_on: Vec<String>,
-    /// Answers it was asked for, per bucket (`full` only); null in a bucket no node has data
-    /// for. Left out when a node that counted it didn't send its answers per bucket (each node
-    /// sends them for its 8 busiest upstreams): `answersTotal` still holds every answer.
+    /// Answers it was asked for, per bucket. Three states: left out when a node that counted it
+    /// didn't send its answers per bucket (each node sends them for its 8 busiest upstreams;
+    /// `answersTotal` still holds every answer); an array with null in a bucket no node has
+    /// data for (a real 0 is a number); an array of nothing but null when it had no answers in
+    /// the range. Draw nothing for the first and the last.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub answers: Vec<Option<u64>>,
     /// Answers it was asked for over the range.
@@ -674,8 +682,7 @@ pub struct UpstreamRow {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct OverviewEvent {
-    /// When, RFC 3339 (left out in a summary) and Unix milliseconds.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
+    /// When, RFC 3339, and Unix milliseconds.
     pub t: String,
     pub t_unix_ms: u64,
     /// The change marker's kind (`config.applied`, `upstream.breaker`, ...).
@@ -685,13 +692,111 @@ pub struct OverviewEvent {
     #[schema(example = "degraded")]
     pub level: String,
     pub text: Coded,
-    /// The node it happened on.
+    /// The node it happened on, by its label (see `NodeRow.name`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub node: Option<String>,
-    /// Where the web UI shows more: always a `#/…` path (anything else is left out; none in a
-    /// summary, whose events carry their English sentence only).
+    /// Where the web UI shows more: always a `#/…` path (anything else is left out).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub href: Option<String>,
+}
+
+/// REQ: OBS-045 (ADR-225) — one change in a summary: its kind, level, node, time, and English
+/// sentence, and nothing else (a summary says each thing once and fits 4 KB).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SummaryEvent {
+    /// When, Unix milliseconds: work out "ago" from the answer's `generatedUnixSeconds`.
+    pub t_unix_ms: u64,
+    /// The change marker's kind (`config.applied`, `upstream.breaker`, ...).
+    #[schema(example = "upstream.breaker")]
+    pub kind: String,
+    /// `info`, `healthy` (something recovered), `degraded`, or `severe`.
+    #[schema(example = "degraded")]
+    pub level: String,
+    /// The sentence in English.
+    pub text: SummaryText,
+    /// The node it happened on, by its label (see `NodeRow.name` of the full answer).
+    pub node: String,
+}
+
+/// A summary event's sentence: its English words only (no code, and no parameters).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SummaryText {
+    #[schema(example = "upstream quad9 isn't answering (its circuit breaker is open)")]
+    pub text: String,
+}
+
+/// REQ: OBS-045 (ADR-225) — the overview with `detail=summary`, at most 4 KB as JSON: what the MCP
+/// tool `health_overview` reads. The verdict, the signals, the nodes whose part is missing, and
+/// the 10 newest changes as plain sentences. No series, node rows, upstream rows, or checks.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct HealthSummary {
+    /// When it was worked out (RFC 3339). Answers are kept 10 s, so it can be that old.
+    pub generated_at: String,
+    pub generated_unix_seconds: u64,
+    /// `1h`, `6h`, `24h`, or `7d`.
+    #[schema(example = "6h")]
+    pub range: String,
+    /// `summary`.
+    #[schema(example = "summary")]
+    pub detail: String,
+    /// The first bucket's start and the end of the last (Unix seconds).
+    pub from_unix_seconds: u64,
+    pub to_unix_seconds: u64,
+    pub step_seconds: u64,
+    pub status: OverviewStatus,
+    pub signals: OverviewSignals,
+    /// The 10 newest changes, newest first.
+    pub events: Vec<SummaryEvent>,
+    /// Nodes whose part of the read is missing, and why.
+    pub missing_nodes: Vec<MissingNode>,
+    /// Something was left out to stay within 4 KB (the oldest events first, then the least
+    /// serious reasons).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub truncated: bool,
+}
+
+impl From<&HealthOverview> for HealthSummary {
+    fn from(o: &HealthOverview) -> Self {
+        Self {
+            generated_at: o.generated_at.clone(),
+            generated_unix_seconds: o.generated_unix_seconds,
+            range: o.range.clone(),
+            detail: o.detail.clone(),
+            from_unix_seconds: o.from_unix_seconds,
+            to_unix_seconds: o.to_unix_seconds,
+            step_seconds: o.step_seconds,
+            status: o.status.clone(),
+            signals: o.signals.clone(),
+            events: o
+                .events
+                .iter()
+                .map(|e| SummaryEvent {
+                    t_unix_ms: e.t_unix_ms,
+                    kind: e.kind.clone(),
+                    level: e.level.clone(),
+                    text: SummaryText {
+                        text: e.text.text.clone(),
+                    },
+                    node: e.node.clone().unwrap_or_default(),
+                })
+                .collect(),
+            missing_nodes: o.missing_nodes.clone(),
+            truncated: o.truncated,
+        }
+    }
+}
+
+/// What `GET /api/v1/health/overview` answers: the overview, or with `detail=summary` the
+/// summary. Both are serialized from their own types (`Answer::of`); this names the choice for
+/// the schema.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+#[serde(untagged)]
+pub enum OverviewAnswer {
+    Full(Box<HealthOverview>),
+    Summary(Box<HealthSummary>),
 }
 
 /// REQ: OBS-040 — one supporting check, only where a source exists.
@@ -720,7 +825,9 @@ pub struct MissingNode {
     pub node: String,
     /// `not_connected`, `timeout` (no answer within 2 s), `refused` (this node had too many
     /// cluster reads waiting), `too_large` (its answer was over what a read may hold),
-    /// `older_version` (it runs a build without this read), or `error`.
+    /// `older_version` (it runs a build without this read), or `error` (anything else: also a
+    /// node that refused the request because its clock differs from this node's by more than a
+    /// minute, and a part that couldn't be read).
     #[schema(example = "timeout")]
     pub reason: String,
 }
@@ -737,13 +844,14 @@ pub struct MissingNode {
 /// apart: a node whose part of the read is missing is in `missingNodes` with why, and its row
 /// still says whether it answers. Upstreams are named, never addressed. The answer is worked out
 /// at most once every 10 s for each range, detail, and scope (`Cache-Control: private,
-/// max-age=10`). `detail=summary` is at most 4 KB. Example:
+/// max-age=10`). `detail=summary` is at most 4 KB, in its own shape (`HealthSummary`, whose
+/// events are `SummaryEvent`s). An answer that takes longer than 20 s is a 503. Example:
 /// `GET /api/v1/health/overview?range=1h&detail=summary`.
 #[utoipa::path(get, path = "/api/v1/health/overview", tag = "system", params(OverviewParams),
     responses(
-        (status = 200, body = HealthOverview, description = "The overview."),
+        (status = 200, body = OverviewAnswer, description = "The overview (`HealthOverview`), or with `detail=summary` the summary (`HealthSummary`)."),
         (status = 400, body = Problem, description = "Invalid request: problem+json says which parameter and how to fix it."),
-        (status = 503, body = Problem, description = "The overview isn't available on this node.")))]
+        (status = 503, body = Problem, description = "The overview isn't available on this node, or took longer than 20 s to work out.")))]
 pub(crate) async fn health_overview(
     State((b, memo)): State<(Shared, Arc<Memo>)>,
     Query(p): Query<OverviewParams>,
@@ -793,8 +901,14 @@ pub(crate) struct Answer {
 
 impl Answer {
     fn of(mut o: HealthOverview) -> Result<Self, Problem> {
+        // A summary is its own type, so its events carry only what a summary has.
         let json = |o: &HealthOverview| {
-            serde_json::to_vec(o)
+            let bytes = if o.detail == Detail::Summary.label() {
+                serde_json::to_vec(&HealthSummary::from(o))
+            } else {
+                serde_json::to_vec(o)
+            };
+            bytes
                 .map(Bytes::from)
                 .map_err(|e| Problem::internal(format!("the overview doesn't serialize: {e}")))
         };

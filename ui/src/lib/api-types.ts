@@ -1736,7 +1736,8 @@ export interface paths {
          *     apart: a node whose part of the read is missing is in `missingNodes` with why, and its row
          *     still says whether it answers. Upstreams are named, never addressed. The answer is worked out
          *     at most once every 10 s for each range, detail, and scope (`Cache-Control: private,
-         *     max-age=10`). `detail=summary` is at most 4 KB. Example:
+         *     max-age=10`). `detail=summary` is at most 4 KB, in its own shape (`HealthSummary`, whose
+         *     events are `SummaryEvent`s). An answer that takes longer than 20 s is a 503. Example:
          *     `GET /api/v1/health/overview?range=1h&detail=summary`.
          */
         get: operations["health_overview"];
@@ -4542,11 +4543,11 @@ export interface components {
          */
         Coded: {
             /**
-             * @description Stable, e.g. `all_healthy`, `upstream_down`, `servfail_rate`. Left out only in a
-             *     summary's events (an event's sentence is coded by its `kind`).
+             * @description Stable, e.g. `all_healthy`, `upstream_down`, `servfail_rate`. Always there (a summary's
+             *     events don't use this type: see `SummaryEvent`).
              * @example upstream_down
              */
-            code?: string;
+            code: string;
             /**
              * @description The numbers and names the sentence needs. Names (nodes, upstreams, lists) are data: show
              *     them as written, never as markup.
@@ -5410,14 +5411,11 @@ export interface components {
              */
             collectingSinceUnixSeconds?: number | null;
             /**
-             * @description `full` or `summary`.
+             * @description `full`.
              * @example full
              */
             detail: string;
-            /**
-             * @description What changed in the range, newest first: the change markers (at most 50; a summary has
-             *     the 10 newest).
-             */
+            /** @description What changed in the range, newest first: the change markers (at most 50). */
             events: components["schemas"]["OverviewEvent"][];
             /**
              * Format: int64
@@ -5456,11 +5454,6 @@ export interface components {
             /** Format: int64 */
             toUnixSeconds: number;
             /**
-             * @description A summary left something out to stay within 4 KB (the oldest events first, then the
-             *     least serious reasons).
-             */
-            truncated?: boolean;
-            /**
              * @description Every upstream by name, busiest first (`full` only; at most 16, the rest summed into one
              *     row named `other`).
              */
@@ -5487,9 +5480,11 @@ export interface components {
             /** @description The node it's about (cluster nodes only). */
             node?: string | null;
             /**
-             * @description REQ: OBS-040 (ADR-225) — the numbers and names `summary` is made of, by name, so a page
-             *     can say it in the reader's language from `code` (absent from reasons that have none, and
-             *     from nodes on older builds).
+             * @description REQ: OBS-040 (ADR-225) — the numbers and names `summary` is made of, by name (the table
+             *     of every code's parameters is in the running guide's Service health section), so a page
+             *     can say it in the reader's language from `code`. Every reason this build raises has them
+             *     (at most 4); one from a node on an older build has none. Texts are names or words as
+             *     written, never markup.
              */
             params?: {
                 [key: string]: components["schemas"]["CodedParam"];
@@ -5499,6 +5494,47 @@ export interface components {
              * @example upstream quad9 isn't answering (its circuit breaker is open)
              */
             summary: string;
+        };
+        /**
+         * @description REQ: OBS-045 (ADR-225) — the overview with `detail=summary`, at most 4 KB as JSON: what the MCP
+         *     tool `health_overview` reads. The verdict, the signals, the nodes whose part is missing, and
+         *     the 10 newest changes as plain sentences. No series, node rows, upstream rows, or checks.
+         */
+        HealthSummary: {
+            /**
+             * @description `summary`.
+             * @example summary
+             */
+            detail: string;
+            /** @description The 10 newest changes, newest first. */
+            events: components["schemas"]["SummaryEvent"][];
+            /**
+             * Format: int64
+             * @description The first bucket's start and the end of the last (Unix seconds).
+             */
+            fromUnixSeconds: number;
+            /** @description When it was worked out (RFC 3339). Answers are kept 10 s, so it can be that old. */
+            generatedAt: string;
+            /** Format: int64 */
+            generatedUnixSeconds: number;
+            /** @description Nodes whose part of the read is missing, and why. */
+            missingNodes: components["schemas"]["MissingNode"][];
+            /**
+             * @description `1h`, `6h`, `24h`, or `7d`.
+             * @example 6h
+             */
+            range: string;
+            signals: components["schemas"]["OverviewSignals"];
+            status: components["schemas"]["OverviewStatus"];
+            /** Format: int64 */
+            stepSeconds: number;
+            /** Format: int64 */
+            toUnixSeconds: number;
+            /**
+             * @description Something was left out to stay within 4 KB (the oldest events first, then the least
+             *     serious reasons).
+             */
+            truncated?: boolean;
         };
         /** @description REQ: OBS-029 — queries per slot. */
         Heatmap: {
@@ -7050,7 +7086,9 @@ export interface components {
             /**
              * @description `not_connected`, `timeout` (no answer within 2 s), `refused` (this node had too many
              *     cluster reads waiting), `too_large` (its answer was over what a read may hold),
-             *     `older_version` (it runs a build without this read), or `error`.
+             *     `older_version` (it runs a build without this read), or `error` (anything else: also a
+             *     node that refused the request because its clock differs from this node's by more than a
+             *     minute, and a part that couldn't be read).
              * @example timeout
              */
             reason: string;
@@ -7296,7 +7334,11 @@ export interface components {
             lagSeconds?: number | null;
             /** @description Where its main cluster link goes: not available yet (always null). */
             link?: string | null;
-            /** @description Its pod, else its site, else its ID: as every other page names it. */
+            /**
+             * @description Its pod, else its site, else its ID: as every other page names it. This label is also
+             *     how an event's `node`, a reason's `node`, `missingNodes[].node`, and `observer` name a
+             *     node: join on `name`, not on `id`. Two nodes of one site that have no pod name share it.
+             */
             name: string;
             /**
              * @description Whose observation `contact` and `state` come from: this node (it hears it, or its part
@@ -7332,7 +7374,9 @@ export interface components {
             runs?: components["schemas"]["NodeRun"][];
             /**
              * Format: int64
-             * @description Since the freshest heartbeat any node had from it (0 for this node).
+             * @description Since the freshest heartbeat any node had from it; 0 for this node, and for a node whose
+             *     part of the read arrived (that shows it answered just now, whatever its last heartbeat's
+             *     age).
              */
             seenAgoSeconds?: number | null;
             site: string;
@@ -7491,7 +7535,9 @@ export interface components {
             answering: number;
             /**
              * @description The worst level among the OBS-015 reasons about nodes answering (`node_down`,
-             *     `not_serving`, `probe_failing`).
+             *     `not_serving`, `probe_failing`): not worked out from the rows, so the two can differ
+             *     (`node_down` also fires for a member only the registry knows, which another node hears
+             *     and whose row says `answering`): show both.
              * @example healthy
              */
             level: string;
@@ -7574,6 +7620,12 @@ export interface components {
              */
             retryBursts: number;
         };
+        /**
+         * @description What `GET /api/v1/health/overview` answers: the overview, or with `detail=summary` the
+         *     summary. Both are serialized from their own types (`Answer::of`); this names the choice for
+         *     the schema.
+         */
+        OverviewAnswer: components["schemas"]["HealthOverview"] | components["schemas"]["HealthSummary"];
         /** @description REQ: OBS-040 — one supporting check, only where a source exists. */
         OverviewCheck: {
             /**
@@ -7597,10 +7649,7 @@ export interface components {
         };
         /** @description REQ: OBS-040, OBS-033 — one change in the range. */
         OverviewEvent: {
-            /**
-             * @description Where the web UI shows more: always a `#/…` path (anything else is left out; none in a
-             *     summary, whose events carry their English sentence only).
-             */
+            /** @description Where the web UI shows more: always a `#/…` path (anything else is left out). */
             href?: string | null;
             /**
              * @description The change marker's kind (`config.applied`, `upstream.breaker`, ...).
@@ -7612,10 +7661,10 @@ export interface components {
              * @example degraded
              */
             level: string;
-            /** @description The node it happened on. */
+            /** @description The node it happened on, by its label (see `NodeRow.name`). */
             node?: string | null;
-            /** @description When, RFC 3339 (left out in a summary) and Unix milliseconds. */
-            t?: string;
+            /** @description When, RFC 3339, and Unix milliseconds. */
+            t: string;
             /** Format: int64 */
             tUnixMs: number;
             text: components["schemas"]["Coded"];
@@ -7672,7 +7721,10 @@ export interface components {
         };
         /** @description REQ: OBS-040, OBS-015 — the verdict: OBS-015's level and reasons, put in one sentence. */
         OverviewStatus: {
-            /** @description Up to two more reasons, in order. */
+            /**
+             * @description Up to two more reasons after the headline, in order (`full` only: a summary says each
+             *     thing once, and `reasons` has them all).
+             */
             detail?: components["schemas"]["Coded"][];
             earlier?: components["schemas"]["OverviewIncident"] | null;
             /** @description One sentence: the most serious reason, or `all_healthy`. */
@@ -8609,6 +8661,36 @@ export interface components {
             /** Format: int64 */
             toUnixSeconds: number;
         };
+        /**
+         * @description REQ: OBS-045 (ADR-225) — one change in a summary: its kind, level, node, time, and English
+         *     sentence, and nothing else (a summary says each thing once and fits 4 KB).
+         */
+        SummaryEvent: {
+            /**
+             * @description The change marker's kind (`config.applied`, `upstream.breaker`, ...).
+             * @example upstream.breaker
+             */
+            kind: string;
+            /**
+             * @description `info`, `healthy` (something recovered), `degraded`, or `severe`.
+             * @example degraded
+             */
+            level: string;
+            /** @description The node it happened on, by its label (see `NodeRow.name` of the full answer). */
+            node: string;
+            /**
+             * Format: int64
+             * @description When, Unix milliseconds: work out "ago" from the answer's `generatedUnixSeconds`.
+             */
+            tUnixMs: number;
+            /** @description The sentence in English. */
+            text: components["schemas"]["SummaryText"];
+        };
+        /** @description A summary event's sentence: its English words only (no code, and no parameters). */
+        SummaryText: {
+            /** @example upstream quad9 isn't answering (its circuit breaker is open) */
+            text: string;
+        };
         /** @description REQ: OPS-011 (ADR-156) — `POST /system/support-package`: what the package should hold. */
         SupportPackageRequest: {
             /**
@@ -9012,9 +9094,11 @@ export interface components {
         /** @description REQ: OBS-040 — one upstream, by its configured name, every node together. */
         UpstreamRow: {
             /**
-             * @description Answers it was asked for, per bucket (`full` only); null in a bucket no node has data
-             *     for. Left out when a node that counted it didn't send its answers per bucket (each node
-             *     sends them for its 8 busiest upstreams): `answersTotal` still holds every answer.
+             * @description Answers it was asked for, per bucket. Three states: left out when a node that counted it
+             *     didn't send its answers per bucket (each node sends them for its 8 busiest upstreams;
+             *     `answersTotal` still holds every answer); an array with null in a bucket no node has
+             *     data for (a real 0 is a number); an array of nothing but null when it had no answers in
+             *     the range. Draw nothing for the first and the last.
              */
             answers?: (number | null)[];
             /**
@@ -12662,7 +12746,8 @@ export interface operations {
                 /**
                  * @description `full` (the default: every series, node and upstream row, event, and check) or `summary`
                  *     (the level and its reasons, the signals, the nodes that didn't answer, and the 10 newest
-                 *     events, at most 4 KB as JSON: what the MCP tool `health_overview` reads).
+                 *     events, at most 4 KB as JSON, in its own shape, `HealthSummary`: what the MCP tool
+                 *     `health_overview` reads).
                  * @example summary
                  */
                 detail?: string;
@@ -12679,13 +12764,13 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description The overview. */
+            /** @description The overview (`HealthOverview`), or with `detail=summary` the summary (`HealthSummary`). */
             200: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HealthOverview"];
+                    "application/json": components["schemas"]["OverviewAnswer"];
                 };
             };
             /** @description Invalid request: problem+json says which parameter and how to fix it. */
@@ -12697,7 +12782,7 @@ export interface operations {
                     "application/json": components["schemas"]["Problem"];
                 };
             };
-            /** @description The overview isn't available on this node. */
+            /** @description The overview isn't available on this node, or took longer than 20 s to work out. */
             503: {
                 headers: {
                     [name: string]: unknown;

@@ -4,7 +4,7 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::*;
-use crate::health_overview::{Coded, Detail, HealthOverview, OverviewStatus, Range};
+use crate::health_overview::{Coded, Detail, HealthOverview, OverviewEvent, OverviewStatus, Range};
 
 /// The fake backend, answering the overview with a fixed one, counting the calls.
 #[derive(Default)]
@@ -20,6 +20,16 @@ impl Backend for Overviewing {
         Ok(HealthOverview {
             range: range.label().into(),
             detail: detail.label().into(),
+            events: vec![OverviewEvent {
+                t: "2026-12-01T02:17:13.123Z".into(),
+                t_unix_ms: 1_796_091_433_123,
+                kind: "config.applied".into(),
+                level: "info".into(),
+                text: Coded::new("config.applied", "configuration 7 applied")
+                    .with("seq", 7_u64),
+                node: Some("pi".into()),
+                href: Some("#/settings?tab=history".into()),
+            }],
             status: OverviewStatus {
                 level: "degraded".into(),
                 headline: Coded::new(
@@ -186,6 +196,126 @@ async fn obs_045_the_mcp_tool_reads_the_summary() {
     let v = mcp_call(&app, &other, "health_overview", serde_json::json!({})).await;
     assert_eq!(v["result"]["isError"], true, "{v}");
     assert!(v.to_string().contains("analytics:read"), "{v}");
+}
+
+// REQ: OBS-045 (ADR-225) — over HTTP, `detail=summary` is sent as its own type: each event has its
+// kind, level, node, time in milliseconds, and English sentence, and no RFC 3339 time, code,
+// parameters, or link; the full answer keeps all of them, so every event has its time and every
+// sentence its code.
+#[tokio::test]
+async fn obs_045_a_summary_is_sent_as_its_own_type() {
+    let backend = Arc::new(Overviewing::default());
+    let app = app_over(Arc::clone(&backend) as Shared);
+    let keys = |v: &serde_json::Value| {
+        let mut k: Vec<String> = v.as_object().unwrap().keys().cloned().collect();
+        k.sort_unstable();
+        k
+    };
+    let (status, _, v) = get_as(
+        &app,
+        &app.bearer,
+        "/api/v1/health/overview?range=1h&detail=summary",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    let e = &v["events"][0];
+    assert_eq!(keys(e), ["kind", "level", "node", "tUnixMs", "text"], "{e}");
+    assert_eq!(keys(&e["text"]), ["text"], "{e}");
+    assert_eq!(e["text"]["text"], "configuration 7 applied");
+    for field in [
+        "times",
+        "series",
+        "nodes",
+        "upstreams",
+        "checks",
+        "nodesOmitted",
+    ] {
+        assert!(v.get(field).is_none(), "a summary has no {field}");
+    }
+    let summary: crate::health_overview::HealthSummary = serde_json::from_value(v).unwrap();
+    assert_eq!(summary.events[0].node, "pi");
+    let (status, _, v) = get_as(&app, &app.bearer, "/api/v1/health/overview?range=1h").await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    let e = &v["events"][0];
+    assert_eq!(
+        keys(e),
+        ["href", "kind", "level", "node", "t", "tUnixMs", "text"],
+        "{e}"
+    );
+    assert_eq!(e["text"]["code"], "config.applied");
+    assert_eq!(v["status"]["headline"]["code"], "list_failing");
+    assert!(v.get("truncated").is_none(), "only a summary can be cut");
+}
+
+// REQ: OBS-045, API-001 (ADR-225) — the schema says what is there: an event of the full answer
+// always has its time and a sentence its code; a summary's event is its own type with its five
+// fields, all required (nothing optional that is never there); the route's 200 is the overview
+// or the summary.
+#[test]
+fn obs_045_the_schema_says_what_an_event_and_a_summary_have() {
+    let doc: serde_json::Value =
+        serde_json::from_str(&crate::generated_openapi_document()).unwrap();
+    let schema = |name: &str| doc["components"]["schemas"][name].clone();
+    let names = |v: &serde_json::Value| -> Vec<String> {
+        let mut k: Vec<String> = v
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_str().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default();
+        k.sort_unstable();
+        k
+    };
+    let properties = |name: &str| -> Vec<String> {
+        let mut k: Vec<String> = schema(name)["properties"]
+            .as_object()
+            .map(|m| m.keys().cloned().collect())
+            .unwrap_or_default();
+        k.sort_unstable();
+        k
+    };
+    let required = |name: &str| names(&schema(name)["required"]);
+    let five = ["kind", "level", "node", "tUnixMs", "text"];
+    assert_eq!(properties("SummaryEvent"), five);
+    assert_eq!(
+        required("SummaryEvent"),
+        five,
+        "every field is always there"
+    );
+    assert_eq!(properties("SummaryText"), ["text"]);
+    assert_eq!(required("SummaryText"), ["text"]);
+    for needed in ["t", "tUnixMs", "kind", "level", "text"] {
+        assert!(
+            required("OverviewEvent").iter().any(|r| r == needed),
+            "{needed}"
+        );
+    }
+    assert!(
+        required("Coded").iter().any(|r| r == "code"),
+        "a code is always there"
+    );
+    assert!(
+        !properties("HealthOverview")
+            .iter()
+            .any(|p| p == "truncated"),
+        "a full answer is never cut"
+    );
+    assert!(properties("HealthSummary").iter().any(|p| p == "truncated"));
+    assert!(
+        !properties("HealthSummary")
+            .iter()
+            .any(|p| p == "series" || p == "nodes")
+    );
+    let ok = &doc["paths"]["/api/v1/health/overview"]["get"]["responses"]["200"]["content"]["application/json"]
+        ["schema"];
+    assert_eq!(ok["$ref"], "#/components/schemas/OverviewAnswer", "{ok}");
+    let one_of = schema("OverviewAnswer")["oneOf"].to_string();
+    assert!(
+        one_of.contains("HealthOverview") && one_of.contains("HealthSummary"),
+        "{one_of}"
+    );
 }
 
 /// The fake backend, holding each overview until the test lets it go, counting the calls.
