@@ -46,7 +46,7 @@ Tech: Svelte 5 + Vite + TypeScript, uPlot for charts (fast, tiny), no CSS framew
 | **Lists** | Add by URL/preset; stats, overlap, dead-list hints; refresh |
 | **Upstreams** | Presets gallery; groups + strategy; routes; live health (sparklines, breaker state); "test" button |
 | **Local DNS** | Records, zones, rewrites |
-| **Cluster** | Topology view (sites → nodes), versions, lag, roles, epoch, heartbeat age; join-token wizard; promote; conflicts; **Compare** tab: a small multiple per metric and node with the odd node outlined and since when, small-base notes, a table with intervals, one metric at a time on a phone (OBS-028) |
+| **Cluster** | Topology view (sites → nodes), versions, lag, roles, epoch, heartbeat age; join-token wizard; promote; conflicts; **Compare** tab: a small multiple per metric and node with the odd node outlined and since when, small-base notes, a table with intervals, one metric at a time on a phone, each finding linking to its node's answers in the query log (OBS-028, ADR-219) |
 | **Analytics** | New domains, suspicious (DGA/NXDOMAIN storms), anomalies, list effectiveness, cache efficiency |
 | **Settings** | Listeners/TLS, DNSSEC, cache, privacy level, telemetry/exporters, alerts, users/2FA/OIDC, backup/import, audit log |
 
