@@ -3288,7 +3288,7 @@ const cmp131 = (() => {
       f('slowPct', 'id-b', 'b', 'odd', 2, 0.5),
       f('fromCachePct', 'id-b', 'b', 'odd', 40, 61),
       f('upstreamFailPct', 'id-a', 'a', 'odd', 3, 1),
-      f('p99Us', 'id-c', 'c-pod', 'odd', 90_000, 4_100),
+      f('p99Us', 'id-c', 'c-pod', 'odd', 90_000, 4_600),
       f('p50Us', 'id-a', 'a', 'odd', 2_600, 900),
     ],
   };
@@ -3363,6 +3363,7 @@ test('obs_028 a finding opens the query log for its node, window and outcome', a
       ['b', 'slowPct', { scope: 'node:id-b', minLatencyMs: '200', from, to }],
       ['b', 'fromCachePct', { scope: 'node:id-b', status: 'forwarded', from, to }],
       ['a', 'upstreamFailPct', { scope: 'node:id-a', status: 'servfail,stale', from, to }],
+      // 4.6 ms: whole milliseconds rounded down, so no answer slower than 4.6 ms is left out.
       ['c-pod', 'p99Us', { scope: 'node:id-c', minLatencyMs: '4', from, to }],
       ['a', 'p50Us', { scope: 'node:id-a', minLatencyMs: '1', from, to }],
     ];
@@ -3409,10 +3410,11 @@ test('obs_028 a finding opens the query log for its node, window and outcome', a
     await expect(cell.getByTestId('compare-who-panel')).toHaveCount(0);
     await who.click();
     await expect(cell.getByTestId('compare-who-panel')).toContainText('second window');
-    const late = page.waitForResponse((r) => r.request() === held[0].request());
+    // The held read is still out: the section is busy until its answer has been handled.
+    const section = page.getByTestId('compare');
+    await expect(section).toHaveAttribute('aria-busy', 'true');
     await held[0].fulfill({ json: attribution131('first window') });
-    await late;
-    await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+    await expect(section).toHaveAttribute('aria-busy', 'false');
     await expect(cell.getByTestId('compare-who-panel')).toContainText('second window');
     await expect(cell.getByTestId('compare-who-panel')).not.toContainText('first window');
     await page.unroute('**/api/v1/stats/slo/attribution*', holdFirst);

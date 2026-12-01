@@ -81,7 +81,8 @@
       case 'upstreamFailPct':
         return { status: 'servfail,stale' };
       default:
-        return { minLatencyMs: String(Math.max(1, Math.round(Math.min(f.observed, f.others) / 1000))) };
+        // Whole milliseconds, rounded down: the link never leaves out an answer slower than the value.
+        return { minLatencyMs: String(Math.max(1, Math.floor(Math.min(f.observed, f.others) / 1000))) };
     }
   }
   const logLink = (f: Finding, extra: Record<string, string> = {}) =>
@@ -99,6 +100,9 @@
   type Who = { data: S['SloAttribution'] | null; error: unknown; seq: number };
   let who = $state<Record<string, Who>>({});
   let whoSeq = 0;
+  // Reads still out, answered or not yet put away: the section is busy (`aria-busy`) until each has
+  // been handled, so its state is settled once that clears.
+  let whoPending = $state(0);
   const whoKey = (f: Finding) => `${f.nodeId} ${f.metric}`;
   // Another window: what was read for the last one is put away.
   $effect(() => {
@@ -115,11 +119,14 @@
     }
     const seq = ++whoSeq;
     who = { ...who, [k]: { data: null, error: null, seq } };
+    whoPending += 1;
     try {
       const a = await api.sloAttribution({ objective: OBJECTIVE[f.metric], scope: `node:${f.nodeId}`, ...span(f), limit: 5 });
       if (who[k]?.seq === seq) who = { ...who, [k]: { data: a, error: null, seq } };
     } catch (e) {
       if (who[k]?.seq === seq) who = { ...who, [k]: { data: null, error: e, seq } };
+    } finally {
+      whoPending -= 1;
     }
   }
 
@@ -170,7 +177,7 @@
   const shown = $derived(narrow ? METRICS.filter((m) => m.key === phoneMetric) : METRICS);
 </script>
 
-<section class="card" data-testid="compare" bind:clientWidth={width}>
+<section class="card" data-testid="compare" bind:clientWidth={width} aria-busy={whoPending > 0 ? 'true' : 'false'}>
   <div class="head">
     <h2>{t('Compare nodes')}<HelpButton id="cluster-compare" /></h2>
     <div class="controls">
