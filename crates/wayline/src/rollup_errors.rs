@@ -101,6 +101,12 @@ impl RollupErrors {
         }
     }
 
+    /// Minutes another node shipped here couldn't be stored: counted as a write, without
+    /// touching this node's own run of failed flushes (the shipping node retries).
+    pub(crate) fn shipped_write_failed(&self) {
+        self.counts[Op::Write.index()].fetch_add(1, Ordering::Relaxed);
+    }
+
     /// A read failed at `now_ms`.
     pub(crate) fn read_failed(&self, now_ms: u64) {
         self.counts[Op::Read.index()].fetch_add(1, Ordering::Relaxed);
