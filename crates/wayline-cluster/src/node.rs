@@ -315,6 +315,25 @@ pub fn dir_of(data_dir: &Path) -> PathBuf {
     data_dir.join("cluster")
 }
 
+/// REQ: CLU-002, FLT-005 (ADR-220) — the site `cluster.json` records for this node (`Ok(None)`: it
+/// isn't in a cluster). Reads that one file: the key and the certificates [`Identity::load`] reads
+/// too say nothing of the site, and a node that only wants its site doesn't open them.
+pub fn registered_site(data_dir: &Path) -> Result<Option<String>, String> {
+    #[derive(Deserialize)]
+    struct Recorded {
+        site: String,
+    }
+    let path = dir_of(data_dir).join("cluster.json");
+    let text = match std::fs::read_to_string(&path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    };
+    serde_json::from_str::<Recorded>(&text)
+        .map(|r| Some(r.site))
+        .map_err(|e| format!("{}: {e}", path.display()))
+}
+
 impl Identity {
     /// The identity under `data_dir`, if this node is in a cluster.
     pub fn load(data_dir: &Path) -> Result<Option<Self>, String> {

@@ -19,17 +19,37 @@ use wayline_policy::ClientTable;
 use tracing::{info, warn};
 
 /// The site this node announces: the one its cluster identity records, else (standalone, or not
-/// joined yet) its `[cluster] site`. Read when a policy is built, never on the query path.
+/// joined yet) its `[cluster] site`; without a space at either end, which no selector has. Read when
+/// a policy is built, never on the query path. The identity is opened only while a group has `nodes`:
+/// the site matters to no one else.
 pub(crate) fn announced(cfg: &Config) -> String {
-    registered(cfg).unwrap_or_else(|| cfg.cluster.site.to_string())
+    let recorded = cfg
+        .group
+        .iter()
+        .any(|g| !g.nodes.is_empty())
+        .then(|| registered(cfg))
+        .flatten();
+    recorded
+        .unwrap_or_else(|| cfg.cluster.site.to_string())
+        .trim()
+        .to_owned()
 }
 
-/// The site recorded in this node's cluster identity, if it has one.
+/// The site recorded in this node's cluster identity, if it has one. The one file that holds it is
+/// read, nothing else; a read that fails is said (once) and the node goes on with its
+/// `[cluster] site`, as a node with no identity does.
 fn registered(cfg: &Config) -> Option<String> {
-    wayline_cluster::node::Identity::load(Path::new(cfg.node.data_dir.as_str()))
-        .ok()
-        .flatten()
-        .map(|id| id.meta.site)
+    match wayline_cluster::node::registered_site(Path::new(cfg.node.data_dir.as_str())) {
+        Ok(site) => site,
+        Err(e) => {
+            if said(&format!("identity {e}")) {
+                warn!(
+                    "cluster: can't read the site this node announces ({e}); groups with `nodes` follow `[cluster] site` until it can be read"
+                );
+            }
+            None
+        }
+    }
 }
 
 /// `(announced, configured)` when a node's `[cluster] site` says another site than the one it
@@ -41,7 +61,10 @@ pub(crate) fn mismatch(cfg: &Config) -> Option<(String, String)> {
 }
 
 /// Whether a policy built for `built_for` has to be built again: the site this node announces is
-/// another one now (it created or joined the cluster after the policy was built).
+/// another one than the one it was built for. The identity is made when the node creates or joins
+/// the cluster, which happens while it starts (or by the offline command, followed by a restart):
+/// a policy built a moment before it has the site of `[cluster] site`. Nothing in a running node
+/// writes the identity, so this is a guard for that start-up, not a watch.
 pub(crate) fn stale(built_for: &str, cfg: &Config) -> bool {
     announced(cfg) != built_for
 }
@@ -59,10 +82,14 @@ pub(crate) fn named(cfg: &Config) -> BTreeSet<String> {
 /// REQ: FLT-005, CLU-002 (ADR-220) — the health reason a node has while its groups follow another
 /// site than its `[cluster] site` says: `site_differs`.
 pub(crate) fn reasons(cfg: &Config, clients: &ClientTable) -> Vec<HealthReason> {
-    let (true, Some((announced, configured))) = (clients.site_scoped(), mismatch(cfg)) else {
+    // Nothing is read unless a group has `nodes`: the site matters to no one else.
+    if !clients.site_scoped() {
         return Vec::new();
-    };
-    vec![site_differs(&announced, &configured)]
+    }
+    match mismatch(cfg) {
+        Some((announced, configured)) => vec![site_differs(&announced, &configured)],
+        None => Vec::new(),
+    }
 }
 
 /// The reason itself (also made by the tests that hold every reason to its documentation).
@@ -94,7 +121,7 @@ pub(crate) fn check(cfg: &Config, nodes: &[ClusterNode], primary: bool) -> Optio
     }
     let have: BTreeSet<&str> = nodes
         .iter()
-        .map(|n| n.site.as_str())
+        .map(|n| n.site.trim())
         .filter(|s| !s.is_empty())
         .collect();
     let unknown: Vec<&str> = if primary {
@@ -111,9 +138,10 @@ pub(crate) fn check(cfg: &Config, nodes: &[ClusterNode], primary: bool) -> Optio
         .copied()
         .filter(|s| !named.contains(*s))
         .collect();
+    // A member says its own site: only so much of it is shown.
     let list = |v: &[&str]| {
         v.iter()
-            .map(|s| format!("`{s}`"))
+            .map(|s| format!("`{}`", shown(s)))
             .collect::<Vec<_>>()
             .join(", ")
     };
@@ -128,7 +156,7 @@ pub(crate) fn check(cfg: &Config, nodes: &[ClusterNode], primary: bool) -> Optio
                 "Groups name sites no node announces: {}: no device gets those groups",
                 list(&unknown)
             ),
-            Some("Correct the `site:` selector, or start a node at that site: a node's site is its `[cluster] site` as it was when it created or joined the cluster.".to_owned()),
+            Some("Correct the `site:` selector, or start a node at that site: a node's site is its `[cluster] site` as it was when it created or joined the cluster. An ephemeral pod that left can make a site vanish until it is replaced.".to_owned()),
         )
     } else if !unselected.is_empty() {
         (
@@ -152,41 +180,12 @@ pub(crate) fn check(cfg: &Config, nodes: &[ClusterNode], primary: bool) -> Optio
     })
 }
 
-/// A version as `0.9.0-edge.447` or `0.8.1` reads: the numbers of its core, and the dot-separated
-/// parts after the first `-` (none for a release). `None` for anything else (`dev`).
-fn parse_version(v: &str) -> Option<([u64; 3], Option<Vec<String>>)> {
-    let v = v.trim().trim_start_matches('v');
-    let v = v.split('+').next().unwrap_or(v);
-    let (core, pre) = match v.split_once('-') {
-        Some((c, p)) => (c, Some(p.split('.').map(str::to_owned).collect::<Vec<_>>())),
-        None => (v, None),
-    };
-    let mut n = core.split('.').map(|p| p.parse::<u64>().ok());
-    let nums = [n.next()??, n.next()??, n.next()??];
-    n.next().is_none().then_some((nums, pre))
-}
-
-/// Whether version `first` comes before `second` (semantic versioning: a build of a version comes
-/// before its release, and `edge.9` before `edge.10`); `None` when either isn't a version.
+/// Whether version `first` comes before `second`, in the order the update and the rolling upgrade
+/// use (`wayline_api::update_api::version_key`: a build of a version before its release, `edge.9`
+/// before `edge.10`); `None` when either isn't a version that order knows (a `dev` build).
 fn older(first: &str, second: &str) -> Option<bool> {
-    let ((core_1, pre_1), (core_2, pre_2)) = (parse_version(first)?, parse_version(second)?);
-    if core_1 != core_2 {
-        return Some(core_1 < core_2);
-    }
-    Some(match (pre_1, pre_2) {
-        (None, _) => false,
-        (Some(_), None) => true,
-        (Some(left), Some(right)) => {
-            // Numbers come before words, as semantic versioning has it.
-            let part = |text: &str| match text.parse::<u64>() {
-                Ok(number) => (false, number, String::new()),
-                Err(_) => (true, 0, text.to_owned()),
-            };
-            left.iter()
-                .map(|s| part(s))
-                .lt(right.iter().map(|s| part(s)))
-        }
-    })
+    use wayline_api::update_api::version_key;
+    Some(version_key(first)? < version_key(second)?)
 }
 
 /// REQ: FLT-005, CLU-010 (ADR-220) — the members that would refuse a version of the shared
@@ -223,12 +222,57 @@ pub(crate) fn nodes_warning(src: &crate::http::Sources, sets_nodes: bool) -> Opt
             let label = if m.site.is_empty() {
                 m.node_id.clone()
             } else {
-                format!("{} (site {})", m.node_id, m.site)
+                format!("{} (site {})", m.node_id, shown(&m.site))
             };
             (label, m.version, witness)
         })
         .collect();
     nodes_warning_for(&members, crate::build_info::VERSION)
+}
+
+/// A site a member announced, as much of it as is shown in a warning or a check: a member says its
+/// own site, and the text goes into what an operator reads.
+fn shown(site: &str) -> String {
+    const MAX: usize = 64;
+    if site.chars().count() <= MAX {
+        site.to_owned()
+    } else {
+        let mut cut: String = site.chars().take(MAX - 1).collect();
+        cut.push('…');
+        cut
+    }
+}
+
+/// REQ: FLT-005 (ADR-220) — the warning for a write whose group names sites that no member of the
+/// cluster announces now (`sites`: what its selectors name): its devices get no group from it until
+/// a node joins at that site. `None` when it names none, or nothing is missing, or this node isn't in
+/// a cluster.
+pub(crate) fn unknown_sites_warning(
+    src: &crate::http::Sources,
+    sites: &[String],
+) -> Option<String> {
+    if sites.is_empty() {
+        return None;
+    }
+    let c = src.cluster.as_ref()?;
+    let have: Vec<String> = c.identity.registry().into_iter().map(|n| n.site).collect();
+    unknown_sites_warning_for(sites, &have)
+}
+
+/// [`unknown_sites_warning`] for the sites the members announce (`have`).
+pub(crate) fn unknown_sites_warning_for(sites: &[String], have: &[String]) -> Option<String> {
+    let have: BTreeSet<&str> = have.iter().map(|s| s.trim()).collect();
+    let missing: Vec<String> = sites
+        .iter()
+        .filter(|s| !have.contains(s.as_str()))
+        .map(|s| format!("`{s}`"))
+        .collect();
+    (!missing.is_empty()).then(|| {
+        format!(
+            "no node of the cluster announces site {} now: a group with `nodes` applies at the sites its selectors name, so its devices get no group from it until a node joins at that site",
+            missing.join(", ")
+        )
+    })
 }
 
 /// [`nodes_warning`] for these members.
@@ -257,10 +301,16 @@ fn said(line: &str) -> bool {
 }
 
 /// REQ: FLT-005, CLU-002 (ADR-220) — what the node says in its log when a policy is built (at
-/// start, and on each reload), each once: a site that differs from `[cluster] site`; groups with
-/// `nodes` where none selects this node's site; and, on the primary, a `site:` no member has
-/// (`members`: the sites of the cluster's registry, this node's included).
+/// start, and on each reload), each once, and only while a group has `nodes`: a site that differs
+/// from `[cluster] site`; groups with `nodes` where none selects this node's site; and, on the
+/// primary, a `site:` no member has (`members`: the sites of the cluster's registry, this node's
+/// included). The last needs a registry that lists another member: a cluster whose members haven't
+/// connected yet (a controller that just started) isn't told that a site is missing, and the
+/// Cluster page's check, read live, says it as soon as it's true.
 pub(crate) fn note(cfg: &Config, clients: &ClientTable, primary: bool, members: &[String]) {
+    if !clients.site_scoped() {
+        return;
+    }
     if let Some((announced, configured)) = mismatch(cfg)
         && said(&format!("differs {announced} {configured}"))
     {
@@ -270,10 +320,7 @@ pub(crate) fn note(cfg: &Config, clients: &ClientTable, primary: bool, members: 
             "cluster: this node announces site `{announced}` (set when it created or joined the cluster), but `[cluster] site` says `{configured}`: groups with `nodes` follow `{announced}`; to change the site, leave the cluster and join again"
         );
     }
-    if clients.site_scoped()
-        && !clients.selects_site(clients.site())
-        && said(&format!("unselected {}", clients.site()))
-    {
+    if !clients.selects_site(clients.site()) && said(&format!("unselected {}", clients.site())) {
         info!(
             site = %clients.site(),
             "groups: groups with `nodes` select other sites ({}); none selects this node's site `{}`, so its devices get the groups without `nodes`, and `default`",
@@ -281,8 +328,8 @@ pub(crate) fn note(cfg: &Config, clients: &ClientTable, primary: bool, members: 
             clients.site()
         );
     }
-    if primary {
-        let have: BTreeSet<&str> = members.iter().map(String::as_str).collect();
+    if primary && members.len() > 1 {
+        let have: BTreeSet<&str> = members.iter().map(|s| s.trim()).collect();
         let unknown: Vec<String> = named(cfg)
             .into_iter()
             .filter(|s| !have.contains(s.as_str()))
@@ -325,8 +372,8 @@ nodes = ["site:home2"]
 networks = ["192.168.1.0/24"]
 "#;
 
-    // REQ: FLT-005, CLU-002 (ADR-220, D2) — a node's groups follow the site it announces, which is
-    // known once it has a cluster identity; before that, its `[cluster] site`.
+    // REQ: FLT-005, CLU-002 (ADR-220) — a node's groups follow the site it announces, which is known
+    // once it has a cluster identity; before that, its `[cluster] site`.
     #[test]
     fn flt_005_the_policy_follows_the_announced_site_when_it_becomes_known() {
         let dir = tempfile::tempdir().unwrap();
@@ -351,9 +398,9 @@ networks = ["192.168.1.0/24"]
         assert!(!stale("home2", &cfg));
     }
 
-    // REQ: FLT-005, CLU-002 (ADR-220, condition 1) — a node that changed `[cluster] site` after it
-    // joined announces the site it joined with: one value everywhere, and the difference is said
-    // in the node's health, in the Cluster page's check, and (once) in its log.
+    // REQ: FLT-005, CLU-002 (ADR-220) — a node that changed `[cluster] site` after it joined
+    // announces the site it joined with: one value everywhere, and the difference is said in the
+    // node's health, and (once) in its log.
     #[test]
     fn flt_005_a_site_changed_after_joining_is_reported_and_one_value_is_used() {
         let dir = tempfile::tempdir().unwrap();
@@ -401,8 +448,8 @@ networks = ["192.168.1.0/24"]
         }
     }
 
-    // REQ: FLT-005 (ADR-220, condition 5) — the Cluster page says when a `site:` has no node
-    // (on the primary: it knows the members), and which nodes no group selects.
+    // REQ: FLT-005 (ADR-220) — the Cluster page says when a `site:` has no node (on the primary: it
+    // knows the members), and which nodes no group selects.
     #[test]
     fn flt_005_a_site_no_node_has_and_a_node_no_group_selects_are_noted() {
         let dir = tempfile::tempdir().unwrap();
@@ -433,8 +480,8 @@ networks = ["192.168.1.0/24"]
         assert!(check(&config(dir.path(), "home1", ""), &both, true).is_none());
     }
 
-    // REQ: FLT-005, CLU-010 (ADR-220, condition 4) — a version compares as semantic versioning has it,
-    // and a version that isn't one compares with nothing.
+    // REQ: FLT-005, CLU-010 (ADR-220) — versions compare in the order the update and the rolling
+    // upgrade use, and a version that order doesn't know compares with nothing.
     #[test]
     fn clu_010_versions_compare_as_semantic_versions() {
         for (a, b) in [
@@ -443,7 +490,6 @@ networks = ["192.168.1.0/24"]
             ("0.9.0-edge.446", "0.9.0-edge.447"),
             ("0.9.0-edge.447", "0.9.0"),
             ("0.9.0", "0.10.0"),
-            ("v0.8.1+abc", "0.9.0-edge.1"),
         ] {
             assert_eq!(older(a, b), Some(true), "{a} < {b}");
             assert_eq!(older(b, a), Some(false), "{b} < {a}");
@@ -452,11 +498,13 @@ networks = ["192.168.1.0/24"]
         assert_eq!(older("dev", "0.9.0"), None);
         assert_eq!(older("0.9.0", "dev"), None);
         assert_eq!(older("0.9", "0.9.0"), None);
+        assert_eq!(older("v0.8.1+abc", "0.9.0-edge.1"), None);
     }
 
-    // REQ: FLT-005, CLU-010 (ADR-220, condition 4) — a write that sets `nodes` is warned about while a
-    // member that votes or serves runs an earlier version: it names them. A witness, the same and a
-    // later version aren't named; a version that can't be compared with ours is (if it differs).
+    // REQ: FLT-005, CLU-010 (ADR-220) — a write that sets `nodes` is warned about while a member that
+    // votes or serves runs an earlier version: it names them. A witness, the same and a later
+    // version aren't named; a version that can't be compared with ours is (if it differs), a `dev`
+    // build among them.
     #[test]
     fn clu_010_a_write_that_sets_nodes_names_the_members_on_an_earlier_version() {
         let m = |label: &str, version: &str, witness: bool| {
@@ -484,6 +532,36 @@ networks = ["192.168.1.0/24"]
         // Everyone on this version or later, or a lone node: nothing to say.
         assert_eq!(nodes_warning_for(&members[2..4], "0.9.0-edge.447"), None);
         assert_eq!(nodes_warning_for(&[], "0.9.0-edge.447"), None);
+    }
+
+    // REQ: FLT-005 (ADR-220) — a write whose group names a site no member announces is warned about,
+    // naming the sites; one that names only sites with a member isn't, and nor is one with no
+    // selector. A member's site with a space at its end counts as the site without it.
+    #[test]
+    fn flt_005_a_write_naming_a_site_no_member_has_is_warned() {
+        let s = |v: &[&str]| v.iter().map(|x| (*x).to_owned()).collect::<Vec<_>>();
+        let have = s(&["home1", "home2 "]);
+        assert_eq!(
+            unknown_sites_warning_for(&s(&["home1", "home2"]), &have),
+            None
+        );
+        assert_eq!(unknown_sites_warning_for(&[], &have), None);
+        let w = unknown_sites_warning_for(&s(&["home1", "home3", "home4"]), &have).unwrap();
+        assert!(
+            w.contains("`home3`, `home4`") && !w.contains("`home1`"),
+            "{w}"
+        );
+    }
+
+    // REQ: FLT-005 (ADR-220) — what a member says of its site is shown up to 64 characters.
+    #[test]
+    fn flt_005_a_members_site_is_cut_where_it_is_shown() {
+        assert_eq!(shown("home1"), "home1");
+        let long = "x".repeat(200);
+        let cut = shown(&long);
+        assert_eq!(cut.chars().count(), 64, "{cut}");
+        assert!(cut.starts_with("xxx") && cut.ends_with('…'));
+        assert_eq!(shown(&"y".repeat(64)), "y".repeat(64));
     }
 
     // The log says each thing once.

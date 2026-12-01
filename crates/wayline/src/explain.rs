@@ -295,6 +295,16 @@ pub(crate) fn explain(
                 own.site()
             ));
         }
+        // REQ: FLT-005, FLT-013 (ADR-220) — a site no group names: its devices get the groups that
+        // have no `nodes`.
+        if let Some(asked) = req.site
+            && !own.selects_site(asked)
+        {
+            e.notes.push(format!(
+                "no group names this site (`{}`): its devices get the groups without `nodes`",
+                asked.trim()
+            ));
+        }
     } else if req.site.is_some() {
         e.notes
             .push("no group has `nodes`, so the site changes nothing".to_owned());

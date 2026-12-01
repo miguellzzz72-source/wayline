@@ -1531,7 +1531,7 @@ impl Backend for ApiBackend {
                 .collect::<Vec<_>>()
         };
         drop(agg);
-        Ok(self.top_items(kind, tops))
+        Ok(self.top_items_in(kind, tops, Some(group)))
     }
 
     // REQ: OBS-004 (ADR-160) — a top list over a window: the stored hours (`hour_top`) plus
@@ -1695,34 +1695,50 @@ impl Backend for ApiBackend {
             .aggregates()
             .last_hour_counts(now);
         let ids = self.id_names();
+        // The row, and whether the groups it lists are the ones each site gives it.
         let item = |(ip, count): ([u8; 16], u64)| {
             let key = wayline_telemetry::agg::client_text(ip);
-            let (name, groups) = self.client_labels_with(&ids, TopKind::Clients, &key);
+            let (name, groups, by_site) = self.client_labels_site(&ids, TopKind::Clients, &key);
             // REQ: OBS-001, API-010 (ADR-218) — a client-ID device by its name, never its key.
             let (key, by_client_id) = shown_client(&ids, ip)?;
-            Some(TopItem {
-                key,
-                name,
-                groups,
-                count,
-                error_bound: 0,
-                // The rolling hour keeps one count per client, no split by status.
-                by_status: None,
-                by_client_id,
-            })
+            Some((
+                TopItem {
+                    key,
+                    name,
+                    groups,
+                    count,
+                    error_bound: 0,
+                    // The rolling hour keeps one count per client, no split by status.
+                    by_status: None,
+                    by_client_id,
+                },
+                by_site,
+            ))
         };
         Ok(match group {
             // Ranked first, so only the kept ones are labelled.
             None => wayline_telemetry::last_hour::rank(counts, limit)
                 .into_iter()
                 .filter_map(item)
+                .map(|(t, _)| t)
                 .collect(),
             // A client's group needs its labels, so every client is labelled, then ranked.
+            // REQ: FLT-005, AGT-004 (ADR-220) — a row is in the group's list when the group it gets
+            // is that group; a row whose group depends on the site is in it only when every site
+            // gives it that group (the rule the Clients page follows for a token restricted to a
+            // group), never because of the first site's.
             Some(g) => {
                 let mut v: Vec<TopItem> = counts
                     .into_iter()
                     .filter_map(item)
-                    .filter(|t| t.groups.first().is_some_and(|f| f == g))
+                    .filter(|(t, by_site)| {
+                        if *by_site {
+                            !t.groups.is_empty() && t.groups.iter().all(|x| x == g)
+                        } else {
+                            t.groups.first().is_some_and(|f| f == g)
+                        }
+                    })
+                    .map(|(t, _)| t)
                     .collect();
                 v.sort_unstable_by(|a, b| b.count.cmp(&a.count).then(a.key.cmp(&b.key)));
                 v.truncate(limit);
@@ -3984,6 +4000,26 @@ fn device_lookup_addresses(src: &Sources, c: &wayline_config::ClientConfig) -> V
     out
 }
 
+/// REQ: FLT-005 (ADR-220) — the names of the groups a device gets at each site (`by_site`, the
+/// groups as numbers of `clients`), in the order of the sites, each name once.
+fn site_group_names(
+    clients: &wayline_policy::ClientTable,
+    by_site: Vec<(Option<&str>, u16)>,
+) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    for (_, g) in by_site {
+        if let Some(n) = clients
+            .groups()
+            .get(usize::from(g))
+            .map(|g| g.name.to_string())
+            && !names.contains(&n)
+        {
+            names.push(n);
+        }
+    }
+    names
+}
+
 /// The groups that apply to a configured device and where they come from (ADR-050): its
 /// own, else the network group of the first address or subnet it's matched by, else the
 /// default. A device known only by MAC or client ID gets its group from wherever it's seen.
@@ -6192,18 +6228,27 @@ fn plan_override(
     };
     let mut warnings = wayline_config::validate_config(&merged).unwrap_or_default();
     // REQ: FLT-005, CLU-010 (ADR-220) — a group that sets `nodes` is refused by a member on an
-    // earlier version (it keeps serving its last version): the write says which.
-    if w.kind == ManagedKind::Group
-        && w.body.is_some()
-        && let Some(n) = crate::site_scope::nodes_warning(
-            src,
-            merged
-                .group
-                .iter()
-                .any(|g| g.name.as_str() == name && !g.nodes.is_empty()),
-        )
-    {
-        warnings.push(n);
+    // earlier version (it keeps serving its last version): the write says which. It also says when
+    // a site the selectors name has no member now.
+    if w.kind == ManagedKind::Group && w.body.is_some() {
+        let written = merged.group.iter().find(|g| g.name.as_str() == name);
+        if let Some(n) =
+            crate::site_scope::nodes_warning(src, written.is_some_and(|g| !g.nodes.is_empty()))
+        {
+            warnings.push(n);
+        }
+        let sites: Vec<String> = written
+            .map(|g| {
+                g.nodes
+                    .iter()
+                    .filter_map(|n| wayline_config::group_site(n.as_str()))
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        if let Some(n) = crate::site_scope::unknown_sites_warning(src, &sites) {
+            warnings.push(n);
+        }
     }
     let (recent_queries, impact) = managed_impact(src, w.kind, &name, w.body.is_some());
     let impact = with_cascade(impact, &also_groups);
@@ -6232,10 +6277,28 @@ impl ApiBackend {
             Option<wayline_telemetry::agg::ClientStatus>,
         )>,
     ) -> Vec<TopItem> {
+        self.top_items_in(kind, tops, None)
+    }
+
+    /// [`Self::top_items`] for a list of one group's rows. REQ: FLT-005, AGT-004 (ADR-220) — a row
+    /// whose group depends on the site names that group only: its other sites' groups are not what
+    /// the reader of this group's list may see.
+    fn top_items_in(
+        &self,
+        kind: TopKind,
+        tops: Vec<(
+            wayline_telemetry::topk::Top<String>,
+            Option<wayline_telemetry::agg::ClientStatus>,
+        )>,
+        group: Option<&str>,
+    ) -> Vec<TopItem> {
         let ids = self.id_names();
         tops.into_iter()
             .filter_map(|(t, s)| {
-                let (name, groups) = self.client_labels_with(&ids, kind, &t.key);
+                let (name, mut groups, by_site) = self.client_labels_site(&ids, kind, &t.key);
+                if let (true, Some(g)) = (by_site, group) {
+                    groups = vec![g.to_owned()];
+                }
                 // REQ: OBS-001, API-010 (ADR-218) — a client-ID device by its name, never its key.
                 let (key, by_client_id) = client_row(&ids, kind, t.key)?;
                 Some(TopItem {
@@ -6269,53 +6332,89 @@ impl ApiBackend {
         kind: TopKind,
         key: &str,
     ) -> (Option<String>, Vec<String>) {
+        let (name, groups, _) = self.client_labels_site(ids, kind, key);
+        (name, groups)
+    }
+
+    /// [`Self::client_labels_with`], and whether the groups it lists depend on the site: the row's
+    /// device has no group of its own, and what its address (or, for a device that no network
+    /// places, the table's fallback) gives is not the same at every site. Then `groups` lists the
+    /// group of each site, once each.
+    ///
+    /// REQ: FLT-005, AGT-004 (ADR-220) — one answer for the code that must not take one site's group
+    /// for the device's: the lists that filter rows by a group.
+    #[allow(clippy::too_many_lines)] // one answer for each kind of key
+    fn client_labels_site(
+        &self,
+        ids: &crate::client_ids::Names,
+        kind: TopKind,
+        key: &str,
+    ) -> (Option<String>, Vec<String>, bool) {
         use wayline_telemetry::client_id::{Synthetic, synthetic};
         let Some(ip) = (kind == TopKind::Clients)
             .then(|| key.parse::<IpAddr>().ok())
             .flatten()
         else {
-            return (None, Vec::new());
+            return (None, Vec::new(), false);
         };
         let state = self.src.pipeline.current();
         let clients = &state.policy.clients;
         match synthetic(&mapped(ip)) {
-            // REQ: FLT-017 — a workload's key: its name, and its group (else the default's).
+            // REQ: FLT-017 — a workload's key: its name, and its group (else the default's: at a
+            // site that has a default of its own, that one: REQ: FLT-005, AGT-004 (ADR-220)).
             Some(Synthetic::Workload) => {
                 let t = self.src.pipeline.workloads.load();
                 let name = t.key_name(&mapped(ip)).map(str::to_owned);
-                let group = t
+                return match t
                     .by_key(&mapped(ip))
                     .and_then(|w| w.group.as_deref().map(str::to_owned))
-                    .unwrap_or_else(|| "default".to_owned());
-                return (name, vec![group]);
+                {
+                    Some(group) => (name, vec![group], false),
+                    None if clients.unplaced_depends_on_site() => (
+                        name,
+                        site_group_names(clients, clients.unplaced_groups_by_site()),
+                        true,
+                    ),
+                    None => (name, vec!["default".to_owned()], false),
+                };
             }
             // REQ: OBS-001 (ADR-218, condition 8) — a client-ID device's key: its name and its own
             // groups, from the device list; nothing is looked up by the key.
             Some(Synthetic::Device) => {
                 let Some(name) = ids.name(&mapped(ip)) else {
-                    return (None, Vec::new());
+                    return (None, Vec::new(), false);
                 };
-                let groups = clients
+                let index = clients
                     .clients()
                     .iter()
                     .position(|c| &*c.name == name)
-                    .and_then(|i| u16::try_from(i).ok())
-                    .map(|i| {
-                        clients
-                            .group_names(wayline_policy::Identity {
-                                client: Some(i),
-                                source: wayline_policy::IdSource::ClientId,
-                                net: None,
-                            })
-                            .iter()
-                            .map(ToString::to_string)
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                return (Some(name.to_owned()), groups);
+                    .and_then(|i| u16::try_from(i).ok());
+                // No group of its own: the table's fallback, which a site's default can change.
+                let by_site = index
+                    .and_then(|i| clients.clients().get(usize::from(i)))
+                    .is_some_and(|c| c.inherit)
+                    && clients.unplaced_depends_on_site();
+                let groups = if by_site {
+                    site_group_names(clients, clients.unplaced_groups_by_site())
+                } else {
+                    index
+                        .map(|i| {
+                            clients
+                                .group_names(wayline_policy::Identity {
+                                    client: Some(i),
+                                    source: wayline_policy::IdSource::ClientId,
+                                    net: None,
+                                })
+                                .iter()
+                                .map(ToString::to_string)
+                                .collect()
+                        })
+                        .unwrap_or_default()
+                };
+                return (Some(name.to_owned()), groups, by_site);
             }
             // The forged-source value names nothing and is looked up nowhere.
-            Some(Synthetic::Forged) => return (None, Vec::new()),
+            Some(Synthetic::Forged) => return (None, Vec::new(), false),
             None => {}
         }
         let id = clients.identify(
@@ -6325,6 +6424,19 @@ impl ApiBackend {
             &self.src.pipeline.neighbors,
             &self.src.pipeline.workloads,
         );
+        // REQ: FLT-005 (ADR-220) — a row of a top list can come from any site (the cluster's lists
+        // merge by address): where the group an address gives depends on the site, every group it
+        // gets at a site is listed, once each, not the one this node's site gives.
+        let by_site = clients.depends_on_site(ip) && clients.client(id).is_none_or(|c| c.inherit);
+        let groups = if by_site {
+            site_group_names(clients, clients.address_groups_by_site(ip))
+        } else {
+            clients
+                .group_names(id)
+                .iter()
+                .map(ToString::to_string)
+                .collect()
+        };
         (
             // REQ: CLU-002 (T8.2, T8.3) — an unnamed device by the name its router, mDNS, or a
             // peer knows, as the query log names it (`device_name` checks the configured name
@@ -6333,29 +6445,8 @@ impl ApiBackend {
                 .client(id)
                 .map(|c| c.name.to_string())
                 .or_else(|| device_name(&self.src, mapped(ip))),
-            // REQ: FLT-005 (ADR-220) — a row of a top list can come from any site (the cluster's
-            // lists merge by address): where the group an address gives depends on the site, every
-            // group it gets at a site is listed, once each, not the one this node's site gives.
-            if clients.depends_on_site(ip) && clients.client(id).is_none_or(|c| c.inherit) {
-                let mut names: Vec<String> = Vec::new();
-                for (_, g) in clients.address_groups_by_site(ip) {
-                    if let Some(n) = clients
-                        .groups()
-                        .get(usize::from(g))
-                        .map(|g| g.name.to_string())
-                        && !names.contains(&n)
-                    {
-                        names.push(n);
-                    }
-                }
-                names
-            } else {
-                clients
-                    .group_names(id)
-                    .iter()
-                    .map(ToString::to_string)
-                    .collect()
-            },
+            groups,
+            by_site,
         )
     }
 
@@ -7872,3 +7963,13 @@ mod client_id_tests;
 #[cfg(test)]
 #[path = "api_backend_site_tests.rs"]
 mod site_tests;
+
+// REQ: FLT-005, CLU-002, OBS-015 (ADR-220) — what a node reads and says about the site it announces.
+#[cfg(test)]
+#[path = "api_backend_site_notice_tests.rs"]
+mod site_notice_tests;
+
+// REQ: FLT-005, API-002 (ADR-220) — writing a group with `nodes` through the API.
+#[cfg(test)]
+#[path = "api_backend_site_write_tests.rs"]
+mod site_write_tests;
