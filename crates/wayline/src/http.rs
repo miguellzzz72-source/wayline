@@ -953,6 +953,8 @@ fn render_process(w: &mut PromWriter, src: &Sources) {
             1,
         );
     render_annotations(w, src);
+    // REQ: OBS-040 (ADR-225) — the history store's errors, by operation.
+    crate::rollup_errors::global().render(w);
     // REQ: OPS-004 (ADR-046) — 1 when the release index lists a newer build on this channel.
     let available = src.update.lock().is_ok_and(|u| u.state == "available");
     w.family(

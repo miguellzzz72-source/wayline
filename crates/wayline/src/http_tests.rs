@@ -274,6 +274,21 @@ fn flt_004_the_manual_list_counter_is_exported() {
     }
 }
 
+/// REQ: OBS-040 (ADR-225) — the history store's errors are one counter by operation, every
+/// series there from the start.
+#[test]
+fn obs_040_the_rollup_error_counter_is_exported() {
+    let text = render(&sources());
+    assert!(
+        text.contains("# TYPE wayline_rollup_errors_total counter\n"),
+        "{text}"
+    );
+    for op in ["open", "write", "read"] {
+        let series = format!("wayline_rollup_errors_total{{op=\"{op}\"}}");
+        assert!(sample_value(&text, &series).is_some(), "{series}");
+    }
+}
+
 /// REQ: DNS-020 (ADR-039) — connections whose PROXY header named no client address are one
 /// counter with a `kind` label, summed over the `tcp`, `dot` and `doh` listeners; with no such
 /// connection every kind is there, at 0.

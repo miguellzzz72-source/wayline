@@ -2,7 +2,8 @@
 //! `spec/06` §3, ADR-031). Once a minute: completed minute buckets (the last few again, to
 //! pick up late events), the last complete hour's top-K lists and latency percentiles once
 //! it closes, and retention once an hour. All SQLite work runs on a blocking thread;
-//! failures are logged and never touch DNS (rule 5).
+//! failures are logged, counted (`wayline_rollup_errors_total`, ADR-225), and never touch DNS
+//! (rule 5).
 
 use std::path::Path;
 use std::sync::Arc;
@@ -34,9 +35,14 @@ pub(crate) fn open(cfg: &Config) -> Option<Arc<Rollups>> {
         .map_err(|e| e.to_string())
         .and_then(|()| Rollups::open(&path).map_err(|e| e.to_string()))
     {
-        Ok(r) => Some(Arc::new(r)),
+        Ok(r) => {
+            crate::rollup_errors::global().opened(true);
+            Some(Arc::new(r))
+        }
         Err(e) => {
             warn!(path = %path.display(), "rollups off: {e}");
+            // REQ: OBS-040 (ADR-225) — counted, and history is unavailable while it's off.
+            crate::rollup_errors::global().opened(false);
             None
         }
     }
@@ -138,6 +144,9 @@ pub(crate) fn spawn(
                 Ok::<_, wayline_store::state::StateError>((extras.map(|(h, _)| h), removed))
             })
             .await;
+            // REQ: OBS-040 (ADR-225) — a failed flush is counted; three in a row make this node's
+            // history unavailable until one works.
+            crate::rollup_errors::global().flushed(matches!(result, Ok(Ok(_))));
             match result {
                 Ok(Ok((hour, removed))) => {
                     flushed_to = done_to;

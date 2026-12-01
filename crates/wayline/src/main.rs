@@ -50,6 +50,7 @@ mod readiness;
 mod replay;
 mod replication;
 mod rollout;
+mod rollup_errors;
 mod rollups;
 mod router_secrets;
 mod routers;
