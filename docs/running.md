@@ -2410,6 +2410,21 @@ wayline cluster set-failover auto
 - **Manual promotion is refused while automatic failover runs**; `wayline cluster
   set-failover manual` on the primary switches back. With fewer than three voters, `auto` acts
   as `manual`, and the Cluster page says so.
+- **Setting it up in order.** A node takes its list of members from the first configuration
+  version it applies, and a voter answers vote requests only from the nodes on its list. A node
+  that has joined and applied no version yet has no list, so it grants votes to the node it
+  joined through, and to no other node, until a version arrives. That is what lets `auto` be
+  set, or the primary be restarted into it, before the others have started: the others can join
+  and start before the first version is published. **Add voters one at a time**, and wait
+  until the Cluster page shows the new node synced before adding the next: a voter that has just
+  joined counts toward the primary's majority before the older members' lists have it. A node
+  that joined with an older build, or through a node other than the primary, needs one version
+  first.
+- **If the primary never holds a lease.** When the primary shows no lease and changes answer
+  503 although the voters are connected, run `wayline cluster set-failover manual` on the
+  primary, wait until the voters have applied a version, then set `auto` again. A node that
+  refuses a vote request says so in its log, and so does the node that was refused: look for
+  `refused a vote request` (each is logged at most once a minute).
 - **Under a Git config authority,** an elected node that isn't Git-managed becomes an emergency
   primary: it keeps the cluster coordinated on the last version. While a Git-managed node is
   up, the other nodes leave the election to it (they still vote), so the emergency primary
