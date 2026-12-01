@@ -7,6 +7,10 @@
 //! ID; the API shows the name, never the key or an ID. The history file is node-local: never
 //! replicated, shipped, backed up or put in a support package; it holds only `client_ref`s, times
 //! and keys.
+//!
+//! REQ: OBS-001, API-010 (ADR-231) — the process holds the same history ([`History`]), and with it
+//! names the query log's rows when the API reads them ([`RowNames`]): this node's own rows only, by
+//! a row's `client_ref` and time, never at privacy level 2 and above.
 
 use std::collections::HashMap;
 use std::net::Ipv6Addr;
@@ -68,6 +72,11 @@ impl Names {
     /// The configured name of the device whose key is `key`.
     pub(crate) fn name(&self, key: &[u8; 16]) -> Option<&str> {
         self.by_key.get(key).map(String::as_str)
+    }
+
+    /// No device in the list in force has a key.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.by_key.is_empty()
     }
 
     /// The key and configured name of the device named `name` (any case).
@@ -281,8 +290,13 @@ impl RowNames {
     /// What names this node's own rows now: `None` at privacy level 2 and above, without a history
     /// or without a device that has a key in the list in force.
     pub(crate) fn of(history: &History, clients: &ClientTable, privacy_level: u8) -> Option<Self> {
-        let _ = (history, clients, privacy_level);
-        None
+        // REQ: OBS-003, OBS-009 (ADR-231) — at level 2 and above a row holds no client: none is named.
+        if privacy_level >= 2 {
+            return None;
+        }
+        let spans = history.spans().filter(|s| s.any())?;
+        let names = Names::of(clients);
+        (!names.is_empty()).then_some(Self { spans, names })
     }
 
     /// The configured name of the device `client_ref` was at `ts_us`.
