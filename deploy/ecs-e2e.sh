@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# REQ: FLT-006, DNS-014, DNS-015, OBS-001 (ADR-212): a trusted forwarder's EDNS Client Subnet
+# REQ: FLT-006, DNS-014, DNS-015, OBS-001 (ADR-223): a trusted forwarder's EDNS Client Subnet
 # gives the client's address, end to end behind a real CoreDNS, with Docker giving each "device"
 # its own address on one bridge network (172.31.53.0/24, fd00:53:e2e::/64):
 #   1. a client behind CoreDNS (`rewrite edns0 subnet set 32 128`) is recognized: .10 (kids) is
@@ -17,9 +17,11 @@
 #      recovers an IPv4 client (a /32 option in an IPv6 query) and an IPv6 client (a /128); the
 #      same CoreDNS at an untrusted IPv6 address falls back to that address; a v4-mapped option
 #      (::ffff:a.b.c.d/128) from a trusted IPv6 peer is the IPv4 client;
-#  10. a real dnsmasq (`add-mac`, `add-subnet=32,128`) sends both options: a trusted EDNS MAC wins
+#  10. a real dnsmasq (`add-mac`, `add-subnet=32,128`, with `strip-mac` and `strip-subnet`) sends
+#      both options: a trusted EDNS MAC wins
 #      over the recovered address for identification, the log keeps the recovered address; with
 #      ECS trust only the address identifies; with MAC trust only the log keeps dnsmasq's address;
+#      an ECS option the device forges is replaced;
 #  11. `ecs = "client"` on an upstream, on two isolated networks with public (documentation)
 #      ranges: the upstream gets the recovered client's /24, not the forwarder's; a `strip`
 #      upstream gets nothing; answers are cached per client subnet;
@@ -350,7 +352,7 @@ docker run -d --name "$C-haproxy" --network "$NET" --ip "$HAP" --ip6 "${S6}:55" 
 for pair in "$C-dnsmasq-both $DM_BOTH" "$C-dnsmasq-ecs $DM_ECS" "$C-dnsmasq-mac $DM_MAC"; do
   set -- $pair
   docker run -d --name "$1" --network "$NET" --ip "$2" --ip6 "${S6}:${2##*.}" "$TOOLS" dnsmasq -k --no-hosts --no-resolv \
-    --server="$TT" --add-mac --add-subnet=32,128 --cache-size=0 --log-queries --log-facility=- >/dev/null
+    --server="$TT" --add-mac --strip-mac --add-subnet=32,128 --strip-subnet --cache-size=0 --log-queries --log-facility=- >/dev/null
 done
 for _ in $(seq 100); do
   [ "$(docker inspect -f '{{.State.Running}}' "$C-wayline")" = true ] || die "Wayline exited"
@@ -645,6 +647,13 @@ if arriving s10a.blocked.ecs.test | grep -q "ECS $DM_CLIENT/32/0" \
 else
   failed "10d dnsmasq's options on the wire: $(arriving s10a.blocked.ecs.test)"
 fi
+# Without strip-subnet, dnsmasq would pass the device's own option on.
+r10e=$(ask "$DM_CLIENT" "$DM_ECS" s10e.blocked.ecs.test +subnet="$S.10/32")
+l10e=$(log_rows s10e.blocked.ecs.test)
+echo "  10e $DM_CLIENT via dnsmasq $DM_ECS, +subnet=$S.10/32: $(status "$r10e") $(answer "$r10e"); log: $l10e"
+[ "$(answer "$r10e")" = 10.53.0.1 ] && [[ "$l10e" == "$DM_CLIENT|ip-laptop|default|"* ]] \
+  && pass "10e a forged option through dnsmasq (strip-subnet) is replaced: logged under $DM_CLIENT" \
+  || failed "10e forging through dnsmasq: answer $(answer "$r10e"), log $l10e"
 
 echo
 echo "== 11. ecs = \"client\": the upstream gets the recovered client's subnet"
