@@ -990,7 +990,7 @@ A device with a client ID in its `match` (`id:…`) is one device in every per-d
 - **The query log keeps the address each query came from** (the proxy's, for many of these devices), as do the live view, dnstap, the event sinks and the exports: that is where you check what the device row adds up. Until the query log names these devices, the views read from it refuse such a device by name with the reason (`422 client_id_device_unsupported`): its day, the query log's client filter, the live view's, a vqlog `client` condition, a device's query flow, and the profile's recent queries. Explain and drills act on an address and can't take such a device yet: an explanation asked for the address its queries come from describes the device and groups that address is recognized as, and a drill by that address leaves these devices' queries out of its report (they count under the device; a drill is refused when nothing else comes from that address).
 - **Links that end in that refusal for now:** on the Anomalies page, a finding's **Show these queries** and **See the day**, and a new domain's link; the rhythm strip's domain links; and the Clients drawer's **Timeline**. These views don't mark such a device yet.
 - **It is only as sure as the ID is secret:** whoever uses the ID is counted as the device (and gets its group). Keep IDs like passwords, and check the query log's addresses when a row looks wrong.
-- **Privacy:** at query-log privacy level 2 and above no device is kept in the analytics, these included; reads by its name answer `privacy_level`. [Exclusions](#keeping-names-and-devices-out-of-the-log) leave queries out by domain or by the address they came from, so they can't leave one such device out yet; privacy level 2 is the way to keep none.
+- **Privacy:** at query-log privacy level 2 and above no device is kept in the analytics, these included; reads by its name answer `privacy_level`. [Exclusions](running/monitoring.md#keeping-names-and-devices-out-of-the-log) leave queries out by domain or by the address they came from, so they can't leave one such device out yet; privacy level 2 is the way to keep none.
 - **Renaming such a device** starts its per-device history afresh under the new name; the old name's rows leave the lists (a top list can then return fewer rows than its `limit` for a while). After the upgrade that brings this, and after each rename, each such device is a new device once: expect one new-device finding (and alert) per device.
 - **Groups:** a device with a client ID and no `groups` of its own shows `default` in the last hour, even when its queries get their network's group; the last hour's group filter follows that label.
 - **`wayline_client_queries_total`** names such a device by its name; a renamed device's earlier count is shown in `client="other"`, and its old slot stays taken until a restart. Don't name such a device `other`: it would share that label with the rest.
@@ -1119,7 +1119,7 @@ block_mode = "nxdomain"
 - IoT has no `upstreams`, so it uses `default`.
 - To see the effect, filter the query log by group, or ask
   `from -24h | where group = Kids | top 10 upstream` (see
-  [Analytics in one query](#analytics-in-one-query-vqlog)).
+  [Analytics in one query](running/web-ui-api-and-agents.md#analytics-in-one-query-vqlog)).
 - Devices must reach Wayline **with their own addresses** for their network to count: route
   the VLANs to it rather than through a forwarder that rewrites them (see
   [Seeing real client IPs](#seeing-real-client-ips)).
@@ -1632,7 +1632,7 @@ How it works, and its limits:
 - **Privacy:** at query-log privacy level 1 names are stored hashed, so a change that depends on names can't be replayed (`"available": false, "reason": "privacy_level"`). Moving a device between groups still can: its queries count as unchanged when the new groups decide alike, else as undetermined. At level 2 and above nothing can be replayed.
 - DNS answering never waits for a simulation, and a simulation never asks an upstream or touches the cache. It's about decisions: it can't count names nobody asked, and it doesn't predict latency or what an upstream would answer.
 
-Settings: `[simulate]` (Settings → Query handling → Change simulation in the UI): `enabled`, `plans_by_default` (agents' plans simulate even when they don't ask, see [Plans and approval](#plans-and-approval)), `max_secs` (1 to 300, default 20), `max_rows` (at least 1,000, default 2,000,000), and `default_window` (default `24h`, at most `7d`). Metrics: `wayline_simulations_total{outcome}`, `wayline_simulation_duration_seconds`, `wayline_simulation_rows_total`.
+Settings: `[simulate]` (Settings → Query handling → Change simulation in the UI): `enabled`, `plans_by_default` (agents' plans simulate even when they don't ask, see [Plans and approval](running/web-ui-api-and-agents.md#plans-and-approval)), `max_secs` (1 to 300, default 20), `max_rows` (at least 1,000, default 2,000,000), and `default_window` (default `24h`, at most `7d`). Metrics: `wayline_simulations_total{outcome}`, `wayline_simulation_duration_seconds`, `wayline_simulation_rows_total`.
 
 ## Who can query, and how often
 ```toml
@@ -2217,7 +2217,7 @@ what was added in its UI or API. Each node keeps its own `[node]`, `[[listen]]`,
     a pointer to the primary.
   - Sessions stay per node: signing in to a second node is a second sign-in (with SSO, a silent
     redirect).
-- **Acknowledged anomalies are the primary's, everywhere** too ([Acknowledging findings](#acknowledging-findings)):
+- **Acknowledged anomalies are the primary's, everywhere** too ([Acknowledging findings](running/monitoring.md#acknowledging-findings)):
   any node takes an acknowledgement and passes it to the primary, and every node gets the set
   with the next version.
   - Users that exist only on a replica (an admin made before it joined) keep working there. If
@@ -2916,7 +2916,7 @@ For 15 seconds to 5 minutes (60 by default), one node stops answering the device
   other queries share them). Each such query is logged with the status **drilled**.
 - **Never left unanswered:** the node itself (`127.0.0.1`, `::1`: its probes and local programs),
   its infrastructure (the default gateways, `WAYLINE_NODE_IPS`, `[clients] infrastructure`), the
-  cluster's nodes, and [excluded](#keeping-names-and-devices-out-of-the-log) devices.
+  cluster's nodes, and [excluded](running/monitoring.md#keeping-names-and-devices-out-of-the-log) devices.
 - **It's a maintenance window too:** the node reports not ready, its alerts pause, and a primary
   hands its role over first (as for [maintenance](#taking-a-node-down-for-maintenance)). Unlike
   maintenance, **a restart cancels a drill**: the node comes back answering everyone.

@@ -16,6 +16,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -211,6 +212,16 @@ class DocsIndex(unittest.TestCase):
         running = self.read("docs/running.md")
         self.write("docs/running.md", running.replace("### Traffic map\nMoved to [Monitoring and alerts](running/monitoring.md#traffic-map).\n", ""))
         self.assertTrue(any("headings of the old page" in e and "traffic-map" in e for e in index.lossless(self.root, RUNNING)))
+
+    def test_doc_006_a_a_sentence_changed_on_purpose_after_the_move_is_declared(self):
+        self.moved()
+        page = self.read("docs/running/monitoring.md")
+        self.write("docs/running/monitoring.md", page.replace("Map text.", "Map text, and more."))
+        self.assertTrue(any("doesn't hold its sections' text" in e for e in index.lossless(self.root, RUNNING)))
+        with mock.patch.object(index, "EDITED", [("Map text.", "Map text, and more.")]):
+            self.assertEqual(index.lossless(self.root, RUNNING), [])
+            self.write("docs/running/monitoring.md", page.replace("Map text.", "Map text, and less."))
+            self.assertTrue(any("doesn't hold its sections' text" in e for e in index.lossless(self.root, RUNNING)))
 
     # --- what --check finds ----------------------------------------------------------------
 
