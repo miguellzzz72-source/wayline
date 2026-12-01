@@ -8,8 +8,11 @@
   import { tr } from '../i18n';
   import T from '../i18n/T.svelte';
   // REQ: API-012 — the topic's own text is English data in part A of ADR-189; the panel's words are
-  // messages (`tx`: `t` is the topic here).
-  const { t: tx } = tr('helpButton');
+  // messages (`tx`: `t` is the topic here). On a page in another language the English is marked as such
+  // (`lang="en"` on the panel and on its title), as ADR-189 says; English, and the pseudo-locale (English computed
+  // from the messages), have nothing to mark.
+  const { t: tx, english } = tr('helpButton');
+  const lang = english ? undefined : 'en';
 
   let { id }: { id: string } = $props();
   const t = $derived(topic(id));
@@ -30,8 +33,8 @@
 >
 
 {#if open}
-  <Drawer title={t.title} onclose={() => (open = false)}>
-    <div class="help" data-testid="help-panel">
+  <Drawer title={t.title} titleLang={lang} onclose={() => (open = false)}>
+    <div class="help" data-testid="help-panel" {lang}>
       <p class="lead">{t.summary}</p>
       {#if t.diagram}<FlowDiagram highlight={t.diagram} />{/if}
       {#if t.when}<h3>{tx('When you\'d use it')}</h3><p>{t.when}</p>{/if}

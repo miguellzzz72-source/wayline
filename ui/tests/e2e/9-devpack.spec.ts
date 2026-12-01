@@ -1354,6 +1354,37 @@ test('api_013 the check screen shows pack text inert', async ({ browser }) => {
   await done(s);
 });
 
+// REQ: API-012 (ADR-189) — the in-app help is English text on a page in another language, and the page says so (`lang="en"` on the panel and
+// on its title); on an English page, and under the pseudo-locale (English computed from the messages), it says nothing.
+test('api_012 the help panel and its title are marked as English text on a page in another language only', async ({ browser }) => {
+  const marked = async (page: Page) => {
+    await page.locator('button[data-help="account"]').click();
+    const panel = page.getByTestId('help-panel');
+    await expect(panel).toBeVisible();
+    const title = page.locator('.drawer header h2');
+    return { panel: await panel.getAttribute('lang'), title: await title.getAttribute('lang') };
+  };
+  const english = await fresh(browser);
+  await english.page.goto('/#/settings?tab=account');
+  await expect(english.page.locator('html')).toHaveAttribute('lang', 'en');
+  expect(await marked(english.page), 'English').toEqual({ panel: null, title: null });
+  await done(english);
+  const pseudo = await fresh(browser);
+  await pseudo.page.goto('/?lang=en-XA#/settings?tab=account');
+  await expect(pseudo.page.locator('html')).toHaveAttribute('lang', 'en-XA');
+  expect(await marked(pseudo.page), 'the pseudo-locale').toEqual({ panel: null, title: null });
+  await done(pseudo);
+  const french = await fresh(browser);
+  await storePack(french.page, FR_TEXT);
+  await french.page.goto('/#/settings?tab=account');
+  await expect(french.page.locator('html')).toHaveAttribute('lang', 'fr');
+  expect(await marked(french.page), 'a pack in use').toEqual({ panel: 'en', title: 'en' });
+  // The page's own words around it keep the page's language.
+  await expect(french.page.locator('html')).toHaveAttribute('lang', 'fr');
+  await expect(french.page.locator('.drawer')).not.toHaveAttribute('lang', /./);
+  await done(french);
+});
+
 test('api_013 a refused file says why and stores nothing', async ({ browser }) => {
   const s = await fresh(browser);
   await openCard(s.page);
