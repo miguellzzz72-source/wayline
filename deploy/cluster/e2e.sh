@@ -518,7 +518,7 @@ echo "ok (configuration $(seqm 29001) on both nodes)"
 
 echo "== the Service health overview over the cluster, one read (OBS-040, OBS-045, ADR-225)"
 cat > "$E/ov.py" <<'PY'
-import json, sys
+import json, os, sys
 d = json.load(open(sys.argv[1]))
 mode = sys.argv[2]
 rows = {n["name"]: n for n in d.get("nodes", [])}
@@ -532,11 +532,20 @@ if mode == "both":
           and d["status"]["level"] in ("healthy", "degraded", "severe"))
     sys.exit(0 if ok else 1)
 if mode == "summary":
-    sys.exit(0 if len(json.dumps(d)) <= 4096 and "series" not in d and d["detail"] == "summary" else 1)
+    # The body as sent (compact JSON), not Python's re-encoding with its added spaces.
+    size = os.path.getsize(sys.argv[1])
+    ok = size <= 4096 and "series" not in d and "nodes" not in d and d["detail"] == "summary"
+    if not ok:
+        print(f"the summary is {size} bytes; its fields: {sorted(d)}", file=sys.stderr)
+    sys.exit(0 if ok else 1)
 if mode == "stopped":
     # Its history is missing, and its row still says what heartbeats said: in maintenance.
-    sys.exit(0 if missing.get("r") in ("not_connected", "timeout") and rows["r"]["history"] == "missing"
-             and rows["r"]["state"] == "maintenance" else 1)
+    r = rows.get("r", {})
+    ok = (missing.get("r") in ("not_connected", "timeout") and r.get("history") == "missing"
+          and r.get("state") == "maintenance")
+    if not ok:
+        print(f"missing {missing}; r: state {r.get('state')}, history {r.get('history')}, contact {r.get('contact')}", file=sys.stderr)
+    sys.exit(0 if ok else 1)
 PY
 ovok() { get "/api/v1/health/overview?range=1h${2:-}" > "$E/ov.json" && python3 "$E/ov.py" "$E/ov.json" "$1"; }
 ok=""
