@@ -2650,6 +2650,12 @@ wayline cluster status
 - **Trust:** the token carries the fingerprint of the cluster's CA, so a joining node can't be
   tricked into joining another server; the token's secret proves the node may join. Each node
   gets a certificate valid for 90 days.
+- **Joins:** the first node accepts at most 30 joins a minute; a node past that is told to try
+  again in a minute (`429`). A join's secret is checked before the join counts toward them: a
+  join whose secret is neither a join token still valid nor the Helm chart's bootstrap secret is
+  refused (`403`) and doesn't count toward the 30. A join with a valid secret takes one of the
+  30 places when one is free, also when it's then refused (for example a token that can't bring
+  what the node asks to be).
 - **State** lives in `<data_dir>/cluster/` (keys are readable only by their owner). Removing
   that directory takes a node out of the cluster.
 - **The Cluster page** (and `GET /api/v1/cluster`) answers "is the cluster healthy and
@@ -2682,7 +2688,15 @@ wayline cluster status
     (over 4,096 calls, or over 256 windows of time a node); `bytes`: it was sent, but an answer
     was dropped because it would have passed the 20 MiB a read may hold or the 40 MiB all may.
     The nodes it was for are in that read's `missingNodes`. A rate above zero for long means the
-    pages show partial results: see "One view of the whole cluster" under [Clusters](#clusters).
+    pages show partial results: see "One view of the whole cluster" under [Clusters](#clusters);
+  - the joins this node refused since it started: `wayline_cluster_join_refused_total{reason}`,
+    a counter, on the node that holds the cluster CA (a join sent to another node is refused
+    with "join through the primary" and isn't counted). `secret`: the secret is no join token
+    still valid and isn't the bootstrap secret (these don't count toward the 30 joins accepted a
+    minute); `limit`: 30 joins were accepted in the last minute; `request`: the rest (too large,
+    unreadable, asking for more than its join token allows, or a certificate request that can't
+    be signed). The log says the same, at most once a minute for each reason, with how many
+    since its last line.
 
   The Helm chart's PrometheusRule alerts on a peer down for over a minute, configuration behind
   for over 30 s, failing syncs, and a certificate within 14 days of expiry.
