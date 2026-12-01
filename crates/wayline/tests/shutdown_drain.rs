@@ -36,6 +36,68 @@ impl Drop for Kill {
     }
 }
 
+/// The node's `drain_delay_secs`: long enough that a busy machine does not use it up between the
+/// node's first step of shutting down and the test's questions.
+const DRAIN: u64 = 4;
+
+/// What the node logs when the delay begins: it is not ready, its HTTP listeners are stopped, and
+/// it keeps answering DNS.
+const DRAIN_BEGINS: &str = "still answering while load balancers move away";
+
+/// Waits (up to 30 s) until the node's log says `what`; fails if the node exits first.
+fn wait_logged(node: &mut Kill, log: &Path, what: &str) {
+    let started = Instant::now();
+    while !std::fs::read_to_string(log).is_ok_and(|t| t.contains(what)) {
+        let exited = node.0.try_wait().expect("try_wait");
+        assert!(
+            exited.is_none(),
+            "the node exited before it logged {what:?}: {exited:?}; {}",
+            tail(log)
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "the node never logged {what:?}; {}",
+            tail(log)
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// The longest the test waits for the node to exit after the delay: far more than a busy machine
+/// needs, so that only a node that does not exit at all fails the test.
+const EXIT_BOUND: Duration = Duration::from_secs(180);
+
+/// Waits for the node to exit, up to `bound`, and gives how it exited; fails (and the node is
+/// killed) if it has not exited by then.
+fn wait_exit(node: &mut Kill, bound: Duration, log: &Path) -> std::process::ExitStatus {
+    let started = Instant::now();
+    loop {
+        if let Some(status) = node.0.try_wait().expect("try_wait") {
+            return status;
+        }
+        assert!(
+            started.elapsed() < bound,
+            "the node did not exit within {bound:?}; {}",
+            tail(log)
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Asks until an answer comes (one try can find a busy machine slow); false once the node has
+/// exited, or after 10 s.
+fn answers_until_exit(node: &mut Kill, port: u16) -> bool {
+    let started = Instant::now();
+    while !answers(port) {
+        let exited = node.0.try_wait().expect("try_wait");
+        if exited.is_some() || started.elapsed() > Duration::from_secs(10) {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    true
+}
+
 /// An A query for nas.drain.test; true when an answer comes back.
 fn answers(port: u16) -> bool {
     let Ok(s) = UdpSocket::bind("127.0.0.1:0") else {
@@ -66,7 +128,7 @@ fn ops_007_drain_delay_keeps_answering_after_sigterm() {
         format!(
             r#"[node]
 data_dir = "{}"
-drain_delay_secs = 2
+drain_delay_secs = {DRAIN}
 
 [[listen]]
 proto = "udp"
@@ -120,19 +182,36 @@ listen = "127.0.0.1:{api}"
         );
         std::thread::sleep(Duration::from_millis(100));
     }
+    // Taken before the signal is sent: the node cannot have been told earlier, however long the
+    // `kill` command takes to come back.
+    let sent = Instant::now();
     let status = Command::new("kill")
         .args(["-TERM", &node.0.id().to_string()])
         .status()
         .expect("kill");
     assert!(status.success());
-    let sent = Instant::now();
-    std::thread::sleep(Duration::from_millis(700));
-    assert!(answers(dns), "still answering during the drain delay");
-    let code = node.0.wait().expect("wait");
+    // The questions go after the node says the delay has begun, not after a pause on the clock.
+    wait_logged(&mut node, &log, DRAIN_BEGINS);
+    assert!(
+        answers_until_exit(&mut node, dns),
+        "answering when the drain delay begins; {}",
+        tail(&log)
+    );
+    std::thread::sleep(Duration::from_secs(1));
+    assert!(
+        answers_until_exit(&mut node, dns),
+        "still answering during the drain delay; {}",
+        tail(&log)
+    );
+    let code = wait_exit(&mut node, EXIT_BOUND, &log);
     let took = sent.elapsed();
     assert!(code.success(), "clean exit: {code:?}");
+    // The node does not exit before the delay is over. How long it takes after that is up to the
+    // machine (it waits up to 3 s for lookups under way, then saves its state, and a busy machine
+    // takes several times as long); the bound only keeps a node that never exits from hanging the
+    // test.
     assert!(
-        took >= Duration::from_secs(2) && took < Duration::from_secs(10),
-        "exited after the delay, not long after: {took:?}"
+        took >= Duration::from_secs(DRAIN),
+        "exited before the delay was over: {took:?}"
     );
 }
