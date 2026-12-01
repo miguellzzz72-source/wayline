@@ -1,0 +1,125 @@
+# Users, roles and sign-in
+
+The first admin, roles, API tokens, two-factor and OpenID Connect sign-in, and the audit log.
+
+Back to [running.md](../running.md).
+
+## Users and sign-in
+There is no default password. On first start the server creates a one-time **setup token** and saves it in `<data_dir>/setup-token` (readable by its owner only). The log says where it is, never the token itself, because logs often end up in shared collectors. Cluster members other than the primary have no setup token: their users come from the primary.
+```sh
+wayline auth setup-token          # prints it
+curl -s -c jar -H 'content-type: application/json' \
+  -d '{"setupToken":"<token>","username":"admin","password":"a long passphrase"}' \
+  http://dns.lan:8053/api/v1/auth/setup
+```
+That creates the first admin and signs them in; the token file is then deleted. Passwords need at least 10 characters.
+
+For a deployment that must come up configured (Kubernetes, Ansible), create the first admin from a secret instead. These are read only while no user exists:
+```sh
+WAYLINE_BOOTSTRAP_ADMIN_USER=admin
+WAYLINE_BOOTSTRAP_ADMIN_PASSWORD_HASH='$argon2id$v=19$...'   # from: echo 'a long passphrase' | wayline auth hash-password
+# or WAYLINE_BOOTSTRAP_ADMIN_PASSWORD=...
+```
+
+**Roles.** `viewer` sees dashboards and the query log; `operator` can also pause, flush the cache, and manage lists, clients, and groups; `admin` can do everything, including users. Admins manage users at `/api/v1/users`. The last admin can't be removed or demoted. To stop a leaked token without disabling its owner, an admin opens **Settings → Users → Tokens** for that user and revokes it (`GET /api/v1/users/{id}/tokens`, `DELETE /api/v1/users/{id}/tokens/{tokenId}`, audited as `token.revoke`).
+
+**Ways to sign in:**
+- **Web UI / browser:** `POST /api/v1/auth/login` sets an `HttpOnly; SameSite=Strict` session cookie (`Secure` when the request came over HTTPS) and returns a CSRF token, which must be sent as `X-CSRF-Token` on every change. Sessions end after 7 days, or after a day unused.
+- **API tokens** for scripts, dashboards, and agents: `POST /api/v1/tokens` with `{"name": "grafana", "scope": "read"}` returns `tt_<id>_<secret>` once; send it as `Authorization: Bearer ...`. Scope `read` acts as viewer, `write` as operator, `admin` as admin, never above the owner's role. Only a hash is stored. Tokens are created and revoked from a signed-in session (the web UI, or `POST /api/v1/auth/login` and its cookie and CSRF token), and so are password and two-factor changes: a token, or HTTP Basic, can use the account but not change it.
+- **HTTP Basic**, for scrapers and widgets that can't send a token: off per user until an admin sets `allowBasicApi`, and refused over plain HTTP unless `[auth] allow_insecure_basic = true`. Verified credentials are cached for a minute.
+
+**Two-factor sign-in (TOTP):** `POST /api/v1/auth/totp/setup` returns a secret and an `otpauth://` URL for an authenticator app, and `POST /api/v1/auth/totp/enable` with a current code turns it on and returns ten single-use recovery codes. To require it for a role (enrol your own account first: someone who must use it and has none set up can't sign in to enrol):
+```toml
+[auth]
+totp_required_roles = ["admin"]
+session_ttl_hours = 168
+session_idle_hours = 24
+allow_insecure_basic = false
+```
+
+**Lockout:** after 5 failed sign-ins for a username or from an address, through the sign-in form or HTTP Basic alike, each further attempt waits 30 s, doubling up to 15 minutes (HTTP 429). A successful sign-in clears the count.
+
+**Busy:** checking a password takes about 19 MiB of memory, so at most four checks run at once. Beyond that a sign-in (or an uncached HTTP Basic request) is answered 503 with `Retry-After: 1`, which doesn't count as a failed sign-in. A burst of sign-in attempts can't run the node out of memory, so DNS keeps answering.
+
+**Prometheus:** the metrics listener (`:9153`) is unchanged: no sign-in, limited to `allowed_networks`. `/metrics` on the API port needs a viewer token or Basic.
+
+Users, sessions, and tokens are kept in `<data_dir>/state.db` (SQLite). If it can't be opened, the API stays off and DNS keeps answering.
+
+**Sign in with Keycloak, Authentik, or another OpenID Connect provider.** Each provider gets a "Sign in with ..." button. People are created in Wayline the first time they sign in, and their role comes from their groups at every sign-in:
+```toml
+[auth.oidc]
+public_url = "https://dns.example.com"     # where people open the UI
+
+[[auth.oidc.provider]]
+id = "authentik"                           # used in URLs
+name = "Authentik"                         # the button label
+issuer = "https://auth.example.com/application/o/wayline/"
+client_id = "wayline"
+client_secret_file = "/run/secrets/oidc"   # or client_secret = "..."
+groups_claim = "groups"                    # Keycloak realm roles: "realm_access.roles"
+
+[[auth.oidc.provider.role]]
+group = "dns-admins"
+role = "admin"
+
+[[auth.oidc.provider.role]]
+group = "family"
+role = "viewer"
+```
+At the provider, create a confidential client with the redirect URI `<public_url>/api/v1/auth/oidc/<id>/callback` (here `https://dns.example.com/api/v1/auth/oidc/authentik/callback`) and allow `<public_url>/` after sign-out. Make sure the ID token carries the groups: Authentik's `profile` scope includes `groups`; in Keycloak add a "Group Membership" mapper (full group path off) to the client.
+
+- Someone in several mapped groups gets the highest role; someone in none can't sign in unless you set `default_role`. `require_verified_email = true` refuses addresses the provider hasn't verified.
+- The username comes from `preferred_username` (or `username_claim`). Wayline never attaches a provider account to an existing local user: if the name is taken, the new account is called `name@provider`.
+- Signing out also signs out at the provider (Keycloak asks "Do you want to log out?"; Authentik shows its own "logged out" page).
+- Provider accounts have no Wayline password; they can still create API tokens.
+- `disable_local_login = true` turns off password sign-in and HTTP Basic, except for admins from `allowed_admin_networks`: a break-glass way in when the provider is down. It is not a switch that hides the form: **the list is private networks and loopback by default**, so on a home or office network, or from a Docker or Kubernetes network, the sign-in form is still shown and the local admin can still sign in. (The API only answers clients in `[access] allowed_networks`, the same list by default, so with the defaults the flag changes who may sign in with a password, not from where.) Start-up says so: a warning when the list includes whole networks (a range of more than one address, as the default list does), information when it names only this machine and single hosts. The sign-in page and Settings say so too (next paragraph). What to check before you rely on it is under **Break-glass sign-in** below.
+- The provider is only contacted while signing in; sessions are local afterwards. Changes to `[auth.oidc]` need a restart. If a provider can't be set up (for example its secret file is missing), it's logged and no "Sign in with ..." button is offered. Password sign-in is then whatever `disable_local_login` and `allowed_admin_networks` say: with the flag on, the break-glass networks still decide who can use a password.
+
+**Seeing the state.** With `disable_local_login = true` the setting is shown, not only logged:
+- **On the sign-in page,** a client the password form is offered to sees "or, as an admin on a trusted network, with a password" above it (when there are "Sign in with" buttons) and "Password sign-in is limited to admins on trusted networks. Use it when your sign-in provider is down." under it. A client outside the list still sees "Password sign-in is turned off on this server."
+- **In Settings, under Users (admins only),** a "Password sign-in" card lists the networks from `allowed_admin_networks`. It adds an "Includes whole networks" note when any of them is a range of more than one address (the default list is; a list of single hosts such as `192.168.1.10/32`, with or without loopback, is not), says plainly that nobody can sign in with a password when the list is empty, and, for a list that names this machine while `127.0.0.1` is not inside any `[api] trusted_proxies` network, reminds you of the proxy rule below. It describes the node you are connected to. With the flag off nothing is shown.
+- **In the API,** `GET /api/v1/auth/status` (public) has `passwordLoginRestricted`: a yes or no, the same for every client (`localLogin` still says whether the form is offered to this one), with no network in it. The networks are `passwordLogin` in `GET /api/v1/users`, which needs the admin role: a viewer, an operator, a token below the admin scope, and an agent token are refused. The block is `restricted`, `networks`, `coversWholeNetworks` (some network is a range, not a single host or this machine), `includesLoopback`, and `loopbackIsTrustedProxy` (`127.0.0.1` is inside a `trusted_proxies` network). The start-up line and the card use one rule for each, so they agree.
+
+**Break-glass sign-in.** Before you rely on `disable_local_login`:
+- **Narrow the list to the machines you manage from.** For one workstation, `allowed_admin_networks = ["192.168.1.10/32"]` (a list of single addresses like this is information at start-up; any range, even a `/31`, still gets the warning); for the host itself, loopback (`["127.0.0.0/8", "::1/128"]`) and an SSH tunnel. `[]` turns password sign-in off for everyone: nobody can then sign in with a password while the provider is down, and the way back is to set `disable_local_login = false` and restart (`wayline config check` warns about an empty list). Look at the address the audit log records for your own sign-in before you narrow it: in a container the server may see the Docker network's gateway instead of your machine, and that address differs from one Docker network to the next (it is not always `172.17.0.1`).
+- **A reverse proxy on the same host needs `trusted_proxies = ["127.0.0.1/32"]`.** Unless `127.0.0.1` is inside a network of `[api] trusted_proxies` (an ingress's network does not count), every browser a proxy serves appears to come from the proxy. For Caddy or nginx on `127.0.0.1` that is loopback, so a loopback-only list leaves password sign-in open to everyone the proxy serves, the Internet included if the proxy is exposed. Loopback counts on its own only for `X-Forwarded-Proto` (so HTTP Basic works behind a TLS proxy on the same host), never for `X-Forwarded-For`. When a request from this machine carries `X-Forwarded-For` and the proxy isn't listed, the log says so (an info line, at most once in ten minutes, naming the address the request came from and never the header); list the proxy and it stops. This node reads a client's address only from `X-Forwarded-For`, never from the standard `Forwarded` header, so for a proxy that sends only `Forwarded` the log says to make it send `X-Forwarded-For` first: listing it alone would silence the line and leave every client looking like the proxy.
+- **List only the proxies in `trusted_proxies`, never your LAN.** For requests from a listed address the client address is read from `X-Forwarded-For`, so any other machine on the list can send that header itself and claim to be `127.0.0.1`.
+- **If the proxy hides the client address, don't rely on addresses.** Behind source NAT (a Kubernetes Service with `externalTrafficPolicy: Cluster`, some ingress and load-balancer setups) every client arrives from a private address of the cluster, so a list of private networks lets everyone in. Use `allowed_admin_networks = []` there, and keep the provider, and the way back above, as your way in.
+- **The gate stays in force when a provider fails to set up.** A missing secret file doesn't open password sign-in: with the list narrowed or empty you can be left without either way in. Start-up logs the break-glass line whether or not the provider was set up.
+- **Turning the flag on doesn't sign anyone out.** Sessions made before (up to 7 days) and API tokens keep working from anywhere until they expire or you revoke them.
+- **Turn on two-factor for the break-glass admin first, then require it.** Enrol it under Settings, Account, and only then put `admin` in `[auth] totp_required_roles`: with the role required and no code set up, that admin's sign-in is refused ("this role must use two-factor sign-in") and they can't reach Settings to enrol.
+- **Sign-in lockouts are per node and kept in memory** (a restart clears them). They count the username and the address: anyone on an allowed network can lock the break-glass admin out for up to 15 minutes by failing five times, and behind a proxy with `trusted_proxies` unset every browser shares the proxy's count.
+
+**HTTPS without a proxy.** Out of the box the UI and API on port 8053 are plain HTTP, so on a home network the sign-in form's password crosses the LAN in the clear. Wayline can serve them over HTTPS itself:
+```toml
+[api]
+tls = { self_signed = true }                 # a certificate made on first start
+# tls = { cert = "/etc/wayline/api.crt", key = "/etc/wayline/api.key" }   # or your own
+```
+- **Self-signed:** made once and kept in `<data_dir>/api-tls/` (`cert.pem`, `key.pem`), for `localhost`, the host's name (and `<name>.local`), and its addresses. Browsers warn until you trust it: accept the warning once, or import `cert.pem` into your computer's or browser's trusted certificates to make it go away. Delete the directory to make a new one (for a new address).
+- **Your own certificate** (from your CA, or Let's Encrypt with a DNS challenge): PEM files, the server's certificate first; a renewal is picked up within 10 s, and a broken one keeps the previous certificate. With your own certificate the UI also sends HSTS (`Strict-Transport-Security`), so browsers stick to HTTPS for that name. A self-signed one doesn't: with HSTS a browser stops offering to proceed past the warning.
+- The same port answers both: `http://` requests are redirected to `https://` (307, so turning TLS off later leaves no cached redirect), except `/livez`, `/readyz`, and `/healthz`, which keep answering health checks (`wayline health`, the Compose healthcheck) over plain HTTP.
+- Over HTTPS the session cookie is `Secure` and HTTP Basic works, as behind a TLS proxy.
+- `wayline ctl` and `wayline mcp --stdio` on the node use `https://` and trust its self-signed certificate by themselves. From another machine, copy `cert.pem` and pass `--ca-file cert.pem` (with `--url https://<node>:8053`).
+- Changing `[api] tls` needs a restart. If the certificate can't be made or loaded, the API stays off (it's logged), rather than falling back to plain HTTP; DNS keeps answering.
+- **Settings → System → Listener checks** shows the web UI's certificate: self-signed or yours, the names it covers, its SHA-256 fingerprint (compare it with your browser's before trusting it), and for your own, the days left, with the same health level and alerts as the DNS listeners' certificates ([Listener checks](monitoring.md#listener-checks)).
+
+**Behind a reverse proxy or ingress,** tell Wayline which addresses are proxies so sign-in lockouts, break-glass networks, and the audit log use the real client address from `X-Forwarded-For` (otherwise everyone looks like the proxy, and one person's failed sign-ins lock out everyone):
+```toml
+[api]
+trusted_proxies = ["10.42.0.5/32"]   # your ingress controller's address
+```
+The same list decides whose `X-Forwarded-Proto: https` counts: it is what lets HTTP Basic work and marks the session cookie `Secure` behind a TLS-terminating proxy. From anyone else the header is ignored, so a client on plain HTTP can't claim HTTPS. A proxy on the same host (Caddy or nginx on `127.0.0.1`) counts for that header without being listed, but not for `X-Forwarded-For`: to have the client address from it, list `127.0.0.1/32`. List only the proxies themselves, never your LAN, or any machine on it can forge the header. The client is the rightmost `X-Forwarded-For` entry that isn't a listed proxy. An entry that isn't a bare IPv4 or IPv6 address (one with a port, in brackets, a word such as `unknown`, an empty entry, or one that isn't text) stops the search there, and the client is then the address the request came from, the proxy's: make the proxy write bare addresses. The log says so at most once in ten minutes (info), naming the listed proxy that wrote the entry and never the entry itself. How this matters for break-glass sign-in is under **Break-glass sign-in** above.
+
+### Audit log
+Every change to users, passwords, two-factor sign-in, and API tokens, every sign-in, each account or address lockout, and every configuration reload that changed something is recorded: who (for API tokens, the token and its owner: `token:grafana (owner: ana)`), when, from which address, what changed (`role: viewer → operator`; reloads list the changed settings, never their values), and why, if the caller sent an `X-Wayline-Reason` header. Admins see it under **Settings → Audit log** or `GET /api/v1/audit`.
+
+If the audit log can't be written (a full disk, a broken database), the change that failed to be recorded is logged as an error, and the next change first writes an `audit.gap` entry saying how many went unrecorded and why. Until that works, changes through the API and UI are refused with 503; DNS keeps answering.
+
+Entries are kept for `[auth] audit_retention_days` (365 by default; 0 keeps them forever). Older ones are removed hourly, and each removal is itself recorded as `audit.trim` with a checkpoint hash. Otherwise entries can't be edited or deleted, and each is chained to the previous one with a BLAKE3 hash, so tampering with the database is detectable (after a trim, the chain is checked from the checkpoint):
+```sh
+wayline audit list -n 20                  # newest first; --action user. or config.reload
+wayline audit verify                      # "ok: 42 entries, head 9f3c…" or "BROKEN at entry 17" (exit 1)
+curl -s -H "Authorization: Bearer $TOKEN" http://dns.lan:8053/api/v1/audit/verify
+```
+Keep the `head` hash somewhere else from time to time: a later `verify` with a different head and fewer entries means entries were removed from the end.

@@ -201,14 +201,89 @@ class DocsLinks(unittest.TestCase):
         errors, _ = self.check()
         self.assertError(errors, "docs/help/topics.json:3", "audit-log", "docs/running.md")
 
-    def test_doc_006_c_help_topic_must_give_the_anchor_only(self):
-        self.write("docs/help/topics.json", '{"topics": [{"id": "t1", "docs": "running.md#clusters"}]}\n')
-        errors, _ = self.check()
-        self.assertError(errors, "docs/help/topics.json", "t1", "anchor only")
+    def test_doc_006_c_help_topic_must_give_an_anchor_or_page_and_anchor(self):
+        # A file name or a path is neither form (the UI and the site add the folder and the `.md`).
+        for bad in ("running.md#clusters", "docs/running/monitoring.md#alerts", "monitoring/alerts", "monitoring#"):
+            self.write("docs/help/topics.json", '{"topics": [{"id": "t1", "docs": "%s"}]}\n' % bad)
+            errors, _ = self.check()
+            self.assertError(errors, "docs/help/topics.json", "t1", "page#anchor")
 
     def test_doc_006_c_topics_without_docs_are_fine(self):
         self.write("docs/help/topics.json", '{"topics": [{"id": "t1"}, {"id": "t2", "docs": ""}]}\n')
         self.assertEqual(self.check(), ([], []))
+
+    # --- the topic pages under docs/running/ -----------------------------------------------------
+
+    def with_pages(self):
+        self.write("docs/running/monitoring.md",
+                   "# Monitoring and alerts\n\nBack to [running.md](../running.md).\n\n## Alerts\n"
+                   "See [start](../running.md#start) and [kubernetes](kubernetes.md#scaling).\n")
+        self.write("docs/running/kubernetes.md", "# Kubernetes\n\n## Scaling\nBack in [alerts](monitoring.md#alerts).\n")
+
+    def test_doc_006_a_links_between_the_topic_pages_and_the_start_page_resolve(self):
+        self.with_pages()
+        self.assertEqual(self.check(), ([], []))
+        self.append("docs/running/monitoring.md", "[gone](../running.md#nope) [also](kubernetes.md#nope)\n")
+        errors, _ = self.check()
+        self.assertEqual(len(errors), 2, errors)
+        self.assertIn("docs/running/monitoring.md:7", errors[0])
+        self.assertIn("docs/running.md", errors[0])
+        self.assertIn("docs/running/kubernetes.md", errors[1])
+
+    def test_doc_006_a_an_in_page_link_of_a_topic_page_is_checked_against_that_page(self):
+        self.with_pages()
+        self.append("docs/running/monitoring.md", "[start is on the other page](#start)\n")
+        errors, _ = self.check()
+        self.assertError(errors, "docs/running/monitoring.md:7", "#start", "docs/running/monitoring.md")
+
+    def test_doc_006_b_references_to_a_topic_page_resolve_there(self):
+        self.with_pages()
+        self.write("site/page.html", '<a href="{}docs/running/monitoring.md#alerts">Docs</a>\n'.format(GH))
+        self.write("README.md", "See [alerts](docs/running/monitoring.md#alerts).\n")
+        self.write("deploy/helm/NOTES.txt", "More: docs/running/kubernetes.md#scaling\n")
+        self.write("deploy/compose/README.md", "See [x](../../docs/running/kubernetes.md#scaling).\n")
+        self.write("ui/src/App.svelte", '<a href="{}docs/running/kubernetes.md#scaling">x</a>\n'.format(GH))
+        self.assertEqual(self.check(), ([], []))
+        # The anchor must be on the new page: a heading that stayed on the start page isn't there.
+        self.write("site/page.html", '<a href="{}docs/running/monitoring.md#start">Docs</a>\n'.format(GH))
+        errors, _ = self.check()
+        self.assertError(errors, "site/page.html:1", "docs/running/monitoring.md#start", "no matching heading")
+
+    def test_doc_006_c_help_topic_with_a_page_and_an_anchor(self):
+        self.with_pages()
+        self.write("docs/help/topics.json",
+                   '{"topics": [\n  {"id": "t1", "docs": "clusters"},\n  {"id": "t2", "docs": "monitoring#alerts"},\n'
+                   '  {"id": "t3", "docs": "kubernetes#scaling"}\n]}\n')
+        self.assertEqual(self.check(), ([], []))
+
+    def test_doc_006_c_help_topic_whose_page_anchor_is_missing(self):
+        self.with_pages()
+        self.write("docs/help/topics.json",
+                   '{"topics": [\n  {"id": "t1", "docs": "clusters"},\n  {"id": "t2", "docs": "monitoring#nope"}\n]}\n')
+        errors, _ = self.check()
+        self.assertError(errors, "docs/help/topics.json:3", "t2", "monitoring#nope", "docs/running/monitoring.md")
+
+    def test_doc_006_c_help_topic_whose_page_does_not_exist(self):
+        self.write("docs/help/topics.json", '{"topics": [{"id": "t1", "docs": "nowhere#alerts"}]}\n')
+        errors, _ = self.check()
+        self.assertError(errors, "docs/help/topics.json:1", "t1", "docs/running/nowhere.md", "does not exist")
+
+    def test_doc_006_c_a_bare_anchor_is_still_an_anchor_of_the_start_page(self):
+        # An anchor that moved to a topic page is no longer on the start page's own list of headings
+        # once it is a stub: the stub keeps the heading, so the bare form still resolves.
+        self.with_pages()
+        self.append("docs/running.md", "\n## Alerts\nMoved to [Monitoring and alerts](running/monitoring.md#alerts).\n")
+        self.write("docs/help/topics.json", '{"topics": [{"id": "t1", "docs": "alerts"}]}\n')
+        self.assertEqual(self.check(), ([], []))
+
+    def test_doc_006_c_the_two_forms_are_named_constants(self):
+        self.assertEqual(build.HELP_DOCS_PAGE, "docs/running.md")
+        self.assertEqual(build.HELP_DOCS_DIR, "docs/running")
+
+    def test_doc_006_c_the_glossary_links_each_form_to_its_page(self):
+        base = "https://github.com/miguellzzz72-source/wayline/blob/main/"
+        self.assertEqual(build.help_docs_url("clusters"), base + "docs/running.md#clusters")
+        self.assertEqual(build.help_docs_url("monitoring#alerts"), base + "docs/running/monitoring.md#alerts")
 
     # --- historical records stay as they are -------------------------------------------------
 

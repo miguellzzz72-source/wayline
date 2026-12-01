@@ -46,7 +46,7 @@ Any scalar key can be set from the environment. Upper-case the path and join it 
 - Arrays of tables (`[[listen]]`, `[[upstream]]`, ...) can't be set from the environment. Use a file.
 - An invalid value is an error that names the variable: `cache.max_ttl (from WAYLINE_CACHE_MAX_TTL): expected an integer, got "soon"`.
 - Unknown `WAYLINE_*` variables are logged as warnings and ignored. This is deliberate: Kubernetes injects `WAYLINE_PORT`, `WAYLINE_SERVICE_HOST`, and similar variables for any Service named `wayline`.
-- `WAYLINE_CONFIG`, `WAYLINE_NODE_CONFIG`, `WAYLINE_LOG`, and `WAYLINE_LOG_FORMAT` are reserved for the binary itself, as are `WAYLINE_BOOTSTRAP_ADMIN_USER`, `WAYLINE_BOOTSTRAP_ADMIN_PASSWORD`, and `WAYLINE_BOOTSTRAP_ADMIN_PASSWORD_HASH` (the first admin from a secret; see `docs/running.md`).
+- `WAYLINE_CONFIG`, `WAYLINE_NODE_CONFIG`, `WAYLINE_LOG`, and `WAYLINE_LOG_FORMAT` are reserved for the binary itself, as are `WAYLINE_BOOTSTRAP_ADMIN_USER`, `WAYLINE_BOOTSTRAP_ADMIN_PASSWORD`, and `WAYLINE_BOOTSTRAP_ADMIN_PASSWORD_HASH` (the first admin from a secret; see `docs/running/users-and-sign-in.md`).
 
 ## Sizes
 Byte sizes accept an integer number of bytes or a string with a unit: `"32MiB"`, `"2 GiB"`, `"500MB"`. Binary units (KiB, MiB, GiB, TiB) are powers of 1024; decimal units (KB, MB, GB, TB) are powers of 1000.
@@ -72,7 +72,7 @@ Byte sizes accept an integer number of bytes or a string with a unit: `"32MiB"`,
 | `[ratelimit]` | per-client query budget, action, exemptions, IPv4/IPv6 grouping | DNS-014 |
 | `[exclusions]` | names and devices kept out of the query log, analytics, and exports (still answered and counted in metrics), with an on/off toggle; also in Settings → Query handling | OBS-022 |
 | `[identify]` | device identification: `enabled`, `max_clients` (devices one node identifies, 1 to 65,536), `signatures_file` (more signatures in the catalog's shape); shared across a cluster | OBS-025, `docs/running.md` |
-| `[kubernetes]` | Kubernetes workloads as devices: `enabled`, `namespaces` (empty: all) and `exclude_namespaces`, `default_group`, `label` (`wayline.io/group`), and `[[kubernetes.map]]` rules (`namespace` glob, optional `kind` and `name`, `group`); shared across a cluster. Only a node in a pod with a service-account token watches; with the Helm chart, set it through the chart's `kubernetes.*` values | FLT-017, `docs/running.md` |
+| `[kubernetes]` | Kubernetes workloads as devices: `enabled`, `namespaces` (empty: all) and `exclude_namespaces`, `default_group`, `label` (`wayline.io/group`), and `[[kubernetes.map]]` rules (`namespace` glob, optional `kind` and `name`, `group`); shared across a cluster. Only a node in a pod with a service-account token watches; with the Helm chart, set it through the chart's `kubernetes.*` values | FLT-017, `docs/running/kubernetes.md` |
 | `[drill]` | Scheduled failover drills: `schedule` (`off` or `monthly`), `nodes` (which nodes drill themselves), `group` or `clients` (neither: everyone), `for_secs` (15–300, default 30), `hour` (default 3) and `tz`, `mode` (`drop` or `refused`); shared across a cluster. The report goes out as the `drill_report` alert | CLU-014, `docs/running.md` |
 | `[simulate]` | change simulation over the query log: `enabled`, `plans_by_default` (agents' plans simulate even when they don't ask), `max_secs` (1 to 300), `max_rows` (at least 1,000), `default_window` (at most `7d`); shared across a cluster; also in Settings → Query handling | OBS-024, `docs/running.md` |
 | `[dns]` | the advertised EDNS UDP size; `nsid` (answer RFC 5001 NSID with this node's name) | DNS-005, DNS-021 |
@@ -83,4 +83,4 @@ Byte sizes accept an integer number of bytes or a string with a unit: `"32MiB"`,
 | `[probe]` | synthetic probes of every listener and extra targets: interval, timeout, certificate warning days | `spec/06` §9, OBS-020 |
 | `[slo]` | service-level objectives: availability and latency targets, the latency threshold, the error budget's window | `spec/06` §8.2, OBS-016 |
 | `[api]` | REST API listener (also serves `/metrics` and health probes) | `spec/07`, ADR-028 |
-| `[auth]` | session lifetimes, HTTP Basic over plain HTTP, roles that must use two-factor sign-in; `[auth.oidc]` sign-in providers (Keycloak, Authentik, ...) with group-to-role rules and break-glass | `docs/running.md`, ADR-029 |
+| `[auth]` | session lifetimes, HTTP Basic over plain HTTP, roles that must use two-factor sign-in; `[auth.oidc]` sign-in providers (Keycloak, Authentik, ...) with group-to-role rules and break-glass | `docs/running/users-and-sign-in.md`, ADR-029 |

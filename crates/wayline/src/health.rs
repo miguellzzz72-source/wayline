@@ -869,13 +869,14 @@ mod tests {
     }
 
     // REQ: OBS-040, OBS-015, DOC-006 (ADR-225) — the page's author finds every reason's parameters
-    // in one place: `docs/running.md` has a row for each of the 18 codes that names each of its
-    // parameters (the ones the code really sets, from the fixtures of the other tests).
+    // in one place: `docs/running/web-ui-api-and-agents.md` has a row for each of the 18 codes that
+    // names each of its parameters (the ones the code really sets, from the fixtures of the other
+    // tests).
     #[test]
     fn obs_040_the_reason_parameters_are_in_the_docs() {
         use crate::rollup_errors::{Op, Unavailable};
         // The table of parameters, not the Health section's table of when each reason is raised.
-        let docs = include_str!("../../../docs/running.md")
+        let docs = include_str!("../../../docs/running/web-ui-api-and-agents.md")
             .split("**Reasons and their parameters.**")
             .nth(1)
             .expect("the running guide has the table of parameters");
@@ -929,7 +930,9 @@ mod tests {
             let row = docs
                 .lines()
                 .find(|l| l.starts_with(&format!("| `{code}` |")))
-                .unwrap_or_else(|| panic!("`docs/running.md` has no row for `{code}`"));
+                .unwrap_or_else(|| {
+                    panic!("`docs/running/web-ui-api-and-agents.md` has no row for `{code}`")
+                });
             for r in all.iter().filter(|r| r.code == code) {
                 for key in r.params.keys() {
                     assert!(
