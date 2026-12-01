@@ -1238,6 +1238,94 @@ fn t8_2_routers_are_validated() {
     );
 }
 
+/// REQ: T8.2 (ADR-224) — a MikroTik router needs a username and a password file; over plain
+/// http it loads, with the warning every plain-http router gets (FLT-006, ADR-207).
+#[test]
+fn t8_2_mikrotik_router_is_validated() {
+    const MT: &str =
+        "[[router]]\nname = \"mt\"\ntype = \"mikrotik\"\nurl = \"https://192.168.88.1\"\n";
+    let ok = load_str(&format!(
+        "{MT}username = \"wayline\"\npassword_file = \"/p\"\n"
+    ))
+    .unwrap();
+    assert_eq!(
+        ok.config.router[0].kind,
+        wayline_config::RouterKind::Mikrotik
+    );
+    assert!(
+        !ok.warnings.iter().any(|w| w.contains("router")),
+        "{:?}",
+        ok.warnings
+    );
+    let errs = load_str(MT).unwrap_err();
+    assert_eq!(paths(&errs), ["router[0]"]);
+    // No user, and an API key it doesn't take (ADR-224): both refused.
+    let errs = load_str(&format!("{MT}api_key_file = \"/k\"\n")).unwrap_err();
+    assert_eq!(paths(&errs), ["router[0]", "router[0]"]);
+    let http = MT.replace("https://", "http://");
+    let plain = load_str(&format!(
+        "{http}username = \"wayline\"\npassword_file = \"/p\"\n"
+    ))
+    .unwrap();
+    assert!(
+        plain.warnings.iter().any(|w| w.contains("plain http://")),
+        "{:?}",
+        plain.warnings
+    );
+}
+
+/// A MikroTik router at `url`, signed in, with `extra` lines.
+fn mikrotik_at(url: &str, extra: &str) -> String {
+    format!(
+        "[[router]]\nname = \"mt\"\ntype = \"mikrotik\"\nurl = \"{url}\"\nusername = \"wayline\"\npassword_file = \"/etc/wayline-secrets/mt/password\"\n{extra}"
+    )
+}
+
+/// REQ: T8.2 (ADR-224) — a MikroTik router's `url` is its scheme, host and port only: the REST path
+/// is appended to it, and a user and password in it would be sent and shown in its errors.
+#[test]
+fn t8_2_mikrotik_url_is_an_origin() {
+    for url in [
+        "https://192.168.88.1",
+        "https://192.168.88.1:8443/",
+        "http://[fd00::1]",
+    ] {
+        assert!(load_str(&mikrotik_at(url, "")).is_ok(), "{url}");
+    }
+    for url in [
+        "https://192.168.88.1/rest",
+        "https://admin:pw@192.168.88.1",
+        "https://192.168.88.1?a=1",
+        "https://192.168.88.1#lease",
+        "https://",
+    ] {
+        let errs = load_str(&mikrotik_at(url, "")).unwrap_err();
+        assert!(paths(&errs).contains(&"router[0].url"), "{url}: {errs:?}");
+    }
+}
+
+/// REQ: T8.2 (ADR-224) — a MikroTik router signs in with a RouterOS user and its password: an API
+/// key or secret file is refused, not ignored.
+#[test]
+fn t8_2_mikrotik_signs_in_with_a_user_not_an_api_key() {
+    for extra in [
+        "api_key_file = \"/etc/wayline-secrets/mt/key\"\n",
+        "api_secret_file = \"/etc/wayline-secrets/mt/secret\"\n",
+    ] {
+        let errs = load_str(&mikrotik_at("https://192.168.88.1", extra)).unwrap_err();
+        assert_eq!(paths(&errs), ["router[0]"], "{extra}: {errs:?}");
+    }
+}
+
+/// REQ: T8.2 (ADR-224) — HTTP Basic ends the username at its first `:`, so a MikroTik username with
+/// one is refused rather than sent cut short.
+#[test]
+fn t8_2_mikrotik_username_has_no_colon() {
+    let config = mikrotik_at("https://192.168.88.1", "").replace("\"wayline\"", "\"tell:tale\"");
+    let errs = load_str(&config).unwrap_err();
+    assert_eq!(paths(&errs), ["router[0].username"], "{errs:?}");
+}
+
 // REQ: FLT-017 (T15.1) — `[kubernetes]`: map rules name known groups and kinds; the section is
 // shared but left out of the shared part while at its defaults (older replicas).
 #[test]
