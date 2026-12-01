@@ -177,9 +177,10 @@ fn challenge(header: &str) -> Option<HashMap<String, String>> {
     Some(params)
 }
 
-/// MD5 is what HTTP Digest is made of (RFC 7616 §3.4), and the one algorithm FRITZ!OS offers: the
-/// password isn't stored as this hash, it answers the box's challenge (`CodeQL`
-/// `rust/weak-sensitive-data-hashing` is a false positive here).
+/// The FRITZ!Box answers HTTP Digest with MD5 only (AVM, "TR-064 - First Steps", the
+/// authentication chapter; RFC 7616 §3.2 and §3.4.1 to §3.4.2 keep MD5 for compatibility). The
+/// password isn't stored as this hash: it only answers the box's challenge. `CodeQL`
+/// `rust/weak-sensitive-data-hashing` can't be satisfied here, and its alert is dismissed.
 fn md5_hex(input: &str) -> String {
     md5::Md5::digest(input.as_bytes())
         .iter()
