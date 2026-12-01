@@ -179,10 +179,9 @@ pub(crate) fn spawn(
 }
 
 /// REQ: OBS-041 (ADR-225 decision 15) — writes the sets of the closed slots `sets` (oldest first)
-/// to the database, each on the last minute row stored in its slot, whatever minutes this flush
-/// wrote. Returns the newest slot written, or the first error (nothing after it is written, and the
-/// caller asks again for the same slots: a set is written in place). A slot with no stored minute
-/// has nowhere to put one and is passed over.
+/// to the database, each as its slot's row in `client_set`, whatever minutes this flush wrote.
+/// Returns the newest slot written, or the first error (nothing after it is written, and the
+/// caller asks again for the same slots: a set is written in place).
 pub(crate) fn attach_client_sets(
     db: &Rollups,
     sets: &[wayline_telemetry::client_slots::ClosedSlot],
@@ -484,12 +483,13 @@ mod tests {
         Record::Query(e, Name::from_wire(ADS))
     }
 
-    /// REQ: OBS-041 (ADR-225 decision 15) — the writer puts a closed slot's set on the last minute
-    /// row stored in that slot, also when the writer has long since moved on to later minutes: a
-    /// quiet slot with rows only in its first two minutes, closed minutes after, ends with exactly
-    /// one set readable. At privacy level 2 there is no set to attach, and no row ever holds one.
+    /// REQ: OBS-041 (ADR-225 decision 15) — the writer stores a closed slot's set as its row in
+    /// `client_set`, also when the writer has long since moved on to later minutes: a quiet slot
+    /// with rows only in its first two minutes, closed minutes after, ends with exactly one set
+    /// readable, and no minute row changes. At privacy level 2 there is no set to store, and
+    /// nothing is held.
     #[test]
-    fn obs_041_the_writer_attaches_the_set_to_the_last_row_of_the_slot() {
+    fn obs_041_the_writer_stores_the_set_of_the_slot() {
         use wayline_store::rollup::Level;
         use wayline_telemetry::client_key::ClientKey;
         const S0: u64 = 6_000_000;
@@ -516,33 +516,41 @@ mod tests {
             db.put_minutes(&agg.series(Resolution::Minute, at(5, 0), at(6, 0)))
                 .unwrap();
             let attached = attach_client_sets(&db, &sets).unwrap();
-            let held = db.client_sets(Level::Minute, at(0, 0), at(1, 0)).unwrap();
+            let held = db.client_sets(at(0, 0), at(1, 0)).unwrap();
             if level == 0 {
                 assert_eq!(attached, Some(S0));
-                assert_eq!(held.len(), 1, "exactly one set, on the slot's last row");
-                assert_eq!(held[0].0, at(0, 60), "its last row: the second minute");
-                assert_eq!(held[0].1.kid, key.kid());
-                assert!(
-                    held[0].1.estimate().abs_diff(7) <= 1,
-                    "{}",
-                    held[0].1.estimate()
+                assert_eq!(
+                    held.sets.len(),
+                    1,
+                    "exactly one set, under the slot's start"
                 );
-                // The counts of the minutes are untouched.
+                assert_eq!(held.sets[0].0, at(0, 0), "the slot's start");
+                assert_eq!(held.sets[0].1.kid, key.kid());
+                assert!(
+                    held.sets[0].1.estimate().abs_diff(7) <= 1,
+                    "{}",
+                    held.sets[0].1.estimate()
+                );
+                // The counts of the minutes are untouched, and the hour counts the set.
                 let rows = db.range(Level::Minute, at(0, 0), at(1, 0)).unwrap();
                 assert_eq!(rows.iter().map(|(_, c)| c.total).sum::<u32>(), 7);
+                assert_eq!(
+                    db.client_counts(Level::Hour, at(0, 0), at(1, 0) + 3600)
+                        .unwrap()
+                        .len(),
+                    1
+                );
             } else {
                 assert!(
                     sets.is_empty() && attached.is_none(),
                     "nothing is built at level 2"
                 );
                 assert!(
-                    db.client_sets(Level::Minute, 0, u64::MAX / 2)
-                        .unwrap()
-                        .is_empty(),
-                    "no minute row holds a set at level 2"
+                    db.client_sets(0, u64::MAX / 2).unwrap().sets.is_empty(),
+                    "no slot holds a set at level 2"
                 );
                 assert!(
-                    db.client_sets(Level::Hour, 0, u64::MAX / 2)
+                    db.client_counts(Level::Hour, 0, u64::MAX / 2)
                         .unwrap()
                         .is_empty(),
                     "no hour row holds a count at level 2"
