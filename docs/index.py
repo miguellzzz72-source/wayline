@@ -54,17 +54,18 @@ INDEX_INTRO = ("Some topics have a page of their own, listed here; the rest is o
 
 
 def read(root, rel):
+    """The file's text with LF line ends (a Windows checkout may have CRLF), or None."""
     path = os.path.join(root, *rel.split("/"))
     if not os.path.isfile(path):
         return None
     with open(path, encoding="utf-8", newline="") as f:
-        return f.read()
+        return f.read().replace("\r\n", "\n")
 
 
 def write(root, rel, text):
     path = os.path.join(root, *rel.split("/"))
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path, "w", encoding="utf-8", newline="") as f:
+    with open(path, "w", encoding="utf-8", newline="\n") as f:
         f.write(text)
 
 
@@ -423,6 +424,7 @@ def freeze(root):
 
 def lossless(root, base):
     """Problems with the claim that the split lost nothing, compared with `base`, the text of the start page before it."""
+    base = base.replace("\r\n", "\n")
     errors, old = [], base.split("\n")
     pages = [(p, (read(root, page_path(p)) or "").split("\n")) for p in (load_topics(root, errors) or {"pages": []})["pages"] if p["moved"]]
     lines = (read(root, START) or "").split("\n")

@@ -444,6 +444,27 @@ class DocsIndex(unittest.TestCase):
         self.write("docs/running/topics.toml", TOPICS + '\n[[alias]]\nold = "Gone"\n')
         self.assertTrue(any("alias 1 lacks page, level, new" in e for e in index.check(self.root)))
 
+    # --- line ends ---------------------------------------------------------------------------------
+
+    def test_doc_006_c_files_with_crlf_line_ends_pass_and_are_written_with_lf(self):
+        self.moved()
+        paths = ("docs/running.md", "docs/running/monitoring.md", "docs/running/topics.toml", "docs/running/legacy-anchors.txt")
+        for rel in paths:
+            self.write(rel, self.read(rel).replace("\n", "\r\n"))
+        self.assertEqual(index.check(self.root), [])
+        self.assertEqual(build.docs_link_errors(self.root, []), [])         # the docs check reads them the same way
+        self.assertEqual(index.lossless(self.root, RUNNING.replace("\n", "\r\n")), [])
+        before = {p: self.read(p) for p in paths}
+        self.assertEqual(index.update(self.root), [])
+        self.assertEqual({p: self.read(p) for p in paths}, before)         # nothing to write, so nothing is touched
+        # What does get written has LF line ends, whatever the files had.
+        page = self.read("docs/running/monitoring.md")
+        self.write("docs/running/monitoring.md", page.rstrip("\r\n") + "\r\n\r\n### Newest\r\nText.\r\n")
+        self.assertEqual(index.update(self.root), [])
+        self.assertIn("### Newest\nMoved to [Monitoring and alerts](running/monitoring.md#newest).", self.read("docs/running.md"))
+        self.assertNotIn("\r", self.read("docs/running.md"))
+        self.assertEqual(index.check(self.root), [])
+
     # --- the frozen list -----------------------------------------------------------------------
 
     def test_doc_006_c_freezing_adds_new_anchors_and_never_removes(self):
