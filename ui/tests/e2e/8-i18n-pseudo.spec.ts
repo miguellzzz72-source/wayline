@@ -14,6 +14,7 @@ import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import * as lib from '../../scripts/i18n-lib.mjs';
 import { DATA, PSEUDO, jsonStrings, makeCollides, makeRule, readPage } from './i18n-pseudo-rule';
+import { pseudo } from '../../src/lib/i18n/pseudo';
 import { UI } from './i18n-fixture';
 import { failOnPageErrors } from './page-errors';
 
@@ -449,9 +450,16 @@ const HEAT = (by: string, names: string[]) => ({
 const EXEMPLARS = { missingNodes: [], items: [{ latencyUs: 120_000, node: null, path: 'upstream', time: T0, traceId: 'a'.repeat(32), tsUnixMicros: (NOW - 600) * 1e6, upstream: 'quad9' }, { latencyUs: 900, node: null, path: 'cache', time: T0, traceId: 'b'.repeat(32), tsUnixMicros: (NOW - 300) * 1e6, upstream: null }] };
 const burn = (window: string, rate: number | null) => ({ window, rate, bad: 12, total: rate == null ? 0 : 1000 });
 const objective = (o: Record<string, unknown>) => ({ alert: null, budgetRemainingPercent: 62.4, name: 'availability', good: 99_900, goodMeans: "answers that aren't SERVFAIL", latencyMs: null, sliPercent: 99.912, summary: 'x', targetPercent: 99.9, total: 100_000, burnRates: [burn('5m', 0.4), burn('1h', 1.2), burn('3d', null)], ...o });
+// What the server says for an objective it names itself (`custom-slo`) is no message of the UI: the page shows it as it came. The
+// two it knows, `availability` and `latency`, are written by the UI (the sentence is a message, in the page's language).
+const CUSTOM_MEANS = 'counts every answer the custom objective cares about';
 const SLO = {
   enabled: true, windowDays: 30, missingNodes: ['attic'],
-  objectives: [objective({ alert: 'fast', budgetRemainingPercent: 12.5 }), objective({ name: 'latency', alert: 'ticket', budgetRemainingPercent: -3, latencyMs: 50 }), objective({ name: 'custom-slo', alert: 'slow', budgetRemainingPercent: null, sliPercent: null, total: 0 })],
+  objectives: [
+    objective({ alert: 'fast', budgetRemainingPercent: 12.5 }),
+    objective({ name: 'latency', alert: 'ticket', budgetRemainingPercent: -3, latencyMs: 50, goodMeans: 'answers sent within 50 ms' }),
+    objective({ name: 'custom-slo', alert: 'slow', budgetRemainingPercent: null, sliPercent: null, total: 0, goodMeans: CUSTOM_MEANS }),
+  ],
 };
 const SUMMARY = (to: boolean) => ({ activeClients: 12, blocked: 5000, blockedPercent: 20, cacheHitPercent: 62, cached: 12_000, forwarded: 8000, fromUnixSeconds: NOW - 3600, latency: [], missingNodes: [], nxdomain: 300, queries: to ? 10 : 25_000, refreshed: 100, servfail: 40, toUnixSeconds: NOW });
 const ATTRIBUTION = {
@@ -505,6 +513,93 @@ test('api_012 pseudo locale leaves no literal text: service level, latency heatm
     if (p === 'kpi') await expect(page.locator('[data-testid="wall-kpi"] .value').first()).not.toHaveText('–');
     expect(await leftovers(page), `the wall's ${p} panel`).toEqual([]);
   }
+  await clean(page, sent);
+});
+
+// A1e: the words the UI writes itself for what the server names: the service-level sentence and the wall's labels.
+test('api_012 the service-level sentence is written by the ui for the two known objectives and given as it came for any other', async ({ page }) => {
+  const sent = await watch(page);
+  // The server's own words for the two known objectives differ from the UI's here: the page shows the UI's, in its language.
+  const slo = {
+    ...SLO,
+    objectives: [
+      objective({ goodMeans: 'every answer except SERVFAIL' }),
+      objective({ name: 'latency', latencyMs: 50, goodMeans: 'every answer that was quick enough' }),
+      objective({ name: 'custom-slo', goodMeans: CUSTOM_MEANS }),
+    ],
+  };
+  await page.addInitScript(() => localStorage.setItem('wayline.mode.admin', 'advanced'));
+  await page.route(/\/api\/v1\/stats\/slo(\?.*)?$/, (r) => r.fulfill({ json: slo }));
+  await signIn(page);
+  const availability = pseudo("answers that aren't SERVFAIL");
+  const latency = pseudo('answers sent within {ms} ms').replace('{ms}', '50');
+  for (const view of ['legacy', 'new']) {
+    await open(page, `/?view=${view}`, '[data-testid="slo-card"]');
+    const card = page.getByTestId('slo-card');
+    await expect(card.getByTestId('slo-availability'), view).toContainText(availability);
+    await expect(card.getByTestId('slo-availability'), view).not.toContainText('every answer except SERVFAIL');
+    await expect(card.getByTestId('slo-latency'), view).toContainText(latency);
+    await expect(card.getByTestId('slo-latency'), view).not.toContainText('every answer that was quick enough');
+    await expect(card.getByTestId('slo-custom-slo'), view).toContainText(CUSTOM_MEANS);
+    if (view === 'legacy') expect(await leftovers(page), 'the card with the sentence written by the UI').toEqual([]);
+  }
+  await clean(page, sent);
+});
+
+// Several small groups in one stage: the wall's diagram folds them into one node, which the UI names itself.
+const SMALL = ['a', 'b', 'c', 'd', 'e'].map((n) => `kid-${n}`);
+const FLOW_FOLDED = {
+  from: T0, to: T0, total: 1000, missingNodes: [],
+  nodes: [fnode('group', 'default', 955), ...SMALL.map((n) => fnode('group', n, 9)), fnode('status', 'forwarded', 1000), fnode('upstream', 'quad9', 1000), fnode('rcode', 'NOERROR', 1000)],
+  links: [flink('group:default', 'status:forwarded', 955), ...SMALL.map((n) => flink(`group:${n}`, 'status:forwarded', 9)), flink('status:forwarded', 'upstream:quad9', 1000), flink('upstream:quad9', 'rcode:NOERROR', 1000)],
+};
+
+test('api_012 the wall says an objective by its title and a folded flow node in the language of the page', async ({ page }) => {
+  const sent = await watch(page);
+  await page.route(/\/api\/v1\/stats\/slo(\?.*)?$/, (r) => r.fulfill({ json: SLO }));
+  await page.route('**/api/v1/stats/slo/attribution?**', (r) => r.fulfill({ json: ATTRIBUTION }));
+  await page.route('**/api/v1/stats/flow?**', (r) => r.fulfill({ json: FLOW_FOLDED }));
+  await signIn(page);
+  // The ring's label, which a screen reader says, names the objective by its title as the caption under it does; one the UI does
+  // not know, by the name the server gave it.
+  await open(page, '/wall?layout=single&panels=slo', '[data-testid="wall-panel-slo"]');
+  await expect(page.getByTestId('wall-ring')).toHaveCount(3);
+  const labels = await page.locator('[data-testid="wall-ring"] svg').evaluateAll((els) => els.map((e) => e.getAttribute('aria-label') ?? ''));
+  expect(labels.map((l) => l.split(': ')[0])).toEqual([pseudo('Answers that work'), pseudo('Answers that are quick'), 'custom-slo']);
+  expect(labels.join('\n')).not.toMatch(/availability|latency/);
+  expect(await leftovers(page), "the wall's service-level panel").toEqual([]);
+  // The node the diagram folds small ones into is the UI's own word, "other", and says it in the page's language.
+  await open(page, '/wall?layout=single&panels=flow', '[data-testid="wall-panel-flow"]');
+  const texts = () => page.locator('[data-testid="wall-flow"] svg text').evaluateAll((els) => els.map((e) => e.textContent ?? ''));
+  await expect.poll(texts).toContain('default');
+  expect(await texts()).toContain(pseudo('other'));
+  expect(await texts()).not.toContain('other');
+  expect(await leftovers(page), "the wall's flow panel with a folded node").toEqual([]);
+  // English keeps the word.
+  await page.goto('/?lang=en#/wall?layout=single&panels=flow');
+  await expect.poll(texts).toContain('other');
+  await clean(page, sent);
+});
+
+// A group the configuration calls `other` is the server's name, not the node the diagram folds small ones into: it stays as the
+// server gave it beside the diagram's own word (the two are different nodes, `group:other` and `group/other`).
+const FLOW_REAL_OTHER = {
+  ...FLOW_FOLDED,
+  nodes: [fnode('group', 'default', 800), fnode('group', 'other', 155), ...SMALL.map((n) => fnode('group', n, 9)), fnode('status', 'forwarded', 1000), fnode('upstream', 'quad9', 1000), fnode('rcode', 'NOERROR', 1000)],
+  links: [flink('group:default', 'status:forwarded', 800), flink('group:other', 'status:forwarded', 155), ...SMALL.map((n) => flink(`group:${n}`, 'status:forwarded', 9)), flink('status:forwarded', 'upstream:quad9', 1000), flink('upstream:quad9', 'rcode:NOERROR', 1000)],
+};
+
+test("api_012 the wall keeps the name of a group called other and says the folded node's word in the language of the page", async ({ page }) => {
+  const sent = await watch(page);
+  await page.route('**/api/v1/stats/flow?**', (r) => r.fulfill({ json: FLOW_REAL_OTHER }));
+  await signIn(page);
+  await open(page, '/wall?layout=single&panels=flow', '[data-testid="wall-panel-flow"]');
+  const texts = () => page.locator('[data-testid="wall-flow"] svg text').evaluateAll((els) => els.map((e) => e.textContent ?? ''));
+  await expect.poll(texts).toContain('default');
+  const got = await texts();
+  expect(got.filter((x) => x === 'other'), 'the group, as the server named it').toHaveLength(1);
+  expect(got.filter((x) => x === pseudo('other')), "the folded node, in the page's language").toHaveLength(1);
+  expect(await leftovers(page), "the wall's flow panel with a group called other").toEqual([]);
   await clean(page, sent);
 });
 

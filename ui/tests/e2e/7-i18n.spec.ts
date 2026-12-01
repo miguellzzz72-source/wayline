@@ -14,6 +14,7 @@ import { PairFileError, merge, parse, shapeError, shapeProblem, skeleton } from 
 import { catalogRuntime, install, load, parseCatalog, tk, tr, type Choice } from '../../src/lib/i18n';
 import * as fmt from '../../src/lib/format';
 import { makeFormat } from '../../src/lib/format';
+import * as objectives from '../../src/lib/objectives';
 
 /** The runtime's check of a catalog the build did not ship, with the digit and added-token rules that the code
  * bringing such a catalog gives it (ADR-190). */
@@ -811,4 +812,54 @@ test('api_012 formats moved into format.ts keep their english', () => {
       for (const n of [0, 7, 999, 1000, 1234, 1_234_567, 12_345_678]) expect(got.num(n), `${tag} count ${n}`).toBe(want.count(n));
     }
   }
+});
+
+// REQ: API-012, OBS-016 (ADR-189) — the service-level sentence ("what counts as a good answer"). The UI writes it for the two
+// objectives it knows, in the page's language and from the objective's own name and threshold, whatever words the server sent;
+// any other objective, and a latency one that has no threshold, shows the server's words as they came.
+test("api_012 the objective sentence is the ui's own for the two known objectives and the server's for any other", () => {
+  const server = 'what the server says';
+  const sentence = (name: string, latencyMs?: unknown) => objectives.objectiveMeans({ name, goodMeans: server, latencyMs: latencyMs as number | null | undefined });
+  // English: the words the server writes today, byte for byte (the number is plain: no thousands separator).
+  expect(sentence('availability')).toBe("answers that aren't SERVFAIL");
+  expect(sentence('availability', 250)).toBe("answers that aren't SERVFAIL");
+  for (const ms of [1, 50, 250, 1000, 5000]) expect(sentence('latency', ms), `${ms} ms`).toBe(`answers sent within ${ms} ms`);
+  // Anything else is the server's: an unknown name, a latency objective without a usable threshold (a number as text is none: nothing is
+  // converted), a name that is a member of every object.
+  const others: [string, unknown][] = [['custom-slo', 250], ['latency', null], ['latency', undefined], ['latency', 250.5], ['latency', Number.NaN], ['latency', '250'], ['Latency', 250], ['constructor', 1], ['__proto__', 1], ['toString', 1], ['', 1]];
+  for (const [name, ms] of others) expect(sentence(name, ms), `${name} ${ms}`).toBe(server);
+  // The title beside it is unchanged by the sentence.
+  expect(objectives.objectiveTitle('availability')).toBe('Answers that work');
+  // A language: the pair of each message, found in the context of the objectives; the threshold stays a plain number.
+  const catalog = table({
+    [hash('objectives', "answers that aren't SERVFAIL")]: "Qa-answers that aren't SERVFAIL",
+    [hash('objectives', 'answers sent within {ms} ms')]: 'Qa-within {ms} ms',
+  });
+  under({ tag: 'qaa', table: catalog }, () => {
+    expect(sentence('availability')).toBe("Qa-answers that aren't SERVFAIL");
+    expect(sentence('latency', 1000)).toBe('Qa-within 1000 ms');
+    expect(sentence('custom-slo', 250)).toBe(server);
+    expect(sentence('latency', null)).toBe(server);
+  });
+  // A language that lacks the pairs shows English, never the server's words for a known objective.
+  under({ tag: 'qaa', table: table({ [hash('objectives', 'Answers that work')]: 'Qa-works' }) }, () => {
+    expect(sentence('availability', null)).toBe("answers that aren't SERVFAIL");
+    expect(sentence('latency', 250)).toBe('answers sent within 250 ms');
+  });
+  // A language that has only one of the two pairs: each sentence stands on its own, the one with a pair in the language and the other in English.
+  const pair = (english: string, text: string) => table({ [hash('objectives', english)]: text });
+  under({ tag: 'qaa', table: pair("answers that aren't SERVFAIL", "Qa-answers that aren't SERVFAIL") }, () => {
+    expect(sentence('availability')).toBe("Qa-answers that aren't SERVFAIL");
+    expect(sentence('latency', 250)).toBe('answers sent within 250 ms');
+  });
+  under({ tag: 'qaa', table: pair('answers sent within {ms} ms', 'Qa-within {ms} ms') }, () => {
+    expect(sentence('availability')).toBe("answers that aren't SERVFAIL");
+    expect(sentence('latency', 250)).toBe('Qa-within 250 ms');
+  });
+  // The pseudo-locale: the sentence goes through the layer.
+  under({ tag: 'en-XA' }, () => {
+    expect(sentence('availability')).toBe(pseudo("answers that aren't SERVFAIL"));
+    expect(sentence('latency', 50)).toBe(pseudo('answers sent within {ms} ms').replace('{ms}', '50'));
+    expect(sentence('custom-slo', 50)).toBe(server);
+  });
 });
