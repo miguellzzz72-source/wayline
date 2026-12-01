@@ -200,6 +200,10 @@
         "qtype": {
           "description": "Query type (default A).",
           "type": "string"
+        },
+        "site": {
+          "description": "The site of the node that would answer (groups with `nodes` apply at their sites only: an address can be in another group at another site). Default: this node's own site; the answer names the site, and lists the groups of every site when they differ.",
+          "type": "string"
         }
       },
       "required": [
@@ -1799,6 +1803,14 @@
         "networks": {
           "description": "CIDRs whose devices belong to it.",
           "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "nodes": {
+          "description": "The sites it applies at, each as `site:<name>` (the site a node announced when it joined: see the Cluster page). With networks, only at those sites; with none, it is those sites' default group. Several sites may give one network a group each. Set it only once every node runs a version that has it: an older node refuses it (the plan's warnings name such nodes).",
+          "items": {
+            "pattern": "^site:.+$",
             "type": "string"
           },
           "type": "array"
