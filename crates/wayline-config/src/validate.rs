@@ -2392,7 +2392,7 @@ fn group_site_selectors<'a>(
     sites
 }
 
-/// REQ: FLT-005, FLT-006 (ADR-220) — what a set-up with groups for sites does that its owner may not
+/// REQ: FLT-005, FLT-006 (ADR-220) — what a set-up with groups for sites does that the person who made it may not
 /// expect, without being invalid: a device keyed by an address in a network that groups list for
 /// different sites is the same device at every site, and a site's default doesn't limit what a
 /// router's MAC list identifies.

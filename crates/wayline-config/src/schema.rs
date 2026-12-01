@@ -809,7 +809,7 @@ pub struct GroupConfig {
     /// `networks`, a device gets the group only at a node of one of these sites; with none, the
     /// group is the default of those sites: what a device nothing else places gets there, in
     /// place of `default`. The same network may be listed by two groups when their sites differ,
-    /// which is how two sites that reuse one private range each get a group for it. Set it only
+    /// which is how two sites that reuse one address range each get a group for it. Set it only
     /// once every node runs this version (an older node refuses the key).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub nodes: Vec<SafeString>,

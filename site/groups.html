@@ -132,7 +132,7 @@ upstreams = "privacy"</code></pre>
     <div class="card"><h3>Query log</h3><p>A group chip on every row and a <b>Group</b> filter. <b>Why?</b> names the list and line that decided.</p></div>
     <div class="card"><h3>One-line analytics</h3><p><code>from -24h | where group = Kids | top 10 upstream</code> with <a href="agents.html#vqlog">vqlog</a>, or the <code>group</code> label on metrics.</p></div>
   </div>
-  <p class="muted">In a cluster, groups are shared configuration, so every node puts a device in the same group, except for groups that apply at some sites only (<code>nodes = ["site:home1"]</code>: two sites that reuse one private range each get a group for it). Devices must reach Wayline with their own addresses for their network to count: route the VLANs to it rather than through a forwarder that rewrites them.</p>
+  <p class="muted">In a cluster, groups are shared configuration, so every node puts a device in the same group, except for groups that apply at some sites only (<code>nodes = ["site:home1"]</code>: two sites that reuse one address range each get a group for it). Devices must reach Wayline with their own addresses for their network to count: route the VLANs to it rather than through a forwarder that rewrites them.</p>
   <div class="cta">
     <a class="btn primary" href="guide-devices.html">Guide: groups, devices, and VLANs</a>
     <a class="btn" href="https://github.com/miguellzzz72-source/wayline/blob/main/docs/running.md#groups-and-devices">Groups documentation</a>
