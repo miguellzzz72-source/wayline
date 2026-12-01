@@ -257,7 +257,33 @@ pub(crate) struct Bindings {
 /// REQ: OBS-005 (ADR-210) — [`withheld_reason`] says why an address is a tombstone here, from the
 /// same inputs and in the same order (this node's connected lease first, then the members'
 /// tombstones): a change to the rules above changes it too (`flt_006_the_withheld_reason_agrees_with_the_table`).
+#[cfg(test)]
 pub(crate) fn router_bindings(own: &Leases, peers: &PeerMacs) -> Bindings {
+    router_bindings_for(own, peers, &[])
+}
+
+/// REQ: FLT-006, FLT-005 (ADR-183, ADR-220) — [`router_bindings`] where groups have `nodes`: MAC
+/// addresses that routers report identify devices only at the site of the router that listed
+/// them, so a binding at an address inside a network that a group with `nodes` lists identifies
+/// no device (`scoped`: [`wayline_policy::ClientTable::site_scoped_networks`]). Decided here,
+/// when the table is built, never per query.
+pub(crate) fn router_bindings_for(
+    own: &Leases,
+    peers: &PeerMacs,
+    scoped: &[wayline_config::Cidr],
+) -> Bindings {
+    let mut b = router_bindings_all(own, peers);
+    if !scoped.is_empty() {
+        let inside = |ip: &Ipv4Addr| scoped.iter().any(|n| n.contains(std::net::IpAddr::V4(*ip)));
+        b.own.retain(|ip, _| !inside(ip));
+        b.peer.retain(|ip, _| !inside(ip));
+        b.shared.retain(|ip, _| !inside(ip));
+        b.unsure = b.tombstones.len() + b.shared.len();
+    }
+    b
+}
+
+fn router_bindings_all(own: &Leases, peers: &PeerMacs) -> Bindings {
     let mut b = Bindings::default();
     // Per MAC: its first address, and whether it has been seen at another.
     let mut at: HashMap<[u8; 6], (Ipv4Addr, bool)> = HashMap::new();
@@ -1549,5 +1575,73 @@ mod tests {
         let b = router_bindings(&leases_of(&[off]), &peers);
         assert_eq!(b.peer, HashMap::from([(at(5), MAC_A)]));
         assert!(b.tombstones.is_empty());
+    }
+
+    // REQ: FLT-006, FLT-005 (ADR-183, ADR-220) — inside a network that a group with `nodes` lists, the
+    // MAC addresses routers report (this node's and the members') identify no device; everywhere else
+    // they do, as before. Decided when the table is built.
+    #[test]
+    fn flt_006_router_binding_not_used_in_a_site_scoped_network() {
+        use wayline_policy::{IdSource, Neighbors, Workloads};
+        let toml = "[cluster]\nsite = \"home1\"\n\n[[group]]\nname = \"lab\"\nnodes = [\"site:home1\"]\nnetworks = [\"10.0.0.0/28\"]\n\n\
+            [[client]]\nname = \"tv\"\nmatch = [\"aa:bb:cc:00:00:01\"]\n\n\
+            [[client]]\nname = \"radio\"\nmatch = [\"aa:bb:cc:00:00:02\"]\n\n\
+            [[client]]\nname = \"speaker\"\nmatch = [\"aa:bb:cc:00:00:03\"]\n\n\
+            [[client]]\nname = \"lamp\"\nmatch = [\"aa:bb:cc:00:00:04\"]\n";
+        let cfg = wayline_config::Loader::new()
+            .toml_str("t.toml", toml)
+            .env(Vec::<(String, String)>::new())
+            .load()
+            .unwrap()
+            .config;
+        let clients = wayline_policy::ClientTable::from_config(&cfg);
+        let scoped = clients.site_scoped_networks();
+        assert_eq!(scoped.len(), 1);
+        // .5 and .6 are inside 10.0.0.0/28; .200 and .201 are not.
+        let own = leases_of(&[
+            bound(5, "aa:bb:cc:00:00:01", false),
+            bound(200, "aa:bb:cc:00:00:02", false),
+        ]);
+        let peers = peers_of(vec![(
+            "pi",
+            vetted(&[
+                bound(6, "aa:bb:cc:00:00:03", false),
+                bound(201, "aa:bb:cc:00:00:04", false),
+            ]),
+        )]);
+        let keys = |m: &HashMap<Ipv4Addr, [u8; 6]>| {
+            let mut k: Vec<Ipv4Addr> = m.keys().copied().collect();
+            k.sort();
+            k
+        };
+        let all = router_bindings(&own, &peers);
+        assert_eq!(
+            (keys(&all.own), keys(&all.peer)),
+            (vec![at(5), at(200)], vec![at(6), at(201)])
+        );
+        let some = router_bindings_for(&own, &peers, &scoped);
+        assert_eq!(
+            (keys(&some.own), keys(&some.peer)),
+            (vec![at(200)], vec![at(201)])
+        );
+        // What identifies a device, from the table that is built.
+        let who = |b: &Bindings, last: u8| {
+            let n = Neighbors::default();
+            n.swap(build_table(&[], Some(b)));
+            let id = clients.identify(
+                std::net::IpAddr::V4(at(last)),
+                None,
+                None,
+                &n,
+                Workloads::none(),
+            );
+            (id.source, clients.client(id).map(|c| c.name.to_string()))
+        };
+        for last in [5, 6] {
+            assert_eq!(who(&all, last).0, IdSource::RouterMac, "{last} unscoped");
+            assert_eq!(who(&some, last), (IdSource::Default, None), "{last} scoped");
+        }
+        assert_eq!(who(&some, 200), (IdSource::RouterMac, Some("radio".into())));
+        assert_eq!(who(&some, 201), (IdSource::RouterMac, Some("lamp".into())));
     }
 }

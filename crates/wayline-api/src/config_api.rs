@@ -739,6 +739,7 @@ fn shown_before(
             source,
             effective_groups: Vec::new(),
             groups_from: String::new(),
+            groups_by_site: Vec::new(),
             kind: None,
             identity: None,
         };

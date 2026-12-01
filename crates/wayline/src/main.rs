@@ -63,6 +63,7 @@ mod shadow;
 mod ship;
 mod simulate;
 mod sinks;
+mod site_scope;
 mod smtp;
 mod support;
 mod support_cli;
@@ -1823,6 +1824,7 @@ fn run_explain(
         client,
         mac,
         client_id,
+        site: None,
     };
     match explain::run_cli(&cfg, &req, qtype, json, &mut io::stdout().lock()) {
         Ok(()) => ExitCode::SUCCESS,

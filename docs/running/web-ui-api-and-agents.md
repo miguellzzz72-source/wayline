@@ -94,6 +94,7 @@ What it can't see: answers a client rejects while the server reports success; a 
 | `cluster_pinned` | degraded | `version` (the pinned version), `since` (RFC 3339), `by`, `reason` (the words given when pinning) |
 | `slo_burn` | degraded | `objective` (`availability` or `latency`), `alert` (`fast` or `slow`: the pair of windows that burns) |
 | `history_unavailable` | degraded, never severe | `op` (`open`, `write`, or `read`: what failed), `failures` (flushes in a row for `write`; errors since start for `open` and `read`) |
+| `site_differs` | degraded, only while a group has `nodes` | `announced` (the site the node announced when it created or joined the cluster: the one its groups follow), `configured` (what `[cluster] site` says now) |
 
 ### Changing the configuration in the UI
 The Upstreams page (servers and upstream groups), the Lists page, and the Groups page each end with a **Manage** table: every entry with where it comes from.

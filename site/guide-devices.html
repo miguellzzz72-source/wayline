@@ -103,7 +103,8 @@ block_mode = "nxdomain"</code></pre>
     </div>
   </div>
   <ul>
-    <li><b>A network belongs to one group:</b> the same CIDR in two groups is a configuration error. Nested networks are fine.</li>
+    <li><b>A network belongs to one group:</b> the same CIDR in two groups is a configuration error, unless the groups apply at different sites. Nested networks are fine.</li>
+    <li><b>Several sites on one cluster:</b> two homes that reuse <code>192.168.1.0/24</code> each get a group for it with <code>nodes = ["site:home1"]</code> and <code>nodes = ["site:home2"]</code> (a group with <code>nodes</code> and no <code>networks</code> is the default of its sites). The group is the one of the site of the node that answers, so each site needs its own load balancer with <code>externalTrafficPolicy: Local</code>. MAC addresses that routers report identify devices only at the site of the router that listed them, and a device named by an address is the same device at every site. Set <code>nodes</code> only once every node runs a version that has it. <a href="https://github.com/miguellzzz72-source/wayline/blob/main/docs/running.md#several-sites-on-one-cluster">Several sites on one cluster</a>.</li>
     <li><b>Which upstream answers,</b> most specific first: a <code>[[route]]</code> for a domain (such as <code>home.arpa</code> to your router, for every group), a <code>[[route]]</code> with <code>match_group</code>, the group's <code>upstreams</code>, then <code>default</code>.</li>
     <li><b>Caching is per upstream group,</b> so a family resolver's answers are never served to another group.</li>
     <li><b>Blocked services, safe search, and schedules</b> are group settings too: see <a href="guide-blocking.html">Block, allow, and explain</a>.</li>

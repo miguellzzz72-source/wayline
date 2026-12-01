@@ -19,6 +19,8 @@ struct Fake {
     map_taken: std::sync::atomic::AtomicBool,
     /// REQ: OBS-010 (ADR-179) — each managed write's name and whether an admin made it.
     by_admin: Mutex<Vec<(String, bool)>>,
+    /// REQ: AGT-004, FLT-005 (ADR-220) — the devices `GET /api/v1/clients` lists.
+    devices: Mutex<Vec<ClientInfo>>,
 }
 
 /// The one finding the fake reports.
@@ -277,6 +279,8 @@ impl Backend for Fake {
                 device: None,
                 identified_by: "default".into(),
                 groups: vec!["default".into()],
+                site: None,
+                groups_by_site: Vec::new(),
                 workload: None,
             },
             outcome: "resolved".into(),
@@ -319,7 +323,10 @@ impl Backend for Fake {
         Vec::new()
     }
     fn clients(&self) -> Vec<ClientInfo> {
-        Vec::new()
+        self.devices
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
     fn upstreams(&self) -> Vec<UpstreamInfo> {
         Vec::new()
@@ -4804,3 +4811,153 @@ async fn agt_007_a_busy_apply_leaves_the_plan_to_apply_again() {
 #[cfg(test)]
 #[path = "health_overview_tests.rs"]
 mod health_overview_tests;
+
+fn device(
+    name: &str,
+    groups: &[&str],
+    from: &str,
+    by_site: &[(Option<&str>, &[&str])],
+) -> ClientInfo {
+    ClientInfo {
+        name: name.to_owned(),
+        matches: vec!["192.168.1.20".to_owned()],
+        groups: Vec::new(),
+        source: "api".to_owned(),
+        effective_groups: groups.iter().map(|g| (*g).to_owned()).collect(),
+        groups_from: from.to_owned(),
+        groups_by_site: by_site
+            .iter()
+            .map(|(site, g)| crate::model::SiteGroups {
+                site: site.map(str::to_owned),
+                groups: g.iter().map(|x| (*x).to_owned()).collect(),
+            })
+            .collect(),
+        kind: None,
+        identity: None,
+    }
+}
+
+// REQ: AGT-004, FLT-005 (ADR-220) — a token restricted to a group sees a device whose group
+// depends on the site of the node that answers only when every site gives it that group (the
+// device is the token's at every node), never because one site does. A device with one group
+// at every site is read as before.
+#[tokio::test]
+async fn agt_004_restricted_token_site_dependent_device_hidden() {
+    let (app, fake) = app();
+    *fake.devices.lock().unwrap() = vec![
+        // the same address in `kids` at home1 and in `guests` at home2 (and in `default` elsewhere)
+        device(
+            "tv-a",
+            &[],
+            "site",
+            &[
+                (Some("home1"), &["kids"]),
+                (Some("home2"), &["guests"]),
+                (None, &["default"]),
+            ],
+        ),
+        // `kids` at every site
+        device(
+            "tv-b",
+            &[],
+            "site",
+            &[
+                (Some("home1"), &["kids"]),
+                (Some("home2"), &["kids"]),
+                (None, &["kids"]),
+            ],
+        ),
+        // one group at every site
+        device("tv-c", &["kids"], "network", &[]),
+        device("tv-d", &["guests"], "network", &[]),
+    ];
+    let (s, _, v) = send(
+        &app,
+        app.signed_in(
+            "POST",
+            "/api/v1/tokens",
+            serde_json::json!({"name": "kids-helper", "kind": "agent", "group": "kids",
+                "scopes": ["config:read"]}),
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    let t = v["token"].as_str().unwrap().to_owned();
+    let (s, _, v) = send(
+        &app,
+        Request::builder()
+            .method("GET")
+            .uri("/api/v1/clients")
+            .header("authorization", format!("Bearer {t}"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let names: Vec<&str> = v["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["tv-b", "tv-c"], "{v}");
+    // An administrator reads every device, and the groups of every site.
+    let (s, _, v) = send(
+        &app,
+        Request::builder()
+            .method("GET")
+            .uri("/api/v1/clients")
+            .header("authorization", format!("Bearer {}", app.bearer))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["items"].as_array().unwrap().len(), 4, "{v}");
+    assert_eq!(v["items"][0]["groupsBySite"][1]["site"], "home2", "{v}");
+    assert_eq!(
+        v["items"][0]["groupsBySite"][1]["groups"][0], "guests",
+        "{v}"
+    );
+    assert!(
+        v["items"][0]["groupsBySite"][2].get("site").is_none(),
+        "{v}"
+    );
+}
+
+// REQ: AGT-001, FLT-005 (ADR-220) — `plan_update_group` takes `nodes` (site selectors), and so does
+// the group's write; `explain_decision` takes a `site`.
+#[test]
+fn agt_001_plan_update_group_takes_nodes_and_explain_a_site() {
+    let writes = crate::mcp::write_tools();
+    let group = writes
+        .iter()
+        .find(|t| t.name == "plan_update_group")
+        .unwrap();
+    let schema = (group.input_schema)();
+    assert_eq!(schema["properties"]["nodes"]["type"], "array");
+    assert_eq!(
+        schema["properties"]["nodes"]["items"]["pattern"],
+        "^site:.+$"
+    );
+    let write = (group.write)(&serde_json::json!({
+        "name": "pop1", "nodes": ["site:home1"], "networks": ["192.168.1.0/24"], "reason": "x"
+    }))
+    .unwrap();
+    assert_eq!(write.path, "/api/v1/groups/pop1");
+    assert_eq!(
+        write.body.as_ref().unwrap()["nodes"],
+        serde_json::json!(["site:home1"])
+    );
+    let tools = crate::mcp::tools();
+    let explain = tools.iter().find(|t| t.name == "explain_decision").unwrap();
+    assert!(
+        (explain.input_schema)()["properties"]["site"]["type"] == "string",
+        "the tool takes a site"
+    );
+    let calls = (explain.calls)(
+        &serde_json::json!({"name": "a.example", "client": "192.168.1.20", "site": "home2"}),
+    )
+    .unwrap();
+    assert!(calls[0].1.contains("site=home2"), "{calls:?}");
+}

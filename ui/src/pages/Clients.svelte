@@ -30,7 +30,10 @@
   const fromText: Record<string, string> = {
     network: t('from its network'),
     default: t('default: no network group matches'),
+    // REQ: FLT-005 (ADR-220) — the groups of a reused address depend on the site of the node that answers.
+    site: t('depends on the site of the node that answers'),
   };
+  const siteWords = { at: (site: string) => t('at {site}', { site }), elsewhere: t('anywhere else') };
   const byUi = t('the UI / API');
   const byFile = t('config file');
   let seen = $state<S['TopItem'][]>([]);
@@ -288,7 +291,15 @@
                   <td class="small">
                     <!-- REQ: FLT-005 — the groups that apply, and where they come from (ADR-050). -->
                     {#each c.effectiveGroups ?? [] as g, i (i)}<span class="group-chip" translate="no" style:--gc={groupColor(g)}>{g}</span>{/each}
-                    {#if (c.effectiveGroups ?? []).length === 0}
+                    {#if (c.groupsBySite ?? []).length}
+                      <!-- REQ: FLT-005 (ADR-220) — the group depends on the site of the node that answers: each site's. -->
+                      <div class="by-site" data-testid="client-groups-by-site">
+                        {#each c.groupsBySite ?? [] as s, i (i)}
+                          <div><span class="muted">{s.site ? siteWords.at(s.site) : siteWords.elsewhere}</span> {#each s.groups as g, j (j)}<span class="group-chip" translate="no" style:--gc={groupColor(g)}>{g}</span>{/each}</div>
+                        {/each}
+                      </div>
+                      <div class="muted">{fromText.site}</div>
+                    {:else if (c.effectiveGroups ?? []).length === 0}
                       <span class="muted">{rowWords.ownGroup}</span>
                     {:else if own(fromText, c.groupsFrom)}
                       <div class="muted">{own(fromText, c.groupsFrom)}</div>
@@ -410,5 +421,11 @@
   /* REQ: FLT-017 — a workload's name on one line (the table scrolls instead). */
   .nowrap {
     white-space: nowrap;
+  }
+  /* REQ: FLT-005 (ADR-220) — the groups of each site, one line a site. */
+  .by-site {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
   }
 </style>

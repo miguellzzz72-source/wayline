@@ -227,6 +227,9 @@ jobs:
       # REQ: OPS-014 — the upgrade hook renders as a pre-upgrade Job only when asked for.
       - name: Upgrade hook
         run: bash deploy/helm/upgrade-hook-test.sh
+      # REQ: FLT-005, CLU-009 (ADR-220) — a resolver pod's site from its node, never the controller's.
+      - name: Resolver pods' site from their node
+        run: bash deploy/helm/site-test.sh
       # REQ: OBS-016 — the standalone SLO rules file is rendered from the chart.
       - name: Standalone SLO rules are current
         # Its own virtualenv: chart-testing-action 2.9 leaves one active that has no pip.
