@@ -197,7 +197,9 @@ pub fn required(method: &Method, path: &str) -> Need {
             | "/api/v1/cache/entries"
             | "/api/v1/blocking"
             // REQ: OBS-033 — change markers.
-            | "/api/v1/annotations" => {
+            | "/api/v1/annotations"
+            // REQ: OBS-045 (ADR-225) — the Service health overview: counts, names, levels.
+            | "/api/v1/health/overview" => {
                 return Need::Scope("analytics:read");
             }
             // REQ: AGT-012 — vqlog reads the query log row by row (by client and name).
