@@ -22,7 +22,7 @@ fn warnings(toml: &str) -> Vec<String> {
     load_str(toml).unwrap_or_else(|e| panic!("{e:?}")).warnings
 }
 
-/// Two homes that reuse one private range, one group each.
+/// Two homes that reuse one address range, one group each.
 const TWO_HOMES: &str = r#"
 [[group]]
 name = "pop1"
