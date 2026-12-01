@@ -374,7 +374,10 @@ mod tests {
     #[test]
     fn obs_016_good_means_words_match_the_web_ui() {
         let st = status(&Settings::default(), NOW, &[], &[]);
-        assert_eq!(get(&st, "availability").good_means, "answers that aren't SERVFAIL");
+        assert_eq!(
+            get(&st, "availability").good_means,
+            "answers that aren't SERVFAIL"
+        );
         assert_eq!(get(&st, "latency").good_means, "answers sent within 250 ms");
     }
 
