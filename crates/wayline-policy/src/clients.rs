@@ -776,6 +776,15 @@ impl ClientTable {
             .any(|net| net.contains(sender.to_canonical()))
     }
 
+    /// REQ: FLT-006 (ADR-225) — whether a listed forwarder is in one of `networks`.
+    pub fn any_ecs_forwarder(&self, networks: &[Cidr]) -> bool {
+        self.trust_ecs.iter().any(|f| {
+            networks
+                .iter()
+                .any(|n| n.contains(f.addr) || f.contains(n.addr))
+        })
+    }
+
     /// Identifies the sender of a query.
     pub fn identify(
         &self,

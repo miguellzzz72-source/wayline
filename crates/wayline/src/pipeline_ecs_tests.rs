@@ -148,6 +148,9 @@ fn flt_006_trusted_ecs_names_the_client() {
         (FORWARDER, "192.168.5.2", "192.168.5.2", "lab"),
         (FORWARDER, "fd00:5::2", "fd00:5::2", "lab"),
         (FORWARDER, "::ffff:192.168.5.2", "192.168.5.2", "lab"),
+        // A device on the forwarder's link.
+        (FORWARDER, "fe80::2", "fe80::2", "default"),
+        (FORWARDER, "169.254.7.8", "169.254.7.8", "default"),
         // Not listed: the option says nothing, whatever it names.
         (STRANGER, "192.168.5.2", STRANGER, "management"),
         (STRANGER, FORWARDER, STRANGER, "management"),
@@ -184,8 +187,14 @@ fn flt_006_unusable_ecs_is_the_forwarders_own_query() {
             "224.0.0.251",
             "ff02::fb",
             "255.255.255.255",
-            // A workload's analytics key.
+            "0.1.2.3",
+            "240.0.0.1",
+            "::127.0.0.1",
+            "::192.168.5.2",
+            // The analytics' keys: of a workload, of a device, of a forged address.
             "100::1",
+            "100:0:0:1::1",
+            "100:0:0:ffff::",
         ]
         .map(ecs),
     );
@@ -281,16 +290,37 @@ fn flt_006_access_goes_by_the_sender_not_the_ecs() {
     // The forwarder may ask, for a client that itself may not.
     let e = ask(&mut n, FORWARDER, "argo.example.test", &ecs("192.168.5.2"));
     assert_eq!(e.status, Status::Local);
-    // A sender outside the networks isn't let in by the client it names.
+    // A sender outside the networks isn't let in by the client it names, and the refusal is its
+    // own.
     let mut n = node(&format!(
         "[access]\nallowed_networks = [\"192.168.5.0/24\"]\n{GROUPS}"
     ));
     let e = ask(&mut n, FORWARDER, "argo.example.test", &ecs("192.168.5.2"));
     assert_eq!(
-        (e.status, logged(&e)),
-        (Status::Refused, ip("192.168.5.2")),
-        "refused, and logged under the client it was sent for"
+        (e.status, logged(&e), &*group(&n, &e)),
+        (Status::Refused, ip(FORWARDER), "management"),
     );
+}
+
+/// A failover drill of the client: the queries forwarded for it are dropped, and those of a
+/// listed forwarder that may not ask are refused, not counted against the client.
+#[test]
+fn flt_006_a_drill_of_the_client_leaves_a_refused_forwarder_alone() {
+    for (allowed, status, seen) in [
+        ("192.168.0.0/16", Status::Drilled, "192.168.5.2"),
+        ("192.168.5.0/24", Status::Refused, FORWARDER),
+    ] {
+        let mut n = node(&format!(
+            "[access]\nallowed_networks = [\"{allowed}\"]\n{GROUPS}"
+        ));
+        let targets = crate::drill::Targets {
+            ips: [ip("192.168.5.2")].into(),
+            ..Default::default()
+        };
+        n.p.drill.set(targets, u64::MAX);
+        let e = ask(&mut n, FORWARDER, "argo.example.test", &ecs("192.168.5.2"));
+        assert_eq!((e.status, logged(&e)), (status, ip(seen)), "{allowed}");
+    }
 }
 
 #[test]

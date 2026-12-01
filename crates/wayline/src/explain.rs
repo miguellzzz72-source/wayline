@@ -266,7 +266,16 @@ pub(crate) fn explain(
         ));
     }
 
-    let special = match answered_early(policy, &q, req.client, clients.group_names(ident)) {
+    // REQ: FLT-006 (ADR-225) — a forwarder's client needn't be allowed to ask itself.
+    let forwarded = policy.forwarded_only(req.client);
+    if forwarded {
+        e.notes.push(format!(
+            "{} is outside allowed_networks: asking directly it is REFUSED; this is the answer through a forwarder in trust_edns_ecs_from",
+            req.client
+        ));
+    }
+    let groups = clients.group_names(ident);
+    let special = match answered_early(policy, &q, req.client, forwarded, groups) {
         Ok(special) => special,
         Err((outcome, summary)) => {
             e.outcome = outcome;
@@ -563,14 +572,16 @@ fn rcode_text(rc: u16) -> String {
 
 /// `spec/03` §3 steps 2–5 (access, ANY, special names, local records and zones): the outcome
 /// if one of them answers, else the special-name class to continue with. Rate limiting
-/// depends on the moment, not the name, so it isn't explained.
+/// depends on the moment, not the name, so it isn't explained. `forwarded`: a forwarder that may
+/// ask sends the query (FLT-006), so `client` needn't be allowed.
 pub(crate) fn answered_early(
     policy: &crate::pipeline::Policy,
     q: &wayline_proto::Query<'_>,
     client: IpAddr,
+    forwarded: bool,
     groups: &[Box<str>],
 ) -> Result<Option<Special>, (Outcome, String)> {
-    if !wayline_policy::is_allowed(&policy.allowed, client) {
+    if !forwarded && !wayline_policy::is_allowed(&policy.allowed, client) {
         return Err((
             Outcome::Refused,
             format!("{client} is outside allowed_networks: REFUSED"),

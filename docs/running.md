@@ -1203,6 +1203,7 @@ match = ["10.0.5.0/24"]                  # no groups: its network's group, else 
   [clients]
   trust_edns_mac_from = ["192.168.1.1/32"]
   ```
+  Set `strip-mac` in dnsmasq too: without it, an option a device sends goes through unchanged.
 - If CoreDNS (or another forwarder that can send each client's address in EDNS Client Subnet, ECS) asks Wayline for its clients, trust its addresses explicitly. Any device could send that option and impersonate another, so it's ignored by default:
   ```toml
   [clients]
@@ -1215,11 +1216,16 @@ match = ["10.0.5.0/24"]                  # no groups: its network's group, else 
       forward . 192.168.1.53
   }
   ```
-  A client is named by one ECS option with a whole address (/32 for IPv4, /128 for IPv6) and scope 0. That address then selects the device, group, filters and Kubernetes workload, and is the one in the query log and statistics. If the option is missing, partial, repeated or invalid, or names an address that can't be a client (unspecified, loopback, multicast, broadcast, `100::/64`), the query is the forwarder's own. Before you turn it on:
+  In dnsmasq, set `strip-subnet` next to `add-subnet`: without it, an option a device sends goes through unchanged.
+  ```
+  add-subnet=32,128
+  strip-subnet
+  ```
+  A client is named by one ECS option with a whole address (/32 for IPv4, /128 for IPv6) and scope 0. That address then selects the device, group, filters and Kubernetes workload, and is the one in the query log and statistics. If the option is missing, partial, repeated or invalid, or names an address that can't be a client (unspecified, loopback, multicast, `0.0.0.0/8`, `240.0.0.0/4`, `::/96`, or one the analytics keep for keys, in `100::/48`), the query is the forwarder's own. So is every query of a forwarder outside `[access] allowed_networks`: it is refused under its own address. Before you turn it on:
   - **List only the forwarders' own addresses**, and only forwarders that replace the option their clients send. Every address listed can claim to be any client: with a pod network in the list, every pod can, by asking Wayline directly. A network is a warning in `config check`, and `0.0.0.0/0` or `::/0` is refused. CoreDNS pods whose addresses change need fixed ones (`hostNetwork`, for example), or a NetworkPolicy that lets only them reach Wayline.
   - **Turn off CoreDNS's `cache` for what it forwards here.** It caches by name and type, not by client, so one client would get the answer filtered for another, and a cached answer never reaches the query log. Wayline caches anyway.
   - **Give the forwarder's own address the strictest group.** CoreDNS replaces only the first ECS option of a query. A client that sends two is treated as the forwarder, with the forwarder's group.
-  - **The forwarder's address still decides** the access list, the rate limit, trust in `add-mac`, the outgoing `ecs = "client"` subnet, and the peer in dnstap. All its clients share one rate limit: add it to `[ratelimit] exempt`, or raise the limit. A query refused by the access list is logged under the client it was sent for.
+  - **The forwarder's address still decides** the access list, the rate limit, trust in `add-mac`, the outgoing `ecs = "client"` subnet, and the peer in dnstap. All its clients share one rate limit: add it to `[ratelimit] exempt`, or raise the limit. Its clients needn't be in `allowed_networks` themselves: for one that isn't, `explain` gives the answer through the forwarder and notes that the client is refused when it asks directly.
   - **A client ID and a trusted EDNS MAC still come first.** List a forwarder in both `trust_edns_mac_from` and `trust_edns_ecs_from` only if it replaces both options.
   - The list is shared by the cluster and applied on reload. Set it only after every node is upgraded: an older replica refuses a shared configuration that has it (it keeps serving the last one it had), and an older build won't start with it in its own file. An empty list isn't written into what the primary shares.
 - `$client=` rules match the device's name (`$client='Kids tablet'`), its client ID, or its IP or CIDR.

@@ -169,7 +169,7 @@ impl Gate {
         self.dropped.fetch_add(1, Ordering::Relaxed);
     }
 
-    fn set(&self, t: Targets, until_ms: u64) {
+    pub(crate) fn set(&self, t: Targets, until_ms: u64) {
         self.targets.store(Arc::new(t));
         self.until_ms.store(until_ms, Ordering::Release);
     }

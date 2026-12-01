@@ -825,6 +825,7 @@ impl Decider {
             &self.policy,
             &q,
             row.ip,
+            row.forwarded && self.policy.forwarded_only(row.ip),
             clients.group_names(ident),
         ) {
             Ok(s) => s,
@@ -997,6 +998,9 @@ struct RowIn<'a> {
     qtype: u16,
     /// The group it was logged with.
     group: Option<&'a str>,
+    /// REQ: FLT-006 (ADR-225) — a forwarder sent it: it wasn't refused, though its client may not
+    /// ask itself.
+    forwarded: bool,
 }
 
 /// Logged outcomes that went through the decision: rate-limited, malformed, dropped, and
@@ -1349,9 +1353,9 @@ fn scan(
     Ok(())
 }
 
-/// A remembered pair of decisions: name, type, address, logged group, and both schedule
-/// states.
-type MemoKey = (String, u16, IpAddr, u16, usize, usize);
+/// A remembered pair of decisions: name, type, address, logged group, both schedule states, and
+/// whether a forwarder sent it.
+type MemoKey = (String, u16, IpAddr, u16, usize, usize, bool);
 
 /// Both configurations' decisions over the replayed rows.
 struct Replay<'a> {
@@ -1378,6 +1382,7 @@ impl Replay<'_> {
             name: &r.name,
             qtype: r.qtype,
             group,
+            forwarded: r.status != Status::Refused && self.base.policy.forwarded_only(ip),
         };
         let key = (
             r.name.clone(),
@@ -1386,6 +1391,7 @@ impl Replay<'_> {
             r.group,
             self.base.state(row.ts_s),
             self.cand.state(row.ts_s),
+            row.forwarded,
         );
         let (b, c) = if let Some(v) = self.memo.get(&key) {
             v.clone()
