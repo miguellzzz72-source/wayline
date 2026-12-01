@@ -375,6 +375,117 @@ mod tests {
         assert!(super::shipped(&api, &query, now, &["gone-pod".to_owned()]).is_none());
     }
 
+    // REQ: OBS-040, OBS-015 (ADR-225) — the Resolution tile and the banner come from the same data
+    // and the tile is never healthier than the banner: two nodes' minutes (one failing a share of
+    // its queries, one busier and clean) go through each node's own health judgement
+    // (`local_reasons`, which judges SERVFAIL per node) and then the overview's assembly, the way
+    // `Federated::overview` builds them. Every node together may be under the thresholds while one
+    // node is not.
+    #[test]
+    fn obs_040_the_tile_and_the_banner_come_from_the_same_data() {
+        use wayline_api::health_overview::parts::{self, OverviewPart, SelfReport};
+        use wayline_api::health_overview::{Inputs, LabelledPart, assemble};
+        use wayline_api::model::TimeBucket;
+
+        let api = crate::api_backend::ApiBackend {
+            src: Arc::new(crate::http::tests::sources()),
+        };
+        let now = api.now_unix_seconds();
+        // Five minutes of `per_minute` queries, `servfail` of them SERVFAIL.
+        let minutes = |per_minute: u32, servfail: u32| -> Vec<TimeBucket> {
+            (1..=5)
+                .map(|k| {
+                    let mut b = TimeBucket {
+                        start_unix_seconds: now - now % 60 - 60 * k,
+                        total: per_minute,
+                        ..TimeBucket::default()
+                    };
+                    b.by_rcode.insert("SERVFAIL".into(), servfail);
+                    b.by_rcode.insert("NOERROR".into(), per_minute - servfail);
+                    b
+                })
+                .collect()
+        };
+        let rank = |level: &str| {
+            ["healthy", "degraded", "severe"]
+                .iter()
+                .position(|l| *l == level)
+        };
+        // (what node `a` does a minute, its SERVFAIL, the same for `b`), and the levels expected.
+        for ((a, a_servfail, b), expect) in [
+            ((200, 60, 1_800), "severe"),   // a: 30 % of 1,000; all: 3 %
+            ((200, 20, 1_800), "degraded"), // a: 10 % of 1,000; all: 1 %
+            ((200, 0, 1_800), "healthy"),   // nobody fails
+        ] {
+            let mine = [("a", minutes(a, a_servfail)), ("b", minutes(b, 0))];
+            let mut reasons = Vec::new();
+            let mut labelled = Vec::new();
+            for (id, recent) in &mine {
+                let found = crate::health::local_reasons(&crate::health::Local {
+                    serving: true,
+                    upstreams: &[],
+                    recent,
+                    lists: None,
+                    disk_used_percent: None,
+                    probes: &[],
+                    cert_warn_days: 14,
+                    kubernetes_stale_s: None,
+                    history: None,
+                });
+                reasons.extend(found.iter().cloned().map(|mut r| {
+                    r.node = Some((*id).to_owned());
+                    r
+                }));
+                labelled.push(LabelledPart {
+                    id: (*id).to_owned(),
+                    label: (*id).to_owned(),
+                    part: OverviewPart {
+                        node_id: (*id).to_owned(),
+                        me: SelfReport {
+                            ready: true,
+                            ..SelfReport::default()
+                        },
+                        recent: parts::part_recent(recent, now),
+                        reasons: found,
+                        ..OverviewPart::default()
+                    },
+                });
+            }
+            let view = api.cluster();
+            let health = crate::health::cluster_health(
+                reasons,
+                labelled.len(),
+                Vec::new(),
+                &view,
+                Vec::new(),
+                String::new(),
+            );
+            let o = assemble(Inputs {
+                range: Range::Hour,
+                detail: Detail::Full,
+                plan: Plan::new(Range::Hour, now),
+                now_s: now,
+                this_id: "a".into(),
+                this_label: "a".into(),
+                parts: labelled,
+                view,
+                health,
+                missing: Vec::new(),
+                thresholds: super::thresholds(),
+                slo: api.slo_settings(),
+                in_scope: None,
+            });
+            let tile = o.signals.resolution.level.as_str();
+            assert_eq!(o.status.level, expect, "the banner");
+            assert!(
+                rank(tile) >= rank(&o.status.level),
+                "the tile ({tile}) is healthier than the banner ({})",
+                o.status.level
+            );
+            assert_eq!(tile, expect, "the tile");
+        }
+    }
+
     // REQ: OBS-045, OBS-011 (ADR-225) — an upstream configured by
     // address, and one by a URL with a path, are named, never addressed: neither address, the
     // path, nor `://` reaches this node's part or its overview; the transport is the scheme's.

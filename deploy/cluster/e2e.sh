@@ -534,10 +534,15 @@ if mode == "both":
 if mode == "summary":
     # The body as sent (compact JSON), not Python's re-encoding with its added spaces.
     size = os.path.getsize(sys.argv[1])
-    # Two nodes fit whole: nothing is left out.
+    # Two nodes fit whole: nothing is left out, and it lists the newest changes the full answer
+    # (read just before) has: 10 of them, or all there are while there are fewer.
+    full = json.load(open(sys.argv[3]))
+    want = min(10, len(full["events"]))
+    own = {"tUnixMs", "kind", "level", "node", "text"}
     ok = (size <= 4096 and "series" not in d and "nodes" not in d and d["detail"] == "summary"
-          and not d.get("truncated") and len(d["events"]) == 10)
-    print(f"the summary is {size} bytes with {len(d['events'])} events", file=sys.stderr)
+          and not d.get("truncated") and want <= len(d["events"]) <= 10
+          and all(set(e) == own and set(e["text"]) == {"text"} for e in d["events"]))
+    print(f"the summary is {size} bytes with {len(d['events'])} events (the full answer has {len(full['events'])})", file=sys.stderr)
     if not ok:
         print(f"its fields: {sorted(d)}, truncated: {d.get('truncated')}", file=sys.stderr)
     sys.exit(0 if ok else 1)
@@ -550,10 +555,11 @@ if mode == "stopped":
         print(f"missing {missing}; r: state {r.get('state')}, history {r.get('history')}, contact {r.get('contact')}", file=sys.stderr)
     sys.exit(0 if ok else 1)
 PY
-ovok() { get "/api/v1/health/overview?range=1h${2:-}" > "$E/ov.json" && python3 "$E/ov.py" "$E/ov.json" "$1"; }
+ovok() { get "/api/v1/health/overview?range=1h${2:-}" > "$E/ov.json" && python3 "$E/ov.py" "$E/ov.json" "$1" "$E/ov_full.json"; }
 ok=""
 for _ in $(seq 30); do ovok both && { ok=1; break; }; sleep 1; done
 [ -n "$ok" ] || fail "the overview over both nodes: $(cat "$E/ov.json")"
+cp "$E/ov.json" "$E/ov_full.json"
 ovok summary '&detail=summary' || fail "the overview's summary: $(cat "$E/ov.json")"
 echo "ok"
 

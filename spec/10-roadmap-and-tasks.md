@@ -710,7 +710,7 @@ Phase 1 is T33.1 to T33.5; Phase 2 (T33.6 to T33.8) waits for Phase 1 to run on 
 - [ ] **T33.5 MCP `health_overview`, docs, and site.** *(OBS-045, DOC-006; ADR-225)* The tool (the summary, at most 4 KB), `docs/running.md`, the site's monitoring and agents pages. **S**
 - [ ] **T33.6 Health sampler and `health_minute` (Phase 2).** *(OBS-043; ADR-225)* A 10 s sampler off the query path reading the upstreams' health snapshots, the metrics slots, the cluster view and the host collector; one row a minute through the existing rollup writer, kept 7 days; `make bench-smoke`. **M**
 - [ ] **T33.7 Upstream history strips (Phase 2).** *(OBS-043; ADR-225)* **S**
-- [ ] **T33.8 WAN read in shadow mode (Phase 2).** *(OBS-044; ADR-225)* Computed and recorded (markers, metrics), not shown, until the owner reviews 14 days of it on the edge nodes. **M/L**
+- [ ] **T33.8 WAN read in shadow mode (Phase 2).** *(OBS-044; ADR-225)* Computed and recorded (markers, metrics), not shown, until the owner has signed off on 14 days of it on the edge nodes. **M/L**
 
 ## M32 — Check or refresh one list on demand (GitHub issue #125)
 

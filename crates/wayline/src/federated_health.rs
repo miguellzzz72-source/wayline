@@ -13,6 +13,7 @@
 
 use std::collections::BTreeSet;
 
+use wayline_api::Backend;
 use wayline_api::health_overview::parts::{OverviewPart, PartQuery, slo_buckets};
 use wayline_api::health_overview::{
     Detail, HealthOverview, Inputs, LabelledPart, MissingNode, Plan, Range,
@@ -35,6 +36,33 @@ fn why(error: &str) -> &'static str {
     } else {
         "error"
     }
+}
+
+/// REQ: CLU-007, OBS-040 (ADR-225) — the minutes shipped here by nodes that aren't answering (a
+/// pod a rollout replaced, a shipping node that is down), as the Dashboard and `GET /system/health`
+/// count them: one more part, without a node, in the series, the last 5 minutes, and the SLO
+/// counts. The nodes whose parts arrived (and this node) hold their own minutes: only the others'
+/// shipped rows count. Returns how many parts reported, counted before the extra one is added (it
+/// is no node: the level's judgement of "nobody serves" must not count it).
+fn add_shipped(
+    parts: &mut Vec<LabelledPart>,
+    local: &dyn Backend,
+    q: &PartQuery,
+    now: u64,
+    me: &str,
+    answered: &BTreeSet<String>,
+) -> usize {
+    let reporting = parts.len();
+    let mut live = vec![me.to_owned()];
+    live.extend(answered.iter().cloned());
+    if let Some(part) = crate::health_overview::shipped(local, q, now, &live) {
+        parts.push(LabelledPart {
+            id: String::new(),
+            label: "shipped".into(),
+            part,
+        });
+    }
+    reporting
 }
 
 impl Federated {
@@ -133,23 +161,13 @@ impl Federated {
                 r
             }));
         }
-        let reporting = parts.len();
-        // REQ: CLU-007, OBS-040 (ADR-225) — minutes shipped here by nodes that aren't answering
-        // (a pod a rollout replaced, a shipping node that is down), for the whole cluster's view
-        // only, as the Dashboard and `GET /system/health` count them: one more part, without a
-        // node, in the series, the last 5 minutes, and the SLO counts.
-        if self.only.is_none() {
-            let mut live = vec![me.clone()];
-            live.extend(answered.iter().cloned());
-            if let Some(part) = crate::health_overview::shipped(self.local.as_ref(), &q, now, &live)
-            {
-                parts.push(LabelledPart {
-                    id: String::new(),
-                    label: "shipped".into(),
-                    part,
-                });
-            }
-        }
+        // The minutes shipped here by nodes that aren't answering count for the whole cluster's
+        // view only (a scoped one is about its own nodes).
+        let reporting = if self.only.is_none() {
+            add_shipped(&mut parts, self.local.as_ref(), &q, now, me, &answered)
+        } else {
+            parts.len()
+        };
         let view = self.local.cluster();
         let slo_settings = self.local.slo_settings();
         let slo = crate::health::slo_reasons_from(
@@ -192,7 +210,77 @@ impl Federated {
 
 #[cfg(test)]
 mod tests {
-    use super::why;
+    use std::collections::BTreeSet;
+    use std::sync::Arc;
+
+    use wayline_api::Backend as _;
+    use wayline_api::health_overview::parts::{OverviewPart, PartQuery};
+    use wayline_api::health_overview::{LabelledPart, Plan, Range};
+
+    use super::{add_shipped, why};
+
+    fn labelled(id: &str) -> LabelledPart {
+        LabelledPart {
+            id: id.into(),
+            label: id.into(),
+            part: OverviewPart::default(),
+        }
+    }
+
+    // REQ: CLU-007, OBS-040 (ADR-225) — the minutes shipped here join the overview as one more part
+    // without a node: the nodes whose parts arrived (and this one) hold their own minutes and aren't
+    // counted twice, a node that didn't answer is counted from its shipped rows, and the number of
+    // parts that reported is taken before the extra one (it is no node).
+    #[test]
+    fn obs_040_shipped_minutes_join_the_overview_for_the_nodes_that_didnt_answer() {
+        let mut src = crate::http::tests::sources();
+        let db = Arc::new(wayline_store::rollup::Rollups::in_memory().unwrap());
+        src.rollups = Some(Arc::clone(&db));
+        let api = crate::api_backend::ApiBackend { src: Arc::new(src) };
+        let now = api.now_unix_seconds();
+        let minute = now - now % 60 - 60;
+        let ship = |node: &str, total: u32| {
+            let counts = wayline_telemetry::agg::Counts {
+                total,
+                ..Default::default()
+            };
+            db.put_shipped(node, &[(minute, wayline_store::rollup::encode(&counts))])
+                .unwrap();
+        };
+        ship("gone-pod", 7);
+        ship("live-pod", 100);
+        ship("me", 1_000);
+        let q = PartQuery {
+            plan: Plan::new(Range::Hour, now),
+            series: true,
+        };
+        let answered: BTreeSet<String> = ["live-pod".to_owned()].into();
+        let mut parts = vec![labelled("me"), labelled("live-pod")];
+        let reporting = add_shipped(&mut parts, &api, &q, now, "me", &answered);
+        assert_eq!(reporting, 2, "counted before the extra part");
+        assert_eq!(parts.len(), 3);
+        let extra = &parts[2];
+        assert_eq!((extra.id.as_str(), extra.label.as_str()), ("", "shipped"));
+        let at = q.plan.index(minute).unwrap();
+        assert_eq!(
+            extra.part.series.queries[at], 7,
+            "only the node that didn't answer: not live-pod's 100, not this node's own 1000"
+        );
+        assert_eq!(extra.part.recent.queries, 7);
+        // The same node, asked and not answering: its rows count too.
+        let mut parts = vec![labelled("me")];
+        let reporting = add_shipped(&mut parts, &api, &q, now, "me", &BTreeSet::new());
+        assert_eq!(reporting, 1);
+        assert_eq!(
+            parts[1].part.series.queries[at], 107,
+            "gone-pod and live-pod"
+        );
+        // Nothing shipped by anyone else: no extra part.
+        let mut parts = vec![labelled("me")];
+        let all: BTreeSet<String> = ["gone-pod".to_owned(), "live-pod".to_owned()].into();
+        assert_eq!(add_shipped(&mut parts, &api, &q, now, "me", &all), 1);
+        assert_eq!(parts.len(), 1);
+    }
 
     // REQ: OBS-040, CLU-002 (ADR-225) — a peer's error becomes one of a few fixed reasons: a peer on
     // an older build that doesn't know the read is "older version", never "history missing".

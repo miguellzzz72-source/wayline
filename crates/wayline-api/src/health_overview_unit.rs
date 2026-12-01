@@ -79,7 +79,7 @@ use super::parts::{
     LAT_BUCKETS, OverviewPart, PART_BYTES, PART_MARKERS, PART_PEERS, PART_REASONS, PART_TEXT,
     PART_UPSTREAMS, PartQuery, PartRecent, PartUpstream, PeerReport, SLO_MINUTES, SelfReport,
 };
-use crate::model::{Annotation, ClusterNode, ClusterView, Health, TimeBucket};
+use crate::model::{Annotation, ClusterNode, ClusterSource, ClusterView, Health, TimeBucket};
 
 /// OBS-015's own thresholds (the server hands in its constants).
 fn obs015() -> Thresholds {
@@ -1003,7 +1003,7 @@ fn clu_004_a_part_is_answered_only_for_a_plan_the_overview_makes() {
 // REQ: OBS-011 (ADR-225) — the transport comes from the scheme only, and a DNSCrypt
 // upstream is `dnscrypt` (its endpoint shows as `dnscrypt://…`).
 #[test]
-fn obs_045_the_transport_comes_from_the_scheme() {
+fn obs_011_the_transport_comes_from_the_scheme() {
     for (endpoint, transport) in [
         ("udp://192.0.2.1:53", "udp"),
         ("tls://192.0.2.1:853", "dot"),
@@ -1344,6 +1344,56 @@ fn obs_040_the_nodes_level_comes_from_the_reasons_not_the_rows() {
     assert_eq!(far.state, "answering", "another node hears it");
     assert_eq!(o.signals.nodes.level, "degraded", "the reason's level");
     assert_eq!(o.signals.nodes.answering, 3, "every row answers");
+}
+
+// REQ: OBS-040 (ADR-225) — the configuration check never says `healthy` beside a sentence that says
+// something is wrong: the Git source's two words (the newest commit was refused, the source can't
+// be read) have no health reason to take a level from, so the check is `info`; with nothing wrong
+// with the source it is `healthy`, and a reason that covers it still sets the level.
+#[test]
+fn obs_040_the_git_words_of_the_config_check_are_info() {
+    let source = |refused: bool, error: Option<&str>| ClusterSource {
+        repo: "https://git.example/net.git".into(),
+        git_ref: "main".into(),
+        path: "wayline".into(),
+        commit: Some("abc1234".into()),
+        author: None,
+        committed_at: None,
+        subject: None,
+        signed_by: None,
+        checked_at: None,
+        error: error.map(Into::into),
+        refused,
+    };
+    let check = |source: Option<ClusterSource>, reasons: Vec<HealthReason>| {
+        let mut me = node("a1", "primary", true);
+        me.this_node = true;
+        let mut v = view(true, vec![me]);
+        v.source = source;
+        let o = assemble(inputs(vec![("a1", part("a1"))], v, health(reasons)));
+        let c = o.checks.into_iter().find(|c| c.key == "config").unwrap();
+        (c.level, c.value.code)
+    };
+    assert_eq!(
+        check(Some(source(true, None)), vec![]),
+        ("info".into(), "config_git_refused".into())
+    );
+    assert_eq!(
+        check(Some(source(false, Some("fetch failed"))), vec![]),
+        ("info".into(), "config_git_failing".into())
+    );
+    assert_eq!(
+        check(Some(source(false, None)), vec![]),
+        ("healthy".into(), "config_ok".into())
+    );
+    // A reason that covers the check still sets its level, and its words.
+    assert_eq!(
+        check(
+            Some(source(true, None)),
+            vec![reason("degraded", "cluster_pinned", None)]
+        ),
+        ("degraded".into(), "config_pinned".into())
+    );
 }
 
 // REQ: OBS-040 (ADR-225) — the configuration check's words come from
