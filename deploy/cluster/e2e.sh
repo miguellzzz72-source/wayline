@@ -541,18 +541,30 @@ echo "ok ($names)"
 
 echo "== query-log ship mode (CLU-007)"
 q 25302 ship1.r.test >/dev/null
-# A part closes after interval_secs (on the next query), then the shipper delivers it. Wait
-# for the part holding ship1 (an earlier part may already have arrived).
-shipped="" node=""
+# The replica's node ID, as the primary knows it.
+rid=$(get '/api/v1/cluster' | field 'next(n["nodeId"] for n in d["nodes"] if n["site"] == "r")')
+# A part closes after interval_secs (on the next query), then the shipper delivers it and drops its
+# own copy. Wait until the replica no longer holds ship1 (`scope=site:r` on the replica: the only
+# node of site r, answering from its own log) and the primary finds it through the replica's scope
+# (REQ: OBS-028, ADR-219: a node's scope reads its rows wherever they are kept).
+shipped="" held="" node=""
 for i in $(seq 60); do
   q 25302 "tick$i.r.test" >/dev/null
-  node=$(get '/api/v1/queries?name=ship1.r.test&scope=node:local' | field '" ".join(r.get("node","") for r in d["items"])')
-  [ "$node" = r ] && break; sleep 1
+  held=$(curl -sf -b "$E/rjar" "$RAPI/api/v1/queries?name=ship1.r.test&scope=site:r" | field 'len(d["items"])')
+  node=$(get "/api/v1/queries?name=ship1.r.test&scope=node:$rid" | field '" ".join(r.get("node","") for r in d["items"])')
+  [ "$held" = 0 ] && [ "$node" = r ] && break; sleep 1
 done
 shipped=$(curl -s http://127.0.0.1:29001/metrics | awk '/^wayline_qlog_received_segments_total/ {print $2}')
 [ "${shipped:-0}" -gt 0 ] || fail "the primary never received the replica's query log"
-ls "$E/p/qlog-nodes/"*/ >/dev/null 2>&1 || fail "no shipped query log under the primary's qlog-nodes"
-[ "$node" = r ] || fail "the primary's own search doesn't show the shipped row as the replica's (got '$node')"
+ls "$E/p/qlog-nodes/$rid/" >/dev/null 2>&1 || fail "no shipped query log under the primary's qlog-nodes/$rid"
+[ "$held" = 0 ] || fail "the replica still holds ship1.r.test: it was never shipped (got $held rows)"
+[ "$node" = r ] || fail "the replica's scope on the primary doesn't show its shipped row as the replica's (got '$node')"
+# The primary's own rows (`node:local`) don't include what the replica shipped to it, and the whole
+# cluster's log lists the row once, as the replica's: nothing lost, nothing counted twice.
+own=$(get '/api/v1/queries?name=ship1.r.test&scope=node:local' | field 'len(d["items"])')
+[ "$own" = 0 ] || fail "scope=node:local on the primary listed the replica's shipped row ($own rows)"
+all=$(get '/api/v1/queries?name=ship1.r.test' | field '" ".join(r.get("node","") for r in d["items"])')
+[ "$all" = r ] || fail "the cluster's query log doesn't list the shipped row once, as the replica's (got '$all')"
 # REQ: CLU-007 (T9.3) — and its per-minute counts (dashboard history that outlives the node).
 minutes=0
 for _ in $(seq 90); do
