@@ -33,8 +33,14 @@ async fn node_at(c: &Cluster, url: &str) -> Option<String> {
         .and_then(peer_node_id)
 }
 
+/// How long a test waits for what the nodes do on their own (a link, a move, a flag) before it
+/// fails: a wall-clock bound, far more than that takes on a quiet machine, so a busy one slows a
+/// test down instead of failing it. A wait that is met does not wait for it.
+const WAIT_BUDGET: Duration = Duration::from_secs(30);
+
 async fn wait_for(mut f: impl FnMut() -> bool) {
-    for _ in 0..200 {
+    let started = std::time::Instant::now();
+    while started.elapsed() <= WAIT_BUDGET {
         if f() {
             return;
         }
@@ -45,7 +51,8 @@ async fn wait_for(mut f: impl FnMut() -> bool) {
 
 /// [`wait_for`] for a test with several waits: the panic says which one timed out.
 async fn wait_until(what: &str, mut f: impl FnMut() -> bool) {
-    for _ in 0..200 {
+    let started = std::time::Instant::now();
+    while started.elapsed() <= WAIT_BUDGET {
         if f() {
             return;
         }
@@ -1700,7 +1707,20 @@ async fn replica_with_a_dead_primary_url(start: Start) {
         serve_primary(&c);
         c
     });
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    // The replica dials once the nodes that are up listen: a first try that finds one not
+    // listening yet sends it into its retry backoff (a random share of a second that doubles),
+    // and how long that takes is no part of what is tried here.
+    let up: Vec<SocketAddr> = if primary_first {
+        vec![b_addr, r_addr, p_addr]
+    } else {
+        vec![b_addr, r_addr]
+    };
+    wait_until("the nodes that are up listen", || {
+        up.iter().all(|addr| {
+            std::net::TcpStream::connect_timeout(addr, Duration::from_millis(200)).is_ok()
+        })
+    })
+    .await;
     tokio::spawn(dial(Arc::clone(&replica), stop.clone()));
     let connected_to = |id: String| {
         let r = Arc::clone(&replica);
@@ -3657,20 +3677,17 @@ async fn clu_001_a_plain_replica_moves_to_the_primary_once_after_a_failback() {
     b.set_role(Role::Primary, 2).unwrap();
     a.set_role(Role::Replica, 2).unwrap();
     let (stop_tx, stop) = watch::channel(false);
-    tokio::spawn(serve(Arc::clone(&a), a_addr, stop.clone()));
+    // Only `b` listens while the replica sets up its link to it, and `a` comes up once the link is
+    // there and the member table flags `b` as the primary. The replica's first look for the
+    // primary comes 50 to 100 ms after it starts to dial in a test, sooner than a busy machine
+    // sets the link up: if `a` answered by then, the replica would move there, and what is
+    // counted below would no longer be one move.
     tokio::spawn(serve(Arc::clone(&b), b_addr, stop.clone()));
-    wait_until("both nodes listen", || {
-        [a_addr, b_addr].iter().all(|addr| {
-            std::net::TcpStream::connect_timeout(addr, Duration::from_millis(200)).is_ok()
-        })
+    wait_until("`b` listens", || {
+        std::net::TcpStream::connect_timeout(&b_addr, Duration::from_millis(200)).is_ok()
     })
     .await;
-    // Each listener is the node it should be.
-    assert_eq!(
-        node_at(&r, &a_url).await.as_ref(),
-        Some(&a_id),
-        "a's listener"
-    );
+    // The listener is the node it should be.
     assert_eq!(
         node_at(&r, &b_url).await.as_ref(),
         Some(&b_id),
@@ -3687,8 +3704,19 @@ async fn clu_001_a_plain_replica_moves_to_the_primary_once_after_a_failback() {
     wait_until("the replica links to `b`, the primary", || {
         r.connected_primary().as_ref() == Some(&b_url)
             && member(&b_id).is_some_and(|m| m.primary && m.connected)
+            && r.main_link_to_primary()
     })
     .await;
+    tokio::spawn(serve(Arc::clone(&a), a_addr, stop.clone()));
+    wait_until("`a` listens", || {
+        std::net::TcpStream::connect_timeout(&a_addr, Duration::from_millis(200)).is_ok()
+    })
+    .await;
+    assert_eq!(
+        node_at(&r, &a_url).await.as_ref(),
+        Some(&a_id),
+        "a's listener"
+    );
     assert!(member(&a_id).is_none(), "no stream to `a` yet");
 
     // The role moves back to `a` while the replica's link to `b` stays open.
