@@ -35,6 +35,9 @@ mod bridge;
 pub(crate) use bridge::read_within;
 #[path = "federated_support.rs"]
 mod support_cluster;
+// REQ: OBS-040 (ADR-225) — the Service health overview over the cluster.
+#[path = "federated_health.rs"]
+mod health_cluster;
 // REQ: CLU-004 (ADR-174) — the scan that keeps every federating backend call behind `blocking`.
 #[cfg(test)]
 #[path = "federated_guard_tests.rs"]
@@ -216,6 +219,11 @@ enum Read {
     SupportCollect {
         req: Box<wayline_api::model::SupportCollectRequest>,
     },
+    /// REQ: OBS-040, CLU-002 (ADR-225) — the peer's own part of the Service health overview,
+    /// already summed into the overview's buckets (older peers don't know it: "older version").
+    MonitoringParts {
+        q: wayline_api::health_overview::parts::PartQuery,
+    },
 }
 
 /// The reads that change the answering node: operational actions a user asked for on the
@@ -377,6 +385,12 @@ fn answer(b: &dyn Backend, r: Read) -> Result<Vec<u8>, String> {
         Read::ListHits => serde_json::to_vec(&b.list_hits()),
         // REQ: OPS-011 (ADR-172) — already compressed bytes, not a JSON value.
         Read::SupportCollect { req } => return b.support_part(&req).map_err(text),
+        Read::MonitoringParts { q } => {
+            // REQ: CLU-004 (ADR-225) — only a plan the overview itself makes, checked before a
+            // row is read: a peer's plan isn't trusted to be small.
+            q.check(b.now_unix_seconds())?;
+            serde_json::to_vec(&b.health_overview_part(&q).map_err(text)?)
+        }
     }
     .map_err(|e| e.to_string())
 }
@@ -1446,6 +1460,17 @@ impl Backend for Federated {
         };
         Some(own.node_log(scope, q, from_us, to_us, limit))
     }
+    // REQ: OBS-045 (ADR-225) — `cluster`, `site:x` and `node:y` naming the same nodes share one.
+    fn scope_key(&self) -> String {
+        match &self.only {
+            None => "*".into(),
+            Some(o) => {
+                let mut ids = o.peers.clone();
+                ids.sort();
+                format!("{}|{}", u8::from(o.me), ids.join(","))
+            }
+        }
+    }
     fn missing_nodes(&self) -> Vec<String> {
         self.missing
             .lock()
@@ -2241,22 +2266,34 @@ impl Backend for Federated {
                 r
             }));
         }
-        let mut missing = self.missing_nodes();
-        crate::health::soften_not_serving(&mut reasons, reporting);
+        let missing = self.missing_nodes();
         let view = self.local.cluster();
-        reasons.extend(crate::health::cluster_reasons(&view));
         // REQ: OPS-010 (ADR-118) — nodes in maintenance: their conditions are left out (a
-        // node that serves still counted as serving above) and they're listed instead.
-        let maintenance = crate::health::exclude_maintenance(&mut reasons, &mut missing, &view);
+        // node that serves still counted as serving) and they're listed instead.
         // REQ: OBS-016 (ADR-105) — an objective spending its budget fast, over every node.
-        reasons.extend(crate::health::slo_reasons(self, now));
-        let mut h = crate::health::summarize(
+        let slo = crate::health::slo_reasons(self, now);
+        crate::health::cluster_health(
             reasons,
+            reporting,
             missing,
+            &view,
+            slo,
             wayline_api::time::format_us(now.saturating_mul(1_000_000)),
-        );
-        h.maintenance = maintenance;
-        h
+        )
+    }
+    // REQ: OBS-040, OBS-045 (ADR-225) — the Service health overview: one cluster read.
+    fn health_overview(
+        &self,
+        range: wayline_api::health_overview::Range,
+        detail: wayline_api::health_overview::Detail,
+    ) -> Result<wayline_api::health_overview::HealthOverview, Problem> {
+        self.overview(range, detail)
+    }
+    fn health_overview_part(
+        &self,
+        q: &wayline_api::health_overview::parts::PartQuery,
+    ) -> Result<wayline_api::health_overview::parts::OverviewPart, Problem> {
+        self.local.health_overview_part(q)
     }
     // REQ: OPS-010 (ADR-118) — maintenance is the node's own state: a request for another
     // node goes to that node over the cluster channel (not to the primary).
@@ -4338,6 +4375,83 @@ mod name_tests {
             2,
             "each address is looked up once; text that isn't one, never"
         );
+    }
+}
+
+/// REQ: CLU-004 (ADR-225) — what a node answers a peer's read for the Service health overview.
+#[cfg(test)]
+mod part_plan_tests {
+    use std::sync::Arc;
+
+    use wayline_api::Backend as _;
+    use wayline_api::health_overview::parts::{OverviewPart, PartQuery};
+    use wayline_api::health_overview::{Plan, Range};
+
+    use super::{Read, answer};
+
+    // REQ: CLU-004 (ADR-225) — through the read a peer sends: the four plans the overview makes are
+    // answered; a plan that would make this node read 7 days of minute rows is refused whole, and
+    // so is any other. (Deleting the check in the read's arm fails this.)
+    #[test]
+    fn clu_004_a_peers_part_read_is_checked_before_a_row_is_read() {
+        let api = crate::api_backend::ApiBackend {
+            src: Arc::new(crate::http::tests::sources()),
+        };
+        let now = api.now_unix_seconds();
+        let ask = |plan: Plan| {
+            answer(
+                &api,
+                Read::MonitoringParts {
+                    q: PartQuery { plan, series: true },
+                },
+            )
+        };
+        for range in Range::ALL {
+            let plan = Plan::new(range, now);
+            let part: OverviewPart = serde_json::from_slice(&ask(plan).unwrap()).unwrap();
+            assert_eq!(part.series.answers.len(), plan.buckets(), "{range:?}");
+        }
+        // Each one ends where the overview's own plan for that bucket size ends, so that nothing
+        // but the plan's shape can refuse it.
+        let minutes = Plan::new(Range::Hour, now);
+        let fives = Plan::new(Range::Day, now);
+        let week = Plan::new(Range::Week, now);
+        for (plan, what) in [
+            (
+                Plan {
+                    from_s: minutes.to_s - 7 * 86_400,
+                    ..minutes
+                },
+                "7 days of minutes",
+            ),
+            (
+                Plan {
+                    from_s: fives.to_s - 7 * 86_400,
+                    ..fives
+                },
+                "7 days of 5 minutes",
+            ),
+            (
+                Plan {
+                    from_s: week.to_s - 8 * 86_400,
+                    ..week
+                },
+                "8 days of hours",
+            ),
+            (
+                Plan {
+                    from_s: week.to_s - 400 * 86_400,
+                    ..week
+                },
+                "400 days of hours",
+            ),
+        ] {
+            let e = ask(plan).unwrap_err();
+            assert!(
+                e.contains("aren't a plan the overview makes"),
+                "{what}: {e}"
+            );
+        }
     }
 }
 

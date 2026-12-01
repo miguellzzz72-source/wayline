@@ -369,7 +369,7 @@ trust_edns_mac_from = ["192.168.1.1/32"]
     assert!(c.clients.neighbor_table);
 }
 
-// REQ: FLT-006 (ADR-225) — off by default, and not written then (an older node refuses the key);
+// REQ: FLT-006 (ADR-223) — off by default, and not written then (an older node refuses the key);
 // every address is refused, a network is warned about.
 #[test]
 fn flt_006_trusted_ecs_forwarders_are_hosts() {

@@ -148,6 +148,8 @@ pub fn display_allows(method: &axum::http::Method, path: &str) -> bool {
             | "/api/v1/system/info"
             // REQ: OBS-035 (T14.15) — the wall's "right now" tile shows the health word.
             | "/api/v1/system/health"
+            // REQ: OBS-045 (ADR-225) — the Service health overview, for a health wall.
+            | "/api/v1/health/overview"
             | "/api/v1/queries/stream"
             | "/api/v1/annotations"
     ) || p

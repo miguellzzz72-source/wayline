@@ -4543,6 +4543,80 @@
         }
       }
     },
+    "/api/v1/health/overview": {
+      "get": {
+        "tags": [
+          "system"
+        ],
+        "summary": "The Service health overview.",
+        "description": "One read for the Service health page: the OBS-015 level and its reasons in one sentence\n(`status`), five signals (`signals`: resolution and latency over the last 5 minutes, nodes\nanswering, upstreams serving, distinct clients), and the evidence over `range`: answers,\nSERVFAIL by cause, served stale, latency percentiles (estimates from the latency buckets),\nanswers per node, answers per upstream, what changed (the change markers), and the slow-moving\nchecks. It adds no health model: every level comes from OBS-015 or `[slo]`. DNS state comes\nfrom the nodes' own checks carried by heartbeats, history from storage, and they are kept\napart: a node whose part of the read is missing is in `missingNodes` with why, and its row\nstill says whether it answers. Upstreams are named, never addressed. The answer is worked out\nat most once every 10 s for each range, detail, and scope (`Cache-Control: private,\nmax-age=10`). `detail=summary` is at most 4 KB, in its own shape (`HealthSummary`, whose\nevents are `SummaryEvent`s). An answer that takes longer than 20 s is a 503. Example:\n`GET /api/v1/health/overview?range=1h&detail=summary`.",
+        "operationId": "health_overview",
+        "parameters": [
+          {
+            "name": "range",
+            "in": "query",
+            "description": "`1h` (one-minute buckets), `6h` (the default, 5-minute buckets), `24h` (5-minute\nbuckets), or `7d` (hour buckets).",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "example": "6h"
+          },
+          {
+            "name": "detail",
+            "in": "query",
+            "description": "`full` (the default: every series, node and upstream row, event, and check) or `summary`\n(the level and its reasons, the signals, the nodes that didn't answer, and the 10 newest\nevents, at most 4 KB as JSON, in its own shape, `HealthSummary`: what the MCP tool\n`health_overview` reads).",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "example": "summary"
+          },
+          {
+            "name": "scope",
+            "in": "query",
+            "description": "`cluster` (default, every node), `site:<name>`, `node:<name or ID>`, or `node:local`\n(this node). Nodes that didn't answer are in `missingNodes`.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "example": "cluster"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The overview (`HealthOverview`), or with `detail=summary` the summary (`HealthSummary`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OverviewAnswer"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request: problem+json says which parameter and how to fix it.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The overview isn't available on this node, or took longer than 20 s to work out.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/hooks/git": {
       "post": {
         "tags": [
@@ -11288,6 +11362,33 @@
           }
         }
       },
+      "CauseSeries": {
+        "type": "object",
+        "description": "One SERVFAIL cause over the range.",
+        "required": [
+          "cause",
+          "counts"
+        ],
+        "properties": {
+          "cause": {
+            "type": "string",
+            "description": "`upstream`, `resolver`, or `other` (see `servfailCauses`).",
+            "example": "resolver"
+          },
+          "counts": {
+            "type": "array",
+            "items": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "int64",
+              "minimum": 0
+            },
+            "description": "One per bucket; null before any node has data, as `answers`."
+          }
+        }
+      },
       "CheckResult": {
         "type": "object",
         "description": "REQ: API-002 (T9.12) — a pre-save check of a draft upstream or list.",
@@ -11589,6 +11690,58 @@
             "format": "int64",
             "description": "Answered by an upstream.",
             "minimum": 0
+          }
+        }
+      },
+      "ClientsSignal": {
+        "type": "object",
+        "description": "REQ: OBS-041 — distinct clients. Informational: no level.",
+        "required": [
+          "available",
+          "saturated",
+          "masked"
+        ],
+        "properties": {
+          "active": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Distinct clients in the last closed 5-minute slot, every node together (null when not\navailable).",
+            "minimum": 0
+          },
+          "available": {
+            "type": "boolean",
+            "description": "Distinct clients over time can be shown. False at query-log privacy level 2 and above\n(no client is kept), or where nothing is recorded yet: `note` says which."
+          },
+          "masked": {
+            "type": "boolean",
+            "description": "Client addresses look masked on some node (a forwarder, a NAT, or a Kubernetes node in\nfront): the counts are addresses, not devices."
+          },
+          "note": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Coded",
+                "description": "Why the count is missing, when it is."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "peak": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "The most in any slot of the range.",
+            "minimum": 0
+          },
+          "saturated": {
+            "type": "boolean",
+            "description": "A node saw 4,096 clients or more in a slot: show the count as \"4,096 or more\"."
           }
         }
       },
@@ -12556,6 +12709,52 @@
           "client_id_given",
           "client_id_device_unsupported"
         ]
+      },
+      "Coded": {
+        "type": "object",
+        "description": "A sentence as a stable code with its parameters, for the web UI to put in the reader's\nlanguage, and the same sentence in English (`text`) for agents and logs.",
+        "required": [
+          "code",
+          "text"
+        ],
+        "properties": {
+          "code": {
+            "type": "string",
+            "description": "Stable, e.g. `all_healthy`, `upstream_down`, `servfail_rate`. Always there (a summary's\nevents don't use this type: see `SummaryEvent`).",
+            "example": "upstream_down"
+          },
+          "params": {
+            "type": "object",
+            "description": "The numbers and names the sentence needs. Names (nodes, upstreams, lists) are data: show\nthem as written, never as markup.",
+            "additionalProperties": {
+              "$ref": "#/components/schemas/CodedParam"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "text": {
+            "type": "string",
+            "description": "The sentence in English.",
+            "example": "upstream quad9 isn't answering (its circuit breaker is open)"
+          }
+        }
+      },
+      "CodedParam": {
+        "oneOf": [
+          {
+            "type": "integer",
+            "format": "int64"
+          },
+          {
+            "type": "number",
+            "format": "double"
+          },
+          {
+            "type": "string"
+          }
+        ],
+        "description": "One parameter of a [`Coded`] sentence: a whole number, a number, or a text."
       },
       "ConfigChange": {
         "type": "object",
@@ -14484,6 +14683,136 @@
           }
         }
       },
+      "HealthOverview": {
+        "type": "object",
+        "description": "REQ: OBS-040 — the Service health overview over one range.",
+        "required": [
+          "generatedAt",
+          "generatedUnixSeconds",
+          "range",
+          "detail",
+          "fromUnixSeconds",
+          "toUnixSeconds",
+          "stepSeconds",
+          "status",
+          "signals",
+          "events",
+          "missingNodes"
+        ],
+        "properties": {
+          "checks": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/OverviewCheck"
+            },
+            "description": "The slow-moving supporting checks (`full` only)."
+          },
+          "collectingSinceUnixSeconds": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "The first bucket any node has data for, when that is after `fromUnixSeconds` (a new\ninstall, or history kept for less than the range): draw nothing before it.",
+            "minimum": 0
+          },
+          "detail": {
+            "type": "string",
+            "description": "`full`.",
+            "example": "full"
+          },
+          "events": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/OverviewEvent"
+            },
+            "description": "What changed in the range, newest first: the change markers (at most 50)."
+          },
+          "fromUnixSeconds": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The first bucket's start and the end of the last (Unix seconds). The last bucket holds\nnow and is still filling.",
+            "minimum": 0
+          },
+          "generatedAt": {
+            "type": "string",
+            "description": "When it was worked out (RFC 3339). Answers are kept 10 s, so it can be that old."
+          },
+          "generatedUnixSeconds": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "missingNodes": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MissingNode"
+            },
+            "description": "Nodes whose part of the read is missing, and why. What heartbeats say about them (DNS\nanswering or not) is still in `nodes`: their history is what's missing."
+          },
+          "nodes": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/NodeRow"
+            },
+            "description": "Every node, this node first, then the primary, then by name (`full` only; at most 32)."
+          },
+          "nodesOmitted": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Nodes past the 32-row cap, left out of `nodes`.",
+            "minimum": 0
+          },
+          "range": {
+            "type": "string",
+            "description": "`1h`, `6h`, `24h`, or `7d`.",
+            "example": "6h"
+          },
+          "series": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/OverviewSeries",
+                "description": "The series over the range (`full` only)."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "signals": {
+            "$ref": "#/components/schemas/OverviewSignals"
+          },
+          "status": {
+            "$ref": "#/components/schemas/OverviewStatus"
+          },
+          "stepSeconds": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "times": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            },
+            "description": "Each bucket's start, Unix seconds (`full` only)."
+          },
+          "toUnixSeconds": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "upstreams": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/UpstreamRow"
+            },
+            "description": "Every upstream by name, busiest first (`full` only; at most 16, the rest summed into one\nrow named `other`)."
+          }
+        }
+      },
       "HealthReason": {
         "type": "object",
         "description": "REQ: OBS-015 — one condition behind [`Health`].",
@@ -14495,7 +14824,7 @@
         "properties": {
           "code": {
             "type": "string",
-            "description": "Stable: `upstream_down`, `upstream_group_down`, `not_serving`, `node_down`,\n`sync_lag`, `list_failing`, `list_stale`, `rate_limited`, `servfail_rate`, `disk_full`,\n`slo_burn`, `probe_failing`, `cert_expiring`, `cert_expired`, `cluster_pinned`,\n`rollout_stuck`.",
+            "description": "Stable: `upstream_down`, `upstream_group_down`, `not_serving`, `node_down`,\n`sync_lag`, `list_failing`, `list_stale`, `rate_limited`, `servfail_rate`, `disk_full`,\n`slo_burn`, `probe_failing`, `cert_expiring`, `cert_expired`, `cluster_pinned`,\n`rollout_stuck`, `kubernetes_stale`, `history_unavailable` (a node's history store fails:\ndegraded, never severe).",
             "example": "upstream_down"
           },
           "level": {
@@ -14517,10 +14846,98 @@
             ],
             "description": "The node it's about (cluster nodes only)."
           },
+          "params": {
+            "type": "object",
+            "description": "REQ: OBS-040 (ADR-225) — the numbers and names `summary` is made of, by name (the table\nof every code's parameters is in the running guide's Service health section), so a page\ncan say it in the reader's language from `code`. Every reason this build raises has them\n(at most 4); one from a node on an older build has none. Texts are names or words as\nwritten, never markup.",
+            "additionalProperties": {
+              "$ref": "#/components/schemas/CodedParam"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
           "summary": {
             "type": "string",
             "description": "In words, with the numbers.",
             "example": "upstream quad9 isn't answering (its circuit breaker is open)"
+          }
+        }
+      },
+      "HealthSummary": {
+        "type": "object",
+        "description": "REQ: OBS-045 (ADR-225) — the overview with `detail=summary`, at most 4 KB as JSON: what the MCP\ntool `health_overview` reads. The verdict, the signals, the nodes whose part is missing, and\nthe 10 newest changes as plain sentences. No series, node rows, upstream rows, or checks.",
+        "required": [
+          "generatedAt",
+          "generatedUnixSeconds",
+          "range",
+          "detail",
+          "fromUnixSeconds",
+          "toUnixSeconds",
+          "stepSeconds",
+          "status",
+          "signals",
+          "events",
+          "missingNodes"
+        ],
+        "properties": {
+          "detail": {
+            "type": "string",
+            "description": "`summary`.",
+            "example": "summary"
+          },
+          "events": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SummaryEvent"
+            },
+            "description": "The 10 newest changes, newest first."
+          },
+          "fromUnixSeconds": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The first bucket's start and the end of the last (Unix seconds).",
+            "minimum": 0
+          },
+          "generatedAt": {
+            "type": "string",
+            "description": "When it was worked out (RFC 3339). Answers are kept 10 s, so it can be that old."
+          },
+          "generatedUnixSeconds": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "missingNodes": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MissingNode"
+            },
+            "description": "Nodes whose part of the read is missing, and why."
+          },
+          "range": {
+            "type": "string",
+            "description": "`1h`, `6h`, `24h`, or `7d`.",
+            "example": "6h"
+          },
+          "signals": {
+            "$ref": "#/components/schemas/OverviewSignals"
+          },
+          "status": {
+            "$ref": "#/components/schemas/OverviewStatus"
+          },
+          "stepSeconds": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "toUnixSeconds": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "truncated": {
+            "type": "boolean",
+            "description": "Something was left out to stay within 4 KB (the oldest events first, then the least\nserious reasons)."
           }
         }
       },
@@ -17607,6 +18024,70 @@
           }
         }
       },
+      "LatencySignal": {
+        "type": "object",
+        "description": "Latency over the last 5 minutes, every node together.",
+        "required": [
+          "level",
+          "windowSeconds",
+          "burning"
+        ],
+        "properties": {
+          "burning": {
+            "type": "boolean",
+            "description": "The latency objective spends its error budget fast (an `slo_burn` reason)."
+          },
+          "level": {
+            "type": "string",
+            "description": "`degraded` while the latency objective burns its budget fast (`slo_burn`), else\n`healthy`: no threshold of its own.",
+            "example": "healthy"
+          },
+          "p50Ms": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "Estimates (show them with \"≈\"): the upper edge of the latency bucket the percentile\nfalls in (buckets end at 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 25, 50, 100, 250, 500 ms\nand 1, 2.5, 5 s), so the true value is at or below it; 5000 means 5 s or more. Null\nwithout answers."
+          },
+          "p95Ms": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          },
+          "slowPct": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "Answers slower than `targetMs`, percent: exact, counted per answer."
+          },
+          "targetMs": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "`[slo] latency_ms` and `latency_target` (null when `[slo]` is off).",
+            "minimum": 0
+          },
+          "targetPct": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          },
+          "windowSeconds": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
       "ListInfo": {
         "type": "object",
         "description": "A filter list and its download state.",
@@ -18298,6 +18779,25 @@
           }
         }
       },
+      "MissingNode": {
+        "type": "object",
+        "description": "A node whose part of the read is missing.",
+        "required": [
+          "node",
+          "reason"
+        ],
+        "properties": {
+          "node": {
+            "type": "string",
+            "description": "Its pod, site, or ID."
+          },
+          "reason": {
+            "type": "string",
+            "description": "`not_connected`, `timeout` (no answer within 2 s), `refused` (this node had too many\ncluster reads waiting), `too_large` (its answer was over what a read may hold),\n`older_version` (it runs a build without this read), or `error` (anything else: also a\nnode that refused the request because its clock differs from this node's by more than a\nminute, and a part that couldn't be read).",
+            "example": "timeout"
+          }
+        }
+      },
       "NameCount": {
         "type": "object",
         "description": "A name and how often.",
@@ -18741,6 +19241,206 @@
           }
         }
       },
+      "NodeRow": {
+        "type": "object",
+        "description": "REQ: OBS-040, OBS-042 — one node. Whether it answers DNS comes from its own checks, carried\nby heartbeats; whether its history could be read is separate (`history`).",
+        "required": [
+          "id",
+          "name",
+          "role",
+          "site",
+          "version",
+          "versionDiffers",
+          "thisNode",
+          "state",
+          "contact",
+          "configLag",
+          "history"
+        ],
+        "properties": {
+          "answersLastMinute": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "What its last heartbeat said: answers in the last minute, its listener probes failing,\nready to serve.",
+            "minimum": 0
+          },
+          "configLag": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "contact": {
+            "type": "string",
+            "description": "`heard` (see `observer`), `partial` (linked to this node and not heard here, heard by\nanother), or `silent` (by none that answered). A member this node has no link to by\ndesign (known from the registry only) isn't judged by this node: another's observation\ncounts.",
+            "example": "heard"
+          },
+          "history": {
+            "type": "string",
+            "description": "`ok`, `missing` (its part of the read didn't arrive), `older_version` (it runs a build\nwithout this read: no history), `unavailable` (its history store fails: see\n`historyNote`), or `none` (a witness keeps no history).",
+            "example": "ok"
+          },
+          "historyNote": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Coded"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "id": {
+            "type": "string",
+            "description": "Its node ID (`local` for a standalone node)."
+          },
+          "lagSeconds": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "How long it has been behind the primary's configuration, and by how many versions.",
+            "minimum": 0
+          },
+          "link": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Where its main cluster link goes: not available yet (always null)."
+          },
+          "name": {
+            "type": "string",
+            "description": "Its pod, else its site, else its ID: as every other page names it. This label is also\nhow an event's `node`, a reason's `node`, `missingNodes[].node`, and `observer` name a\nnode: join on `name`, not on `id`. Two nodes of one site that have no pod name share it."
+          },
+          "observer": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Whose observation `contact` and `state` come from: this node (it hears it, or its part\nof the read arrived over this node's link), or the node that heard it most recently;\nabsent when no node that answered hears it."
+          },
+          "probeFailing": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "qps": {
+            "type": "array",
+            "items": {
+              "type": [
+                "number",
+                "null"
+              ],
+              "format": "double"
+            },
+            "description": "Answers per second, one per bucket (`full` only; null where it has no data)."
+          },
+          "qpsNow": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "Answers per second over the last minute."
+          },
+          "ready": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "restartsUnclean1h": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Restarts after a run that didn't stop cleanly, in the last hour (from its own change\nmarkers; null when its part didn't answer).",
+            "minimum": 0
+          },
+          "role": {
+            "type": "string",
+            "description": "`primary`, `replica`, `resolver` (a Kubernetes resolver pod), `witness` (votes only), or\n`standalone`.",
+            "example": "replica"
+          },
+          "runs": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/NodeRun"
+            },
+            "description": "Its state over the range, oldest first, from the change markers that record it (empty\nuntil such markers exist in the range)."
+          },
+          "seenAgoSeconds": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Since the freshest heartbeat any node had from it; 0 for this node, and for a node whose\npart of the read arrived (that shows it answered just now, whatever its last heartbeat's\nage).",
+            "minimum": 0
+          },
+          "site": {
+            "type": "string"
+          },
+          "state": {
+            "type": "string",
+            "description": "`answering` (heard from, ready, its own probes pass), `not_answering` (heard from, and\nit says it can't: not ready, or its listener probes fail), `unreachable` (no node that\ncould be asked hears it: nothing says whether it answers DNS), `no_contact` (linked to\nthis node and not heard here, heard by another), `maintenance`, `reachable` (a witness\nthat is heard), or `left` (a resolver pod that went away). Reachability alone never\nmakes `not_answering`.",
+            "example": "answering"
+          },
+          "syncError": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Coded",
+                "description": "Why its last attempt to take the primary's configuration failed, until one works."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "thisNode": {
+            "type": "boolean",
+            "description": "The node answering this request."
+          },
+          "version": {
+            "type": "string"
+          },
+          "versionDiffers": {
+            "type": "boolean",
+            "description": "It runs another version than the primary."
+          }
+        }
+      },
+      "NodeRun": {
+        "type": "object",
+        "description": "One stretch of a node's state.",
+        "required": [
+          "fromUnixSeconds",
+          "toUnixSeconds",
+          "state"
+        ],
+        "properties": {
+          "fromUnixSeconds": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "state": {
+            "type": "string",
+            "description": "A [`NodeRow`] `state`."
+          },
+          "toUnixSeconds": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
       "NodeSeries": {
         "type": "object",
         "description": "One node's ratios over time, for the sparklines (at most 240 points: buckets summed into\nspans). A span without a base (no answers, no upstream exchanges) is null.",
@@ -19018,6 +19718,61 @@
           }
         }
       },
+      "NodesSignal": {
+        "type": "object",
+        "description": "Whether the nodes answer DNS, from their own checks carried by heartbeats.",
+        "required": [
+          "level",
+          "total",
+          "answering",
+          "notAnswering",
+          "unreachable",
+          "noContact",
+          "maintenance"
+        ],
+        "properties": {
+          "answering": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Heard from, ready, and their own listener probes pass.",
+            "minimum": 0
+          },
+          "level": {
+            "type": "string",
+            "description": "The worst level among the OBS-015 reasons about nodes answering (`node_down`,\n`not_serving`, `probe_failing`): not worked out from the rows, so the two can differ\n(`node_down` also fires for a member only the registry knows, which another node hears\nand whose row says `answering`): show both.",
+            "example": "healthy"
+          },
+          "maintenance": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "noContact": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Linked to this node but not heard from here, heard by another node: a link problem,\nnot a node problem.",
+            "minimum": 0
+          },
+          "notAnswering": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Heard from, and saying they can't answer (not ready, or their listener probes fail).",
+            "minimum": 0
+          },
+          "total": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Nodes that answer DNS (witnesses don't, and aren't counted).",
+            "minimum": 0
+          },
+          "unreachable": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Not heard from by any node that could be asked: nothing says whether they answer DNS.",
+            "minimum": 0
+          }
+        }
+      },
       "NoteRequest": {
         "type": "object",
         "description": "REQ: OBS-033 — `POST /api/v1/annotations`: a note on every time chart.",
@@ -19122,6 +19877,307 @@
             "format": "int64",
             "description": "Times a device asked for it 10 or more times within a minute while it was blocked\n(apps that break retry; ad libraries do too).",
             "minimum": 0
+          }
+        }
+      },
+      "OverviewAnswer": {
+        "oneOf": [
+          {
+            "$ref": "#/components/schemas/HealthOverview"
+          },
+          {
+            "$ref": "#/components/schemas/HealthSummary"
+          }
+        ],
+        "description": "What `GET /api/v1/health/overview` answers: the overview, or with `detail=summary` the\nsummary. Both are serialized from their own types (`Answer::of`); this names the choice for\nthe schema."
+      },
+      "OverviewCheck": {
+        "type": "object",
+        "description": "REQ: OBS-040 — one supporting check, only where a source exists.",
+        "required": [
+          "key",
+          "level",
+          "value",
+          "href"
+        ],
+        "properties": {
+          "href": {
+            "type": "string",
+            "description": "Where the web UI shows more (a `#/…` path).",
+            "example": "#/settings?tab=system"
+          },
+          "key": {
+            "type": "string",
+            "description": "`certificates`, `blocklists`, `storage`, `listeners`, `telemetry`, `alerts`, `config`,\n`clocks`, or `kubernetes`.",
+            "example": "certificates"
+          },
+          "level": {
+            "type": "string",
+            "description": "`healthy`, `degraded`, or `severe` from the OBS-015 reasons the check covers; `info`\nwhen none covers it.",
+            "example": "healthy"
+          },
+          "value": {
+            "$ref": "#/components/schemas/Coded"
+          }
+        }
+      },
+      "OverviewEvent": {
+        "type": "object",
+        "description": "REQ: OBS-040, OBS-033 — one change in the range.",
+        "required": [
+          "t",
+          "tUnixMs",
+          "kind",
+          "level",
+          "text"
+        ],
+        "properties": {
+          "href": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Where the web UI shows more: always a `#/…` path (anything else is left out)."
+          },
+          "kind": {
+            "type": "string",
+            "description": "The change marker's kind (`config.applied`, `upstream.breaker`, ...).",
+            "example": "upstream.breaker"
+          },
+          "level": {
+            "type": "string",
+            "description": "`info`, `healthy` (something recovered), `degraded`, or `severe`.",
+            "example": "degraded"
+          },
+          "node": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The node it happened on, by its label (see `NodeRow.name`)."
+          },
+          "t": {
+            "type": "string",
+            "description": "When, RFC 3339, and Unix milliseconds."
+          },
+          "tUnixMs": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "text": {
+            "$ref": "#/components/schemas/Coded"
+          }
+        }
+      },
+      "OverviewIncident": {
+        "type": "object",
+        "description": "A problem that started and cleared within the range.",
+        "required": [
+          "level",
+          "fromUnixSeconds",
+          "toUnixSeconds",
+          "text"
+        ],
+        "properties": {
+          "fromUnixSeconds": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "level": {
+            "type": "string",
+            "description": "`degraded` or `severe`."
+          },
+          "text": {
+            "$ref": "#/components/schemas/Coded"
+          },
+          "toUnixSeconds": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
+      "OverviewSeries": {
+        "type": "object",
+        "description": "REQ: OBS-040 — the series over the range, one value per bucket of `times`.",
+        "required": [
+          "answers",
+          "servfail",
+          "stale",
+          "servfailCauses",
+          "p50Ms",
+          "p95Ms",
+          "p99Ms",
+          "clients"
+        ],
+        "properties": {
+          "answers": {
+            "type": "array",
+            "items": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "int64",
+              "minimum": 0
+            },
+            "description": "Answers (queries less those dropped or held back by a drill), every node together; null\nbefore any node has data."
+          },
+          "clients": {
+            "type": "array",
+            "items": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "int64",
+              "minimum": 0
+            },
+            "description": "REQ: OBS-041 — distinct clients per bucket, every node together without counting a\ndevice twice; null where nothing is recorded (see `signals.clients`)."
+          },
+          "p50Ms": {
+            "type": "array",
+            "items": {
+              "type": [
+                "number",
+                "null"
+              ],
+              "format": "double"
+            },
+            "description": "Latency percentiles of the bucket's answers, estimated as in `signals.latency` (null\nwithout answers)."
+          },
+          "p95Ms": {
+            "type": "array",
+            "items": {
+              "type": [
+                "number",
+                "null"
+              ],
+              "format": "double"
+            }
+          },
+          "p99Ms": {
+            "type": "array",
+            "items": {
+              "type": [
+                "number",
+                "null"
+              ],
+              "format": "double"
+            }
+          },
+          "servfail": {
+            "type": "array",
+            "items": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "int64",
+              "minimum": 0
+            },
+            "description": "SERVFAIL answers."
+          },
+          "servfailCauses": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CauseSeries"
+            },
+            "description": "SERVFAIL answers split by what can be told apart from what is stored: `upstream` (an\nupstream answered SERVFAIL and it was passed on), `resolver` (this resolver's own: no\nupstream answered in time, the answer failed DNSSEC validation, the resolver was\noverloaded, or the answer was unusable; not split further yet), and `other` (from the\ncache, or stored by builds that didn't split them)."
+          },
+          "stale": {
+            "type": "array",
+            "items": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "int64",
+              "minimum": 0
+            },
+            "description": "Answers served stale because the upstreams failed or were slow (RFC 8767)."
+          }
+        }
+      },
+      "OverviewSignals": {
+        "type": "object",
+        "description": "REQ: OBS-040 — the five signals at a glance. Each level comes from OBS-015 or `[slo]`.",
+        "required": [
+          "resolution",
+          "latency",
+          "nodes",
+          "upstreams",
+          "clients"
+        ],
+        "properties": {
+          "clients": {
+            "$ref": "#/components/schemas/ClientsSignal"
+          },
+          "latency": {
+            "$ref": "#/components/schemas/LatencySignal"
+          },
+          "nodes": {
+            "$ref": "#/components/schemas/NodesSignal"
+          },
+          "resolution": {
+            "$ref": "#/components/schemas/ResolutionSignal"
+          },
+          "upstreams": {
+            "$ref": "#/components/schemas/UpstreamsSignal"
+          }
+        }
+      },
+      "OverviewStatus": {
+        "type": "object",
+        "description": "REQ: OBS-040, OBS-015 — the verdict: OBS-015's level and reasons, put in one sentence.",
+        "required": [
+          "level",
+          "headline",
+          "reasons"
+        ],
+        "properties": {
+          "detail": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Coded"
+            },
+            "description": "Up to two more reasons after the headline, in order (`full` only: a summary says each\nthing once, and `reasons` has them all)."
+          },
+          "earlier": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/OverviewIncident",
+                "description": "The newest problem in the range that has since cleared, judged with OBS-015's own\nthresholds from the stored minutes or from the change markers (absent when there was\nnone, or while one is still on)."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "headline": {
+            "$ref": "#/components/schemas/Coded",
+            "description": "One sentence: the most serious reason, or `all_healthy`."
+          },
+          "level": {
+            "type": "string",
+            "description": "`healthy`, `degraded`, or `severe`: the OBS-015 level, the same as\n`GET /api/v1/system/health` gives for the same nodes.",
+            "example": "degraded"
+          },
+          "maintenance": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/NodeMaintenance"
+            },
+            "description": "Nodes in maintenance: left out of the level until their window ends."
+          },
+          "reasons": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/HealthReason"
+            },
+            "description": "Every OBS-015 reason, the most serious first, each with its node and where to look."
           }
         }
       },
@@ -19826,6 +20882,75 @@
             "items": {
               "type": "string"
             }
+          }
+        }
+      },
+      "ResolutionSignal": {
+        "type": "object",
+        "description": "Resolution over the last 5 minutes, every node together.",
+        "required": [
+          "level",
+          "windowSeconds",
+          "queries",
+          "minQueries",
+          "burning"
+        ],
+        "properties": {
+          "burning": {
+            "type": "boolean",
+            "description": "The availability objective spends its error budget fast (an `slo_burn` reason)."
+          },
+          "level": {
+            "type": "string",
+            "description": "OBS-015's SERVFAIL thresholds (degraded from 5 %, severe from 25 %, judged once there\nare `minAnswers`) over the same 5 minutes, with answers served stale counted against it;\nat least `degraded` while the availability objective burns its budget fast\n(`slo_burn`).",
+            "example": "healthy"
+          },
+          "minQueries": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Below this many queries the share isn't judged (the level stays healthy).",
+            "minimum": 0
+          },
+          "queries": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Queries in the window (OBS-015's denominator).",
+            "minimum": 0
+          },
+          "servfailPct": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          },
+          "stalePct": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          },
+          "successPct": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "Queries answered neither SERVFAIL nor stale, percent (null without queries)."
+          },
+          "targetPct": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "`[slo] availability_target`, percent (null when `[slo]` is off)."
+          },
+          "windowSeconds": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
           }
         }
       },
@@ -21083,6 +22208,56 @@
           }
         }
       },
+      "SummaryEvent": {
+        "type": "object",
+        "description": "REQ: OBS-045 (ADR-225) — one change in a summary: its kind, level, node, time, and English\nsentence, and nothing else (a summary says each thing once and fits 4 KB).",
+        "required": [
+          "tUnixMs",
+          "kind",
+          "level",
+          "text",
+          "node"
+        ],
+        "properties": {
+          "kind": {
+            "type": "string",
+            "description": "The change marker's kind (`config.applied`, `upstream.breaker`, ...).",
+            "example": "upstream.breaker"
+          },
+          "level": {
+            "type": "string",
+            "description": "`info`, `healthy` (something recovered), `degraded`, or `severe`.",
+            "example": "degraded"
+          },
+          "node": {
+            "type": "string",
+            "description": "The node it happened on, by its label (see `NodeRow.name` of the full answer)."
+          },
+          "tUnixMs": {
+            "type": "integer",
+            "format": "int64",
+            "description": "When, Unix milliseconds: work out \"ago\" from the answer's `generatedUnixSeconds`.",
+            "minimum": 0
+          },
+          "text": {
+            "$ref": "#/components/schemas/SummaryText",
+            "description": "The sentence in English."
+          }
+        }
+      },
+      "SummaryText": {
+        "type": "object",
+        "description": "A summary event's sentence: its English words only (no code, and no parameters).",
+        "required": [
+          "text"
+        ],
+        "properties": {
+          "text": {
+            "type": "string",
+            "example": "upstream quad9 isn't answering (its circuit breaker is open)"
+          }
+        }
+      },
       "SupportPackageRequest": {
         "type": "object",
         "description": "REQ: OPS-011 (ADR-156) — `POST /system/support-package`: what the package should hold.",
@@ -22065,6 +23240,132 @@
           },
           "upstream": {
             "type": "string"
+          }
+        }
+      },
+      "UpstreamRow": {
+        "type": "object",
+        "description": "REQ: OBS-040 — one upstream, by its configured name, every node together.",
+        "required": [
+          "name",
+          "transport",
+          "groups",
+          "breaker",
+          "configured",
+          "answersTotal"
+        ],
+        "properties": {
+          "answers": {
+            "type": "array",
+            "items": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "int64",
+              "minimum": 0
+            },
+            "description": "Answers it was asked for, per bucket. Three states: left out when a node that counted it\ndidn't send its answers per bucket (each node sends them for its 8 busiest upstreams;\n`answersTotal` still holds every answer); an array with null in a bucket no node has\ndata for (a real 0 is a number); an array of nothing but null when it had no answers in\nthe range. Draw nothing for the first and the last."
+          },
+          "answersTotal": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Answers it was asked for over the range.",
+            "minimum": 0
+          },
+          "benchedOn": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The nodes where it isn't `closed`."
+          },
+          "breaker": {
+            "type": "string",
+            "description": "Its worst circuit breaker over the nodes: `closed`, `half_open` (probing), `open`\n(benched), or `unknown` (no node is configured with it any more).",
+            "example": "closed"
+          },
+          "configured": {
+            "type": "boolean",
+            "description": "Some node is configured with it. False: it answered within the range and was removed\nsince (it isn't counted in `signals.upstreams`)."
+          },
+          "folded": {
+            "type": "boolean",
+            "description": "The quietest upstreams past a cap, summed: not one upstream. An upstream really named\n`other` is a row of its own."
+          },
+          "groups": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "name": {
+            "type": "string",
+            "description": "Its configured name (never its address or URL); `other` for the row past the cap (see\n`folded`).",
+            "example": "quad9"
+          },
+          "p95Ms": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "The 95th percentile of the answers it gave, estimated as in `signals.latency`."
+          },
+          "sharePct": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "Its share of the answers an upstream was asked for, percent."
+          },
+          "successPct": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "Of the answers it was asked for, those that weren't SERVFAIL, percent."
+          },
+          "transport": {
+            "type": "string",
+            "description": "`udp`, `tcp`, `dot`, `doh`, `doh3`, `doq`, `dnscrypt`, `recursive`, `unix`, `exec`, or\n`other`.",
+            "example": "dot"
+          }
+        }
+      },
+      "UpstreamsSignal": {
+        "type": "object",
+        "description": "Whether the upstreams serve, by their circuit breakers on every node.",
+        "required": [
+          "level",
+          "total",
+          "healthy",
+          "benched"
+        ],
+        "properties": {
+          "benched": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Open or half-open (benched or probing) on at least one node.",
+            "minimum": 0
+          },
+          "healthy": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Closed on every node that reported it.",
+            "minimum": 0
+          },
+          "level": {
+            "type": "string",
+            "description": "The worst level among the OBS-015 reasons about upstreams (`upstream_down`,\n`upstream_group_down`).",
+            "example": "healthy"
+          },
+          "total": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
           }
         }
       },

@@ -2416,7 +2416,7 @@ fn client_id_name(p: &str, c: &crate::ClientConfig, all_ids: &[String], r: &mut 
     }
 }
 
-/// REQ: FLT-006 (ADR-225) — like a proxy's `trusted_proxies`: a listed address can name any
+/// REQ: FLT-006 (ADR-223) — like a proxy's `trusted_proxies`: a listed address can name any
 /// client.
 fn ecs_forwarders(cfg: &Config, r: &mut Report<'_>) {
     for (i, n) in cfg.clients.trust_edns_ecs_from.iter().enumerate() {

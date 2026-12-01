@@ -3071,7 +3071,7 @@ pub struct AffinityPage {
 }
 
 /// REQ: OBS-015 — one condition behind [`Health`].
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct HealthReason {
     /// `degraded` or `severe`.
@@ -3079,12 +3079,20 @@ pub struct HealthReason {
     /// Stable: `upstream_down`, `upstream_group_down`, `not_serving`, `node_down`,
     /// `sync_lag`, `list_failing`, `list_stale`, `rate_limited`, `servfail_rate`, `disk_full`,
     /// `slo_burn`, `probe_failing`, `cert_expiring`, `cert_expired`, `cluster_pinned`,
-    /// `rollout_stuck`.
+    /// `rollout_stuck`, `kubernetes_stale`, `history_unavailable` (a node's history store fails:
+    /// degraded, never severe).
     #[schema(example = "upstream_down")]
     pub code: String,
     /// In words, with the numbers.
     #[schema(example = "upstream quad9 isn't answering (its circuit breaker is open)")]
     pub summary: String,
+    /// REQ: OBS-040 (ADR-225) — the numbers and names `summary` is made of, by name (the table
+    /// of every code's parameters is in the running guide's Service health section), so a page
+    /// can say it in the reader's language from `code`. Every reason this build raises has them
+    /// (at most 4); one from a node on an older build has none. Texts are names or words as
+    /// written, never markup.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub params: BTreeMap<String, crate::health_overview::CodedParam>,
     /// The node it's about (cluster nodes only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub node: Option<String>,

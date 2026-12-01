@@ -161,7 +161,7 @@ impl Policy {
         }
     }
 
-    /// REQ: FLT-006 (ADR-225) — whether a query of `client`, which `allowed_networks` refuses, can
+    /// REQ: FLT-006 (ADR-223) — whether a query of `client`, which `allowed_networks` refuses, can
     /// be answered through a forwarder that may ask and may name it.
     pub(crate) fn forwarded_only(&self, client: IpAddr) -> bool {
         !wayline_policy::is_allowed(&self.allowed, client)
@@ -344,7 +344,7 @@ impl Who {
     }
 }
 
-/// REQ: FLT-006 (ADR-225) — the client `sender` names in its ECS option, when `sender` is a
+/// REQ: FLT-006 (ADR-223) — the client `sender` names in its ECS option, when `sender` is a
 /// listed forwarder that may ask at all (the refusal of one that may not is its own), and the
 /// option is one whole host that can be a client ([`can_be_named`]). Otherwise the query is the
 /// sender's own.
@@ -361,7 +361,7 @@ fn ecs_client(
     can_be_named(ip).then_some(ip)
 }
 
-/// REQ: FLT-006 (ADR-225) — whether `ip` (canonical) can be a forwarder's client: not unspecified
+/// REQ: FLT-006 (ADR-223) — whether `ip` (canonical) can be a forwarder's client: not unspecified
 /// or loopback (a program on the forwarder itself), multicast, in `0.0.0.0/8` or `240.0.0.0/4`
 /// (which has the broadcast address), in the deprecated `::/96`, or an address the analytics keep
 /// for keys. Link-local ones can: devices on the forwarder's link ask it from theirs.

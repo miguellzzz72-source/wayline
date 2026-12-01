@@ -7,19 +7,26 @@ No dependencies beyond the Python standard library (3.6+). It:
   3. fails if a ticked roadmap task cites a requirement whose RFCs are missing from that file,
   4. checks that every internal link and asset reference resolves,
   5. renders the "For nerds" page from site/data/architecture.json and fails if it disagrees
-     with the repo (crates, Cargo dependencies, public types, ADR/requirement IDs, paths).
+     with the repo (crates, Cargo dependencies, public types, ADR/requirement IDs, paths),
+  6. checks the links into docs/ (headings and anchors, from the docs themselves, the site, the README,
+     the UI and the chart notes, and the help topics) and the size of each docs page (DOC-006, DOC-005).
 
-Usage: python3 site/build.py [--check]   (--check builds into a temp dir and only validates)
+Usage: python3 site/build.py [--check] [--selftest]
+  --check     builds into a temp dir and only validates
+  --selftest  runs the tests of the docs checks (site/test_docs_links.py, site/test_docs_index.py)
 """
 import datetime
+import difflib
 import html
 import json
 import os
+import posixpath
 import re
 import shutil
 import subprocess
 import sys
 import tempfile
+from urllib.parse import unquote
 
 SITE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(SITE)
@@ -732,9 +739,11 @@ def render_glossary(page):
     data = json.loads(read(os.path.join(ROOT, "docs", "help", "topics.json")))
     out = []
     for t in sorted(data["topics"], key=lambda t: t["title"].lower()):
+        # REQ: DOC-006 (ADR-226) — `anchor` of the start page or `page#anchor` of a topic page;
+        # a value in neither form is reported by docs_link_errors() and gets no link here.
         docs = (
-            ' <a href="https://github.com/miguellzzz72-source/wayline/blob/main/docs/running.md#{}">Docs</a>'.format(t["docs"])
-            if t.get("docs") else ""
+            ' <a href="{}">Docs</a>'.format(help_docs_url(t["docs"]))
+            if t.get("docs") and help_docs_url(t["docs"]) else ""
         )
         path = ' <span class="pill supported">{}</span>'.format(FLOW_TEXT[t["diagram"]]) if t.get("diagram") else ""
         out.append(
@@ -772,8 +781,9 @@ def cargo_deps(path):
 
 
 def gh_anchor(heading):
-    """GitHub's heading anchor: lower case, punctuation dropped, spaces to hyphens."""
-    return re.sub(r"[^a-z0-9 _-]", "", heading.lower()).replace(" ", "-")
+    """GitHub's heading anchor: lower case, punctuation dropped, spaces to hyphens (letters and
+    digits of any script stay, as on GitHub; every ADR heading gives the same anchor either way)."""
+    return re.sub(r"[^\w -]", "", heading.lower()).replace(" ", "-")
 
 
 def repo_ids():
@@ -1092,7 +1102,267 @@ def link_errors(out_dir, names):
     return errors
 
 
+# REQ: DOC-006 — links into the docs are checked, so a renamed or moved heading can't silently break
+# the site, the README, the "?" help in the UI, the chart notes or the docs themselves.
+# REQ: DOC-005 — the size guard on every docs page (DOC-005 holds site pages to 500 KiB).
+#
+# GitHub documents that it truncates a rendered README beyond 500 KiB (512,000 bytes), and a docs
+# page that long is also slow to open from a phone or a Pi. A page over the warning size should be
+# split before it gets near the limit; a page at the limit fails the check.
+DOCS_WARN_BYTES = 450000
+DOCS_MAX_BYTES = 512000
+
+# Historical records name sections as they were: their links are neither rewritten nor checked.
+DOCS_LINK_SKIP = ("spec/10-roadmap-and-tasks.md", "spec/11-decisions.md", "docs/review/", "docs/design/")
+
+# REQ: DOC-006 (ADR-226) — where a help topic's `docs` points. The running guide is a start page
+# (docs/running.md) and topic pages under docs/running/, so a topic gives either an `anchor` of the
+# start page (every heading it ever had still resolves there, as content or as a stub) or
+# `page#anchor`, an anchor of docs/running/<page>.md. ui/src/lib/help.ts (docsUrl) and
+# render_glossary() build the same links from it; keep the three together.
+HELP_DOCS_PAGE = "docs/running.md"
+HELP_DOCS_DIR = "docs/running"
+HELP_DOCS_ANCHOR = re.compile(r"^[\w-]+$")
+HELP_DOCS_PAGE_ANCHOR = re.compile(r"^([a-z0-9][a-z0-9-]*)#([\w-]+)$")
+
+
+def help_docs_target(docs):
+    """(path in the repository, anchor) a help topic's `docs` names, or None when it is neither
+    form: `anchor` (a heading of docs/running.md) or `page#anchor` (a heading of docs/running/<page>.md)."""
+    m = HELP_DOCS_PAGE_ANCHOR.match(docs)
+    if m:
+        return "{}/{}.md".format(HELP_DOCS_DIR, m.group(1)), m.group(2)
+    if HELP_DOCS_ANCHOR.match(docs):
+        return HELP_DOCS_PAGE, docs
+    return None
+
+
+def help_docs_url(docs):
+    """The GitHub link for a help topic's `docs`, or None when the value isn't a valid form."""
+    target = help_docs_target(docs)
+    return "{}{}#{}".format(GH, target[0], target[1]) if target else None
+
+REPO_URL = re.compile(r"^https://github\.com/miguellzzz72-source/wayline/(?:blob|tree)/main/")
+# `docs/x.md#anchor` anywhere in a source file: a GitHub URL, a relative path (`../../docs/...`) or a
+# bare path. The anchor must have at least one character, so a template such as `#${t.docs}` is not a link.
+DOC_REF = re.compile(
+    r"(?<![\w.-])(?:https://github\.com/miguellzzz72-source/wayline/(?:blob|tree)/main/|((?:\.\./)+))?"
+    r"(docs/[A-Za-z0-9_./-]*\.md)#([A-Za-z0-9_.%~-]+)"
+)
+MD_FENCE = re.compile(r"^\s*(`{3,}|~{3,})")
+MD_HEADING = re.compile(r"^ {0,3}#{1,6}(?:[ \t]+(.*?))?[ \t]*$")
+MD_INLINE = re.compile(r"(`+)(.+?)\1|!?\[([^\]]*)\]\([^)]*\)|<[A-Za-z/!][^>]*>|\*\*|\*|__")
+MD_CODE_SPAN = re.compile(r"(`+).+?\1")
+MD_LINK = re.compile(r"\]\(\s*(<[^>\n]*>|[^)\s]*)")
+MD_REF_DEF = re.compile(r"^ {0,3}\[[^\]]+\]:\s*(<[^>\n]*>|\S+)")
+
+
+def md_lines(text):
+    """(line number, line) for the lines of a Markdown text outside fenced code blocks."""
+    fence = None
+    for n, line in enumerate(text.split("\n"), 1):
+        s = line.strip()
+        m = MD_FENCE.match(line)
+        if fence:
+            if s and set(s) == {fence[0]} and len(s) >= len(fence):
+                fence = None
+            continue
+        if m and not (m.group(1)[0] == "`" and "`" in s[len(m.group(1)):]):
+            fence = m.group(1)
+            continue
+        yield n, line
+
+
+def md_plain(text):
+    """A heading's text as GitHub renders it: code marks, links, tags and emphasis marks removed."""
+    def one(m):
+        if m.group(1):
+            return m.group(2)
+        return m.group(3) if m.group(3) is not None else ""
+    return MD_INLINE.sub(one, text)
+
+
+def md_headings(text):
+    """(line number, level, text, anchor) for each heading of one Markdown text outside code, in
+    order: the text as written (closing #s dropped) and the anchor GitHub gives it. A repeated
+    heading gets -1, -2, ... the way GitHub numbers them (a heading that already ends in -1 counts too)."""
+    seen, found = {}, []
+    for n, line in md_lines(text):
+        m = MD_HEADING.match(line)
+        if not m:
+            continue
+        title = re.sub(r"[ \t]+#+[ \t]*$", "", m.group(1) or "")
+        mark = line.lstrip(" ")
+        base = anchor = gh_anchor(md_plain(title))
+        while anchor in seen:
+            seen[base] += 1
+            anchor = "{}-{}".format(base, seen[base])
+        seen[anchor] = 0
+        found.append((n, len(mark) - len(mark.lstrip("#")), title, anchor))
+    return found
+
+
+def md_anchors(text):
+    """The anchors GitHub gives the headings of one Markdown text (see md_headings)."""
+    return {anchor for _, _, _, anchor in md_headings(text)}
+
+
+def md_links(text):
+    """(line number, destination) for each link outside code: [x](dest), ![x](dest), [x]: dest."""
+    for n, line in md_lines(text):
+        line = MD_CODE_SPAN.sub(lambda m: "x" * len(m.group()), line)
+        for m in MD_LINK.finditer(line):
+            yield n, m.group(1).strip("<>")
+        m = MD_REF_DEF.match(line)
+        if m:
+            yield n, m.group(1).strip("<>")
+
+
+def link_target(src, dest):
+    """(path in the repository, anchor) a link written in file `src` points at, or None when it
+    leaves the repository (another site, mailto:). Paths are relative to the repository root."""
+    m = REPO_URL.match(dest)
+    if m:
+        dest, base = dest[m.end():], ""
+    elif re.match(r"^(?:[A-Za-z][A-Za-z0-9+.-]*:|//)", dest):
+        return None
+    else:
+        base = posixpath.dirname(src)
+    path, _, frag = dest.partition("#")
+    path = unquote(path.split("?")[0])
+    if path.startswith("/"):
+        path, base = path[1:], ""
+    path = posixpath.normpath(posixpath.join(base, path)) if path else src
+    return path, unquote(frag)
+
+
+def docs_link_errors(root=ROOT, warnings=None):
+    """The problems with links into the docs, as "file:line: message" strings, and (appended to
+    `warnings` when given) the docs pages that are getting too long. Checks:
+      (a) links inside docs/**/*.md: an in-page `#x` or a `file.md#x` must have a heading,
+      (b) `docs/<page>.md#x` in the site, README, CONTRIBUTING, deploy/ and ui/src/,
+      (c) the `docs` anchor of each help topic in docs/help/topics.json (the UI and the glossary
+          add the page, see HELP_DOCS_PAGE),
+    and the size of every docs page. Standard library only; reads files in the repository and
+    never fetches a URL."""
+    found = []           # (file, line, message)
+    anchors = {}         # repo path -> set of anchors, or None when the file does not exist
+
+    def rel(path):
+        return os.path.relpath(path, root).replace(os.sep, "/")
+
+    def anchors_of(path):
+        if path not in anchors:
+            full = os.path.join(root, *path.split("/"))
+            anchors[path] = md_anchors(read(full)) if os.path.isfile(full) else None
+        return anchors[path]
+
+    def skipped(path):
+        return any(path == s or (s.endswith("/") and path.startswith(s)) for s in DOCS_LINK_SKIP)
+
+    def walk(sub, keep):
+        """Repository paths under `sub` (a folder) that `keep` accepts, in a stable order."""
+        for dirpath, dirs, files in os.walk(os.path.join(root, *sub.split("/"))):
+            dirs[:] = sorted(d for d in dirs if d not in ("node_modules", "_site", ".git"))
+            for f in sorted(files):
+                path = rel(os.path.join(dirpath, f))
+                if keep(path):
+                    yield path
+
+    def check(src, line, shown, path, frag):
+        if path == ".." or path.startswith("../"):
+            found.append((src, line, "link {} leaves the repository".format(shown)))
+            return
+        if not path.endswith(".md"):
+            return
+        have = anchors_of(path)
+        if have is None:
+            found.append((src, line, "link {} points at {}, which does not exist".format(shown, path)))
+        elif frag and frag not in have:
+            near = difflib.get_close_matches(frag, sorted(have), n=1)
+            found.append((src, line, "link {} has no matching heading in {}{}".format(
+                shown, path, " (closest: #{})".format(near[0]) if near else "")))
+
+    # (a) Markdown pages of the docs.
+    for src in walk("docs", lambda p: p.endswith(".md") and not skipped(p)):
+        for line, dest in md_links(read(os.path.join(root, *src.split("/")))):
+            target = link_target(src, dest)
+            if target:
+                check(src, line, dest, target[0], target[1])
+
+    # (b) references from everything else that points readers at the docs.
+    sources = [p for p in ("README.md", "CONTRIBUTING.md") if os.path.isfile(os.path.join(root, p))]
+    sources += walk("site", lambda p: p.endswith(".html") and p.count("/") <= 2)  # the pages and partials
+    sources += walk("deploy", lambda p: True)    # includes the chart's notes
+    sources += walk("ui/src", lambda p: True)
+    for src in sources:
+        with open(os.path.join(root, *src.split("/")), "rb") as f:
+            raw = f.read()
+        if b".md#" not in raw:
+            continue
+        text = raw.decode("utf-8", "replace")
+        for m in DOC_REF.finditer(text):
+            line = text.count("\n", 0, m.start()) + 1
+            base = posixpath.dirname(src) if m.group(1) else ""
+            path = posixpath.normpath(posixpath.join(base, (m.group(1) or "") + m.group(2)))
+            check(src, line, m.group(0), path, unquote(m.group(3).rstrip(".,")))
+
+    # (c) the help topics' `docs` anchors.
+    topics = os.path.join(root, "docs", "help", "topics.json")
+    if os.path.isfile(topics):
+        text = read(topics)
+        for t in json.loads(text).get("topics", []):
+            docs = t.get("docs")
+            if not docs:
+                continue
+            at = text.count("\n", 0, max(text.find('"id": "{}"'.format(t.get("id"))), 0)) + 1
+            where = 'help topic "{}"'.format(t.get("id"))
+            target = help_docs_target(docs)
+            if target is None:
+                found.append(("docs/help/topics.json", at,
+                              '{}: docs "{}" must be an anchor of {} or page#anchor, a heading of a page '
+                              "under {}/ (the UI and the site add the folder and the .md)".format(
+                                  where, docs, HELP_DOCS_PAGE, HELP_DOCS_DIR)))
+                continue
+            path, anchor = target
+            have = anchors_of(path)
+            if have is None:
+                found.append(("docs/help/topics.json", at,
+                              '{}: docs "{}" points at {}, which does not exist'.format(where, docs, path)))
+            elif anchor not in have:
+                near = difflib.get_close_matches(anchor, sorted(have), n=1)
+                found.append(("docs/help/topics.json", at,
+                              '{}: docs "{}" has no matching heading in {}{}'.format(
+                                  where, docs, path, " (closest: #{})".format(near[0]) if near else "")))
+
+    # Size of every docs page.
+    for path in walk("docs", lambda p: p.endswith(".md")):
+        size = os.path.getsize(os.path.join(root, *path.split("/")))
+        if size >= DOCS_MAX_BYTES:
+            found.append((path, 0, "{} is {:,} bytes, at or over the {:,}-byte limit (GitHub truncates "
+                                   "a page beyond 500 KiB): split it".format(path, size, DOCS_MAX_BYTES)))
+        elif size > DOCS_WARN_BYTES and warnings is not None:
+            warnings.append("{} is {:,} bytes, over the {:,}-byte warning size (it fails at {:,}; GitHub "
+                            "truncates a page beyond 500 KiB): consider splitting it".format(
+                                path, size, DOCS_WARN_BYTES, DOCS_MAX_BYTES))
+
+    found.sort(key=lambda e: (e[0], e[1]))
+    return ["{}:{}: {}".format(f, n, msg) if n else msg for f, n, msg in found]
+
+
+def selftest():
+    """Runs the tests of the docs checks: site/test_docs_links.py (links, anchors, size) and
+    site/test_docs_index.py (docs/index.py: the start page's contents list and stubs)."""
+    import unittest
+    sys.path.insert(0, SITE)
+    suite = unittest.defaultTestLoader.loadTestsFromNames(["test_docs_links", "test_docs_index"])
+    result = unittest.TextTestRunner(verbosity=2).run(suite)
+    sys.exit(0 if result.wasSuccessful() else 1)
+
+
 def main():
+    if "--selftest" in sys.argv:
+        selftest()
     check_only = "--check" in sys.argv
     out = tempfile.mkdtemp() if check_only else os.path.join(SITE, "_site")
     shutil.rmtree(out, ignore_errors=True)
@@ -1141,7 +1411,11 @@ def main():
             written.append(gname)
     with open(os.path.join(out, ".nojekyll"), "w") as f:
         f.write("")
-    errors = coverage_errors(data) + nerds_errors(arch, adrs, reqs) + helm_values_errors(values_rows) + link_errors(out, written)
+    doc_warnings = []
+    errors = (coverage_errors(data) + nerds_errors(arch, adrs, reqs) + helm_values_errors(values_rows)
+              + link_errors(out, written) + docs_link_errors(ROOT, doc_warnings))
+    for w in doc_warnings:
+        print("warning: " + w, file=sys.stderr)
     for e in errors:
         print("error: " + e, file=sys.stderr)
     if errors:

@@ -4,3 +4,8 @@ crates/wayline-filter/tests/fixtures/** -text
 ui/src/locales/*.json text eol=lf
 # Fuzz seeds are binary inputs that crate tests compare byte for byte with what the code writes.
 fuzz/seeds/** -text
+# The running guide's generated parts (its stubs and list) are compared with what docs/index.py
+# writes, with LF line ends (ADR-226): a checkout on Windows keeps them.
+*.md text eol=lf
+docs/running/*.toml text eol=lf
+docs/running/legacy-anchors.txt text eol=lf

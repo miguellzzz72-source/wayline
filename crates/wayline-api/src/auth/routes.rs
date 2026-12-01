@@ -211,14 +211,15 @@ pub(crate) fn remote(auth: &Auth, req_ext: &axum::http::Extensions, headers: &He
                 ForwardedBy::ForHeader => tracing::info!(
                     "requests from {peer} carry a forwarded-address header but `[api] trusted_proxies` \
                      doesn't list that proxy, so client addresses are taken as the proxy's; list it to \
-                     restrict by client (see the Users and sign-in guide in docs/running.md)"
+                     restrict by client (see the Users and sign-in guide, \
+                     docs/running/users-and-sign-in.md)"
                 ),
                 ForwardedBy::ForwardedOnly => tracing::info!(
                     "requests from {peer} carry a `Forwarded` header but no `X-Forwarded-For`; this node \
                      reads client addresses only from `X-Forwarded-For`, so they are taken as the \
                      proxy's whatever `[api] trusted_proxies` says: make the proxy send \
                      `X-Forwarded-For`, then list it to restrict by client (see the Users and sign-in \
-                     guide in docs/running.md)"
+                     guide, docs/running/users-and-sign-in.md)"
                 ),
             }
         }
@@ -251,7 +252,8 @@ pub(crate) fn remote(auth: &Auth, req_ext: &axum::http::Extensions, headers: &He
                              IP address (it has a port, brackets, a zone, a word, is empty, or isn't \
                              text), so requests through it are taken as coming from {peer}, not from \
                              their clients: make that proxy write bare addresses (see the Users and \
-                             sign-in guide in docs/running.md; logged at most once in ten minutes)"
+                             sign-in guide, docs/running/users-and-sign-in.md; logged at most once in \
+                             ten minutes)"
                         );
                     }
                     return peer;

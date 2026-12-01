@@ -1654,7 +1654,7 @@ pub struct ClientsConfig {
     /// Forwarders whose EDNS MAC option (dnsmasq `add-mac`) is trusted. Empty = ignore the
     /// option: any client could send it and claim another device's identity.
     pub trust_edns_mac_from: Vec<Cidr>,
-    /// REQ: FLT-006 (ADR-225) — forwarders (`CoreDNS`: `rewrite edns0 subnet set 32 128`) whose
+    /// REQ: FLT-006 (ADR-223) — forwarders (`CoreDNS`: `rewrite edns0 subnet set 32 128`) whose
     /// EDNS Client Subnet option names the client: one whole address (/32 or /128). Empty (the
     /// default) = ignore the option: any client could send it and claim another device's
     /// identity. List only forwarders that replace the option their own clients send. The
