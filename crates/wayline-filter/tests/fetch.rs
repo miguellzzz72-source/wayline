@@ -16,7 +16,7 @@ use wayline_filter::fetch::{
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpListener;
-use tokio::sync::watch;
+use tokio::sync::{Notify, watch};
 
 // ---------------------------------------------------------------- scripted server
 
@@ -32,6 +32,9 @@ struct Reply {
     headers: Vec<(String, String)>,
     body: Vec<u8>,
     delay: Duration,
+    /// Hold the answer until the test lets it go (`notify_one`, which counts even when it comes
+    /// first), for a test whose outcome must not depend on how fast the machine is.
+    hold: Option<Arc<Notify>>,
     /// Omit Content-Length and close after the body (forces streaming size checks).
     no_length: bool,
 }
@@ -149,6 +152,9 @@ async fn handle<S: AsyncRead + AsyncWrite + Unpin>(
     max_in_flight.fetch_max(now, Ordering::SeqCst);
     let reply = handler(&req, n);
     tokio::time::sleep(reply.delay).await;
+    if let Some(gate) = &reply.hold {
+        gate.notified().await;
+    }
     in_flight.fetch_sub(1, Ordering::SeqCst);
 
     let mut head = format!("HTTP/1.1 {} X\r\nConnection: close\r\n", reply.status);
@@ -890,14 +896,22 @@ async fn flt_004_run_loop_retries_a_refused_inline_list_only_on_a_change() {
 }
 
 // REQ: FLT-004 — a slow or unreachable source doesn't hold back the lists that arrived: the
-// compiler is told `settle` after the first update, not at the end of the round.
+// compiler is told `settle` after the first update, not at the end of the round. The slow list's
+// answer is held until the test lets it go, not for a time on the clock, so how busy the machine
+// is changes nothing: the fast list's arrival has to be signalled while the slow list is still
+// downloading (it cannot finish before then), and the slow list's arrival after it is let go.
 #[tokio::test]
 async fn flt_004_a_slow_list_does_not_delay_the_others() {
+    // Far longer than the test needs: a signal that comes late fails the test, but a loaded
+    // machine does not.
+    const BOUND: Duration = Duration::from_secs(30);
+    let release = Arc::new(Notify::new());
+    let held = Arc::clone(&release);
     let srv = serve(
-        handler(|r, _| {
+        handler(move |r, _| {
             if r.path == "/slow" {
                 Reply {
-                    delay: Duration::from_secs(3),
+                    hold: Some(Arc::clone(&held)),
                     ..ok("slow.com\n")
                 }
             } else {
@@ -912,6 +926,8 @@ async fn flt_004_a_slow_list_does_not_delay_the_others() {
         tmp.path(),
         FetchSettings {
             settle: Duration::from_millis(200),
+            // The held download must not time out (and be tried again) before the test is over.
+            timeout: BOUND * 2,
             ..settings()
         },
         &[],
@@ -922,19 +938,18 @@ async fn flt_004_a_slow_list_does_not_delay_the_others() {
     ];
     let (_specs_tx, specs_rx) = watch::channel(Arc::new(specs));
     let (changed_tx, mut changed_rx) = watch::channel(0u64);
-    let started = std::time::Instant::now();
     let task = tokio::spawn(Arc::clone(&f).run(specs_rx, changed_tx));
-    tokio::time::timeout(Duration::from_secs(2), changed_rx.changed())
+    tokio::time::timeout(BOUND, changed_rx.changed())
         .await
         .expect("signalled before the slow list finished")
         .unwrap();
-    assert!(started.elapsed() < Duration::from_secs(2));
     assert!(f.store().read_source("fast").is_ok());
     assert!(f.store().read_source("slow").is_err(), "still downloading");
-    // The slow list's arrival is signalled too.
-    tokio::time::timeout(Duration::from_secs(5), changed_rx.changed())
+    // The slow list is let go, and its arrival is signalled too.
+    release.notify_one();
+    tokio::time::timeout(BOUND, changed_rx.changed())
         .await
-        .unwrap()
+        .expect("the slow list's arrival signalled")
         .unwrap();
     assert!(f.store().read_source("slow").is_ok());
     task.abort();
