@@ -3306,6 +3306,14 @@ async fn join_one(
     req: &JoinRequest,
 ) -> Result<JoinResponse, String> {
     let tls = tls_connect(url, cfg).await?;
+    // REQ: CLU-005 (ADR-228) — the node ID in the certificate that answered: `PinnedCa` has checked
+    // that certificate against the CA the token pins.
+    let server_id = tls
+        .get_ref()
+        .1
+        .peer_certificates()
+        .and_then(|c| c.first())
+        .and_then(peer_node_id);
     let (mut send, conn) =
         hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(tls))
             .await
@@ -3329,7 +3337,17 @@ async fn join_one(
     if !status.is_success() {
         return Err(format!("{url}: {}", String::from_utf8_lossy(&bytes)));
     }
-    serde_json::from_slice(&bytes).map_err(|e| format!("{url}: bad join response: {e}"))
+    let resp: JoinResponse =
+        serde_json::from_slice(&bytes).map_err(|e| format!("{url}: bad join response: {e}"))?;
+    Ok(with_issuer(resp, server_id))
+}
+
+/// REQ: CLU-005 (ADR-228) — `resp` with its `issuer` set to `server_id`, the node ID in the
+/// certificate that answered (empty when that names no node): what the certificate says, never
+/// what the answer itself carries.
+fn with_issuer(mut resp: JoinResponse, server_id: Option<String>) -> JoinResponse {
+    resp.issuer = server_id.unwrap_or_default();
+    resp
 }
 
 /// The loop that runs every `MESH_EVERY` on every node, whatever the failover mode:

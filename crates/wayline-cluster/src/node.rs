@@ -1054,7 +1054,8 @@ impl Identity {
             config_authority: default_authority(),
             witness: false,
             failover: default_failover(),
-            joined_via: None,
+            // REQ: CLU-005 (ADR-228) — the node that answered the join, when its certificate named one.
+            joined_via: (!r.issuer.is_empty()).then(|| r.issuer.clone()),
         };
         let e = |e: std::io::Error| e.to_string();
         // REQ: CLU-001 (ADR-177) — a trust mark left here belongs to an identity before this one.

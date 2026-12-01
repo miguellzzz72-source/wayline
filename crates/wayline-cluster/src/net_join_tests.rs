@@ -697,3 +697,27 @@ fn clu_001_a_join_request_cannot_choose_the_node_id_in_its_certificate() {
         Some(first.meta.node_id.as_str())
     );
 }
+
+/// REQ: CLU-001 (ADR-228) — what the joining side puts in `issuer` is the certificate's node ID and
+/// nothing the answer says: an answer that carries an `issuer` of its own loses it, and a certificate
+/// that names no node leaves the field empty.
+#[test]
+fn clu_001_the_issuer_comes_from_the_certificate_and_not_from_the_answer() {
+    let dir = tempfile::tempdir().unwrap();
+    let id = Identity::init(
+        dir.path(),
+        "home",
+        vec!["https://127.0.0.1:1".into()],
+        "k8s",
+    )
+    .unwrap();
+    let resp = id.accept_join(&join_request(SECRET), Some(SECRET)).unwrap();
+    let mut wire: serde_json::Value = serde_json::to_value(&resp).unwrap();
+    wire["issuer"] = "someone-elses-id".into();
+    let answer: crate::node::JoinResponse = serde_json::from_value(wire).unwrap();
+    assert_eq!(
+        with_issuer(answer.clone(), Some("0123456789abcdef".into())).issuer,
+        "0123456789abcdef"
+    );
+    assert_eq!(with_issuer(answer, None).issuer, "");
+}
