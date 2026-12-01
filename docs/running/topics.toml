@@ -7,6 +7,18 @@
 # of docs/running.md (the sub-headings go with them); a heading is on one page only. `title` is
 # the page's own heading and must not repeat a heading inside it (the anchors would get a -1).
 # `description` is one sentence: the list on the start page and the page's own first line.
+#
+# A heading of a moved page can be renamed. Its old anchor must keep working (links outside the
+# repository use it, and docs/running/legacy-anchors.txt is never edited), so add an alias at the
+# end of this file: the page, the old text and level of the heading, and its new text. The start
+# page then keeps a stub for the old text, after the stubs of the page's current headings. When an
+# H2 section is renamed, change its text in `sections` as well.
+#
+#   [[alias]]
+#   page = "monitoring"
+#   level = 2
+#   old = "Alerts"
+#   new = "Alerts and alarms"
 
 [index]
 heading = "Where to find things"
