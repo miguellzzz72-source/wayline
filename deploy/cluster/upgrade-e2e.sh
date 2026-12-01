@@ -252,7 +252,7 @@ PY
   done
   [ "$(q 25502 up.test)" = 10.0.0.6 ] || fail "the N-1 replica stopped serving its last version"
   # The refusal is the unknown key: the replica says so, and nothing else about the version.
-  refused=$(grep -a 'unknown field' "$E/r.log" | grep -a 'nodes' | head -1 | cut -c1-240)
+  refused=$(grep -a 'unknown field' "$E/r.log" | grep -a 'nodes' | head -1 | cut -c1-240 || true)
   [ -n "$refused" ] || fail "the N-1 replica's log doesn't say that it refused the unknown field nodes: $(tail -5 "$E/r.log")"
   echo "  the N-1 replica says: $refused"
   stop_r; start_r "$NEW"
