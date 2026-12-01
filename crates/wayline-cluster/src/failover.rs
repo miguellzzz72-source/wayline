@@ -21,7 +21,7 @@ use tracing::{info, warn};
 
 use crate::election::{Ask, Ballot, Elector, LEASE_MS, Out, Reply};
 use crate::net::Cluster;
-use crate::node::{Identity, Role};
+use crate::node::{Identity, NodeRecord, Role};
 
 /// The vote RPC.
 pub const KIND: &str = "elect.ask";
@@ -87,6 +87,26 @@ fn load_ballot(cluster: &Cluster, now: u64) -> Ballot {
 /// recognises it by this text).
 pub const NOT_ELIGIBLE: &str = "only an eligible node can ask for votes";
 
+/// REQ: CLU-005 (ADR-228, ADR-143) — whether `peer`, the node a vote request came from, may ask
+/// this node for votes. True for a node the member list (`registry`) names as an eligible node and
+/// not a witness. True also for the node this node joined through (`joined_via`), while this node
+/// holds no member list (`has_registry` false: it has applied no version) and votes itself
+/// (`is_voter`: an eligible node or a witness): a node's list comes in the first version it applies,
+/// and the primary can publish that version only once its voters grant it a lease. Once a member
+/// list exists the list decides alone, and a node that doesn't vote never takes the second case.
+fn may_ask_for_votes(
+    registry: &[NodeRecord],
+    has_registry: bool,
+    is_voter: bool,
+    joined_via: Option<&str>,
+    peer: &str,
+) -> bool {
+    registry
+        .iter()
+        .any(|n| n.node_id == peer && n.eligible && !n.witness)
+        || (!has_registry && is_voter && joined_via == Some(peer))
+}
+
 /// Answers `peer`'s vote request. Without a running election (a witness, or a node in manual
 /// mode) the stored ballot answers, with nothing applied.
 pub fn answer(cluster: &Cluster, peer: &str, body: &[u8]) -> Result<Vec<u8>, String> {
@@ -100,15 +120,22 @@ fn answer_at(cluster: &Cluster, peer: &str, body: &[u8], now: u64) -> Result<Vec
     if ask.candidate != peer {
         return Err("a node can only ask for votes for itself".into());
     }
-    // REQ: CLU-005 (T10.7) — only a node the registry lists as eligible may stand: a resolver
+    // REQ: CLU-005 (T10.7, ADR-228) — only a node the registry lists as eligible may stand (or,
+    // for a node that votes and has applied no version, the node it joined through): a resolver
     // pod or a witness asking is refused before the ballot moves (a granted vote would bind
-    // this node to it for the epoch, and a high epoch would fence the primary).
-    if !cluster
-        .identity
-        .registry()
-        .iter()
-        .any(|n| n.node_id == peer && n.eligible && !n.witness)
-    {
+    // this node to it for the epoch, and a high epoch would fence the primary). The registry is
+    // read first and its file's presence after, so a version applied in between refuses.
+    let id = &cluster.identity;
+    let registry = id.registry();
+    let has_registry = id.has_registry();
+    let is_voter = id.meta.eligible || id.meta.witness;
+    if !may_ask_for_votes(
+        &registry,
+        has_registry,
+        is_voter,
+        id.meta.joined_via.as_deref(),
+        peer,
+    ) {
         return Err(NOT_ELIGIBLE.into());
     }
     let mut guard = cluster
