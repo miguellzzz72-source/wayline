@@ -213,7 +213,7 @@
     {#if c.leftovers.length}{tn('{n} pair is left over.', '{n} pairs are left over.', c.leftovers.length, { n: num(c.leftovers.length) })}{/if}
   </p>
   <!-- REQ: API-013 — the count is of the messages of the layer; the in-app help and the server's words are English on purpose. -->
-  <p class="muted small" data-testid="devpack-not-counted">{t('Not in this count: the in-app help, and what the server says. They stay in English.')}</p>
+  <p class="muted small" data-testid="devpack-not-counted">{t("Not in this count: the in-app help, and the server's own messages. They stay in English.")}</p>
 {/snippet}
 
 {#snippet entry(ctx: string, english: Pair[0], translation: string | undefined, lang: string, why: string)}
