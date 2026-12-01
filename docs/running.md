@@ -3812,6 +3812,19 @@ The icon at the bottom of the menu says how Wayline is doing, for every node of 
 
 Click it for every reason, its node, and a link to the page to look at. On a phone, where the menu is hidden, a dot on the menu button shows when the level isn't healthy. Device anomalies don't change the level; they have their own badge. A node in [maintenance](#taking-a-node-down-for-maintenance) is left out of the level (its conditions, and its being unreachable) and listed instead ("1 node in maintenance until 14:00 (SD card swap)"); a node in maintenance that still answers counts as serving. The same answer is at `GET /api/v1/system/health` and in the MCP tool `health`. Each condition is judged over a window it already has (the upstream's circuit breaker, the last 5 minutes, the cluster heartbeat), so one failed lookup doesn't change the icon.
 
+### Service health overview
+`GET /api/v1/health/overview` answers "is everything OK, and if not, what and since when" in one read, for the coming Service health page, scripts, wall displays, and agents (the MCP tool `health_overview` reads its summary). It adds no health model of its own:
+- **The verdict** is the [Health](#health) level and its reasons, put in one sentence (`status.headline`, a code with its parameters and the same in English), with up to two more, and `earlier`: the newest problem in the range that has cleared since (a stretch whose SERVFAIL share passed the health thresholds, or an upstream benched and answering again).
+- **Five signals.** Resolution over the last 5 minutes, judged with the health level's own SERVFAIL thresholds (degraded from 5 %, severe from 25 %, from 50 queries), with answers served stale counted against it, and at least degraded while the availability [objective](#service-level-objectives) burns its budget fast. Latency p50 and p95 over the same 5 minutes against `[slo] latency_ms`, degraded only while the latency objective burns. Nodes answering, upstreams serving, distinct clients (not recorded yet: it says so).
+- **The evidence over the range** (`range=1h` in minutes, `6h` and `24h` in 5 minutes, `7d` in hours): answers, SERVFAIL split into what an upstream answered and what the resolver gave itself, answers served stale, latency percentiles, answers per node, answers per upstream. Percentiles are estimates: the upper edge of the latency bucket they fall in (5000 means 5 s or more).
+- **Nodes** say what was measured. A node's DNS state comes from its own checks (ready, listener probes, answers in the last minute) as its heartbeats carry them, from every node that hears it: `answering`, `not_answering` (it says it can't), `no_contact` (this node doesn't hear it, another does: a link problem), `unreachable` (no node hears it: nothing says whether it answers), `maintenance`, or `reachable` (a witness). Its `history` is separate: `ok`, `missing` (its part didn't arrive), `older_version` (it runs a build without this read), or `unavailable` (its history store fails, the reason `history_unavailable`).
+- **Upstreams** by their configured name, never their address or URL: transport, groups, the worst circuit breaker and where it isn't closed, answers, share, success, and p95.
+- **What changed** is the [change markers](#change-markers) of every node, newest first (50; a summary has 10); **checks** (certificates, blocklists, storage, listeners, dropped analytics events, alerts, configuration, clocks) appear only where a source exists, each at the level of the health reasons it covers.
+
+Parameters: `range` (`1h`, `6h` by default, `24h`, `7d`), `detail` (`full` by default, or `summary`: the verdict, the signals, the nodes that didn't answer and the 10 newest changes, at most 4 KB), and `scope` as for the other reads. Viewers, agents with `analytics:read`, and wall displays may read it. In a cluster the node you ask sends one read to every other node, which answers with what it has already summed (a few KiB on a home network); a node that doesn't answer within 2 s is listed in `missingNodes` with why, and its row still shows what its heartbeats say. Each answer is worked out at most once every 10 s for a range, detail, and scope, however many pages or agents ask at the same time (`Cache-Control: private, max-age=10`), on a thread apart from DNS. Nothing on the query path changed for it.
+
+What it can't see: answers a client rejects while the server reports success; a standalone node's own absence (ask it from elsewhere, or watch `up` in Prometheus); whether your devices fall back to a second resolver (run a [failover drill](#failover-drills)).
+
 The UI is part of the binary (about 100 KiB compressed). The page is served with a strict Content Security Policy and can't be framed.
 
 ### Changing the configuration in the UI
@@ -3847,6 +3860,7 @@ listen = "0.0.0.0:8053"
 |---|---|
 | `GET /api/v1/system/info` | version, node, uptime, listeners, query log on/off, active filter snapshot |
 | `GET /api/v1/system/health` | `healthy`, `degraded`, or `severe`, with every reason, its node, and where to look ([Health](#health)) |
+| `GET /api/v1/health/overview?range=6h` | the level in one sentence, the signals, the series over the range, each node's DNS state and each upstream by name, what changed, and the checks; `detail=summary` for 4 KB of it ([Service health overview](#service-health-overview)) |
 | `GET /api/v1/analytics/anomalies?acknowledged=false` | device anomalies from every node, each with its `id` and who acknowledged it; `POST /api/v1/analytics/anomalies/acknowledge` (or `/unacknowledge`) with `{"ids": [...], "note": "..."}` marks them seen ([Acknowledging](#acknowledging-findings)); `muted=true` also lists findings an [anomaly mute](#muting-a-kind-of-finding-for-a-device) matched, each with `mutedBy` |
 | `PUT` / `DELETE /api/v1/anomaly-mutes/<name>` | mute kinds of finding for devices or groups, or remove the mute ([Muting](#muting-a-kind-of-finding-for-a-device)); listed by `GET /api/v1/config/entries?kind=anomaly_mute` |
 | `GET /api/v1/stats/summary?from=-24h` | queries, blocked %, cache hit %, NXDOMAIN/SERVFAIL, active clients, latency by path |
@@ -3944,6 +3958,7 @@ For agents that start their tools as a subprocess, use the stdio transport. It r
 | `get_client_profile` | a device: identity, groups, recent and slow queries |
 | `latency_breakdown` | percentiles by stage, upstream, client, or query type |
 | `health` | healthy, degraded, or severe, and why (start here when something seems wrong) |
+| `health_overview` | the [Service health overview](#service-health-overview) in brief (at most 4 KB): the level in one sentence, a problem that cleared earlier, the signals, the nodes that didn't answer and why, and the 10 newest changes |
 | `upstream_health` | upstream health (healthy, benched, probing), latency |
 | `list_effectiveness` | list sizes, updates, errors, hits, unique names, and overlap |
 | `find_anomalies` | device anomalies from every node with evidence (including NXDOMAIN storms and DGA-like names), optionally only the unacknowledged ones, or with `muted` also the ones a mute matched |

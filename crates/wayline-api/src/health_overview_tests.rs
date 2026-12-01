@@ -147,6 +147,47 @@ async fn obs_045_overview_access_viewer_agent_display() {
     );
 }
 
+// REQ: OBS-045, AGT-006, AGT-004 (ADR-225) — the MCP tool `health_overview` reads
+// the summary (at most 4 KB) for an agent with `analytics:read`, and not for one without; a range
+// that isn't one of the four is the caller's mistake.
+#[tokio::test]
+async fn obs_045_the_mcp_tool_reads_the_summary() {
+    let backend = Arc::new(Overviewing::default());
+    let app = app_over(Arc::clone(&backend) as Shared);
+    let reader = agent_token(&app, "health-reader", &["analytics:read"]).await;
+    let v = mcp_call(&app, &reader, "health_overview", serde_json::json!({})).await;
+    assert_eq!(v["result"]["isError"], false, "{v}");
+    let o = &v["result"]["structuredContent"]["overview"];
+    assert_eq!(
+        (o["detail"].as_str(), o["range"].as_str()),
+        (Some("summary"), Some("1h"))
+    );
+    assert!(serde_json::to_vec(o).unwrap().len() <= crate::health_overview::SUMMARY_BYTES);
+    let v = mcp_call(
+        &app,
+        &reader,
+        "health_overview",
+        serde_json::json!({"range": "7d"}),
+    )
+    .await;
+    assert_eq!(
+        v["result"]["structuredContent"]["overview"]["range"], "7d",
+        "{v}"
+    );
+    let v = mcp_call(
+        &app,
+        &reader,
+        "health_overview",
+        serde_json::json!({"range": "2h"}),
+    )
+    .await;
+    assert!(v.to_string().contains("`range`"), "{v}");
+    let other = agent_token(&app, "config-reader", &["config:read"]).await;
+    let v = mcp_call(&app, &other, "health_overview", serde_json::json!({})).await;
+    assert_eq!(v["result"]["isError"], true, "{v}");
+    assert!(v.to_string().contains("analytics:read"), "{v}");
+}
+
 /// The fake backend, holding each overview until the test lets it go, counting the calls.
 struct Held {
     inner: Fake,
