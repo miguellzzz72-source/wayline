@@ -10,7 +10,7 @@ use axum::http::StatusCode;
 use super::local_access_tests::Node;
 
 /// Two homes that reuse `192.168.1.0/24`; this node (`home1`) is one of them.
-const HOMES: &str = r#"
+pub(super) const HOMES: &str = r#"
 [cluster]
 site = "home1"
 
@@ -48,7 +48,7 @@ name = "printer"
 match = ["172.16.0.5"]
 "#;
 
-fn node(toml: &str) -> Node {
+pub(super) fn node(toml: &str) -> Node {
     let cfg: wayline_config::Config = wayline_config::Loader::new()
         .toml_str("t.toml", toml)
         .env(Vec::<(String, String)>::new())
@@ -175,6 +175,15 @@ async fn flt_013_explain_answers_for_a_site() {
     // A site no group names: the address is in no network there.
     let v = ask("&site=office").await;
     assert_eq!(v["client"]["groups"], serde_json::json!(["default"]), "{v}");
+    assert!(
+        v["notes"].to_string().contains(
+            "no group names this site (`office`): its devices get the groups without `nodes`"
+        ),
+        "{v}"
+    );
+    // A site some group names has no such note.
+    let v = ask("&site=home2").await;
+    assert!(!v["notes"].to_string().contains("no group names"), "{v}");
     // This node's own site, asked for: the same as none.
     let v = ask("&site=home1").await;
     assert_eq!(v["client"]["groups"], serde_json::json!(["pop1"]), "{v}");
@@ -218,4 +227,235 @@ async fn flt_005_a_top_list_row_lists_every_sites_group() {
     assert_eq!(groups, ["pop1", "pop2", "default"]);
     let (_, groups) = backend.client_labels(super::TopKind::Clients, "172.16.0.5");
     assert_eq!(groups, ["default"]);
+}
+
+/// `GET /api/v1/stats/top?kind=clients&{query}` as `creds`.
+async fn top_clients(
+    n: &Node,
+    creds: &super::local_access_tests::Creds,
+    query: &str,
+) -> serde_json::Value {
+    let (s, v) = n
+        .send(
+            "GET",
+            &format!("/api/v1/stats/top?kind=clients&limit=20&{query}"),
+            creds,
+            None,
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "{query}: {v}");
+    v
+}
+
+/// The rows of a top list, by device name (else by key).
+fn shown(v: &serde_json::Value) -> Vec<String> {
+    v["items"]
+        .as_array()
+        .unwrap_or(&Vec::new())
+        .iter()
+        .map(|i| {
+            i["name"]
+                .as_str()
+                .or_else(|| i["key"].as_str())
+                .unwrap_or_default()
+                .to_owned()
+        })
+        .collect()
+}
+
+// REQ: AGT-004, FLT-005 (ADR-220) — the last hour's top clients for a token restricted to a group follow
+// the rule of the Clients page: a device with no groups of its own, at an address whose group depends
+// on the site, is in no group's list (not in the first site's, whichever node answers); a device in
+// one group at every site is in that group's. The rows say nothing of the other sites' groups.
+#[tokio::test]
+async fn agt_004_rolling_top_restricted_token_site_dependent_client_hidden() {
+    use super::client_id_tests::{feed, v4};
+    let n = node(HOMES);
+    feed(
+        &n,
+        &[
+            // `tv`: pop1 at home1, pop2 at home2, `default` anywhere else.
+            (v4([192, 168, 1, 20]), 0, 5),
+            // `tablet`: `kids` of its own, at every site.
+            (v4([192, 168, 1, 21]), 0, 4),
+            // In no network: `default` at every site.
+            (v4([172, 16, 0, 5]), 0, 3),
+        ],
+    );
+    let cases: [(&str, Vec<&str>); 4] = [
+        ("pop1", vec![]),
+        ("pop2", vec![]),
+        ("kids", vec!["tablet"]),
+        ("default", vec!["printer"]),
+    ];
+    for (group, sees) in cases {
+        let agent = n.agent("analytics:read config:read", Some(group));
+        let v = top_clients(&n, &agent, "hour=rolling").await;
+        assert_eq!(shown(&v), sees, "a token for `{group}`: {v}");
+        // Nothing names a group the token isn't for, for the rows it is given.
+        for item in v["items"].as_array().unwrap() {
+            let groups = item["groups"].as_array().unwrap();
+            assert!(
+                groups.iter().all(|x| x == "kids" || x == "default"),
+                "`{group}`: {item}"
+            );
+        }
+    }
+    // Whoever may read every group reads the device with every site's group beside it.
+    let v = top_clients(&n, &n.admin, "hour=rolling").await;
+    assert_eq!(shown(&v), ["tv", "tablet", "printer"], "{v}");
+    assert_eq!(
+        v["items"][0]["groups"],
+        serde_json::json!(["pop1", "pop2", "default"]),
+        "{v}"
+    );
+    // The same for a group asked for by someone who isn't restricted: the group's list.
+    let v = top_clients(&n, &n.admin, "hour=rolling&group=pop1").await;
+    assert_eq!(shown(&v), Vec::<String>::new(), "{v}");
+    let v = top_clients(&n, &n.admin, "hour=rolling&group=kids").await;
+    assert_eq!(shown(&v), ["tablet"], "{v}");
+}
+
+// REQ: AGT-004, FLT-005, FLT-017 (ADR-220) — a Kubernetes workload with no group of its own is in the
+// default of the site that answers (as a device nothing places is), and so is a device named by client
+// ID with no groups: at a table where sites have defaults, such a row is in no group's list for a
+// restricted token. A workload with a group of its own is in that group's list, at every site.
+#[tokio::test]
+async fn agt_004_rolling_top_restricted_token_site_default_workload_and_client_id() {
+    use super::client_id_tests::{feed, v4};
+    use wayline_policy::{GroupOrigin, Pod, Workload, WorkloadTable};
+    let n = node(
+        r#"
+[cluster]
+site = "home1"
+
+[[group]]
+name = "default"
+lists = []
+
+[[group]]
+name = "home1-rest"
+nodes = ["site:home1"]
+lists = []
+
+[[group]]
+name = "home2-rest"
+nodes = ["site:home2"]
+lists = []
+
+[[group]]
+name = "apps"
+lists = []
+
+[[client]]
+name = "phone"
+match = ["id:fake-alpha-1"]
+"#,
+    );
+    let workload = |name: &str, group: Option<&str>, pod: std::net::IpAddr| {
+        let text = format!("ns/deploy/{name}");
+        Workload {
+            namespace: "ns".into(),
+            kind: "deploy".into(),
+            name: name.into(),
+            key: wayline_telemetry::workload::key(&text),
+            text: std::sync::Arc::from(text.as_str()),
+            group: group.map(Into::into),
+            origin: if group.is_some() {
+                GroupOrigin::PodLabel
+            } else {
+                GroupOrigin::None
+            },
+            pods: vec![Pod {
+                name: format!("{name}-1").into(),
+                ips: vec![pod],
+                deleted_s: None,
+            }],
+            labels: Vec::new(),
+        }
+    };
+    let table = WorkloadTable::new(vec![
+        workload("web", None, "10.42.0.7".parse().unwrap()),
+        workload("api", Some("apps"), "10.42.0.8".parse().unwrap()),
+    ]);
+    // The analytics count a pod's queries under its workload's key, as the node installs them.
+    let keys: wayline_telemetry::workload::Keys = table
+        .keys()
+        .into_iter()
+        .map(|(ip, k)| (super::mapped(ip), k))
+        .collect();
+    n.src.pipeline.telemetry.set_workload_keys(Some(keys));
+    n.src.pipeline.workloads.replace(table);
+    feed(
+        &n,
+        &[
+            (v4([10, 42, 0, 7]), 0, 3),
+            (v4([10, 42, 0, 8]), 0, 2),
+            // `phone`, the first device of the configuration, behind a proxy.
+            (v4([10, 0, 0, 1]), 1, 1),
+        ],
+    );
+    let cases: [(&str, Vec<&str>); 4] = [
+        ("home1-rest", vec![]),
+        ("home2-rest", vec![]),
+        ("default", vec![]),
+        ("apps", vec!["ns/deploy/api"]),
+    ];
+    for (group, sees) in cases {
+        let agent = n.agent("analytics:read config:read", Some(group));
+        let v = top_clients(&n, &agent, "hour=rolling").await;
+        assert_eq!(shown(&v), sees, "a token for `{group}`: {v}");
+    }
+    // Everyone else reads each row with the groups it gets at each site.
+    let v = top_clients(&n, &n.admin, "hour=rolling").await;
+    assert_eq!(
+        shown(&v),
+        ["ns/deploy/web", "ns/deploy/api", "phone"],
+        "{v}"
+    );
+    for i in [0_usize, 2] {
+        assert_eq!(
+            v["items"][i]["groups"],
+            serde_json::json!(["home1-rest", "home2-rest", "default"]),
+            "{v}"
+        );
+    }
+    assert_eq!(v["items"][1]["groups"], serde_json::json!(["apps"]), "{v}");
+}
+
+// REQ: AGT-004, FLT-005 (ADR-220) — a row of a group's top list (the current hour) names that group
+// for a device whose group depends on the site: a token for `pop1` is not told the same address is
+// `pop2` at another site.
+#[tokio::test]
+async fn agt_004_group_top_row_names_only_the_group_asked_for() {
+    use super::client_id_tests::{ev, v4};
+    let n = node(HOMES);
+    let hub = &n.src.pipeline.telemetry;
+    let pop1 = n
+        .src
+        .pipeline
+        .current()
+        .policy
+        .clients
+        .group_id("pop1")
+        .unwrap();
+    let mut drainer = hub.drainer();
+    let now = hub.ts_us(std::time::Instant::now());
+    for i in 0..3 {
+        let mut e = ev(v4([192, 168, 1, 20]), 0, now + i);
+        e.group = pop1;
+        hub.emit_query(&e, b"\x07example\x03com\x00");
+    }
+    hub.drain_once(&mut drainer);
+    let agent = n.agent("analytics:read config:read", Some("pop1"));
+    let v = top_clients(&n, &agent, "hour=current").await;
+    assert_eq!(shown(&v), ["tv"], "{v}");
+    assert_eq!(v["items"][0]["groups"], serde_json::json!(["pop1"]), "{v}");
+    // Not restricted: the same list, as it was: every site's group.
+    let v = top_clients(&n, &n.admin, "hour=current").await;
+    assert_eq!(
+        v["items"][0]["groups"],
+        serde_json::json!(["pop1", "pop2", "default"]),
+        "{v}"
+    );
 }

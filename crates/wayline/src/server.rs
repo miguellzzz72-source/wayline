@@ -1731,17 +1731,19 @@ pub(crate) async fn serve(files: Vec<PathBuf>, cfg: Config) -> io::Result<()> {
         shadow,
         traces,
     });
-    // REQ: FLT-005, CLU-002 (ADR-220) — the groups follow the site this node announces. A node that
-    // created or joined the cluster just now (the Helm chart's pods) built its policy before it had
-    // an identity: when the site it announces isn't the one the policy was built for, it is built
-    // again (the reload runs in the loop below).
+    // REQ: FLT-005, CLU-002 (ADR-220) — the groups follow the site this node announces, read from its
+    // identity file whenever a policy is built (at start and on every reload). A node that created or
+    // joined the cluster while it started (the Helm chart's pods) built its first policy before the
+    // identity existed; the identity it made carries its `[cluster] site`, so the two agree, and this
+    // guard builds the policy again only if they don't (the reload runs in the loop below). Nothing
+    // in a running node writes the identity.
     {
         let built_for = sources.pipeline.current().policy.clients.site().to_owned();
         if crate::site_scope::stale(&built_for, &cfg) {
             let (done, _) = tokio::sync::oneshot::channel();
             let _ = sources.reload.try_send(done);
         }
-        note_sites(&cfg, &sources);
+        note_sites(&cfg, &sources, true);
     }
     http::serve_peers(&sources);
     // REQ: OBS-025 — device identification, on a thread of its own.
@@ -2080,12 +2082,14 @@ fn save_cache(cfg: &Config, cache: &Cache) {
 }
 
 /// REQ: FLT-005, CLU-002 (ADR-220) — says in the log what is wrong with the sites the groups name
-/// and the node announces (each line once; see [`crate::site_scope::note`]).
-fn note_sites(cfg: &Config, sources: &http::Sources) {
+/// and the node announces (each line once; see [`crate::site_scope::note`]). At start-up (`start`)
+/// the primary doesn't say that a site has no member: the members that join later (a resolver pod
+/// takes a while to come up) aren't in its registry yet.
+fn note_sites(cfg: &Config, sources: &http::Sources, start: bool) {
     let clients = Arc::clone(&sources.pipeline.current().policy.clients);
     let (primary, members) = match &sources.cluster {
         Some(c) => (
-            c.is_primary(),
+            c.is_primary() && !start,
             c.identity
                 .registry()
                 .into_iter()
@@ -2163,7 +2167,7 @@ async fn reload(
         *health = spawn_health_checks(&router);
     }
     pipeline.reload(router, policy);
-    note_sites(&new, sources);
+    note_sites(&new, sources, false);
     // REQ: OBS-004 (ADR-218) — the device list in force from now on, in the client-ID history (a
     // span is added only when the list of devices with an ID changed).
     crate::client_ids::record_change(
