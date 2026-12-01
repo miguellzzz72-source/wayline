@@ -16,8 +16,10 @@ sections out of `running.md` unchanged (only the links that now cross files are 
 the page (title, one sentence, a link back) and writes the stubs. `--check` fails when a generated
 part is out of date, when `topics.toml` names a heading that doesn't exist or gives one heading to
 two pages, or when an anchor of `docs/running/legacy-anchors.txt` no longer resolves in `running.md`
-(as text or as a stub). That list is frozen: an anchor is never removed, and a renamed heading
-leaves a stub.
+(as text or as a stub), or when a stub region holds anything but stubs (text edited into a moved
+section's old place is reported, with the page it belongs on, and never overwritten). That list is
+frozen: an anchor is never removed, and a renamed heading leaves a stub (for a heading of a moved
+page, an `[[alias]]` in `topics.toml` names its old text and its new one, and this script writes the stub).
 
 Usage: python3 docs/index.py [--check | --freeze-anchors | --lossless <git revision>]
   (no option)       moves the topics marked `moved` and rewrites the generated parts
@@ -29,8 +31,20 @@ import os
 import re
 import subprocess
 import sys
-import tomllib
-from collections import Counter
+
+
+def python_problem(version=None):
+    """What to tell someone whose Python is older than 3.11, which added tomllib (topics.toml), or None."""
+    have = tuple((version or sys.version_info)[:2])
+    return None if have >= (3, 11) else "docs/index.py needs Python 3.11 or newer (this is Python {}.{}): try python3.11 docs/index.py".format(*have)
+
+
+if __name__ == "__main__" and python_problem():
+    print(python_problem(), file=sys.stderr)
+    sys.exit(2)
+
+import tomllib  # noqa: E402  (after the check above, so an older Python gets a line, not a traceback)
+from collections import Counter  # noqa: E402
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
@@ -43,6 +57,7 @@ TOPICS = PAGES + "/topics.toml"
 LEGACY = PAGES + "/legacy-anchors.txt"
 BACK = "Back to [running.md](../running.md)."
 MARK = re.compile(r"^<!-- (stubs|index):(begin|end)(?: (.+?))? -->$")
+MOVED_LINE = re.compile(r"^Moved to \[.+\]\(.+\)\.$")
 INDEX_INTRO = ("Some topics have a page of their own, listed here; the rest is on this page, below. "
                "The headings of a topic that moved stay on this page and point to its new place.")
 
@@ -51,17 +66,18 @@ INDEX_INTRO = ("Some topics have a page of their own, listed here; the rest is o
 
 
 def read(root, rel):
+    """The file's text with LF line ends (a Windows checkout may have CRLF), or None."""
     path = os.path.join(root, *rel.split("/"))
     if not os.path.isfile(path):
         return None
     with open(path, encoding="utf-8", newline="") as f:
-        return f.read()
+        return f.read().replace("\r\n", "\n")
 
 
 def write(root, rel, text):
     path = os.path.join(root, *rel.split("/"))
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path, "w", encoding="utf-8", newline="") as f:
+    with open(path, "w", encoding="utf-8", newline="\n") as f:
         f.write(text)
 
 
@@ -92,7 +108,14 @@ def load_topics(root, errors):
             p.setdefault("moved", False)
             pages.append(p)
     pages.sort(key=lambda p: (p["order"], p["file"]))
-    return {"index": data.get("index", {}), "trouble": data.get("trouble", []), "pages": pages}
+    aliases = []
+    for i, a in enumerate(data.get("alias", []), 1):
+        missing = [k for k in ("page", "old", "level", "new") if k not in a]
+        if missing:
+            errors.append("{}: alias {} lacks {}".format(TOPICS, i, ", ".join(missing)))
+        else:
+            aliases.append(a)
+    return {"index": data.get("index", {}), "trouble": data.get("trouble", []), "pages": pages, "aliases": aliases}
 
 
 # --- headings, sections and generated regions ---------------------------------------------------
@@ -148,6 +171,51 @@ def stubs(p, lines, first, end):
     for i, _, _, anchor in heads_between(lines, first, end):
         out += [lines[i], "Moved to [{}](running/{}.md#{}).".format(p["title"], p["file"], anchor), ""]
     return out[:-1]
+
+
+def region_of(topics, p, s, regions):
+    """The key of the stub region of the section `s` of page `p`: its own, or that of the heading it was renamed from."""
+    old = [a["old"] for a in topics["aliases"] if a["page"] == p["file"] and a["new"] == s and a["level"] == 2]
+    return next(("stubs:" + n for n in [s] + old if "stubs:" + n in regions), None)
+
+
+def alias_stubs(topics, pages, errors):
+    """{(page file, H2 section): [the stub lines of each alias that points into it]}. A heading of a moved page that was
+    renamed keeps a stub for its old text, so that its old anchor, which links outside the repository use, still resolves."""
+    out = {}
+    for a in topics["aliases"]:
+        who = "{}: the alias \"{}\"".format(TOPICS, a["old"])
+        page = next((p for p in topics["pages"] if p["file"] == a["page"]), None)
+        body = pages.get(a["page"]) if page and page["moved"] else None
+        if page is None or not page["moved"]:
+            errors.append("{} is for the page {}, which {}".format(who, a["page"], "is not in topics.toml" if page is None else "has not moved"))
+        elif a["level"] not in range(2, 7):
+            errors.append("{} has the level {} (a heading is level 2 to 6)".format(who, a["level"]))
+        elif body is not None:
+            psecs, heads = h2_sections(body), build.md_headings("\n".join(body))
+            found = [(s, anchor) for s in page["sections"] if s in psecs
+                     for _, _, text, anchor in heads_between(body, *psecs[s]) if text == a["new"]]
+            if not found:
+                errors.append("{} points to \"{}\", which is not a heading of {}".format(who, a["new"], page_path(page)))
+            elif any(text == a["old"] for _, _, text, _ in heads):
+                errors.append("{} is still a heading of {}".format(who, page_path(page)))
+            else:
+                s, anchor = found[0]
+                out.setdefault((a["page"], s), []).extend(
+                    ["", "#" * a["level"] + " " + a["old"], "Moved to [{}](running/{}.md#{}).".format(page["title"], page["file"], anchor)])
+    return out
+
+
+def text_in_stubs(p, lines, first, end):
+    """The problem, or None, when the stub region on lines first..end-1 of the start page holds more than
+    stubs (a heading, its "Moved to" line, blank lines): that text would be lost the next time the stubs are written."""
+    loose = [(i + 1, l) for i, l in enumerate(lines[first:end], first)
+             if l.strip() and not build.MD_HEADING.match(l) and not MOVED_LINE.match(l)]
+    if not loose:
+        return None
+    shown = ["  {}: {}".format(n, l[:100]) for n, l in loose[:8]] + (["  and {} more".format(len(loose) - 8)] if len(loose) > 8 else [])
+    return "\n".join(["{}:{}: this section moved to {}: make the change there; these lines are not part of a stub:".format(
+        START, loose[0][0], page_path(p))] + shown)
 
 
 # --- links that cross files ---------------------------------------------------------------------
@@ -212,6 +280,9 @@ def generate(root):
 
     lines = running.split("\n")
     regions = find_regions(lines, errors)
+    keys = [(p, region_of(topics, p, s, regions)) for p in moved for s in p["sections"]]
+    stray = [text_in_stubs(p, lines, regions[k][0] + 1, regions[k][1]) for p, k in keys if k]
+    errors += [e for e in stray if e]       # the line numbers are those of the file, so this comes before anything moves
     secs = h2_sections(lines, regions)
     heads = build.md_headings(running)
     where = {anchor: (None, anchor) for _, _, _, anchor in heads}       # old anchor -> where it lives now
@@ -253,19 +324,22 @@ def generate(root):
             first, end = h2_sections(body)[s]
             body[first:end] = map_links(body[first:end], rewrite_for(p["file"], where))
 
-    # 3. The stubs, then the contents list.
+    # 3. The stubs (the current headings, then those an alias keeps), then the contents list.
+    extra = alias_stubs(topics, pages, errors)
     for p in moved:
         body = pages.get(p["file"])
         psecs = h2_sections(body) if body is not None else {}
         for s in p["sections"]:
             region = find_regions(lines, [])
+            key = region_of(topics, p, s, region)
             if s not in psecs:
                 errors.append("{}: the section \"{}\" is not on {}".format(TOPICS, s, page_path(p)))
-            elif "stubs:" + s not in region:
-                errors.append("{}: no stubs for \"{}\" (the region is missing); restore the start page's text first".format(START, s))
+            elif key is None:
+                errors.append("{}: no stubs for \"{}\": a heading that was renamed needs an [[alias]] for its old text in {}".format(START, s, TOPICS))
             else:
-                b, e = region["stubs:" + s]
-                lines[b:e + 1] = ["<!-- stubs:begin {} -->".format(s)] + stubs(p, body, *psecs[s]) + ["<!-- stubs:end {} -->".format(s)]
+                b, e = region[key]
+                lines[b:e + 1] = (["<!-- stubs:begin {} -->".format(s)] + stubs(p, body, *psecs[s]) + extra.get((p["file"], s), [])
+                                  + ["<!-- stubs:end {} -->".format(s)])
     for p in topics["pages"]:
         if not p["moved"]:
             errors += ["{}: the section \"{}\" is not a heading of {}".format(TOPICS, s, START) for s in p["sections"] if s not in secs]
@@ -287,7 +361,7 @@ def generate(root):
                 lines[sections[after][1]:sections[after][1]] = block + [""]
             else:
                 errors.append("{}: [index] after = \"{}\" is not a section of {}".format(TOPICS, after, START))
-    files = {START: "\n".join(lines)}
+    files = {} if any(stray) else {START: "\n".join(lines)}     # not "out of date": regenerating it would lose that text
     for p in moved:
         if p["file"] in taken:
             files[page_path(p)] = "\n".join(pages[p["file"]]).rstrip("\n") + "\n"
@@ -326,8 +400,8 @@ def check(root):
         errors.append("{} is missing: run python3 docs/index.py --freeze-anchors".format(LEGACY))
     else:
         have = build.md_anchors(read(root, START) or "")
-        errors += ["{}: the anchor #{} no longer resolves in {} (keep the heading, or leave a stub)".format(LEGACY, a, START)
-                   for a in frozen if a not in have]
+        errors += ["{}: the anchor #{} no longer resolves in {} (keep the heading, leave a stub, or for a heading of a topic page "
+                   "add an [[alias]] for its old text to {})".format(LEGACY, a, START, TOPICS) for a in frozen if a not in have]
     for p in (load_topics(root, []) or {"pages": []})["pages"]:
         body = files.get(page_path(p)) or read(root, page_path(p))
         if p["moved"] and body is not None:
@@ -360,8 +434,19 @@ def freeze(root):
     return new
 
 
+# Words changed on purpose after a move, as (the old text, the new text): the proof applies them to the old
+# page first, so that it still says "nothing was lost" and every other difference is still found.
+EDITED = [
+    # A shell comment that said "below" for a section that is now on another page.
+    ('TOKEN=tt_...   # create one under "API tokens" below', 'TOKEN=tt_...   # create one under "API tokens" in users-and-sign-in.md'),
+]
+
+
 def lossless(root, base):
     """Problems with the claim that the split lost nothing, compared with `base`, the text of the start page before it."""
+    base = base.replace("\r\n", "\n")
+    for was, now in EDITED:
+        base = base.replace(was, now)
     errors, old = [], base.split("\n")
     pages = [(p, (read(root, page_path(p)) or "").split("\n")) for p in (load_topics(root, errors) or {"pages": []})["pages"] if p["moved"]]
     lines = (read(root, START) or "").split("\n")
@@ -401,7 +486,9 @@ def main(argv, root=ROOT):
         rev = argv[argv.index("--lossless") + 1]
         got = subprocess.run(["git", "show", "{}:{}".format(rev, START)], cwd=root, capture_output=True, text=True, encoding="utf-8")
         errors = [got.stderr.strip()] if got.returncode else lossless(root, got.stdout)
-        print("\n".join("error: " + e for e in errors) if errors else "lossless OK: nothing of {} at {} was lost".format(START, rev))
+        edited = sum(was in got.stdout.replace("\r\n", "\n") for was, _ in EDITED)
+        print("\n".join("error: " + e for e in errors) if errors else "lossless OK: nothing of {} at {} was lost{}".format(
+            START, rev, " (apart from {} line(s) changed on purpose: EDITED in docs/index.py)".format(edited) if edited else ""))
         return 1 if errors else 0
     errors = check(root) if "--check" in argv else update(root, print)
     for e in errors:

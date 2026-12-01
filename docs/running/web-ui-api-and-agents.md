@@ -144,7 +144,7 @@ The `upstream` filter (on `/queries`, the live tail, and in vqlog) takes an upst
 
 ```sh
 curl -sN -H "Authorization: Bearer $TOKEN" 'http://dns.lan:8053/api/v1/queries/stream?status=blocked'   # watch blocks live
-TOKEN=tt_...   # create one under "API tokens" below
+TOKEN=tt_...   # create one under "API tokens" in users-and-sign-in.md
 curl -s -H "Authorization: Bearer $TOKEN" 'http://dns.lan:8053/api/v1/stats/top?kind=blocked&limit=5'
 curl -s -H "Authorization: Bearer $TOKEN" 'http://dns.lan:8053/api/v1/queries?client=192.168.1.20&limit=20'
 ```
