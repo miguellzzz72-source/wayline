@@ -819,13 +819,14 @@ test('api_012 formats moved into format.ts keep their english', () => {
 // any other objective, and a latency one that has no threshold, shows the server's words as they came.
 test("api_012 the objective sentence is the ui's own for the two known objectives and the server's for any other", () => {
   const server = 'what the server says';
-  const sentence = (name: string, latencyMs?: number | null) => objectives.objectiveMeans({ name, goodMeans: server, latencyMs });
+  const sentence = (name: string, latencyMs?: unknown) => objectives.objectiveMeans({ name, goodMeans: server, latencyMs: latencyMs as number | null | undefined });
   // English: the words the server writes today, byte for byte (the number is plain: no thousands separator).
   expect(sentence('availability')).toBe("answers that aren't SERVFAIL");
   expect(sentence('availability', 250)).toBe("answers that aren't SERVFAIL");
   for (const ms of [1, 50, 250, 1000, 5000]) expect(sentence('latency', ms), `${ms} ms`).toBe(`answers sent within ${ms} ms`);
-  // Anything else is the server's: an unknown name, a latency objective without a usable threshold, a name that is a member of every object.
-  const others: [string, number | null | undefined][] = [['custom-slo', 250], ['latency', null], ['latency', undefined], ['latency', 250.5], ['latency', Number.NaN], ['Latency', 250], ['constructor', 1], ['__proto__', 1], ['toString', 1], ['', 1]];
+  // Anything else is the server's: an unknown name, a latency objective without a usable threshold (a number as text is none: nothing is
+  // converted), a name that is a member of every object.
+  const others: [string, unknown][] = [['custom-slo', 250], ['latency', null], ['latency', undefined], ['latency', 250.5], ['latency', Number.NaN], ['latency', '250'], ['Latency', 250], ['constructor', 1], ['__proto__', 1], ['toString', 1], ['', 1]];
   for (const [name, ms] of others) expect(sentence(name, ms), `${name} ${ms}`).toBe(server);
   // The title beside it is unchanged by the sentence.
   expect(objectives.objectiveTitle('availability')).toBe('Answers that work');
@@ -844,6 +845,16 @@ test("api_012 the objective sentence is the ui's own for the two known objective
   under({ tag: 'qaa', table: table({ [hash('objectives', 'Answers that work')]: 'Qa-works' }) }, () => {
     expect(sentence('availability', null)).toBe("answers that aren't SERVFAIL");
     expect(sentence('latency', 250)).toBe('answers sent within 250 ms');
+  });
+  // A language that has only one of the two pairs: each sentence stands on its own, the one with a pair in the language and the other in English.
+  const pair = (english: string, text: string) => table({ [hash('objectives', english)]: text });
+  under({ tag: 'qaa', table: pair("answers that aren't SERVFAIL", "Qa-answers that aren't SERVFAIL") }, () => {
+    expect(sentence('availability')).toBe("Qa-answers that aren't SERVFAIL");
+    expect(sentence('latency', 250)).toBe('answers sent within 250 ms');
+  });
+  under({ tag: 'qaa', table: pair('answers sent within {ms} ms', 'Qa-within {ms} ms') }, () => {
+    expect(sentence('availability')).toBe("answers that aren't SERVFAIL");
+    expect(sentence('latency', 250)).toBe('Qa-within 250 ms');
   });
   // The pseudo-locale: the sentence goes through the layer.
   under({ tag: 'en-XA' }, () => {
