@@ -950,8 +950,9 @@ pub enum ManagedKind {
     /// `*` for any): the group of the workloads it matches. API rules come before the files'.
     KubernetesMap,
     /// REQ: T8.2, API-002 — a router integration (`/routers/{name}`): a UniFi console, an
-    /// OPNsense box, or a FRITZ!Box that signs in (ADR-208), whose clients name devices. Its key, secret, or password may come in the
-    /// body; they're written to files in the data directory, never stored or returned (ADR-181).
+    /// OPNsense box, a MikroTik router, or a FRITZ!Box that signs in (ADR-208), whose clients name
+    /// devices. Its key, secret, or password may come in the body; they're written to files in the
+    /// data directory, never stored or returned (ADR-181).
     Router,
 }
 
@@ -2238,10 +2239,10 @@ async fn anomalies(
 
 /// Devices found on the network (API-010; T8.2, T8.3).
 ///
-/// The DHCP clients of the routers Wayline reads (`[[router]]`: UniFi, OPNsense, FRITZ!Box), then the
-/// names devices announce over mDNS (`[clients] mdns`), each with the name the device has in
-/// Wayline. Wayline doesn't run a DHCP server itself (ADR-091); the path keeps its name
-/// because these are the router's DHCP leases.
+/// The DHCP clients of the routers Wayline reads (`[[router]]`: UniFi, OPNsense, MikroTik,
+/// FRITZ!Box), then the names devices announce over mDNS (`[clients] mdns`), each with the name
+/// the device has in Wayline. Wayline doesn't run a DHCP server itself (ADR-091); the
+/// path keeps its name because these are the router's DHCP leases.
 #[utoipa::path(get, path = "/api/v1/dhcp/leases", tag = "config",
     responses((status = 200, body = Items<DhcpLease>, description = "The result.")))]
 async fn dhcp_leases(State(b): State<Shared>) -> Json<Items<DhcpLease>> {
