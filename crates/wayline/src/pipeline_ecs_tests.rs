@@ -324,19 +324,34 @@ fn flt_006_a_drill_of_the_client_leaves_a_refused_forwarder_alone() {
 }
 
 #[test]
-fn flt_006_rate_limit_goes_by_the_sender_not_the_ecs() {
+fn flt_006_rate_limit_goes_by_the_named_client() {
     let mut n = node(&format!(
-        "[ratelimit]\nqueries = 2\nwindow_secs = 60\nexempt = []\n{GROUPS}"
+        "[ratelimit]\nqueries = 2\nwindow_secs = 3600\nexempt = []\n{GROUPS}"
     ));
-    let mut status = |last: u8| {
-        let client = format!("192.168.5.{last}");
-        ask(&mut n, FORWARDER, "argo.example.test", &ecs(&client)).status
+    let mut ask_for = |sender: &str, client: &str| {
+        let e = ask(&mut n, sender, "argo.example.test", &ecs(client));
+        (e.status, logged(&e))
     };
-    assert_eq!(
-        [status(2), status(3), status(4)],
-        [Status::Local, Status::Local, Status::RateLimited],
-        "three clients, one forwarder"
-    );
+    let busy = ip("192.168.5.2");
+    assert_eq!(ask_for(FORWARDER, "192.168.5.2"), (Status::Local, busy));
+    assert_eq!(ask_for(FORWARDER, "192.168.5.2"), (Status::Local, busy));
+    for _ in 0..30 {
+        let limited = ask_for(FORWARDER, "192.168.5.2");
+        assert_eq!(limited, (Status::RateLimited, busy));
+    }
+    // Its own limit also when it asks directly.
+    let direct = ask_for("192.168.5.2", "192.168.5.2");
+    assert_eq!(direct, (Status::RateLimited, busy));
+    // The others have theirs, until the forwarder's share (10 clients' limits) is used up.
+    for last in 3..21 {
+        let (status, _) = ask_for(FORWARDER, &format!("192.168.5.{last}"));
+        assert_eq!(status, Status::Local, "{last}");
+    }
+    assert_eq!(ask_for(FORWARDER, "192.168.5.21").0, Status::RateLimited);
+    // A name from a sender that isn't listed counts for nothing.
+    assert_eq!(ask_for(STRANGER, "192.168.5.2").0, Status::Local);
+    assert_eq!(ask_for(STRANGER, "192.168.5.3").0, Status::Local);
+    assert_eq!(ask_for(STRANGER, "192.168.5.4").0, Status::RateLimited);
 }
 
 #[test]
@@ -437,10 +452,11 @@ fn has_address(answer: &[u8], ip: Ipv4Addr) -> bool {
     answer.windows(4).any(|w| w == ip.octets())
 }
 
-/// The upstream hears the sender's own subnet, never the ECS it was sent; the answer carries no
-/// ECS; and its CNAME targets are inspected for the client, on the miss and from the cache.
+/// With `ecs = "client"` the upstream hears the named client's subnet (a private one, nothing);
+/// the option itself goes neither up nor back; answers are cached per subnet, and their CNAME
+/// targets are inspected for the client, on the miss and from the cache.
 #[tokio::test]
-async fn flt_006_trusted_ecs_stays_out_of_the_upstream_query() {
+async fn flt_006_the_upstream_hears_the_named_clients_subnet() {
     const CDN: Ipv4Addr = Ipv4Addr::new(198, 51, 100, 7);
     let (port, mut asked) = upstream().await;
     let p = trusting(
@@ -469,7 +485,11 @@ members = ["u"]
     assert!(has_address(&free, CDN));
     let sent = asked.recv().await.unwrap().expect("ecs = client");
     assert_eq!(sent[..4], [0, 1, 24, 0], "a /24");
-    assert_eq!(sent[4..], [8, 8, 4], "the sender's subnet");
+    assert_eq!(
+        sent[4..],
+        [9, 9, 9],
+        "the client's subnet, not the forwarder's"
+    );
     let echo = ecs("9.9.9.8");
     assert!(!free.windows(echo.len()).any(|w| w == echo), "not echoed");
     // The client with the list: blocked by the CNAME's target, from the cache and on a miss.
@@ -480,8 +500,19 @@ members = ["u"]
     let sent = asked.recv().await.unwrap().expect("ecs = client");
     assert_eq!(
         sent[4..],
-        [8, 8, 4],
+        [9, 9, 9],
         "one upstream query more, the same subnet"
     );
     assert!(asked.try_recv().is_err(), "the second client's was a hit");
+    // Another subnet isn't answered from that cache entry; a private one isn't sent, nor is the
+    // forwarder's in its place; an option that names no one leaves the forwarder's.
+    for (options, sent) in [
+        (ecs("9.9.8.1"), Some([0, 1, 24, 0, 9, 9, 8])),
+        (ecs("192.168.7.1"), None),
+        (Vec::new(), Some([0, 1, 24, 0, 8, 8, 4])),
+    ] {
+        answer(&p, "8.8.4.4", &query("www.example.com", &options)).await;
+        let got = asked.recv().await.unwrap();
+        assert_eq!(got.as_deref(), sent.as_ref().map(<[u8; 7]>::as_slice));
+    }
 }

@@ -3018,7 +3018,7 @@
           "minimum": 0
         },
         "queries": {
-          "description": "Queries allowed per `window_secs` per client (token bucket; bursts up to this).",
+          "description": "Queries allowed per `window_secs` per client (token bucket; bursts up to this). A forwarder\nin `[clients] trust_edns_ecs_from` has ten times this for all the clients it names.",
           "type": "integer",
           "format": "uint32",
           "default": 1000,
@@ -4024,7 +4024,7 @@
           "$ref": "#/$defs/DohMethod"
         },
         "ecs": {
-          "description": "REQ: DNS-015 (T7.23) — EDNS Client Subnet: `strip` (default: clients' subnets are\nnever sent), a subnet to send instead (`203.0.113.0/24`), so CDNs answer for that\narea without learning client addresses, or (T9.9) `client`: each client's own /24\n(IPv4) or /56 (IPv6), for public clients only, with answers cached per subnet.",
+          "description": "REQ: DNS-015 (T7.23) — EDNS Client Subnet: `strip` (default: clients' subnets are\nnever sent), a subnet to send instead (`203.0.113.0/24`), so CDNs answer for that\narea without learning client addresses, or (T9.9) `client`: each client's own /24\n(IPv4) or /56 (IPv6), for public clients only, with answers cached per subnet (that of\nthe client a forwarder in `[clients] trust_edns_ecs_from` names, not the forwarder's).",
           "type": [
             "string",
             "null"

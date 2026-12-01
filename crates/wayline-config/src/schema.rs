@@ -569,7 +569,8 @@ pub struct Upstream {
     /// REQ: DNS-015 (T7.23) — EDNS Client Subnet: `strip` (default: clients' subnets are
     /// never sent), a subnet to send instead (`203.0.113.0/24`), so CDNs answer for that
     /// area without learning client addresses, or (T9.9) `client`: each client's own /24
-    /// (IPv4) or /56 (IPv6), for public clients only, with answers cached per subnet.
+    /// (IPv4) or /56 (IPv6), for public clients only, with answers cached per subnet (that of
+    /// the client a forwarder in `[clients] trust_edns_ecs_from` names, not the forwarder's).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ecs: Option<SafeString>,
     /// REQ: UPS-009 (ADR-192) — send the loop-detection EDNS option (code 65429, with this node's
@@ -1928,7 +1929,8 @@ pub enum RateLimitAction {
 #[serde(deny_unknown_fields, default)]
 pub struct RateLimitConfig {
     pub enabled: bool,
-    /// Queries allowed per `window_secs` per client (token bucket; bursts up to this).
+    /// Queries allowed per `window_secs` per client (token bucket; bursts up to this). A forwarder
+    /// in `[clients] trust_edns_ecs_from` has ten times this for all the clients it names.
     pub queries: u32,
     pub window_secs: u32,
     pub action: RateLimitAction,
