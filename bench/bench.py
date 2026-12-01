@@ -5,6 +5,7 @@
   bench.py run full             every available corpus, 3 runs each, medians reported
   bench.py run smoke --target 192.0.2.53:53     bench any external DNS server instead
   bench.py compare base.json new.json           regression gate (default ±5%)
+  bench.py sources              the multi-source sender (multisource.py) against the stack, checked by the query log
 
 By default the harness starts the stub upstream (stub_upstream.py) and a wayline server
 on loopback, drives it with dnsperf, and writes results JSON to bench/results/.
@@ -680,6 +681,55 @@ def cmd_sustain(args):
     return 0 if ok else 1
 
 
+def cmd_sources(args):
+    """REQ: OBS-041 (T33.2) — a functional check of the multi-source sender (multisource.py): the
+    stack the other modes start, queries from many source addresses at a fixed rate, then proof from
+    the server's own query log that the sources reached it (distinct client addresses in the log),
+    and the server's query counter. Meant for a LOW rate; it is not a measurement."""
+    import multisource
+    path = pathlib.Path(args.queries) if args.queries else None
+    queries = multisource.load_queries(args.corpus, path)
+    tmp = tempfile.TemporaryDirectory(prefix="wayline-sources-")
+    cfg = pathlib.Path(tmp.name) / "wayline.toml"
+    cfg.write_text(server_config(args.workers, tmp.name, f"udp://127.0.0.1:{STUB_PORT}"))
+    url = f"http://127.0.0.1:{METRICS_PORT}/metrics"
+    target = ("127.0.0.1", DNS_PORT)
+    stub = server = None
+    try:
+        stub = subprocess.Popen([sys.executable, str(HERE / "stub_upstream.py"), "--port", str(STUB_PORT)],
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        wait_port(STUB_PORT)
+        log = open(pathlib.Path(tmp.name) / "server.log", "w")
+        server = subprocess.Popen([str(args.bin), "run", "-c", str(cfg)], stdout=log, stderr=subprocess.STDOUT,
+                                  env=dict(os.environ, RUST_LOG="warn"))
+        wait_ready(f"http://127.0.0.1:{METRICS_PORT}/readyz", server)
+        before = metric_sum(url, "wayline_queries_total") or 0
+        sent = multisource.run(target, queries, args.sources, args.rate, args.duration, args.senders)
+        time.sleep(1.0)  # the aggregator's next drains
+        answered = (metric_sum(url, "wayline_queries_total") or 0) - before
+        if server.poll() is not None:
+            raise RuntimeError(f"server exited with {server.returncode}")
+    finally:
+        stop(server, "wayline")  # a clean stop writes the query log's last block
+        stop(stub, "stub upstream")
+    found = subprocess.run([str(args.bin), "qlog", "search", "--json", "--limit", str(max(args.sources * 100, 1000)),
+                            "-c", str(cfg)], capture_output=True, text=True)
+    clients = set()
+    for line in found.stdout.splitlines():
+        if line.startswith("{"):
+            clients.add(json.loads(line)["client"])
+    tmp.cleanup()
+    summary = {"sources": args.sources, "sender": sent, "server_queries": answered,
+               "distinct_clients_in_the_query_log": len(clients)}
+    print(json.dumps(summary))
+    ok = (len(clients) == args.sources and sent["sources_answered"] == args.sources
+          and sent["sources_sent"] == args.sources and sent["errors"] == 0)
+    print(f"{sent['sent']} queries from {sent['sources_sent']} sources at {sent['sent_qps']:.0f} qps: the server "
+          f"counted {answered:.0f} queries, {sent['sources_answered']} sources got a reply, its query log holds "
+          f"{len(clients)} distinct clients -> {'PASS' if ok else 'FAIL'}", file=sys.stderr)
+    return 0 if ok else 1
+
+
 def cmd_swap(args):
     """REQ: T2.7 AC — recompile and swap the filter during a realistic-home run: p99 must not
     regress by more than 10% and no query may fail. Each round runs the same fixed-rate load
@@ -859,6 +909,17 @@ def main():
     s.add_argument("--clients", type=int, default=16)
     s.add_argument("--outstanding", type=int, default=500)
     s.set_defaults(func=cmd_sustain)
+
+    m = sub.add_parser("sources", help="OBS-041: the multi-source sender against the stack, checked by the query log")
+    m.add_argument("--bin", default=str(ROOT / "target/bench-fast/wayline"))
+    m.add_argument("--sources", type=int, default=8, help="distinct source addresses (127.x.y.z)")
+    m.add_argument("--rate", type=float, default=1000.0, help="total qps over all sources")
+    m.add_argument("--duration", type=float, default=5.0, help="seconds of sending")
+    m.add_argument("--senders", type=int, default=2, help="sender processes")
+    m.add_argument("--corpus", choices=sorted(corpus.CORPORA), default="cache-hot")
+    m.add_argument("--queries", help="a file of `name TYPE` lines instead of --corpus")
+    m.add_argument("--workers", type=int, default=2, help="server workers")
+    m.set_defaults(func=cmd_sources)
 
     c = sub.add_parser("compare", help="compare two results files")
     c.add_argument("base")
