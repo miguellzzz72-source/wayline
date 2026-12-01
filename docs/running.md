@@ -356,11 +356,13 @@ Common causes and fixes:
 ## Upstream presets
 Instead of looking up addresses, start from a preset:
 ```sh
-wayline presets list                                   # Cloudflare, Google, Quad9, AdGuard, Mullvad, Control D, NextDNS, ...
+wayline presets list                                   # Cloudflare, Google, Quad9, AdGuard, Mullvad, Control D, NextDNS, AliDNS, DNSPod, ...
 wayline presets show quad9 --proto tls,https --group default >> wayline.toml
 wayline presets show nextdns --param profile=abc123    # templated presets need your account ID
 ```
 `show` prints explicit `[[upstream]]` entries plus a `fastest` group. Your config always lists exactly what's used and never depends on the catalog, which only helps you write it. The catalog covers every Pi-hole preset plus the common encrypted resolvers; a nightly job checks that every entry still answers. That includes the DoQ (`quic://`) endpoints.
+
+`alidns` (AliDNS, Alibaba Cloud) and `dnspod` (DNSPod Public DNS, Tencent) are public recursive services operated in mainland China, and neither filters anything. `alidns` lists the plain DNS addresses its provider documents for the free service, IPv4 and IPv6; `dnspod` adds DNS over TLS (`dot.pub`) and DNS over HTTPS (`doh.pub`). Both are free services with limits and no availability commitment: AliDNS limits concurrent requests per source address and per resolver node, and DNSPod limits a single domain to 20 queries per second. A busy network can meet those limits, so give the group a second provider (`strategy = "fastest"` or `"failover"`). The `DNSSEC` and `ECS` columns of `presets list` follow what each provider documents: AliDNS states neither, DNSPod states ECS only.
 
 A group's `strategy` decides which members a query goes to:
 - `failover`: the first healthy member, in the order of `members`.
