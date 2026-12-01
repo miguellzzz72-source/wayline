@@ -2198,8 +2198,10 @@ impl Default for CacheConfig {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum DnssecMode {
-    /// Answers pass through as the upstream sent them (its AD bit is kept for clients that
-    /// ask).
+    /// Answers pass through as the upstream sent them (every query asks the upstream for the
+    /// AD bit, which is kept for clients that set DO or AD). That AD bit is the upstream's own
+    /// claim, not checked here; an upstream or a device on the path that copies a query's header
+    /// bits into its answers makes every answer carry it. Use `validate` where this matters.
     #[default]
     Off,
     /// Validate every forwarded answer against the root trust anchor: bogus answers become

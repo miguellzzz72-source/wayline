@@ -55,6 +55,7 @@ Each shard follows a 1-in-16 sample of keys (fingerprint bits 32–35 clear) aft
 - Modes: `off`, `validate` (default once stable), `validate_permissive` (log bogus, don't fail).
 - Set DO=1 upstream when validating. Validate the chain of trust from the configured trust anchor (root KSK; RFC 5011 auto-update P1). Cache DNSKEY/DS through the same cache.
 - Client CD=1 → return unvalidated data. Set AD=1 only when validated and the client set DO or AD.
+- Every forwarded query sets AD=1 (RFC 6840 §5.7), whatever the mode. With `off`, the upstream's AD is kept and reaches only clients that set DO or AD (§5.8); with validation on, a secure answer is cached with AD whichever client missed first, and each client's copy keeps it only if that client set DO or AD (ADR-222).
 - Bogus → SERVFAIL + EDE (6 DNSSEC Bogus, 7 Signature Expired, 9 DNSKEY Missing, …). Negative trust anchors per domain (e.g., for local AD domains forwarded conditionally).
 - Implementation: use `hickory-proto` DNSSEC verification primitives. Wrap them behind a `Validator` trait so they can be replaced.
 

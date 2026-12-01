@@ -742,6 +742,277 @@ fn dns_011_clearing_ad_changes_only_that_bit() {
     );
 }
 
+/// What a client's query sets: (AD, an OPT record, DO in it, CD). `dig +adflag +nodnssec` sends
+/// AD with an OPT record and no DO.
+type Shape = (bool, bool, bool, bool);
+const AD_ONLY: Shape = (true, true, false, false);
+const AD_ONLY_NO_OPT: Shape = (true, false, false, false);
+const DO_ONLY: Shape = (false, true, true, false);
+const DO_AND_AD: Shape = (true, true, true, false);
+const NEITHER: Shape = (false, true, false, false);
+const CD_AND_DO: Shape = (false, true, true, true);
+const AD_AND_CD: Shape = (true, true, false, true);
+const CD_ONLY: Shape = (false, true, false, true);
+
+/// A query for `name` `qtype` of `shape`.
+fn shaped_query(name: &str, qtype: u16, id: u16, shape: Shape) -> Vec<u8> {
+    let (ad, opt, dnssec_ok, cd) = shape;
+    let mut buf = [0u8; 512];
+    let n = NameBuf::from_presentation(name).unwrap();
+    let edns = opt.then(|| EdnsOut {
+        dnssec_ok,
+        ..EdnsOut::new(1232)
+    });
+    let len = build_query(&mut buf, id, &n, qtype, 1, true, edns).unwrap();
+    // AD and CD: header byte 3, 0x20 and 0x10.
+    if ad {
+        buf[3] |= 0x20;
+    }
+    if cd {
+        buf[3] |= 0x10;
+    }
+    buf[..len].to_vec()
+}
+
+/// The questions a [`rfc6840_upstream`] got: each name's wire form, its type, and the (AD, DO, CD)
+/// bits it came with.
+type Asked = Arc<std::sync::Mutex<Vec<(Vec<u8>, u16, (bool, bool, bool))>>>;
+
+/// An upstream on 127.0.0.1 that sets AD as a validating resolver following RFC 6840 §5.8 does:
+/// only when the query set DO or AD. An address for an A question, a NODATA with an SOA for anything
+/// else; and it records every question it gets.
+async fn rfc6840_upstream() -> (SocketAddr, Asked) {
+    let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let addr = sock.local_addr().unwrap();
+    let asked: Asked = Arc::default();
+    let record = Arc::clone(&asked);
+    tokio::spawn(async move {
+        let mut buf = [0u8; 512];
+        while let Ok((len, from)) = sock.recv_from(&mut buf).await {
+            let Ok(question) = parse_query(&buf[..len]) else {
+                continue;
+            };
+            let ad = question.header.flags.ad();
+            let dnssec_ok = question.edns.is_some_and(|e| e.dnssec_ok);
+            record.lock().unwrap().push((
+                question.qname.as_wire().to_vec(),
+                question.qtype,
+                (ad, dnssec_ok, question.header.flags.cd()),
+            ));
+            let mut out = [0u8; 512];
+            let mut reply = ResponseBuilder::new(&question, &mut out, rcode::NOERROR).unwrap();
+            if question.qtype == rtype::A {
+                reply.answer_a(60, Ipv4Addr::new(192, 0, 2, 8)).unwrap();
+            } else {
+                reply.authority_soa(60).unwrap();
+            }
+            let size = reply.finish(None).unwrap();
+            if ad || dnssec_ok {
+                // The AD bit: header byte 3, 0x20.
+                out[3] |= 0x20;
+            }
+            let _ = sock.send_to(&out[..size], from).await;
+        }
+    });
+    (addr, asked)
+}
+
+/// The (AD, DO, CD) bits of the questions for `name` `qtype` that `asked` holds, in order.
+fn asked_bits(asked: &Asked, name: &str, qtype: u16) -> Vec<(bool, bool, bool)> {
+    let wire = NameBuf::from_presentation(name).unwrap();
+    asked
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(n, t, _)| *n == wire.as_wire() && *t == qtype)
+        .map(|(_, _, bits)| *bits)
+        .collect()
+}
+
+/// REQ: DNS-011 (ADR-222) — with validation off, every query forwarded asks the upstream for the AD
+/// bit (RFC 6840 §5.7), and the upstream's AD bit reaches each client that set DO or AD (§5.8),
+/// with or without an OPT record, and with CD too, in front of an upstream that sets AD only when
+/// the query has DO or AD. A client that set neither (with or without CD) gets no AD. Only that bit
+/// of the client's header depends on it; CD and DO are passed on as before.
+#[tokio::test]
+async fn dns_011_dnssec_off_asks_the_upstream_for_ad() {
+    let shapes = [
+        ("AD only", AD_ONLY),
+        ("AD only, no OPT", AD_ONLY_NO_OPT),
+        ("DO only", DO_ONLY),
+        ("DO and AD", DO_AND_AD),
+        ("neither", NEITHER),
+        ("CD and DO", CD_AND_DO),
+        ("AD and CD", AD_AND_CD),
+        ("CD only", CD_ONLY),
+    ];
+    let mut got = Vec::new();
+    for (id, (what, shape)) in (1u16..).zip(shapes) {
+        let (up, asked) = rfc6840_upstream().await;
+        let p = pipeline_in_mode(up, Duration::from_secs(2), None, "");
+        let (resp, at_once) = answer(&p, &shaped_query("shape.example", rtype::A, id, shape)).await;
+        assert!(!at_once, "{what}: a miss");
+        let bits = asked_bits(&asked, "shape.example", rtype::A);
+        let flags = [resp[2], resp[3]];
+        eprintln!("{what}: the upstream got (AD, DO, CD) {bits:?}; served {flags:02x?}");
+        got.push((what, bits, flags));
+    }
+    let cd = 0x10;
+    assert_eq!(
+        got,
+        [
+            ("AD only", vec![(true, false, false)], WITH_AD),
+            ("AD only, no OPT", vec![(true, false, false)], WITH_AD),
+            ("DO only", vec![(true, true, false)], WITH_AD),
+            ("DO and AD", vec![(true, true, false)], WITH_AD),
+            ("neither", vec![(true, false, false)], NO_AD),
+            (
+                "CD and DO",
+                vec![(true, true, true)],
+                [WITH_AD[0], WITH_AD[1] | cd]
+            ),
+            (
+                "AD and CD",
+                vec![(true, false, true)],
+                [WITH_AD[0], WITH_AD[1] | cd]
+            ),
+            (
+                "CD only",
+                vec![(true, false, true)],
+                [NO_AD[0], NO_AD[1] | cd]
+            ),
+        ],
+        "for each client: the (AD, DO, CD) bits of the query the upstream got, and the flag bytes \
+         of the answer"
+    );
+}
+
+/// REQ: DNS-011, DNS-006 (ADR-222) — with validation off, whether a client gets the upstream's AD
+/// bit doesn't depend on which client asked first: a name asked by a client that set neither DO nor
+/// AD and then by one that set AD only (one cache entry for both), and the other way round. The
+/// upstream is asked once; AD only for the client that set AD.
+#[tokio::test]
+async fn dns_011_dnssec_off_ad_does_not_depend_on_who_asked_first() {
+    let mut got = Vec::new();
+    for (what, first, second) in [
+        ("neither, then AD only", NEITHER, AD_ONLY),
+        ("AD only, then neither", AD_ONLY, NEITHER),
+    ] {
+        let (up, asked) = rfc6840_upstream().await;
+        let p = pipeline_in_mode(up, Duration::from_secs(2), None, "");
+        let (a, _) = answer(&p, &shaped_query("order.example", rtype::A, 1, first)).await;
+        let (b, at_once) = answer(&p, &shaped_query("order.example", rtype::A, 2, second)).await;
+        let questions = asked_bits(&asked, "order.example", rtype::A).len();
+        got.push((what, has_ad(&a), has_ad(&b), at_once, questions));
+    }
+    assert_eq!(
+        got,
+        [
+            ("neither, then AD only", false, true, true, 1),
+            ("AD only, then neither", true, false, true, 1),
+        ],
+        "for each order: AD on the first answer and on the second, whether the second came from \
+         the cache, and the questions the upstream got"
+    );
+}
+
+/// What `p` answers a client of `shape` for `name` `qtype`, asked twice: whether each answer has
+/// AD, whether the second came from the cache, and the first answer's flag bytes.
+async fn shaped_twice(
+    p: &Arc<Pipeline>,
+    name: &str,
+    qtype: u16,
+    shape: Shape,
+) -> ([bool; 2], bool, [u8; 2]) {
+    let (first, at_once) = answer(p, &shaped_query(name, qtype, 1, shape)).await;
+    assert!(!at_once, "{name}: a miss");
+    let (cached, at_once) = answer(p, &shaped_query(name, qtype, 2, shape)).await;
+    for resp in [&first, &cached] {
+        assert_eq!(summarize(resp).unwrap().rcode, rcode::NOERROR, "{name}");
+    }
+    (
+        [has_ad(&first), has_ad(&cached)],
+        at_once,
+        [first[2], first[3]],
+    )
+}
+
+/// REQ: DNS-011 (ADR-098, ADR-222) — with validation on, an answer not validated here never carries
+/// AD to a client that set AD without DO, whatever the upstream set, neither when it is served nor
+/// later from the cache. In front of an upstream that sets AD when the query has DO or AD (every
+/// query it gets from Wayline asks for AD):
+/// - (a) a name under a zone proven unsigned, in `validate`;
+/// - (b) a validation that left nothing to serve, in `permissive` (a NODATA these upstreams can't
+///   prove with the real root's keys);
+/// - (c) an answer that isn't secure, served in `permissive` (an address these upstreams can't
+///   prove);
+/// - (d) a client that sets CD too, in `validate`;
+/// - (e) a name under a negative trust anchor;
+/// - (f) a name under a route with `dnssec_nta = true`.
+#[tokio::test]
+async fn dns_011_with_validation_on_unvalidated_answers_never_carry_ad_for_ad_only_clients() {
+    let validate = Some("validate");
+    let budget = Duration::from_secs(2);
+    let nta = "negative_trust_anchors = [\"corp.example\"]\n";
+    let route = "[[route]]\nmatch_suffix = [\"lan.example\"]\nupstream_group = \"default\"\n\
+                 dnssec_nta = true\n";
+    let cases = [
+        ("a", validate, "", "www.unsigned.example", rtype::A, AD_ONLY),
+        (
+            "b",
+            Some("permissive"),
+            "",
+            "nodata.example",
+            rtype::AAAA,
+            AD_ONLY,
+        ),
+        (
+            "c",
+            Some("permissive"),
+            "",
+            "unproven.example",
+            rtype::A,
+            AD_ONLY,
+        ),
+        ("d", validate, "", "checking.example", rtype::A, AD_AND_CD),
+        ("e", validate, nta, "www.corp.example", rtype::A, AD_ONLY),
+        ("f", validate, route, "www.lan.example", rtype::A, AD_ONLY),
+    ];
+    let mut got = Vec::new();
+    for (case, mode, extra, name, qtype, shape) in cases {
+        let (up, asked) = rfc6840_upstream().await;
+        let p = pipeline_in_mode(up, budget, mode, extra);
+        if case == "a" {
+            let state = p.state.load_full();
+            let group = state.router.group("default").unwrap();
+            let dnssec = p.dnssec.load_full().unwrap();
+            dnssec
+                .validator
+                .remember_unsigned_zone_for_tests(group, "unsigned.example");
+        }
+        let (ad, at_once, flags) = shaped_twice(&p, name, qtype, shape).await;
+        let bits = asked_bits(&asked, name, qtype);
+        eprintln!("({case}) {name}: the upstream got (AD, DO, CD) {bits:?}; served {flags:02x?}");
+        got.push((case, ad, at_once, bits.len(), flags));
+    }
+    // With CD, the upstream's answer (and so ours) has CD set too.
+    let cd = 0x10;
+    assert_eq!(
+        got,
+        [
+            ("a", [false, false], true, 1, NO_AD),
+            ("b", [false, false], true, 2, NO_AD),
+            ("c", [false, false], true, 1, NO_AD),
+            ("d", [false, false], true, 1, [NO_AD[0], NO_AD[1] | cd]),
+            ("e", [false, false], true, 1, NO_AD),
+            ("f", [false, false], true, 1, NO_AD),
+        ],
+        "for (a) to (f): AD on the answer served and on the one from the cache, whether the second \
+         came from the cache, the questions of its name and type the upstream got (the fetch's, \
+         or the validator's and the fetch's), and the served answer's flag bytes"
+    );
+}
+
 /// Whether `p`'s cache holds an answer for `name`.
 fn cached(p: &Pipeline, name: &str) -> bool {
     let n = NameBuf::from_presentation(name).unwrap();

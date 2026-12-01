@@ -860,6 +860,7 @@ args = ["--datacenter", "home"]
 ```
 - With `exec://`, Wayline starts the program and tells it where to listen in `WAYLINE_PLUGIN_SOCKET` (under `<data_dir>/plugins/`; `WAYLINE_UPSTREAM` has the upstream's name). If it exits, it's restarted after 1 s, then 2, 4, ... up to 60 s (back to 1 s once it has run for a minute). Its output goes to Wayline's log. It's stopped when the configuration changes or Wayline stops.
 - A plugin can't hurt the resolver: it's another process, every exchange has the upstream's timeout, and a dead plugin is a failing upstream like any other (health, breaker, the group's other members).
+- Queries carry the AD bit (RFC 6840 §5.7): build the answer's header rather than copying the query's, and set AD only on data the plugin validated. With [validation](#dnssec-validation) off, clients that set DO or AD see the plugin's AD bit.
 - **The health check asks a plugin the root's NS records (`. NS`)** about once a minute while no query uses it, so a plugin passes it only by answering that question with NOERROR (no records needed) or NXDOMAIN: a REFUSED or SERVFAIL counts as a failure, and on a node that sends it few queries the plugin then stays benched for longer (a plain server that refuses `. NS`, such as an authoritative-only one, belongs in a [stub zone](#stub-zones-the-zones-own-servers) instead, `"stub": true` through the API).
 - **Plugin upstreams are defined in the config file** (`wayline.toml`, the Helm values, or Git), since they name a program the node starts or a socket it connects to. The UI and the API refuse an upstream with `exec://`, `unix://` or `args`, and a forwarded domain with such a server, for every role, an administrator included (422, saying which field), and **Test it** (`POST /api/v1/checks/upstream`) refuses such a draft before anything is started (ADR-180).
 - **After upgrading,** a plugin upstream made earlier in the UI or the API isn't used: nothing is started for it, and an upstream of the same name in the config files is the one in effect. A forwarded domain made there keeps its other servers, under the same names (`forward:<domain>#<n>` counts a server's place among the domain's servers); with none left it isn't used, and its names go to the `default` upstream group (or a route that matches them). What named such an upstream is adjusted, so everything else made in the UI or the API stays in effect: an upstream group made there loses it as a member (left with none, the group isn't used, and the config files' group of that name, if any, is back; a `parallel` group races the members it has left, or with one uses `failover`), and a client group made there that sent its queries to a group that isn't used now goes to the config files' choice or the default. The node logs one warning for each of these, naming it, and a new change that names one of them (an upstream group's member, a client group's upstream group) is refused (422). The entries stay until you remove them (`DELETE /api/v1/upstreams/{name}` or `/api/v1/forwards/{domain}`); define the plugin in the config file instead. In a cluster, **upgrade the primary first**: a replica can't tell an entry an older primary made through the API from one in that primary's config files. On a primary that was promoted from a replica, such an entry can come with the configuration it was promoted with; `DELETE` answers 404 there, and you replace the upstream with a plain one of the same name instead (`PUT /api/v1/upstreams/{name}` with, say, a `udp://` URL).
@@ -1988,7 +1989,9 @@ node; Kubernetes pods are told apart by pod name.
 - **Charts:** the hit rate and the lookups per 15 s over the last hour, one line per node. A
   pod that just started shows a low hit rate while its cache fills.
 - **What's cached:** what each cache holds by kind (answers, names that don't exist, no data,
-  SERVFAIL, stale answers kept for serving stale, DNSSEC-validated), and its top 25 entries
+  SERVFAIL, stale answers kept for serving stale, DNSSEC-validated: answers with the AD bit,
+  which with [validation](#dnssec-validation) off is the upstream's claim, not a check made
+  here; `validated` in the API), and its top 25 entries
   by hits, size, or nearest expiry. These walk the whole cache (a few milliseconds per 100,000
   entries, one shard at a time, off the query path), so they load when you open the page or
   press **Refresh**, not every few seconds. Select a name to look it up.
@@ -2000,7 +2003,8 @@ API: `GET /api/v1/cache/stats` (with `settings`, `warmStart`, and `history`) and
 the agent scope `analytics:read`.
 - **Look up** lists every cached answer for exactly that name: the query type (and the
   variants for clients that set DO or CD), the response code, the number of answers, whether
-  DNSSEC validated it, how long it stays fresh (or how long it has been stale), and its hits.
+  DNSSEC validated it (the AD bit, `authentic` in the API: with validation off, the upstream's
+  claim), how long it stays fresh (or how long it has been stale), and its hits.
   Looking doesn't count as a hit.
 - **Flush this name** removes it; tick *and everything under it* to flush a whole subtree
   (`example.com` takes `www.example.com` with it). **Flush everything…** empties the cache
@@ -2045,12 +2049,19 @@ upstream:
 mode = "validate"            # off (default) | validate | permissive
 negative_trust_anchors = ["corp.example"]   # internal zones that aren't signed
 ```
-- **Signed and valid:** the answer carries AD, for clients that ask (DO or AD set).
+- **Signed and valid:** the answer carries AD, for clients that ask (DO or AD set), whichever
+  client asked for the name first.
 - **Unsigned:** it's answered as usual, without AD.
 - **The AD bit:** with validation on, only answers validated here carry AD; any other answer (a
   name in a zone proven unsigned, one whose validation left nothing to serve, a client that
   sets CD, a name under a negative trust anchor) never does, whatever the upstream set. With
-  validation off, the upstream's AD bit is kept for clients that ask.
+  validation off, Wayline asks its upstreams for the AD bit on every query (RFC 6840
+  §5.7) and passes it on to clients that set DO or AD. That AD bit is the upstream's own claim,
+  not a check made here: it is only as trustworthy as the upstream and the path to it (an
+  encrypted upstream protects the path), and a server or device on the path that copies a
+  query's header bits into its answers makes every answer carry AD (the case RFC 4035 §4.6
+  describes). Where that matters, turn validation on: then only answers validated here carry
+  AD.
 - **Signed but broken** (forged, expired, or tampered): SERVFAIL with Extended DNS Error 6
   (DNSSEC Bogus). In `permissive` mode it's answered anyway and only counted, which is
   useful for trying validation out.
