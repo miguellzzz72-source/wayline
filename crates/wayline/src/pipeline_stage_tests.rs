@@ -144,8 +144,19 @@ async fn answer(p: &Arc<Pipeline>, req: &[u8]) -> (Vec<u8>, bool) {
 /// it answers a name's first A question after [`FIRST_ANSWER`], and holds every other answer until
 /// `release` has permits; without, it answers each question once `release` has a permit.
 async fn upstream(release: Arc<Semaphore>, slow_first: bool) -> SocketAddr {
+    upstream_counting(release, slow_first).await.0
+}
+
+/// [`upstream`], with how many questions with CD set it got (the validator's: a client's here
+/// don't set it).
+async fn upstream_counting(
+    release: Arc<Semaphore>,
+    slow_first: bool,
+) -> (SocketAddr, Arc<AtomicUsize>) {
     let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
     let addr = sock.local_addr().unwrap();
+    let checked = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&checked);
     tokio::spawn(async move {
         let mut seen = std::collections::HashSet::new();
         let mut buf = [0u8; 512];
@@ -153,6 +164,9 @@ async fn upstream(release: Arc<Semaphore>, slow_first: bool) -> SocketAddr {
             let Ok(question) = parse_query(&buf[..len]) else {
                 continue;
             };
+            if question.header.flags.cd() {
+                count.fetch_add(1, Ordering::Relaxed);
+            }
             let name = question.qname.display().to_string().to_ascii_lowercase();
             let first = question.qtype == rtype::A && seen.insert(name);
             let mut out = [0u8; 512];
@@ -177,7 +191,7 @@ async fn upstream(release: Arc<Semaphore>, slow_first: bool) -> SocketAddr {
             });
         }
     });
-    addr
+    (addr, checked)
 }
 
 /// REQ: OBS-001, DNS-011 (ADR-202) — a client's validated miss carries the time its DNSSEC
@@ -293,6 +307,53 @@ async fn dns_011_offline_cold_validation_is_cached_after_the_client_gives_up() {
     assert!(
         resp.windows(4).any(|w| w == [192, 0, 2, 7]),
         "the address the late validation cached"
+    );
+}
+
+/// The DNSSEC validator's questions `p` counted so far, of every kind (ADR-216).
+fn validator_questions(p: &Pipeline) -> u64 {
+    wayline_upstream::dnssec::QuestionKind::ALL
+        .iter()
+        .map(|k| p.dnssec_stats.questions_of(*k))
+        .sum()
+}
+
+/// REQ: OBS-001, DNS-011 (ADR-216) — the validator's questions are counted also after the client's
+/// wait has ended: a cold validated miss whose lookups after its question's answer are held until
+/// the client has its SERVFAIL (as in `dns_011_offline_cold_validation_is_cached_after_the_client_gives_up`).
+/// When its late answer is cached, the counts have grown since the wait ended, and they are every
+/// question with CD set that the upstream got (the validator's).
+#[tokio::test]
+async fn obs_001_offline_questions_are_counted_after_the_client_gives_up() {
+    let release = Arc::new(Semaphore::new(0));
+    let (up, checked) = upstream_counting(Arc::clone(&release), true).await;
+    let p = validating_pipeline(up, SLOW_BUDGET);
+    let (resp, at_once) = answer(&p, &query("counted.example", 1, false)).await;
+    assert!(!at_once, "a miss");
+    assert_eq!(
+        summarize(&resp).unwrap().rcode,
+        rcode::SERVFAIL,
+        "the client's wait ended first"
+    );
+    let at_the_wait = validator_questions(&p);
+    release.add_permits(1_000);
+    let start = Instant::now();
+    while start.elapsed() < PATIENCE && !cached(&p, "counted.example") {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(
+        cached(&p, "counted.example"),
+        "the late validation's answer is cached"
+    );
+    let after = validator_questions(&p);
+    assert!(
+        after > at_the_wait,
+        "questions made after the wait are counted: {at_the_wait} then {after}"
+    );
+    assert_eq!(
+        after,
+        u64::try_from(checked.load(Ordering::Relaxed)).unwrap(),
+        "every validator question counted once"
     );
 }
 
@@ -447,6 +508,142 @@ fn validator_asked(seen: &Seen, name: &str) -> bool {
         .unwrap()
         .iter()
         .any(|(n, t, cd)| *n == wire.as_wire() && *t == rtype::A && *cd)
+}
+
+/// An answer to `name` A with the address 192.0.2.99, which no upstream of these tests gives: the
+/// answer planted in a question cache.
+fn planted_answer(name: &str) -> Vec<u8> {
+    let req = typed_query(name, rtype::A, 9, false);
+    let q = parse_query(&req).unwrap();
+    let mut out = [0u8; 512];
+    let mut reply = ResponseBuilder::new(&q, &mut out, rcode::NOERROR).unwrap();
+    reply.answer_a(600, Ipv4Addr::new(192, 0, 2, 99)).unwrap();
+    let size = reply.finish(None).unwrap();
+    out[..size].to_vec()
+}
+
+/// Whether `resp` holds the planted address.
+fn has_planted(resp: &[u8]) -> bool {
+    resp.windows(4).any(|w| w == [192, 0, 2, 99])
+}
+
+/// How many questions for `name` `qtype` with CD set `seen` holds: for a client that sets CD, its
+/// own question passed on; for one that doesn't, the validator's (the fetch without validation that
+/// follows a validation with nothing to serve doesn't set it).
+fn questions_for(seen: &Seen, name: &str, qtype: u16) -> usize {
+    let wire = NameBuf::from_presentation(name).unwrap();
+    seen.lock()
+        .unwrap()
+        .iter()
+        .filter(|(n, t, cd)| *n == wire.as_wire() && *t == qtype && *cd)
+        .count()
+}
+
+/// REQ: DNS-011 (ADR-217) — the validator's question cache never answers a client: with an answer
+/// planted in it for each client question below (an SOA and an NS question with CD set, and two
+/// without), a client that sets CD gets the upstream's answer (it isn't validated, and the question
+/// cache is neither read nor filled), and for a client that doesn't, the validator asks the
+/// upstream its question (the validation's own question is never answered from the cache), and the
+/// planted answer is never served.
+#[tokio::test]
+async fn dns_011_the_question_cache_never_answers_a_clients_question() {
+    let (up, seen) = recording_upstream().await;
+    let p = validating_pipeline(up, Duration::from_secs(2));
+    let state = p.state.load_full();
+    let group = state.router.group("default").unwrap();
+    let dnssec = p.dnssec.load_full().unwrap();
+    let questions = [
+        ("soa.cd.example", rtype::SOA, true),
+        ("ns.cd.example", rtype::NS, true),
+        ("soa.planted.example", rtype::SOA, false),
+        ("ns.planted.example", rtype::NS, false),
+    ];
+    for (name, qtype, _) in questions {
+        assert!(
+            dnssec
+                .validator
+                .remember_question_for_tests(group, name, qtype, &planted_answer(name)),
+            "{name} {qtype}: planted"
+        );
+    }
+    assert_eq!(dnssec.validator.question_cache_entries(), 4);
+    let mut got = Vec::new();
+    for ((name, qtype, cd), id) in questions.into_iter().zip(1u16..) {
+        let (resp, _) = answer(&p, &typed_query(name, qtype, id, cd)).await;
+        got.push((
+            name,
+            has_planted(&resp),
+            questions_for(&seen, name, qtype) > 0,
+        ));
+        if cd {
+            assert_eq!(
+                dnssec.validator.question_cache_entries(),
+                4,
+                "{name}: a client that sets CD neither reads nor fills the question cache"
+            );
+        }
+    }
+    assert_eq!(
+        got,
+        questions.map(|(name, _, _)| (name, false, true)),
+        "for each question: whether the answer is the planted one, and whether the upstream got it \
+         with CD set"
+    );
+}
+
+/// REQ: DNS-011, NFR-001 (ADR-217) — a reload starts the validator with an empty question cache,
+/// whatever it changes (the same setting, another mode, a negative trust anchor, a trust anchors
+/// file): the new validator keeps nothing, and the old one's answers leave the counts with it.
+#[tokio::test]
+async fn dns_011_reload_starts_the_validator_with_an_empty_question_cache() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let (up, _) = recording_upstream().await;
+    let dir = tempfile::tempdir().unwrap();
+    let anchors = dir.path().join("root.key");
+    // An Ed25519 key (algorithm 15) of 32 bytes of 0x11: it parses; nothing validates with it.
+    std::fs::write(
+        &anchors,
+        format!(". 3600 IN DNSKEY 257 3 15 {}ERE=\n", "ERER".repeat(10)),
+    )
+    .unwrap();
+    let file = format!("trust_anchors_file = \"{}\"\n", anchors.display());
+    let nta = "negative_trust_anchors = [\"corp.example\"]\n";
+    for (what, mode, extra) in [
+        ("the same setting", "permissive", ""),
+        ("another mode", "validate", ""),
+        ("a negative trust anchor", "permissive", nta),
+        ("a trust anchors file", "permissive", file.as_str()),
+    ] {
+        let p = validating_pipeline(up, Duration::from_secs(2));
+        {
+            let state = p.state.load_full();
+            let group = state.router.group("default").unwrap();
+            let dnssec = p.dnssec.load_full().unwrap();
+            assert!(dnssec.validator.remember_question_for_tests(
+                group,
+                "kept.example",
+                rtype::NS,
+                &planted_answer("kept.example")
+            ));
+            assert_eq!(dnssec.validator.question_cache_entries(), 1, "{what}");
+        }
+        assert_eq!(p.dnssec_stats.question_cache_entries.load(Relaxed), 1);
+        p.set_dnssec(&config(up, Some(mode), extra));
+        let dnssec = p.dnssec.load_full().unwrap();
+        assert_eq!(
+            dnssec.validator.question_cache_entries(),
+            0,
+            "{what}: the new validator's question cache is empty"
+        );
+        assert_eq!(
+            (
+                p.dnssec_stats.question_cache_entries.load(Relaxed),
+                p.dnssec_stats.question_cache_bytes.load(Relaxed)
+            ),
+            (0, 0),
+            "{what}: the old validator's answers left the counts"
+        );
+    }
 }
 
 /// REQ: DNS-011 — a negative trust anchor covers its own name and the names below it, label by
@@ -1070,6 +1267,84 @@ async fn dns_011_a_dnssec_change_drops_what_was_cached_under_the_old_setting() {
     assert!(cached(&p, "second.example"));
     p.set_dnssec(&config(up, None, ""));
     assert!(!cached(&p, "second.example"), "validate to off");
+}
+
+/// A trust anchors file's line for an Ed25519 key (algorithm 15) of 32 bytes of 0x11 (`one`) or
+/// 0x22: it parses; nothing validates with it.
+fn anchor_line(one: bool) -> String {
+    let key = if one {
+        format!("{}ERE=", "ERER".repeat(10))
+    } else {
+        format!("{}IiI=", "IiIi".repeat(10))
+    };
+    format!(". 3600 IN DNSKEY 257 3 15 {key}\n")
+}
+
+/// Whether `name`, answered to a client that sets CD (so cached without validation), is still
+/// cached after `p` reloads `cfg`.
+async fn kept_across(
+    p: &Arc<Pipeline>,
+    name: &str,
+    id: u16,
+    cfg: &wayline_config::Config,
+) -> bool {
+    let _ = answer(p, &typed_query(name, rtype::A, id, true)).await;
+    assert!(cached(p, name), "{name}: cached first");
+    p.set_dnssec(cfg);
+    cached(p, name)
+}
+
+/// REQ: DNS-011, DNS-009 — a reload that changes the trust anchors flushes the answer cache like a
+/// change of mode: a trust anchors file set in place of the built-in anchors, the key in it
+/// changed, and the file left out again; the same file with the same key, and the built-in anchors
+/// again, drop nothing.
+#[tokio::test]
+async fn dns_011_a_change_of_trust_anchors_drops_the_cache() {
+    let (up, _) = ad_upstream(rtype::A).await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("root.key");
+    std::fs::write(&path, anchor_line(true)).unwrap();
+    let file = format!("trust_anchors_file = \"{}\"\n", path.display());
+    let p = pipeline_in_mode(up, Duration::from_secs(2), Some("validate"), "");
+    let with_file = config(up, Some("validate"), &file);
+    let built_in = config(up, Some("validate"), "");
+    let mut got = vec![(
+        "a file",
+        kept_across(&p, "one.example", 1, &with_file).await,
+    )];
+    assert_eq!(
+        p.dnssec.load_full().unwrap().validator.anchor_count(),
+        1,
+        "the file's key is in use"
+    );
+    got.push((
+        "the same file",
+        kept_across(&p, "two.example", 2, &with_file).await,
+    ));
+    std::fs::write(&path, anchor_line(false)).unwrap();
+    got.push((
+        "another key in it",
+        kept_across(&p, "three.example", 3, &with_file).await,
+    ));
+    got.push((
+        "no file",
+        kept_across(&p, "four.example", 4, &built_in).await,
+    ));
+    got.push((
+        "no file again",
+        kept_across(&p, "five.example", 5, &built_in).await,
+    ));
+    assert_eq!(
+        got,
+        [
+            ("a file", false),
+            ("the same file", true),
+            ("another key in it", false),
+            ("no file", false),
+            ("no file again", true),
+        ],
+        "for each reload: whether the answer cached before it is still cached"
+    );
 }
 
 /// An upstream on 127.0.0.1 that answers as [`ad_upstream`] does (with AD), wakes `received` at

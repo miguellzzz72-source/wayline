@@ -27,9 +27,12 @@
 //! (ADR-201) A bogus answer is validated once more through another member of the group before it
 //! is refused (`Validator::ask_again`): every lookup of that second validation leaves out the member
 //! that answered the question, and only a secure or insecure answer replaces it.
+//!
+//! (ADR-216) Every question the validator sends to the upstream group is counted by what it is for
+//! ([`QuestionKind`]), with the time it waited, in [`Stats`] and in one debug line per validation.
 
 use std::borrow::Cow;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::pin::Pin;
 use std::sync::Arc;
@@ -51,6 +54,9 @@ use hickory_net::{DnsHandle, NetError};
 use parking_lot::Mutex;
 use wayline_proto::{NameBuf, read_name_uncompressed};
 
+use crate::dnssec_questions::{
+    Fetched, GROUP_BYTES, GROUP_ENTRIES, Key, Lookup, QuestionCache, RETRY_SHARE, keeps, shared,
+};
 use crate::group::{Answer, Group, ResolveError};
 use crate::upstream::Question;
 
@@ -102,6 +108,25 @@ pub struct Stats {
     /// ...or nothing to serve: no answer in time, an indeterminate verdict, or an upstream
     /// failure (the bogus verdict stands).
     pub retry_failed: AtomicU64,
+    /// REQ: OBS-001, DNS-011 (ADR-216) — the validator's questions to the upstream group, by
+    /// [`QuestionKind::index`]: each counted once when it is sent (however many attempts the group
+    /// makes), also when its validation ends after the client's wait.
+    pub questions: [AtomicU64; 6],
+    /// ...and the microseconds they waited on the group, added when each one ends (a question whose
+    /// validation stops waiting for it adds the time it waited).
+    pub question_us: [AtomicU64; 6],
+    /// REQ: DNS-011, NFR-001 (ADR-217) — the validator's NS, DS, DNSKEY and SOA questions the
+    /// question cache answered (a kept answer, or the outcome of the same question another
+    /// validation was asking), by [`QuestionKind::index`]...
+    pub question_cache_hits: [AtomicU64; 6],
+    /// ...and those it could have answered that went to the upstream group (counted in
+    /// `questions` too).
+    pub question_cache_misses: [AtomicU64; 6],
+    /// REQ: NFR-001 (ADR-217) — the answers kept in the question caches of the validators in use
+    /// (an old validator's leave the counts when it is dropped, after a reload)...
+    pub question_cache_entries: AtomicU64,
+    /// ...and their bytes.
+    pub question_cache_bytes: AtomicU64,
 }
 
 impl Stats {
@@ -113,6 +138,221 @@ impl Stats {
             Verdict::Indeterminate => &self.indeterminate,
         }
         .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// REQ: OBS-001 (ADR-216) — the questions of kind `k` sent so far.
+    pub fn questions_of(&self, k: QuestionKind) -> u64 {
+        self.questions[k.index()].load(Ordering::Relaxed)
+    }
+
+    /// REQ: OBS-001 (ADR-216) — the seconds the questions of kind `k` waited on the group so far.
+    #[allow(clippy::cast_precision_loss)] // microseconds: exact far beyond any uptime
+    pub fn question_seconds_of(&self, k: QuestionKind) -> f64 {
+        self.question_us[k.index()].load(Ordering::Relaxed) as f64 / 1e6
+    }
+
+    /// REQ: NFR-001 (ADR-217) — the questions of kind `k` the question cache answered so far
+    /// (`hit`), or could have answered and didn't (`miss`).
+    pub fn question_cache_of(&self, k: QuestionKind, hit: bool) -> u64 {
+        let counts = if hit {
+            &self.question_cache_hits
+        } else {
+            &self.question_cache_misses
+        };
+        counts[k.index()].load(Ordering::Relaxed)
+    }
+}
+
+/// REQ: OBS-001, DNS-011 (ADR-216) — what one of the validator's questions to the upstream group is
+/// for: the validation's own question (the client's, as it was asked), or a lookup the proof of its
+/// answer needs, by type: NS (where a zone is cut), DS, DNSKEY, SOA (whether a name is a zone's
+/// apex), or another type (link-by-link validation's CNAME and end questions, ADR-188; one of the
+/// four types above counts as that type).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuestionKind {
+    Question,
+    Ns,
+    Ds,
+    Dnskey,
+    Soa,
+    Other,
+}
+
+impl QuestionKind {
+    /// Every kind, in the order of [`Self::index`].
+    pub const ALL: [Self; 6] = [
+        Self::Question,
+        Self::Ns,
+        Self::Ds,
+        Self::Dnskey,
+        Self::Soa,
+        Self::Other,
+    ];
+
+    /// Its `type` label, in `/metrics` and the debug line.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Question => "question",
+            Self::Ns => "ns",
+            Self::Ds => "ds",
+            Self::Dnskey => "dnskey",
+            Self::Soa => "soa",
+            Self::Other => "other",
+        }
+    }
+
+    /// Its place in the counters of [`Stats`].
+    pub fn index(self) -> usize {
+        self as usize
+    }
+
+    /// The kind of a lookup the proof of an answer needs, by its type.
+    fn of_type(qtype: u16) -> Self {
+        use wayline_proto::rtype;
+        match qtype {
+            rtype::NS => Self::Ns,
+            rtype::DS => Self::Ds,
+            rtype::DNSKEY => Self::Dnskey,
+            rtype::SOA => Self::Soa,
+            _ => Self::Other,
+        }
+    }
+}
+
+tokio::task_local! {
+    /// REQ: OBS-001, DNS-011 (ADR-216) — the running validation's questions: what each validation
+    /// (a bogus answer's second one, ADR-201, included) asked of the upstream group. It starts with
+    /// the validation's own question, which is how that question is told from the proofs' lookups:
+    /// a proof can also run while no answer has come ([`ANSWERED`] is empty then too).
+    static TALLY: RefCell<Tally>;
+}
+
+/// REQ: OBS-001 (ADR-216) — what [`TALLY`] holds: the validation's own question (its name and type),
+/// and its questions by [`QuestionKind::index`], with the microseconds each kind waited.
+///
+/// REQ: DNS-011 (ADR-217) — and, for the question cache: the validation's other own questions
+/// (link-by-link validation's, whose answers become the served answer: never answered from the
+/// cache either), the kept answers it used (served from the cache, or kept from its own questions:
+/// dropped when it ends bogus, indeterminate or without an answer), and the cache's answers by kind.
+#[derive(Debug, Default)]
+struct Tally {
+    question: Option<(NameBuf, u16)>,
+    counts: [u32; 6],
+    us: [u64; 6],
+    own: Vec<(NameBuf, u16)>,
+    used: Vec<(crate::dnssec_questions::Key, u64)>,
+    hits: [u32; 6],
+}
+
+impl Tally {
+    /// A tally for a validation of `q`.
+    fn of(q: &Question) -> Self {
+        Self {
+            question: Some((q.name, q.qtype)),
+            ..Self::default()
+        }
+    }
+
+    /// What `name` `qtype` is for, in this validation.
+    fn kind_of(&self, name: &NameBuf, qtype: u16) -> QuestionKind {
+        if self
+            .question
+            .as_ref()
+            .is_some_and(|(n, t)| *t == qtype && n == name)
+        {
+            QuestionKind::Question
+        } else {
+            QuestionKind::of_type(qtype)
+        }
+    }
+
+    /// REQ: DNS-011 (ADR-217) — whether `name` `qtype` is one of the validation's own questions:
+    /// the client's, or a link's (never answered from the question cache).
+    fn is_own(&self, name: &NameBuf, qtype: u16) -> bool {
+        self.kind_of(name, qtype) == QuestionKind::Question
+            || self.own.iter().any(|(n, t)| *t == qtype && n == name)
+    }
+
+    /// Every question it counted.
+    fn total(&self) -> u32 {
+        self.counts.iter().sum()
+    }
+
+    /// Every answer the question cache gave it.
+    fn kept(&self) -> u32 {
+        self.hits.iter().sum()
+    }
+}
+
+/// The debug line's account: `kind count/ms` for each kind with a question, in [`QuestionKind`]'s
+/// order, with `+n kept` for the answers of that kind the question cache gave (`none` when there
+/// is nothing).
+impl std::fmt::Display for Tally {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut first = true;
+        for k in QuestionKind::ALL {
+            let i = k.index();
+            if self.counts[i] == 0 && self.hits[i] == 0 {
+                continue;
+            }
+            if !first {
+                f.write_str(" ")?;
+            }
+            first = false;
+            write!(
+                f,
+                "{} {}/{}ms",
+                k.label(),
+                self.counts[i],
+                self.us[i] / 1000
+            )?;
+            if self.hits[i] > 0 {
+                write!(f, " +{} kept", self.hits[i])?;
+            }
+        }
+        if first {
+            f.write_str("none")?;
+        }
+        Ok(())
+    }
+}
+
+/// REQ: OBS-001 (ADR-216) — one validator question on its way: counted, in [`Stats`] and the
+/// running validation's [`TALLY`], when it is made; the time it waited is added when it is dropped,
+/// whether it was answered, failed, or its validation stopped waiting for it.
+struct Asking<'a> {
+    stats: &'a Stats,
+    kind: QuestionKind,
+    since: std::time::Instant,
+}
+
+impl<'a> Asking<'a> {
+    fn start(stats: &'a Stats, kind: QuestionKind) -> Self {
+        let i = kind.index();
+        stats.questions[i].fetch_add(1, Ordering::Relaxed);
+        let _ = TALLY.try_with(|t| {
+            if let Ok(mut t) = t.try_borrow_mut() {
+                t.counts[i] = t.counts[i].saturating_add(1);
+            }
+        });
+        Self {
+            stats,
+            kind,
+            since: std::time::Instant::now(),
+        }
+    }
+}
+
+impl Drop for Asking<'_> {
+    fn drop(&mut self) {
+        let i = self.kind.index();
+        let us = u64::try_from(self.since.elapsed().as_micros()).unwrap_or(u64::MAX);
+        self.stats.question_us[i].fetch_add(us, Ordering::Relaxed);
+        let _ = TALLY.try_with(|t| {
+            if let Ok(mut t) = t.try_borrow_mut() {
+                t.us[i] = t.us[i].saturating_add(us);
+            }
+        });
     }
 }
 
@@ -166,6 +406,35 @@ fn answered_at() -> Option<std::time::Instant> {
     ANSWERED.try_with(Cell::get).ok().flatten().map(|a| a.at)
 }
 
+/// REQ: OBS-019, OBS-001 (ADR-201, ADR-202) — a validation's first answer is its question's: the
+/// running validation's [`ANSWERED`] names member `upstream_id` (after `attempts`) unless an answer
+/// came before. The clock is read for it only (once per validation, off the cache-hit path).
+fn answered_by(upstream_id: u16, attempts: u8) {
+    let _ = ANSWERED.try_with(|slot| {
+        if slot.get().is_none() {
+            slot.set(Some(Answered {
+                upstream_id,
+                attempts,
+                at: std::time::Instant::now(),
+            }));
+        }
+    });
+}
+
+/// REQ: DNS-011 (ADR-217) — the question a group handle sends for `name` `qtype` `qclass`: DO and
+/// CD set (we check; the upstream mustn't drop what it thinks is bogus), no client subnet. Every
+/// question of a group handle is sent so, which is why the question cache's key leaves them out.
+fn validator_question(name: NameBuf, qtype: u16, qclass: u16) -> Question {
+    Question {
+        name,
+        qtype,
+        qclass,
+        dnssec_ok: true,
+        checking_disabled: true,
+        client_subnet: 0,
+    }
+}
+
 /// Sends a hickory request through one of our upstream groups.
 #[derive(Clone)]
 struct GroupHandle {
@@ -174,6 +443,12 @@ struct GroupHandle {
     /// REQ: UPS-006, DNS-011 (ADR-201) — the member this handle never asks: for a retry, the one
     /// that gave the bogus answer.
     without: Option<u16>,
+    /// REQ: OBS-001 (ADR-216) — where its questions are counted.
+    stats: Arc<Stats>,
+    /// REQ: DNS-011, NFR-001 (ADR-217) — the group's answers to its NS, DS, DNSKEY and SOA questions,
+    /// kept: one cache per validator, group and member left out (a retry's is its own); the
+    /// unsigned-zone proof's plain handle shares its validating handle's.
+    cache: Arc<QuestionCache>,
 }
 
 impl DnsHandle for GroupHandle {
@@ -181,7 +456,7 @@ impl DnsHandle for GroupHandle {
     type Runtime = TokioRuntimeProvider;
 
     fn send(&self, request: DnsRequest) -> Self::Response {
-        let (group, budget, without) = (Arc::clone(&self.group), self.budget, self.without);
+        let handle = self.clone();
         Box::pin(stream::once(async move {
             let q = request
                 .queries
@@ -189,32 +464,95 @@ impl DnsHandle for GroupHandle {
                 .ok_or_else(|| NetError::from("no question".to_owned()))?;
             let name = name_buf_of(q.name())
                 .ok_or_else(|| NetError::from(format!("unusable name {}", q.name())))?;
-            let question = Question {
-                name,
-                qtype: u16::from(q.query_type()),
-                qclass: u16::from(q.query_class()),
-                dnssec_ok: true,
-                checking_disabled: true,
-                client_subnet: 0,
+            let question =
+                validator_question(name, u16::from(q.query_type()), u16::from(q.query_class()));
+            handle.ask(&question).await
+        }))
+    }
+}
+
+impl GroupHandle {
+    /// `question` through the group, within the handle's budget.
+    ///
+    /// REQ: OBS-001 (ADR-216) — counted by what it is for, with the time it waits.
+    ///
+    /// REQ: DNS-011, NFR-001, NFR-004 (ADR-217) — an NS, DS, DNSKEY or SOA question of class IN that
+    /// isn't one of the validation's own (the client's, a link's) is answered from the question
+    /// cache while a kept answer holds, or by the same question another validation is asking (it
+    /// waits for that one's answer within its own budget, and takes it kept or not; a failure isn't
+    /// shared: it asks itself, with its whole budget). What it asks the group is kept when it may
+    /// be. Either way the validation library checks the answer as it checks any other.
+    async fn ask(&self, question: &Question) -> Result<DnsResponse, NetError> {
+        let (kind, own) = TALLY
+            .try_with(|t| {
+                t.try_borrow().ok().map(|t| {
+                    (
+                        t.kind_of(&question.name, question.qtype),
+                        t.is_own(&question.name, question.qtype),
+                    )
+                })
+            })
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| (QuestionKind::of_type(question.qtype), false));
+        let key = (!own && keeps(question.qtype, question.qclass))
+            .then(|| Key::new(question.name, question.qtype, question.qclass));
+        let budget = self.budget;
+        let mut leader = None;
+        if let Some(key) = key {
+            let found = match self.cache.lookup(&key, std::time::Instant::now()) {
+                Lookup::Hit(kept) => Some(kept),
+                // REQ: NFR-004 (ADR-217) — a question whose wait gave nothing (the one it waited
+                // for failed) asks with its whole budget: the validation's own deadlines bound it.
+                Lookup::Wait(outcome) => shared(outcome, budget).await,
+                Lookup::Lead(l) => {
+                    leader = Some(l);
+                    None
+                }
+                Lookup::Ask => None,
             };
-            let a = group
-                .resolve_without(question, budget, without)
-                .await
-                .map_err(upstream_failure)?;
-            // REQ: OBS-019, OBS-001 (ADR-201, ADR-202) — a validation's first answer is its
-            // question's; the clock is read for it only (once per validation, off the cache-hit
-            // path).
-            let _ = ANSWERED.try_with(|slot| {
-                if slot.get().is_none() {
-                    slot.set(Some(Answered {
-                        upstream_id: a.upstream_id,
-                        attempts: a.attempts,
-                        at: std::time::Instant::now(),
-                    }));
+            let i = kind.index();
+            if let Some(kept) = found {
+                self.stats.question_cache_hits[i].fetch_add(1, Ordering::Relaxed);
+                let _ = TALLY.try_with(|t| {
+                    if let Ok(mut t) = t.try_borrow_mut() {
+                        t.hits[i] = t.hits[i].saturating_add(1);
+                        // An answer passed on without being kept has no entry to drop.
+                        if kept.is_entry() {
+                            t.used.push((key, kept.id));
+                        }
+                    }
+                });
+                answered_by(kept.upstream_id, kept.attempts);
+                let bytes = kept.bytes_at(std::time::Instant::now());
+                return DnsResponse::from_buffer(bytes).map_err(|e| NetError::from(e.to_string()));
+            }
+            self.stats.question_cache_misses[i].fetch_add(1, Ordering::Relaxed);
+        }
+        let asking = Asking::start(&self.stats, kind);
+        let a = self
+            .group
+            .resolve_without(*question, budget, self.without)
+            .await;
+        drop(asking);
+        let a = a.map_err(upstream_failure)?;
+        if let Some(leader) = leader
+            && let Some(key) = key
+            && let Some(kept) = leader.finish(&Fetched {
+                bytes: &a.bytes,
+                by: (a.upstream_id, a.attempts),
+                now: std::time::Instant::now(),
+                unix: unix_now_u32(),
+            })
+        {
+            let _ = TALLY.try_with(|t| {
+                if let Ok(mut t) = t.try_borrow_mut() {
+                    t.used.push((key, kept.id));
                 }
             });
-            DnsResponse::from_buffer(a.bytes).map_err(|e| NetError::from(e.to_string()))
-        }))
+        }
+        answered_by(a.upstream_id, a.attempts);
+        DnsResponse::from_buffer(a.bytes).map_err(|e| NetError::from(e.to_string()))
     }
 }
 
@@ -226,9 +564,84 @@ impl DnsHandle for GroupHandle {
 /// group; the least recently used go first.
 const VALIDATION_CACHE_ENTRIES: usize = 8_192;
 
+/// REQ: DNS-011, DNS-009 (T9.8) — one trust anchor: its owner (lowercase, with the trailing dot),
+/// its DNSKEY algorithm number and its public key.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct AnchorKey {
+    pub owner: String,
+    pub algorithm: u8,
+    pub key: Vec<u8>,
+}
+
+/// The root keys of `anchors`, as [`AnchorKey`]s.
+fn root_keys(anchors: &TrustAnchors) -> Vec<AnchorKey> {
+    use hickory_net::proto::dnssec::PublicKey as _;
+    (0..anchors.len())
+        .filter_map(|i| anchors.get(i))
+        .map(|k| AnchorKey {
+            owner: ".".to_owned(),
+            algorithm: u8::from(k.algorithm()),
+            key: k.public_bytes().to_vec(),
+        })
+        .collect()
+}
+
+/// The DNSKEY records of a trust anchors file's `text` (the root's and any other name's), as
+/// [`AnchorKey`]s in order; none when it doesn't parse.
+fn file_keys(text: &str) -> Vec<AnchorKey> {
+    use hickory_net::proto::dnssec::PublicKey as _;
+    use hickory_net::proto::serialize::txt::trust_anchor::{Entry, Parser};
+    let Ok(entries) = Parser::new(text).parse() else {
+        return Vec::new();
+    };
+    let mut keys: Vec<AnchorKey> = entries
+        .iter()
+        .filter_map(|e| {
+            if let Entry::DNSKEY(r) = e {
+                Some(AnchorKey {
+                    owner: r.name().to_ascii().to_ascii_lowercase(),
+                    algorithm: u8::from(r.data().public_key().algorithm()),
+                    key: r.data().public_key().public_bytes().to_vec(),
+                })
+            } else {
+                None
+            }
+        })
+        .collect();
+    keys.sort();
+    keys
+}
+
+/// REQ: DNS-011 (T9.8) — what `wayline config check` says about the trust anchors file at `path`:
+/// a warning when it holds keys of names other than the root, naming them (the file is for the
+/// root's keys). Nothing for a file without such keys, or one that can't be read or doesn't parse
+/// (the node logs those when it loads the file).
+pub fn trust_anchors_file_warnings(path: &str) -> Vec<String> {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let mut others: Vec<String> = file_keys(&text)
+        .into_iter()
+        .filter(|k| k.owner != ".")
+        .map(|k| k.owner)
+        .collect();
+    others.dedup();
+    if others.is_empty() {
+        return Vec::new();
+    }
+    let names: Vec<String> = others.iter().map(|o| format!("`{o}`")).collect();
+    vec![format!(
+        "`{path}` holds keys of names other than the root ({}); it is for the root's keys only",
+        names.join(", ")
+    )]
+}
+
 /// Validates forwarded answers (one per pipeline state).
 pub struct Validator {
     anchors: Arc<TrustAnchors>,
+    /// REQ: DNS-011, DNS-009 (T9.8) — the trust anchors in use ([`AnchorKey`]), to tell a reload
+    /// that changes them.
+    anchor_keys: Vec<AnchorKey>,
     /// REQ: DNS-011 — negative trust anchors, as names (matched by label).
     nta: Vec<NameBuf>,
     /// One validating handle (and validation cache) per upstream group, by its address.
@@ -275,8 +688,10 @@ impl Validator {
     /// (logged): the names they were meant for are validated. `stats` survive configuration
     /// reloads.
     pub fn new(nta: &[String], stats: Arc<Stats>) -> Self {
+        let anchors = TrustAnchors::default();
         Self {
-            anchors: Arc::new(TrustAnchors::default()),
+            anchor_keys: root_keys(&anchors),
+            anchors: Arc::new(anchors),
             nta: nta
                 .iter()
                 .filter_map(|s| match NameBuf::from_presentation(s) {
@@ -317,10 +732,18 @@ impl Validator {
         let Some(path) = path else {
             return self;
         };
-        match TrustAnchors::from_file(std::path::Path::new(path)) {
-            Ok(a) if !a.is_empty() => {
+        let read = std::fs::read_to_string(path)
+            .map_err(|e| e.to_string())
+            .and_then(|text| {
+                text.parse::<TrustAnchors>()
+                    .map(|a| (a, text))
+                    .map_err(|e| e.to_string())
+            });
+        match read {
+            Ok((a, text)) if !a.is_empty() => {
                 tracing::info!(path, keys = a.len(), "DNSSEC: trust anchors from file");
                 self.anchors = Arc::new(a);
+                self.anchor_keys = file_keys(&text);
             }
             Ok(_) => {
                 tracing::warn!(
@@ -338,6 +761,12 @@ impl Validator {
     /// Root trust anchors in use (tests, metrics).
     pub fn anchor_count(&self) -> usize {
         self.anchors.len()
+    }
+
+    /// REQ: DNS-011, DNS-009 (T9.8) — the trust anchors in use: the built-in root keys, or every key
+    /// of the trust anchors file that replaced them, in order.
+    pub fn trust_anchor_keys(&self) -> &[AnchorKey] {
+        &self.anchor_keys
     }
 
     /// Test support (`tests/`): takes every free slot of the unsigned-zone proofs but `leave`,
@@ -363,6 +792,54 @@ impl Validator {
         self.remember_insecure(Arc::as_ptr(group) as usize, zone.to_owned(), INSECURE_FOR);
     }
 
+    /// Test support, for tests only: keeps `answer` in `group`'s question cache as the group's answer
+    /// to the validator's question `name` `qtype` (class IN), as a question of a validation would
+    /// (when it may be kept: ADR-217's rules); whether it was kept.
+    #[doc(hidden)]
+    pub fn remember_question_for_tests(
+        &self,
+        group: &Arc<Group>,
+        name: &str,
+        qtype: u16,
+        answer: &[u8],
+    ) -> bool {
+        let Ok(name) = NameBuf::from_presentation(name) else {
+            return false;
+        };
+        self.handle(group, crate::DEFAULT_BUDGET)
+            .inner()
+            .cache
+            .store(
+                &Key::new(name, qtype, 1),
+                &Fetched {
+                    bytes: answer,
+                    by: (0, 0),
+                    now: std::time::Instant::now(),
+                    unix: unix_now_u32(),
+                },
+            )
+            .is_some()
+    }
+
+    /// REQ: NFR-001 (ADR-217) — the answers kept in this validator's question caches: its groups'
+    /// and its retries' (tests).
+    #[doc(hidden)]
+    pub fn question_cache_entries(&self) -> usize {
+        let groups: usize = self
+            .handles
+            .lock()
+            .values()
+            .map(|h| h.inner().cache.size().0)
+            .sum();
+        let retries: usize = self
+            .retry_handles
+            .lock()
+            .values()
+            .map(|h| h.inner().cache.size().0)
+            .sum();
+        groups + retries
+    }
+
     /// Test support (`tests/`): each group's validation cache keeps at most `entries` record-set
     /// proofs, in place of `VALIDATION_CACHE_ENTRIES` (ADR-196). Set before the first question.
     #[doc(hidden)]
@@ -377,6 +854,28 @@ impl Validator {
     #[doc(hidden)]
     pub fn age_retry_memory(&self, by: Duration) {
         self.retries.age(by);
+    }
+
+    /// Test support (`tests/`): the answers kept in the question caches (ADR-217) and the zones
+    /// proven unsigned (ADR-184), as they will be `by` from now: a test's clock for both, so a test
+    /// needn't sleep. (The validation library's own cache keeps the real clock.)
+    #[doc(hidden)]
+    pub fn age_kept_answers_and_zones(&self, by: Duration) {
+        for h in self.handles.lock().values() {
+            h.inner().cache.age(by);
+        }
+        for h in self.retry_handles.lock().values() {
+            h.inner().cache.age(by);
+        }
+        self.insecure
+            .lock()
+            .retain(|_, until| match until.checked_sub(by) {
+                Some(earlier) => {
+                    *until = earlier;
+                    true
+                }
+                None => false,
+            });
     }
 
     /// Whether `name` is validated: not at or under a negative trust anchor, compared label by
@@ -402,6 +901,13 @@ impl Validator {
                     group: Arc::clone(group),
                     budget,
                     without: None,
+                    stats: Arc::clone(&self.stats),
+                    // REQ: DNS-011, NFR-001 (ADR-217) — a bounded question cache of its own.
+                    cache: Arc::new(QuestionCache::new(
+                        GROUP_ENTRIES,
+                        GROUP_BYTES,
+                        Arc::clone(&self.stats),
+                    )),
                 };
                 // REQ: DNS-011, NFR-001 (ADR-196) — a bounded validation cache.
                 DnssecDnsHandle::with_trust_anchor(inner, Arc::clone(&self.anchors))
@@ -431,6 +937,14 @@ impl Validator {
                     group: Arc::clone(group),
                     budget,
                     without: Some(without),
+                    stats: Arc::clone(&self.stats),
+                    // REQ: DNS-011, UPS-006 (ADR-217, ADR-201) — a question cache of its own, with
+                    // a share of the group's bounds: it never reads what the group's handle kept.
+                    cache: Arc::new(QuestionCache::new(
+                        GROUP_ENTRIES / RETRY_SHARE,
+                        GROUP_BYTES / RETRY_SHARE,
+                        Arc::clone(&self.stats),
+                    )),
                 };
                 DnssecDnsHandle::with_trust_anchor(inner, Arc::clone(&self.anchors))
                     .validation_cache_size((self.cache_entries / RETRY_CACHE_SHARE).max(1))
@@ -517,17 +1031,55 @@ impl Validator {
     /// corrects a bogus verdict (the unsigned-zone proof, link-by-link validation), with when its
     /// question was answered (OBS-001, ADR-202). The verdict isn't counted here; [`ANSWERED`]
     /// names the member that answered the question.
+    ///
+    /// REQ: OBS-001 (ADR-216) — its questions are tallied ([`TALLY`]), and it ends with one debug
+    /// line, `DNSSEC: questions`: the name and type, the verdict, whether it is a bogus answer's
+    /// second validation (`retry`), its questions by kind with the milliseconds each kind waited (and
+    /// the answers the question cache gave, `kept`, ADR-217), and the validation's own time after
+    /// its question's answer arrived (`own_ms`, ADR-202).
     async fn validate(
         &self,
         ask: &Ask<'_>,
         handle: &DnssecDnsHandle<GroupHandle>,
     ) -> (Result<Validated, ResolveError>, Option<std::time::Instant>) {
-        ANSWERED
-            .scope(Cell::new(None), async {
-                let result = self.validate_once(ask, handle).await;
-                (result, answered_at())
-            })
-            .await
+        let (result, at, tally) = TALLY
+            .scope(
+                RefCell::new(Tally::of(ask.q)),
+                ANSWERED.scope(Cell::new(None), async {
+                    let result = self.validate_once(ask, handle).await;
+                    let tally = TALLY
+                        .try_with(|t| t.try_borrow_mut().map(|mut t| std::mem::take(&mut *t)))
+                        .ok()
+                        .and_then(Result::ok)
+                        .unwrap_or_default();
+                    (result, answered_at(), tally)
+                }),
+            )
+            .await;
+        // REQ: DNS-011 (ADR-217) — drop on doubt: a validation that ends bogus, indeterminate or
+        // without an answer drops the kept answers it used from its handle's question cache, before
+        // a bogus answer is asked again (ADR-201, through a cache of its own), so that the next
+        // validation asks them again.
+        let doubtful =
+            !matches!(&result, Ok(v) if matches!(v.verdict, Verdict::Secure | Verdict::Insecure));
+        if doubtful {
+            handle.inner().cache.forget(&tally.used);
+        }
+        let own_ms = at.map_or(0, |at| {
+            u64::try_from(at.elapsed().as_millis()).unwrap_or(u64::MAX)
+        });
+        tracing::debug!(
+            name = %ask.qkey,
+            qtype = ask.q.qtype,
+            verdict = result.as_ref().map_or("no answer", |v| v.verdict.label()),
+            retry = handle.inner().without.is_some(),
+            questions = tally.total(),
+            kept = tally.kept(),
+            by_kind = %tally,
+            own_ms,
+            "DNSSEC: questions"
+        );
+        (result, at)
     }
 
     /// [`Self::validate`], inside the scope of its [`ANSWERED`].
@@ -557,6 +1109,11 @@ impl Validator {
         // A retry (ADR-201) gets what the deadline leaves, at most the same.
         let lookup = (budget * LOOKUP_SHARE.0 / LOOKUP_SHARE.1).min(left(deadline));
         let result = tokio::time::timeout(lookup, stream.next()).await;
+        // REQ: DNS-011, NFR-004 (ADR-217) — the lookup is over: a lookup that ran out of time stops
+        // here, with the questions it was asking. A question of the question cache it was leading
+        // would otherwise stay in flight, unasked, while the proof below runs, and the proof (or
+        // another validation) asking the same question would wait for it in vain.
+        drop(stream);
         // REQ: OBS-019 (ADR-201) — the member that answered this question, not another
         // validation's last lookup.
         let (upstream_id, attempts) = answered();
@@ -1500,6 +2057,9 @@ impl Validator {
             group: Arc::clone(group),
             budget,
             without: handle.inner().without,
+            stats: Arc::clone(&handle.inner().stats),
+            // REQ: DNS-011 (ADR-217) — the validating handle's question cache.
+            cache: Arc::clone(&handle.inner().cache),
         };
         for zone in zone_candidates(name).into_iter().take(MAX_ZONE_LEVELS) {
             let Ok(apex) = Name::from_ascii(format!("{zone}.")) else {
@@ -1518,6 +2078,7 @@ impl Validator {
             match ds {
                 Some((true, _)) => {}
                 Some((false, ttl)) => {
+                    let ttl = ds_kept_for(handle, &apex, ttl);
                     self.remember_insecure(Arc::as_ptr(group) as usize, zone, ttl);
                     return true;
                 }
@@ -1543,6 +2104,15 @@ async fn ask(
     rtype: RecordType,
     deadline: std::time::Instant,
 ) -> Option<Result<DnsResponse, NetError>> {
+    // REQ: DNS-011 (ADR-217) — a link's question is the validation's own: its answer becomes part of
+    // the served answer, so it is never answered from the question cache.
+    if let Some(n) = name_buf_of(name) {
+        let _ = TALLY.try_with(|t| {
+            if let Ok(mut t) = t.try_borrow_mut() {
+                t.own.push((n, u16::from(rtype)));
+            }
+        });
+    }
     let mut s = handle.send(request(name, rtype));
     match tokio::time::timeout(left(deadline), s.next()).await {
         Ok(Some(Err(e))) if is_transport(&e) => None,
@@ -2014,8 +2584,26 @@ async fn ds_signed(
     }
 }
 
+/// REQ: DNS-011 (ADR-217, ADR-184) — `ttl`, how long a DS denial for `apex` holds as the validation
+/// library gives it, no longer than the question cache of `handle` still keeps that answer. The
+/// library gives a record set it has validated before the TTL of that first validation, so a DS
+/// answer kept for a while would otherwise make a zone proven from it trusted beyond its records'
+/// TTL. Without a kept answer (one fetched now, or one that isn't kept), `ttl` as it is.
+fn ds_kept_for(handle: &DnssecDnsHandle<GroupHandle>, apex: &Name, ttl: Duration) -> Duration {
+    let Some(name) = name_buf_of(apex) else {
+        return ttl;
+    };
+    let key = Key::new(name, wayline_proto::rtype::DS, 1);
+    handle
+        .inner()
+        .cache
+        .remaining(&key, std::time::Instant::now())
+        .map_or(ttl, |left| ttl.min(left))
+}
+
 /// REQ: DNS-011 (ADR-184) — how long the records of a DS answer hold: the smallest TTL in its
-/// authority section (hickory lowers a validated record's TTL to what its signature allows).
+/// authority section (hickory sets a validated record's TTL to what its signature allowed when it
+/// first validated that record set; [`ds_kept_for`] bounds a reused one).
 fn proof_ttl(m: &Message) -> Duration {
     Duration::from_secs(u64::from(
         m.authorities.iter().map(|r| r.ttl).min().unwrap_or(0),
@@ -3905,15 +4493,105 @@ mod tests {
         )
         .unwrap();
         let stats = Arc::new(Stats::default());
+        let built_in = Validator::new(&[], Arc::clone(&stats));
         let v = Validator::new(&[], Arc::clone(&stats)).with_anchors_file(good.to_str());
         assert_eq!(v.anchor_count(), 1);
+        // REQ: DNS-011, DNS-009 — the anchors in use, as a reload compares them.
+        assert_eq!(
+            v.trust_anchor_keys(),
+            [AnchorKey {
+                owner: ".".to_owned(),
+                algorithm: 8,
+                key: ksk2024.clone(),
+            }]
+        );
+        assert_eq!(built_in.trust_anchor_keys().len(), 2);
         let bad = dir.join("bad.key");
         std::fs::write(&bad, "not a zone file").unwrap();
         let v = Validator::new(&[], Arc::clone(&stats)).with_anchors_file(bad.to_str());
         assert_eq!(v.anchor_count(), 2, "the built-in anchors stay");
+        assert_eq!(v.trust_anchor_keys(), built_in.trust_anchor_keys());
         let v = Validator::new(&[], stats).with_anchors_file(Some("/nonexistent/root.key"));
         assert_eq!(v.anchor_count(), 2);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// REQ: DNS-011 (T9.8) — `config check` warns when the trust anchors file holds keys of names
+    /// other than the root, and names them once each; a file of root keys only, one that doesn't
+    /// parse and one that can't be read get no warning.
+    #[test]
+    fn dns_011_config_check_warns_of_trust_anchors_of_other_names() {
+        // An Ed25519 key (algorithm 15) of 32 bytes of 0x11: it parses.
+        let line = |owner: &str| {
+            format!(
+                "{owner} 3600 IN DNSKEY 257 3 15 {}ERE=\n",
+                "ERER".repeat(10)
+            )
+        };
+        let dir = std::env::temp_dir().join(format!("tt-anchor-names-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = |name: &str, text: String| {
+            let p = dir.join(name);
+            std::fs::write(&p, text).unwrap();
+            p.to_str().unwrap().to_owned()
+        };
+        let root = file("root.key", line("."));
+        let mixed = file(
+            "mixed.key",
+            format!("{}{}{}", line("."), line("Example."), line("example.")),
+        );
+        let other = file("other.key", line("b.example."));
+        let junk = file("junk.key", "not a zone file".to_owned());
+        assert_eq!(trust_anchors_file_warnings(&root), Vec::<String>::new());
+        let w = trust_anchors_file_warnings(&mixed);
+        assert_eq!(w.len(), 1, "{w:?}");
+        assert!(
+            w[0].contains(&format!("`{mixed}`"))
+                && w[0].contains("(`example.`)")
+                && w[0].contains("names other than the root"),
+            "{w:?}"
+        );
+        let w = trust_anchors_file_warnings(&other);
+        assert!(w.len() == 1 && w[0].contains("`b.example.`"), "{w:?}");
+        assert_eq!(trust_anchors_file_warnings(&junk), Vec::<String>::new());
+        assert_eq!(
+            trust_anchors_file_warnings("/nonexistent/root.key"),
+            Vec::<String>::new()
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// REQ: DNS-011 (ADR-217) — every question a group handle sends sets DO and CD and carries no
+    /// client subnet, so the question cache's key (name, type, class) leaves out nothing that
+    /// changes the answer; and only NS, DS, DNSKEY and SOA questions of class IN are kept.
+    #[test]
+    fn dns_011_validator_questions_set_do_and_cd_without_a_client_subnet() {
+        use wayline_proto::rtype;
+        let name = NameBuf::from_presentation("example.com").unwrap();
+        for qtype in [rtype::NS, rtype::DS, rtype::DNSKEY, rtype::SOA, rtype::A] {
+            let q = validator_question(name, qtype, 1);
+            assert!(
+                q.name == name
+                    && (q.qtype, q.qclass) == (qtype, 1)
+                    && q.dnssec_ok
+                    && q.checking_disabled
+                    && q.client_subnet == 0,
+                "{qtype}: {q:?}"
+            );
+        }
+        let kept: Vec<bool> = [
+            (rtype::NS, 1),
+            (rtype::DS, 1),
+            (rtype::DNSKEY, 1),
+            (rtype::SOA, 1),
+            (rtype::A, 1),
+            (rtype::CNAME, 1),
+            (rtype::DS, 3),
+        ]
+        .into_iter()
+        .map(|(t, c)| keeps(t, c))
+        .collect();
+        assert_eq!(kept, [true, true, true, true, false, false, false]);
     }
 
     /// REQ: DNS-013 (T9.8) — why a bogus answer failed, from its signatures.

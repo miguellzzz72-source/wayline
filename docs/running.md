@@ -2073,12 +2073,22 @@ negative_trust_anchors = ["corp.example"]   # internal zones that aren't signed
     validated. Domains forwarded from the UI's "Send a domain to another server" set that
     automatically. An entry in `negative_trust_anchors` that isn't a domain name is left out
     (and logged); write internationalised names in their `xn--` form.
-- **Changing the setting:** a reload that changes `mode` empties the cache, and one that adds
-  or removes a negative trust anchor drops the cached names under it. An answer still being
-  fetched at that moment is served to its client but not cached.
+- **Changing the setting:** a reload that changes `mode`, or the trust anchors
+  (`trust_anchors_file`, or the keys in it), empties the cache, and one that adds or removes a
+  negative trust anchor drops the cached names under it. An answer still being fetched at that
+  moment is served to its client but not cached.
 - **Speed:** it works on cache misses only, and a validated answer is cached with its AD bit.
   The first lookup in a new zone fetches its keys, and a cold start fetches the root's and
-  the TLD's; after that they're cached.
+  the TLD's; after that the proofs of the keys are cached, and so are the validator's own
+  answers. The validator keeps its upstream group's answers to the NS, DS, DNSKEY and SOA
+  questions it asks itself (where a zone is cut, its DS, its keys, whether a name is a zone's
+  apex): for their TTL, no longer than their signatures are valid, and 15 minutes at most. So one
+  validation, or the next, doesn't ask the same question twice: a name three CNAMEs deep in an
+  unsigned zone asks the zone's NS and DS once instead of once per name in the chain, and
+  questions asked at the same moment (a device's A, AAAA and HTTPS questions for one name) share
+  them. Every answer it serves is validated again, as a fresh one is; a validation that ends bogus,
+  undecided or without an answer drops the answers it used, so the next one asks again; a client's
+  own question always goes upstream; and a reload starts it empty (ADR-217).
 - **A slow first lookup:** a validated miss waits as any miss does, the query budget plus
   100 ms (2.1 s by default). If its validation is still running then (a cold start with a
   slow upstream, or full recursion to distant servers), the client gets SERVFAIL with EDE 22
@@ -2089,7 +2099,19 @@ negative_trust_anchors = ["corp.example"]   # internal zones that aren't signed
   keys, the proofs, its own work), is in `wayline_stage_duration_seconds{stage="dnssec"}`,
   beside the wait for upstreams in `stage="upstream"` (validations that finished within the
   client's wait; one that asked nothing, for a zone already proven unsigned, isn't counted)
-  (ADR-202).
+  (ADR-202). Which questions the validator asked, and how long each kind waited, is in
+  `wayline_dnssec_questions_total{type}` and `wayline_dnssec_question_seconds_total{type}`:
+  `question` (the query's own), `ns`, `ds`, `dnskey` and `soa` (the lookups the proof of its answer
+  needs: where the zone is cut, its keys, whether a name is a zone's apex; a question of the
+  link-by-link validation below of one of those types counts there too), and `other` (any other
+  type: the link-by-link validation's CNAME and end questions). They count every validation, also
+  one that ends after the client's wait, and each question once however many upstreams the group
+  tries. With `WAYLINE_LOG=debug`, each validation also logs one line, `DNSSEC: questions`, with
+  the name and type, the verdict, whether it is a bogus answer's second validation (`retry`), its
+  questions by kind with the milliseconds each kind waited (`by_kind`, such as `question 1/310ms
+  ns 5/1490ms ds 1/12ms +3 kept`, where `+3 kept` are answers from the question cache below, or
+  from the same question in flight, also counted in `kept`), and its own time after the question's
+  answer arrived (`own_ms`) (ADR-216).
 - **A bogus answer from one upstream:** in a group with more than one upstream, an answer that
   ends bogus is validated once more through the other members, before it is refused (or, in
   `permissive`, served), within the same deadline, when another member's breaker is closed.
@@ -2158,7 +2180,13 @@ negative_trust_anchors = ["corp.example"]   # internal zones that aren't signed
   or SERVFAIL as for any upstream failure).
 - **Memory:** each upstream group's validation cache keeps at most 8,192 record-set proofs,
   about 13 MiB at most; the least recently used go first (ADR-196). A record set validated
-  again while its proof is still kept costs no key lookups.
+  again while its proof is still kept costs no key lookups. Each group's question cache (above)
+  keeps at most 2,048 answers and 4 MiB, and no answer over 4 KiB; when it's full, expired answers
+  go first, then the half that expires soonest. A bogus answer's second validation through the
+  other upstreams has a question cache of its own per upstream it leaves out, an eighth of that,
+  and never reads the group's (ADR-217). `wayline_dnssec_question_cache_total{type,result}`
+  counts its answers (`hit`) and the questions it could have answered that went upstream (`miss`),
+  and `wayline_dnssec_question_cache_entries` and `_bytes` what it keeps.
 - **Denials behind a CNAME:** the validation library checks a "no such record" or "no such
   name" proof against the name that was asked, but after a CNAME the proof is about the chain's
   last name (`www.paypal.com AAAA`). Before refusing such an answer, Wayline validates it
@@ -2201,7 +2229,7 @@ negative_trust_anchors = ["corp.example"]   # internal zones that aren't signed
   mode = "validate"
   trust_anchors_file = "/etc/wayline/root.key"
   ```
-  It replaces the built-in anchors; a file that can't be read or holds no key is logged and the built-in anchors stay. Automatic tracking of key changes (RFC 5011) isn't done (ADR-086).
+  It replaces the built-in anchors; a file that can't be read or holds no key is logged and the built-in anchors stay. The file is for the root's keys: `wayline config check` warns when it holds keys of other names, and names them. Automatic tracking of key changes (RFC 5011) isn't done (ADR-086).
 
 ## Clusters
 
@@ -3323,6 +3351,8 @@ Main metrics:
 | `wayline_queries_total{proto,status}` | queries by outcome: `cached`, `refreshed` (an expired answer given at once while it's refreshed), `forwarded`, `stale`, `local`, `special`, `blocked`, `refused`, `rate_limited`, `malformed`, `servfail`, `dropped` |
 | `wayline_query_duration_seconds{path}` | latency histogram per path (`cache`, `upstream`, `local`, `synthesized`) |
 | `wayline_stage_duration_seconds{stage}` | time spent waiting for upstreams, per query that waited (`stage="upstream"`); and, within it, the DNSSEC validation's own time for the query's own miss, after its answer arrived, per validated miss that finished before its answer (`stage="dnssec"`; one still running when its client's wait ends, and one that asked nothing, aren't counted here) |
+| `wayline_dnssec_questions_total{type}`, `wayline_dnssec_question_seconds_total{type}` | the DNSSEC validator's questions to the upstream group and the time they waited, by `type`: `question` (the query's own), `ns`, `ds`, `dnskey`, `soa` (the lookups the proof needs, and link-by-link questions of those types), `other` (any other type: link-by-link validation's CNAME and end questions); also those of a validation that ends after the client's wait. The seconds' rate over the questions' rate is the average wait per question |
+| `wayline_dnssec_question_cache_total{type,result}`, `wayline_dnssec_question_cache_entries`, `wayline_dnssec_question_cache_bytes` | the validator's question cache: its own NS, DS, DNSKEY and SOA questions by `type`, answered from it (`result="hit"`, also the outcome of the same question in flight) or sent upstream (`miss`); and the answers it keeps, and their bytes |
 | `wayline_responses_total{rcode}`, `wayline_queries_by_qtype_total{qtype}` | answers by RCODE; queries by type |
 | `wayline_cache_*` | hits, misses, stale answers served, prefetches, entries, bytes, evictions |
 | `wayline_upstream_requests_total{upstream,outcome}` | attempts per upstream, `outcome` = `success` or `failure` (timeouts, errors, SERVFAIL/REFUSED) |

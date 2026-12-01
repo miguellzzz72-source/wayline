@@ -1213,6 +1213,7 @@ fn render_mac_table(w: &mut PromWriter, neighbors: &wayline_policy::Neighbors) {
 /// REQ: DNS-011 — DNSSEC verdicts on forwarded answers (`spec/06` §5).
 fn render_dnssec(w: &mut PromWriter, s: &wayline_upstream::dnssec::Stats) {
     use std::sync::atomic::Ordering::Relaxed;
+    use wayline_upstream::dnssec::QuestionKind;
     let name = "wayline_dnssec_validation_total";
     let f = w.family(
         name,
@@ -1248,6 +1249,73 @@ fn render_dnssec(w: &mut PromWriter, s: &wayline_upstream::dnssec::Stats) {
     ] {
         f.sample(name, &[("result", result)], v.load(Relaxed));
     }
+    // REQ: OBS-001, DNS-011 (ADR-216) — the validator's own questions, by what they are for.
+    let name = "wayline_dnssec_questions_total";
+    let f = w.family(
+        name,
+        "counter",
+        "Questions the DNSSEC validator sent to the upstream group, by type: question (the query's own), ns, ds, dnskey and soa (lookups the proof of its answer needs, and link-by-link questions of those types), other (any other type: link-by-link validation's CNAME and end questions). Each counts once however many attempts the group makes, also when its validation ends after the client's wait.",
+    );
+    for k in QuestionKind::ALL {
+        f.sample(name, &[("type", k.label())], s.questions_of(k));
+    }
+    let name = "wayline_dnssec_question_seconds_total";
+    let f = w.family(
+        name,
+        "counter",
+        "Time the DNSSEC validator's questions waited on the upstream group, by type (as wayline_dnssec_questions_total). Rate over that family's rate: the average wait per question.",
+    );
+    for k in QuestionKind::ALL {
+        f.sample(name, &[("type", k.label())], s.question_seconds_of(k));
+    }
+    render_question_cache(w, s);
+}
+
+/// REQ: DNS-011, NFR-001 (ADR-217) — the DNSSEC validator's question cache: its answers and misses
+/// by type, and what it keeps.
+fn render_question_cache(w: &mut PromWriter, s: &wayline_upstream::dnssec::Stats) {
+    use std::sync::atomic::Ordering::Relaxed;
+    use wayline_upstream::dnssec::QuestionKind;
+    let name = "wayline_dnssec_question_cache_total";
+    let f = w.family(
+        name,
+        "counter",
+        "The DNSSEC validator's own NS, DS, DNSKEY and SOA questions, by type and by whether the validator's question cache answered them (hit: a kept answer, or the outcome of the same question another validation was asking) or they went to the upstream group (miss).",
+    );
+    for k in [
+        QuestionKind::Ns,
+        QuestionKind::Ds,
+        QuestionKind::Dnskey,
+        QuestionKind::Soa,
+    ] {
+        for (result, hit) in [("hit", true), ("miss", false)] {
+            f.sample(
+                name,
+                &[("type", k.label()), ("result", result)],
+                s.question_cache_of(k, hit),
+            );
+        }
+    }
+    w.family(
+        "wayline_dnssec_question_cache_entries",
+        "gauge",
+        "Answers kept in the DNSSEC validator's question caches (one per upstream group, and one per group and upstream a bogus answer's second validation leaves out).",
+    )
+    .sample(
+        "wayline_dnssec_question_cache_entries",
+        &[],
+        s.question_cache_entries.load(Relaxed),
+    );
+    w.family(
+        "wayline_dnssec_question_cache_bytes",
+        "gauge",
+        "Bytes of the answers kept in the DNSSEC validator's question caches.",
+    )
+    .sample(
+        "wayline_dnssec_question_cache_bytes",
+        &[],
+        s.question_cache_bytes.load(Relaxed),
+    );
 }
 
 /// REQ: CLU-007 — query-log ship mode, sending and receiving.
