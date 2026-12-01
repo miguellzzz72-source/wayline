@@ -943,6 +943,7 @@ impl ApiBackend {
                     // REQ: API-010 — names are resolved now, from the address, so naming or
                     // renaming a device relabels its history without rewriting the log.
                     client_name: device_name_at(&self.src, r.client_ip, r.ts_us / 1_000_000),
+                    by_client_id: false,
                     node: node.map(str::to_owned),
                     group: groups.get(usize::from(r.group)).map(|g| g.name.to_string()),
                     name: r.name.clone(),
@@ -1789,6 +1790,7 @@ impl Backend for ApiBackend {
                     ts_unix_micros: e.ts_us,
                     client: wayline_telemetry::agg::client_text(e.client_ip),
                     client_name: device_name(&src, e.client_ip),
+                    by_client_id: false,
                     group: groups.get(usize::from(e.group)).cloned(),
                     name: wayline_telemetry::event::dotted(&t.name),
                     qtype: qtype_name(e.qtype),
@@ -7792,3 +7794,9 @@ mod managed_base_tests;
 #[cfg(test)]
 #[path = "api_backend_client_id_tests.rs"]
 mod client_id_tests;
+
+// REQ: OBS-001, OBS-003, OBS-004, API-010, AGT-004 (ADR-231) — the query log's rows name a device
+// recognized by client ID, from this node's own history, at read time.
+#[cfg(test)]
+#[path = "api_backend_client_rows_tests.rs"]
+mod client_rows_tests;

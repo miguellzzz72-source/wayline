@@ -8046,12 +8046,25 @@ export interface components {
         QueryRow: {
             /** Format: int32 */
             answers: number;
-            /** @description Client address. */
+            /**
+             * @description REQ: OBS-001, API-010 (ADR-231) — `clientName` is a configured device that has a client ID,
+             *     found from this node's history of which device each number was: only for a row read from this
+             *     node's own query log (not a row another node shipped here), and not at query-log privacy
+             *     level 2 and above. A row older than the history, or from before the device had an ID, is not
+             *     named this way (it shows the address's name, if any). Absent when false.
+             */
+            byClientId?: boolean;
+            /**
+             * @description The address the query came from (for a device recognized by client ID behind a proxy or a
+             *     tunnel, the proxy's or the tunnel's).
+             */
             client: string;
             /**
              * @description The name shown for the client: a configured device's name, else what the router or mDNS
              *     reports for the address (or a Kubernetes workload's `namespace/kind/name`). Only a
              *     configured device's name works in a quick rule's `devices`; use the address for the others.
+             *     With `byClientId`, the device recognized by client ID that the query was recognized as, found
+             *     from this node's history of which device each number was; `client` stays the address.
              */
             clientName?: string | null;
             /** @description The client's primary group. */

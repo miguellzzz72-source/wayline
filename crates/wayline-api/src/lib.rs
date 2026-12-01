@@ -2010,8 +2010,10 @@ pub const MAX_QUERY_PAGE: usize = 1_000;
         (status = 503, body = Problem, description = "The query log is off.")))]
 async fn queries(
     State(b): State<Shared>,
+    ext: axum::http::Extensions,
     Query(p): Query<QueryParams>,
 ) -> Result<Json<QueryPage>, Problem> {
+    let _group = restricted_group(&ext);
     // REQ: OBS-028, CLU-007 (ADR-219) — a node's scope is read by the whole backend, which finds the
     // node's rows wherever they are kept (the parts a node in ship mode delivered are on another node).
     let whole = Arc::clone(&b);
@@ -2187,6 +2189,13 @@ async fn groups(State(b): State<Shared>) -> Json<Items<GroupInfo>> {
     })
 }
 
+/// REQ: AGT-004 — the group a group-restricted agent is limited to (`None`: no such limit).
+fn restricted_group(ext: &axum::http::Extensions) -> Option<String> {
+    ext.get::<auth::Principal>()
+        .and_then(|p| p.agent.as_ref())
+        .and_then(|a| a.group.clone())
+}
+
 /// Configured clients (devices) and how they're recognized.
 ///
 /// Each device's name, the IPs, CIDRs, MACs, or client IDs that identify it, and its groups in
@@ -2198,10 +2207,7 @@ async fn clients(
     ext: axum::http::Extensions,
 ) -> Result<impl IntoResponse, Problem> {
     // REQ: AGT-004 — a group-restricted agent sees its group's devices only.
-    let group = ext
-        .get::<auth::Principal>()
-        .and_then(|p| p.agent.as_ref())
-        .and_then(|a| a.group.clone());
+    let group = restricted_group(&ext);
     // REQ: CLU-004 (ADR-174) — both reads can wait for the cluster (a replica asks the primary
     // for the version, and every node for the identities): off the runtime's worker, in one
     // closure so they hold one pool thread.

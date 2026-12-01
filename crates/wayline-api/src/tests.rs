@@ -201,6 +201,7 @@ impl Backend for Fake {
             ts_unix_micros: from_us,
             client: "192.168.1.20".into(),
             client_name: None,
+            by_client_id: false,
             group: None,
             name: name.into(),
             qtype: "A".into(),
@@ -241,6 +242,7 @@ impl Backend for Fake {
             ts_unix_micros: 1_791_072_000_000_000,
             client: "192.168.1.20".into(),
             client_name: Some("tablet".into()),
+            by_client_id: false,
             group: Some("kids".into()),
             name: "ads.example.com".into(),
             qtype: "A".into(),
@@ -4798,6 +4800,41 @@ async fn agt_007_a_busy_apply_leaves_the_plan_to_apply_again() {
         .expect("the free apply answers within 30 s");
     assert_eq!(v["result"]["isError"], false, "{v}");
     assert_eq!(v["result"]["structuredContent"]["state"], "applied", "{v}");
+}
+
+// REQ: API-010, OBS-001 (ADR-231) — a query row's `byClientId` is in the JSON only when true, and a
+// row from a node that doesn't know the field reads as false.
+#[test]
+fn api_001_a_query_row_names_by_client_id_only_when_true() {
+    use crate::model::QueryRow;
+    let row = |by_client_id: bool| QueryRow {
+        time: "2026-10-04T12:00:00.000Z".into(),
+        ts_unix_micros: 1_791_072_000_000_000,
+        client: "10.0.0.1".into(),
+        client_name: Some("phone-a".into()),
+        by_client_id,
+        group: None,
+        name: "example.com".into(),
+        qtype: "A".into(),
+        status: "forwarded".into(),
+        rcode: Some("NOERROR".into()),
+        proto: "doh".into(),
+        list: None,
+        rule: None,
+        total_ms: 1.0,
+        upstream_ms: 0.5,
+        response_bytes: 60,
+        answers: 1,
+        node: None,
+    };
+    let off = serde_json::to_value(row(false)).unwrap();
+    assert!(off.get("byClientId").is_none(), "absent when false: {off}");
+    let on = serde_json::to_value(row(true)).unwrap();
+    assert_eq!(on["byClientId"], true, "{on}");
+    let older: QueryRow = serde_json::from_value(off).unwrap();
+    assert!(!older.by_client_id, "a peer's row without the field");
+    let newer: QueryRow = serde_json::from_value(on).unwrap();
+    assert!(newer.by_client_id);
 }
 
 // REQ: OBS-040, OBS-045 (ADR-225) — the Service health overview's tests, in their own file.

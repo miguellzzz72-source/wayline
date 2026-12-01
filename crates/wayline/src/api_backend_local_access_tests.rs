@@ -81,9 +81,22 @@ pub(super) fn apply(src: &Sources) {
 
 impl Node {
     /// A node whose config files are `file`, with a fresh temporary data directory.
-    pub(super) fn new(mut file: wayline_config::Config) -> Self {
+    pub(super) fn new(file: wayline_config::Config) -> Self {
+        Self::with_log(file, false)
+    }
+
+    /// [`Node::new`] with the query log on (the stats the writer would count): `/queries` reads
+    /// the segments in `<data>/qlog`, which a test writes with a `Builder`.
+    pub(super) fn new_logging(file: wayline_config::Config) -> Self {
+        Self::with_log(file, true)
+    }
+
+    fn with_log(mut file: wayline_config::Config, logging: bool) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let mut s = crate::http::tests::sources_in(dir.path());
+        if logging {
+            s.qlog = Some(Arc::new(wayline_store::qlog::Stats::default()));
+        }
         file.node.data_dir =
             wayline_config::SafeString::new(dir.path().to_str().unwrap()).unwrap();
         s.file_config = arc_swap::ArcSwap::from_pointee(file.clone());

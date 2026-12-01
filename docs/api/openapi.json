@@ -20742,16 +20742,20 @@
             "format": "int32",
             "minimum": 0
           },
+          "byClientId": {
+            "type": "boolean",
+            "description": "REQ: OBS-001, API-010 (ADR-231) — `clientName` is a configured device that has a client ID,\nfound from this node's history of which device each number was: only for a row read from this\nnode's own query log (not a row another node shipped here), and not at query-log privacy\nlevel 2 and above. A row older than the history, or from before the device had an ID, is not\nnamed this way (it shows the address's name, if any). Absent when false."
+          },
           "client": {
             "type": "string",
-            "description": "Client address."
+            "description": "The address the query came from (for a device recognized by client ID behind a proxy or a\ntunnel, the proxy's or the tunnel's)."
           },
           "clientName": {
             "type": [
               "string",
               "null"
             ],
-            "description": "The name shown for the client: a configured device's name, else what the router or mDNS\nreports for the address (or a Kubernetes workload's `namespace/kind/name`). Only a\nconfigured device's name works in a quick rule's `devices`; use the address for the others."
+            "description": "The name shown for the client: a configured device's name, else what the router or mDNS\nreports for the address (or a Kubernetes workload's `namespace/kind/name`). Only a\nconfigured device's name works in a quick rule's `devices`; use the address for the others.\nWith `byClientId`, the device recognized by client ID that the query was recognized as, found\nfrom this node's history of which device each number was; `client` stays the address."
           },
           "group": {
             "type": [

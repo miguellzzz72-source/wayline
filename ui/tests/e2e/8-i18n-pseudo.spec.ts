@@ -779,6 +779,8 @@ const QROWS = [
   QROW(1, { name: 'plain.example', status: 'forwarded', list: null, rule: null, group: null, node: null, totalMs: 38.5, upstreamMs: 35, clientName: null, client: '192.168.1.33' }),
   QROW(2, { name: 'refused.example', status: 'refused', rcode: 'REFUSED', list: null, rule: null, qtype: 'AAAA', totalMs: 0.1 }),
   QROW(3, { name: 'servfail.example', status: 'servfail', rcode: 'SERVFAIL', list: 'shadow', rule: 'rule-9', qtype: 'MX', totalMs: 1200, upstreamMs: 1190 }),
+  // REQ: OBS-001, FLT-005 (ADR-231) — a device recognized by client ID: its name, the tag and the address it came from.
+  QROW(4, { name: 'idrow.example', status: 'forwarded', list: null, rule: null, totalMs: 12.5, upstreamMs: 11, clientName: 'work-phone', byClientId: true, client: '10.0.0.1' }),
 ];
 
 test('api_012 pseudo locale leaves no literal text: the query log, filtered, live, empty and failing', async ({ page }) => {
@@ -802,6 +804,12 @@ test('api_012 pseudo locale leaves no literal text: the query log, filtered, liv
   await expect(page.locator('.drawer').first()).toBeVisible();
   await expect(page.getByTestId('explain-flow')).toBeVisible();
   expect(await leftovers(page), 'the why drawer of a logged query').toEqual([]);
+  await page.keyboard.press('Escape');
+  // The row of a device recognized by client ID is on the page above; its drawer has no explanation.
+  await page.locator('table.log tbody tr').filter({ hasText: 'idrow.example' }).locator('td:last-child button').click();
+  await expect(page.getByTestId('why-client-id')).toBeVisible();
+  await expect(page.getByTestId('quick-rule-form')).toBeVisible();
+  expect(await leftovers(page), 'the why drawer of a client ID row, with its quick rule form').toEqual([]);
   await page.keyboard.press('Escape');
   await open(page, `/queries?${filters}`, 'table.log tbody tr');
   await page.locator('.live-toggle input').check();

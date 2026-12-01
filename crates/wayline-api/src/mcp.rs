@@ -3156,6 +3156,35 @@ mod tests {
         assert!(!capped(&json!({"a": 1})).1);
     }
 
+    // REQ: AGT-006, API-010 (ADR-231) — what `search_queries` tells an agent about `client`: an
+    // address or a workload (a device without a client ID is a 400, so the text no longer says
+    // "device name"); the rows of a device recognized by client ID carry its name (`clientName`,
+    // `byClientId`) beside the address in `client`; searching by that name isn't available yet.
+    #[test]
+    fn agt_006_search_queries_text_says_where_a_client_id_device_is_named() {
+        let t = tools();
+        let tool = t.iter().find(|x| x.name == "search_queries").unwrap();
+        for word in ["byClientId", "clientName"] {
+            assert!(
+                tool.description.contains(word),
+                "{word}: {}",
+                tool.description
+            );
+        }
+        assert!(
+            !tool.description.contains("until it names"),
+            "{}",
+            tool.description
+        );
+        let client = (tool.input_schema)()["properties"]["client"]["description"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(!client.contains("device name"), "{client}");
+        assert!(client.contains("workload"), "{client}");
+        assert!(client.contains("address"), "{client}");
+    }
+
     #[test]
     fn agt_006_tool_arguments_become_rest_queries() {
         let t = tools();
