@@ -498,6 +498,36 @@
       "openWorldHint": false,
       "readOnlyHint": true
     },
+    "description": "Read-only. Is everything OK, and if not, what and since when? The Service health overview in brief (at most 4 KB): the health level (healthy, degraded, or severe) and its reasons in one sentence, a problem that started and cleared within the range, five signals (resolution and latency over the last 5 minutes against the service-level objectives, nodes answering DNS by their own checks, upstreams serving, distinct clients), the nodes whose part of the read is missing and why, and the 10 newest changes (configuration applied, restarts, upstreams benched, ...), each as its kind, node, time, and English sentence. Every reason is a code with parameters and the same in English; upstreams are named, never addressed. Complements health (every reason), cluster_status, upstream_health, and compare_nodes.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "range": {
+          "description": "Where an earlier problem and the changes are looked for (default 1h).",
+          "enum": [
+            "1h",
+            "6h",
+            "24h",
+            "7d"
+          ],
+          "type": "string"
+        },
+        "scope": {
+          "description": "Which nodes: cluster (default, every node), site:<name>, node:<name or ID>, or node:local (the node you're connected to). Nodes that don't answer within 2 s are listed in missingNodes.",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "name": "health_overview"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false,
+      "readOnlyHint": true
+    },
     "description": "Read-only. What would a list block if it were turned on? For each list in shadow mode (compiled and checked, never blocking): the queries it would have blocked since start, the devices, the names most often, and the last one. Use it to judge a new list before enforcing it (then plan_add_list or a config change to set mode = enforce).",
     "inputSchema": {
       "additionalProperties": false,

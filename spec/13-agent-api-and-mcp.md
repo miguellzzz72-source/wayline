@@ -41,6 +41,7 @@ Implement with the official Rust MCP SDK (`rmcp`) or a minimal compliant impleme
 | `list_effectiveness` | Hits, unique contribution, overlap, dead lists |
 | `find_anomalies` | New domains, NXDOMAIN storms, sweeps of private reverse names (`reverse_sweep`, with `stormMute` when a mute of storms covers the device; ADR-186), DGA-suspicious names, rate anomalies, per-domain volume anomalies, behavior drift, beaconing (OBS-013), with evidence, over a window; every node's, each with its ID and acknowledgement (OBS-014), optionally only unacknowledged |
 | `health` | One level for the deployment (healthy, degraded, severe) and every reason with its node and where to look (OBS-015) |
+| `health_overview` | The Service health overview in brief, at most 4 KB: the level and its reasons in one sentence, a problem that cleared within the range, the signals (resolution, latency, nodes answering, upstreams serving, distinct clients), the nodes whose part is missing and why, and the 10 newest changes, each as its kind, node, time and English sentence (OBS-040, OBS-045) |
 | `shadow_lists` | Per list in shadow mode: what it would have blocked (queries, devices, top names), to judge it before enforcing (OBS-018) |
 | `overblocking_suspects` | Blocked names someone seems to want (answered soon after a block, retry bursts), with the deciding lists (OBS-018) |
 | `upstream_checks` | Per node and upstream: DNSSEC verdicts, EDE codes returned, second-opinion outcomes, and the latest disagreements with both answers (OBS-019) |
