@@ -198,6 +198,50 @@ wait_answer 25502 10.0.0.5 40 || fail "the N-1 replica never got the version aft
 grep -q "canary node" "$E/p.log" || fail "the primary didn't stage the change"
 echo ok
 
+# REQ: FLT-005, CLU-010 (ADR-220) — `[[group]] nodes`: an N-1 build that doesn't have the key refuses a
+# version that sets it (its groups refuse unknown keys) and keeps serving its last; the write
+# warns first, naming that member; the N replica takes the same version. Only against a build from
+# before the key: one that has it takes it like the N replica does.
+if ! grep -aq "isn't a selector: use" "$OLD"; then
+  echo "== 6. a group with nodes: the N-1 replica refuses the version and keeps serving its last"
+  PCSRF=$(curl -sf -c "$E/jar2" -H 'content-type: application/json' \
+      -d '{"username":"admin","password":"e2e-password-123"}' http://127.0.0.1:29301/api/v1/auth/login 2>/dev/null \
+      | python3 -c 'import sys,json; print(json.load(sys.stdin)["csrfToken"])' 2>/dev/null || true)
+  if [ -z "$PCSRF" ]; then
+    ST=$(cat "$E/p/setup-token" 2>/dev/null || true)
+    [ -n "$ST" ] || fail "the N primary has no admin and no setup token"
+    PCSRF=$(curl -sf -c "$E/jar2" -H 'content-type: application/json' \
+        -d "{\"setupToken\":\"$ST\",\"username\":\"admin\",\"password\":\"e2e-password-123\"}" \
+        http://127.0.0.1:29301/api/v1/auth/setup | python3 -c 'import sys,json; print(json.load(sys.stdin)["csrfToken"])') \
+      || fail "couldn't set up the N primary's admin"
+  fi
+  curl -sf -b "$E/jar2" -X PUT -H "x-csrf-token: $PCSRF" -H 'content-type: application/json' \
+    'http://127.0.0.1:29301/api/v1/groups/x-site?dryRun=true' \
+    -d '{"nodes":["site:r"],"networks":["192.168.77.0/24"]}' > "$E/gw.json" || fail "the dry run of the group was refused: $(cat "$E/gw.json" 2>/dev/null)"
+  python3 - "$E/gw.json" <<'PY' || fail "the write didn't warn about the older replica: $(cat "$E/gw.json")"
+import json, sys
+d = json.load(open(sys.argv[1]))
+w = [x for x in d["warnings"] if "isn't known to" in x]
+assert w and "site r" in w[0] and "earlier version" in w[0], d["warnings"]
+PY
+  echo "  the write names the N-1 replica"
+  printf '\n[[group]]\nname = "x-site"\nnodes = ["site:r"]\nnetworks = ["192.168.77.0/24"]\n' >> "$E/p.toml"
+  edit 10.0.0.6
+  wait_answer 25503 10.0.0.6 10 || fail "the N canary didn't get the version with the group"
+  for _ in $(seq 12); do
+    a=$(q 25502 up.test)
+    [ "$a" = TIMEOUT ] && a=$(q 25502 up.test)
+    [ "$a" = 10.0.0.6 ] && fail "the N-1 replica took a version that sets nodes"
+    sleep 3
+  done
+  wait_answer 25501 10.0.0.6 10 || fail "the N primary doesn't serve the version"
+  [ "$(q 25502 up.test)" = 10.0.0.5 ] || fail "the N-1 replica stopped serving its last version"
+  grep -qi "nodes" "$E/r.log" || fail "the N-1 replica's log doesn't say why it refused"
+  stop_r; start_r "$NEW"
+  wait_answer 25502 10.0.0.6 40 || fail "the N replica didn't take the version with the group"
+  echo ok
+fi
+
 touch "$E/stop"; wait "$LOAD"; LOAD=
 read -r ok sent < "$E/load.txt"
 echo "client with two servers: $ok of $sent queries answered"

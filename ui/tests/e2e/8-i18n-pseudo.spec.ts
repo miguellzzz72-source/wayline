@@ -1072,9 +1072,9 @@ const GROUP_CARDS = {
     { blockAnswerIps: [], blockMode: 'null_ip', blockTtlSeconds: 60, blocked24h: 2400, blockedServices: [], color: '#4c9ffe', devicesThisHour: 8, dns64: false, dns64Prefix: null, filterAaaa: false, lists: null, name: 'default', networks: [], pausedUntilUnixSeconds: null, priority: 0, queries24h: 12000, rebindingProtection: false, rewrites: [], safeSearch: false, schedules: [], schedulesOn: [], upstreams: null, youtubeRestrict: null },
     {
       blockAnswerIps: ['203.0.113.0/24'], blockMode: 'nxdomain', blockTtlSeconds: 30, blocked24h: 1500, blockedServices: ['streamco', 'chatapp'], color: '#e8590c', devicesThisHour: 3, dns64: true, dns64Prefix: null, filterAaaa: true, lists: ['ads', 'porn'], name: 'kids',
-      networks: ['192.168.2.0/24'], pausedUntilUnixSeconds: Date.parse(T0) / 1000 + 1800, priority: 10, queries24h: 6000, rebindingProtection: true, rewrites: [{ domain: 'nas.lan', answer: '192.168.1.5' }], safeSearch: true, schedules: ['bedtime', 'homework'], schedulesOn: ['bedtime'], upstreams: 'quad9-only', youtubeRestrict: 'moderate',
+      networks: ['192.168.2.0/24'], nodes: ['site:home1', 'site:home2'], pausedUntilUnixSeconds: Date.parse(T0) / 1000 + 1800, priority: 10, queries24h: 6000, rebindingProtection: true, rewrites: [{ domain: 'nas.lan', answer: '192.168.1.5' }], safeSearch: true, schedules: ['bedtime', 'homework'], schedulesOn: ['bedtime'], upstreams: 'quad9-only', youtubeRestrict: 'moderate',
     },
-    { blockAnswerIps: ['10.0.0.0/8'], blockMode: 'null_ip', blockTtlSeconds: 60, blocked24h: 0, blockedServices: [], color: '#2f9e44', devicesThisHour: 0, dns64: true, dns64Prefix: '64:ff9b:1::/96', filterAaaa: false, lists: [], name: 'guests', networks: [], pausedUntilUnixSeconds: null, priority: 5, queries24h: 0, rebindingProtection: false, rewrites: [], safeSearch: true, schedules: [], schedulesOn: [], upstreams: null, youtubeRestrict: 'off' },
+    { blockAnswerIps: ['10.0.0.0/8'], blockMode: 'null_ip', blockTtlSeconds: 60, blocked24h: 0, blockedServices: [], color: '#2f9e44', devicesThisHour: 0, dns64: true, dns64Prefix: '64:ff9b:1::/96', filterAaaa: false, lists: [], name: 'guests', networks: [], nodes: ['site:home2'], pausedUntilUnixSeconds: null, priority: 5, queries24h: 0, rebindingProtection: false, rewrites: [], safeSearch: true, schedules: [], schedulesOn: [], upstreams: null, youtubeRestrict: 'off' },
   ],
 };
 const WL_MANY = Array.from({ length: 10 }, (_, i) => wload({ key: `work/deploy/app${i}`, name: `work/deploy/app${i}`, namespace: 'work', group: 'kids', pods: [{ name: `app${i}-0`, addresses: [`10.43.0.${i + 1}`] }] }));
@@ -1089,6 +1089,8 @@ test('api_012 pseudo locale leaves no literal text: clients, with workloads, rou
         { name: 'work-pc', match: ['192.168.1.20', 'a4:5e:60:12:34:56'], groups: ['kids'], effectiveGroups: ['kids'], groupsFrom: 'client', source: 'api', identity: null, kind: null },
         { name: 'den-tv', match: ['192.168.1.30'], groups: [], effectiveGroups: [], groupsFrom: 'network', source: 'file', identity: null, kind: null },
         { name: 'hall-cam', match: ['192.168.1.31'], groups: [], effectiveGroups: ['guests'], groupsFrom: 'default', source: 'api', identity: null, kind: null },
+        // REQ: FLT-005 (ADR-220) — an address whose group depends on the site of the node that answers.
+        { name: 'attic-tv', match: ['192.168.1.50'], groups: [], effectiveGroups: [], groupsFrom: 'site', groupsBySite: [{ site: 'home1', groups: ['kids'] }, { site: 'home2', groups: ['guests'] }, { groups: ['default'] }], source: 'api', identity: null, kind: null },
       ]),
     }),
   );
