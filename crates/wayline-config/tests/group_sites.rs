@@ -56,7 +56,48 @@ fn clu_010_group_nodes_not_written_when_empty() {
     assert_eq!(json["nodes"], serde_json::json!(["site:home1"]));
 }
 
-// REQ: FLT-005 (ADR-220, D1) — the only selector is `site:` with a name.
+// REQ: CLU-010, FLT-005 (ADR-220) — a configuration with groups and no `nodes` is shared as exactly the
+// bytes the build before the key shared (so a replica one version behind still reads it, and every
+// hash of it is what it was). `BEFORE` is what the last build without the key wrote for this
+// configuration (taken from that build, not from this one).
+#[test]
+fn clu_010_groups_without_nodes_are_shared_as_the_build_before_shared_them() {
+    const GROUPS: &str = r##"
+[[group]]
+name = "kids"
+priority = 10
+block_ttl = 120
+networks = ["192.168.20.0/24", "fd00:20::/64"]
+color = "#3b82f6"
+safe_search = true
+rebinding_protection = true
+rebinding_allow = ["plex.direct"]
+block_answer_ips = ["10.0.0.0/8"]
+filter_aaaa = true
+
+[[group.rewrite]]
+domain = "tv.home.arpa"
+answer = "192.168.20.5"
+
+[[group]]
+name = "guests"
+networks = ["192.168.30.0/24"]
+
+[[group]]
+name = "plain"
+
+[[client]]
+name = "tv"
+match = ["192.168.20.5"]
+groups = ["kids"]
+"##;
+    const BEFORE: &str = r##"{"client":[{"groups":["kids"],"match":["192.168.20.5"],"name":"tv"}],"group":[{"block_answer_ips":["10.0.0.0/8"],"block_mode":"null_ip","block_ttl":120,"color":"#3b82f6","ede":"blocked","ede_text":true,"filter_aaaa":true,"name":"kids","networks":["192.168.20.0/24","fd00:20::/64"],"priority":10,"rebinding_allow":["plex.direct"],"rebinding_protection":true,"rewrite":[{"answer":"192.168.20.5","domain":"tv.home.arpa"}],"safe_search":true},{"block_mode":"null_ip","block_ttl":60,"ede":"blocked","ede_text":true,"name":"guests","networks":["192.168.30.0/24"],"priority":0},{"block_mode":"null_ip","block_ttl":60,"ede":"blocked","ede_text":true,"name":"plain","priority":0}]}"##;
+    let cfg = load_str(GROUPS).unwrap().config;
+    let now = serde_json::to_string(&wayline_config::shared::shared_part(&cfg)).unwrap();
+    assert_eq!(now, BEFORE);
+}
+
+// REQ: FLT-005 (ADR-220) — the only selector is `site:` with a name.
 #[test]
 fn flt_005_a_selector_must_be_a_site_with_a_name() {
     for bad in [
@@ -88,8 +129,8 @@ fn flt_005_a_selector_must_be_a_site_with_a_name() {
     );
 }
 
-// REQ: FLT-005 (ADR-220, D5) — the same network in two groups: only for groups that have site
-// selectors only, with sites that don't overlap.
+// REQ: FLT-005 (ADR-220) — the same network in two groups: only for groups that all have site
+// selectors, with sites that don't overlap.
 #[test]
 fn flt_005_same_network_allowed_only_for_disjoint_sites() {
     // Disjoint sites: fine.
@@ -166,7 +207,7 @@ networks = ["10.1.0.0/16"]
     );
 }
 
-// REQ: FLT-005 (ADR-220, D5) — a group with `nodes` and no `networks` is the default of its sites:
+// REQ: FLT-005 (ADR-220) — a group with `nodes` and no `networks` is the default of its sites:
 // one per site.
 #[test]
 fn flt_005_two_site_defaults_for_one_site_refused() {
@@ -261,24 +302,41 @@ fn flt_005_reused_range_with_address_keyed_device_warns() {
     assert!(!w.iter().any(|m| m.contains("every site")), "{w:?}");
 }
 
-// REQ: FLT-006, FLT-005 (ADR-183, ADR-220) — a site default while `router_macs` is on says how the
-// MAC addresses routers report identify devices there.
+// REQ: FLT-006, FLT-005 (ADR-183, ADR-220) — a site default says how the MAC addresses routers
+// report identify devices there, while `router_macs` is on and a `[[client]]` is named by a MAC
+// address (otherwise no router's MAC list identifies anything, and there is nothing to say).
 #[test]
 fn flt_006_site_default_with_router_macs_warns() {
-    let cfg = |macs: bool| {
+    let cfg = |macs: bool, client: &str| {
         format!(
-            "[clients]\nrouter_macs = {macs}\n\n[[group]]\nname = \"home1\"\nnodes = [\"site:home1\"]\n"
+            "[clients]\nrouter_macs = {macs}\n\n[[group]]\nname = \"home1\"\nnodes = [\"site:home1\"]\n{client}"
         )
     };
-    let w = warnings(&cfg(true));
+    let by_mac = "\n[[client]]\nname = \"tv\"\nmatch = [\"aa:bb:cc:dd:ee:ff\"]\n";
+    let w = warnings(&cfg(true, by_mac));
     assert!(
         w.iter().any(|m| m.starts_with("group[0]")
-            && m.contains("MAC addresses that routers report identify devices only at the site of the router that listed them")),
+            && m.contains("MAC addresses that routers report identify devices only at the site of the router that listed them")
+            && m.contains("list each site's networks in groups with `nodes`, or set `router_macs = false`")),
         "{w:?}"
     );
-    let w = warnings(&cfg(false));
+    let w = warnings(&cfg(false, by_mac));
     assert!(!w.iter().any(|m| m.contains("MAC addresses")), "{w:?}");
+    // No device named by a MAC address: nothing a router's MAC list could identify.
+    for client in [
+        "",
+        "\n[[client]]\nname = \"tv\"\nmatch = [\"192.168.9.9\"]\n",
+        "\n[[client]]\nname = \"tv\"\nmatch = [\"id:tv-1\"]\n",
+    ] {
+        let w = warnings(&cfg(true, client));
+        assert!(
+            !w.iter().any(|m| m.contains("MAC addresses")),
+            "{client}: {w:?}"
+        );
+    }
     // A group that lists networks isn't a site default.
-    let w = warnings(&format!("{TWO_HOMES}\n[clients]\nrouter_macs = true\n"));
+    let w = warnings(&format!(
+        "{TWO_HOMES}\n[clients]\nrouter_macs = true\n{by_mac}"
+    ));
     assert!(!w.iter().any(|m| m.contains("site default")), "{w:?}");
 }
