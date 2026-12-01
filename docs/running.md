@@ -36,6 +36,22 @@ dig @127.0.0.1 -p 5300 example.com
 ```
 Defaults without `[[listen]]`: UDP and TCP port 53 on `0.0.0.0` and `[::]`, with one worker thread per available CPU (container CPU limits are respected). Ports below 1024 need root or `CAP_NET_BIND_SERVICE`. DoT, DoH, DoQ, and DoH3 listeners are described in "[Encrypted DNS for your devices](#encrypted-dns-for-your-devices-dot-doh-and-doq)".
 
+<!-- index:begin -->
+## Where to find things
+Some topics have a page of their own, listed here; the rest is on this page, below. The headings of a topic that moved stay on this page and point to its new place.
+
+- [Running on Kubernetes](running/kubernetes.md): The Helm chart, scaling the resolver pods, and Kubernetes workloads as devices.
+- [Monitoring and alerts](running/monitoring.md): Charts and maps, the query log, service-level objectives, checks, OpenTelemetry and dnstap, device anomalies and alerts.
+- [Web UI, API and agents](running/web-ui-api-and-agents.md): The web UI and its health views, the API and the command line client, and the tools and plans for AI agents.
+- [Users, roles and sign-in](running/users-and-sign-in.md): The first admin, roles, API tokens, two-factor and OpenID Connect sign-in, and the audit log.
+
+**In trouble?**
+- Port 53 is already in use: [Raspberry Pi and Linux](#raspberry-pi-and-linux)
+- A node stops answering: [When a node stops answering (the watchdog)](#when-a-node-stops-answering-the-watchdog)
+- You want to ask for help: [Support package](#support-package)
+- What a client gets when a query can't be answered: [Error responses](#error-responses)
+<!-- index:end -->
+
 ## Container image
 `ghcr.io/miguellzzz72-source/wayline:latest` is the newest stable release (also `:X.Y.Z`, `:X.Y`, and `:X`; `:edge` is built from every commit on `main`), for `linux/amd64`, `linux/arm64` (Raspberry Pi 3/4/5 with a 64-bit OS), and `linux/arm/v7` (32-bit Pi OS). It contains one static binary, CA certificates, and time-zone data, about 13 MiB compressed, with no shell. It runs as user `65532:65532`.
 ```sh
@@ -313,255 +329,16 @@ The addresses are the ones in the dump, as they are in a static (non-relocated) 
 
 **Metrics:** `wayline_watchdog_enabled`, `wayline_watchdog_check_age_seconds{check="runtime"|"listener"}` (seconds since each check last passed: near `stall_secs` means the node is about to be called stuck), `wayline_watchdog_last_action_timestamp_seconds`, and `wayline_watchdog_restart_cap_reached_total` (stalls that found the restart limit used up).
 
+<!-- stubs:begin Kubernetes (Helm) -->
 ## Kubernetes (Helm)
-The chart is published with every release as an OCI artifact (k8s 1.26+, amd64 and arm64).
-Use a release version, or `0.1.0-edge.<n>` builds that follow `main`. Its source is in
-`deploy/helm/wayline`, and `helm install wayline deploy/helm/wayline` from a checkout works too:
-```sh
-helm install wayline oci://ghcr.io/miguellzzz72-source/charts/wayline --version <version> \
-  -n wayline --create-namespace \
-  --set service.dns.annotations."metallb\.universe\.tf/loadBalancerIPs"=192.168.1.53
-kubectl -n wayline get svc wayline-dns          # EXTERNAL-IP: point clients (DHCP) here
-```
-**Every option** is in the chart's commented values file:
-`helm show values oci://ghcr.io/miguellzzz72-source/charts/wayline --version <version> > values.yaml`
-(or [`deploy/helm/wayline/values.yaml`](../deploy/helm/wayline/values.yaml); the site's
-[Helm values](https://miguellzzz72-source.github.io/wayline/helm-values.html) page lists each key
-with its default). Keep only what you change in your own file and install with `-f my-values.yaml`;
-the chart's schema rejects a mistyped value with its path.
-- **One LoadBalancer Service, UDP and TCP 53**, with `externalTrafficPolicy: Local` so the query log and per-device rules see real client addresses (verified in CI: a query through the LoadBalancer is logged with the sender's address). `Cluster` hides clients behind node addresses, and the install notes warn about it. Use your LB's annotation for a fixed IP: MetalLB `metallb.universe.tf/loadBalancerIPs`, Cilium `io.cilium/lb-ipam-ips`, kube-vip `kube-vip.io/loadbalancerIPs`.
-- **`hostNetwork: true`** answers on port 53 of the node itself (no LoadBalancer, MAC addresses visible). Binding 53 there needs root with only `NET_BIND_SERVICE` kept; on Ubuntu nodes turn off systemd-resolved's stub listener first. k3s's CoreDNS doesn't conflict.
-- **The UI and API**: `service.api.type: LoadBalancer`, or `ingress.enabled` with `ingress.host` (set `[api] trusted_proxies` in `config` to your ingress's network; with `disable_local_login`, read **Break-glass sign-in** under Users and sign-in first: where the ingress hides the client address, address checks can't be trusted).
-- **Configuration**: `config:` is merged after the chart's own settings (listeners, data directory, ports): upstreams, lists, groups, `[auth.oidc]`, everything in `docs/configuration.md`.
-- **Secrets**: `auth.bootstrapAdmin.existingSecret` creates the first admin (keys `username` and `password` or `password-hash`); `secretMounts` mounts Secrets at `/etc/wayline-secrets/<name>` (for example an OIDC `client_secret_file`).
-- **Monitoring**: `serviceMonitor.enabled`, `prometheusRule.enabled` (down, all upstreams down, SERVFAIL rate, lists whose last good copy is over 48 hours old and whose latest refresh failed, lists that have never loaded, dropped telemetry, masked client IPs, device anomalies), and `grafanaDashboard.enabled` (a ConfigMap for the Grafana sidecar).
-- **`networkPolicy.enabled`** limits who may query (`dnsFrom`), reach the UI (`apiFrom`), and scrape (`metricsFrom`).
-- **Encrypted DNS**: `encrypted.dot.enabled` (853), `encrypted.doh.enabled` (443, plus `encrypted.doh.http3`), and `encrypted.doq.enabled` add DoT, DoH, and DoQ to the DNS Service; the certificate comes from `encrypted.tls.secretName` or a cert-manager `Certificate` (`encrypted.tls.certManager.issuerRef` and `dnsNames`; add a wildcard for client IDs) and is reloaded when renewed. `encrypted.proxyProtocol` accepts PROXY protocol v2 on TCP, DoT, and DoH.
-- **One replica or many.** `mode: allInOne` (the default) is one StatefulSet with a volume for lists, the query log, and users. **`mode: scaled`** adds resolver pods:
-  ```sh
-  helm install wayline deploy/helm/wayline -n wayline --set mode=scaled --set resolvers.replicas=3
-  ```
-  - The StatefulSet becomes the cluster's **controller**: it creates the cluster on first start, keeps the volume, and serves the UI and API.
-  - Each **resolver pod** joins it automatically with a Secret the chart generates (48 random characters; with `cluster.bootstrapSecret.existingSecret`, use at least 32, or the log warns). It takes the controller's configuration and compiled lists, and ships its query log to the controller's volume.
-  - Resolver pods are trusted less than the controller: they never get the cluster's signing key, can't vote or be promoted, can't step the primary down, and can't change anything on other nodes (forward configuration changes, pause blocking, or flush caches). Make those changes on the controller.
-  - A resolver pod reports ready only once it has the configuration, so it never answers unfiltered. Pods come and go: one that's gone for `resolvers.ephemeralTtlSeconds` (default 600) leaves the cluster's list of nodes. The Cluster page shows them grouped by site ("k8s: 3 resolver pods").
-  - The DNS Service spreads queries over the controller and every resolver pod.
-  - **A node outside Kubernetes** (a Pi) can join the same cluster:
-    - expose the cluster port with `cluster.service.type: LoadBalancer`;
-    - list that address in `cluster.advertise` (e.g. `["https://192.168.5.100:9443"]`);
-    - create a token on the controller (`kubectl exec sts/wayline -- wayline cluster token create --url https://192.168.5.100:9443 -c /etc/wayline/00-chart.toml -c /etc/wayline/10-values.toml -c /etc/wayline/20-controller.toml`);
-    - then run `wayline cluster join <token>` on the Pi.
-  - **Staged rollouts** (off by default): `cluster.rollout.canaries: [ephemeral]` gives each change
-    to the resolver pods (with the controller) first and to a node outside Kubernetes after a
-    5-minute bake, pinning the cluster back if the pods start failing. See
-    [Rolling a change out in stages](#rolling-a-change-out-in-stages).
-  - With Argo CD (which can't keep a generated Secret stable), create the join Secret yourself and set `cluster.bootstrapSecret.existingSecret`. A changed secret applies without restarting the controller.
-  - `daemonSet` (host-network resolvers on every node) comes later.
-  - **Don't raise the replica count of a workload that shares one volume.** Every copy would
-    share one node identity, `state.db`, and query log. Each Wayline process locks its data
-    directory (`<data_dir>/wayline.lock`) for as long as it runs. A second process pointed at
-    the same directory waits up to 10 s for it, then exits with an error naming the holder (pid,
-    host or pod, and since when). The lock is released when the process exits, even after a
-    crash. Use `mode: scaled` for more pods. With your own manifests, give a single-volume
-    Deployment `strategy: Recreate`, or the new pod can't start until the old one stops.
+Moved to [Running on Kubernetes](running/kubernetes.md#kubernetes-helm).
 
 ### Scaling in Kubernetes
-- **`allInOne` or `scaled`.** `allInOne` is one pod with one volume. It's simple, and it's
-  enough for a home network: one pod answers tens of thousands of queries per second.
-  `scaled` adds resolver pods for availability: a pod can restart or move while the others keep
-  answering. The controller keeps the volume (users, the query log, lists) and the
-  configuration. Resolver pods hold no state, so add or remove them freely
-  (`resolvers.replicas`).
-- **Don't raise `replicas` on a workload with one volume.** The pods would share one node
-  identity, `state.db`, and query log. The data-directory lock stops the second pod (see
-  above), so use `mode: scaled` instead.
-- **Each pod has its own cache and rate limits.** A new pod starts with an empty cache, so its
-  hit rate is low for its first minutes. The Cluster page shows each pod's hit rate. Per-client
-  rate limits apply per pod, so a client spread over three pods can send up to three times the
-  limit.
-- **Spread the pods.** With `externalTrafficPolicy: Local` (needed to see real client
-  addresses), each Kubernetes node sends queries only to its own pods. Use
-  `resolvers.affinity` (for example podAntiAffinity on `app.kubernetes.io/component: resolver`)
-  to put them on different nodes. The Cluster page's **Load balance** check flags a pod that
-  takes more than twice its fair share of its site's queries.
-- **What one Kubernetes node protects against:** a pod crash, an upgrade, or a pod being
-  rescheduled. The other pods keep answering. It doesn't protect against the node itself going
-  down. For that, run pods on several nodes, or add a node outside Kubernetes (a Pi) as a
-  replica that clients use as their second DNS server.
-- **On the Cluster page**, the topology shows each site with its nodes and its pods grouped by
-  Kubernetes node. Each line's thickness is that node's share of the queries; amber means not
-  ready or behind on configuration, and red means down. Select a pod to jump to its row (pod
-  name, Kubernetes node, share of queries, cache, and restarts) and its machine. The events
-  count pods joining, pods gone, and restarts in the last hour.
-- **One IP for DNS, the UI, and the cluster port.** Don't give the `api` or cluster Service
-  the DNS Service's IP (Cilium's `lb-ipam-sharing-key`, MetalLB's `allow-shared-ip`). With
-  `externalTrafficPolicy: Local`, both only share an IP between Services that select the same
-  pods. In `mode: scaled` the DNS Service also selects the resolver pods, so it loses the IP
-  and DNS stops on that address. Instead set `service.dns.alsoServe.api: true` (and
-  `.cluster: true` for a node outside Kubernetes). The DNS Service then carries those ports
-  too, but only the controller listens on them. Keep `service.api` on `ClusterIP` (it still
-  serves the ingress). The install notes warn when an `api` or cluster Service is a
-  LoadBalancer in scaled mode.
-  - **With pods on more than one node, take care.** With `externalTrafficPolicy: Local`, the
-    load balancer announces the IP from a node that has a ready pod of that Service, and that
-    node delivers only to its own pods. If it's a node that runs only a resolver pod, DNS on
-    port 53 keeps working but the UI and cluster ports go nowhere, and which node announces can
-    change after any restart. A node outside Kubernetes that joined through that address then
-    can't reach the controller.
-  - **Safe setups:** a single-node cluster; the controller on every node that can announce
-    the address (`affinity`); a LoadBalancer Service with its own address for the port
-    (`cluster.service.type: LoadBalancer` for the cluster port, with the nodes' `--url` pointing
-    at it, and `service.api.type: LoadBalancer` or an ingress for the UI); or no resolver pods
-    (`resolvers.replicas: 0`). The install notes warn when `alsoServe` is combined with
-    `externalTrafficPolicy: Local` and resolver pods.
-- **Pods that shut down leave the cluster.** On SIGTERM (scaled in, replaced by a rollout,
-  or deleted) a resolver pod tells the controller it's leaving, and it's dropped from the
-  Cluster page at once (event **Left**). A pod that dies without shutting down (a crash, an
-  out-of-memory kill, a lost node) can't say so: it shows as down and expires after
-  `resolvers.ephemeralTtlSeconds`, as before. Only resolver pods leave this way; the
-  controller and nodes outside Kubernetes stay members across restarts.
-- **Rollouts without lost lookups.** On shutdown a pod reports not ready, then keeps answering
-  for `drainDelaySeconds` (default 5; passed as `WAYLINE_DRAIN_DELAY_SECS`, which is
-  `[node] drain_delay_secs`) while the Service stops
-  sending it queries, and only then stops. Outside Kubernetes the default is 0.
-- **Metrics.** With `serviceMonitor.enabled`, Prometheus scrapes the controller and every
-  resolver pod (a headless `<release>-resolver-metrics` Service), so query, SERVFAIL, and
-  latency metrics cover all the traffic, and so do the alerts and SLO rules of
-  `prometheusRule.enabled` (both jobs, `<release>-metrics` and `<release>-resolver-metrics`;
-  before 0.5.0 they watched only the controller). With the kube-prometheus-stack
-  chart, give the rules its `release` label so Prometheus loads them
-  (`prometheusRule.labels: {release: <its release name>}`). On the controller, per member:
-  `wayline_cluster_peer_info{kube_node, pod}`,
-  `wayline_cluster_peer_queries_per_second`, `wayline_cluster_peer_cache_hit_ratio`, and
-  `wayline_cluster_peer_restarts`, per member.
+Moved to [Running on Kubernetes](running/kubernetes.md#scaling-in-kubernetes).
 
 ### Kubernetes workloads as devices
-Your cluster's pods can be devices like any laptop or TV: named by the workload that runs
-them, grouped, filtered, and watched. Wayline reads each pod's owner and calls the pod's
-address by its **workload**: `media/deploy/jellyfin` for the Deployment `jellyfin` in the
-namespace `media`, and likewise `sts`, `ds`, `job`, `cronjob` (every run of a CronJob is one
-device), and `pod` for a bare pod. A Deployment's three replicas are one device, before and
-after every rollout, so its top domains, anomaly baseline, rhythm, and timeline carry on when
-its pods are replaced.
-
-A new pod often asks DNS before Kubernetes reports its address. The query log still names those
-first queries by the workload. The dashboard and the anomaly engine wait up to 2 seconds for an
-address they don't know yet, so a CronJob's short runs count under the CronJob. While this is on,
-those numbers run up to 2 seconds behind for devices outside the cluster. A restart of
-Wayline keeps all of it: each node saves its workload counts hourly and at shutdown
-(`workload-counts.json` in the data directory), and the restored top lists name workloads, not
-the pods' addresses.
-
-Turn it on in the chart's values:
-```yaml
-kubernetes:
-  enabled: true
-  clusterDns: 10.43.0.10     # kubectl -n kube-system get svc kube-dns -o jsonpath='{.spec.clusterIP}'
-  podCidr: 10.42.0.0/16      # optional: PTR lookups for pod and Service addresses go to CoreDNS too
-  serviceCidr: 10.43.0.0/16  #   (leave both out if the nodes' own DNS includes Wayline, below)
-service:
-  dns:
-    clusterIP: 10.43.0.53    # a fixed address inside the Service network, for the kubelet setting
-```
-The controller (or the `allInOne` pod) then gets a service-account token and a ClusterRole that
-can only `get`, `list`, and `watch` pods and namespaces. Resolver pods get no token. The
-controller sends the workload table to every node in the cluster (a Pi included, so it names
-the rows it ships), and the nodes ask for it again every minute. The chart also sends
-`cluster.local` (and the reverse zones of `podCidr` and `serviceCidr`) on to CoreDNS, so
-Service names keep working. That route is `node_only` (CLU-006): a Pi in the same cluster
-doesn't get it, since it can't reach CoreDNS, and answers `cluster.local` like any other name.
-Set Kubernetes options through these values, not as a `[kubernetes]` table in `config`: the
-chart writes that table.
-
-**Pods must ask Wayline directly.** If they ask CoreDNS and CoreDNS forwards to
-Wayline, every query comes from CoreDNS's address. Two ways to do it:
-1. **The whole cluster (recommended).** Point the kubelet's cluster DNS at Wayline's DNS
-   Service first and CoreDNS second. On k3s, in `/etc/rancher/k3s/config.yaml` on every
-   node, then restart k3s:
-   ```yaml
-   kubelet-arg:
-     - "cluster-dns=10.43.0.53,10.43.0.10"   # service.dns.clusterIP, then CoreDNS
-   ```
-   Use `kubelet-arg`, not k3s's own `cluster-dns` option, which also moves CoreDNS's
-   Service (k3s keeps its own value in the kubelet's configuration file, and the flag wins).
-   Restarting k3s leaves running pods running; new pods use the setting, so restart workloads
-   (`kubectl -n media rollout restart deploy`) to move the ones that are running. On kubeadm
-   clusters, set `clusterDNS` in the kubelet's configuration. Wayline keeps answering
-   the cluster's names through CoreDNS, so Services resolve as before. CoreDNS second keeps
-   lookups working if the DNS Service has no ready pods; images based on Alpine (musl) ask
-   both servers at once, so some of their lookups arrive through CoreDNS and count under it.
-   To start new clusters this way, have the install script write the file before installing
-   k3s (`sudo install -D -m 0600 k3s-config.yaml /etc/rancher/k3s/config.yaml`).
-   Wayline's own pods keep asking CoreDNS (`kubernetes.ownPodsUseClusterDns`, on by
-   default), so they never depend on their own Service.
-2. **One workload at a time** (a good first step before the whole cluster). Give its pods
-   their own DNS settings:
-   ```yaml
-   spec:
-     dnsPolicy: "None"
-     dnsConfig:
-       nameservers: ["10.43.0.53"]
-       searches: ["media.svc.cluster.local", "svc.cluster.local", "cluster.local"]
-       options: [{ name: ndots, value: "5" }]
-   ```
-**The nodes' own DNS.** CoreDNS sends everything outside the cluster to the node's DNS
-servers (its `forward . /etc/resolv.conf`), so give each node two, for example a Pi and
-Wayline's LoadBalancer address. On Ubuntu with NetworkManager, add the second to the
-netplan file's `nameservers.addresses`, apply it without taking the link down (`sudo netplan
-generate && sudo nmcli connection reload && sudo nmcli device reapply <interface>`), then
-`kubectl -n kube-system rollout restart deploy/coredns`. Once the nodes' DNS includes
-Wayline, leave `kubernetes.podCidr` and `serviceCidr` out: CoreDNS passes reverse names it
-doesn't know (`fallthrough in-addr.arpa`) to the node's servers, so an unknown pod address's
-PTR would loop between Wayline and CoreDNS.
-
-Traffic from a pod to a Service address keeps the pod's own address (kube-proxy and Cilium don't
-rewrite it), so "Client IPs appear masked" isn't affected. With `ndots: 5` you'll see
-questions like `grafana.com.media.svc.cluster.local`. They go to CoreDNS and come back
-NXDOMAIN: that's how Kubernetes searches, and the traffic map shows it as it is.
-
-**Groups.** A workload's group is the first of:
-1. the label `wayline.io/group=<group>` on its pods;
-2. the same label on its namespace (`kubectl label namespace media wayline.io/group=media`);
-3. the first matching rule of `kubernetes.map` (`[{namespace: "media*", group: "iot"}]`, with
-   optional `kind` and `name`), or one made in the UI;
-4. `kubernetes.defaultGroup`;
-5. otherwise its network's group, or `default`, like any device you haven't named.
-
-A label naming a group that doesn't exist is logged once and ignored. Labels take effect within
-seconds, on every node, with no configuration change. Everything a group does then applies to
-the namespace: lists, quick rules, blocked services, schedules, upstreams. A `$client` rule
-names a workload by its name (`||ads.example^$client=media/deploy/jellyfin`).
-
-**In the UI**, the Clients page gets a **Workloads** tab: each workload with its kind,
-namespace, group and where it came from, its pods, its queries and blocks in the last 24 hours,
-and when it last asked. Click one for its day on the timeline. Everywhere a device shows, a
-workload has a small cube and its name, with the pod and address on hover. "Name this device…"
-is off for workloads, because Kubernetes names them. "Add to group…" previews and then saves a
-rule for exactly that workload. A label is the Git way to do the same. Explain says which
-workload and pod asked and where the group came from. The query log keeps each pod's own
-address. Each row is named by the workload that held that address when the query was made, so
-an address reused after a rollout doesn't relabel the past. Filter it by workload with
-`?client=media/deploy/jellyfin`.
-
-**API and agents.** `GET /api/v1/kubernetes/workloads` lists the workloads (filter by
-`namespace` or `group`), and `GET /api/v1/kubernetes/status` says whether this node watches or
-takes the table from the cluster. `PUT /api/v1/kubernetes/map/{namespace}/{kind}/{name}` with
-`{"group": "iot"}` writes a rule (`*` for any kind or name). The MCP tools are `list_workloads`
-and `get_workload`. `plan_assign_client` with a workload's name plans a rule. A workload's name
-works as `client` in the query log, the timeline, rhythm, identity, and explain.
-
-**When the API server can't be reached**, DNS answers as always. Pods keep the names they had,
-and new pods are plain addresses until the watch is back. After 15 minutes the health level
-turns **degraded** (`kubernetes_stale`), and the `WaylineKubernetesWatchStale` alert
-fires. Metrics: `wayline_kubernetes_pods`, `wayline_kubernetes_workloads`,
-`wayline_kubernetes_table_age_seconds`, `wayline_kubernetes_watch_errors_total`,
-`wayline_kubernetes_sync_total{result}`, and `wayline_kubernetes_watching`.
-
-Limits: one Kubernetes API per cluster; pods on the host network are the node's address and
-stay that; a deleted pod's address stays its own for 30 seconds (queries still in flight), then
-the history keeps who held it for 30 days; at most 20,000 pod addresses (the metric
-`wayline_kubernetes_addresses_dropped` says when more are left out). Wayline doesn't answer
-`cluster.local` itself: CoreDNS does.
+Moved to [Running on Kubernetes](running/kubernetes.md#kubernetes-workloads-as-devices).
+<!-- stubs:end Kubernetes (Helm) -->
 
 ## Seeing real client IPs
 Per-device statistics, groups, and rules need each query's real sender. Wayline checks this continuously: when more than 90% of the last 10 minutes' queries (at least 100) came from 3 or fewer *infrastructure* addresses, the UI shows a "Client IPs appear masked" banner, `GET /api/v1/system/info` includes `clientIpsMasked` with the evidence, the metric `wayline_client_ips_masked` is 1, and the log says so once.
@@ -3358,1008 +3135,145 @@ primary kept can't be pinned there.
 
 **Metrics:** `wayline_cluster_pinned` (0/1) and `wayline_cluster_pinned_to{version}`.
 
+<!-- stubs:begin Monitoring -->
 ## Monitoring
-**The dashboard across restarts and upgrades.**
-- Charts over time come from `<data_dir>/rollups.db`, kept by minute (7 days), hour (400 days)
-  and day. That includes traffic by group, which is stored by group name, so renaming or
-  reordering groups doesn't mislabel history. Minutes saved before this release have no group
-  breakdown.
-- The top lists (Top domains, Top blocked, Top clients) and **Active clients** follow the time
-  range, by whole hours: each hour's busiest 100 are saved in `rollups.db` (400 days), and the
-  hours the range overlaps are added up, with this hour from memory. So **15 min** and **1 h**
-  show the hours they touch ("since 14:00"). Stored hours keep their busiest 100 only, so over
-  long ranges a name or device that was never in an hour's top 100 is missing, and Active
-  clients undercounts on networks with more than 100 devices an hour. With **Top lists for**
-  set to a group, the lists cover this hour only (groups' lists aren't saved).
-- The current and previous hour's top lists and latency are rebuilt at start from the query
-  log, in the background within seconds. This needs the query log on, kept locally, at
-  privacy level 0. Otherwise they start empty, and completed hours still come from the
-  rollups.
-- Prometheus counters restart from zero, as Prometheus expects.
-
-**Top clients' colours.** Each device's bar in the dashboard's **Top clients** is split the way
-the status chart is: red for blocked, green for answered from the cache (stale and refreshed
-answers included), blue for forwarded to an upstream, and grey for the rest (local records,
-special names, refused queries). Hover over a bar for the numbers. They come from the same
-hourly top list as the bar's length, so a device that only just made the list (common on networks
-with more than 1,000 devices) shows the queries before it joined in grey. A node on an older
-version sends no split: in a cluster view its queries count in the grey. Each hour's split is
-saved with its top lists in `rollups.db`.
-
-An HTTP listener (default `0.0.0.0:9153`, set with `[telemetry.metrics] listen`) serves:
-
-| Path | Use |
-|---|---|
-| `/metrics` | Prometheus scrape |
-| `/livez` | the process is alive (Kubernetes liveness) |
-| `/healthz` | the process is healthy |
-| `/readyz` | 200 once every DNS listener is bound, 503 while starting, shutting down, or in [maintenance](#taking-a-node-down-for-maintenance), with the reason as JSON (Kubernetes readiness); `?startup=1` leaves maintenance out (the startup probe) |
-
-This listener needs no sign-in and answers only clients inside `[access] allowed_networks`. The same `/metrics` is on the API port for signed-in users (a viewer token, or HTTP Basic for scrapers that can't send one).
-
-Main metrics:
-
-| Metric | What it tells you |
-|---|---|
-| `wayline_queries_total{proto,status}` | queries by outcome: `cached`, `refreshed` (an expired answer given at once while it's refreshed), `forwarded`, `stale`, `local`, `special`, `blocked`, `refused`, `rate_limited`, `malformed`, `servfail`, `dropped` |
-| `wayline_query_duration_seconds{path}` | latency histogram per path (`cache`, `upstream`, `local`, `synthesized`) |
-| `wayline_stage_duration_seconds{stage}` | time spent waiting for upstreams, per query that waited (`stage="upstream"`); and, within it, the DNSSEC validation's own time for the query's own miss, after its answer arrived, per validated miss that finished before its answer (`stage="dnssec"`; one still running when its client's wait ends, and one that asked nothing, aren't counted here) |
-| `wayline_dnssec_questions_total{type}`, `wayline_dnssec_question_seconds_total{type}` | the DNSSEC validator's questions to the upstream group and the time they waited, by `type`: `question` (the query's own), `ns`, `ds`, `dnskey`, `soa` (the lookups the proof needs, and link-by-link questions of those types), `other` (any other type: link-by-link validation's CNAME and end questions); also those of a validation that ends after the client's wait. The seconds' rate over the questions' rate is the average wait per question |
-| `wayline_dnssec_question_cache_total{type,result}`, `wayline_dnssec_question_cache_entries`, `wayline_dnssec_question_cache_bytes` | the validator's question cache: its own NS, DS, DNSKEY and SOA questions by `type`, answered from it (`result="hit"`, also the outcome of the same question in flight) or sent upstream (`miss`); and the answers it keeps, and their bytes |
-| `wayline_responses_total{rcode}`, `wayline_queries_by_qtype_total{qtype}` | answers by RCODE; queries by type |
-| `wayline_cache_*` | hits, misses, stale answers served, prefetches, entries, bytes, evictions |
-| `wayline_upstream_requests_total{upstream,outcome}` | attempts per upstream, `outcome` = `success` or `failure` (timeouts, errors, SERVFAIL/REFUSED) |
-| `wayline_upstream_failures_total{upstream,kind}` | the failures by kind: `timeout`, `network` (connection, TLS, socket), `bad_response` (mismatched or malformed), `unresolved` (the upstream's hostname), `servfail`, `refused`, `other_rcode` |
-| `wayline_upstream_duration_seconds{upstream,protocol}` | exchange-time histogram per upstream (p50/p95/p99 in Grafana) |
-| `wayline_upstream_breaker_state`, `wayline_upstream_latency_ewma_seconds` | circuit breaker (0 closed = healthy, 1 half-open = probing, 2 open = benched; the web UI says Healthy, Probing, Benched); smoothed latency |
-| `wayline_upstream_connections_opened_total{upstream,outcome}`, `wayline_upstream_connect_seconds_total{upstream}` | connections opened to TCP, DoT, DoH (HTTP/2), and DoQ upstreams (`ok` or `failed`), and the time spent opening them: their ratio is the mean connect time, TCP and TLS together (for DoQ, the QUIC handshake). Many opens per minute mean the pool keeps closing them (see below) |
-| `wayline_upstream_tls_handshakes_total{upstream,kind}` | TLS handshakes, `full` or `resumed` (from a stored session, a round trip shorter); not for DoQ, whose QUIC library doesn't tell |
-| `wayline_upstream_connections_closed_total{upstream,reason}`, `wayline_upstream_connections{upstream}` | pooled TCP and DoT connections, and DoQ's connection, ended: `idle` (unused for `idle_timeout_ms`; for DoQ, QUIC's idle timeout, ours or the server's if shorter, which also ends a connection the server forgot without saying so), `server` (closed or reset by the upstream), `write_failed`, `unanswered` (queries waited 3 s with nothing at all coming back: a connection dropped silently along the way; its queries retry at once on a new one), `unused` (the configuration changed); and how many are open |
-| `wayline_upstream_connection_retries_total{upstream}` | queries sent again on a new connection because the pooled one closed just before answering, or because the DoQ connection a query reused turned out to be closed or reset |
-| `wayline_group_queries_total{group,status}` | queries by the client's primary group and outcome (the statuses of `wayline_queries_total`). Queries counted under a group number the configuration no longer has (just after a reload) are `group="other"` with `shared="true"`, so `sum by (group)` adds them to a group you named `other` unless the query filters on `shared!="true"` |
-| `wayline_blocked_total{group,list}` | blocks by the client's group and the deciding list (`list` is `quick`, `schedule`, or `answer_ip` when a quick rule, a schedule, or rebinding protection decided instead; `unknown` for a group or list number the configuration no longer has, and `other` past the cap of 4,096 pairs). A list or a group named like one of these labels (or `none`) shares its series with that row |
-| `wayline_client_queries_total{client}` | queries per client: off by default; turn on with `[telemetry.metrics] per_client = true` (at most `per_client_cap` clients, default 100; the rest are `client="other"`) |
-| `wayline_list_entries{list}`, `wayline_list_regex_skipped{list}`, `wayline_filter_*` | list sizes, regex rules a list ships that the snapshot leaves out (over `max_regexes`), snapshot version, rule count, compile time, and `wayline_filter_lookup_mode{mode="indexed"|"walk"}` (1 for the lookup in use; `walk` is the slower fallback when a snapshot has more distinct list combinations than the index holds, 65,536, which is also logged as a warning) |
-| `wayline_telemetry_dropped_total`, `wayline_qlog_*`, `wayline_ratelimited_total` | analytics that fell behind (answers never wait), query-log writes, rate limiting |
-| `wayline_udp_*`, `wayline_tcp_*` | listener counters |
-| `wayline_proxy_protocol_rejected_total`, `wayline_proxy_protocol_no_address_total{kind}` | `tcp`, `dot`, and `doh` listeners with `proxy_protocol = true`: connections closed for a missing or malformed PROXY header, and connections whose header named no client address (`kind` = `local`, `unspec`, `unix`), which keep the socket address; the dashboard's "PROXY headers without a client address" panel |
-| `wayline_doh_forwarded_refused_total{reason}` | `doh` listeners with `trusted_proxies` or `x_forwarded_for` ([Behind a reverse proxy](#behind-a-reverse-proxy)): connections from an address `trusted_proxies` doesn't list, closed at accept (`reason` = `unlisted_peer`), and PROXY headers or `X-Forwarded-For` headers that name no usable client, refused (`no_client_address`); the log line names the same `reason` and the `kind`; the dashboard's "DoH refusals behind proxies" panel |
-| `wayline_resident_memory_bytes`, `wayline_uptime_seconds`, `wayline_build_info` | process |
-| `wayline_config_seq`, `wayline_annotations_total{kind}`, `wayline_annotation_write_failures_total` | the configuration sequence this node applied; [change markers](#change-markers) written, and those that couldn't be |
-| `wayline_rollup_errors_total{op}` | errors of the history store (`rollups.db`) since start: `open` (it couldn't be opened, so only the last 48 hours in memory are kept), `write` (a minute flush failed), `read` (a read for a chart or the API failed). Three failed flushes in a row, a failed read in the last 5 minutes, or a store that couldn't be opened make the health reason `history_unavailable` ([Health](#health)); DNS doesn't depend on it |
-| `wayline_process_starts_total`, `wayline_process_unclean_starts_total` | starts on this data directory, and those after a run that didn't stop cleanly (a crash, an OOM kill, a power cut); kept in `<data_dir>/runs.json`, so they count across restarts (a new pod with an empty volume starts from 1). Settings → System shows them too. |
-| `wayline_host_*`, `wayline_cgroup_*`, `wayline_data_*`, `wayline_open_fds` | the machine it runs on: see [Host resources](#host-resources) |
-
-Counters are kept per thread and summed on scrape, so recording never slows a query or allocates memory. The per-upstream, per-list, and per-client series are built by the analytics thread from query events, off the query path.
-
-The per-group series, `wayline_group_queries_total` and `wayline_blocked_total`, follow the group's name across a reload: a group you add starts at zero, the others keep their counts wherever the new configuration puts them, and a group you remove has its series end (renaming a group removes one name and adds another). Every group has series of its own, since a configuration holds at most 63 `[[group]]` entries (plus the implicit `default`). One limit: a few queries answered at the moment of the reload can count under the previous numbering (under `group="other"` with `shared="true"` when the new configuration has no group of that number, and blocks under `group="unknown"`, each label set written once; a group you name `other` keeps its own series, without that label). The built-in live views (the per-second and per-minute counts by group and upstream, the traffic flows, and each group's top lists for the hour) are still counted by position: after a reload that renumbers the groups or upstreams they can disagree with `/metrics` until those minutes and hours age out, and the stored minute that spans the reload is kept under the new names.
-
-`wayline_upstream_duration_seconds` follows the upstream's name the same way. The router's own per-upstream counters (`wayline_upstream_requests_total` and the others) start again from zero when a reload rebuilds the router, and an upstream that keeps its name but changes protocol carries its history into its new `protocol` series.
+Moved to [Monitoring and alerts](running/monitoring.md#monitoring).
 
 ### Traffic map
-**Monitor → Traffic map** answers "what is the network reaching right now?" in one picture, which suits a wall screen:
-- Each tile is a service, a site, or a name, sized by how often it was looked up this hour (or the previous clock hour). Blue tiles were answered, red ones were blocked; a stronger colour means busier.
-- **Services** folds names into the services of the [blocked-services](#blocked-services) catalog (all of YouTube's names make one YouTube tile) and shows other names by site. **Sites** folds each name into its base domain (`rr3.googlevideo.com` → `googlevideo.com`). **Names** shows them as devices asked.
-- It refreshes every 5 seconds. The five tiles that grew most since the previous refresh get an amber ring and a `+N`.
-- Point at a tile for the names behind it; select it to open them in the query log.
-- It draws the busiest 100 names (less their blocked queries) and the busiest 100 blocked names, every node of a cluster, from the same approximate top lists as the dashboard, so it adds no work to answering queries. Each hour starts every count again, so the map looks sparse just after the hour.
-- Uptime monitors, phones checking their connection, and other background lookups can crowd it: [keep them out](#keeping-names-and-devices-out-of-the-log).
+Moved to [Monitoring and alerts](running/monitoring.md#traffic-map).
 
 ### Where does time go?
-The dashboard's **Where time goes** section (Advanced view) has two views:
-- **Percentiles:** this hour's p50, p90, p99, and max per answer path and transport, and the time spent waiting for upstreams.
-- **Heatmap:** answers over time (minutes for 1 to 24 hours, hours for 7 days) in the bands of `wayline_query_duration_seconds` (50 µs to 5 s, and slower), darker where more answers landed; one path or several (**cache**, **upstream**, **local names**, **blocked & special**). The dashed line is the [latency objective](#service-level-objectives)'s threshold. Dots are real queries (exemplars): select one to open it in the query log. The ticks along the top are [change markers](#change-markers). **Table** lists the counts.
-- On the **Upstreams** page, **Answer time over time** shows the same for one upstream.
-- `GET /api/v1/stats/latency/heatmap?from=-6h&by=path|upstream&step=minute|hour` (minutes back 48 hours, hours back 400 days) and `GET /api/v1/stats/latency/exemplars` (the last 512 per node, newest first; agents need `querylog:read`) return the data; the MCP tool `latency_breakdown` with `histogram: true` adds the last hour's bands. Each node counts its answers into the bands as it already does for `/metrics`, once per minute bucket; older builds' minutes have no bands and the answer says `partial`.
+Moved to [Monitoring and alerts](running/monitoring.md#where-does-time-go).
 
 ### Heatmap
-**Monitor → Heatmap** shows when queries happen: one row per day (or, with **Typical week**, one per weekday, each cell the mean of those days), one column per hour, 15 minutes, or minute of the day, in your browser's local time.
-- **Network** counts every query exactly, from the dashboard's per-minute and per-hour counts: hours back 400 days, 15-minute and minute slots back 7 days. **Blocked** colours blocked queries instead.
-- **Device** (an address) and **Name** come from each hour's top lists (the busiest 100), by hour. While it's in the list the count is exact; hatched hours had it below the list, so its count there is unknown, not zero. Open one from the Clients page (**When**) or the Traffic map.
-- Point at a cell (or move with the arrow keys) for its count; select it (or press Enter) to open the query log from that time. The bars on the right and at the bottom sum each row and column; the small ticks are [change markers](#change-markers). **Table** shows it by hour.
-- `GET /api/v1/stats/heatmap?from=-7d&grain=15m` (`kind=client|name`, `key`, `measure=blocked`) and the MCP tool `activity_heatmap` return the same as parallel arrays. A name needs privacy level 0, a device level 1 or lower.
+Moved to [Monitoring and alerts](running/monitoring.md#heatmap).
 
 ### Flow
-**Monitor → Flow** shows where queries go, as one diagram: **groups** → **decision** (cached, forwarded, blocked, local, …) → **upstream** → **response code**. The width of each band is the number of answers, and red bands end in a SERVFAIL.
-- Every band is a count kept for exactly that pair as queries were answered, never an estimate: each minute counts group → decision for every answer, then decision → upstream → response code for the answers an upstream was asked for, and decision → response code for the rest. A dropped query has no response code, so it ends at its decision.
-- **Network** reads those minute counts, every node of a cluster (15 minutes to 7 days). Minutes from a build before 0.5 have no flow counts: the card says some answers are missing.
-- **Device** (an address) reads that device's queries in the query log, at most the last 24 hours. If the read stops early, the card says so. It needs query-log privacy level 1 or lower.
-- Point at a band for its count and share (of every answer, and of where it comes from); select a node to open what's behind it (a group's settings, the lists for **blocked**, the upstreams, or the query log for a decision or a response code). Nodes under 0.5 % fold into **other** until you tick **Show small**. **Live** refreshes it every 15 seconds and shows when it last did. **Table** lists every band. On a phone the stages run top to bottom.
-- `GET /api/v1/stats/flow?from=-6h` (`client` for one device) and the MCP tool `query_flow` return the nodes and links. Grafana has no built-in Sankey panel; a community Sankey plugin can draw the same from that endpoint.
+Moved to [Monitoring and alerts](running/monitoring.md#flow).
 
 ### Wall display
-`#/wall` (the **Wall display** button at the top right, between pause and the theme, in the Advanced view) is a full-screen page for a monitor on the wall or a tablet on a shelf: no menu, one panel at a time on a timer, and the live query stream as a ticker along the bottom.
-- Panels: `map` (this hour's busiest names as tiles that move as they grow), `flow` (the last hour's query flow, with dots travelling along the bands), `slo` (each service-level objective's budget left as a ring, the last hour's burn rate under it (amber from 1×, red from 6×), and the devices that spent it), `latency` (the last hour's answer-time heatmap), and `heat` (the network's week).
-- The address chooses them: `#/wall?panels=slo,flow&every=30` shows those two, in that order, 30 seconds each (default: all six, 20 seconds; 5 to 600). The sixth, `kpi`, is the "right now" tile: the last hour's queries per second, blocked share, answers from the cache, and the health word.
-- **The layout fits the screen** (`?layout=auto`, the default), from the wall's size:
-  - a phone or small tablet (shorter side under 600 px): one panel at a time, as before;
-  - a portrait screen: two panels stacked;
-  - a TV (16:9 or 16:10): a large panel and two small ones beside it (the "right now" tile and the service level);
-  - an ultrawide screen (more than 2.1 × as wide as tall): a large panel in the middle and four around it;
-  - a large screen (2560 × 1300 and up): all six at once, nothing rotating, and the live queries as a column beside them.
-
-  Panels that don't fit rotate in the large panel every `every` seconds; the arrow keys move it. `?layout=single` keeps one panel at a time on any screen, `?layout=grid` the large screen's grid, and `?layout=portrait` (or `compact`, `standard`, `ultrawide`, `large`) forces one. A wall display's link can carry it. `?motion=off` (or the system's reduced-motion setting) stops every animation; the panels still change.
-- **Space** pauses, the arrow keys move between panels, **Esc** or a click goes back to the dashboard. Nothing animates while the tab is hidden. Resizing or zooming the window keeps the panel you are on (unless it changes the layout); a new address or a new layout starts again from the first.
-- It needs a signed-in session like any page. For a screen nobody sits at, make it a **wall display** instead (**Settings → Users → Wall displays**, admins): give it a name and, best, the screen's address or network (`192.168.2.40`, `192.168.2.0/24`), and open the link it shows once on that screen's browser. The screen then stays signed in until you revoke it (or until the days you set run out), with no idle sign-out, but it can only show the wall: the traffic map, the flow, the service level, the heatmaps, the change markers, and the live queries (it does see live query names, like a viewer). Every other page and every change is refused, and from an address outside its networks it's refused too. The link is shown once; making, opening, and revoking one is in the audit log. In a cluster, make it on the primary; every node accepts it. `POST /api/v1/displays` makes one from a script; the code only works as a link, never as an API token.
-- The Grafana dashboard is the other wall.
+Moved to [Monitoring and alerts](running/monitoring.md#wall-display).
 
 ### Change markers
-Every time chart (the dashboard's, the Cache page's) draws a thin line for each thing that was done to a node, or that the node did to itself, so a change lines up with what it did to the graph:
-
-| Marker | When it's written |
-|---|---|
-| Configuration applied | a change took effect: its version, where it came from (`ui` for a signed-in user, `api` for an API token, `agent`, `gitops`, `file` when the config files were reloaded), who made it, and which sections changed. On a cluster replica: the version, and `gitops` or `cluster` (a replica can't tell who; the primary's marker says) |
-| Build started, node restarted | every start, and a new build the first time it starts (`uncleanShutdown` after a crash, an out-of-memory kill, or a power cut) |
-| Lists refreshed | a list download changed the rules: which lists, and how many blocked names were gained or lost (a refresh that changed nothing writes none) |
-| Rollout | a [staged rollout](#rolling-a-change-out-in-stages) reached its canaries, was promoted, failed and was pinned back, aborted, pinned, or unpinned (the primary's) |
-| Maintenance, pauses, cache flushes | [maintenance](#taking-a-node-down-for-maintenance) entered or left; blocking paused or resumed; the cache flushed (the node asked, naming the nodes it applied to) |
-| Upstream benched or recovered | an upstream was benched (its circuit breaker opened) or is answering again (at most one per upstream every 5 minutes) |
-| Note | what an operator or an agent wrote (below) |
-
-- **Hover** a marker (or tab to it) for what happened, when, who, and on which nodes; select it to open where it happened (Settings, Cluster, Lists, Upstreams). One change applied on several nodes is one marker naming them. Where more than 40 would crowd a chart, close ones share a marker with a count (`×3`).
-- **Changes** in the dashboard header turns them off and on (remembered in this browser). In the Advanced view, chips pick the kinds. The node picker shows one node's markers only.
-- **Settings → System → Changes** lists the last 200 from every node, filterable: the table view of every chart's markers. `GET /api/v1/annotations?from=-24h&kinds=config.applied,note` returns them (newest first, at most 2,000 a page, `nextBefore` for the next page), and the MCP tool `list_annotations`; `get_overview` includes how many fell in its window and the latest three.
-- **Notes:** the **Note…** button (operators) puts your own marker on every chart of every node: a new access point, an ISP outage, a migration. 1 to 200 characters on one line, now or up to 7 days back. `POST /api/v1/annotations` with `{"text": "moved the AP", "time": "2026-10-16T14:05:00Z"}` does the same, and so does the MCP tool `annotate` (agents need the `ops:annotate` scope, which isn't in the default set). Notes are audit-logged (`annotation.note`) and can't be edited or deleted: add a correcting note. They aren't configuration, so a GitOps-managed cluster takes them too.
-- Each node keeps its own in `<data_dir>/annotations.jsonl`: at most 20,000 lines and 90 days, trimmed at start and once a day. They're written beside the work they describe, never on the query path. If the file can't be written (a full or read-only disk), the node logs it once an hour, counts it in `wayline_annotation_write_failures_total`, and carries on.
-- **Prometheus and Grafana:** `wayline_config_seq` is the configuration sequence the node applied (the cluster's, or a standalone node's configuration version), and `wayline_annotations_total{kind}` counts the markers written. The Grafana dashboard draws `changes(wayline_config_seq[5m]) > 0` (configuration), `changes(wayline_filter_snapshot_version[5m]) > 0` (lists), and `changes(wayline_process_starts_total[5m]) > 0` (restarts) as annotations on every panel, with no Grafana credentials.
+Moved to [Monitoring and alerts](running/monitoring.md#change-markers).
 
 ### Host resources
-Every node samples its machine every 15 seconds (off the DNS path, from `/proc`, `/sys`, and the cgroup files) and shows it on the **Cluster** page, one card per node, with the last hour as a line under each bar. A standalone node shows its own card there too. In a cluster, the samples travel in the nodes' heartbeats, so any node's page shows every machine.
-
-| What | Where it comes from | Metric |
-|---|---|---|
-| Memory: total, available, swap | `/proc/meminfo` | `wayline_host_memory_bytes{kind}` |
-| The container's memory limit and use, OOM kills | cgroup v2 (`memory.max`, `memory.current`, `memory.events`) or v1 | `wayline_cgroup_memory_bytes{kind}`, `wayline_cgroup_oom_kills_total` |
-| CPU busy, load average, cores | `/proc/stat`, `/proc/loadavg` | `wayline_host_cpu_busy_ratio`, `wayline_host_load{window}`, `wayline_host_cpus` |
-| The container's CPU quota, and how often it throttles | `cpu.max`, `cpu.stat` (v1: `cpu.cfs_*`) | `wayline_cgroup_cpu_quota_cores`, `wayline_cgroup_throttled_ratio` |
-| Free space where the data lives; query log and list sizes; write rate | `statvfs` of `data_dir`; `/proc/self/io` | `wayline_data_filesystem_bytes{kind}`, `wayline_data_bytes{kind}`, `wayline_write_bytes_per_second` |
-| Temperature (the hottest sensor; a Pi's SoC) | `/sys/class/thermal` | `wayline_host_temperature_celsius` |
-| Open files against the limit, threads | `/proc/self` | `wayline_open_fds`, `wayline_max_fds`, `wayline_threads` |
-| OS, kernel, architecture, machine uptime | `/etc/os-release`, `/proc` | `wayline_host_info{os,kernel,arch}`, `wayline_host_uptime_seconds` |
-| Clock offset between nodes | heartbeat timestamps and round-trip time | (Cluster page) |
-
-The card says what looks wrong, and the Cluster page's `host_resources` check turns red with it:
-- the data disk 90% full or more;
-- the host's memory, or the container's limit, 90% used or more;
-- an out-of-memory kill in the last hour;
-- 80 °C or more;
-- a clock 2 s or more away from this node's.
-
-With `prometheusRule.enabled`, the chart adds matching alerts:
-- `WaylineDataDiskLow` (under 10% free for 10 minutes);
-- `WaylineMemoryPressure` (over 90% of the limit);
-- `WaylineOutOfMemoryKill`;
-- `WaylineCpuThrottled` (over 25% of periods);
-- `WaylineRunningHot`.
-
-`deploy/helm/alerts-test.sh` checks them with `promtool`.
-
-**What a node can't read is left out, not shown as zero:**
-- the `FROM scratch` image has no `/etc/os-release`;
-- most PCs and VMs have no temperature sensor;
-- outside a container there's no cgroup limit.
-
-The card lists what's unavailable. Older nodes in a mixed-version cluster simply show no card.
-
-**Grafana:** import `deploy/grafana/wayline-dashboard.json` (service level, traffic by status, answer-time percentiles, where time goes, upstream latency/share/failures/breakers, blocks by list and group, cache, top clients, and the health of Wayline itself). Pick the Prometheus data source, job, and instance at the top.
-
-**History:** once a minute, completed minutes are saved to `<data_dir>/rollups.db` (SQLite): per-minute counts for 7 days, per-hour for 400 days, per-day forever, and each hour's top domains, blocked names, NXDOMAIN names, clients, and latency percentiles. The dashboard's 7- and 30-day views, `GET /api/v1/stats/timeseries?step=hour|day`, and long `stats/summary` ranges read them, and they survive restarts. If the file can't be opened, history is limited to the 48 hours kept in memory; DNS is unaffected.
+Moved to [Monitoring and alerts](running/monitoring.md#host-resources).
 
 ### Service-level objectives
-Two promises about DNS, each with an **error budget**: the bad answers it still allows over a window (30 days by default).
-```toml
-[slo]
-enabled = true
-availability_target = 99.9   # percent of answers that aren't SERVFAIL
-latency_target = 99          # percent of answers sent within latency_ms
-latency_ms = 250             # 1, 5, 10, 25, 50, 100, 250, 500, 1000, 2500, or 5000
-window_days = 30             # 1 to 90
-```
-- **What counts:** availability counts every answer (any response code) and the SERVFAIL ones; latency counts every query that got an answer and the ones slower than `latency_ms`. Queries dropped without an answer (rate limits, junk) count for neither. DNSSEC failures and domains broken at their own servers are SERVFAIL too: that's what your devices saw.
-- **Burn rate:** how fast a budget is being spent. 1 spends exactly the budget over the window; 14.4 spends 2% of a 30-day budget in an hour. Each objective shows it over 5 minutes, 30 minutes, 1 hour, 6 hours, and 3 days.
-- **When it warns:** a long and a short window both burn too fast (the Google SRE workbook's pairs): **fast**, 14.4× over 1 hour and 5 minutes; **slow**, 6× over 6 hours and 30 minutes; **ticket**, 1× over 3 days and 6 hours (shown only). Fast and slow turn the [health](#health) icon amber (`slo_burn`) and fire `slo_burn` [alert rules](#alerts). A pair needs at least 50 answers in its short window and 10 bad answers in its long one, so a single SERVFAIL on a quiet network doesn't warn.
-- **Where:** the dashboard's **Service level** card (in the Advanced view: the Simple | Advanced switch at the top; in the menu on a phone), `GET /api/v1/stats/slo`, and the MCP tool `slo_status`. In a cluster the objectives cover every node's answers. They're worked out from the per-minute and per-hour counts the dashboard already keeps, so they cost nothing on the query path; slow answers are counted in the rollups from this release on (older hours count none).
-- **Prometheus:** `wayline_slo_objective_ratio{slo}` and `wayline_slo_latency_threshold_seconds` publish the settings. With `prometheusRule.enabled`, the Helm chart adds recording rules (`wayline:slo_availability_errors:ratio_rate5m` … `_3d`, and `wayline:slo_latency_errors:…`) and alerts (`WaylineSLOAvailabilityBurnFast`, `…BurnSlow`, `…BurnTicket`, and the same for latency) with the same windows and minimums; set `prometheusRule.slo` to the same targets as `[slo]`. Without Kubernetes, load `deploy/prometheus/wayline-slo-rules.yaml` (the same rules, for a scrape job named `wayline-metrics`). The Grafana dashboard's **Service level** row shows the SLIs, the budget left over the dashboard's time range, and the burn rate.
+Moved to [Monitoring and alerts](running/monitoring.md#service-level-objectives).
 
 #### Who spent it?
-**Who spent it?** under each objective on the Service level card (or **Analyze → Error budget**) breaks the window's bad answers down:
-- **Budget left** over the window as a line (one per node below it), with the [change markers](#change-markers), so a drop lines up with what changed.
-- **Clients** and **names** that got the bad answers: approximate top lists (each count may be up to its "±" over, Space-Saving's bound), kept per hour for 400 days. Select one to open its bad answers in the query log, where the log still has them (it keeps fewer days than the window).
-- **Upstreams** (`none`: no upstream on the answer, such as a SERVFAIL served from the cache), **status** (`refreshed`, `forwarded`, ...), **response code**, and **nodes**: exact, from the per-minute counts.
-- In a cluster every node is asked. A node on an older build, or a resolver pod that's gone (counted from the minutes it shipped, 7 days), adds to the totals without client and name lists, and is named as partial. The lists follow the query log's privacy level: names as hashes at 1, no clients at 2, only the timeline at 3.
-- `GET /api/v1/stats/slo/attribution?objective=availability&from=-30d` returns it, and the MCP tool `slo_attribution`. Counting it costs nothing on the query path: the analytics thread counts bad answers only.
+Moved to [Monitoring and alerts](running/monitoring.md#who-spent-it).
 
 ### Listener checks
-A listener can be bound and still not answer: a stuck TLS stack, a firewall rule, a load balancer in front of it. So every node asks each of its own DNS listeners a question the way a device would, through the listener's own protocol:
-```toml
-[probe]
-enabled = true
-interval_secs = 30
-timeout_ms = 2000
-cert_warn_days = 14                      # a certificate expiring sooner degrades the health level
-targets = ["udp://192.168.5.112:53"]     # extra: by IP, e.g. a load balancer's address
-```
-- **What's asked:** `probe.wayline.invalid`, type A, which Wayline answers NXDOMAIN itself (no upstream). Any well-formed answer counts. A listener bound to `0.0.0.0` or `[::]` is asked on loopback; DoH on its `path`. Targets take `udp://`, `tcp://`, `tls://`, `https://…/dns-query`, `h3://`, and `quic://` with an IP address. Certificates aren't checked by name (probes connect by IP); a listener with `proxy_protocol = true` is skipped, since probes don't send the PROXY header.
-- **Certificates:** each DoT/DoH/DoH3/DoQ listener's certificate file is read for its expiry, its SHA-256 fingerprint, and the names it covers.
-- **The web UI:** with `[api] tls`, the web UI and API are checked too (`proto="api"`): a `GET /livez` over HTTPS, and their certificate like a listener's. A self-signed one shows as such (it doesn't expire); compare its fingerprint on this page with the one your browser shows before trusting it. Your own certificate's expiry warns and alerts like a DNS listener's.
-- **Health:** a probe that fails twice in a row degrades the level (`probe_failing`); when every DNS listener of a node fails, the node isn't serving DNS (`not_serving`, severe unless other nodes serve; the web UI's check doesn't count toward it). A certificate within `cert_warn_days` degrades (`cert_expiring`); an expired one is severe (`cert_expired`), since encrypted clients can't connect.
-- **Alerts:** `probe_failing` and `cert_expiring` rules (below); with `prometheusRule.enabled`, the Helm chart adds `WaylineListenerNotAnswering` (2 minutes) and `WaylineListenerCertExpiring` (under 14 days).
-- **Where:** **Settings → System → Listener checks**, `GET /api/v1/system/probes` (every node), the MCP tool `probe_status`, and `/metrics`: `wayline_probe_success{target,proto}`, `wayline_probe_duration_seconds`, `wayline_probe_failures_total`, and `wayline_listener_cert_expiry_timestamp_seconds{target}`.
-- **Cost:** a handful of queries a minute, from a background task. They count in `wayline_queries_total` like any query, but stay out of the query log, the dashboard's top lists, device analytics, and event sinks. dnstap still sees them as client queries from loopback.
+Moved to [Monitoring and alerts](running/monitoring.md#listener-checks).
 
 ### Upstream truth checks
-Are your upstreams telling the truth? The **Upstreams** page's **Answer quality** card (and `GET /api/v1/analytics/upstream-checks`, the MCP tool `upstream_checks`) shows, per node and upstream since start:
-- **DNSSEC verdicts** on its answers, when `[dnssec] mode` validates: secure, unsigned, bogus, undecided. An upstream with bogus answers others don't have may be tampering, or broken.
-- **Error codes** it attached to its answers (Extended DNS Errors, RFC 8914). EDE 15 (Blocked), 16 (Censored), and 17 (Filtered) mean the upstream filters names itself: expected from a family filter, a surprise from a "plain" resolver.
-- **Second opinions** (off by default):
-  ```toml
-  [upstream_check]
-  sample_every = 1000          # one forwarded question in 1,000 is asked again (0 = off)
-  # reference = "quad9-only"   # an upstream group to ask; default: another member of the same group
-  keep = 100                   # disagreements kept
-  ```
-  After the device has its answer, a background task asks another upstream the same question and compares: **same**; **other addresses** (both had addresses, none in common: CDNs and geo-DNS answer differently per resolver, usually harmless); **other response** (a different response code); **filtered** (one side had addresses, the other none, or only `0.0.0.0`, `::`, or loopback: one of them filters that name); **no second answer**. The latest disagreements are listed with both answers; names follow the query log's privacy level. A group with a single upstream gets no second opinions unless `reference` names another group. At most 8 run at once; more are skipped.
-- **Privacy:** the second upstream sees the sampled names, which is why it's off by default. One in 1,000 adds 0.1% to upstream traffic.
-- `/metrics`: `wayline_upstream_dnssec_total{upstream,result}`, `wayline_upstream_ede_total{upstream,code}`, `wayline_upstream_check_total{upstream,result}`.
-- Cost: on the path to an upstream only (never for cached or blocked answers): one look for an EDE in each upstream answer and a counter per DNSSEC verdict.
+Moved to [Monitoring and alerts](running/monitoring.md#upstream-truth-checks).
 
 ### Query events
-Besides counters, every query also produces a detailed **event**: the time, the client and its group, the name and type, the outcome, the response code, which list and rule blocked or allowed it, and the timings. Every upstream exchange produces one too. Events feed the query log, top lists, and per-client analytics, which the web UI and the API (`GET /api/v1/queries`, `/api/v1/stats/...`) read.
-- Each thread writes events into its own buffer without waiting or locking, and a background thread collects them every 25 ms. If a buffer ever fills, events are dropped and counted, and DNS answers are never held back. Counters and the metrics above never drop.
-- `[telemetry] ring_slots` sets the buffer size per thread, in events of about 128 bytes (default `4096`, 512 KiB). That's about 170 ms of a fully loaded worker. Raise it if `wayline_telemetry_dropped_total` ever grows.
-- Collected so far, in memory: per-second counts for the last 15 minutes and per-minute counts for the last 48 hours; for the current and previous hour, the top domains, blocked domains, NXDOMAIN names, clients, and each recent client's top domains; and latency percentiles by path, query type, client, and upstream.
-
-| Metric | What it tells you |
-|---|---|
-| `wayline_telemetry_events_total{ring}` | events written, per thread name (`udp-<port>-<n>` for the UDP workers; Tokio's workers share `wayline-rt` and are summed) |
-| `wayline_telemetry_dropped_total{ring}` | events dropped because a buffer was full (should stay 0) |
-| `wayline_clock_steps_total`, `wayline_clock_last_step_seconds` | times the event clock followed a step of the system clock (a Pi setting its clock from NTP after Wayline started, a resume from suspend), and the latest step. Events, the query log, and the rollups stay on the wall clock across a step. |
+Moved to [Monitoring and alerts](running/monitoring.md#query-events).
 
 ### Query log
-Every query event is also written to the **query log** on disk, in `<data_dir>/qlog/YYYY/MM/DD/HH-<node>-<part>.seg`: one file per hour, compressed by column, about 14 bytes per query (50 million queries take about 690 MB).
-```toml
-[telemetry.qlog]
-enabled = true
-retention_days = 30          # delete older hours
-retention_bytes = "2GiB"     # and the oldest hours beyond this total
-privacy_level = 0            # 0 full; 1 hide domains; 2 hide domains and clients; 3 no per-query log
-flush_interval_secs = 10     # write at least this often (a crash loses at most this much detail)
-fsync = false                # true: sync every write (slower on SD cards)
-```
-- Writes are sequential and batched, about one every 10 seconds on a quiet network, so it's gentle on SD cards. A slow or full disk never slows DNS: if the writer falls behind, rows are dropped and counted (`wayline_qlog_rows_dropped_total`). The store reports on itself too: `wayline_qlog_block_write_seconds` (the time block writes take; `rate(..._sum) / rate(..._count)` is the average), `wayline_qlog_segments` (segment files on disk), and `wayline_qlog_write_errors_total`.
-- `privacy_level = 1` stores each name as a hash, so identical names still group together but can't be read back; `2` also drops client addresses; `3` keeps no per-query log at all (counters, top lists, and graphs still work).
-- What the levels cover: everything Wayline keeps or shows, as on Pi-hole. The query log, the live tail, [event sinks](#event-sinks), the dashboard's top lists, a device's page, and the hourly top lists kept in `rollups.db` all show hashed names at 1 and above, and no client addresses at 2 and above (every query then counts as one client). Anomaly detection and new-device alerts are off at 1 and above: their findings name domains and devices. The masked-client warning is off at 2 and above. Counts, graphs, and latency keep working at every level.
-- What level 1 protects against: the hash is keyed with a random key kept in `<data_dir>/privacy.key` (in a cluster, the primary's, which every node adopts so logs group the same everywhere). Someone holding the log but not the key can't check whether a name they suspect was queried. Anyone with the key and the log can; keep the data directory private, or use level 3.
-- Search it in the web UI's **Query log**, through the API (`GET /api/v1/queries`), or from the command line:
-  ```sh
-  wayline qlog search doubleclick -c wayline.toml                  # names containing "doubleclick"
-  wayline qlog search --client 192.168.1.50 --status blocked --since 3600
-  wayline qlog search '*.example.org' --match glob -t AAAA --json    # JSON lines
-  wayline qlog search --min-ms 500 --limit 20                      # slow queries
-  wayline qlog search doubleclick --not-name --since 3600          # the last hour, except names containing "doubleclick"
-  wayline qlog search --status blocked --not-status --since 600    # everything that was not blocked
-  ```
-  Results come newest first; the last line prints a `--cursor` for the next page. `--match` is `substring` (default), `exact`, `suffix` (the name or anything below it), `glob`, or `regex`.
-- **"Everything except":** each filter can be turned around to keep the queries that do *not* match it: `--not-name`, `--not-client`, `--not-status`, `--not-qtype` on the command line; `nameNot`, `clientNot`, `statusNot`, `qtypeNot`, `rcodeNot` (`=true`) on `GET /api/v1/queries` (the Live stream takes all but `rcodeNot`); and on the Query log page the **Match** menu's "does not contain", "is not", "is not, or under", "does not match wildcard", "does not match regex", the **not** boxes beside Client, Type, and Rcode, and the **not** chip before the statuses. A flag needs its filter (`nameNot` needs `name`). A negated `rcode` also keeps the queries that got no response code. A negated search can't use the per-block name index (that only says "maybe here", never "not here"), so it reads every block the time range and the other filters leave, like a "contains" search does: on a long log, add a time range or another filter. In a cluster, nodes older than this version don't answer a negated search or Live view and are listed as not reached, rather than answering rows that weren't negated.
-- Searching is fast because it looks at the list of names first and skips whole files that can't match: on a Raspberry Pi 4, finding a rare name in 50 million queries over 30 days takes about 0.2 s, and the slowest searches about 2 s. Searches use up to 4 threads at the lowest CPU priority, so they never slow DNS down.
-- Metrics: `wayline_qlog_rows_written_total`, `_rows_dropped_total`, `_bytes_written_total`, `_segments_removed_total`, `_write_errors_total`.
+Moved to [Monitoring and alerts](running/monitoring.md#query-log).
 
 ### Keeping names and devices out of the log
-Noise drowns out what matters: phones checking their connection, time servers, a monitoring probe asking every few seconds. Keep them out of the log and the statistics:
-```toml
-[exclusions]
-enabled = true                                           # off keeps the lists, logs everything again
-names = ["connectivitycheck.gstatic.com", "ntp.org"]     # each with its subdomains
-clients = ["192.168.1.10", "10.20.0.0/24"]               # addresses or networks
-```
-- Their queries are still answered as usual and still counted in Prometheus (`wayline_queries_total`), but left out of the query log, the live view, the dashboard and top lists, device pages, anomalies, the event sinks, OTLP traces, and exemplars. `wayline_queries_excluded_total` counts them.
-- The dashboard's totals leave them out, so they'll be lower than Prometheus's.
-- From the next query on, on every node of a cluster (`[exclusions]` is shared). Queries logged before stay (and the top lists rebuilt after a restart skip them too).
-- In the UI: **Settings → Query handling → Kept out of the log**, with a toggle, checked before it's applied, and *Revert to the file*. Under a Git-managed configuration, change `[exclusions]` in Git; the UI shows the TOML to commit. API: `PUT /api/v1/exclusions/default`; MCP: `plan_set_exclusions`.
+Moved to [Monitoring and alerts](running/monitoring.md#keeping-names-and-devices-out-of-the-log).
 
 ### Internal names
-Some names are your own network talking to itself: reverse lookups of private addresses (`20.1.168.192.in-addr.arpa`) and, in Kubernetes, the cluster's names (`postgres.db.svc.cluster.local`). A pod's search list alone turns one lookup of `api.github.com` into three failed ones under `cluster.local` first. These **internal names** get their own top list, so the dashboard's **Top domains** shows what your network reaches outside:
-- The dashboard's **Top domains** list switches between **Internet** and **Internal**. The NXDOMAIN list leaves internal names out too.
-- Long names stay on one line. A Kubernetes service shows as its name with the namespace beside it (`postgres` and `db` for `postgres.db.svc.cluster.local`); a pod's search-list variants of one name are a single row marked **search suffix ×3**; long hash labels are shortened and reverse lookups show the address. Tap a row's count for the full name (with a **Copy** button) and, for a merged row, each variant with its count.
-- They're still in the query log, the live view, a device's own top domains, the blocked list, exports, and Prometheus: nothing is hidden, only sorted.
-- Internal by default: reverse lookups of private and local addresses (the same ranges as `[special] private_ptr_nxdomain`), and `cluster.local` with `[kubernetes] enabled`. Add your own, each with its subdomains, per node (`[telemetry]` isn't shared):
-  ```toml
-  [telemetry]
-  internal_names = ["lan", "home.arpa"]   # a Kubernetes cluster domain other than cluster.local goes here too
-  ```
-- API: `GET /api/v1/stats/top?kind=internal`; MCP: `top_items` with `kind: internal`. At privacy level 1 and above the list holds hashed names, sorted the same way. Top lists rebuilt from a privacy-hashed query log after a restart count those names as domains.
+Moved to [Monitoring and alerts](running/monitoring.md#internal-names).
 
 ### OpenTelemetry (OTLP)
-Push the metrics to an OpenTelemetry collector (the OpenTelemetry Collector, Grafana Alloy, a hosted backend) instead of, or as well as, having Prometheus scrape them:
-```toml
-[telemetry.otlp]
-endpoint = "http://otel-collector:4318"    # OTLP/HTTP; metrics go to <endpoint>/v1/metrics
-interval_secs = 60
-# headers = { "x-api-key" = "..." }        # for hosted collectors
-```
-- The metric set is exactly what `/metrics` serves: counters become cumulative monotonic sums, gauges stay gauges, and histograms keep their buckets. Resource attributes: `service.name = wayline`, `service.version`, `host.name` (the node name).
-- Encoding is OTLP/HTTP with JSON, which every OTLP receiver accepts.
-- For **query events as OpenTelemetry logs**, add an event sink with `format = "otlp_logs"` (below), pointed at `<collector>/v1/logs`. Each record has a one-line body (`A example.com from 192.168.1.5: blocked`) and attributes (`dns.question.name`, `dns.question.type`, `dns.response_code`, `client.address`, `client.name`, `wayline.status`, `wayline.list`, ...); blocks are `WARN`, the rest `INFO`.
-- A collector that's down costs only that interval's points; DNS never waits for it.
+Moved to [Monitoring and alerts](running/monitoring.md#opentelemetry-otlp).
 
 ### Exemplars and traces
-From a latency graph to the query behind it.
-
-- **Exemplars:** each bucket of `wayline_query_duration_seconds` carries an *exemplar*, a recent query that landed in it (its trace ID, its latency, and when it happened). They're in the OpenMetrics format, which Prometheus asks for by default. Prometheus keeps them when started with `--enable-feature=exemplar-storage`, and Grafana then shows them as dots on the latency panels (the bundled dashboard turns them on). Each bucket's exemplar is replaced at most once a second, so it's a recent example from that bucket, not the slowest query. `[telemetry.metrics] exemplars = false` turns OpenMetrics off; `/metrics` then always answers the plain Prometheus text format.
-- **From the dot to the query:** in Grafana's Prometheus data source, under *Exemplars*, add a link with label name `trace_id` and URL `https://<your Wayline>/#/queries?trace=${__value.raw}` (or point it at your Tempo data source when traces go there).
-- **The query behind a trace ID:** open the query log with `#/queries?trace=<ID>` (or `GET /api/v1/queries?trace=<ID>`, the MCP tool `search_queries` with `trace`). The ID holds the query's start time and a hash of its query-log fields, keyed with the cluster's privacy key, so it finds the row on whichever node logged it and can't be used to confirm a guessed name.
-- **Traces:** send some queries to your OpenTelemetry collector as traces (Grafana Tempo, Jaeger, and the like):
-  ```toml
-  [telemetry.otlp]
-  endpoint = "http://otel-collector:4318"   # traces go to <endpoint>/v1/traces
-  traces_sample_every = 1000                # 1 query in 1,000 (0: none, the default)
-  traces_slow_ms = 250                      # and every query that took at least 250 ms (0: none)
-  ```
-  Each query is a server span (`DNS A`, with `dns.question.name`, `dns.question.type`, `dns.response_code`, `client.address`, `network.transport`, `wayline.status`, `wayline.group`, `wayline.node`) and, when upstreams were asked, a client span for the wait (`upstream quad9`, with `wayline.upstream` and `wayline.attempts`; it's placed at the end of the query, since the event records how long the wait was, not when it began). A SERVFAIL marks the span as an error. Its trace ID is the same as the exemplar's and the query log's.
-- Spans are built from the query event on the analytics thread and sent every 5 seconds, at most 512 queries per request. At most 4,096 wait; more are dropped, never slowing DNS. `wayline_traces_total{result="sent"|"dropped"|"failed"}` counts them.
-- Names and clients follow the query log's privacy level: names hashed at 1 and above, no client address at 2 and above.
+Moved to [Monitoring and alerts](running/monitoring.md#exemplars-and-traces).
 
 ### dnstap
-Stream client queries and responses, as the DNS messages themselves, to a dnstap reader (`dnstap-read`, `fstrm_capture`, Vector, Logstash, a network-security monitor):
-```toml
-[telemetry.dnstap]
-socket = "/run/dnstap.sock"     # a reader listening on a Unix socket, or:
-# address = "tcp://10.0.0.5:6000"
-sample_every = 1                # 1 = every query; 10 = one in ten
-buffer = 10000                  # copies held while the reader is slow
-```
-- Each sampled query becomes a `CLIENT_QUERY` and a `CLIENT_RESPONSE` message with the client's address, the transport (UDP, TCP, DoT, DoH, DoQ), the times, and the full query and response messages.
-- Frame Streams with the usual handshake; if the reader isn't there, Wayline keeps retrying (every few seconds) and drops copies meanwhile. A reader that accepts the connection but stops reading is given up on after 5 seconds and reconnected, with a warning in the log. DNS never waits for it: copies go through a bounded queue (`buffer`), and with dnstap off the query path does nothing extra. Dropped copies are counted in `wayline_dnstap_dropped_total`.
-- **Upstream traffic too** (`forwarder = true` under `[telemetry.dnstap]`): each query Wayline sends to an upstream and its answer become `FORWARDER_QUERY` and `FORWARDER_RESPONSE` messages with the upstream's address, port, and protocol (UDP, TCP, DoT, DoH, DoQ, DNSCrypt), sampled like client messages. The built-in recursive resolver's own queries aren't included.
-- Read at startup: restart after changing it.
+Moved to [Monitoring and alerts](running/monitoring.md#dnstap).
 
 ### Event sinks
-Copy every query event to your own log pipeline (Loki, Elastic, Splunk, Graylog, a SIEM) as it happens:
-```toml
-[[telemetry.sink]]
-name = "archive"
-type = "file"                            # JSON lines, rotated
-path = "/var/log/wayline/queries.jsonl"
-max_bytes = "100MiB"                     # then queries.jsonl.1, .2, ...
-keep = 3
+Moved to [Monitoring and alerts](running/monitoring.md#event-sinks).
+<!-- stubs:end Monitoring -->
 
-[[telemetry.sink]]
-name = "siem"
-type = "syslog"                          # RFC 5424
-address = "udp://192.168.1.20:514"       # or tcp:// (octet-counted frames), or tls://host:6514
-# tls_ca = "/etc/wayline/siem-ca.pem"   # tls://: a private collector's CA (public roots always work)
-facility = 16                            # local0
-statuses = ["blocked"]                   # only blocks; empty means every event
-
-[[telemetry.sink]]
-name = "loki"
-type = "webhook"                         # batched HTTP POST
-url = "https://logs.example.net/ingest"
-format = "json_lines"                    # or json_array, or otlp_logs (OpenTelemetry)
-token_file = "/run/secrets/ingest-token" # sent as "Authorization: Bearer <token>"
-# token_scheme = "Splunk"                # for Splunk HEC
-batch = 500                              # events per POST
-flush_secs = 5                           # or whatever arrived in 5 s
-# spill_max_bytes = "64MiB"              # keep refused batches on disk until the collector is back
-```
-- Each event is the same JSON object as a row of `GET /api/v1/queries` (`time`, `client`, `clientName`, `group`, `name`, `qtype`, `status`, `rcode`, `proto`, `list`, `rule`, `totalMs`, `upstreamMs`, `answers`, `node`), with the query log's `privacy_level` applied (names hashed at 1, clients removed at 2).
-- Syslog messages are `<PRI>1 <time> <host> wayline - query - <JSON>`, with severity *notice* for blocks and *informational* for the rest.
-- **Syslog over TLS** (`tls://`, RFC 5425) sends the same octet-counted frames as `tcp://`, encrypted. The collector's certificate must name the host in `address` and come from a public CA or the one in `tls_ca`.
-- Sinks never slow DNS: each one has its own buffer (`max_buffer`, 10,000 events) and thread. When a destination is slow or down, the buffer fills and new events are dropped, logged once a minute (`event sink fell behind`), and counted in `wayline_sink_dropped_total{sink}`. A webhook batch that fails is retried twice (after 1 s and 2 s), then dropped.
-- **Spill to disk** (webhook sinks, `spill_max_bytes`): instead of being dropped, a refused batch is appended to `<data_dir>/sinks/<name>.spill`. Once the collector accepts a batch again (or on the next quiet moment), the kept events go first, oldest first, up to 20 batches at a time; the file is removed when it's empty. Past `spill_max_bytes`, batches are dropped as before. The file survives restarts. Off by default, and best kept modest on an SD card.
-- Sinks are read at startup: restart after changing them.
-
+<!-- stubs:begin Device anomalies -->
 ## Device anomalies
-Wayline learns how each device usually behaves and points out when that changes (the **Anomalies** page, `GET /api/v1/analytics/anomalies`, and the metric `wayline_anomalies_total{kind}`, with `wayline_anomalies_muted_total{kind}` for findings a [mute](#muting-a-kind-of-finding-for-a-device) matched):
-- **Many more queries than usual** (`rate_spike`): this hour's queries against the device's usual count for this hour of the day.
-- **Unusual traffic to one domain** (`domain_volume`): queries to one registrable domain in an hour against that device's usual volume for it. A spike one domain explains is reported once, as this.
-- **Many new domains** (`drift`): registrable domains the device has never contacted, per day, against its usual number of new ones.
-- **Regular phone-home** (`beacon`): a domain queried at a regular interval (low jitter) for at least 4 hours, when it wasn't periodic while the device was being learned.
-- **Burst of failed lookups** (`nxdomain_storm`): in one minute, at least 30 NXDOMAIN answers to a device that are at least half its queries (malware probing generated names, or a broken app). In a minute whose reverse lookups of private addresses are a sweep (next), it's judged on the device's other lookups. This one needs no learning period; it's reported at most once an hour per device.
-- **Sweep of local addresses** (`reverse_sweep`): in one minute, a device's reverse lookups of private addresses (the names under `in-addr.arpa` of `10/8`, `172.16/12`, `192.168/16`, `100.64/10`, `169.254/16`, `127/8` and `0/8`, and under `ip6.arpa` of `fc00::/7`, `fe80::/10` and `::1`) clear the same bar on their own: at least 30 NXDOMAIN answers, at least half of those lookups, and at least 16 different names answered NXDOMAIN. This device looked up the names of many addresses on your network: network scanners do this, and so do some TVs and NAS boxes, on their own, often once an hour. Those lookups then leave the burst check, which is judged on the device's other names, so you can [mute](#muting-a-kind-of-finding-for-a-device) the sweep for a device and still hear about a real burst of failed lookups from it. It counts and alerts like a burst, at most once an hour per device. Not a sweep: one name asked over and over (that stays a burst), a sweep of public addresses (a burst, as before), or one slower than 30 failed lookups a minute or spread over the minute's boundary (not seen, as before).
-- **Chatty loop** (`chatty_loop`, for your information): a device asks one domain at a steady rhythm faster than every 30 seconds for an hour, such as a time-sync client every 2.5 s (at least 120 queries in the hour, 80 % of the gaps in one [rhythm](#a-devices-rhythm) column from 1 to 25 seconds). Reported once until the loop stops and starts again, with its rhythm strip. It's not counted as an anomaly: the sidebar badge and the `anomaly` alert leave it out, and an alert rule with `when = "chatty_loop"` asks for it.
-- **Machine-generated-looking domains** (`dga`): new domains whose names look generated (`xjwqkzpvb.com`, `a8f3k2j9x1.org`), at least 2 in an hour. The score (0 to 1) uses how English-like the letter pairs are, letter/digit mixing, consonant runs, and character variety; 0.6 and up counts (0.75 at `low` sensitivity, 0.5 at `high`). Names made of real words score low even when generated.
-
-**New domains:** the Anomalies page also lists each device's first-seen domains (after its first day), with their scores; `GET /api/v1/analytics/new-domains?since=-24h&client=<ip>` and the MCP tool `new_domains` return the same.
-
-Every finding shows its evidence (what was seen, the usual value ± spread, the threshold, the window). Devices are quiet for their first `learning_days` (7) while their baseline forms; an alerted spike doesn't become the new normal. Findings never block anything: act on them yourself (look at the device's queries, move it to a stricter group).
-```toml
-[telemetry.anomaly]
-enabled = true
-learning_days = 7
-sensitivity = "normal"         # low | normal | high
-ignore_domains = ["apple.com"] # never reported (e.g. expected connectivity checks)
-nxdomain_per_minute = 30       # NXDOMAIN storm: answers per minute...
-nxdomain_percent = 50          # ...that are at least this share of the device's queries
-                               # (a sweep of local addresses: the same two, over its own lookups)
-```
-The engine runs on the telemetry thread, never on the query path, keeps a few KiB per device (at most `max_clients`, 1024 by default), and saves its baselines to `<data_dir>/anomaly.json` hourly and on shutdown, so restarts don't restart the learning period. It's off when `[telemetry.qlog] privacy_level` is 1 or above (names and devices are hidden). Replaying the same queries always gives the same findings (fixed arithmetic on event timestamps, no machine learning).
+Moved to [Monitoring and alerts](running/monitoring.md#device-anomalies).
 
 ### A device's rhythm
-**Clients → Last hour → Rhythm** shows how regularly a device asks for each domain it talks to most (the ones the engine tracks, up to 16): one row per domain, one column per gap between two queries, on a log scale from under a second to two hours and longer, darker where more of the gaps fall.
-- A timer is one dark, outlined cell with its period in words: a time-sync loop every 2.5 s, a phone-home every 5 min. A person browsing is a smear across many columns.
-- **Recent** (the default) weighs the last couple of hours (each hour's close halves what was there and adds that hour); **This hour** shows only this hour. **Table** lists the counts.
-- **usual** marks a rhythm the device already had while it was being learned; **new rhythm** one that has been regular for 4 hours or more and wasn't (the beacon detector reports it on the Anomalies page, where a beacon finding shows its own strip as it was when reported).
-- Select a row for that device's queries to the domain. In a cluster, every node's view of the device is added together.
-- It's measured, not judged: what alerts is still the beacon detector (30 s to an hour, low jitter, 4 hours). `GET /api/v1/clients/<ip>/rhythm` returns the bins and the words; the MCP tool `get_client_profile` includes the period and share per domain, and `find_anomalies` a beacon's bins. It needs the anomaly engine, so privacy level 0.
+Moved to [Monitoring and alerts](running/monitoring.md#a-devices-rhythm).
 
 ### A device's day
-**Clients → Last hour → Day** (or **See the day** on an anomaly finding, or **Day timeline** on a device's heatmap) shows one device over a window (6 hours to 7 days) as swimlanes, from the query log:
-- One lane per domain it talks to (the 30 busiest; the rest in **other**), one cell per bin (5 minutes over a day), darker for more queries. A red underline marks blocked answers, an amber tick answers slower than the latency objective. A **new** tag marks where a domain was first contacted.
-- Under the lanes, the device's p99 answer time per bin; above them, dots for first contacts (hollow), anomaly findings (amber), blocked bursts (red, 10 or more blocked in a bin), and a diamond when the device's [identity](#what-is-this-device) changed (it now looks like a different product or class: "now looks like Roku player (was unknown)"), and grey ticks for changes. Select a dot for the page behind it, a lane's name for that device's queries to it.
-- Point at a cell for its numbers. **Table** sums the bins into at most 24 columns. Nothing older than the query log keeps can be shown: that part is grey. If a read stops early, the drawer says so.
-- In a cluster it reads the query log of the node you're on, with every node's rows that reach it. The same view within 30 seconds is answered from memory. At privacy level 1 the lanes have no names; from level 2 it isn't available.
-- `GET /api/v1/clients/<ip>/timeline?from=-24h` and the MCP tool `device_timeline` (24 bins by default: hours over a day) return the lanes and the events; agents need `querylog:read`.
+Moved to [Monitoring and alerts](running/monitoring.md#a-devices-day).
 
 ### Acknowledging findings
-Once you've looked at a finding, acknowledge it: **Acknowledge** on its card (or **Acknowledge all**), `POST /api/v1/analytics/anomalies/acknowledge` with its `id`, or the MCP tool `acknowledge_anomalies`. It stops counting as new: the sidebar badge and anomaly alerts skip it, and the page hides it unless **Show acknowledged** is on, where it shows who acknowledged it, when, and the note. **Undo acknowledge** takes it back. Acknowledging blocks nothing and changes no configuration.
-- It needs the operator role (agents: `ops:anomalies`) and is recorded in the audit log as `anomaly.ack` or `anomaly.unack`.
-- **In a cluster** every node learns from the queries it answers, and the Anomalies page shows every node's findings (**Found by** names them; the same finding on two nodes is one entry). An acknowledgement made on any node is recorded by the primary and reaches every node within seconds, with the next configuration version; a node that was down gets it when it reconnects. It works in a GitOps-managed cluster too. On a replica that can't reach the primary, acknowledging fails with 503, like other changes.
-- Acknowledgements are kept for 60 days from the finding's window.
+Moved to [Monitoring and alerts](running/monitoring.md#acknowledging-findings).
 
 ### Muting a kind of finding for a device
-Acknowledging clears one finding; a device that does something harmless every hour makes a new one every hour (two TVs that look up the reverse name of every address on the network get a few hundred NXDOMAINs a minute, which is a sweep of local addresses to the detector and nothing to worry about). A **mute** says: this kind of finding, for this device, stops counting. On the Anomalies page choose **Mute for this device…** on a finding: the device and the kind are filled in, you pick how long (a day, a week, or until you remove it) and write why, and the preview says what it will do before you save. The list of mutes below the findings has **Remove**.
-```toml
-[[anomaly_mute]]
-name    = "lg-tv-reverse-sweep"
-devices = ["lg-tv-living", "lg-tv-bedroom"]   # device names ([[client]]), IPs or CIDRs
-# groups  = ["iot"]                           # or groups: their networks and the devices that name them
-kinds   = ["reverse_sweep"]                   # rate_spike, domain_volume, drift, beacon, nxdomain_storm, reverse_sweep, dga, chatty_loop
-expires = "2026-12-31T00:00:00Z"              # optional: it stops applying (a finding created later counts again)
-note    = "hourly reverse-DNS sweep"
-```
-- **Recorded, not counted.** The finding is made as before and listed (turn on **Show muted** on the page, or `GET /api/v1/analytics/anomalies?muted=true`), marked with the mute that matched (`mutedBy`). It isn't counted in the sidebar badge, the `anomaly` alert rule, the health level, or `wayline_anomalies_total`; `wayline_anomalies_muted_total{kind}` counts it, so a mute never hides that something happened. The same kind of finding for any other device counts as usual.
-- **Decided when the finding is created.** Removing a mute or letting it expire doesn't change findings already recorded; ones made afterwards count. Muting is not blocking: nothing about the device's queries changes.
-- **Kinds are explicit.** A mute covers the kinds it lists and no other: one of `nxdomain_storm` doesn't cover `reverse_sweep`, and one of `reverse_sweep` leaves a real burst of failed lookups from the device counted.
-- **Mutes made before 0.9.** Until 0.9 a sweep of local addresses counted as a burst of failed lookups, so a mute made to quiet one lists `nxdomain_storm`. After the upgrade that mute keeps meaning exactly that: it now mutes only the device's real bursts, and its sweeps count again. Change its kinds to `reverse_sweep` (or add it). On such a sweep the Anomalies page names the mute (`stormMute` on the finding) and says why, with **Mute for this device…** (the sweep ticked) and **Remove** for the old mute. If you raised `nxdomain_per_minute` to quiet a sweep, set it back and mute the sweep instead. An Alertmanager silence on `kind="nxdomain_storm"` doesn't cover `kind="reverse_sweep"` either.
-- **Narrow on purpose.** A mute names at least one device or group and at least one kind: there is no mute for everyone or for every kind (to switch the detector off, `[telemetry.anomaly] enabled = false`). A MAC address isn't accepted: a device's address changes with its lease, and findings are made from addresses. Name the device (a `[[client]]` with an IP or network in its `match`, or a client ID: such a device has [a row of its own](#devices-recognized-by-client-id-in-the-per-device-views)) or give its IP: a device named only by its MAC address can't be muted by name, because it has no address to match findings against (keep an address among its keys if you need a mute). A group means its networks and the devices that name it.
-- **In a cluster** a mute is shared like groups and schedules: set on the primary, it reaches every node, including ones that were down. In a cluster whose configuration comes from Git the page and the API refuse the change (409 `gitops_managed`): add the `[[anomaly_mute]]` block to the repository (or the Helm values' `config:`) instead. On a single node that loads its configuration from Git, a mute made here is saved and the response includes the TOML to keep. Name `reverse_sweep` in a mute only once every node runs 0.9: a node on an older version refuses a shared configuration that names it, and an older build won't start with it in its own file. Such a node keeps serving the last version it took (DNS isn't affected), and it takes no later shared change either. Until it's upgraded, it logs `cluster configuration not applied (will retry)` with `unknown variant reverse_sweep` every few seconds. Its `sync_errors` cluster check ("Last sync failed: …") and `wayline_cluster_sync_error` show the same. Until every node is upgraded, one sweep can show twice: as a burst of failed lookups from an older node and as a sweep from a newer one.
-- **Going back to an older version** after naming `reverse_sweep`: take it out of the mutes in your files first (one made on the page or through the API is skipped, with a warning, by the older version). Anomaly baselines saved after a sweep was found can't be read by an older version, so its devices learn again for 7 days; DNS isn't affected.
-- **Through the API:** `PUT /api/v1/anomaly-mutes/<name>` with the same fields (add `?dryRun=true` to preview), `DELETE` to remove, `GET /api/v1/config/entries?kind=anomaly_mute` to list. The operator role; agents need `config:write:anomalies` (a mute can hide a compromised device, so it isn't part of any other scope, though `config:write:*` includes it) and use `plan_set_anomaly_mute` / `plan_remove_anomaly_mute`. Every change is audited as `config.anomaly_mute`.
+Moved to [Monitoring and alerts](running/monitoring.md#muting-a-kind-of-finding-for-a-device).
+<!-- stubs:end Device anomalies -->
 
+<!-- stubs:begin Alerts -->
 ## Alerts
-Wayline can tell you when something needs attention: by email, on your phone through [ntfy](https://ntfy.sh) or Gotify, in Telegram, in a Slack-compatible channel (Slack, Mattermost, Discord's `/slack` webhook URL), or on any webhook.
-```toml
-[alerts]
-interval_secs = 30                       # how often rules are checked
-
-[[alerts.destination]]
-name = "phone"
-type = "ntfy"                            # webhook | ntfy | gotify | telegram | slack | email
-url = "https://ntfy.sh/my-home-dns"
-# token_file = "/run/secrets/ntfy-token" # an access token, kept out of the config
-
-[[alerts.rule]]
-name = "Upstream down"
-when = "upstream_down"                   # an upstream is benched (its circuit breaker is open)
-for_secs = 60                            # only if it lasts a minute
-to = ["phone"]
-
-[[alerts.rule]]
-name = "Too many failures"
-when = "servfail_rate"
-threshold = 5                            # percent of queries over the last 5 minutes
-to = ["phone"]
-```
-Rules watch:
-
-| `when` | Alerts when | One alert per |
-|---|---|---|
-| `upstream_down` | an upstream is benched (its circuit breaker is open) | upstream |
-| `node_down` | a cluster node isn't connected | node |
-| `list_failing` | a list fails to update | list |
-| `list_stale` | a URL list's content hasn't changed in `stale_after_days` (default 30; see [Lists that stopped changing](#lists-that-stopped-changing)) | list |
-| `servfail_rate` | SERVFAIL above `threshold` % (default 5) over 5 minutes, at least 50 queries | node |
-| `anomaly` | a [device anomaly](#device-anomalies) is found, unless it is acknowledged or [muted](#muting-a-kind-of-finding-for-a-device) | finding |
-| `update_available` | a newer Wayline build is out | version |
-| `sync_lag` | a replica (never a witness) is behind the primary's configuration (set `for_secs`, say 300, so a normal sync stays quiet) | node |
-| `new_device` | a device Wayline has never seen starts asking, on any node (quiet for the first day after a fresh start, while every device is new) | device |
-| `disk_full` | a node's data disk is more than `threshold` % full (default 90) | node |
-| `plan_pending` | an AI agent's change waits for approval (`[agents] require_approval`) | plan |
-| `slo_burn` | a [service-level objective](#service-level-objectives) spends its error budget fast (14.4× over 1 hour and 5 minutes, or 6× over 6 hours and 30 minutes) | objective |
-| `probe_failing` | a [listener check](#listener-checks) (or an extra target) got no answer twice in a row, on any node | node and target |
-| `cert_expiring` | a DoT/DoH/DoQ listener's certificate expires within `threshold` days (default 14), on any node | node and listener |
-| `maintenance` | a node is in [maintenance](#taking-a-node-down-for-maintenance) (resolves when it leaves; use `for_secs = 0` to hear at once) | node |
-| `rollout_failed` | a [staged rollout](#rolling-a-change-out-in-stages)'s guard failed a version and pinned the cluster to the one before, with the reason | version |
-| `cluster_pinned` | the cluster is [pinned](#pinning-the-cluster-to-a-version) to an older version, so changes wait (raise `for_secs` if you pin on purpose for long) | cluster |
-| `chatty_loop` | a device asks a domain at a steady rhythm faster than every 30 s (an informational finding the `anomaly` rule leaves out; see [Device anomalies](#device-anomalies)) | finding |
-| `drill_report` | a [failover drill](#failover-drills)'s report is ready, scheduled or started by hand: followed, stuck, quiet, coverage | drill |
-
-- **Nodes in maintenance** are left out of the per-node conditions, and an alert about one that was firing resolves with "(maintenance)". When the window ends, `for_secs` counts from zero. The Alerts page says whose alerts are paused, until when.
-- A condition must hold for `for_secs` (60 by default) before the alert goes out, so a short blip stays quiet; when it clears, a "Resolved" message follows. Anomalies, updates, new devices, pending plans, and failed rollouts go out once each.
-- **`upstream_down` follows the open state only:** while a benched upstream is probed again (by a query, or on a node without queries by a health check) it shows as half-open for that one attempt, so a check of the rules that lands then resolves the alert, and it fires again `for_secs` later if the upstream is still down.
-- In a cluster, the primary checks the rules against the whole cluster's data and sends the alerts, so you get one message, not one per node.
-- Formats: `webhook` posts JSON (`rule`, `status` = `firing` or `resolved`, `subject`, `summary`, `node`, `time`); `ntfy` posts the text with a title and priority (a token from `token_file` as a Bearer token); `gotify` posts to `<url>/message` with the application token from `token_file`; `slack` posts `{"text": ...}`; `telegram` posts `chat_id` and `text` to the Bot API's `sendMessage`, with the bot's token from `bot_token_file`. `webhook` and `slack` send no token, so they don't read a `token_file`.
-- Alerts never affect DNS: a destination that's down is logged (`alert not delivered`) and skipped.
-- **In the UI:** **Alerts** (under System) shows what's firing now and how the last delivery to each destination went, and adds, changes, or removes destinations and rules like other configuration (a dry run first; on a Git-managed cluster it says what to add to Git). **Send test** on a destination sends a test message and shows the result, a wrong password or an unreachable server included. When an email destination's private CA file (`tls_ca`) can't be used, only an administrator is told why (ADR-180).
-- **API:** `GET /api/v1/alerts` (firing alerts and deliveries), `PUT`/`DELETE /api/v1/alerts/destinations/{name}` and `/api/v1/alerts/rules/{name}` (same fields as the configuration, with `?dryRun=true`, `If-Match`, and `Idempotency-Key`), and `POST /api/v1/alerts/destinations/{name}/test`. Agent tokens need `config:write:alerts`. Passwords and tokens stay in files on the node: only their paths go through the API.
-- **Credential files are set by an administrator.** The node reads `token_file`, `password_file` and `bot_token_file` when it sends and passes what they hold to the destination, so a destination that names one, before or after the change, is added or changed in the UI or the API only by an administrator (an admin's sign-in or API token; no agent token, whoever owns it). Anyone with the operator role (agents: `config:write:alerts`) keeps every destination without one, can delete any destination, and can send a test to any. Destinations in the config files aren't affected (ADR-179).
-- **Credential files set in the UI or the API live in a folder meant for secrets:** `/run/secrets/` (Docker and Compose secrets), `/etc/wayline-secrets/` (the Helm chart's `secretMounts`), or the data directory's `secrets/` folder (`/var/lib/wayline/secrets/` by default; create it with mode 0700 and the file with 0600, owned by the service's user). Give an absolute path, without `.` or `..`; links are followed, so a Kubernetes Secret's files work, and one that leads out of the folder doesn't. Anything else is refused (422, saying which field). The file doesn't have to exist yet. The folders bound where a file may be, not which secret it is: `/etc/wayline-secrets/` also holds the chart's other mounts (an OIDC client secret), and a Compose host's `/run/secrets/` can hold other services' secrets, so give a destination a file of its own.
-- **Which destinations are checked when they send:** every one that names a credential file, unless this node's own config files (or, on a Git-managed primary, the commit in use) define it exactly the same way; those keep any path. So the check also covers an API override of a file's destination, a replica's **Send test**, a primary promoted after a failover (its destinations came from another node), and a primary pinned to a version (its destinations come from an earlier version of its own configuration). One that fails isn't read or sent to: the log names it once per configuration change (`not sent: ...`), and the Alerts page and **Send test** show why. **On a node that follows another,** a destination from the primary's config files whose file is outside the folders isn't sent from this node unless its own files define it the same way, and **after a failover the new primary doesn't send to it** until its file moves into a folder or that node's own files define it the same way. With the Helm chart every pod mounts the same ConfigMap, so that case doesn't arise there. **While the cluster is pinned,** editing a config-file destination whose file is outside the folders stops it being sent until the pin ends: the pinned version still has the old definition. If the check itself can't run, no destination with a credential file is sent until it can; if the config files couldn't be read at start-up, every destination with a credential file is held to the folder rule until a reload reads them.
-- **After upgrading,** a destination made in the UI or the API whose file is somewhere else stops sending until an administrator saves it with a file in one of those folders. Review the destinations made in the UI or the API that have a credential file (**Alerts**, or `GET /api/v1/config/entries?kind=alert_destination`), and look in the audit log for `alert_destination.put` by someone who isn't an administrator.
-- **Prefer `https://` for a destination with a credential file.** On a node whose own resolver is Wayline, anyone who may add local names or forwarded domains can change where an `http://` destination's host resolves, and a token sent over `http://` would go to that address. `https://`, `smtps://` and STARTTLS check the server's certificate.
+Moved to [Monitoring and alerts](running/monitoring.md#alerts).
 
 ### Telegram
-Messages come from a bot of yours, sent to one chat (a destination each for more):
-```toml
-[[alerts.destination]]
-name = "telegram-ops"
-type = "telegram"                        # no url: always https://api.telegram.org
-chat_id = "-1001234567890"               # a group's ID starts with -; a public channel can be "@name"
-bot_token_file = "/run/secrets/telegram-bot-token"
-```
-- **The bot:** make one with [@BotFather](https://t.me/BotFather) and put the token it gives you in `bot_token_file`. Then add the bot to the group or channel (with permission to post), or open a private chat with it and press Start: a bot can't write first.
-- **The token file** is a regular file of at most 4 KiB (a token is about 46 characters). The node checks that before it opens the file, and reads it on a thread of its own within the delivery's 10 seconds: a FIFO, a device or a larger file is refused, and the delivery says why without showing what the file holds.
-- **The message** is plain text, the title and the summary, when an alert fires and when it clears, sent with link previews off: a name in an alert (a device's, a domain a device asked for) doesn't make Telegram fetch that site. Over 4096 characters it isn't sent, and the delivery says so.
-- **When Telegram refuses a message,** the Alerts page, **Send test** and the log show the status code and why, in its words (`HTTP 400: Bad Request: chat not found`, `bot was blocked by the user`, `Too Many Requests: retry after 5`), on one line. Telegram's description is cleaned first (control characters become spaces; bidirectional text controls, the Arabic letter mark and the line and paragraph separators are left out), then cut to 200 characters, so the whole line is at most 210 with the `HTTP 400: ` in front. A description with nothing left after cleaning shows the status alone (`HTTP 400 Bad Request`). The token is never shown, even where Telegram's description quotes it.
-- **In a cluster, upgrade every node before adding a Telegram destination:** `[alerts]` is shared, and a node on an earlier version refuses a shared configuration with `type = "telegram"` (it keeps serving the last one it had). Remove the destination before going back to an earlier version: an older node with it in its own file doesn't start, and an older replica takes no further shared change until it is upgraded.
+Moved to [Monitoring and alerts](running/monitoring.md#telegram).
 
 ### Email
-Any mail account that allows SMTP sign-in works; you don't need a mail server of your own:
-```toml
-[[alerts.destination]]
-name = "inbox"
-type = "email"
-url = "smtp://smtp.gmail.com:587"        # STARTTLS; smtps://host:465 for TLS from the start
-from = "you@gmail.com"
-to = ["you@gmail.com"]                   # one or more
-username = "you@gmail.com"
-password_file = "/run/secrets/smtp-password"
-```
-- **Gmail:** turn on 2-Step Verification, then make an app password (Google Account → Security → App passwords) and put it in `password_file`. Outlook.com, Fastmail, iCloud, and most providers work the same way with their SMTP host and an app password.
-- **Encryption is required** whenever a password is sent: `smtp://` must offer STARTTLS (there's no fallback to plain), and `smtps://` is TLS from the first byte. Certificates are checked against the built-in public roots; for a private mail server, give its CA in `tls_ca`.
-- `smtp+insecure://host:port` sends without encryption and without a password: only for a local mail catcher such as [Mailpit](https://mailpit.axllent.org) while testing (`docker run -p 8025:8025 -p 1025:1025 axllent/mailpit`, then `url = "smtp+insecure://127.0.0.1:1025"` and open http://127.0.0.1:8025).
-- The message is plain text: the summary, then the rule, status, subject, node, and time (UTC). The subject starts with `[Wayline]`, which makes a mail filter easy.
-- In Kubernetes, keep the password in a Secret mounted as a file, never in the values or Git.
+Moved to [Monitoring and alerts](running/monitoring.md#email).
+<!-- stubs:end Alerts -->
 
+<!-- stubs:begin Web UI -->
 ## Web UI
-Open `http://<server>:8053/` in a browser. On first start it asks for the setup token (see [Users and sign-in](#users-and-sign-in)) and creates the first admin.
-
-| Page | What it shows |
-|---|---|
-| Dashboard | queries, blocked %, cache hits, upstream latency, active clients, each with its change against the previous period; one chart whose hover gives the exact figures for each moment (totals and blocked, or the split by status; the Advanced view adds traffic by group and upstream exchanges), with a **Table** view and the change markers; the [service level](#service-level-objectives) (each objective's last 30 days, error budget left, and burn rates); where time goes; top domains, blocked names, and clients with their groups, one line each (click a name to open the query log, tap a count for the full name); upstream share and health. In a cluster, **Showing** switches between every node together, one node, or one site's nodes (remembered in your browser) |
-| Query log | search by name (contains, exact, subdomains, wildcard, regex, or none of these), client, status, type, response code (each can be turned around: "not"), slowness, and time; each row shows how long it took and how much of that was the upstream; **Why?** explains the decision. Filters live in the URL, so a search can be bookmarked or shared. **Live** streams new matching queries as they happen (the newest 500 stay on screen) |
-| Explain | why any name is or isn't blocked for any device |
-| Clients, Groups, Lists, Upstreams | devices seen and configured; groups and their lists; list download state and size; upstream health (Healthy, Benched, or Probing: the circuit breaker's closed, open, and half-open), traffic, failures by kind (timeouts, connection errors, SERVFAIL, ...), and latency |
-| Settings | your password and two-factor sign-in, how domain names are drawn ([Domain icons](#domain-icons)), testing a translation of the UI ([Language packs](#language-packs-for-translators)), API tokens, users and the audit log (admins), system information, and the cache ([Cache tools](#cache-tools)) |
-
-Every chart has a **Table** view. The UI follows the system's light or dark theme (or pick one in the header) and works on phones. Upstreams, lists, and groups can be added and changed on their pages ([Changing the configuration in the UI](#changing-the-configuration-in-the-ui)).
-
-The menu ends with the health icon ([Health](#health)), links to the project on GitHub and its site (plain links: the UI fetches nothing from the internet), then this node's name and version.
-
-The UI is in English. For developers, `?lang=en-XA` before the `#` (`http://<server>:8053/?lang=en-XA#/`) shows it with accented, longer text for that one page load, to find text that does not go through the translation layer; nothing is stored.
+Moved to [Web UI, API and agents](running/web-ui-api-and-agents.md#web-ui).
 
 ### Domain icons
-A small mark sits left of each name in the dashboard's **Top domains** and **Top blocked** lists and in the query log. The page draws it from data it already has, so nothing is fetched and nothing about your queries is sent to anyone: no favicon service is involved, and the page's content security policy still allows images only from itself.
-- A **brand** Wayline knows gets its colour and logo mark: `netflix.com`, `www.youtube.com`, and a CDN name such as `nflxso.net` (Netflix). About a hundred and twenty brands are known, from two packs: [Simple Icons](https://simpleicons.org) (CC0) first, and [Bootstrap Icons](https://icons.getbootstrap.com) (MIT) for the marks Simple Icons has dropped (Microsoft and Teams, Amazon, LinkedIn, Slack, OpenAI, Xbox, Bing, Skype, Windows, Nintendo); see the [third-party notices](third-party-notices.md). A few large companies' marks are in neither (Disney+, Hulu, Minecraft, Adobe, the BBC, Walmart, AWS): their names get a monogram.
-- Every other name gets a **monogram**: its owner's first letter, in a colour that is always the same for that owner. A name of your own network (`.arpa`, `.lan`, `.local`, Kubernetes) gets a small house. A blocked name's mark is drained of most of its colour. When a privacy level hides names, there are no icons.
-- **Settings → Account → Domain icons** picks the style (**Brand and monogram**, **Monogram only**, or **Off**) and the size (**Default**, 20 px, or **Small**, 16 px). The choice is kept for you in this browser. With **Monogram only** or **Off**, the brand marks aren't even downloaded.
+Moved to [Web UI, API and agents](running/web-ui-api-and-agents.md#domain-icons).
 
 ### Language packs (for translators)
-**Settings → Account → Test a language pack** (in the Advanced view) lets someone translating Wayline see their translation in this web UI before sending it to the project: type a language tag (`de`, `pt-BR`, `zh-Hant`), download the template (`<tag>.json`, every English text of this build) and the notes for translators, fill in the translations, choose the file, and the card checks it with the same rules the project's check applies: what breaks a rule (shown in English), what is missing, what is left over. **Use this pack…** then shows the UI in that language in this browser, and **Download for a pull request** gives the file in the exact form the project keeps. The project site's page [Write a language pack](https://miguellzzz72-source.github.io/wayline/dev-languages.html) is the whole path, with examples, from the template to the pull request.
-- The file stays in this browser, for this Wayline address. Nothing about it is sent to Wayline, kept on a node, copied to other nodes, backed up or written to the audit log.
-- It is yours: it shows only while you are signed in. Someone else who signs in at the same browser sees their usual language, and a banner that says another user of this browser loaded a test pack.
-- It is removed at the next page load after any upgrade (of the web UI or the server, a rollback or a downgrade included; after an upgrade of the server alone, at the first page after you sign in), 7 days after you loaded it (sooner if this computer's clock is set back to before that time), when the copy kept in the browser can't be read, when it could not be checked twice in a row (an error in the check itself, not a finding about your file), when a page can't be drawn with it (the page then loads once more without it), or with **Remove** in the banner or the card. A tab left open never removes or replaces a pack you loaded in another tab since.
-- While it is in use, an English banner above every page names the file and its fingerprint. The sign-in, setup and two-factor screens stay in your usual language unless you choose **Show the test pack on this page** (one page load). When you sign out, or your session ends, the page reloads in your usual language (if you signed in with a sign-in provider, signing out takes you to the provider's sign-out first, and the page it sends you back to, or the one Back returns to, is in your usual language), and the pack is back when you sign in again. While a sign-out is still waiting for the server's answer, a sign-in page drawn meanwhile can show the pack's text until the answer comes, and a further click on **Sign out** waits for the same answer. `?lang=en` before the `#` shows real English for one page load.
-- A pack can make a label say something other than what a button does: load only a pack you made, or one from someone you trust, and load other people's packs only on a test installation.
+Moved to [Web UI, API and agents](running/web-ui-api-and-agents.md#language-packs-for-translators).
 
 ### Health
-The icon at the bottom of the menu says how Wayline is doing, for every node of a cluster, and changes shape as well as color:
-
-| Icon | Level | When |
-|---|---|---|
-| circle with a check (quiet) | healthy | nothing below |
-| triangle with "!" (amber) | degraded | DNS answers, but something needs a look: one upstream isn't answering while its group still has others; a cluster node is unreachable, not serving, or behind on configuration for a minute; a list fails to download, or [hasn't changed in 30 days](#lists-that-stopped-changing); a device was rate-limited in the last 5 minutes; SERVFAIL for 5% or more of the last 5 minutes' queries; a data disk is over 90% full; a [service-level objective](#service-level-objectives) burns its error budget fast; a [listener check](#listener-checks) fails twice in a row; a listener's certificate expires within 14 days; a node's history store (`rollups.db`) couldn't be opened, failed three minute flushes in a row, or failed a read in the last 5 minutes (`history_unavailable`: charts may miss data, DNS still answers, and it is never severe) |
-| octagon with "×" (red) | severe | DNS is failing for some devices: no upstream in a group answers, no node serves DNS (its listeners aren't bound, or none answers its own check), SERVFAIL for 25% or more, or a listener's certificate has expired |
-
-Click it for every reason, its node, and a link to the page to look at. On a phone, where the menu is hidden, a dot on the menu button shows when the level isn't healthy. Device anomalies don't change the level; they have their own badge. A node in [maintenance](#taking-a-node-down-for-maintenance) is left out of the level (its conditions, and its being unreachable) and listed instead ("1 node in maintenance until 14:00 (SD card swap)"); a node in maintenance that still answers counts as serving. The same answer is at `GET /api/v1/system/health` and in the MCP tool `health`. Each condition is judged over a window it already has (the upstream's circuit breaker, the last 5 minutes, the cluster heartbeat), so one failed lookup doesn't change the icon.
-
-The UI is part of the binary (about 100 KiB compressed). The page is served with a strict Content Security Policy and can't be framed.
+Moved to [Web UI, API and agents](running/web-ui-api-and-agents.md#health).
 
 ### Service health overview
-`GET /api/v1/health/overview` answers "is everything OK, and if not, what and since when" in one read, for the coming Service health page, scripts, wall displays, and agents (the MCP tool `health_overview` reads its summary). It adds no health model of its own:
-- **The verdict** is the [Health](#health) level and its reasons, put in one sentence (`status.headline`, a code with its parameters and the same in English), with up to two more, and `earlier`: the newest problem in the range that has cleared since (a stretch whose share of queries answered SERVFAIL or served stale, every node together, passed the health thresholds; or an upstream benched and answering again). Every reason carries the numbers and names its sentence is made of (`params`), so a page can say it in your language.
-- **Five signals.** Resolution over the last 5 minutes, judged with the health level's own SERVFAIL thresholds (degraded from 5 %, severe from 25 %, from 50 queries), with answers served stale counted against it, at least degraded while the availability [objective](#service-level-objectives) burns its budget fast, and never healthier than the level: the health level judges SERVFAIL per node, so one small node failing makes the tile red even when every node together is under 5 %. Latency p50 and p95 over the same 5 minutes against `[slo] latency_ms`, degraded only while the latency objective burns. Nodes answering, upstreams serving (the ones a node is configured with), distinct clients (not recorded yet: it says so).
-- **The evidence over the range** (`range=1h` in minutes, `6h` and `24h` in 5 minutes, `7d` in hours): answers, SERVFAIL split into what an upstream answered and what the resolver gave itself, answers served stale, latency percentiles, answers per node, answers per upstream. A bucket without data is null, never 0. Percentiles are estimates: the upper edge of the latency bucket they fall in (5000 means 5 s or more). Minutes shipped (ship mode) to the node you ask by nodes that no longer answer (a resolver pod a rollout replaced) count in the cluster's series, as on the Dashboard.
-- **Nodes** say what was measured, and whose observation it is (`observer`). A node's DNS state comes from its own checks (ready, listener probes, answers in the last minute) as its heartbeats carry them, from every node that hears it: `answering`, `not_answering` (it says it can't), `no_contact` (linked to the node you ask but not heard there, heard by another: a link problem), `unreachable` (no node that answered hears it: nothing says whether it answers), `maintenance`, or `reachable` (a witness). A member the node you ask has no link to by design (another replica, when you ask a replica) is judged by the nodes that do hear it. Its `history` is separate: `ok`, `missing` (its part didn't arrive), `older_version` (it runs a build without this read), or `unavailable` (its history store fails, the reason `history_unavailable`).
-- **Upstreams** by their configured name, never their address or URL: transport, groups, the worst circuit breaker and where it isn't closed, answers, share, success, and p95. One no node is configured with any more, that still has answers in the range, shows with its breaker `unknown` and isn't counted among the upstreams. Past 16, the quietest are summed into a row named `other` and marked `folded`.
-- **What changed** is the [change markers](#change-markers) of every node, newest first (50; a summary has the 10 newest, each as its kind, node, time, and English sentence); **checks** (certificates, blocklists, storage, listeners, dropped analytics events, alerts, configuration, clocks) appear only where a source exists, each at the level of the health reasons it covers and in the words of those reasons (for example "2 node(s) behind the primary's configuration").
-
-Parameters: `range` (`1h`, `6h` by default, `24h`, `7d`), `detail` (`full` by default, or `summary`: the verdict, the signals, the nodes that didn't answer and the 10 newest changes, at most 4 KB), and `scope` as for the other reads. Viewers, agents with `analytics:read`, and wall displays may read it. In a cluster the node you ask sends one read to every other node, which answers with what it has already summed (a few KiB on a home network, at most 256 KiB, and only for a range the overview itself asks for); a node that doesn't answer within 2 s is listed in `missingNodes` with why, and its row still shows what its heartbeats say. Each answer is worked out at most once every 10 s for a range, detail, and set of nodes, however many pages or agents ask at the same time, and at most two at once on a node (`Cache-Control: private, max-age=10`), on a thread apart from DNS; a caller that goes away doesn't stop it, and the next one gets it. An answer that takes longer than 20 s, the wait for its turn included (a stalled disk), is a 503 for the callers waiting for it, and the next question tries again. Nothing on the query path changed for it.
-
-During a staged rollout, a node still on the older version answers no part: it is listed as `older_version`, and its own reasons aren't in the overview's level (the headline says the level is from the nodes that answered, `healthy_partial` when they found nothing). The health icon still includes them: it reads every node's reasons with a read older versions know. The two agree again once every node is upgraded.
-
-What it can't see: answers a client rejects while the server reports success; a standalone node's own absence (ask it from elsewhere, or watch `up` in Prometheus); whether your devices fall back to a second resolver (run a [failover drill](#failover-drills)).
-
-**Reading the answer.** For a page, a script, or an agent that binds to it:
-- **Nodes are named by a label** (its pod, else its site, else its ID) wherever an answer names one: `nodes[].name`, an event's `node`, a reason's `node`, `missingNodes[].node`, and `nodes[].observer`. Join on `nodes[].name`, not on `id`; two nodes of one site with no pod name share a label.
-- **`nodes[].seenAgoSeconds`** is the age of the freshest heartbeat any node had from the node. It is 0 for the node you ask, and for a node whose part of the read arrived: the part shows it answered just now, whatever its last heartbeat's age.
-- **`signals.nodes.level`** comes from the health reasons about nodes (`node_down`, `not_serving`, `probe_failing`), not from the rows, so the two can differ: `node_down` also fires for a member that only the registry knows and that another node hears, whose row says `answering`. Show both.
-- **`missingNodes[].reason` is `error`** also when the node refused the request because its clock differs from yours by more than a minute, and when its part couldn't be read.
-- **`upstreams[].answers` has three states.** Left out: a node that counted the upstream didn't send its answers per bucket (each node sends them for its 8 busiest upstreams; `answersTotal` still holds every answer), and a summary has no rows. An array with `null` in a bucket no node has data for (a real 0 is a number). An array of nothing but `null`: the upstream has no answers in the range. Draw nothing for the first and the last.
-- **A summary's events** (`detail=summary`, the MCP tool) are their own type, `HealthSummary` with `SummaryEvent`: `tUnixMs` (Unix milliseconds: work out "ago" from `generatedUnixSeconds` in the same answer), `kind`, `level`, `node`, and `text.text` (the English sentence), and no `t`, `code`, `params`, or `href`. In the full answer every event has `t` and every sentence a `code`.
-
-**Reasons and their parameters.** Every health reason has a `code`, its English `summary`, and `params`: the numbers and names the summary is made of, so a page can say it in the reader's language. Numbers are whole or decimal; texts are names or words as written (show them as text, never as markup) and are cut at 64 characters in the overview. A reason from a node on an older version has no `params`: treat them as optional. In the overview's headline and detail sentences the reason's node is also the parameter `node`.
-
-| Code | Level | Parameters |
-|---|---|---|
-| `servfail_rate` | degraded from 5 %, severe from 25 % | `pct` (share of the last 5 minutes' queries, one decimal), `total` (those queries) |
-| `rate_limited` | degraded | `total` (queries rate-limited in the last 5 minutes) |
-| `disk_full` | degraded | `pct` (how full the data disk is, one decimal) |
-| `upstream_group_down` | severe | `group`, `upstreams` (the group's upstreams that don't answer, in one comma-joined text) |
-| `upstream_down` | degraded | `upstream` (its name), `state` (the circuit breaker's own word, `open` or `half_open`; the English sentence says `half-open`) |
-| `not_serving` | severe, degraded while another node serves | `cause` (`not_bound`: its listeners aren't bound or it is shutting down; `probes_fail`: every listener fails its own check), `listeners` (how many; only with `probes_fail`) |
-| `probe_failing` | degraded | `kind` (`listener`, `web_ui`, or `target`), `target` (the node's own listener or a `[probe]` target), `failures` (in a row) |
-| `cert_expiring` | degraded | `kind` (`listener` or `web_ui`), `target`, `days` (days left) |
-| `cert_expired` | severe | `kind` (`listener` or `web_ui`), `target`, `days` (days since it expired: a positive number, where `cert_expiring` counts the days left) |
-| `list_failing` | degraded | `list` (its name; the error is in `summary` only) |
-| `list_stale` | degraded | `list`, `days` (since its content last changed) |
-| `kubernetes_stale` | degraded | `seconds` (how old the workload table is) |
-| `node_down` | degraded | `seconds` (since the node was last heard) |
-| `sync_lag` | degraded | `versions` (how many configuration versions behind), `seconds` (for how long) |
-| `rollout_stuck` | degraded | `seconds` (how long no canary node has been online) |
-| `cluster_pinned` | degraded | `version` (the pinned version), `since` (RFC 3339), `by`, `reason` (the words given when pinning) |
-| `slo_burn` | degraded | `objective` (`availability` or `latency`), `alert` (`fast` or `slow`: the pair of windows that burns) |
-| `history_unavailable` | degraded, never severe | `op` (`open`, `write`, or `read`: what failed), `failures` (flushes in a row for `write`; errors since start for `open` and `read`) |
+Moved to [Web UI, API and agents](running/web-ui-api-and-agents.md#service-health-overview).
 
 ### Changing the configuration in the UI
-The Upstreams page (servers and upstream groups), the Lists page, and the Groups page each end with a **Manage** table: every entry with where it comes from.
+Moved to [Web UI, API and agents](running/web-ui-api-and-agents.md#changing-the-configuration-in-the-ui).
+<!-- stubs:end Web UI -->
 
-| Badge | Meaning |
-|---|---|
-| config file | defined in `wayline.toml`; **Edit** makes an override, **Remove** hides it |
-| added here | made in the UI or API; **Remove** deletes it |
-| overrides the file | the UI's version replaces the file's entry of that name; **Revert to the file** brings the file's version back |
-| hidden | the file's entry is left out; **Revert to the file** brings it back |
-
-Each change is checked first: **Check** shows what it will do and any warnings (an upstream group that would lose its last member, a list no group uses), and nothing is saved until **Apply**. For upstreams and lists, **Test it** also tries the draft from this node: an upstream is asked for the root's NS records (it shows the answer and the time, or the error: a bad URL, a TLS name that doesn't match, a timeout), and a list is downloaded and parsed (how many rules, and the first lines it can't use). The API calls are `POST /api/v1/checks/upstream` and `POST /api/v1/checks/list`, with the same body as saving; agents use the MCP tools `check_upstream` and `check_list`. An agent's list check says how many lines couldn't be used and why, but not their text, since that is whatever the URL served; people see the lines in the UI. When a TLS file an upstream draft names (`tls_ca`, `tls_client_cert`, `tls_client_key`) can't be used, an administrator is told why and anyone else only that it couldn't be, not what the file holds or why (the node's log has the detail). A valid certificate file builds, so the check then answers as for any upstream. A change that would leave the configuration invalid is refused with the reason, and nothing is saved: it is checked against the configuration this node applies, its config files (on a primary promoted after a failover, the cluster version it continues from) plus everything made in the UI, with the change. Operators and admins can make changes; every change is audited and reaches every node in a cluster.
-
-Changes are stored in `state.db`, next to named devices and local names. **The config files are never rewritten**: what's in the files stays as written, and `wayline config check` on the files alone still shows the file configuration. Simple view shows the common fields; switch to Advanced for timeouts, TLS names, refresh intervals, blocked-answer modes, priorities, and colors.
-
-**Keep it in Git.** On a node whose configuration comes from Git (`[cluster] config_source = "gitops"`, as with the Helm chart and Argo CD or Flux), the change works at once, but a rebuild from Git won't have it. After **Apply** the UI shows the TOML to add to the repository (with the Helm chart: under `config:` in the values) with a **Copy** button, or which block to remove. Once Git has it, **Revert to the file** removes the UI's copy. The API returns the same text as `keepInGit`.
-
-The same through the API: `PUT` or `DELETE` on `/api/v1/upstreams/{name}`, `/api/v1/upstream-groups/{name}`, `/api/v1/lists/{name}`, and `/api/v1/groups/{name}`, with `?dryRun=true` to preview. The body has the same fields as the TOML section. `GET /api/v1/config/entries?kind=list` lists the entries with their sources. Plugin upstreams (`exec://`, `unix://`) aren't made here: they're defined in the config file ([Plugin upstreams](#plugin-upstreams)).
-
+<!-- stubs:begin API -->
 ## API
-A REST API (JSON) listens on `0.0.0.0:8053` by default and also serves `/metrics` and the health probes:
-```toml
-[api]
-enabled = true
-listen = "0.0.0.0:8053"
-```
-- The full description is at `/api/v1/openapi.json` (OpenAPI 3.1), so any OpenAPI tool or AI agent can explore it. The same document is in the repository as `docs/api/openapi.json`.
-- Every endpoint except sign-in, `/auth/status`, the OpenAPI document, and the probes needs a sign-in ([Users and sign-in](#users-and-sign-in)). The listener also answers only clients inside `[access] allowed_networks`.
-- Times take RFC 3339 (`2026-10-03T12:00:00Z`) or a relative offset (`-24h`, `-15m`). Lists come back as `{"items": [...]}`; the query log pages with `nextCursor` → `cursor`. Errors are `application/problem+json` with a stable `code` and a `hint` saying what to change.
-
-| Endpoint | What it returns |
-|---|---|
-| `GET /api/v1/system/info` | version, node, uptime, listeners, query log on/off, active filter snapshot |
-| `GET /api/v1/system/health` | `healthy`, `degraded`, or `severe`, with every reason, its node, and where to look ([Health](#health)) |
-| `GET /api/v1/health/overview?range=6h` | the level in one sentence, the signals, the series over the range, each node's DNS state and each upstream by name, what changed, and the checks; `detail=summary` for 4 KB of it ([Service health overview](#service-health-overview)) |
-| `GET /api/v1/analytics/anomalies?acknowledged=false` | device anomalies from every node, each with its `id` and who acknowledged it; `POST /api/v1/analytics/anomalies/acknowledge` (or `/unacknowledge`) with `{"ids": [...], "note": "..."}` marks them seen ([Acknowledging](#acknowledging-findings)); `muted=true` also lists findings an [anomaly mute](#muting-a-kind-of-finding-for-a-device) matched, each with `mutedBy` |
-| `PUT` / `DELETE /api/v1/anomaly-mutes/<name>` | mute kinds of finding for devices or groups, or remove the mute ([Muting](#muting-a-kind-of-finding-for-a-device)); listed by `GET /api/v1/config/entries?kind=anomaly_mute` |
-| `GET /api/v1/stats/summary?from=-24h` | queries, blocked %, cache hit %, NXDOMAIN/SERVFAIL, active clients, latency by path |
-| `GET /api/v1/stats/timeseries?step=minute&from=-1h` | counts per second or minute by status, type, and response code |
-| `GET /api/v1/stats/top?kind=blocked&limit=10` | top `domains`, `blocked`, `nxdomain`, or `clients` (add `client=IP` for one device's domains; `hour=previous` for the last complete hour, and for clients `hour=rolling` for the last hour whatever the clock hour) |
-| `GET /api/v1/stats/latency?by=upstream` | percentiles by `path`, `qtype`, `upstream`, or `stage` |
-| `GET /api/v1/queries?name=ads&status=blocked&from=-1h` | the query log, newest first (filters: `name` + `match`, `client`, `status`, `qtype`, `rcode`, `upstream`, `minLatencyMs`, `from`, `to`; `nameNot`, `clientNot`, `statusNot`, `qtypeNot`, `rcodeNot` keep what a filter does not match) |
-| `GET /api/v1/audit?action=user.`, `GET /api/v1/audit/verify` | the audit log, newest first, and a check of its hash chain (admins) |
-| `GET /api/v1/queries/stream?status=blocked` | live queries as Server-Sent Events (`event: query` with a query-log row, `event: dropped` with how many matching queries were skipped). Filters: `name` + `match` (not regex), `client`, `group`, `status`, `qtype`, `upstream`, `minLatencyMs`, and `nameNot`, `clientNot`, `statusNot`, `qtypeNot` to keep what a filter does not match; `rate` caps events per second (default 500, at most 2000). At most 16 streams per node; follows the query-log privacy level (level 3: off) |
-| `GET /api/v1/explain?name=ads.example.com&client=192.168.1.20` | why a name is or isn't blocked for a device ([explain](#why-was-it-blocked-explain)) |
-| `GET /api/v1/lists`, `/groups`, `/clients`, `/upstreams` | the running configuration with list download state and upstream health (each upstream's `failuresByKind` says whether its failures were timeouts, connection errors, bad replies, unresolved names, SERVFAIL, REFUSED, or other errors) |
-
-The `upstream` filter (on `/queries`, the live tail, and in vqlog) takes an upstream's ID from `/api/v1/upstreams` and finds the forwarded queries it answered. When several devices ask the same name at once, one upstream answer serves them all, and each of their queries names that upstream. Queries logged by earlier builds carry none.
-
-```sh
-curl -sN -H "Authorization: Bearer $TOKEN" 'http://dns.lan:8053/api/v1/queries/stream?status=blocked'   # watch blocks live
-TOKEN=tt_...   # create one under "API tokens" below
-curl -s -H "Authorization: Bearer $TOKEN" 'http://dns.lan:8053/api/v1/stats/top?kind=blocked&limit=5'
-curl -s -H "Authorization: Bearer $TOKEN" 'http://dns.lan:8053/api/v1/queries?client=192.168.1.20&limit=20'
-```
+Moved to [Web UI, API and agents](running/web-ui-api-and-agents.md#api).
 
 ### From the shell: `wayline ctl`
-The same API from a terminal, with an API token (Settings → API tokens, or `POST /api/v1/tokens` from a signed-in session):
-```sh
-export WAYLINE_TOKEN=tt_...                 # or --token-file /path/to/token
-wayline ctl status                          # version, uptime, the last day's numbers
-wayline ctl queries --status blocked --from -1h
-wayline ctl top blocked --limit 20
-wayline ctl block tiktok.com --group kids --for 120 --note "homework time"
-wayline ctl allow cdn.example.com --device living-room-tv
-wayline ctl rules                           # quick rules; `ctl unrule <id>` removes one
-wayline ctl pause --minutes 10              # `ctl resume` to undo
-wayline ctl maintenance start --for 30m --reason "SD card swap"   # `ctl maintenance end` to undo
-wayline ctl flush --name example.com --subtree
-wayline ctl lists                           # with unique names and hits
-wayline ctl plans                           # agents' pending changes; `ctl approve <id>` / `ctl reject <id>`
-wayline ctl get stats/latency by=upstream   # any endpoint (raw JSON)
-wayline ctl put groups/kids --data '{"lists": ["oisd-small"]}'
-```
-- It talks to the node in `[api] listen` from your config (or `--url http://dns.lan:8053`), prints tables, and `--json` prints the API's own JSON for scripts. Errors show the API's explanation and hint; the exit status is non-zero.
-- `block` and `allow` take `--dry-run` to see what would change. Rule IDs come from the domain (`block-tiktok-com`).
+Moved to [Web UI, API and agents](running/web-ui-api-and-agents.md#from-the-shell-wayline-ctl).
+<!-- stubs:end API -->
 
+<!-- stubs:begin AI agents and automation -->
 ## AI agents and automation
-Give an AI assistant (or any automation) an **agent token** instead of your own account. Create one in **Settings → API tokens → for an AI agent**, or with `POST /api/v1/tokens` from a signed-in session (the session cookie and `X-CSRF-Token`: a token can't create tokens):
-```json
-{"name": "assistant", "kind": "agent", "scopes": ["analytics:read", "config:read"], "group": "kids", "ratePerMinute": 60}
-```
-
-| Scope | Allows |
-|---|---|
-| `analytics:read` | statistics, top lists, latency, anomalies, explain, cluster status |
-| `querylog:read` | the query log and live tail: who asked for what |
-| `config:read` | lists, groups, devices, upstreams, local names, forwarded domains |
-| `config:write:clients`, `config:write:records`, `config:write:forwards`, `config:write:rules`, `config:write:lists`, `config:write:groups`, `config:write:upstreams`, `config:write:ratelimit`, `config:write:anomalies` (`config:write:*` for all) | name and regroup devices; change local names; send domains to other servers; make quick rules; change lists, groups, and upstreams; change the rate limit; mute kinds of device anomaly |
-| `ops:pause`, `ops:cache`, `ops:anomalies`, `ops:maintenance`, `ops:annotate` | pause blocking; flush the cache; acknowledge device anomalies; start and end [node maintenance](#taking-a-node-down-for-maintenance) (at most 2 hours); leave [notes](#change-markers) on the time charts |
-| `ops:drill` | start and end [failover drills](#failover-drills) (at most 5 minutes; never a default scope) |
-| `cluster:admin` | promote a node to primary |
-| `cluster:upgrade` | ask native nodes to [install a newer version](#upgrading-from-the-cluster) (admin level, never a default scope, never granted to an OAuth sign-in for MCP: make an agent token for it, as the chart's upgrade hook needs) |
-
-The default is `analytics:read` and `config:read`: read-only, without the query log. A token never gets more than its owner's role allows. `config:read` also lets an agent read the MAC address of any address it asks about, through `identify_device` and explain (the same MAC addresses the device keys in `GET /api/v1/clients` show); a token limited to a group, or with `analytics:read` alone, doesn't get them. The router's lease list (`/api/v1/dhcp/leases`) stays closed to agents.
-
-**What an agent can't do:**
-- Anything not listed above is refused. That covers users, tokens, passwords, backups, and the audit log.
-- With `group`, it sees and changes only that group's devices and queries, and other views are refused.
-- An agent limited to a group, or without `querylog:read`, doesn't get what it couldn't read otherwise:
-  - Deleting a copy stored in the UI that isn't in effect (a device of the config files, or of the cluster version a promoted primary builds on, has its name, or the devices made in the UI don't apply) answers that copy by its name only; the audit log keeps it whole.
-  - A refused device change whose reasons can name devices it can't read says, instead of them, that the change conflicts with another device, which the answer doesn't name (the hint says what to do), or that the devices made through the API don't apply now; an operator sees why when making the change in the UI.
-  - A delete it makes while the devices made through the API don't apply says that, without the reasons.
-  - On a pinned cluster, a change it sends is refused with the pin and the sections it holds back, without the diff.
-
-**Every change from an agent:**
-- needs an `X-Wayline-Reason` header (refused with 400 without one);
-- is recorded in the audit log as `agent:<token> (owner: <you>)`, with the agent software from `X-Wayline-Client`;
-- can be tried first with `?dryRun=true`. That works for every change (devices, names, forwarded domains, quick rules, lists, groups, upstreams, promotion); the answer says what would change, with the numbers behind it (`impact`, `recentQueries`), and nothing changes.
-
-**Limits:** agents get 120 requests a minute each (`[agents] rate_per_minute`, or the token's `ratePerMinute`). Over the limit, they get 429 with `Retry-After`.
-
-**Kill switch:** `[agents] enabled = false` refuses every agent token at once, on every node of a cluster, while people and their own tokens keep working.
+Moved to [Web UI, API and agents](running/web-ui-api-and-agents.md#ai-agents-and-automation).
 
 ### MCP (Model Context Protocol)
-Every node serves MCP at `http://<node>:8053/mcp` (Streamable HTTP), so agents like Claude can use Wayline directly. Authenticate with an agent token (`Authorization: Bearer tt_…`).
-
-For agents that start their tools as a subprocess, use the stdio transport. It relays to a node (`WAYLINE_TOKEN` or `--token-file`; the address comes from `--url` or the config files):
-```json
-{"mcpServers": {"wayline": {"command": "wayline", "args": ["mcp", "--stdio", "--url", "http://192.168.1.2:8053"],
-                             "env": {"WAYLINE_TOKEN": "tt_…"}}}}
-```
-
-| Tool | What it answers |
-|---|---|
-| `get_overview` | queries, blocked %, cache hits, NXDOMAIN, clients, latency for a window |
-| `top_items` | top domains / blocked / NXDOMAIN / clients, per client or group |
-| `search_queries` | the query log, filtered and paged (needs `querylog:read`) |
-| `explain_decision` | why a name was blocked or routed for a client |
-| `get_client_profile` | a device: identity, groups, recent and slow queries |
-| `latency_breakdown` | percentiles by stage, upstream, client, or query type |
-| `health` | healthy, degraded, or severe, and why (start here when something seems wrong) |
-| `health_overview` | the [Service health overview](#service-health-overview) in brief (at most 4 KB): the level in one sentence, a problem that cleared earlier, the signals, the nodes that didn't answer and why, and the 10 newest changes |
-| `upstream_health` | upstream health (healthy, benched, probing), latency |
-| `list_effectiveness` | list sizes, updates, errors, hits, unique names, and overlap |
-| `find_anomalies` | device anomalies from every node with evidence (including NXDOMAIN storms and DGA-like names), optionally only the unacknowledged ones, or with `muted` also the ones a mute matched |
-| `list_anomaly_mutes` | the [anomaly mutes](#muting-a-kind-of-finding-for-a-device): devices or groups, kinds, end time, note (needs `config:read`) |
-| `acknowledge_anomalies` | marks findings as seen on every node, or takes it back with `undo` (needs `ops:anomalies`; changes at once, audited) |
-| `new_domains` | domains devices contacted for the first time, with DGA scores |
-| `vqlog` | any count, top list, percentile, or time series over the query log, in one query (needs `querylog:read`; below) |
-| `cluster_status` | members, roles, sync, versions, checks, each node's maintenance window |
-| `list_annotations` | what changed and when: every node's [change markers](#change-markers), newest first (needs `analytics:read`) |
-| `annotate` | leave a note on every time chart (needs `ops:annotate`; changes at once, audited) |
-| `start_maintenance`, `end_maintenance` | put a node in [maintenance](#taking-a-node-down-for-maintenance) for up to 2 hours (not ready, still answering, alerts paused), or end it (needs `ops:maintenance`; changes at once, audited) |
-| `plan_failover_drill` | plan a [failover drill](#failover-drills): the preview lists every precondition, the baseline, and the devices (needs `ops:drill` to apply; never a default scope) |
-| `drill_report` | the newest drills, or one report: who followed, who was stuck, time to failover, who came back |
-| `get_config` | one configuration section (no secrets) |
+Moved to [Web UI, API and agents](running/web-ui-api-and-agents.md#mcp-model-context-protocol).
 
 ### Analytics in one query (vqlog)
-`vqlog` is a small query language over the query log, for agents and for you: one query instead of many narrow tools, and never SQL. Stages are separated by `|`:
-```text
-from -24h | where status = blocked and group = kids | top 10 name
-from -7d | where client = 192.168.1.20 | bucket 1h | stats count, p95(latency)
-where name under roku.com | by client | stats count, distinct(name)
-from -1h | where latency > 200 | by upstream | stats count, p50(latency), p99(latency)
-from -1d | where status = blocked and (client = 192.168.1.20 or name under roku.com) | top 10 name
-from -180d | where status = blocked | bucket 1d | stats count
-```
-| Stage | |
-|---|---|
-| `from TIME [to TIME]` | `-30m`, `-24h`, `-7d`, or RFC 3339 (default: the last 24 hours) |
-| `where FIELD OP VALUE [and …] [or …]` | `and` binds tighter than `or`; a group in parentheses, `(A or B and C)`, is one term (one level deep). Fields `name`, `client`, `group`, `status`, `qtype`, `rcode`, `upstream`, `proto`, `latency`, `upstream_latency`; `=`, `!=`, `in (a, b)`, `not in (a, b)`; names also `~` (glob: `"*.tiktok.*"`), `has` (part of the name), `under` (the name and below); a client can be a CIDR (`192.168.2.0/24`); latencies `>`, `>=`, `<`, `<=` in ms |
-| `bucket 5m` (`1h`, `1d`) | a time series: one row per bucket |
-| `by KEY, …` | `name`, `domain` (the registrable domain), `client`, `group`, `status`, `qtype`, `rcode`, `upstream`, `proto` (up to three) |
-| `stats …` | `count`, `distinct(KEY)`, and `avg`, `min`, `max`, `p50`, `p90`, `p95`, `p99` of `latency`, `upstream_latency`, `answers`, or `bytes` |
-| `top N KEY` | the same as `by KEY \| stats count \| sort count desc \| limit N` |
-| `sort COLUMN [asc\|desc]`, `limit N` | by any column; at most 200 rows (default 50) |
-
-In the web UI, **Analyze** (under Monitor) runs vqlog: type a query or pick an example, run it or only estimate its cost, and click a name, domain, or client in the result to open those queries in the query log. The URL keeps the query, so a result can be shared.
-
-`GET /api/v1/analytics/vqlog?q=…` (or the MCP tool `vqlog`) answers with a table (`columns`, `rows`; a `client` column comes with `clientName`), the query as it was understood (`query`, with the defaults filled in), and what it cost (`cost`: the rows it could read at most, then the rows scanned and matched). `dryRun=true` (`estimateOnly` in MCP) only estimates. Mistakes come back as 400 with a hint listing the choices (the groups, the statuses, …).
-
-**Long windows.** The query log keeps `retention_days` (30 by default). For a window that reaches back further, or with the query log off, counts by at most one of `status`, `qtype`, `rcode`, `proto`, or `group` (as the key, the filter, or both, with buckets of `1h` or longer) come from the rollups instead, which keep hours for 400 days and days for good. The answer says so (`source: "rollups"`). Other queries over such a window cover what the query log still has, and say that in `note`.
-
-**Limits:** a query that could read more than 100 million logged queries is refused (narrow the time or filter first). A scan stops at 2 million matching queries, 100,000 groups, or 25 seconds, and says so (`truncated`, `truncatedReason`); the numbers then cover the newest queries. It needs `querylog:read`, isn't available to agents restricted to a group, and sees what the privacy level lets the query log keep. On a cluster's primary it covers the query logs replicas ship to it.
-
-**Signing in with SSO (OAuth).** Instead of pasting an agent token, an MCP client can sign you in through your OIDC provider (MCP's OAuth 2.1 flow). Set the provider and register the MCP client with it:
-```toml
-[auth.oidc]
-public_url = "https://dns.example.com"
-mcp_provider = "keycloak"            # one of your [[auth.oidc.provider]] ids
-# mcp_audience = "https://dns.example.com/mcp"   # the default
-```
-- Wayline publishes `/.well-known/oauth-protected-resource` (RFC 9728) naming the provider as the authorization server, and answers an unauthenticated `/mcp` with a `WWW-Authenticate` header pointing there, so MCP clients find the sign-in on their own.
-- At the provider, give the MCP client an audience of `https://dns.example.com/mcp` (Keycloak: an audience mapper; Authentik and others: the resource or audience setting) and offer the Wayline scopes (`analytics:read`, `config:write:rules`, ...) as optional client scopes. You consent to the ones the agent gets; with none, it gets the read-only default.
-- The access token must be a JWT signed by the provider. It's checked for signature, issuer, audience, and expiry on every request; opaque tokens aren't supported.
-- It acts as an agent for **your account**: never above your role, audited as `agent:oauth:<client> (owner: <you>)`. You must have signed in to the web UI with that provider once, so your account exists.
-
-**Resources and prompts.** Besides tools, the server offers three read-only **resources** (JSON documents an assistant can attach) and four **prompts** (ready-made requests that walk the assistant through the right tools):
-
-| Resource | What it holds |
-|---|---|
-| `wayline://cluster/status` | members, roles, sync, versions, checks, each node's machine |
-| `wayline://config` | the running configuration without secrets: upstreams, lists, groups (with their sources), devices, local names, forwarded domains, quick rules |
-| `wayline://reports/daily` | the last 24 hours: totals, top domains, blocked names and clients, upstream health, anomalies |
-
-| Prompt | Arguments | What it does |
-|---|---|---|
-| `investigate_device` | `client`, `window` | profile, anomalies, explanations, and latency for one device |
-| `weekly_network_report` | | the week's numbers and the three things most worth attention |
-| `tune_blocklists` | | dead or failing lists, likely false positives, and proposed plans |
-| `upstream_health_review` | `window` | upstream health and latency, and a proposed strategy change |
-
-Resources read the same REST routes with the agent's token, so scopes apply: a part the token can't read shows as an error. Prompts only suggest changes as plans; they never apply them.
-
-**Changing things.** Write tools never change anything directly: each makes a *plan* (see [Plans and approval](#plans-and-approval)).
-
-| Tool | Plans to | Scope |
-|---|---|---|
-| `plan_block_domain`, `plan_allow_domain` | block or allow a domain for everyone, devices, or groups, optionally for a while (a quick rule) | `config:write:rules` |
-| `plan_rename_client`, `plan_assign_client` | rename a device; name a device and set its groups | `config:write:clients` |
-| `plan_set_local_name`, `plan_remove_local_name` | answer a local name with your own records, or stop | `config:write:records` |
-| `plan_forward_domain` | send a domain to other DNS servers | `config:write:forwards` |
-| `plan_add_list` | add a filter list (URL or inline rules) | `config:write:lists` |
-| `plan_update_group` | change a group's networks, lists, blocked answer, priority, or schedules | `config:write:groups` (+ `config:read`) |
-| `plan_set_schedule` | make or change a weekly schedule (a bedtime, extra lists, blocked services) | `config:write:groups` |
-| `plan_set_anomaly_mute`, `plan_remove_anomaly_mute` | mute kinds of device anomaly for devices or groups (at least one device or group and one kind; give a note and prefer an end time), or remove the mute | `config:write:anomalies` (+ `config:read`) |
-| `plan_set_ratelimit` | change the per-client rate limit (queries per window, the action, exempt addresses, how clients are grouped) | `config:write:ratelimit` (+ `config:read`) |
-| `plan_update_upstreams` | change or add an upstream server or upstream group | `config:write:upstreams` (+ `config:read`) |
-| `apply_plan`, `discard_plan`, `list_plans` | make the planned change; drop a plan; list yours | the plan's scope |
-
-A few low-risk operations act at once, without a plan, and are audited like any change: `flush_cache` (`ops:cache`), `pause_blocking` for 1 to 60 minutes and `resume_blocking` (`ops:pause`), `acknowledge_anomalies` (`ops:anomalies`), and `start_maintenance` for up to 2 hours and `end_maintenance` (`ops:maintenance`; the reason is shown with the window). Three checks change nothing but reach out from the node, so they're audited too and need the scope that would save the entry: `check_upstream` (`config:write:upstreams`) and `check_list` (`config:write:lists`) try a draft before a plan adds it, and `check_configured_list` (`config:write:lists`) is **Check now** of a list already configured, on the node that downloads lists (see [Filter lists](#filter-lists)). **Refresh now** is an operator's button: agent tokens are refused, and it has no tool. Every write tool needs a `reason`.
-
-**How the tools behave:**
-- **Cluster-wide by default.** `get_overview`, `top_items`, `search_queries`, `latency_breakdown`, and `get_client_profile` take `scope` (`cluster`, `site:<name>`, `node:<name>`, `node:local`), and every result has `missingNodes`: the nodes in scope that didn't answer within 2 seconds, so a partial answer is never mistaken for a whole one. Upstream health and anomalies are the connected node's own.
-- **Side effects are stated.** Each tool's description starts with what it does ("Read-only.", "Plans a change", "Changes at once"), and its MCP annotations agree (`readOnlyHint`, `destructiveHint`).
-- **Same checks as REST.** Every tool calls the REST API with the agent's own token, so its scopes, group restriction, rate limit, privacy level, and the kill switch all apply. A tool the token can't use answers with an error. The rate limit counts tool calls (requests to `/mcp`, and each message of a JSON-RPC batch, which holds at most 16), not the REST reads a tool makes, and the audit log records the agent's own address for changes made through a tool.
-- **Capped results.** Results stop at 200 rows / 32 KiB, with a note to narrow or page.
-- **Stable catalog.** It's committed as `docs/api/mcp-tools.json`, and CI checks it with the official MCP SDK (`deploy/mcp-e2e.sh`).
+Moved to [Web UI, API and agents](running/web-ui-api-and-agents.md#analytics-in-one-query-vqlog).
 
 ### Plans and approval
-A `plan_*` tool asks the node what the change would do (the same dry run as `?dryRun=true`) and keeps the answer as a plan for 10 minutes. The agent gets a `planId` and a preview: before and after, how many recent queries it affects, and any warnings.
+Moved to [Web UI, API and agents](running/web-ui-api-and-agents.md#plans-and-approval).
+<!-- stubs:end AI agents and automation -->
 
-- **`apply_plan`** makes the change exactly as planned, on every node. If anything in the configuration changed since the plan was made, the plan is **stale** and nothing happens; the agent plans again. Applying twice changes nothing more.
-- **Approval:** with `[agents] require_approval = true`, a plan waits for a person. Operators see **N agent changes to review** in the header and approve or reject on the **Agent changes** page (or `POST /api/v1/plans/{id}/approve` and `/reject`). Agent tokens can't approve anything, their own plans included. Approvals and rejections are audited.
-- **Who did it:** the change is audited as the agent, with its owner, its MCP client, and the plan's reason. The approval is a separate audit entry under the operator's name.
-- **What it would have done:** a plan tool takes `simulate` (`"24h"`, up to `"7d"`): the preview then carries `simulation`, the change replayed over the query log (see [Trying a change against yesterday's traffic](#trying-a-change-against-yesterdays-traffic)). Plans don't simulate unless the agent asks, because a simulation costs CPU on every node; an operator can make every plan simulate with `[simulate] plans_by_default = true` (Settings → Query handling → Change simulation). No agent tool can turn that on. If the node is busy with another simulation, the plan is made without it and its `note` says so. `simulate_change` previews a change's simulation without making a plan. Simulating needs the `querylog:read` scope too.
-- `GET /api/v1/plans` lists plans for the last day (an agent token sees only its own).
-- Plans live in the memory of the node that made them: a restart drops open plans (the agent just plans again). In a cluster, point agents at the node whose UI you use (normally the primary).
-
+<!-- stubs:begin Users and sign-in -->
 ## Users and sign-in
-There is no default password. On first start the server creates a one-time **setup token** and saves it in `<data_dir>/setup-token` (readable by its owner only). The log says where it is, never the token itself, because logs often end up in shared collectors. Cluster members other than the primary have no setup token: their users come from the primary.
-```sh
-wayline auth setup-token          # prints it
-curl -s -c jar -H 'content-type: application/json' \
-  -d '{"setupToken":"<token>","username":"admin","password":"a long passphrase"}' \
-  http://dns.lan:8053/api/v1/auth/setup
-```
-That creates the first admin and signs them in; the token file is then deleted. Passwords need at least 10 characters.
-
-For a deployment that must come up configured (Kubernetes, Ansible), create the first admin from a secret instead. These are read only while no user exists:
-```sh
-WAYLINE_BOOTSTRAP_ADMIN_USER=admin
-WAYLINE_BOOTSTRAP_ADMIN_PASSWORD_HASH='$argon2id$v=19$...'   # from: echo 'a long passphrase' | wayline auth hash-password
-# or WAYLINE_BOOTSTRAP_ADMIN_PASSWORD=...
-```
-
-**Roles.** `viewer` sees dashboards and the query log; `operator` can also pause, flush the cache, and manage lists, clients, and groups; `admin` can do everything, including users. Admins manage users at `/api/v1/users`. The last admin can't be removed or demoted. To stop a leaked token without disabling its owner, an admin opens **Settings → Users → Tokens** for that user and revokes it (`GET /api/v1/users/{id}/tokens`, `DELETE /api/v1/users/{id}/tokens/{tokenId}`, audited as `token.revoke`).
-
-**Ways to sign in:**
-- **Web UI / browser:** `POST /api/v1/auth/login` sets an `HttpOnly; SameSite=Strict` session cookie (`Secure` when the request came over HTTPS) and returns a CSRF token, which must be sent as `X-CSRF-Token` on every change. Sessions end after 7 days, or after a day unused.
-- **API tokens** for scripts, dashboards, and agents: `POST /api/v1/tokens` with `{"name": "grafana", "scope": "read"}` returns `tt_<id>_<secret>` once; send it as `Authorization: Bearer ...`. Scope `read` acts as viewer, `write` as operator, `admin` as admin, never above the owner's role. Only a hash is stored. Tokens are created and revoked from a signed-in session (the web UI, or `POST /api/v1/auth/login` and its cookie and CSRF token), and so are password and two-factor changes: a token, or HTTP Basic, can use the account but not change it.
-- **HTTP Basic**, for scrapers and widgets that can't send a token: off per user until an admin sets `allowBasicApi`, and refused over plain HTTP unless `[auth] allow_insecure_basic = true`. Verified credentials are cached for a minute.
-
-**Two-factor sign-in (TOTP):** `POST /api/v1/auth/totp/setup` returns a secret and an `otpauth://` URL for an authenticator app, and `POST /api/v1/auth/totp/enable` with a current code turns it on and returns ten single-use recovery codes. To require it for a role (enrol your own account first: someone who must use it and has none set up can't sign in to enrol):
-```toml
-[auth]
-totp_required_roles = ["admin"]
-session_ttl_hours = 168
-session_idle_hours = 24
-allow_insecure_basic = false
-```
-
-**Lockout:** after 5 failed sign-ins for a username or from an address, through the sign-in form or HTTP Basic alike, each further attempt waits 30 s, doubling up to 15 minutes (HTTP 429). A successful sign-in clears the count.
-
-**Busy:** checking a password takes about 19 MiB of memory, so at most four checks run at once. Beyond that a sign-in (or an uncached HTTP Basic request) is answered 503 with `Retry-After: 1`, which doesn't count as a failed sign-in. A burst of sign-in attempts can't run the node out of memory, so DNS keeps answering.
-
-**Prometheus:** the metrics listener (`:9153`) is unchanged: no sign-in, limited to `allowed_networks`. `/metrics` on the API port needs a viewer token or Basic.
-
-Users, sessions, and tokens are kept in `<data_dir>/state.db` (SQLite). If it can't be opened, the API stays off and DNS keeps answering.
-
-**Sign in with Keycloak, Authentik, or another OpenID Connect provider.** Each provider gets a "Sign in with ..." button. People are created in Wayline the first time they sign in, and their role comes from their groups at every sign-in:
-```toml
-[auth.oidc]
-public_url = "https://dns.example.com"     # where people open the UI
-
-[[auth.oidc.provider]]
-id = "authentik"                           # used in URLs
-name = "Authentik"                         # the button label
-issuer = "https://auth.example.com/application/o/wayline/"
-client_id = "wayline"
-client_secret_file = "/run/secrets/oidc"   # or client_secret = "..."
-groups_claim = "groups"                    # Keycloak realm roles: "realm_access.roles"
-
-[[auth.oidc.provider.role]]
-group = "dns-admins"
-role = "admin"
-
-[[auth.oidc.provider.role]]
-group = "family"
-role = "viewer"
-```
-At the provider, create a confidential client with the redirect URI `<public_url>/api/v1/auth/oidc/<id>/callback` (here `https://dns.example.com/api/v1/auth/oidc/authentik/callback`) and allow `<public_url>/` after sign-out. Make sure the ID token carries the groups: Authentik's `profile` scope includes `groups`; in Keycloak add a "Group Membership" mapper (full group path off) to the client.
-
-- Someone in several mapped groups gets the highest role; someone in none can't sign in unless you set `default_role`. `require_verified_email = true` refuses addresses the provider hasn't verified.
-- The username comes from `preferred_username` (or `username_claim`). Wayline never attaches a provider account to an existing local user: if the name is taken, the new account is called `name@provider`.
-- Signing out also signs out at the provider (Keycloak asks "Do you want to log out?"; Authentik shows its own "logged out" page).
-- Provider accounts have no Wayline password; they can still create API tokens.
-- `disable_local_login = true` turns off password sign-in and HTTP Basic, except for admins from `allowed_admin_networks`: a break-glass way in when the provider is down. It is not a switch that hides the form: **the list is private networks and loopback by default**, so on a home or office network, or from a Docker or Kubernetes network, the sign-in form is still shown and the local admin can still sign in. (The API only answers clients in `[access] allowed_networks`, the same list by default, so with the defaults the flag changes who may sign in with a password, not from where.) Start-up says so: a warning when the list includes whole networks (a range of more than one address, as the default list does), information when it names only this machine and single hosts. The sign-in page and Settings say so too (next paragraph). What to check before you rely on it is under **Break-glass sign-in** below.
-- The provider is only contacted while signing in; sessions are local afterwards. Changes to `[auth.oidc]` need a restart. If a provider can't be set up (for example its secret file is missing), it's logged and no "Sign in with ..." button is offered. Password sign-in is then whatever `disable_local_login` and `allowed_admin_networks` say: with the flag on, the break-glass networks still decide who can use a password.
-
-**Seeing the state.** With `disable_local_login = true` the setting is shown, not only logged:
-- **On the sign-in page,** a client the password form is offered to sees "or, as an admin on a trusted network, with a password" above it (when there are "Sign in with" buttons) and "Password sign-in is limited to admins on trusted networks. Use it when your sign-in provider is down." under it. A client outside the list still sees "Password sign-in is turned off on this server."
-- **In Settings, under Users (admins only),** a "Password sign-in" card lists the networks from `allowed_admin_networks`. It adds an "Includes whole networks" note when any of them is a range of more than one address (the default list is; a list of single hosts such as `192.168.1.10/32`, with or without loopback, is not), says plainly that nobody can sign in with a password when the list is empty, and, for a list that names this machine while `127.0.0.1` is not inside any `[api] trusted_proxies` network, reminds you of the proxy rule below. It describes the node you are connected to. With the flag off nothing is shown.
-- **In the API,** `GET /api/v1/auth/status` (public) has `passwordLoginRestricted`: a yes or no, the same for every client (`localLogin` still says whether the form is offered to this one), with no network in it. The networks are `passwordLogin` in `GET /api/v1/users`, which needs the admin role: a viewer, an operator, a token below the admin scope, and an agent token are refused. The block is `restricted`, `networks`, `coversWholeNetworks` (some network is a range, not a single host or this machine), `includesLoopback`, and `loopbackIsTrustedProxy` (`127.0.0.1` is inside a `trusted_proxies` network). The start-up line and the card use one rule for each, so they agree.
-
-**Break-glass sign-in.** Before you rely on `disable_local_login`:
-- **Narrow the list to the machines you manage from.** For one workstation, `allowed_admin_networks = ["192.168.1.10/32"]` (a list of single addresses like this is information at start-up; any range, even a `/31`, still gets the warning); for the host itself, loopback (`["127.0.0.0/8", "::1/128"]`) and an SSH tunnel. `[]` turns password sign-in off for everyone: nobody can then sign in with a password while the provider is down, and the way back is to set `disable_local_login = false` and restart (`wayline config check` warns about an empty list). Look at the address the audit log records for your own sign-in before you narrow it: in a container the server may see the Docker network's gateway instead of your machine, and that address differs from one Docker network to the next (it is not always `172.17.0.1`).
-- **A reverse proxy on the same host needs `trusted_proxies = ["127.0.0.1/32"]`.** Unless `127.0.0.1` is inside a network of `[api] trusted_proxies` (an ingress's network does not count), every browser a proxy serves appears to come from the proxy. For Caddy or nginx on `127.0.0.1` that is loopback, so a loopback-only list leaves password sign-in open to everyone the proxy serves, the Internet included if the proxy is exposed. Loopback counts on its own only for `X-Forwarded-Proto` (so HTTP Basic works behind a TLS proxy on the same host), never for `X-Forwarded-For`. When a request from this machine carries `X-Forwarded-For` and the proxy isn't listed, the log says so (an info line, at most once in ten minutes, naming the address the request came from and never the header); list the proxy and it stops. This node reads a client's address only from `X-Forwarded-For`, never from the standard `Forwarded` header, so for a proxy that sends only `Forwarded` the log says to make it send `X-Forwarded-For` first: listing it alone would silence the line and leave every client looking like the proxy.
-- **List only the proxies in `trusted_proxies`, never your LAN.** For requests from a listed address the client address is read from `X-Forwarded-For`, so any other machine on the list can send that header itself and claim to be `127.0.0.1`.
-- **If the proxy hides the client address, don't rely on addresses.** Behind source NAT (a Kubernetes Service with `externalTrafficPolicy: Cluster`, some ingress and load-balancer setups) every client arrives from a private address of the cluster, so a list of private networks lets everyone in. Use `allowed_admin_networks = []` there, and keep the provider, and the way back above, as your way in.
-- **The gate stays in force when a provider fails to set up.** A missing secret file doesn't open password sign-in: with the list narrowed or empty you can be left without either way in. Start-up logs the break-glass line whether or not the provider was set up.
-- **Turning the flag on doesn't sign anyone out.** Sessions made before (up to 7 days) and API tokens keep working from anywhere until they expire or you revoke them.
-- **Turn on two-factor for the break-glass admin first, then require it.** Enrol it under Settings, Account, and only then put `admin` in `[auth] totp_required_roles`: with the role required and no code set up, that admin's sign-in is refused ("this role must use two-factor sign-in") and they can't reach Settings to enrol.
-- **Sign-in lockouts are per node and kept in memory** (a restart clears them). They count the username and the address: anyone on an allowed network can lock the break-glass admin out for up to 15 minutes by failing five times, and behind a proxy with `trusted_proxies` unset every browser shares the proxy's count.
-
-**HTTPS without a proxy.** Out of the box the UI and API on port 8053 are plain HTTP, so on a home network the sign-in form's password crosses the LAN in the clear. Wayline can serve them over HTTPS itself:
-```toml
-[api]
-tls = { self_signed = true }                 # a certificate made on first start
-# tls = { cert = "/etc/wayline/api.crt", key = "/etc/wayline/api.key" }   # or your own
-```
-- **Self-signed:** made once and kept in `<data_dir>/api-tls/` (`cert.pem`, `key.pem`), for `localhost`, the host's name (and `<name>.local`), and its addresses. Browsers warn until you trust it: accept the warning once, or import `cert.pem` into your computer's or browser's trusted certificates to make it go away. Delete the directory to make a new one (for a new address).
-- **Your own certificate** (from your CA, or Let's Encrypt with a DNS challenge): PEM files, the server's certificate first; a renewal is picked up within 10 s, and a broken one keeps the previous certificate. With your own certificate the UI also sends HSTS (`Strict-Transport-Security`), so browsers stick to HTTPS for that name. A self-signed one doesn't: with HSTS a browser stops offering to proceed past the warning.
-- The same port answers both: `http://` requests are redirected to `https://` (307, so turning TLS off later leaves no cached redirect), except `/livez`, `/readyz`, and `/healthz`, which keep answering health checks (`wayline health`, the Compose healthcheck) over plain HTTP.
-- Over HTTPS the session cookie is `Secure` and HTTP Basic works, as behind a TLS proxy.
-- `wayline ctl` and `wayline mcp --stdio` on the node use `https://` and trust its self-signed certificate by themselves. From another machine, copy `cert.pem` and pass `--ca-file cert.pem` (with `--url https://<node>:8053`).
-- Changing `[api] tls` needs a restart. If the certificate can't be made or loaded, the API stays off (it's logged), rather than falling back to plain HTTP; DNS keeps answering.
-- **Settings → System → Listener checks** shows the web UI's certificate: self-signed or yours, the names it covers, its SHA-256 fingerprint (compare it with your browser's before trusting it), and for your own, the days left, with the same health level and alerts as the DNS listeners' certificates ([Listener checks](#listener-checks)).
-
-**Behind a reverse proxy or ingress,** tell Wayline which addresses are proxies so sign-in lockouts, break-glass networks, and the audit log use the real client address from `X-Forwarded-For` (otherwise everyone looks like the proxy, and one person's failed sign-ins lock out everyone):
-```toml
-[api]
-trusted_proxies = ["10.42.0.5/32"]   # your ingress controller's address
-```
-The same list decides whose `X-Forwarded-Proto: https` counts: it is what lets HTTP Basic work and marks the session cookie `Secure` behind a TLS-terminating proxy. From anyone else the header is ignored, so a client on plain HTTP can't claim HTTPS. A proxy on the same host (Caddy or nginx on `127.0.0.1`) counts for that header without being listed, but not for `X-Forwarded-For`: to have the client address from it, list `127.0.0.1/32`. List only the proxies themselves, never your LAN, or any machine on it can forge the header. The client is the rightmost `X-Forwarded-For` entry that isn't a listed proxy. An entry that isn't a bare IPv4 or IPv6 address (one with a port, in brackets, a word such as `unknown`, an empty entry, or one that isn't text) stops the search there, and the client is then the address the request came from, the proxy's: make the proxy write bare addresses. The log says so at most once in ten minutes (info), naming the listed proxy that wrote the entry and never the entry itself. How this matters for break-glass sign-in is under **Break-glass sign-in** above.
+Moved to [Users, roles and sign-in](running/users-and-sign-in.md#users-and-sign-in).
 
 ### Audit log
-Every change to users, passwords, two-factor sign-in, and API tokens, every sign-in, each account or address lockout, and every configuration reload that changed something is recorded: who (for API tokens, the token and its owner: `token:grafana (owner: ana)`), when, from which address, what changed (`role: viewer → operator`; reloads list the changed settings, never their values), and why, if the caller sent an `X-Wayline-Reason` header. Admins see it under **Settings → Audit log** or `GET /api/v1/audit`.
-
-If the audit log can't be written (a full disk, a broken database), the change that failed to be recorded is logged as an error, and the next change first writes an `audit.gap` entry saying how many went unrecorded and why. Until that works, changes through the API and UI are refused with 503; DNS keeps answering.
-
-Entries are kept for `[auth] audit_retention_days` (365 by default; 0 keeps them forever). Older ones are removed hourly, and each removal is itself recorded as `audit.trim` with a checkpoint hash. Otherwise entries can't be edited or deleted, and each is chained to the previous one with a BLAKE3 hash, so tampering with the database is detectable (after a trim, the chain is checked from the checkpoint):
-```sh
-wayline audit list -n 20                  # newest first; --action user. or config.reload
-wayline audit verify                      # "ok: 42 entries, head 9f3c…" or "BROKEN at entry 17" (exit 1)
-curl -s -H "Authorization: Bearer $TOKEN" http://dns.lan:8053/api/v1/audit/verify
-```
-Keep the `head` hash somewhere else from time to time: a later `verify` with a different head and fewer entries means entries were removed from the end.
+Moved to [Users, roles and sign-in](running/users-and-sign-in.md#audit-log).
+<!-- stubs:end Users and sign-in -->
 
 ## Reload without restarting
 Edit the config file, then send `SIGHUP` (`kill -HUP <pid>`; with Docker see [Reload in Docker](#reload-in-docker)). A `SIGHUP` sent while the node is still starting is kept, and the reload runs once it is up:

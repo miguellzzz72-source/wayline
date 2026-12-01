@@ -56,7 +56,7 @@ file = "kubernetes"
 title = "Running on Kubernetes"
 description = "The Helm chart, scaling the resolver pods, and Kubernetes workloads as devices."
 order = 2
-moved = false
+moved = true
 sections = ["Kubernetes (Helm)"]
 
 [[page]]
@@ -142,7 +142,7 @@ file = "monitoring"
 title = "Monitoring and alerts"
 description = "Charts and maps, the query log, service-level objectives, checks, OpenTelemetry and dnstap, device anomalies and alerts."
 order = 10
-moved = false
+moved = true
 sections = ["Monitoring", "Device anomalies", "Alerts"]
 
 [[page]]
@@ -150,7 +150,7 @@ file = "web-ui-api-and-agents"
 title = "Web UI, API and agents"
 description = "The web UI and its health views, the API and the command line client, and the tools and plans for AI agents."
 order = 11
-moved = false
+moved = true
 sections = ["Web UI", "API", "AI agents and automation"]
 
 [[page]]
@@ -158,5 +158,5 @@ file = "users-and-sign-in"
 title = "Users, roles and sign-in"
 description = "The first admin, roles, API tokens, two-factor and OpenID Connect sign-in, and the audit log."
 order = 12
-moved = false
+moved = true
 sections = ["Users and sign-in"]
