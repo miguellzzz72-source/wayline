@@ -238,6 +238,10 @@ export const api = {
   unacknowledgeAnomalies: (ids: string[]) => post<S['AnomalyAckResult']>('/analytics/anomalies/unacknowledge', { ids }),
   // REQ: OBS-015 — healthy, degraded, or severe, and why.
   health: () => get<S['Health']>('/system/health'),
+  // REQ: OBS-040, OBS-045 (ADR-225) — the Service health overview: the request is the range and nothing else (the browser then
+  // keeps the answer for the server's `Cache-Control: private, max-age=10`). The answer is a `HealthOverview`, or less (a summary):
+  // `lib/health/shape.ts` checks which before the page reads it.
+  healthOverview: (range: string) => get<S['HealthOverview']>('/health/overview', { range }),
   // REQ: OBS-033 — change markers (every node's, newest first), and notes.
   annotations: (q: { from?: string; to?: string; kinds?: string; scope?: string; limit?: number; before?: string }) =>
     get<S['AnnotationPage']>('/annotations', q),
