@@ -161,6 +161,14 @@ impl Policy {
         }
     }
 
+    /// REQ: FLT-006 (ADR-225) — whether a query of `client`, which `allowed_networks` refuses, can
+    /// be answered through a forwarder that may ask and may name it.
+    pub(crate) fn forwarded_only(&self, client: IpAddr) -> bool {
+        !wayline_policy::is_allowed(&self.allowed, client)
+            && can_be_named(client.to_canonical())
+            && self.clients.any_ecs_forwarder(&self.allowed)
+    }
+
     /// Everything allowed, nothing limited (tests).
     #[cfg(test)]
     pub(crate) fn open() -> Self {
@@ -337,24 +345,35 @@ impl Who {
 }
 
 /// REQ: FLT-006 (ADR-225) — the client `sender` names in its ECS option, when `sender` is a
-/// listed forwarder and the option is one whole host that can be a client: not unspecified,
-/// loopback (a program on the forwarder itself), multicast or broadcast, and not in the prefix
-/// of the workloads' analytics keys. Otherwise the query is the sender's own.
+/// listed forwarder that may ask at all (the refusal of one that may not is its own), and the
+/// option is one whole host that can be a client ([`can_be_named`]). Otherwise the query is the
+/// sender's own.
 fn ecs_client(
-    clients: &ClientTable,
+    policy: &Policy,
     sender: IpAddr,
     edns: Option<&wayline_proto::Edns<'_>>,
 ) -> Option<IpAddr> {
     let edns = edns?;
-    if !clients.trusts_ecs(sender) {
+    if !policy.clients.trusts_ecs(sender) || !wayline_policy::is_allowed(&policy.allowed, sender) {
         return None;
     }
     let ip = edns.client_subnet_host()?.to_canonical();
+    can_be_named(ip).then_some(ip)
+}
+
+/// REQ: FLT-006 (ADR-225) — whether `ip` (canonical) can be a forwarder's client: not unspecified
+/// or loopback (a program on the forwarder itself), multicast, in `0.0.0.0/8` or `240.0.0.0/4`
+/// (which has the broadcast address), in the deprecated `::/96`, or an address the analytics keep
+/// for keys. Link-local ones can: devices on the forwarder's link ask it from theirs.
+fn can_be_named(ip: IpAddr) -> bool {
     let usable = match ip {
-        IpAddr::V4(v4) => !v4.is_broadcast(),
-        IpAddr::V6(v6) => !wayline_telemetry::workload::is_key(&v6.octets()),
+        IpAddr::V4(v4) => !matches!(v4.octets()[0], 0 | 240..),
+        IpAddr::V6(v6) => {
+            v6.segments()[..6] != [0; 6]
+                && !wayline_telemetry::client_id::is_synthetic(&v6.octets())
+        }
     };
-    (usable && !ip.is_multicast() && wayline_net::forwarded::is_client(ip)).then_some(ip)
+    usable && !ip.is_multicast() && wayline_net::forwarded::is_client(ip)
 }
 
 /// Drops a swapped-out value on a background thread after a grace period (T2.7). Readers
@@ -1120,7 +1139,7 @@ impl Pipeline {
         // is logged with the device and its group (owner report 2026-10-07: local names were
         // logged under the first configured group).
         let sender = meta.peer.ip();
-        if let Some(client) = ecs_client(&st.policy.clients, sender, q.edns.as_ref()) {
+        if let Some(client) = ecs_client(&st.policy, sender, q.edns.as_ref()) {
             oc.client_ip = client;
         }
         let who = Who {
