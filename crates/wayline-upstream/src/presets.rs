@@ -421,9 +421,36 @@ mod tests {
         );
         assert_eq!(p.filtering, Filtering::None);
         assert_eq!(p.params, Vec::<String>::new());
-        assert!(p.name.contains("mainland China"), "{}", p.name);
+        // The name states the operator only; the homepage is the provider's notice for the free
+        // service.
+        assert_eq!(p.name, "AliDNS (Alibaba Cloud)");
+        assert_eq!(
+            p.homepage,
+            "https://www.alibabacloud.com/help/en/dns/free-service-disclaimer"
+        );
         // Not stated in the documentation: neither claimed.
         assert!(!p.dnssec && !p.ecs);
+    }
+
+    #[test]
+    fn ups_004_alidns_has_no_encrypted_endpoint() {
+        let p = find("alidns").unwrap();
+        assert_eq!(p.protocols(), ["udp"]);
+        // Asking for encrypted endpoints only is an error, never a fall back to plain DNS.
+        let encrypted = ExpandOptions {
+            protocols: vec![Protocol::Tls, Protocol::Https],
+            ..ExpandOptions::default()
+        };
+        assert_eq!(
+            p.expand(&encrypted).unwrap_err(),
+            "preset `alidns`: no usable endpoints for the chosen options"
+        );
+        // Plain DNS is what the preset offers.
+        let plain = ExpandOptions {
+            protocols: vec![Protocol::Udp],
+            ..ExpandOptions::default()
+        };
+        assert_eq!(p.expand(&plain).unwrap().upstream.len(), 4);
     }
 
     #[test]
@@ -444,6 +471,33 @@ mod tests {
         assert!(p.name.contains("mainland China"), "{}", p.name);
         // The documentation says its resolvers support ECS; it says nothing about DNSSEC.
         assert!(p.ecs && !p.dnssec);
+    }
+
+    #[test]
+    fn ups_004_dnspod_encrypted_only_gives_dot_and_doh() {
+        let p = find("dnspod").unwrap();
+        // Without a protocol choice the group holds the plain addresses next to the encrypted ones.
+        let all = p.expand(&ExpandOptions::default()).unwrap();
+        let all_urls: Vec<&str> = all.upstream.iter().map(|u| u.url.as_str()).collect();
+        assert_eq!(
+            all_urls,
+            [
+                "udp://119.29.29.29",
+                "udp://[2402:4e00::]",
+                "udp://[2402:4e00:1::]",
+                "tls://dot.pub",
+                "https://doh.pub/dns-query",
+            ]
+        );
+        // `--proto tls,https` keeps the two encrypted endpoints, bootstrapped as before.
+        let opts = ExpandOptions {
+            protocols: vec![Protocol::Tls, Protocol::Https],
+            ..ExpandOptions::default()
+        };
+        let enc = p.expand(&opts).unwrap();
+        let enc_urls: Vec<&str> = enc.upstream.iter().map(|u| u.url.as_str()).collect();
+        assert_eq!(enc_urls, ["tls://dot.pub", "https://doh.pub/dns-query"]);
+        assert!(enc.upstream.iter().all(|u| u.bootstrap == ["119.29.29.29"]));
     }
 
     #[test]
