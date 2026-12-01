@@ -222,7 +222,7 @@ test('api_013 the messages added for the objective sentence, the wall and the ca
     ['objectives', "answers that aren't SERVFAIL"],
     ['objectives', 'answers sent within {ms} ms'],
     ['wallFlow', 'other'],
-    ['devPackCard', 'Not in this count: the in-app help, and what the server says. They stay in English.'],
+    ['devPackCard', "Not in this count: the in-app help, and the server's own messages. They stay in English."],
   ];
   for (const [ctx, english] of added) expect(tpl.entries.has(identity(ctx, english)), `${ctx}: ${english}`).toBe(true);
   // The shipped Chinese pack, as it was before them (pairs of these messages taken out, should a later pack carry them).
