@@ -416,6 +416,90 @@ async fn clu_009_join_refusals_are_exported_by_reason() {
     }
 }
 
+/// REQ: CLU-001, OBS-005 — the cluster port's connections in `/metrics`: open now by kind, and
+/// ended by the port by reason, every label from the start at 0. Through a listener with its
+/// limits scaled down, a connection that never sends a TLS `ClientHello` is open as `handshake`,
+/// then ended by the port as `handshake`.
+#[tokio::test(flavor = "multi_thread")]
+async fn clu_001_cluster_port_connections_and_endings_are_exported() {
+    use wayline_cluster::node::Identity;
+    let dir = tempfile::tempdir().unwrap();
+    let addr = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let id = Identity::init(dir.path(), "home", vec![format!("https://{addr}")], "home").unwrap();
+    let cluster = wayline_cluster::net::Cluster::new(id, "0.1.0");
+    let mut src = sources();
+    src.cluster = Some(Arc::clone(&cluster));
+    let text = render(&src);
+    assert!(
+        text.contains("# TYPE wayline_cluster_port_connections gauge\n")
+            && text.contains("# TYPE wayline_cluster_port_ended_total counter\n"),
+        "{text}"
+    );
+    let open = |text: &str, kind: &str| {
+        sample_value(
+            text,
+            &format!("wayline_cluster_port_connections{{kind=\"{kind}\"}}"),
+        )
+    };
+    let ended = |text: &str, reason: &str| {
+        sample_value(
+            text,
+            &format!("wayline_cluster_port_ended_total{{reason=\"{reason}\"}}"),
+        )
+    };
+    for kind in ["handshake", "unauthenticated", "member"] {
+        assert_eq!(open(&text, kind), Some(0), "{kind}");
+    }
+    let reasons = [
+        "handshake",
+        "unauthenticated_lifetime",
+        "request_budget",
+        "unauthenticated_limit",
+    ];
+    for reason in reasons {
+        assert_eq!(ended(&text, reason), Some(0), "{reason}");
+    }
+
+    // 100 ms a second: 0.5 s to the `ClientHello`.
+    let limits = wayline_cluster::net::Limits::scaled(Duration::from_millis(100));
+    let (_stop_tx, stop) = tokio::sync::watch::channel(false);
+    tokio::spawn(wayline_cluster::net::serve_with_limits(
+        Arc::clone(&cluster),
+        addr,
+        stop,
+        limits,
+    ));
+    let mut silent = None;
+    for _ in 0..200 {
+        if let Ok(s) = tokio::net::TcpStream::connect(addr).await {
+            silent = Some(s);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let _silent = silent.expect("the cluster listener came up");
+    let mut seen_open = false;
+    for _ in 0..400 {
+        let text = render(&src);
+        seen_open |= open(&text, "handshake") == Some(1);
+        if ended(&text, "handshake") == Some(1) && open(&text, "handshake") == Some(0) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let text = render(&src);
+    assert!(seen_open, "open as handshake while it sends nothing");
+    assert_eq!(ended(&text, "handshake"), Some(1), "{text}");
+    assert_eq!(open(&text, "handshake"), Some(0));
+    for reason in &reasons[1..] {
+        assert_eq!(ended(&text, reason), Some(0), "{reason}");
+    }
+}
+
 /// REQ: FLT-003, OBS-011 (review 02-09) — the active filter's lookup mode is a gauge: none
 /// without a filter, `walk` for a matcher without the index (as before the index is built, or
 /// when the snapshot has too many list combinations for it).
