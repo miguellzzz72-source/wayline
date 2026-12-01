@@ -678,6 +678,49 @@ mod tests {
         );
     }
 
+    // REQ: NFR-004, OBS-041 — the `client_sketch` fuzz target's seeds (`fuzz/seeds/client_sketch/`)
+    // are real: a sparse and a dense section, and the tail of a stored row, each with the mode byte
+    // the target reads first. A missing or stale seed fails with the bytes to write there
+    // (`UPDATE_FUZZ_SEEDS=1` writes them).
+    #[test]
+    fn nfr_004_the_client_sketch_seeds_are_real_sets() {
+        use std::fmt::Write as _;
+        let sparse = encode_section(0x1234, flags::PARTIAL, &sketch_of(40, 1));
+        let dense = encode_section(0x1234, 0, &sketch_of(900, 2));
+        assert_eq!((sparse[1], dense[1]), (KIND_SPARSE, KIND_DENSE));
+        let seeds = [
+            ("sparse", [&[0u8][..], &sparse].concat()),
+            ("dense", [&[0u8][..], &dense].concat()),
+            ("row-tail", [&[1u8, b'C'][..], &sparse].concat()),
+        ];
+        let dir =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fuzz/seeds/client_sketch");
+        for (name, want) in seeds {
+            let path = dir.join(name);
+            if std::env::var_os("UPDATE_FUZZ_SEEDS").is_some() {
+                std::fs::create_dir_all(&dir).unwrap();
+                std::fs::write(&path, &want).unwrap();
+            }
+            let seed = std::fs::read(&path).unwrap_or_default();
+            let hex = want.iter().fold(String::new(), |mut s, b| {
+                let _ = write!(s, "{b:02x}");
+                s
+            });
+            assert!(
+                seed == want,
+                "{} is missing or stale: write these bytes there (hex): {hex}",
+                path.display()
+            );
+            // What the target reads: a whole section after the mode byte, or one after a tag.
+            let section = if name == "row-tail" {
+                &seed[2..]
+            } else {
+                &seed[1..]
+            };
+            assert!(parse_section(section).is_some(), "{name}");
+        }
+    }
+
     // REQ: OBS-041 — the estimator's series are bounded and finite at the edges: one register,
     // all registers at the largest rank, all at rank 1, alternating.
     #[test]
