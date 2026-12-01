@@ -1122,7 +1122,7 @@ test('api_004 settings shows where password sign-in is allowed', async () => {
     await expect(card).toContainText('not just the machines you name');
     await expect(card).toContainText('allowed_admin_networks');
     await expect(card).toContainText('[auth.oidc]');
-    await expect(card.getByRole('link', { name: 'Users and sign-in' })).toHaveAttribute('href', /running\.md#users-and-sign-in$/);
+    await expect(card.getByRole('link', { name: 'Users and sign-in' })).toHaveAttribute('href', /running\/users-and-sign-in\.md#users-and-sign-in$/);
     await expect(card.getByText('reverse proxy')).toHaveCount(0);
     await expect(card.getByText('Only the machines listed')).toHaveCount(0);
 
