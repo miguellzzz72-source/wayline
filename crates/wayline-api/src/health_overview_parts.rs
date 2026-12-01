@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use super::{CodedParam, Plan};
+use super::{CodedParam, MAX_BUCKETS, Plan, Range};
 use crate::model::{Annotation, HealthReason, TimeBucket};
 
 /// Latency buckets of a histogram: the 16 bounds of `wayline_query_duration_seconds` and the
@@ -32,12 +32,13 @@ pub const PART_MARKERS: usize = 50;
 /// The most health reasons a part carries (the most serious first), and parameters per reason.
 pub const PART_REASONS: usize = 48;
 pub const PART_PARAMS: usize = 4;
-/// The longest sentence kept from a part, in bytes (a reason's summary, a sync error, a link).
+/// The longest sentence kept from a part, in characters (a reason's summary, a sync error, a
+/// link): the length a note may have.
 pub const PART_TEXT: usize = 200;
-/// The longest name kept from a part, in bytes (an upstream, a group, a node, a parameter).
+/// The longest name kept from a part, in characters (an upstream, a group, a node, a parameter).
 pub const PART_NAME: usize = 64;
-/// The most bytes a part takes as JSON, whatever its texts hold: what a node sends, and what
-/// is kept of a peer's.
+/// The most bytes a part takes as JSON, whatever its texts hold (a character can take 4 bytes,
+/// and a control character 6 once escaped): what a node sends, and what is kept of a peer's.
 pub const PART_BYTES: usize = 256 * 1024;
 /// Minutes of SLO counts a part carries (6 hours: the longest burn window read from minutes).
 pub const SLO_MINUTES: usize = 360;
@@ -56,20 +57,28 @@ pub struct PartQuery {
 }
 
 impl PartQuery {
-    /// REQ: CLU-004 (ADR-225) — what a node answers for a peer: only a plan the overview makes
-    /// (a minute, 5 minutes, or an hour per bucket; at most 7 days and one bucket; ending at
-    /// most one bucket, and a minute of clock difference, after now). Anything else is refused
-    /// before a row is read.
+    /// REQ: CLU-004 (ADR-225) — what a node answers for a peer: only a plan the overview makes:
+    /// one of its four ranges (a minute a bucket over an hour, 5 minutes over 6 or 24 hours, an
+    /// hour over 7 days; at most [`MAX_BUCKETS`] buckets), ending at most one bucket, and a
+    /// minute of clock difference, after now. Anything else is refused before a row is read, so
+    /// a peer can't ask for 7 days of minute rows.
     pub fn check(&self, now_s: u64) -> Result<(), String> {
         let p = &self.plan;
-        if ![60, 300, 3600].contains(&p.step_s) {
+        if p.to_s < p.from_s {
+            return Err("the range ends before it starts".into());
+        }
+        let span = p.to_s - p.from_s;
+        if !Range::ALL
+            .iter()
+            .any(|r| r.step_seconds() == p.step_s && r.seconds() == span)
+        {
             return Err(format!(
-                "a bucket of {} s isn't one the overview uses",
+                "buckets of {} s over {span} s aren't a plan the overview makes",
                 p.step_s
             ));
         }
-        if p.to_s < p.from_s || p.to_s - p.from_s > 7 * 86_400 + p.step_s {
-            return Err("the range isn't within 7 days".into());
+        if span / p.step_s > MAX_BUCKETS as u64 {
+            return Err(format!("more than {MAX_BUCKETS} buckets"));
         }
         if p.to_s > now_s.saturating_add(p.step_s + PLAN_CLOCK_SLACK_S) {
             return Err("the range ends after now".into());
@@ -222,17 +231,10 @@ pub struct AlertsBrief {
     pub failing: u32,
 }
 
-/// At most `n` bytes of `s`, cut at a character boundary: a name or a sentence is never longer
-/// in bytes than its cap, whatever its script.
+/// At most `n` characters of `s`: a note of 200 characters comes out whole in any script. How
+/// many bytes that takes is [`OverviewPart::within`]'s to hold, not this cut's.
 fn cut(s: &str, n: usize) -> String {
-    if s.len() <= n {
-        return s.to_owned();
-    }
-    let mut end = n;
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    s.get(..end).unwrap_or_default().to_owned()
+    s.chars().take(n).collect()
 }
 
 fn name(s: &str) -> String {
@@ -245,9 +247,9 @@ fn sentence(s: &str) -> String {
 
 impl OverviewPart {
     /// REQ: CLU-004, CLU-002 (ADR-225) — the part with every list cut to its cap, every series to
-    /// `buckets`, every text to its length in bytes, and the change markers to the fields the
-    /// overview uses; then at most [`PART_BYTES`] as JSON. What this node sends, and what it keeps
-    /// from a peer (never trusted to be small).
+    /// `buckets`, every text to its length in characters, and the change markers to the fields
+    /// the overview uses; then at most [`PART_BYTES`] as JSON. What this node sends, and what it
+    /// keeps from a peer (never trusted to be small).
     #[must_use]
     pub fn bounded(mut self, buckets: usize) -> Self {
         let s = &mut self.series;
@@ -338,9 +340,9 @@ impl OverviewPart {
         self
     }
 
-    /// REQ: CLU-004 (ADR-225) — at most `budget` bytes as JSON. The caps hold a part to about
-    /// 240 KiB in plain ASCII, but a character can take 4 bytes and a control character 6 once
-    /// escaped: then the oldest markers go first, then the least serious reasons (the most
+    /// REQ: CLU-004 (ADR-225) — at most `budget` bytes as JSON: the only byte guard. The caps
+    /// hold a part to about 240 KiB in plain ASCII, but a character can take 4 bytes and a
+    /// control character 6 once escaped: then the oldest markers go first, then the least serious reasons (the most
     /// serious stays, so the level doesn't change), then the peers, then the upstreams' answers
     /// per bucket, then the quietest upstreams, each by halves. What is left (the counts per
     /// bucket, the SLO minutes) is bounded by the plan.

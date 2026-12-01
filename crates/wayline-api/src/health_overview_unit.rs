@@ -827,10 +827,10 @@ fn filled(mut p: OverviewPart, c: char) -> OverviewPart {
     p
 }
 
-// REQ: OBS-045, CLU-004 (ADR-225) — the 256 KiB bound holds whatever the texts hold:
-// names and sentences are cut by bytes (at a character boundary), and a part whose texts take 4
-// bytes a character, or 6 once escaped (control characters), is trimmed to the budget (the oldest
-// markers, then the least serious reasons, ...), keeping its most serious reason.
+// REQ: OBS-045, CLU-004 (ADR-225) — the 256 KiB bound holds whatever the texts hold: names and
+// sentences are cut by characters, and a part whose texts take 4 bytes a character, or 6 once
+// escaped (control characters), is trimmed to the budget (the oldest markers, then the least
+// serious reasons, ...), keeping its most serious reason.
 #[test]
 fn obs_045_the_part_bound_holds_for_any_text() {
     for c in ['\u{1D11E}', '\u{1}', 'é'] {
@@ -842,9 +842,15 @@ fn obs_045_the_part_bound_holds_for_any_text() {
             !p.reasons.is_empty(),
             "{c:?}: the most serious reason stays"
         );
-        assert!(p.reasons.iter().all(|r| r.summary.len() <= PART_TEXT));
         assert!(
-            p.upstreams.iter().all(|u| u.name.len() <= parts::PART_NAME),
+            p.reasons
+                .iter()
+                .all(|r| r.summary.chars().count() <= PART_TEXT)
+        );
+        assert!(
+            p.upstreams
+                .iter()
+                .all(|u| u.name.chars().count() <= parts::PART_NAME),
             "{c:?}"
         );
         assert_eq!(p.series.answers.len(), MAX_BUCKETS, "the counts stay");
@@ -858,9 +864,56 @@ fn obs_045_the_part_bound_holds_for_any_text() {
     );
 }
 
-// REQ: CLU-004 (ADR-225) — a node answers a peer's part only for a plan the overview
-// makes: a minute, 5 minutes, or an hour a bucket, at most 7 days and a bucket, ending at most a
-// bucket (and a minute of clock difference) after now.
+// REQ: OBS-045, CLU-004 (ADR-225) — a note and a name in any script come out whole: a note is
+// cut at the 200 characters the notes API allows (not at 200 bytes: 150 characters of Japanese or
+// Russian are 300 to 450 bytes), and an upstream's name at 64 characters; the part's size is held
+// by the 256 KiB bound alone.
+#[test]
+fn obs_045_a_note_and_a_name_in_any_script_come_out_whole() {
+    for c in ['é', '界', '\u{1D11E}'] {
+        let note: String = std::iter::repeat_n(c, crate::annotations_api::MAX_TEXT).collect();
+        let name: String = std::iter::repeat_n(c, 22).collect();
+        let mut p = part("a");
+        p.markers = vec![Annotation {
+            t_unix_ms: 1,
+            kind: "note".into(),
+            summary: note.clone(),
+            ..Annotation::default()
+        }];
+        p.upstreams = vec![PartUpstream {
+            name: name.clone(),
+            configured: true,
+            total: 1,
+            ..PartUpstream::default()
+        }];
+        // As a node sends it, and as a peer's is kept.
+        let p = p.bounded(MAX_BUCKETS);
+        assert_eq!(p.markers[0].summary, note, "{c:?}: the note, whole");
+        assert_eq!(p.upstreams[0].name, name, "{c:?}: the name, whole");
+        let o = assemble(inputs(vec![("a", p)], view(false, vec![]), health(vec![])));
+        assert_eq!(o.events[0].text.text, note, "{c:?}: in What changed");
+        assert_eq!(o.upstreams[0].name, name, "{c:?}: in the upstream rows");
+    }
+    // Past the cap it is still cut, at a character.
+    let mut p = part("a");
+    p.markers = vec![Annotation {
+        kind: "note".into(),
+        summary: "界".repeat(300),
+        ..Annotation::default()
+    }];
+    p.upstreams = vec![PartUpstream {
+        name: "界".repeat(100),
+        ..PartUpstream::default()
+    }];
+    let p = p.bounded(MAX_BUCKETS);
+    assert_eq!(p.markers[0].summary.chars().count(), 200);
+    assert_eq!(p.upstreams[0].name.chars().count(), parts::PART_NAME);
+}
+
+// REQ: CLU-004 (ADR-225) — a node answers a peer's part only for a plan the overview makes: one of
+// the four ranges' (a minute a bucket over an hour, 5 minutes over 6 or 24 hours, an hour over 7
+// days), ending at most a bucket (and a minute of clock difference) after now. A peer can't ask for
+// 7 days of minute rows.
 #[test]
 fn clu_004_a_part_is_answered_only_for_a_plan_the_overview_makes() {
     for range in [Range::Hour, Range::SixHours, Range::Day, Range::Week] {
@@ -872,6 +925,7 @@ fn clu_004_a_part_is_answered_only_for_a_plan_the_overview_makes() {
         assert_eq!(q.check(NOW - 30), Ok(()), "{range:?}: a clock 30 s behind");
     }
     let ok = Plan::new(Range::Hour, NOW);
+    let week = Plan::new(Range::Week, NOW);
     for (bad, what) in [
         (Plan { step_s: 1, ..ok }, "a second a bucket"),
         (Plan { step_s: 0, ..ok }, "no bucket"),
@@ -897,6 +951,40 @@ fn clu_004_a_part_is_answered_only_for_a_plan_the_overview_makes() {
                 ..ok
             },
             "tomorrow",
+        ),
+        (
+            Plan { step_s: 60, ..week },
+            "7 days of minute rows (10,080 buckets)",
+        ),
+        (
+            Plan {
+                step_s: 300,
+                ..week
+            },
+            "7 days of 5-minute buckets (2,016 buckets)",
+        ),
+        (
+            Plan {
+                step_s: 3600,
+                from_s: ok.to_s - 6 * 3600,
+                ..ok
+            },
+            "6 hours of hour buckets (no range asks for it)",
+        ),
+        (
+            Plan {
+                step_s: 300,
+                from_s: ok.to_s - 3600,
+                ..ok
+            },
+            "an hour of 5-minute buckets (no range asks for it)",
+        ),
+        (
+            Plan {
+                from_s: ok.to_s - 3600 - 60,
+                ..ok
+            },
+            "a minute more than the hour",
         ),
     ] {
         let q = PartQuery {
@@ -1245,4 +1333,122 @@ fn obs_040_the_config_check_says_what_sets_its_level() {
         check(vec![reason("degraded", "rollout_stuck", None)]).1,
         "config_rollout_stuck"
     );
+}
+
+/// An answer to give back.
+fn an_answer() -> Result<Answer, Problem> {
+    Answer::of(HealthOverview::default())
+}
+
+/// A computation whose task ends without an answer (what a panic does).
+fn stops() -> Result<Answer, Problem> {
+    panic!("the computation stopped before it said anything")
+}
+
+// REQ: OBS-045, CLU-004 (ADR-225) — a computation nobody waits for any more is not started: its
+// callers went away and the memo let its slot go, so by the time its turn comes a full read would
+// be work for nobody; its turn is given back. With a caller waiting, it runs.
+#[tokio::test]
+async fn obs_045_a_computation_nobody_waits_for_is_not_started() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let turns = Arc::new(tokio::sync::Semaphore::new(1));
+    let started = Arc::new(AtomicBool::new(false));
+    let run = |started: &Arc<AtomicBool>| {
+        let started = Arc::clone(started);
+        move |_turn: tokio::sync::OwnedSemaphorePermit| async move {
+            started.store(true, Ordering::SeqCst);
+            an_answer()
+        }
+    };
+    let (tx, rx) = tokio::sync::watch::channel(None);
+    drop(rx);
+    compute_into(
+        Arc::clone(&turns),
+        Duration::from_secs(30),
+        tx,
+        run(&started),
+    )
+    .await;
+    assert!(!started.load(Ordering::SeqCst), "nobody waits: not started");
+    assert_eq!(turns.available_permits(), 1, "its turn is given back");
+    let (tx, rx) = tokio::sync::watch::channel(None);
+    compute_into(
+        Arc::clone(&turns),
+        Duration::from_secs(30),
+        tx,
+        run(&started),
+    )
+    .await;
+    assert!(started.load(Ordering::SeqCst), "a caller waits: it runs");
+    assert!(matches!(&*rx.borrow(), Some(Ok(_))));
+}
+
+// REQ: OBS-045, CLU-004 (ADR-225) — waiting for a turn and working the answer out take at most the
+// limit together: past it the callers get a 503 instead of waiting for as long as the work takes,
+// whether it is stuck in the work or in the queue for its turn.
+#[tokio::test]
+async fn obs_045_a_computation_past_its_limit_answers_503() {
+    let limit = Duration::from_millis(50);
+    // Stuck in the work.
+    let turns = Arc::new(tokio::sync::Semaphore::new(1));
+    let (tx, rx) = tokio::sync::watch::channel(None);
+    compute_into(Arc::clone(&turns), limit, tx, |_turn| async {
+        std::future::pending::<Result<Answer, Problem>>().await
+    })
+    .await;
+    let outcome = rx.borrow();
+    let Some(Err(p)) = &*outcome else {
+        panic!("the callers must get an error: {:?}", outcome.is_some());
+    };
+    assert_eq!(p.code_status(), axum::http::StatusCode::SERVICE_UNAVAILABLE);
+    drop(outcome);
+    // Stuck in the queue: another computation holds the only turn.
+    let held = Arc::clone(&turns).acquire_owned().await.unwrap();
+    let (tx, rx) = tokio::sync::watch::channel(None);
+    compute_into(Arc::clone(&turns), limit, tx, |_turn| async { an_answer() }).await;
+    assert!(matches!(&*rx.borrow(), Some(Err(_))), "no turn, no answer");
+    drop(held);
+}
+
+// REQ: OBS-045, CLU-004 (ADR-225) — a computation whose task stops without saying anything (a
+// panic outside the blocking work) fails its callers at once, and its slot counts as failed: the
+// next caller tries again instead of getting a 503 for the 10 s the slot would be kept.
+#[tokio::test]
+async fn obs_045_a_computation_that_stops_without_an_answer_is_tried_again() {
+    let memo = Memo::default();
+    let key = (Range::Hour, Detail::Full, String::new());
+    let first = memo.get(key.clone(), |_turn| async { stops() }).await;
+    assert_eq!(
+        first.unwrap_err().code_status(),
+        axum::http::StatusCode::SERVICE_UNAVAILABLE
+    );
+    let second = memo.get(key.clone(), |_turn| async { an_answer() }).await;
+    assert!(second.is_ok(), "the next caller isn't refused for 10 s");
+}
+
+// REQ: OBS-045 (ADR-225) — an answer is serialized once: every caller of a kept answer gets the
+// same bytes (a reference count), and what an agent reads is made once beside what a user reads.
+#[tokio::test]
+async fn obs_045_an_answer_is_serialized_once_and_shared() {
+    let memo = Memo::default();
+    let key = (Range::Hour, Detail::Full, String::new());
+    let first = memo
+        .get(key.clone(), |_turn| async { an_answer() })
+        .await
+        .unwrap();
+    let second = memo
+        .get(key, |_turn| async { stops() })
+        .await
+        .expect("kept: no second computation");
+    assert!(Arc::ptr_eq(&first, &second));
+    assert_eq!(first.user.as_ptr(), second.user.as_ptr(), "the same bytes");
+    // A failing list's line is in what a user reads, and not in what an agent does.
+    let mut o = HealthOverview::default();
+    o.status.reasons = vec![HealthReason {
+        summary: "list x fails to update: not a usable list: 0 rules, 3 invalid lines (first: `bad!line-7f3a`: invalid character in name)".into(),
+        ..reason("degraded", "list_failing", None)
+    }];
+    let a = Answer::of(o).unwrap();
+    assert!(String::from_utf8_lossy(&a.user).contains("bad!line-7f3a"));
+    assert!(!String::from_utf8_lossy(&a.agent).contains("bad!line-7f3a"));
 }

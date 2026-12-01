@@ -80,6 +80,9 @@ pub enum Range {
 }
 
 impl Range {
+    /// The four ranges.
+    pub const ALL: [Self; 4] = [Self::Hour, Self::SixHours, Self::Day, Self::Week];
+
     /// `None` is the default, 6 hours.
     pub fn parse(text: Option<&str>) -> Result<Self, Problem> {
         match text.map(str::trim) {
@@ -756,8 +759,14 @@ pub(crate) async fn health_overview(
     // however many pages, walls, and agents ask at the same time; serialized once, on the
     // blocking thread that worked it out, so a request kept costs a reference count.
     let a = memo
-        .get((range, detail, scope), move || async move {
-            blocking(move || Answer::of(b.health_overview(range, detail)?)).await
+        .get((range, detail, scope), move |permit| async move {
+            // The permit stays with the thread that works it out, even if the callers have
+            // given up: a stalled read keeps its place and never piles up another.
+            blocking(move || {
+                let _place = permit;
+                Answer::of(b.health_overview(range, detail)?)
+            })
+            .await
         })
         .await?;
     let body = if agent {
@@ -833,8 +842,13 @@ struct Slot {
 }
 
 impl Slot {
+    /// It ended without an answer: with an error, or its task stopped before it said anything.
+    /// Either way the next caller tries again.
     fn failed(&self) -> bool {
-        self.done.borrow().as_ref().is_some_and(Result::is_err)
+        match &*self.done.borrow() {
+            Some(r) => r.is_err(),
+            None => self.done.has_changed().is_err(),
+        }
     }
 }
 
@@ -843,12 +857,14 @@ impl Slot {
 /// who asks meanwhile waits for that one (a single flight), so a page, several walls, and an
 /// agent cost one cluster read. The work is detached from the request that started it: a caller
 /// that goes away doesn't stop it, and the next caller waits for it instead of starting another.
-/// At most [`MAX_COMPUTING`] are worked out at once on a node, whatever the keys; at most
-/// [`MEMO_SLOTS`] are kept.
+/// At most [`MAX_COMPUTING`] are worked out at once on a node, whatever the keys, and one that
+/// nobody waits for any more is not started; waiting for a turn and working it out take at most
+/// [`COMPUTE_LIMIT`] together, then the callers get a 503. At most [`MEMO_SLOTS`] are kept.
 #[derive(Debug)]
 pub(crate) struct Memo {
     slots: Mutex<HashMap<MemoKey, Arc<Slot>>>,
     computing: Arc<tokio::sync::Semaphore>,
+    limit: Duration,
     /// Callers waiting on an answer now (tests count them).
     #[cfg(test)]
     pub(crate) waiting: std::sync::atomic::AtomicUsize,
@@ -857,23 +873,79 @@ pub(crate) struct Memo {
 /// The most overviews a node works out at the same time (others wait their turn).
 const MAX_COMPUTING: usize = 2;
 
+/// How long one answer may take from the moment it is asked for, its turn included: after that
+/// the callers get a 503 (a stalled disk must not hold every caller for ever).
+const COMPUTE_LIMIT: Duration = Duration::from_secs(20);
+
 impl Default for Memo {
     fn default() -> Self {
         Self {
             slots: Mutex::default(),
             computing: Arc::new(tokio::sync::Semaphore::new(MAX_COMPUTING)),
+            limit: COMPUTE_LIMIT,
             #[cfg(test)]
             waiting: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 }
 
+/// REQ: OBS-045, CLU-004 (ADR-225) — one computation, on a task of its own: it waits its turn,
+/// works the answer out unless nobody waits for it any more, and says how it ended. `compute`
+/// gets the turn's permit and keeps it until the work is really over. At most `limit` for the
+/// wait and the work together: then the callers get a 503, and the work (a blocking thread
+/// can't be stopped) goes on holding its place.
+async fn compute_into<F, Fut>(
+    computing: Arc<tokio::sync::Semaphore>,
+    limit: Duration,
+    tx: tokio::sync::watch::Sender<Outcome>,
+    compute: F,
+) where
+    F: FnOnce(tokio::sync::OwnedSemaphorePermit) -> Fut,
+    Fut: std::future::Future<Output = Result<Answer, Problem>>,
+{
+    let work = async {
+        let permit = computing
+            .acquire_owned()
+            .await
+            .map_err(|_| Problem::unavailable("the overview isn't available now"))?;
+        // The callers may have gone while it waited for its turn (and the memo let the slot go):
+        // a full computation for nobody is work taken from the others.
+        if tx.is_closed() {
+            return Err(Problem::unavailable(
+                "nobody waits for this answer any more",
+            ));
+        }
+        compute(permit).await.map(Arc::new)
+    };
+    let r = tokio::time::timeout(limit, work).await.unwrap_or_else(|_| {
+        Err(Problem::unavailable(
+            "the overview couldn't be worked out in time: try again in a moment",
+        ))
+    });
+    let _ = tx.send(Some(r));
+}
+
 impl Memo {
+    /// The same, with another limit (tests).
+    #[cfg(test)]
+    pub(crate) fn with_limit(limit: Duration) -> Self {
+        Self {
+            limit,
+            ..Self::default()
+        }
+    }
+
+    /// The turns not taken now (tests).
+    #[cfg(test)]
+    pub(crate) fn idle_turns(&self) -> usize {
+        self.computing.available_permits()
+    }
+
     /// The answer for `key`: kept, being worked out (wait for it), or worked out now by
     /// `compute` on a task of its own. A failure isn't kept: the next caller tries again.
     pub(crate) async fn get<F, Fut>(&self, key: MemoKey, compute: F) -> Result<Arc<Answer>, Problem>
     where
-        F: FnOnce() -> Fut + Send + 'static,
+        F: FnOnce(tokio::sync::OwnedSemaphorePermit) -> Fut + Send + 'static,
         Fut: std::future::Future<Output = Result<Answer, Problem>> + Send + 'static,
     {
         let mut done = {
@@ -896,18 +968,12 @@ impl Memo {
                         done: rx.clone(),
                     }),
                 );
-                let computing = Arc::clone(&self.computing);
-                tokio::spawn(async move {
-                    let r = match computing.acquire_owned().await {
-                        Ok(permit) => {
-                            let r = compute().await.map(Arc::new);
-                            drop(permit);
-                            r
-                        }
-                        Err(_) => Err(Problem::unavailable("the overview isn't available now")),
-                    };
-                    let _ = tx.send(Some(r));
-                });
+                tokio::spawn(compute_into(
+                    Arc::clone(&self.computing),
+                    self.limit,
+                    tx,
+                    compute,
+                ));
                 rx
             }
         };

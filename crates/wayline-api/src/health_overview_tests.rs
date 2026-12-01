@@ -314,6 +314,119 @@ async fn obs_045_callers_that_go_away_start_no_second_read() {
     );
 }
 
+/// Waits (bounded) until `what` holds.
+async fn wait_until(what: &str, mut holds: impl FnMut() -> bool) {
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !holds() {
+        assert!(std::time::Instant::now() < until, "gave up waiting: {what}");
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+}
+
+// REQ: OBS-045, CLU-004 (ADR-225) — at most two overviews are worked out at once on a node, however
+// many different questions are asked: three ranges at once with every read held start two, and
+// the third starts only when one of them ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn obs_045_at_most_two_overviews_are_worked_out_at_once() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let backend = Arc::new(Held {
+        inner: Fake::default(),
+        calls: AtomicUsize::new(0),
+        gate: Mutex::new(rx),
+    });
+    let memo = Arc::new(crate::health_overview::Memo::default());
+    let router =
+        crate::health_overview::routes_with(Arc::clone(&backend) as Shared, Arc::clone(&memo));
+    let ask = |uri: &'static str| {
+        let r = router.clone();
+        tokio::spawn(async move {
+            r.oneshot(Request::get(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap()
+                .status()
+        })
+    };
+    let tasks = [
+        ask("/api/v1/health/overview?range=1h"),
+        ask("/api/v1/health/overview?range=6h"),
+        ask("/api/v1/health/overview?range=24h"),
+    ];
+    let calls = || backend.calls.load(Ordering::SeqCst);
+    wait_until("two reads started", || calls() >= 2).await;
+    wait_until("all three callers waiting", || {
+        memo.waiting.load(Ordering::SeqCst) == 3
+    })
+    .await;
+    // A third would have started by now (a bounded look: it can only fail one way).
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert_eq!(calls(), 2, "two at once, the third waits for a turn");
+    tx.send(()).unwrap();
+    wait_until("the third starts when one ends", || calls() == 3).await;
+    tx.send(()).unwrap();
+    tx.send(()).unwrap();
+    for t in tasks {
+        assert_eq!(t.await.unwrap(), StatusCode::OK);
+    }
+    assert_eq!(calls(), 3);
+}
+
+// REQ: OBS-045, CLU-004 (ADR-225) — an overview that takes longer than its limit (a stalled disk)
+// answers its callers 503 instead of keeping them for as long as the read takes, and the read,
+// which can't be stopped, keeps its turn: reads that are stuck never pile up past two, and a later
+// question waits for a turn only while they last.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn obs_045_an_overview_past_its_limit_answers_503_and_keeps_its_turn() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let backend = Arc::new(Held {
+        inner: Fake::default(),
+        calls: AtomicUsize::new(0),
+        gate: Mutex::new(rx),
+    });
+    let memo = Arc::new(crate::health_overview::Memo::with_limit(
+        std::time::Duration::from_millis(400),
+    ));
+    let router =
+        crate::health_overview::routes_with(Arc::clone(&backend) as Shared, Arc::clone(&memo));
+    let ask = |uri: &str| {
+        let r = router.clone();
+        let uri = uri.to_owned();
+        async move {
+            r.oneshot(Request::get(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap()
+                .status()
+        }
+    };
+    let calls = || backend.calls.load(Ordering::SeqCst);
+    // Two reads stall: both callers get 503.
+    assert_eq!(
+        ask("/api/v1/health/overview?range=1h").await,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    wait_until("the first read started", || calls() == 1).await;
+    assert_eq!(
+        ask("/api/v1/health/overview?range=6h").await,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    wait_until("the second read started", || calls() == 2).await;
+    // A third question has no turn while they are stuck: 503, and no third read.
+    assert_eq!(
+        ask("/api/v1/health/overview?range=24h").await,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(calls(), 2, "the stuck reads keep their turns");
+    // They end: the turns come back, and a new question is answered.
+    tx.send(()).unwrap();
+    tx.send(()).unwrap();
+    wait_until("both turns are back", || memo.idle_turns() == 2).await;
+    tx.send(()).unwrap();
+    assert_eq!(
+        ask("/api/v1/health/overview?range=7d").await,
+        StatusCode::OK
+    );
+    assert_eq!(calls(), 3);
+}
+
 // REQ: OBS-045, OBS-035 (ADR-225) — a wall display's session reads the
 // overview over HTTP, and nothing outside the wall's allow-list.
 #[tokio::test]

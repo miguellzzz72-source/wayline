@@ -4188,6 +4188,70 @@ mod name_tests {
     }
 }
 
+/// REQ: CLU-004 (ADR-225) — what a node answers a peer's read for the Service health overview.
+#[cfg(test)]
+mod part_plan_tests {
+    use std::sync::Arc;
+
+    use wayline_api::Backend as _;
+    use wayline_api::health_overview::parts::{OverviewPart, PartQuery};
+    use wayline_api::health_overview::{Plan, Range};
+
+    use super::{Read, answer};
+
+    // REQ: CLU-004 (ADR-225) — through the read a peer sends: the four plans the overview makes are
+    // answered; a plan that would make this node read 7 days of minute rows is refused whole, and
+    // so is any other. (Deleting the check in the read's arm fails this.)
+    #[test]
+    fn clu_004_a_peers_part_read_is_checked_before_a_row_is_read() {
+        let api = crate::api_backend::ApiBackend {
+            src: Arc::new(crate::http::tests::sources()),
+        };
+        let now = api.now_unix_seconds();
+        let ask = |plan: Plan| {
+            answer(
+                &api,
+                Read::MonitoringParts {
+                    q: PartQuery { plan, series: true },
+                },
+            )
+        };
+        for range in Range::ALL {
+            let plan = Plan::new(range, now);
+            let part: OverviewPart = serde_json::from_slice(&ask(plan).unwrap()).unwrap();
+            assert_eq!(part.series.answers.len(), plan.buckets(), "{range:?}");
+        }
+        let week = Plan::new(Range::Week, now);
+        for (plan, what) in [
+            (Plan { step_s: 60, ..week }, "7 days of minutes"),
+            (
+                Plan {
+                    step_s: 300,
+                    ..week
+                },
+                "7 days of 5 minutes",
+            ),
+            (
+                Plan {
+                    from_s: week.to_s - 8 * 86_400,
+                    ..week
+                },
+                "8 days of hours",
+            ),
+            (
+                Plan {
+                    from_s: week.to_s - 400 * 86_400,
+                    ..week
+                },
+                "400 days of hours",
+            ),
+        ] {
+            let e = ask(plan).unwrap_err();
+            assert!(e.contains("plan") || e.contains("7 days"), "{what}: {e}");
+        }
+    }
+}
+
 /// REQ: CLU-002, CLU-004 (ADR-174, GitHub issue #7) — what a federated read costs when the runtime
 /// can't help it: at most its deadline, never for ever. Two real nodes, joined over a real
 /// stream, on one runtime with a single worker.
