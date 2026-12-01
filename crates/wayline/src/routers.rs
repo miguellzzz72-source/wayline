@@ -679,21 +679,99 @@ const MIKROTIK_BOUND_MAX: usize = 1_024;
 /// back to the host name, a longer host name to no name.
 const MIKROTIK_NAME_MAX: usize = 253;
 
-/// REQ: T8.2, FLT-006 (ADR-224) — one row of a lease answer: the fields `.proplist` asks for, each
-/// a string, as RouterOS sends every value. Any other field is skipped unread.
+/// REQ: T8.2, FLT-006 (ADR-224) — one row of a lease answer: the fields `.proplist` asks for, as
+/// text ([`lenient`]: RouterOS sends every value as a string, and another kind of value affects only
+/// its own row). Any other field is skipped unread.
 #[derive(Debug, Default, serde::Deserialize)]
 #[serde(default, rename_all = "kebab-case")]
 pub(crate) struct LeaseRow {
+    #[serde(deserialize_with = "lenient")]
     address: Option<String>,
+    #[serde(deserialize_with = "lenient")]
     active_address: Option<String>,
+    #[serde(deserialize_with = "lenient")]
     mac_address: Option<String>,
+    #[serde(deserialize_with = "lenient")]
     active_mac_address: Option<String>,
+    #[serde(deserialize_with = "lenient")]
     host_name: Option<String>,
+    #[serde(deserialize_with = "lenient")]
     comment: Option<String>,
+    #[serde(deserialize_with = "lenient")]
     status: Option<String>,
+    #[serde(deserialize_with = "lenient")]
     dynamic: Option<String>,
+    #[serde(deserialize_with = "lenient")]
     disabled: Option<String>,
+    #[serde(deserialize_with = "lenient")]
     last_seen: Option<String>,
+}
+
+/// REQ: T8.2, FLT-006 (ADR-224) — one field of a lease row as text: a string as it is, a boolean or
+/// a number as its text, and `null`, a list or an object as nothing (read past, unbuilt).
+fn lenient<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    struct Text;
+
+    impl<'de> serde::de::Visitor<'de> for Text {
+        type Value = Option<String>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a lease field")
+        }
+
+        fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+            Ok(Some(v.to_owned()))
+        }
+
+        fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
+            Ok(Some(v))
+        }
+
+        fn visit_bool<E>(self, v: bool) -> Result<Self::Value, E> {
+            Ok(Some(v.to_string()))
+        }
+
+        fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E> {
+            Ok(Some(v.to_string()))
+        }
+
+        fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
+            Ok(Some(v.to_string()))
+        }
+
+        fn visit_f64<E>(self, v: f64) -> Result<Self::Value, E> {
+            Ok(Some(v.to_string()))
+        }
+
+        fn visit_unit<E>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_none<E>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(
+            self,
+            mut seq: A,
+        ) -> Result<Self::Value, A::Error> {
+            while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+            Ok(None)
+        }
+
+        fn visit_map<A: serde::de::MapAccess<'de>>(
+            self,
+            mut map: A,
+        ) -> Result<Self::Value, A::Error> {
+            while map
+                .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                .is_some()
+            {}
+            Ok(None)
+        }
+    }
+
+    d.deserialize_any(Text)
 }
 
 /// REQ: T8.2, FLT-006 (ADR-224) — a lease answer's rows, parsed one at a time into [`LeaseRow`]s
@@ -737,10 +815,13 @@ impl<'de> serde::de::Visitor<'de> for LeaseRows<'_> {
 }
 
 /// REQ: T8.2, FLT-006 (ADR-224) — the rows of a lease answer (a JSON array of objects), or why not:
-/// more than [`MIKROTIK_ROWS_MAX`] of them, or not a lease list (an error object, a page).
+/// more than [`MIKROTIK_ROWS_MAX`] of them, or not a lease list (an error object, a page). Bytes
+/// that aren't UTF-8 are read as U+FFFD, as in a FRITZ!Box's host list, so such a byte in one
+/// lease's host name affects only that name.
 pub(crate) fn mikrotik_rows(body: &[u8]) -> Result<Vec<LeaseRow>, String> {
     let over = std::cell::Cell::new(false);
-    let mut de = serde_json::Deserializer::from_slice(body);
+    let text = String::from_utf8_lossy(body);
+    let mut de = serde_json::Deserializer::from_str(&text);
     serde::de::DeserializeSeed::deserialize(LeaseRows { over: &over }, &mut de)
         .and_then(|rows| de.end().map(|()| rows))
         .map_err(|_| {
