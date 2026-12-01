@@ -441,7 +441,7 @@ fn flt_013_explain_names_client_groups_rules_and_route() {
     );
 }
 
-/// REQ: FLT-013, FLT-006 (ADR-225) — a client outside `allowed_networks` is answered through a
+/// REQ: FLT-013, FLT-006 (ADR-223) — a client outside `allowed_networks` is answered through a
 /// listed forwarder that may ask, and the explanation says it is refused directly.
 #[test]
 fn flt_006_explain_answers_a_forwarders_client() {

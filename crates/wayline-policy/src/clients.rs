@@ -768,7 +768,7 @@ impl ClientTable {
         self.group_index.get(name).copied()
     }
 
-    /// REQ: FLT-006 (ADR-225) — whether `sender` (the listener's peer, never an address from an
+    /// REQ: FLT-006 (ADR-223) — whether `sender` (the listener's peer, never an address from an
     /// option) may name its client in an ECS option.
     pub fn trusts_ecs(&self, sender: IpAddr) -> bool {
         self.trust_ecs
@@ -776,7 +776,7 @@ impl ClientTable {
             .any(|net| net.contains(sender.to_canonical()))
     }
 
-    /// REQ: FLT-006 (ADR-225) — whether a listed forwarder is in one of `networks`.
+    /// REQ: FLT-006 (ADR-223) — whether a listed forwarder is in one of `networks`.
     pub fn any_ecs_forwarder(&self, networks: &[Cidr]) -> bool {
         self.trust_ecs.iter().any(|f| {
             networks
@@ -797,7 +797,7 @@ impl ClientTable {
         self.identify_from(peer, peer, client_id, edns_mac, neighbors, workloads)
     }
 
-    /// REQ: FLT-006 (ADR-225) — identifies `client`, whose query `sender` (the listener's peer)
+    /// REQ: FLT-006 (ADR-223) — identifies `client`, whose query `sender` (the listener's peer)
     /// sent: the EDNS MAC is trusted by `sender`, everything else is looked up by `client`.
     pub fn identify_from(
         &self,

@@ -1122,7 +1122,7 @@ test('api_004 settings shows where password sign-in is allowed', async () => {
     await expect(card).toContainText('not just the machines you name');
     await expect(card).toContainText('allowed_admin_networks');
     await expect(card).toContainText('[auth.oidc]');
-    await expect(card.getByRole('link', { name: 'Users and sign-in' })).toHaveAttribute('href', /running\.md#users-and-sign-in$/);
+    await expect(card.getByRole('link', { name: 'Users and sign-in' })).toHaveAttribute('href', /running\/users-and-sign-in\.md#users-and-sign-in$/);
     await expect(card.getByText('reverse proxy')).toHaveCount(0);
     await expect(card.getByText('Only the machines listed')).toHaveCount(0);
 
@@ -1499,6 +1499,22 @@ test('api_011 help panels, diagrams, and simple/advanced', async () => {
   await page.reload();
   await expect(page.getByRole('button', { name: 'Advanced', exact: true })).toHaveAttribute('aria-pressed', 'true');
   await page.getByRole('button', { name: 'Simple', exact: true }).click();
+});
+
+// REQ: DOC-006 (ADR-226) — a topic's "Full documentation" link names the page that holds the
+// section: the start page for an anchor (`filter-lists`), a topic page for `page#anchor`
+// (`monitoring#query-log`), so the "?" lands on the text and not on a stub.
+test('doc_006 help links name the page that holds the section', async () => {
+  await page.setViewportSize({ width: 1280, height: 800 });
+  const docs = 'https://github.com/miguellzzz72-source/wayline/blob/main/docs/';
+  await page.goto('/#/lists');
+  await page.getByRole('button', { name: 'Help: Block or allow whole categories of sites' }).click();
+  await expect(page.getByRole('link', { name: 'Full documentation' })).toHaveAttribute('href', docs + 'running.md#filter-lists');
+  await page.keyboard.press('Escape');
+  await page.goto('/#/queries');
+  await page.getByRole('button', { name: 'Help: See every question your devices ask' }).click();
+  await expect(page.getByRole('link', { name: 'Full documentation' })).toHaveAttribute('href', docs + 'running/monitoring.md#query-log');
+  await page.keyboard.press('Escape');
 });
 
 // REQ: API-011 (T3.12 AC) — a novice creates nas.home.arpa and sends corp.example elsewhere through

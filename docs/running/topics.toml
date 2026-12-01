@@ -1,0 +1,174 @@
+# REQ: DOC-006 (ADR-226) — which sections of docs/running.md live on which topic page.
+#
+# `python3 docs/index.py` reads this file. A page with `moved = true` has its file in docs/running/;
+# its sections are taken out of docs/running.md, which keeps each heading as a stub that links to
+# the page, and the page is listed under "Where to find things". A page with `moved = false` is
+# planned: nothing is generated and nothing moves. `sections` are the exact texts of H2 headings
+# of docs/running.md (the sub-headings go with them); a heading is on one page only. `title` is
+# the page's own heading and must not repeat a heading inside it (the anchors would get a -1).
+# `description` is one sentence: the list on the start page and the page's own first line.
+#
+# A heading of a moved page can be renamed. Its old anchor must keep working (links outside the
+# repository use it, and docs/running/legacy-anchors.txt is never edited), so add an alias at the
+# end of this file: the page, the old text and level of the heading, and its new text. The start
+# page then keeps a stub for the old text, after the stubs of the page's current headings. When an
+# H2 section is renamed, change its text in `sections` as well.
+#
+#   [[alias]]
+#   page = "monitoring"
+#   level = 2
+#   old = "Alerts"
+#   new = "Alerts and alarms"
+
+[index]
+heading = "Where to find things"
+after = "Start"            # the list goes at the end of this section of docs/running.md
+
+# What the start page points to for the moments when something is wrong (a heading that stays
+# on the start page, or the page it has moved to).
+[[trouble]]
+text = "Port 53 is already in use"
+heading = "Raspberry Pi and Linux"
+
+[[trouble]]
+text = "A node stops answering"
+heading = "When a node stops answering (the watchdog)"
+
+[[trouble]]
+text = "You want to ask for help"
+heading = "Support package"
+
+[[trouble]]
+text = "What a client gets when a query can't be answered"
+heading = "Error responses"
+
+[[page]]
+file = "install-and-operate"
+title = "Installing and operating"
+description = "The container image, Raspberry Pi and Linux, moving in from Pi-hole or Technitium, updates, backups, the support package, reload and stop."
+order = 1
+moved = false
+sections = [
+  "Container image",
+  "Raspberry Pi and Linux",
+  "Seeing real client IPs",
+  "Moving from Pi-hole",
+  "Moving from Technitium",
+  "Versions and updates",
+  "Backups and moving to a new machine",
+  "Support package",
+  "When a node stops answering (the watchdog)",
+  "Reload without restarting",
+  "Stop",
+  "Logging",
+]
+
+[[page]]
+file = "kubernetes"
+title = "Running on Kubernetes"
+description = "The Helm chart, scaling the resolver pods, and Kubernetes workloads as devices."
+order = 2
+moved = true
+sections = ["Kubernetes (Helm)"]
+
+[[page]]
+file = "encrypted-dns-and-upstreams"
+title = "Encrypted DNS, upstreams and DNSSEC"
+description = "Encrypted DNS for your devices, upstream servers and presets, recursive resolution, routing and DNSSEC validation."
+order = 3
+moved = false
+sections = [
+  "Upstream presets",
+  "Encrypted DNS for your devices (DoT, DoH, and DoQ)",
+  "Recursive resolution (no forwarder)",
+  "Encrypted upstreams",
+  "DNSSEC validation",
+  "Routing (conditional forwarding)",
+]
+
+[[page]]
+file = "how-queries-are-answered"
+title = "How queries are answered"
+description = "The path of a query, special names, who can query, the cache and what clients get when a query fails."
+order = 4
+moved = false
+sections = [
+  "How a query is answered",
+  "Special names",
+  "Who can query, and how often",
+  "A warm cache after restarts",
+  "Cache tools",
+  "Error responses",
+]
+
+[[page]]
+file = "blocking"
+title = "Blocking and allowing"
+description = "Filter lists, quick rules, and finding out why a name was blocked."
+order = 5
+moved = false
+sections = ["Filter lists", "Quick rules", "Why was it blocked? (explain)"]
+
+[[page]]
+file = "devices-and-groups"
+title = "Devices, groups and local names"
+description = "Local records, groups of devices, per-group settings and naming the devices on your network."
+order = 6
+moved = false
+# The router sections ("Supported routers", "Names from your router", "Names devices announce (mDNS)")
+# are sub-sections of "Groups and devices" and go to their own page, `routers`, in a later step.
+sections = ["Local records", "Groups and devices"]
+
+[[page]]
+file = "routers"
+title = "Names from your router"
+description = "Reading device names from UniFi, OPNsense, MikroTik and FRITZ!Box routers, and mDNS."
+order = 7
+moved = false
+sections = []
+
+[[page]]
+file = "cluster"
+title = "Running a cluster"
+description = "Clusters, failover and upgrading a cluster."
+order = 8
+moved = false
+sections = ["Clusters", "Upgrading from the cluster"]
+
+[[page]]
+file = "safe-changes"
+title = "Changing things safely"
+description = "Trying a change against past traffic, staged rollouts, pinning a version, maintenance and failover drills."
+order = 9
+moved = false
+sections = [
+  "Trying a change against yesterday's traffic",
+  "Rolling a change out in stages",
+  "Pinning the cluster to a version",
+  "Taking a node down for maintenance",
+  "Failover drills",
+]
+
+[[page]]
+file = "monitoring"
+title = "Monitoring and alerts"
+description = "Charts and maps, the query log, service-level objectives, checks, OpenTelemetry and dnstap, device anomalies and alerts."
+order = 10
+moved = true
+sections = ["Monitoring", "Device anomalies", "Alerts"]
+
+[[page]]
+file = "web-ui-api-and-agents"
+title = "Web UI, API and agents"
+description = "The web UI and its health views, the API and the command line client, and the tools and plans for AI agents."
+order = 11
+moved = true
+sections = ["Web UI", "API", "AI agents and automation"]
+
+[[page]]
+file = "users-and-sign-in"
+title = "Users, roles and sign-in"
+description = "The first admin, roles, API tokens, two-factor and OpenID Connect sign-in, and the audit log."
+order = 12
+moved = true
+sections = ["Users and sign-in"]

@@ -294,7 +294,7 @@ fn obs_024_a_block_rule_reports_what_it_would_have_blocked() {
     }
 }
 
-// REQ: OBS-024, FLT-006 (ADR-225) — a query a forwarder sent for a client that may not ask
+// REQ: OBS-024, FLT-006 (ADR-223) — a query a forwarder sent for a client that may not ask
 // itself is replayed, unless it was refused; without the forwarder it would be refused.
 #[test]
 fn flt_006_a_forwarders_client_is_replayed() {

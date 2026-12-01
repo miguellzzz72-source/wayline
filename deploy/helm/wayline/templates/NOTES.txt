@@ -57,7 +57,7 @@ WARNING (mode: scaled): service.dns.alsoServe puts the {{ if .Values.service.dns
   node. Either keep the controller on every node that can announce the address, or give the
   port its own LoadBalancer Service and address (service.api.type or cluster.service.type:
   LoadBalancer, each with its own IP), or run no resolver pods (resolvers.replicas: 0).
-  See "Scaling in Kubernetes" in docs/running.md.
+  See "Scaling in Kubernetes" in docs/running/kubernetes.md.
 {{- end }}
 {{- end }}
 {{- if .Values.kubernetes.enabled }}
@@ -77,5 +77,5 @@ sends their addresses: clients.trust_edns_ecs_from in docs/running.md). Either:
   Set service.dns.clusterIP to a fixed address first, so the kubelet setting survives reinstalls.
 {{- end }}
 Group workloads with a wayline.io/group label on a namespace or pod, kubernetes.map, or the
-Clients page's Workloads tab. See "Kubernetes workloads as devices" in docs/running.md.
+Clients page's Workloads tab. See "Kubernetes workloads as devices" in docs/running/kubernetes.md.
 {{- end }}

@@ -266,7 +266,7 @@ pub(crate) fn explain(
         ));
     }
 
-    // REQ: FLT-006 (ADR-225) — a forwarder's client needn't be allowed to ask itself.
+    // REQ: FLT-006 (ADR-223) — a forwarder's client needn't be allowed to ask itself.
     let forwarded = policy.forwarded_only(req.client);
     if forwarded {
         e.notes.push(format!(

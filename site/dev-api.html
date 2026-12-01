@@ -50,7 +50,7 @@
     <li class="step"><b>Add it to the MCP tool.</b> The tool's input schema is written by hand in <code>crates/wayline-api/src/mcp.rs</code>, with the list that maps its arguments to query parameters. A parameter missing from the schema is invisible to agents.</li>
     <li class="step"><b>Add it to the command line</b> if the operation has one (<code>crates/wayline/src/main.rs</code> and its module), refusing the same mistakes.</li>
     <li class="step"><b>Add it to the page.</b> The web UI's state, the address's keys, and the call. Keep the old addresses meaning what they meant.</li>
-    <li class="step"><b>Regenerate, then document.</b> OpenAPI, the MCP tool list, the UI types, then the trace (<a href="dev-gates.html#generated">the order matters</a>). Update <code>docs/running.md</code>, the spec section, and the ADR and roadmap entries with what you verified and what you did not.</li>
+    <li class="step"><b>Regenerate, then document.</b> OpenAPI, the MCP tool list, the UI types, then the trace (<a href="dev-gates.html#generated">the order matters</a>). Update its page under <code>docs/running/</code>, the spec section, and the ADR and roadmap entries with what you verified and what you did not.</li>
   </ol>
 </section>
 
@@ -66,7 +66,7 @@
       <tr><td>Agents</td><td><code>crates/wayline-api/src/mcp.rs</code>, <code>docs/api/mcp-tools.json</code> (generated)</td></tr>
       <tr><td>Command line</td><td><code>crates/wayline/src/main.rs</code>, <code>crates/wayline/src/qlog_cli.rs</code></td></tr>
       <tr><td>Web UI</td><td><code>ui/src/pages/Queries.svelte</code>, <code>ui/src/lib/api-types.ts</code> (generated)</td></tr>
-      <tr><td>Documents</td><td><code>docs/api/openapi.json</code> (generated), <code>docs/running.md</code>, <code>spec/</code></td></tr>
+      <tr><td>Documents</td><td><code>docs/api/openapi.json</code> (generated), <code>docs/running/</code> (a page for each topic), <code>spec/</code></td></tr>
     </tbody>
   </table></div>
 </section>

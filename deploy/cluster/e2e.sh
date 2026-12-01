@@ -22,7 +22,9 @@
 # replica is in the primary's read, and the stopped replica is listed as missing there.
 # (OPS-011, ADR-172): a cluster support package from the primary holds both nodes' parts, redacted on their
 # own nodes, and refuses keepMap. (T32.1, FLT-004, ADR-206): Check now and Refresh now made on the
-# replica run on the primary, which downloads the lists.
+# replica run on the primary, which downloads the lists. (T33.1, OBS-040, ADR-225): the primary's
+# Service health overview covers both nodes in one read; with the replica stopped it names its
+# missing part, and its row still says what heartbeats said.
 # Usage: deploy/cluster/e2e.sh [path/to/wayline]   (default: target/debug/wayline)
 set -euo pipefail
 B=${1:-target/debug/wayline}
@@ -514,6 +516,53 @@ for _ in $(seq 40); do [ -n "$(seqm 29001)" ] && [ "$(seqm 29001)" = "$(seqm 290
 curl -s http://127.0.0.1:29002/metrics | grep -q '^wayline_annotations_total{kind="note"} 1$'   || fail "the replica's wayline_annotations_total doesn't count its note"
 echo "ok (configuration $(seqm 29001) on both nodes)"
 
+echo "== the Service health overview over the cluster, one read (OBS-040, OBS-045, ADR-225)"
+cat > "$E/ov.py" <<'PY'
+import json, os, sys
+d = json.load(open(sys.argv[1]))
+mode = sys.argv[2]
+rows = {n["name"]: n for n in d.get("nodes", [])}
+missing = {m["node"]: m["reason"] for m in d["missingNodes"]}
+if mode == "both":
+    me = next(n for n in d["nodes"] if n["thisNode"])
+    ok = (not missing and "r" in rows
+          and all(n["state"] == "answering" and n["history"] == "ok" and n["contact"] == "heard" for n in (me, rows["r"]))
+          and any(a is not None for a in d["series"]["answers"])
+          and any(e["kind"] == "note" and e.get("node") == "r" for e in d["events"])
+          and d["status"]["level"] in ("healthy", "degraded", "severe"))
+    sys.exit(0 if ok else 1)
+if mode == "summary":
+    # The body as sent (compact JSON), not Python's re-encoding with its added spaces.
+    size = os.path.getsize(sys.argv[1])
+    # Two nodes fit whole: nothing is left out, and it lists the newest changes the full answer
+    # (read just before) has: 10 of them, or all there are while there are fewer.
+    full = json.load(open(sys.argv[3]))
+    want = min(10, len(full["events"]))
+    own = {"tUnixMs", "kind", "level", "node", "text"}
+    ok = (size <= 4096 and "series" not in d and "nodes" not in d and d["detail"] == "summary"
+          and not d.get("truncated") and want <= len(d["events"]) <= 10
+          and all(set(e) == own and set(e["text"]) == {"text"} for e in d["events"]))
+    print(f"the summary is {size} bytes with {len(d['events'])} events (the full answer has {len(full['events'])})", file=sys.stderr)
+    if not ok:
+        print(f"its fields: {sorted(d)}, truncated: {d.get('truncated')}", file=sys.stderr)
+    sys.exit(0 if ok else 1)
+if mode == "stopped":
+    # Its history is missing, and its row still says what heartbeats said: in maintenance.
+    r = rows.get("r", {})
+    ok = (missing.get("r") in ("not_connected", "timeout") and r.get("history") == "missing"
+          and r.get("state") == "maintenance")
+    if not ok:
+        print(f"missing {missing}; r: state {r.get('state')}, history {r.get('history')}, contact {r.get('contact')}", file=sys.stderr)
+    sys.exit(0 if ok else 1)
+PY
+ovok() { get "/api/v1/health/overview?range=1h${2:-}" > "$E/ov.json" && python3 "$E/ov.py" "$E/ov.json" "$1" "$E/ov_full.json"; }
+ok=""
+for _ in $(seq 30); do ovok both && { ok=1; break; }; sleep 1; done
+[ -n "$ok" ] || fail "the overview over both nodes: $(cat "$E/ov.json")"
+cp "$E/ov.json" "$E/ov_full.json"
+ovok summary '&detail=summary' || fail "the overview's summary: $(cat "$E/ov.json")"
+echo "ok"
+
 echo "== quick rules made on the replica apply on every node (T6.12, ADR-067)"
 code=$(curl -s -o "$E/rule.json" -w '%{http_code}' -b "$E/rjar" -X PUT -H "x-csrf-token: $CSRF" \
   -H 'content-type: application/json' -d '{"action":"block","domain":"qr1.e2e.test","note":"cluster e2e"}' \
@@ -683,6 +732,9 @@ assert not [x for x in h["reasons"] if x.get("node") == "r"], h["reasons"]
 assert h["level"] == sys.argv[2], (h["level"], sys.argv[2])
 assert "r" not in h.get("missingNodes", []), h.get("missingNodes")
 PY
+# REQ: OBS-040 (ADR-225) — the overview meanwhile names the stopped node's missing part, and its
+# row still says what heartbeats said (in maintenance), not "down".
+ovok stopped || fail "the overview with the replica stopped: $(cat "$E/ov.json")"
 # REQ: OBS-033 — the primary's change markers meanwhile name the stopped node.
 annok '/api/v1/annotations?from=-1h' missing || fail "the primary's markers don't list the stopped replica as missing: $(cat "$E/ann.json")"
 # REQ: OBS-024 — a simulation meanwhile covers what the primary holds and names the stopped node.

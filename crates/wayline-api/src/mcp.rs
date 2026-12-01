@@ -450,6 +450,31 @@ pub fn tools() -> Vec<Tool> {
             input_schema: || json!({"type": "object", "properties": {}, "additionalProperties": false}),
             calls: |_| Ok(vec![("health".into(), "/api/v1/system/health".into())]),
         },
+        // REQ: OBS-045 (ADR-225)
+        Tool {
+            name: "health_overview",
+            description: "Read-only. Is everything OK, and if not, what and since when? The Service health overview in brief (at most 4 KB): the health level (healthy, degraded, or severe) and its reasons in one sentence, a problem that started and cleared within the range, five signals (resolution and latency over the last 5 minutes against the service-level objectives, nodes answering DNS by their own checks, upstreams serving, distinct clients), the nodes whose part of the read is missing and why, and the 10 newest changes (configuration applied, restarts, upstreams benched, ...), each as its kind, node, time, and English sentence. Every reason is a code with parameters and the same in English; upstreams are named, never addressed. Complements health (every reason), cluster_status, upstream_health, and compare_nodes.",
+            input_schema: || {
+                json!({"type": "object", "properties": {
+                "range": {"type": "string", "enum": ["1h", "6h", "24h", "7d"], "description": "Where an earlier problem and the changes are looked for (default 1h)."},
+                "scope": scope_schema()
+            }, "additionalProperties": false})
+            },
+            calls: |a| {
+                let range = s(a, "range").unwrap_or_else(|| "1h".into());
+                if !["1h", "6h", "24h", "7d"].contains(&range.as_str()) {
+                    return Err(format!("`range`: `{range}` isn't 1h, 6h, 24h, or 7d"));
+                }
+                Ok(vec![(
+                    "overview".into(),
+                    format!(
+                        "/api/v1/health/overview?range={}&detail=summary{}",
+                        enc(&range),
+                        scope_q(a)
+                    ),
+                )])
+            },
+        },
         // REQ: OBS-018 (ADR-109)
         Tool {
             name: "shadow_lists",

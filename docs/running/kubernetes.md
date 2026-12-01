@@ -1,0 +1,257 @@
+# Running on Kubernetes
+
+The Helm chart, scaling the resolver pods, and Kubernetes workloads as devices.
+
+Back to [running.md](../running.md).
+
+## Kubernetes (Helm)
+The chart is published with every release as an OCI artifact (k8s 1.26+, amd64 and arm64).
+Use a release version, or `0.1.0-edge.<n>` builds that follow `main`. Its source is in
+`deploy/helm/wayline`, and `helm install wayline deploy/helm/wayline` from a checkout works too:
+```sh
+helm install wayline oci://ghcr.io/miguellzzz72-source/charts/wayline --version <version> \
+  -n wayline --create-namespace \
+  --set service.dns.annotations."metallb\.universe\.tf/loadBalancerIPs"=192.168.1.53
+kubectl -n wayline get svc wayline-dns          # EXTERNAL-IP: point clients (DHCP) here
+```
+**Every option** is in the chart's commented values file:
+`helm show values oci://ghcr.io/miguellzzz72-source/charts/wayline --version <version> > values.yaml`
+(or [`deploy/helm/wayline/values.yaml`](../../deploy/helm/wayline/values.yaml); the site's
+[Helm values](https://miguellzzz72-source.github.io/wayline/helm-values.html) page lists each key
+with its default). Keep only what you change in your own file and install with `-f my-values.yaml`;
+the chart's schema rejects a mistyped value with its path.
+- **One LoadBalancer Service, UDP and TCP 53**, with `externalTrafficPolicy: Local` so the query log and per-device rules see real client addresses (verified in CI: a query through the LoadBalancer is logged with the sender's address). `Cluster` hides clients behind node addresses, and the install notes warn about it. Use your LB's annotation for a fixed IP: MetalLB `metallb.universe.tf/loadBalancerIPs`, Cilium `io.cilium/lb-ipam-ips`, kube-vip `kube-vip.io/loadbalancerIPs`.
+- **`hostNetwork: true`** answers on port 53 of the node itself (no LoadBalancer, MAC addresses visible). Binding 53 there needs root with only `NET_BIND_SERVICE` kept; on Ubuntu nodes turn off systemd-resolved's stub listener first. k3s's CoreDNS doesn't conflict.
+- **The UI and API**: `service.api.type: LoadBalancer`, or `ingress.enabled` with `ingress.host` (set `[api] trusted_proxies` in `config` to your ingress's network; with `disable_local_login`, read **Break-glass sign-in** under Users and sign-in first: where the ingress hides the client address, address checks can't be trusted).
+- **Configuration**: `config:` is merged after the chart's own settings (listeners, data directory, ports): upstreams, lists, groups, `[auth.oidc]`, everything in `docs/configuration.md`.
+- **Secrets**: `auth.bootstrapAdmin.existingSecret` creates the first admin (keys `username` and `password` or `password-hash`); `secretMounts` mounts Secrets at `/etc/wayline-secrets/<name>` (for example an OIDC `client_secret_file`).
+- **Monitoring**: `serviceMonitor.enabled`, `prometheusRule.enabled` (down, all upstreams down, SERVFAIL rate, lists whose last good copy is over 48 hours old and whose latest refresh failed, lists that have never loaded, dropped telemetry, masked client IPs, device anomalies), and `grafanaDashboard.enabled` (a ConfigMap for the Grafana sidecar).
+- **`networkPolicy.enabled`** limits who may query (`dnsFrom`), reach the UI (`apiFrom`), and scrape (`metricsFrom`).
+- **Encrypted DNS**: `encrypted.dot.enabled` (853), `encrypted.doh.enabled` (443, plus `encrypted.doh.http3`), and `encrypted.doq.enabled` add DoT, DoH, and DoQ to the DNS Service; the certificate comes from `encrypted.tls.secretName` or a cert-manager `Certificate` (`encrypted.tls.certManager.issuerRef` and `dnsNames`; add a wildcard for client IDs) and is reloaded when renewed. `encrypted.proxyProtocol` accepts PROXY protocol v2 on TCP, DoT, and DoH.
+- **One replica or many.** `mode: allInOne` (the default) is one StatefulSet with a volume for lists, the query log, and users. **`mode: scaled`** adds resolver pods:
+  ```sh
+  helm install wayline deploy/helm/wayline -n wayline --set mode=scaled --set resolvers.replicas=3
+  ```
+  - The StatefulSet becomes the cluster's **controller**: it creates the cluster on first start, keeps the volume, and serves the UI and API.
+  - Each **resolver pod** joins it automatically with a Secret the chart generates (48 random characters; with `cluster.bootstrapSecret.existingSecret`, use at least 32, or the log warns). It takes the controller's configuration and compiled lists, and ships its query log to the controller's volume.
+  - Resolver pods are trusted less than the controller: they never get the cluster's signing key, can't vote or be promoted, can't step the primary down, and can't change anything on other nodes (forward configuration changes, pause blocking, or flush caches). Make those changes on the controller.
+  - A resolver pod reports ready only once it has the configuration, so it never answers unfiltered. Pods come and go: one that's gone for `resolvers.ephemeralTtlSeconds` (default 600) leaves the cluster's list of nodes. The Cluster page shows them grouped by site ("k8s: 3 resolver pods").
+  - The DNS Service spreads queries over the controller and every resolver pod.
+  - **A node outside Kubernetes** (a Pi) can join the same cluster:
+    - expose the cluster port with `cluster.service.type: LoadBalancer`;
+    - list that address in `cluster.advertise` (e.g. `["https://192.168.5.100:9443"]`);
+    - create a token on the controller (`kubectl exec sts/wayline -- wayline cluster token create --url https://192.168.5.100:9443 -c /etc/wayline/00-chart.toml -c /etc/wayline/10-values.toml -c /etc/wayline/20-controller.toml`);
+    - then run `wayline cluster join <token>` on the Pi.
+  - **Staged rollouts** (off by default): `cluster.rollout.canaries: [ephemeral]` gives each change
+    to the resolver pods (with the controller) first and to a node outside Kubernetes after a
+    5-minute bake, pinning the cluster back if the pods start failing. See
+    [Rolling a change out in stages](../running.md#rolling-a-change-out-in-stages).
+  - With Argo CD (which can't keep a generated Secret stable), create the join Secret yourself and set `cluster.bootstrapSecret.existingSecret`. A changed secret applies without restarting the controller.
+  - `daemonSet` (host-network resolvers on every node) comes later.
+  - **Don't raise the replica count of a workload that shares one volume.** Every copy would
+    share one node identity, `state.db`, and query log. Each Wayline process locks its data
+    directory (`<data_dir>/wayline.lock`) for as long as it runs. A second process pointed at
+    the same directory waits up to 10 s for it, then exits with an error naming the holder (pid,
+    host or pod, and since when). The lock is released when the process exits, even after a
+    crash. Use `mode: scaled` for more pods. With your own manifests, give a single-volume
+    Deployment `strategy: Recreate`, or the new pod can't start until the old one stops.
+
+### Scaling in Kubernetes
+- **`allInOne` or `scaled`.** `allInOne` is one pod with one volume. It's simple, and it's
+  enough for a home network: one pod answers tens of thousands of queries per second.
+  `scaled` adds resolver pods for availability: a pod can restart or move while the others keep
+  answering. The controller keeps the volume (users, the query log, lists) and the
+  configuration. Resolver pods hold no state, so add or remove them freely
+  (`resolvers.replicas`).
+- **Don't raise `replicas` on a workload with one volume.** The pods would share one node
+  identity, `state.db`, and query log. The data-directory lock stops the second pod (see
+  above), so use `mode: scaled` instead.
+- **Each pod has its own cache and rate limits.** A new pod starts with an empty cache, so its
+  hit rate is low for its first minutes. The Cluster page shows each pod's hit rate. Per-client
+  rate limits apply per pod, so a client spread over three pods can send up to three times the
+  limit.
+- **Spread the pods.** With `externalTrafficPolicy: Local` (needed to see real client
+  addresses), each Kubernetes node sends queries only to its own pods. Use
+  `resolvers.affinity` (for example podAntiAffinity on `app.kubernetes.io/component: resolver`)
+  to put them on different nodes. The Cluster page's **Load balance** check flags a pod that
+  takes more than twice its fair share of its site's queries.
+- **What one Kubernetes node protects against:** a pod crash, an upgrade, or a pod being
+  rescheduled. The other pods keep answering. It doesn't protect against the node itself going
+  down. For that, run pods on several nodes, or add a node outside Kubernetes (a Pi) as a
+  replica that clients use as their second DNS server.
+- **On the Cluster page**, the topology shows each site with its nodes and its pods grouped by
+  Kubernetes node. Each line's thickness is that node's share of the queries; amber means not
+  ready or behind on configuration, and red means down. Select a pod to jump to its row (pod
+  name, Kubernetes node, share of queries, cache, and restarts) and its machine. The events
+  count pods joining, pods gone, and restarts in the last hour.
+- **One IP for DNS, the UI, and the cluster port.** Don't give the `api` or cluster Service
+  the DNS Service's IP (Cilium's `lb-ipam-sharing-key`, MetalLB's `allow-shared-ip`). With
+  `externalTrafficPolicy: Local`, both only share an IP between Services that select the same
+  pods. In `mode: scaled` the DNS Service also selects the resolver pods, so it loses the IP
+  and DNS stops on that address. Instead set `service.dns.alsoServe.api: true` (and
+  `.cluster: true` for a node outside Kubernetes). The DNS Service then carries those ports
+  too, but only the controller listens on them. Keep `service.api` on `ClusterIP` (it still
+  serves the ingress). The install notes warn when an `api` or cluster Service is a
+  LoadBalancer in scaled mode.
+  - **With pods on more than one node, take care.** With `externalTrafficPolicy: Local`, the
+    load balancer announces the IP from a node that has a ready pod of that Service, and that
+    node delivers only to its own pods. If it's a node that runs only a resolver pod, DNS on
+    port 53 keeps working but the UI and cluster ports go nowhere, and which node announces can
+    change after any restart. A node outside Kubernetes that joined through that address then
+    can't reach the controller.
+  - **Safe setups:** a single-node cluster; the controller on every node that can announce
+    the address (`affinity`); a LoadBalancer Service with its own address for the port
+    (`cluster.service.type: LoadBalancer` for the cluster port, with the nodes' `--url` pointing
+    at it, and `service.api.type: LoadBalancer` or an ingress for the UI); or no resolver pods
+    (`resolvers.replicas: 0`). The install notes warn when `alsoServe` is combined with
+    `externalTrafficPolicy: Local` and resolver pods.
+- **Pods that shut down leave the cluster.** On SIGTERM (scaled in, replaced by a rollout,
+  or deleted) a resolver pod tells the controller it's leaving, and it's dropped from the
+  Cluster page at once (event **Left**). A pod that dies without shutting down (a crash, an
+  out-of-memory kill, a lost node) can't say so: it shows as down and expires after
+  `resolvers.ephemeralTtlSeconds`, as before. Only resolver pods leave this way; the
+  controller and nodes outside Kubernetes stay members across restarts.
+- **Rollouts without lost lookups.** On shutdown a pod reports not ready, then keeps answering
+  for `drainDelaySeconds` (default 5; passed as `WAYLINE_DRAIN_DELAY_SECS`, which is
+  `[node] drain_delay_secs`) while the Service stops
+  sending it queries, and only then stops. Outside Kubernetes the default is 0.
+- **Metrics.** With `serviceMonitor.enabled`, Prometheus scrapes the controller and every
+  resolver pod (a headless `<release>-resolver-metrics` Service), so query, SERVFAIL, and
+  latency metrics cover all the traffic, and so do the alerts and SLO rules of
+  `prometheusRule.enabled` (both jobs, `<release>-metrics` and `<release>-resolver-metrics`;
+  before 0.5.0 they watched only the controller). With the kube-prometheus-stack
+  chart, give the rules its `release` label so Prometheus loads them
+  (`prometheusRule.labels: {release: <its release name>}`). On the controller, per member:
+  `wayline_cluster_peer_info{kube_node, pod}`,
+  `wayline_cluster_peer_queries_per_second`, `wayline_cluster_peer_cache_hit_ratio`, and
+  `wayline_cluster_peer_restarts`, per member.
+
+### Kubernetes workloads as devices
+Your cluster's pods can be devices like any laptop or TV: named by the workload that runs
+them, grouped, filtered, and watched. Wayline reads each pod's owner and calls the pod's
+address by its **workload**: `media/deploy/jellyfin` for the Deployment `jellyfin` in the
+namespace `media`, and likewise `sts`, `ds`, `job`, `cronjob` (every run of a CronJob is one
+device), and `pod` for a bare pod. A Deployment's three replicas are one device, before and
+after every rollout, so its top domains, anomaly baseline, rhythm, and timeline carry on when
+its pods are replaced.
+
+A new pod often asks DNS before Kubernetes reports its address. The query log still names those
+first queries by the workload. The dashboard and the anomaly engine wait up to 2 seconds for an
+address they don't know yet, so a CronJob's short runs count under the CronJob. While this is on,
+those numbers run up to 2 seconds behind for devices outside the cluster. A restart of
+Wayline keeps all of it: each node saves its workload counts hourly and at shutdown
+(`workload-counts.json` in the data directory), and the restored top lists name workloads, not
+the pods' addresses.
+
+Turn it on in the chart's values:
+```yaml
+kubernetes:
+  enabled: true
+  clusterDns: 10.43.0.10     # kubectl -n kube-system get svc kube-dns -o jsonpath='{.spec.clusterIP}'
+  podCidr: 10.42.0.0/16      # optional: PTR lookups for pod and Service addresses go to CoreDNS too
+  serviceCidr: 10.43.0.0/16  #   (leave both out if the nodes' own DNS includes Wayline, below)
+service:
+  dns:
+    clusterIP: 10.43.0.53    # a fixed address inside the Service network, for the kubelet setting
+```
+The controller (or the `allInOne` pod) then gets a service-account token and a ClusterRole that
+can only `get`, `list`, and `watch` pods and namespaces. Resolver pods get no token. The
+controller sends the workload table to every node in the cluster (a Pi included, so it names
+the rows it ships), and the nodes ask for it again every minute. The chart also sends
+`cluster.local` (and the reverse zones of `podCidr` and `serviceCidr`) on to CoreDNS, so
+Service names keep working. That route is `node_only` (CLU-006): a Pi in the same cluster
+doesn't get it, since it can't reach CoreDNS, and answers `cluster.local` like any other name.
+Set Kubernetes options through these values, not as a `[kubernetes]` table in `config`: the
+chart writes that table.
+
+**Pods should ask Wayline directly.** If they ask CoreDNS and CoreDNS forwards to
+Wayline, every query comes from CoreDNS's address, unless CoreDNS sends the pod's address
+and Wayline trusts it (`[clients] trust_edns_ecs_from`, with its conditions: see
+[Groups and devices](../running.md#groups-and-devices)). Two ways to ask directly:
+1. **The whole cluster (recommended).** Point the kubelet's cluster DNS at Wayline's DNS
+   Service first and CoreDNS second. On k3s, in `/etc/rancher/k3s/config.yaml` on every
+   node, then restart k3s:
+   ```yaml
+   kubelet-arg:
+     - "cluster-dns=10.43.0.53,10.43.0.10"   # service.dns.clusterIP, then CoreDNS
+   ```
+   Use `kubelet-arg`, not k3s's own `cluster-dns` option, which also moves CoreDNS's
+   Service (k3s keeps its own value in the kubelet's configuration file, and the flag wins).
+   Restarting k3s leaves running pods running; new pods use the setting, so restart workloads
+   (`kubectl -n media rollout restart deploy`) to move the ones that are running. On kubeadm
+   clusters, set `clusterDNS` in the kubelet's configuration. Wayline keeps answering
+   the cluster's names through CoreDNS, so Services resolve as before. CoreDNS second keeps
+   lookups working if the DNS Service has no ready pods; images based on Alpine (musl) ask
+   both servers at once, so some of their lookups arrive through CoreDNS and count under it.
+   To start new clusters this way, have the install script write the file before installing
+   k3s (`sudo install -D -m 0600 k3s-config.yaml /etc/rancher/k3s/config.yaml`).
+   Wayline's own pods keep asking CoreDNS (`kubernetes.ownPodsUseClusterDns`, on by
+   default), so they never depend on their own Service.
+2. **One workload at a time** (a good first step before the whole cluster). Give its pods
+   their own DNS settings:
+   ```yaml
+   spec:
+     dnsPolicy: "None"
+     dnsConfig:
+       nameservers: ["10.43.0.53"]
+       searches: ["media.svc.cluster.local", "svc.cluster.local", "cluster.local"]
+       options: [{ name: ndots, value: "5" }]
+   ```
+**The nodes' own DNS.** CoreDNS sends everything outside the cluster to the node's DNS
+servers (its `forward . /etc/resolv.conf`), so give each node two, for example a Pi and
+Wayline's LoadBalancer address. On Ubuntu with NetworkManager, add the second to the
+netplan file's `nameservers.addresses`, apply it without taking the link down (`sudo netplan
+generate && sudo nmcli connection reload && sudo nmcli device reapply <interface>`), then
+`kubectl -n kube-system rollout restart deploy/coredns`. Once the nodes' DNS includes
+Wayline, leave `kubernetes.podCidr` and `serviceCidr` out: CoreDNS passes reverse names it
+doesn't know (`fallthrough in-addr.arpa`) to the node's servers, so an unknown pod address's
+PTR would loop between Wayline and CoreDNS.
+
+Traffic from a pod to a Service address keeps the pod's own address (kube-proxy and Cilium don't
+rewrite it), so "Client IPs appear masked" isn't affected. With `ndots: 5` you'll see
+questions like `grafana.com.media.svc.cluster.local`. They go to CoreDNS and come back
+NXDOMAIN: that's how Kubernetes searches, and the traffic map shows it as it is.
+
+**Groups.** A workload's group is the first of:
+1. the label `wayline.io/group=<group>` on its pods;
+2. the same label on its namespace (`kubectl label namespace media wayline.io/group=media`);
+3. the first matching rule of `kubernetes.map` (`[{namespace: "media*", group: "iot"}]`, with
+   optional `kind` and `name`), or one made in the UI;
+4. `kubernetes.defaultGroup`;
+5. otherwise its network's group, or `default`, like any device you haven't named.
+
+A label naming a group that doesn't exist is logged once and ignored. Labels take effect within
+seconds, on every node, with no configuration change. Everything a group does then applies to
+the namespace: lists, quick rules, blocked services, schedules, upstreams. A `$client` rule
+names a workload by its name (`||ads.example^$client=media/deploy/jellyfin`).
+
+**In the UI**, the Clients page gets a **Workloads** tab: each workload with its kind,
+namespace, group and where it came from, its pods, its queries and blocks in the last 24 hours,
+and when it last asked. Click one for its day on the timeline. Everywhere a device shows, a
+workload has a small cube and its name, with the pod and address on hover. "Name this device…"
+is off for workloads, because Kubernetes names them. "Add to group…" previews and then saves a
+rule for exactly that workload. A label is the Git way to do the same. Explain says which
+workload and pod asked and where the group came from. The query log keeps each pod's own
+address. Each row is named by the workload that held that address when the query was made, so
+an address reused after a rollout doesn't relabel the past. Filter it by workload with
+`?client=media/deploy/jellyfin`.
+
+**API and agents.** `GET /api/v1/kubernetes/workloads` lists the workloads (filter by
+`namespace` or `group`), and `GET /api/v1/kubernetes/status` says whether this node watches or
+takes the table from the cluster. `PUT /api/v1/kubernetes/map/{namespace}/{kind}/{name}` with
+`{"group": "iot"}` writes a rule (`*` for any kind or name). The MCP tools are `list_workloads`
+and `get_workload`. `plan_assign_client` with a workload's name plans a rule. A workload's name
+works as `client` in the query log, the timeline, rhythm, identity, and explain.
+
+**When the API server can't be reached**, DNS answers as always. Pods keep the names they had,
+and new pods are plain addresses until the watch is back. After 15 minutes the health level
+turns **degraded** (`kubernetes_stale`), and the `WaylineKubernetesWatchStale` alert
+fires. Metrics: `wayline_kubernetes_pods`, `wayline_kubernetes_workloads`,
+`wayline_kubernetes_table_age_seconds`, `wayline_kubernetes_watch_errors_total`,
+`wayline_kubernetes_sync_total{result}`, and `wayline_kubernetes_watching`.
+
+Limits: one Kubernetes API per cluster; pods on the host network are the node's address and
+stay that; a deleted pod's address stays its own for 30 seconds (queries still in flight), then
+the history keeps who held it for 30 days; at most 20,000 pod addresses (the metric
+`wayline_kubernetes_addresses_dropped` says when more are left out). Wayline doesn't answer
+`cluster.local` itself: CoreDNS does.

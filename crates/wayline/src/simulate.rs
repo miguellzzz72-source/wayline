@@ -998,7 +998,7 @@ struct RowIn<'a> {
     qtype: u16,
     /// The group it was logged with.
     group: Option<&'a str>,
-    /// REQ: FLT-006 (ADR-225) — a forwarder sent it: it wasn't refused, though its client may not
+    /// REQ: FLT-006 (ADR-223) — a forwarder sent it: it wasn't refused, though its client may not
     /// ask itself.
     forwarded: bool,
 }

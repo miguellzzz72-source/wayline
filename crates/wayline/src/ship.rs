@@ -89,7 +89,11 @@ pub(crate) fn receive_rollups(
         return Err("bad node ID".into());
     }
     let rows = decode_minutes(body)?;
-    db.put_shipped(peer, &rows).map_err(|e| e.to_string())?;
+    db.put_shipped(peer, &rows).map_err(|e| {
+        // REQ: OBS-040 (ADR-225) — the history store's failures are counted where they happen.
+        crate::rollup_errors::global().shipped_write_failed();
+        e.to_string()
+    })?;
     Ok(b"ok".to_vec())
 }
 

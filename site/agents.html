@@ -149,6 +149,7 @@
       <div class="table-wrap"><table class="std">
         <tbody>
           <tr><th scope="row"><code>health</code></th><td>healthy, degraded, or severe, and every reason with its node</td></tr>
+          <tr><th scope="row"><code>health_overview</code></th><td>is everything OK, and if not, what and since when: the level in one sentence, the signals, the nodes that didn't answer, and the newest changes, in at most 4 KB</td></tr>
           <tr><th scope="row"><code>shadow_lists</code>, <code>overblocking_suspects</code></th><td>what a list would block before it does; blocked names someone seems to want</td></tr>
           <tr><th scope="row"><code>upstream_checks</code></th><td>whether upstreams filter, fail DNSSEC, or answer differently from a second opinion</td></tr>
           <tr><th scope="row"><code>probe_status</code></th><td>whether every listener answers its own probe, and when certificates expire</td></tr>
@@ -211,7 +212,7 @@ where name under roku.com | by client | stats count, distinct(name)
 from -1h  | where latency &gt; 200 | by upstream | stats count, p50(latency), p99(latency)
 from -1d  | where status = blocked and (client = 192.168.1.20 or name under roku.com) | top 10 name
 from -180d | where status = blocked | bucket 1d | stats count</code></pre>
-  <p class="muted">Agents can check the cost first (<code>estimateOnly</code>). Over-broad questions are refused with a hint on how to narrow them, and long scans stop and say so instead of slowing DNS down. Full syntax: <a href="https://github.com/miguellzzz72-source/wayline/blob/main/docs/running.md#analytics-in-one-query-vqlog">Analytics in one query</a>.</p>
+  <p class="muted">Agents can check the cost first (<code>estimateOnly</code>). Over-broad questions are refused with a hint on how to narrow them, and long scans stop and say so instead of slowing DNS down. Full syntax: <a href="https://github.com/miguellzzz72-source/wayline/blob/main/docs/running/web-ui-api-and-agents.md#analytics-in-one-query-vqlog">Analytics in one query</a>.</p>
 </section>
 
 <section>
@@ -232,7 +233,7 @@ from -180d | where status = blocked | bucket 1d | stats count</code></pre>
   <div class="cta">
     <a class="btn primary" href="start.html">Get started</a>
     <a class="btn" href="guide-users.html#agents">Guide: tokens for AI agents</a>
-    <a class="btn" href="https://github.com/miguellzzz72-source/wayline/blob/main/docs/running.md#ai-agents-and-automation">Agent documentation</a>
+    <a class="btn" href="https://github.com/miguellzzz72-source/wayline/blob/main/docs/running/web-ui-api-and-agents.md#ai-agents-and-automation">Agent documentation</a>
     <a class="btn" href="https://github.com/miguellzzz72-source/wayline/blob/main/docs/api/openapi.json">OpenAPI document</a>
   </div>
 </section>

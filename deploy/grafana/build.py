@@ -5,7 +5,7 @@
     python3 deploy/grafana/build.py --check   # fails if the committed file is stale
 
 Every query uses only metrics Wayline exports (`spec/06` §5 lists the main ones,
-`docs/running.md` the rest). Variables: datasource, job, instance.
+`docs/running/monitoring.md` and `docs/running.md` the rest). Variables: datasource, job, instance.
 """
 import json
 import pathlib
