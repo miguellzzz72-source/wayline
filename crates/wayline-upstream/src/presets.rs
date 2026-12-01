@@ -420,7 +420,7 @@ mod tests {
             ]
         );
         assert_eq!(p.filtering, Filtering::None);
-        assert!(p.params.is_empty());
+        assert_eq!(p.params, Vec::<String>::new());
         assert!(p.name.contains("mainland China"), "{}", p.name);
         // Not stated in the documentation: neither claimed.
         assert!(!p.dnssec && !p.ecs);
@@ -440,7 +440,7 @@ mod tests {
             ]
         );
         assert_eq!(p.filtering, Filtering::None);
-        assert!(p.params.is_empty());
+        assert_eq!(p.params, Vec::<String>::new());
         assert!(p.name.contains("mainland China"), "{}", p.name);
         // The documentation says its resolvers support ECS; it says nothing about DNSSEC.
         assert!(p.ecs && !p.dnssec);
