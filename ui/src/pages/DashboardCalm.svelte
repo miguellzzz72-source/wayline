@@ -9,7 +9,7 @@
   import { changes } from '../lib/annotations.svelte';
   import { change, DashData, remember } from '../lib/dash/data.svelte';
   import { own, tk, tr } from '../lib/i18n';
-  import { objectiveTitle } from '../lib/objectives';
+  import { objectiveMeans, objectiveTitle } from '../lib/objectives';
   import DashHead from '../lib/dash/DashHead.svelte';
   import SmoothChart from '../lib/dash/SmoothChart.svelte';
   import Stat from '../lib/dash/Stat.svelte';
@@ -212,7 +212,7 @@
                   <span class="badge ok">{t('on track')}</span>
                 {/if}
               </div>
-              <div class="muted small">{t('{means} · target {target}%', { means: o.goodMeans, target: o.targetPercent })}</div>
+              <div class="muted small">{t('{means} · target {target}%', { means: objectiveMeans(o), target: o.targetPercent })}</div>
               <div class="fig"><b>{sloPct(o.sliPercent, 3)}</b> <span class="muted small">{t('of {n} answers', { n: short(o.total) })}</span></div>
               <div class="track {budgetTone(left)}" title={t('Error budget left: the bad answers the target still allows over the window')}><span style:width={`${Math.max(0, Math.min(100, left ?? 0))}%`}></span></div>
               <div class="small">

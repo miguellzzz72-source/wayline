@@ -14,6 +14,7 @@ import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import * as lib from '../../scripts/i18n-lib.mjs';
 import { DATA, PSEUDO, jsonStrings, makeCollides, makeRule, readPage } from './i18n-pseudo-rule';
+import { pseudo } from '../../src/lib/i18n/pseudo';
 import { UI } from './i18n-fixture';
 import { failOnPageErrors } from './page-errors';
 
@@ -449,9 +450,16 @@ const HEAT = (by: string, names: string[]) => ({
 const EXEMPLARS = { missingNodes: [], items: [{ latencyUs: 120_000, node: null, path: 'upstream', time: T0, traceId: 'a'.repeat(32), tsUnixMicros: (NOW - 600) * 1e6, upstream: 'quad9' }, { latencyUs: 900, node: null, path: 'cache', time: T0, traceId: 'b'.repeat(32), tsUnixMicros: (NOW - 300) * 1e6, upstream: null }] };
 const burn = (window: string, rate: number | null) => ({ window, rate, bad: 12, total: rate == null ? 0 : 1000 });
 const objective = (o: Record<string, unknown>) => ({ alert: null, budgetRemainingPercent: 62.4, name: 'availability', good: 99_900, goodMeans: "answers that aren't SERVFAIL", latencyMs: null, sliPercent: 99.912, summary: 'x', targetPercent: 99.9, total: 100_000, burnRates: [burn('5m', 0.4), burn('1h', 1.2), burn('3d', null)], ...o });
+// What the server says for an objective it names itself (`custom-slo`) is no message of the UI: the page shows it as it came. The
+// two it knows, `availability` and `latency`, are written by the UI (the sentence is a message, in the page's language).
+const CUSTOM_MEANS = 'counts every answer the custom objective cares about';
 const SLO = {
   enabled: true, windowDays: 30, missingNodes: ['attic'],
-  objectives: [objective({ alert: 'fast', budgetRemainingPercent: 12.5 }), objective({ name: 'latency', alert: 'ticket', budgetRemainingPercent: -3, latencyMs: 50 }), objective({ name: 'custom-slo', alert: 'slow', budgetRemainingPercent: null, sliPercent: null, total: 0 })],
+  objectives: [
+    objective({ alert: 'fast', budgetRemainingPercent: 12.5 }),
+    objective({ name: 'latency', alert: 'ticket', budgetRemainingPercent: -3, latencyMs: 50, goodMeans: 'answers sent within 50 ms' }),
+    objective({ name: 'custom-slo', alert: 'slow', budgetRemainingPercent: null, sliPercent: null, total: 0, goodMeans: CUSTOM_MEANS }),
+  ],
 };
 const SUMMARY = (to: boolean) => ({ activeClients: 12, blocked: 5000, blockedPercent: 20, cacheHitPercent: 62, cached: 12_000, forwarded: 8000, fromUnixSeconds: NOW - 3600, latency: [], missingNodes: [], nxdomain: 300, queries: to ? 10 : 25_000, refreshed: 100, servfail: 40, toUnixSeconds: NOW });
 const ATTRIBUTION = {
@@ -504,6 +512,36 @@ test('api_012 pseudo locale leaves no literal text: service level, latency heatm
     if (p === 'latency') await expect.poll(drawn).toBeGreaterThan(had);
     if (p === 'kpi') await expect(page.locator('[data-testid="wall-kpi"] .value').first()).not.toHaveText('–');
     expect(await leftovers(page), `the wall's ${p} panel`).toEqual([]);
+  }
+  await clean(page, sent);
+});
+
+// A1e: the words the UI writes itself for what the server names: the service-level sentence and the wall's labels.
+test('api_012 the service-level sentence is written by the ui for the two known objectives and given as it came for any other', async ({ page }) => {
+  const sent = await watch(page);
+  // The server's own words for the two known objectives differ from the UI's here: the page shows the UI's, in its language.
+  const slo = {
+    ...SLO,
+    objectives: [
+      objective({ goodMeans: 'every answer except SERVFAIL' }),
+      objective({ name: 'latency', latencyMs: 50, goodMeans: 'every answer that was quick enough' }),
+      objective({ name: 'custom-slo', goodMeans: CUSTOM_MEANS }),
+    ],
+  };
+  await page.addInitScript(() => localStorage.setItem('wayline.mode.admin', 'advanced'));
+  await page.route(/\/api\/v1\/stats\/slo(\?.*)?$/, (r) => r.fulfill({ json: slo }));
+  await signIn(page);
+  const availability = pseudo("answers that aren't SERVFAIL");
+  const latency = pseudo('answers sent within {ms} ms').replace('{ms}', '50');
+  for (const view of ['legacy', 'new']) {
+    await open(page, `/?view=${view}`, '[data-testid="slo-card"]');
+    const card = page.getByTestId('slo-card');
+    await expect(card.getByTestId('slo-availability'), view).toContainText(availability);
+    await expect(card.getByTestId('slo-availability'), view).not.toContainText('every answer except SERVFAIL');
+    await expect(card.getByTestId('slo-latency'), view).toContainText(latency);
+    await expect(card.getByTestId('slo-latency'), view).not.toContainText('every answer that was quick enough');
+    await expect(card.getByTestId('slo-custom-slo'), view).toContainText(CUSTOM_MEANS);
+    if (view === 'legacy') expect(await leftovers(page), 'the card with the sentence written by the UI').toEqual([]);
   }
   await clean(page, sent);
 });
