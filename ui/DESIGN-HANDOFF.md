@@ -262,7 +262,7 @@ needs different names, update the spec file in the same commit and run the suite
    SHOTS=1 npm run test:e2e   # look at the light and dark screenshots
    ```
    Also check 360 px by eye (Chrome devtools or a Playwright viewport).
-4. If you change user-visible behavior, update `docs/running.md` (section "Web UI") and, if it's
+4. If you change user-visible behavior, update `docs/running/web-ui-api-and-agents.md` (section "Web UI") and, if it's
    a headline feature, `site/how-it-works.html` (then `python3 site/build.py --check`).
 5. Commit messages: `feat(ui): ... [API-005]` with the trailers the owner requires (see the most
    recent commits in `git log` and copy their `Co-Authored-By` / `Claude-Session` format).
@@ -350,10 +350,12 @@ but assumes expertise. Wayline must be both. Concretely:
   "example": "Everything under sororlab.dev goes to Technitium at 192.168.5.122, which has your homelab's records.",
   "caution": "If that server is down, names in the domain stop working. Don't forward public domains you don't control.",
   "diagram": "route",
-  "docs": "running.md#routing-conditional-forwarding"
+  "docs": "routing-conditional-forwarding"
 }
 ```
-CI will check that every `help="..."` id used in the UI exists in the file.
+`docs` is an anchor of `docs/running.md`, or `page#anchor` for a page under `docs/running/` (for example
+`monitoring#alerts`). CI will check that every `help="..."` id used in the UI exists in the file, and that
+every `docs` points at a heading.
 
 **`HelpPanel`.** A "?" button (`aria-label="Help: <title>"`) next to a field opens a right
 slide-out (reuse `Drawer`, `role="dialog"`, Escape closes) showing, in order: summary, diagram,

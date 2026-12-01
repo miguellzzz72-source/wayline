@@ -1,5 +1,5 @@
 {
-  "$comment": "REQ: API-011, ADR-036 — the glossary behind every \"?\" in the web UI and the site's glossary page. Fields: id, title (the outcome), term (the DNS name for it), summary (one sentence), when, example, caution, diagram (a path through the query flow to highlight: cache, local, blocked, route, upstream, refused), docs (anchor in docs/running.md), general (true: not tied to one setting). CI checks that every id used in the UI exists here and every non-general topic is used.",
+  "$comment": "REQ: API-011, ADR-036 — the glossary behind every \"?\" in the web UI and the site's glossary page. Fields: id, title (the outcome), term (the DNS name for it), summary (one sentence), when, example, caution, diagram (a path through the query flow to highlight: cache, local, blocked, route, upstream, refused), docs (an anchor in docs/running.md, or page#anchor for a page under docs/running/, as monitoring#alerts), general (true: not tied to one setting). CI checks that every id used in the UI exists here and every non-general topic is used.",
   "topics": [
     {
       "id": "how-it-works",
@@ -21,7 +21,7 @@
       "when": "A site or app is broken, or you want to know what a device talks to.",
       "example": "Filter by the smart plug's address to see it contacting a dozen servers every hour.",
       "caution": "The log shows names, not page contents. How long it's kept is set by [telemetry.qlog] retention_days.",
-      "docs": "query-log"
+      "docs": "monitoring#query-log"
     },
     {
       "id": "traffic-map",
@@ -31,7 +31,7 @@
       "when": "You want one picture of what people on the network are using right now, for example on a wall screen.",
       "example": "A big blue YouTube tile with a pulsing ring means streaming is the busiest thing on the network and still growing.",
       "caution": "It shows the busiest 100 names and 100 blocked names, with approximate counts. Phones and apps look up many background names, so busy isn't always the same as used by a person.",
-      "docs": "traffic-map"
+      "docs": "monitoring#traffic-map"
     },
     {
       "id": "latency-heatmap",
@@ -41,7 +41,7 @@
       "when": "A percentile says answers got slower; the heatmap shows whether it's a few slow ones (a tail), everything slower, or a stripe that starts at a moment (a change, an upstream).",
       "example": "A stripe of upstream answers at 250–500 ms from 07:00 to 07:05 after a restart, while the cache stays at the bottom: the encrypted connections were warming up.",
       "caution": "Bands are the Prometheus histogram's buckets, so a band is a range, not an exact time. Dots are a sample (at most one per band and path a second, the last 512 per node), kept in memory only.",
-      "docs": "where-does-time-go"
+      "docs": "monitoring#where-does-time-go"
     },
     {
       "id": "heatmap",
@@ -51,7 +51,7 @@
       "when": "You want to see a pattern over time: a burst in the morning, a device that never sleeps, a tablet's bedtime, or when a name is asked for.",
       "example": "A bright band from 10:00 to 14:00 on Thursday only, from one device asking pool.ntp.org every couple of seconds.",
       "caution": "A device or a name is counted from each hour's top 100: hatched hours had it below the list (unknown, not zero). 15-minute and minute slots reach back 7 days; hours back 400.",
-      "docs": "heatmap"
+      "docs": "monitoring#heatmap"
     },
     {
       "id": "flow",
@@ -61,7 +61,7 @@
       "when": "You want proportions at a glance: how much of the kids' traffic is blocked, which upstream gives the SERVFAILs, or how one device's queries are answered.",
       "example": "A thin red band from quad9-1 to SERVFAIL: 40 of the hour's 1,000 answers, every one from that upstream.",
       "caution": "Each band is counted for exactly its pair, never split in proportion. A device's flow comes from the query log (the last 24 hours at most). Minutes from before 0.5 have no flow counts.",
-      "docs": "flow"
+      "docs": "monitoring#flow"
     },
     {
       "id": "slo-attribution",
@@ -71,7 +71,7 @@
       "when": "The Service level card says the budget is running out and you want to know why before changing anything.",
       "example": "Ten of 15 bad answers were one reverse-lookup name from one laptop, answered from the cache with SERVFAIL; the rest came before a fix two weeks ago.",
       "caution": "Devices and names are approximate top lists (each count may be up to its ± over); the other lists are exact. Links open the query log, which keeps fewer days than the budget's window. Older nodes and resolver pods that are gone count in the totals but have no device or name lists.",
-      "docs": "who-spent-it"
+      "docs": "monitoring#who-spent-it"
     },
     {
       "id": "change-markers",
@@ -81,7 +81,7 @@
       "when": "A graph changed and you want to know why: line the change up with the moment it happened instead of reading logs. Leave a note for what the network can't see itself, like a new access point or an ISP outage.",
       "example": "SERVFAILs stop right after a diamond that says configuration 313 applied (gitops, 1 section changed): the commit fixed it. A dot at 10:05 reads moved the AP to the hallway (admin).",
       "caution": "Each node keeps its last 20,000 markers and 90 days. A replica knows a change's version and whether Git made it, but not who: the primary's marker says who. Notes can't be edited or deleted; add a correcting one.",
-      "docs": "change-markers"
+      "docs": "monitoring#change-markers"
     },
     {
       "id": "live-view",
@@ -91,7 +91,7 @@
       "when": "Reproducing a problem: open the app on the device and watch what it asks for.",
       "example": "Start the live view filtered to your phone, open an app, and see each name it looks up.",
       "caution": "Very busy networks show a sample (it says how many it skipped) so the page keeps up.",
-      "docs": "query-log"
+      "docs": "monitoring#query-log"
     },
     {
       "id": "explain",
@@ -112,7 +112,7 @@
       "when": "You want to know when something on a device started and what else it was doing at the time.",
       "example": "The ntp.org lane is empty until 14:00, then dark every 5 minutes until 18:30, with a hollow dot at 14:00: its first query to ntp.org.",
       "caution": "It reads the query log, so it reaches back only as far as the log keeps (the rest is grey), and only the rows that reached the node you're on.",
-      "docs": "a-devices-day"
+      "docs": "monitoring#a-devices-day"
     },
     {
       "id": "wall-display",
@@ -122,7 +122,7 @@
       "when": "You want the wall on a monitor in the hallway or a tablet on a shelf without leaving an account signed in there.",
       "example": "hallway, only from 192.168.2.40: open the link on the hallway monitor; revoke it here and the monitor shows the sign-in page.",
       "caution": "It shows the live queries (device and name), like a viewer sees them. Limit it to the screen's address, and revoke it when the screen goes.",
-      "docs": "wall-display"
+      "docs": "monitoring#wall-display"
     },
     {
       "id": "rhythm",
@@ -132,7 +132,7 @@
       "when": "A device is chattier than it should be and you want to know whether it's a timer (one dark cell) or a person (a smear).",
       "example": "A thermostat asks ntp.org every 2.5 s: one dark cell in the 2.2–3.3 s column, about 1,400 an hour, all answered from the cache.",
       "caution": "It shows the rhythm; it doesn't judge it. Only a new regular rhythm between 30 s and an hour, for 4 hours, becomes a beacon finding. It needs the anomaly engine (privacy level 0).",
-      "docs": "a-devices-rhythm"
+      "docs": "monitoring#a-devices-rhythm"
     },
     {
       "id": "kubernetes-workloads",
@@ -142,7 +142,7 @@
       "when": "You run apps in Kubernetes and want to see which workload asked for which domain, or give a namespace its own lists.",
       "example": "media/deploy/jellyfin talks to api.themoviedb.org every 15 minutes; label the media namespace wayline.io/group=media and every pod in it gets the media group's lists.",
       "caution": "Pods show up as themselves only when they ask Wayline directly (the cluster's DNS pointed at it, or a workload's dnsConfig); through CoreDNS they all look like CoreDNS.",
-      "docs": "kubernetes-workloads-as-devices"
+      "docs": "kubernetes#kubernetes-workloads-as-devices"
     },
     {
       "id": "workload",
@@ -152,7 +152,7 @@
       "when": "You see a name like kube-system/ds/cilium where you'd expect an address.",
       "example": "db/sts/postgres is the StatefulSet postgres in the db namespace; its pod postgres-0 asks from 10.42.0.21.",
       "caution": "A pod address is reused when pods come and go: Wayline names each logged query by the workload that held the address at the time.",
-      "docs": "kubernetes-workloads-as-devices",
+      "docs": "kubernetes#kubernetes-workloads-as-devices",
       "general": true
     },
     {
@@ -194,7 +194,7 @@
       "when": "A smart plug, TV, or camera starts acting oddly, or you want to know what changed on your network.",
       "example": "Living room TV → vendor.example: 4,100 queries in an hour; usually 119 ± 30.",
       "caution": "Findings never block anything. Some are harmless (an app update, a new streaming service); open the device's queries before acting.",
-      "docs": "device-anomalies"
+      "docs": "monitoring#device-anomalies"
     },
     {
       "id": "anomaly-mutes",
@@ -204,7 +204,7 @@
       "when": "A device does something harmless over and over: a TV that looks up every address on your network once an hour, a backup job that is busy every night.",
       "example": "Living room TV, Sweep of local addresses, for a week: its hourly reverse-DNS sweep stops raising an alert, and a real burst of failed lookups from it still does.",
       "caution": "A mute can also hide a real problem on that device for as long as it lasts. Mute the narrowest kind, for the shortest time you are comfortable with, and say why.",
-      "docs": "muting-a-kind-of-finding-for-a-device"
+      "docs": "monitoring#muting-a-kind-of-finding-for-a-device"
     },
     {
       "id": "devices",
@@ -330,7 +330,7 @@
       "when": "You want to add a list or switch an upstream without editing files or redeploying.",
       "example": "Edit the file's upstream 'quad9' to use DNS over TLS: the row shows 'overrides the file' until you revert it.",
       "caution": "On a node configured from Git, also add the change to Git (the UI shows what to add), or a rebuild won't have it.",
-      "docs": "changing-the-configuration-in-the-ui"
+      "docs": "web-ui-api-and-agents#changing-the-configuration-in-the-ui"
     },
     {
       "id": "local-dns",
@@ -374,7 +374,7 @@
       "when": "First sign-in, or if a password may have leaked.",
       "example": "correct-horse-battery-staple style passphrases are long and memorable.",
       "caution": "Changing it signs out your other sessions.",
-      "docs": "users-and-sign-in"
+      "docs": "users-and-sign-in#users-and-sign-in"
     },
     {
       "id": "domain-icons",
@@ -393,7 +393,7 @@
       "when": "Anyone who can change settings should turn it on.",
       "example": "Scan the QR code with any authenticator app, enter the code, and keep the recovery codes somewhere safe.",
       "caution": "Lose both the phone and the recovery codes and an admin must reset it for you.",
-      "docs": "users-and-sign-in"
+      "docs": "users-and-sign-in#users-and-sign-in"
     },
     {
       "id": "api-tokens",
@@ -403,7 +403,7 @@
       "when": "Connecting another tool to Wayline.",
       "example": "A read token for a Homepage widget, valid for a year.",
       "caution": "Give each tool its own token with the smallest scope; the token is shown once.",
-      "docs": "api"
+      "docs": "web-ui-api-and-agents#api"
     },
     {
       "id": "token-scope",
@@ -413,7 +413,7 @@
       "when": "Creating a token.",
       "example": "Dashboards need read; a script that names devices needs write.",
       "caution": "An admin token can create users: keep those rare and short-lived.",
-      "docs": "api"
+      "docs": "web-ui-api-and-agents#api"
     },
     {
       "id": "agent-tokens",
@@ -423,7 +423,7 @@
       "when": "You want an assistant to answer \"why is the TV slow?\" or tidy up device names, without giving it your account.",
       "example": "A read-only token for an assistant with statistics and device names; a second token, restricted to the kids group, that can rename those devices.",
       "caution": "The query log shows who looked up what: tick it only for agents you trust with that. Revoke a token here, or stop all agents with [agents] enabled = false.",
-      "docs": "ai-agents-and-automation"
+      "docs": "web-ui-api-and-agents#ai-agents-and-automation"
     },
     {
       "id": "users",
@@ -433,7 +433,7 @@
       "when": "Giving family members or colleagues access.",
       "example": "A teenager as viewer to see what's blocked; a partner as operator to name new devices.",
       "caution": "Keep at least two admins, or set up break-glass access, so you can't lock yourself out.",
-      "docs": "users-and-sign-in"
+      "docs": "users-and-sign-in#users-and-sign-in"
     },
     {
       "id": "http-basic",
@@ -443,7 +443,7 @@
       "when": "A tool can't send a bearer token.",
       "example": "A Prometheus scrape job with basic_auth.",
       "caution": "Only over HTTPS: on plain HTTP anyone on the network path can read the password.",
-      "docs": "users-and-sign-in"
+      "docs": "users-and-sign-in#users-and-sign-in"
     },
     {
       "id": "audit-log",
@@ -453,7 +453,7 @@
       "when": "Something changed and you want to know who did it.",
       "example": "client.put Living room TV by alex from 192.168.1.20.",
       "caution": "\"Verify chain\" proves nothing was edited or removed since it was written.",
-      "docs": "audit-log"
+      "docs": "users-and-sign-in#audit-log"
     },
     {
       "id": "backup",
@@ -483,7 +483,7 @@
       "when": "Checking an upgrade, or why something isn't listening.",
       "example": "udp://0.0.0.0:53 and dot://0.0.0.0:853 listeners, filter snapshot 12 with 2.7 million names.",
       "caution": "Changes to listeners take effect on reload without dropping queries.",
-      "docs": "web-ui"
+      "docs": "web-ui-api-and-agents#web-ui"
     },
     {
       "id": "masked-clients",
@@ -564,7 +564,7 @@
       "when": "To see where queries go and what's unhealthy: green is serving and in sync, amber is not ready or behind on configuration, red and dashed is down. A witness only votes: it shows as votes only, green while it's up and never amber, and red when it's down. Select a node or pod to jump to its row and its machine.",
       "example": "home: the Pi (replica, 30% of queries, 4 ms). k8s: the controller (primary) and node k3s-1 with 3 pods, one amber because it's still loading the configuration.",
       "caution": "Each pod has its own cache and rate limits, so a new pod starts cold. Uneven line thickness between a site's pods means the load balancer isn't spreading queries; the Load balance check explains what to do.",
-      "docs": "scaling-in-kubernetes"
+      "docs": "kubernetes#scaling-in-kubernetes"
     },
     {
       "id": "host-resources",
@@ -574,7 +574,7 @@
       "when": "A node feels slow, restarts, or stops answering: check here first for a full disk, memory pressure, a CPU limit that throttles it, or a hot Pi.",
       "example": "pi: data disk 93% full (query log 6.1 GB), 58 °C. Fix: shorten the query log's retention_days, or move the data to a bigger disk.",
       "caution": "A container sees its own limits: 'container limit' is what can kill Wayline, not the host's total. Values a node can't read (a minimal image has no OS name; many machines have no temperature sensor) are left out, not shown as zero.",
-      "docs": "host-resources"
+      "docs": "monitoring#host-resources"
     },
     {
       "id": "updates",
@@ -594,7 +594,7 @@
       "when": "You let an assistant manage your DNS but want the final say on changes.",
       "example": "An agent plans to block ads.example for the kids group; you see the plan, approve it, and the agent applies it.",
       "caution": "Turn approval on with [agents] require_approval = true. A plan expires after 10 minutes, and goes stale if the configuration changes before it's applied.",
-      "docs": "plans-and-approval"
+      "docs": "web-ui-api-and-agents#plans-and-approval"
     },
     {
       "id": "blocked-services",
@@ -634,7 +634,7 @@
       "when": "You want to hear about problems without watching the dashboard.",
       "example": "An ntfy push to your phone when Quad9 has been unreachable for a minute, and another when it's back.",
       "caution": "Set for_secs long enough that short blips stay quiet. Keep tokens in token_file (bot_token_file for Telegram), not in the config; in the UI an administrator sets which file a destination reads, under /run/secrets, /etc/wayline-secrets or the data directory's secrets folder.",
-      "docs": "alerts",
+      "docs": "monitoring#alerts",
       "general": true
     },
     {
@@ -675,7 +675,7 @@
       "when": "Noise drowns out what matters: phones' connectivity checks, time servers, a monitoring probe that asks every few seconds, or a device you don't care to watch.",
       "example": "Add connectivitycheck.gstatic.com and ntp.org, and the monitoring host 192.168.1.10: the top domains show what people use, and the probe's queries no longer fill the log.",
       "caution": "Excluded queries can't be searched later, and the dashboard's totals leave them out (Prometheus doesn't). Queries logged before stay. Under a Git-managed configuration, change [exclusions] in Git.",
-      "docs": "keeping-names-and-devices-out-of-the-log"
+      "docs": "monitoring#keeping-names-and-devices-out-of-the-log"
     },
     {
       "id": "exemplars",
@@ -685,7 +685,7 @@
       "when": "A latency graph spikes and you want a concrete slow query behind it: click the exemplar dot in Grafana, then open its trace ID here.",
       "example": "The p99 for upstream answers jumps to 800 ms; the exemplar in that bucket is 00065d61…, which turns out to be a TXT lookup that waited on a slow upstream.",
       "caution": "An exemplar is replaced at most once a second, so it's a recent example, not the slowest query. Prometheus keeps exemplars only with --enable-feature=exemplar-storage.",
-      "docs": "exemplars-and-traces"
+      "docs": "monitoring#exemplars-and-traces"
     },
     {
       "id": "upstream-checks",
@@ -695,7 +695,7 @@
       "when": "A site works on one network but not yours, an upstream seems to block things you didn't, or you want to know whether an upstream rewrites answers (an ISP's resolver, a 'family' filter).",
       "example": "family-dns answered NXDOMAIN for casino.example.org while quad9 had an address: a 'filtered' disagreement, and family-dns's answers carry EDE 17 (Filtered).",
       "caution": "Different addresses are normal for big sites (CDNs answer per resolver). Second opinions are off by default because the second upstream sees the sampled names; one in 1,000 is a good start.",
-      "docs": "upstream-truth-checks"
+      "docs": "monitoring#upstream-truth-checks"
     },
     {
       "id": "probes",
@@ -705,7 +705,7 @@
       "when": "Devices say DNS is broken but the dashboard looks fine: a listener can be bound and still not answer (a stuck TLS handshake, a firewall, a load balancer in front). Add the load balancer's address under [probe] targets to check the path devices really use.",
       "example": "tls://127.0.0.1:853 answers in 1.8 ms, certificate expires in 9 days: the health icon turns amber so you renew it before Android's Private DNS stops working.",
       "caution": "Probes connect by IP, so they don't check the certificate's name; the expiry is read from the certificate file. A listener with PROXY protocol on is skipped (probes don't send the header).",
-      "docs": "listener-checks"
+      "docs": "monitoring#listener-checks"
     },
     {
       "id": "maintenance",
@@ -745,7 +745,7 @@
       "when": "You want one honest number for \"is DNS good here?\" over a month, and a warning when a problem is eating the month's allowance fast, not every time one lookup fails.",
       "example": "Target 99.9%: of 1,000,000 answers this month, 1,000 may be SERVFAIL. If an upstream outage causes 300 in an hour, the burn rate jumps far above 1, the card says \"burning fast\", the health icon turns amber, and a slo_burn alert goes out.",
       "caution": "A target of 100% leaves no budget, so it isn't allowed. On a quiet network a few bad answers can look like a big share: alerts wait for at least 50 answers in the short window and 10 bad ones in the long one.",
-      "docs": "service-level-objectives"
+      "docs": "monitoring#service-level-objectives"
     },
     {
       "id": "new-domains",
@@ -755,7 +755,7 @@
       "when": "Checking what a new app or device started talking to, or looking for malware that generates its domains (DGA).",
       "example": "A laptop that suddenly looks up xjwqkzpvb.com and a8f3k2j9x1.org (scores 1.00 and 0.80) is worth a look.",
       "caution": "Names made of real words score low even when generated, and some vendor IDs score high: treat the score as a hint. A device's first day isn't listed, while its usual domains are learned.",
-      "docs": "device-anomalies"
+      "docs": "monitoring#device-anomalies"
     },
     {
       "id": "vqlog",
@@ -765,7 +765,7 @@
       "when": "Asking a question no dashboard answers, yourself or through an AI agent (the MCP tool vqlog).",
       "example": "from -7d | where group = kids and status = blocked | top 10 domain",
       "caution": "Long windows over busy networks read a lot: check with a dry run (dryRun=true) first. Agents need the querylog:read scope.",
-      "docs": "analytics-in-one-query-vqlog",
+      "docs": "web-ui-api-and-agents#analytics-in-one-query-vqlog",
       "general": true
     },
     {
@@ -839,7 +839,7 @@
       "when": "Top domains is full of cluster.local or in-addr.arpa names; switch to Internal to see which Services your workloads call most, or which private addresses get looked up.",
       "example": "A pod looking up api.github.com first tries api.github.com.argocd.svc.cluster.local and two more cluster names (its search list); those failures land under Internal, not in Top domains or the NXDOMAIN list.",
       "caution": "Nothing is hidden: internal names stay in the query log, the live view, a device's own top domains, and the blocked list. Add your own (e.g. lan) with [telemetry] internal_names on each node.",
-      "docs": "internal-names"
+      "docs": "monitoring#internal-names"
     }
   ]
 }
