@@ -702,7 +702,7 @@ fn upstream_rows(
         let data = &p.part.series.answers;
         for u in &p.part.upstreams {
             let r = breaker_rank(&u.breaker);
-            // REQ: OBS-040 (ADR-225; C12) — per bucket only where the node sent them, and null
+            // REQ: OBS-040 (ADR-225) — per bucket only where the node sent them, and null
             // in a bucket the node has no data for: never a 0 that wasn't counted.
             let sent = !u.answers.is_empty();
             let answers = if sent {
@@ -1226,9 +1226,19 @@ fn checks(i: &Inputs, parts: &[&LabelledPart], reasons: &[HealthReason]) -> Vec<
                 _ => Coded::new("config_ok", "every node takes the primary's configuration"),
             }
         };
+        // No health reason covers the Git source: its two words are `info`, never `healthy`
+        // beside a sentence that says something is wrong.
+        let level = if matches!(
+            value.code.as_str(),
+            "config_git_refused" | "config_git_failing"
+        ) {
+            INFO.to_owned()
+        } else {
+            level_of(&["cluster_pinned", "rollout_stuck", "sync_lag"])
+        };
         out.push(OverviewCheck {
             key: "config".into(),
-            level: level_of(&["cluster_pinned", "rollout_stuck", "sync_lag"]),
+            level,
             value,
             href: "#/cluster".into(),
         });
