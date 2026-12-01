@@ -2493,6 +2493,22 @@ impl Backend for ApiBackend {
         h
     }
 
+    // REQ: OBS-040, OBS-045 (ADR-225) — this node's own overview (a standalone node, or
+    // `scope=node:local`), and its part of a cluster's.
+    fn health_overview(
+        &self,
+        range: wayline_api::health_overview::Range,
+        detail: wayline_api::health_overview::Detail,
+    ) -> Result<wayline_api::health_overview::HealthOverview, Problem> {
+        Ok(crate::health_overview::own(&self.src, self, range, detail))
+    }
+    fn health_overview_part(
+        &self,
+        q: &wayline_api::health_overview::parts::PartQuery,
+    ) -> Result<wayline_api::health_overview::parts::OverviewPart, Problem> {
+        Ok(crate::health_overview::part(&self.src, self, q).0)
+    }
+
     // REQ: OPS-010 (ADR-118) — this node's own maintenance (in a cluster, the federated
     // backend sends requests for other nodes to them).
     fn maintenance(

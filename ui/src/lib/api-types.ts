@@ -5470,7 +5470,8 @@ export interface components {
              * @description Stable: `upstream_down`, `upstream_group_down`, `not_serving`, `node_down`,
              *     `sync_lag`, `list_failing`, `list_stale`, `rate_limited`, `servfail_rate`, `disk_full`,
              *     `slo_burn`, `probe_failing`, `cert_expiring`, `cert_expired`, `cluster_pinned`,
-             *     `rollout_stuck`.
+             *     `rollout_stuck`, `kubernetes_stale`, `history_unavailable` (a node's history store fails:
+             *     degraded, never severe).
              * @example upstream_down
              */
             code: string;
@@ -7569,8 +7570,8 @@ export interface components {
              */
             href: string;
             /**
-             * @description `certificates`, `blocklists`, `storage`, `listeners`, `alerts`, `config`, `clocks`, or
-             *     `kubernetes`.
+             * @description `certificates`, `blocklists`, `storage`, `listeners`, `telemetry`, `alerts`, `config`,
+             *     `clocks`, or `kubernetes`.
              * @example certificates
              */
             key: string;

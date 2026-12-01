@@ -4798,5 +4798,6 @@ async fn agt_007_a_busy_apply_leaves_the_plan_to_apply_again() {
 }
 
 // REQ: OBS-040, OBS-045 (ADR-225) — the Service health overview's tests, in their own file.
+#[cfg(test)]
 #[path = "health_overview_tests.rs"]
 mod health_overview_tests;

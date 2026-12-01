@@ -96,7 +96,7 @@ fn obs_040_history_unavailable_degrades_never_severe() {
         (Op::Write, 7, "failed 7 minute flushes in a row"),
         (Op::Read, 2, "couldn't be read"),
     ] {
-        let r = reason(&Unavailable { op, failures }).expect("a reason");
+        let r = reason(&Unavailable { op, failures });
         assert_eq!(
             (r.level.as_str(), r.code.as_str()),
             ("degraded", "history_unavailable")

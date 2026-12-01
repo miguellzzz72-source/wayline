@@ -181,7 +181,7 @@ pub(crate) fn unavailable_now() -> Option<Unavailable> {
 
 /// REQ: OBS-015, OBS-040 (ADR-225) — the reason `history_unavailable`: degraded, never severe
 /// (DNS answers without its history), with what failed.
-pub(crate) fn reason(u: &Unavailable) -> Option<wayline_api::model::HealthReason> {
+pub(crate) fn reason(u: &Unavailable) -> wayline_api::model::HealthReason {
     let summary = match u.op {
         Op::Open => "its history store (rollups.db) couldn't be opened: history past the last 48 hours isn't kept; DNS answers".to_owned(),
         Op::Write => format!(
@@ -198,7 +198,7 @@ pub(crate) fn reason(u: &Unavailable) -> Option<wayline_api::model::HealthReason
     );
     r.params.insert("op".into(), u.op.label().into());
     r.params.insert("failures".into(), u.failures.into());
-    Some(r)
+    r
 }
 
 #[cfg(test)]
