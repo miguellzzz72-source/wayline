@@ -82,8 +82,11 @@
 
   // REQ: OBS-028 (ADR-219, GitHub issue #131) — a node's scope from a link (Cluster → Compare):
   // only `node:<id>` for a node of this cluster, shown as text that can be removed. The cluster's
-  // nodes are read once, when a link brings a scope; until they are here, nothing is read.
+  // nodes are read once, when a link brings a scope; until they are here, nothing is read. When they
+  // can't be read, the scope goes to the server as given (it refuses a node it doesn't know); a
+  // scope that isn't taken is said, never dropped in silence.
   let nodes = $state<S['ClusterNode'][] | null>(null);
+  let nodesFailed = $state(false);
   let nodesAsked = false;
   $effect(() => {
     if (nodesAsked || !route.params.get('scope')?.startsWith('node:')) return;
@@ -91,16 +94,23 @@
     api
       .cluster()
       .then((v) => (nodes = v.enabled ? v.nodes.filter((n) => !n.witness) : []))
-      .catch(() => (nodes = []));
+      .catch(() => {
+        nodesFailed = true;
+        nodes = [];
+      });
   });
   // The node in scope; `undefined` while the nodes load, `null` for none (or not one of ours).
   const scopeNode = $derived.by(() => {
     const s = route.params.get('scope');
     if (!s?.startsWith('node:')) return null;
+    const id = s.slice('node:'.length);
+    if (nodesFailed) return id ? { id, label: id } : null;
     if (nodes === null) return undefined;
-    const n = nodes.find((x) => x.nodeId === s.slice('node:'.length));
+    const n = nodes.find((x) => x.nodeId === id);
     return n ? { id: n.nodeId, label: n.pod || n.site || n.nodeId } : null;
   });
+  // A scope in the address that isn't taken (no node of this cluster, or not a node's scope).
+  const scopeNotTaken = $derived(route.params.has('scope') && scopeNode === null ? (route.params.get('scope') ?? '') : null);
   /** The address without one of its parameters (a removed filter). */
   function without(key: string) {
     const o: Record<string, string> = {};
@@ -240,7 +250,8 @@
       to: to || undefined,
       minLatencyMs: minLatency || undefined,
       group: group || undefined,
-      scope: scopeNode ? `node:${scopeNode.id}` : undefined,
+      // While the cluster's nodes are still loading, the link's scope is kept as it is.
+      scope: scopeNode ? `node:${scopeNode.id}` : scopeNode === undefined ? (route.params.get('scope') ?? undefined) : undefined,
     });
   }
 
@@ -368,6 +379,13 @@
   {/if}
   {#if liveIgnoresLink}
     <div class="notice warn small">{t('The live view shows every node, as queries happen: it ignores the node and the end the link set.')}</div>
+  {/if}
+  {#if scopeNotTaken != null}
+    <!-- REQ: OBS-028 (ADR-219) — a link's scope that isn't taken is said, not dropped in silence. -->
+    <div class="notice warn small" data-testid="scope-not-taken">
+      <T ctx="queries" msg={"The link asked for <strong>{scope}</strong>, which isn't a node of this cluster now: every node is shown."} params={{ scope: scopeNotTaken }} {strong} />
+      <button type="button" class="link" onclick={() => without('scope')}>{t('Dismiss')}</button>
+    </div>
   {/if}
   {#if scopeNode || to}
     <!-- REQ: OBS-028 (ADR-219) — what a link (Cluster → Compare) narrowed the log to, each removable. -->
