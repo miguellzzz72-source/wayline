@@ -802,19 +802,14 @@ impl ApiBackend {
         };
         let dir = Path::new(&data_dir).join("qlog");
         let mut page = match logs {
-            // REQ: OBS-028 (ADR-219) — one node's log kept here, each row labelled with that node.
+            // REQ: OBS-028 (ADR-219) — one node's log kept here, its rows unlabelled: the node
+            // that asked for that node's rows labels them with the node, as it names it.
             Logs::ShippedFrom(_) => {
                 let mut one = shipped;
-                let Some((id, d)) = one.pop() else {
+                let Some((_, d)) = one.pop() else {
                     return Ok(QueryPage::default());
                 };
-                self.search_dir(
-                    &d,
-                    &filter,
-                    limit,
-                    plain_cursor()?,
-                    Some(&self.site_of(&id)),
-                )?
+                self.search_dir(&d, &filter, limit, plain_cursor()?, None)?
             }
             _ if shipped.is_empty() => {
                 self.search_dir(&dir, &filter, limit, plain_cursor()?, None)?

@@ -960,8 +960,12 @@ impl Federated {
     /// REQ: OBS-028, CLU-007 (ADR-219, GitHub issue #131) — one node's query log, wherever its rows
     /// are kept: the node's own log (`node:local` to it: its own rows, not what others shipped to
     /// it), and the parts it shipped in ship mode, on whichever node keeps them (any serving node is
-    /// asked: the target is the primary by default, and the primary can change). Every row is the
-    /// node's and is labelled with it; one cursor position per node asked, as in `queries`.
+    /// asked: the target is the primary by default, and the primary can change). The rows that come
+    /// without a node are the node's and are labelled with it; a row that names its node keeps it
+    /// (an older build in scope answers with the logs shipped to it too). One cursor position per
+    /// node asked, as in `queries`. Run on an instance of its own (`node_queries`): the nodes it
+    /// didn't reach are its own list, and every member that isn't connected is on it (it may keep
+    /// part of the node's log).
     fn node_log(
         &self,
         scope: &str,
@@ -1006,12 +1010,20 @@ impl Federated {
                 Some((p, read))
             })
             .collect();
+        // REQ: OBS-028, CLU-007 (ADR-219) — the merge labels the rows that come without a node (the
+        // node's own, and what it shipped: `QueriesShipped` leaves them unlabelled) with the node;
+        // a row an older storing node labelled with another node keeps that label.
+        let label = if node == me {
+            self.own_label()
+        } else {
+            self.label_of(&node)
+        };
         let mut pages = Vec::new();
         for (peer, body) in self.gather(reads) {
             if let Ok(page) = serde_json::from_slice::<QueryPage>(&body) {
                 pages.push(NodePage {
                     node: peer,
-                    label: String::new(),
+                    label: label.clone(),
                     page,
                     asked: limit,
                 });
@@ -1028,7 +1040,7 @@ impl Federated {
             match local {
                 Ok(page) => pages.push(NodePage {
                     node: me.clone(),
-                    label: String::new(),
+                    label: label.clone(),
                     page,
                     asked: limit,
                 }),
@@ -1038,15 +1050,6 @@ impl Federated {
             }
         }
         let mut page = federation::merge_queries(pages, limit, &prev);
-        // Every row is the node's: the ones another node keeps for it carry that node's site.
-        let label = if node == me {
-            self.own_label()
-        } else {
-            self.label_of(&node)
-        };
-        for r in &mut page.items {
-            r.node = Some(label.clone());
-        }
         name_rows(&mut page.items, |ip| self.local.client_name(ip));
         missing.sort();
         missing.dedup();
@@ -1421,7 +1424,9 @@ impl Backend for Federated {
     fn local(&self) -> Option<Shared> {
         Some(Arc::clone(&self.local))
     }
-    // REQ: OBS-028, CLU-007 (ADR-219) — a node's scope: its rows wherever they are kept.
+    // REQ: OBS-028, CLU-007 (ADR-219) — a node's scope: its rows wherever they are kept. A read of
+    // its own, as `scoped` makes: the nodes it didn't reach are neither another read's list nor
+    // replace it.
     fn node_queries(
         &self,
         scope: &str,
@@ -1430,7 +1435,14 @@ impl Backend for Federated {
         to_us: u64,
         limit: usize,
     ) -> Option<Result<QueryPage, Problem>> {
-        Some(self.node_log(scope, q, from_us, to_us, limit))
+        let own = Self {
+            local: Arc::clone(&self.local),
+            cluster: Arc::clone(&self.cluster),
+            missing: Mutex::new(Vec::new()),
+            only: None,
+            limiter: self.limiter,
+        };
+        Some(own.node_log(scope, q, from_us, to_us, limit))
     }
     fn missing_nodes(&self) -> Vec<String> {
         self.missing
@@ -5073,6 +5085,137 @@ mod bridge_tests {
         }
         assert!(seen.windows(2).all(|w| w[0] > w[1]), "newest first");
         assert_eq!(seen.len(), 45, "every row once");
+    }
+
+    /// This node (a pod in ship mode, its buffer `buffer…`) and the primary, which keeps its own log
+    /// (`primary…`) and what this node shipped to it (`shipped…`). The primary answers peers as
+    /// `answer` does (but fails `CacheStats`) or, when `older`, as a build before ADR-219: it ignores
+    /// the scope of a query-log read (its own log and every log shipped to it) and doesn't know
+    /// `QueriesShipped`.
+    struct ShipPair {
+        n: Nodes,
+        fed: Arc<Federated>,
+        me: String,
+        _dirs: (tempfile::TempDir, tempfile::TempDir),
+    }
+
+    fn ship_pair(older: bool) -> ShipPair {
+        let (mine, theirs) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        write_log(&mine.path().join("qlog"), "buffer", 5, 0);
+        write_log(&theirs.path().join("qlog"), "primary", 6, 1);
+        let b = Arc::new(backend_in(theirs.path()));
+        let handler: RpcHandler = Arc::new(move |_peer, _kind, body| {
+            let b = Arc::clone(&b);
+            Box::pin(async move {
+                let r = match serde_json::from_slice::<Read>(&body).map_err(|e| e.to_string())? {
+                    Read::CacheStats => return Err("a read these tests make fail".to_owned()),
+                    Read::QueriesShipped { .. } if older => {
+                        return Err("bad read: unknown variant `QueriesShipped`".to_owned());
+                    }
+                    Read::Queries {
+                        mut params,
+                        from_us,
+                        to_us,
+                        limit,
+                    } if older => {
+                        params.scope = None;
+                        Read::Queries {
+                            params,
+                            from_us,
+                            to_us,
+                            limit,
+                        }
+                    }
+                    r => r,
+                };
+                tokio::task::spawn_blocking(move || answer(b.as_ref(), r))
+                    .await
+                    .map_err(|e| e.to_string())?
+            })
+        });
+        let n = two_nodes_answering(handler);
+        let me = n.fed.cluster.identity.meta.node_id.clone();
+        write_log(&theirs.path().join("qlog-nodes").join(&me), "shipped", 7, 2);
+        let fed = Arc::new(Federated::new(
+            Arc::new(backend_in(mine.path())),
+            Arc::clone(&n.fed.cluster),
+        ));
+        ShipPair {
+            n,
+            fed,
+            me,
+            _dirs: (mine, theirs),
+        }
+    }
+
+    // REQ: OBS-028, CLU-007 (ADR-219) — during a rolling upgrade the node in scope may still run a
+    // build that answers a node's read with its own rows and every log shipped to it, each already
+    // labelled (its own rows with its site, which this test's backend leaves empty). Those rows are
+    // still listed, and the ones of other nodes keep the node they came from: they are never shown
+    // as the scoped node's.
+    #[test]
+    fn obs_028_an_older_storing_node_keeps_other_nodes_rows_labelled_as_theirs() {
+        let p = ship_pair(true);
+        let _in = p.n.rt.enter();
+        let scope = format!("node:{}", p.n.primary);
+        let q = QueryParams {
+            scope: Some(scope.clone()),
+            ..QueryParams::default()
+        };
+        let page = p
+            .fed
+            .node_queries(&scope, &q, 0, 0, 1000)
+            .expect("a cluster reads a node's scope itself")
+            .unwrap();
+        let labels = |prefix: &str| {
+            let mut v: Vec<Option<String>> = page
+                .items
+                .iter()
+                .filter(|r| r.name.starts_with(prefix))
+                .map(|r| r.node.clone())
+                .collect();
+            v.dedup();
+            v
+        };
+        assert_eq!(page.items.len(), 13, "every row the node answered");
+        // The older node's own rows keep the label it gave them (one label, not this node's).
+        let own = labels("primary");
+        assert_eq!(own.len(), 1, "{own:?}");
+        assert_ne!(own[0].as_deref(), Some(p.me.as_str()));
+        assert_eq!(
+            labels("shipped"),
+            [Some(p.me.clone())],
+            "the rows this node shipped keep the label the storing node gave them"
+        );
+    }
+
+    // REQ: OBS-028 (ADR-219) — a node-scoped read keeps its own list of the nodes it didn't reach: it
+    // neither reads nor replaces the list another read of the same backend left.
+    #[test]
+    fn obs_028_a_node_scoped_read_keeps_its_own_missing_nodes() {
+        let p = ship_pair(false);
+        let _in = p.n.rt.enter();
+        // Another read of the same backend didn't get its answer from the primary.
+        let answered = p.fed.gather(vec![(p.n.primary.clone(), Read::CacheStats)]);
+        assert_eq!(answered, Vec::<(String, Vec<u8>)>::new());
+        let other = vec![p.fed.label_of(&p.n.primary)];
+        assert_eq!(p.fed.missing_nodes(), other);
+        let q = QueryParams {
+            scope: Some("node:local".to_owned()),
+            ..QueryParams::default()
+        };
+        let page = p
+            .fed
+            .node_queries("node:local", &q, 0, 0, 1000)
+            .expect("a cluster reads a node's scope itself")
+            .unwrap();
+        assert_eq!(page.items.len(), 12, "the buffer and what it shipped");
+        assert!(page.missing_nodes.is_empty(), "{:?}", page.missing_nodes);
+        assert_eq!(
+            p.fed.missing_nodes(),
+            other,
+            "the other read's list is left as it was"
+        );
     }
 
     /// A primary that answers the time-bucket reads (with no buckets) and the configuration
