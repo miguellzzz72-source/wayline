@@ -17,6 +17,7 @@
 pub mod agg;
 pub mod anomaly;
 pub mod client_id;
+pub mod client_key;
 pub mod clients;
 pub mod dga;
 pub mod event;
