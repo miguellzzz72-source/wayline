@@ -504,7 +504,9 @@ pub struct QueryParams {
     /// does not contain, is not, is not under, doesn't match the wildcard or the regex. Needs
     /// `name`. Default: false.
     pub name_not: Option<bool>,
-    /// Client IP address.
+    /// Client IP address. A device recognized by client ID, given by its name, is refused with
+    /// the reason (`client_id_device_unsupported`: the query log keeps the addresses its queries
+    /// came from); a client ID itself too (`client_id_given`).
     pub client: Option<String>,
     /// Keep the rows from every client except `client`. Needs `client`. Default: false.
     pub client_not: Option<bool>,
@@ -2129,7 +2131,8 @@ pub struct VqlogResult {
 pub struct NewDomainParams {
     /// Only domains first seen after this (RFC 3339 or relative, default `-24h`).
     pub since: Option<String>,
-    /// Only this device (its address).
+    /// Only this device: its address, or the name of a device recognized by client ID. A client
+    /// ID itself is refused (`client_id_given`).
     pub client: Option<String>,
     /// At most this many (default 200, at most 2000).
     pub limit: Option<usize>,

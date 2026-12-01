@@ -143,7 +143,7 @@ pub(crate) struct DryRun {
         (status = 200, body = DrillStart, description = "A dry run: the checks, the baseline, and the devices."),
         (status = 404, body = Problem, description = "No such node (`node_unknown`)."),
         (status = 409, body = Problem, description = "A precondition refuses it (`drill_refused`), or one is running (`drill_active`)."),
-        (status = 422, body = Problem, description = "Unusable targets, length, or reason (`drill_targets`)."),
+        (status = 422, body = Problem, description = "Unusable targets, length, or reason (`drill_targets`; a device recognized by client ID can't be a target yet), or a client ID given as a target (`client_id_given`)."),
         (status = 503, body = Problem, description = "The node isn't reachable over the cluster channel (`node_unreachable`)."),
     ))]
 async fn start(
