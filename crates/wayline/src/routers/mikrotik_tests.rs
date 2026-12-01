@@ -527,3 +527,67 @@ async fn t8_2_mikrotik_errors_follow_the_rest_status() {
     assert_eq!(got, want);
     assert!(backs_off.iter().all(|(_, b)| *b), "{backs_off:?}");
 }
+
+/// The (address, name) of each connected device a poll found.
+fn named(p: &Polled) -> Vec<(String, Option<String>)> {
+    p.now
+        .iter()
+        .map(|d| (d.1.to_string(), d.2.clone()))
+        .collect()
+}
+
+/// REQ: T8.2, FLT-006 (ADR-224) — an odd value in one lease affects only that lease: a host name
+/// with a byte that isn't UTF-8 (read with U+FFFD in its place), a boolean, a number, `null`, a
+/// list or an object where RouterOS sends a string. The answer's shape stays strict: a list of
+/// objects, or the read fails.
+#[tokio::test]
+async fn t8_2_mikrotik_an_odd_value_affects_only_its_row() {
+    let lease = |n: u8, rest: &str| {
+        format!(
+            "{{\"active-address\":\"10.0.0.{n}\",\"active-mac-address\":\"02:00:00:00:00:0{n}\",\"status\":\"bound\",{rest}}}"
+        )
+    };
+    let mut body = b"[".to_vec();
+    body.extend_from_slice(lease(1, "\"host-name\":\"tv-").as_bytes());
+    body.truncate(body.len() - 1);
+    body.extend_from_slice(b"\xFF\"},");
+    body.extend_from_slice(
+        [
+            lease(2, "\"disabled\":false,\"comment\":\"Desk\""),
+            lease(3, "\"dynamic\":true,\"host-name\":12345"),
+            lease(
+                4,
+                "\"comment\":null,\"host-name\":[\"a\"],\"last-seen\":{\"x\":1}",
+            ),
+            lease(5, "\"disabled\":true,\"comment\":\"Turned off\""),
+            lease(6, "\"comment\":\"Phone\""),
+        ]
+        .join(",")
+        .as_bytes(),
+    );
+    body.push(b']');
+    let fake = poll_fake(PASS, 200, body).await;
+    let polled = fake.result.unwrap();
+    let name = |s: &str| Some(s.to_owned());
+    assert_eq!(
+        named(&polled),
+        [
+            ("10.0.0.1".to_owned(), name("tv-\u{fffd}")),
+            ("10.0.0.2".to_owned(), name("Desk")),
+            ("10.0.0.3".to_owned(), name("12345")),
+            ("10.0.0.4".to_owned(), None),
+            ("10.0.0.6".to_owned(), name("Phone")),
+        ]
+    );
+    // The shape: a list of objects.
+    for odd in ["{}", "[1, 2]", "[\"lease\"]", "{\"leases\": []}", "null"] {
+        let fake = poll_fake(PASS, 200, odd.as_bytes().to_vec()).await;
+        assert!(
+            failure(&fake)
+                .message
+                .ends_with(": the answer isn't a lease list"),
+            "{odd}: {:?}",
+            fake.result
+        );
+    }
+}
