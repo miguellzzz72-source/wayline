@@ -275,7 +275,9 @@ fn router_mac_of(
     if !clients.router_macs() {
         return None;
     }
-    let b = crate::devices::router_bindings(own, peers);
+    // REQ: FLT-006, FLT-005 (ADR-220) — as the table is built: inside a network that a group with
+    // `nodes` lists, no router's MAC is offered.
+    let b = crate::devices::router_bindings_for(own, peers, &clients.site_scoped_networks());
     if let Some(mac) = b.own.get(&v4) {
         return Some((*mac, "router", false));
     }
