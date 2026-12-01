@@ -986,13 +986,15 @@ impl Rollups {
         Ok(rows)
     }
 
-    /// Applies retention: minutes older than 7 days, hours (and their extras) older than
+    /// Applies retention: minutes older than 7 days (and the slots' sets of clients, which are
+    /// kept as long as the minutes they were counted from), hours (and their extras) older than
     /// 400 days. Days are kept forever. Returns the rows removed.
     pub fn purge(&self, now_s: u64) -> Result<u64> {
         let conn = self.conn();
         let m = sql(now_s.saturating_sub(MINUTE_RETENTION_S));
         let h = sql(now_s.saturating_sub(HOUR_RETENTION_S));
         let mut n = conn.execute("DELETE FROM rollup_minute WHERE start < ?1", [m])?;
+        n += conn.execute("DELETE FROM client_set WHERE start < ?1", [m])?;
         n += conn.execute("DELETE FROM shipped_minute WHERE start < ?1", [m])?;
         n += conn.execute("DELETE FROM rollup_hour WHERE start < ?1", [h])?;
         n += conn.execute("DELETE FROM hour_top WHERE start < ?1", [h])?;
@@ -2437,6 +2439,50 @@ mod tests {
             )
             .unwrap();
         assert_eq!((rows, longest), (1, 773), "only the dense set was stored");
+    }
+
+    // REQ: OBS-041 — retention takes a slot's set with the minutes it came from: the same cut-off
+    // (7 days), counted in what `purge` returns; the hour row keeps its count.
+    #[test]
+    fn obs_041_the_purge_removes_the_sets_with_their_minutes() {
+        let r = Rollups::in_memory().unwrap();
+        r.put_minutes(&[
+            (slot_minute(0, 1), counts(3, 0)),
+            (slot_minute(1, 1), counts(4, 0)),
+        ])
+        .unwrap();
+        assert!(
+            r.put_client_set(slot_minute(0, 0), &section_of(0..30, 0))
+                .unwrap()
+        );
+        assert!(
+            r.put_client_set(slot_minute(1, 0), &section_of(0..40, 0))
+                .unwrap()
+        );
+        let sets = |r: &Rollups| -> i64 {
+            r.conn()
+                .query_row("SELECT COUNT(*) FROM client_set", [], |x| x.get(0))
+                .unwrap()
+        };
+        assert_eq!(sets(&r), 2);
+        assert_eq!(r.purge(H0 + 6 * 86_400).unwrap(), 0, "inside the 7 days");
+        assert_eq!(sets(&r), 2);
+        // Seven days and a few minutes on: the first slot is past the cut-off, the second not yet.
+        assert_eq!(
+            r.purge(H0 + 7 * 86_400 + 300).unwrap(),
+            2,
+            "the first slot's minute row and its set"
+        );
+        assert_eq!(sets(&r), 1, "the second slot's set stays with its minute");
+        assert_eq!(r.purge(H0 + 8 * 86_400).unwrap(), 2, "its row and its set");
+        assert_eq!(sets(&r), 0);
+        let conn = r.conn();
+        let hours = raw_rows(&conn, Level::Hour, 0, u64::MAX / 2).unwrap();
+        assert_eq!(hours.len(), 1, "the hour row stays");
+        assert!(
+            clients_of(&hours[0].1).is_some(),
+            "and holds its count of clients"
+        );
     }
 
     /// What 5af0277b read of a stored row: the total, and the sections of the five-tag tail.
