@@ -376,10 +376,11 @@ async fn api_002_the_api_takes_a_fritzbox_only_signed_in() {
 async fn api_002_the_api_takes_a_mikrotik_router_signed_in() {
     let n = Node::new(Reload::Applies);
     let password = marker("routeros-pass");
+    let user = marker("routeros-user");
     let mut body = serde_json::json!({
         "type": "mikrotik",
         "url": "https://192.0.2.1",
-        "username": "wayline",
+        "username": user,
     });
     let (s, v) = n.put("mt", &n.admin, false, body.clone()).await;
     assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
@@ -413,7 +414,7 @@ async fn api_002_the_api_takes_a_mikrotik_router_signed_in() {
         "{files:?}"
     );
     let stored = n.stored("mt").unwrap();
-    assert_eq!(stored.username.as_deref(), Some("wayline"));
+    assert_eq!(stored.username.as_deref(), Some(user.as_str()));
     let file = stored.password_file.unwrap();
     assert!(file.as_str().ends_with(&files[0]), "{file:?}");
     assert_eq!(
@@ -427,7 +428,7 @@ async fn api_002_the_api_takes_a_mikrotik_router_signed_in() {
     );
     let viewer = serde_json::to_string(&n.routers(&n.viewer).await).unwrap();
     assert!(viewer.contains("\"mt\""), "{viewer}");
-    for hidden in [password.as_str(), files[0].as_str(), "wayline"] {
+    for hidden in [password.as_str(), files[0].as_str(), user.as_str()] {
         assert!(!viewer.contains(hidden), "{hidden}: {viewer}");
     }
 }
