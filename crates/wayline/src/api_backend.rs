@@ -6384,21 +6384,21 @@ impl ApiBackend {
                 let Some(name) = ids.name(&mapped(ip)) else {
                     return (None, Vec::new(), false);
                 };
-                let index = clients
+                // The device's place in the list, and whether it has no group of its own.
+                let device = clients
                     .clients()
                     .iter()
-                    .position(|c| &*c.name == name)
-                    .and_then(|i| u16::try_from(i).ok());
+                    .enumerate()
+                    .find(|(_, c)| &*c.name == name)
+                    .and_then(|(i, c)| Some((u16::try_from(i).ok()?, c.inherit)));
                 // No group of its own: the table's fallback, which a site's default can change.
-                let by_site = index
-                    .and_then(|i| clients.clients().get(usize::from(i)))
-                    .is_some_and(|c| c.inherit)
+                let by_site = device.is_some_and(|(_, inherit)| inherit)
                     && clients.unplaced_depends_on_site();
                 let groups = if by_site {
                     site_group_names(clients, clients.unplaced_groups_by_site())
                 } else {
-                    index
-                        .map(|i| {
+                    device
+                        .map(|(i, _)| {
                             clients
                                 .group_names(wayline_policy::Identity {
                                     client: Some(i),
