@@ -63,7 +63,10 @@ The UI's text goes through a small layer of its own (`src/lib/i18n/`, `spec/11` 
 English is the key: the English stays in the source, and with English active `t()` returns it
 unchanged. Every other language is a data file fetched before the page is drawn; a translation is
 shown only if it agrees with the English it replaces, otherwise English is. No language is offered
-yet; `?lang=en-XA` shows the pseudo-locale (accented, longer English) for one page load.
+yet; `?lang=en-XA` shows the pseudo-locale (accented, longer English) for one page load. The in-app
+help (the tooltip and panel of each "?" button) and the words the server composes (error details,
+alert text) are outside the layer: they stay in English, a pack's count of translated texts leaves
+them out, and the help is marked `lang="en"` on a page in another language.
 
 **Add a string.** In the file that shows it, bind the file's context (its name in lower camel case:
 `pages/Cache.svelte` is `cache`; `src/locales/contexts.json` renames a file whose name another

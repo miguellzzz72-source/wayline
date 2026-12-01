@@ -1354,6 +1354,16 @@ test('api_013 the check screen shows pack text inert', async ({ browser }) => {
   await done(s);
 });
 
+// REQ: API-013 (ADR-190) — "N of M texts translated" counts the messages of the layer: the card says what it leaves out, in the language of the page.
+test('api_013 the card says what its count of translated texts leaves out', async ({ browser }) => {
+  const s = await fresh(browser);
+  await openCard(s.page);
+  await chooseFile(s.page, FR_TEXT);
+  await expect(s.page.getByTestId('devpack-summary')).toContainText('texts translated');
+  await expect(s.page.getByTestId('devpack-not-counted')).toHaveText('Not in this count: the in-app help, and what the server says. They stay in English.');
+  await done(s);
+});
+
 // REQ: API-012 (ADR-189) — the in-app help is English text on a page in another language, and the page says so (`lang="en"` on the panel and
 // on its title); on an English page, and under the pseudo-locale (English computed from the messages), it says nothing.
 test('api_012 the help panel and its title are marked as English text on a page in another language only', async ({ browser }) => {
