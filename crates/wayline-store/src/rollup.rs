@@ -2685,14 +2685,35 @@ mod tests {
         }
     }
 
-    // REQ: OBS-041 — NUMBERS for the footprint, not a gate: how much a week of sets adds to the
-    // database at 30, 100 and 1,000 clients a slot, on a week of full minute rows (every section a
-    // row can hold): the file after a checkpoint, and the pages in use (the file keeps free pages
-    // that a later write fills, so a small growth can show as none in its length).
+    /// A minute row of about 2,000 bytes: already past the point where SQLite keeps part of a row
+    /// on an overflow page.
+    fn heavy_row() -> Counts {
+        let mut c = full_row();
+        let mut i = 0u32;
+        while encode(&c).len() < 2_000 {
+            wayline_telemetry::agg::add_named(
+                &mut c.named_groups,
+                &format!("group-{i:03}-padding"),
+                1,
+                0,
+            );
+            i += 1;
+        }
+        c
+    }
+
+    // REQ: OBS-041 (ADR-225: at most 4 MiB a week for the sets and the next step together) — what
+    // a week of sets adds to the database at 30, 100, 300 and 1,000 clients a slot, on a week of
+    // minute rows of about 650 bytes (every section a row can hold) and again on rows of 2,000
+    // bytes: the file after a checkpoint, and the pages in use (the file keeps free pages that a
+    // later write fills, so a small growth can show as none in its length). The rule: the file
+    // grows by at most 2.5 times the bytes of the sets plus 0.1 MiB, at every count, on both.
+    // With the sets as sections of the minute rows the first case grew by 0.00, 0.08, 7.88 and
+    // 7.88 MiB (a set that took a row past about 1,000 bytes cost a whole overflow page).
     #[test]
     #[ignore = "numbers for the benchmark: run with --ignored --nocapture"]
     fn obs_041_a_week_of_sets_grows_the_database_by() {
-        let size = |r: &Rollups, path: &std::path::Path| -> (u64, u64) {
+        let measure = |r: &Rollups, path: &std::path::Path| -> (u64, u64) {
             let conn = r.conn();
             conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")
                 .unwrap();
@@ -2705,42 +2726,68 @@ mod tests {
             let used = pragma("page_size") * (pragma("page_count") - pragma("freelist_count"));
             (std::fs::metadata(path).unwrap().len(), used)
         };
-        let week = |n: Option<u32>| -> (u64, u64) {
+        let mib = |b: u64| f64::from(u32::try_from(b).unwrap()) / 1_048_576.0;
+        let before = [(30u32, 0.00f64), (100, 0.08), (300, 7.88), (1_000, 7.88)];
+        for (kind, row) in [
+            ("minute rows of about 650 bytes", full_row()),
+            ("minute rows of 2,000 bytes", heavy_row()),
+        ] {
             let dir = tempfile::tempdir().unwrap();
-            let path = dir.path().join("rollups.db");
-            let r = Rollups::open(&path).unwrap();
-            let row = full_row();
-            for day in 0..7u64 {
-                let rows: Vec<(u64, Counts)> = (0..1440u64)
-                    .map(|m| (H0 + day * 86_400 + m * 60, row.clone()))
-                    .collect();
-                r.put_minutes(&rows).unwrap();
-            }
-            if let Some(n) = n {
+            let base = dir.path().join("base.db");
+            let (base_file, base_used) = {
+                let r = Rollups::open(&base).unwrap();
+                for day in 0..7u64 {
+                    let rows: Vec<(u64, Counts)> = (0..1440u64)
+                        .map(|m| (H0 + day * 86_400 + m * 60, row.clone()))
+                        .collect();
+                    r.put_minutes(&rows).unwrap();
+                }
+                let m = measure(&r, &base);
+                eprintln!(
+                    "obs_041 growth: a week of {kind} ({} bytes each) with no sets: file {:.2} MiB, pages in use {:.2} MiB",
+                    encode(&row).len(),
+                    mib(m.0),
+                    mib(m.1)
+                );
+                m
+            };
+            for n in [30u32, 100, 300, 1_000] {
+                let path = dir.path().join(format!("with-{n}.db"));
+                std::fs::copy(&base, &path).unwrap();
+                let r = Rollups::open(&path).unwrap();
                 for slot in 0..7 * 288u64 {
                     let first = u32::try_from(slot % 50).unwrap() * 7;
                     let set = section_of(first..first + n, 0);
                     assert!(r.put_client_set(H0 + slot * 300 + 240, &set).unwrap());
                 }
+                let (file, used) = measure(&r, &path);
+                let raw = 2016 * u64::try_from(section_of(0..n, 0).len()).unwrap();
+                let grew = file.saturating_sub(base_file);
+                let was = before
+                    .iter()
+                    .find(|(c, _)| *c == n)
+                    .map_or(0.0, |(_, w)| *w);
+                eprintln!(
+                    "obs_041 growth: {kind}, a week of sets of {n} clients a slot: the sets are {:.2} MiB, the file grew by {:.2} MiB, the pages in use by {:.2} MiB{}",
+                    mib(raw),
+                    mib(grew),
+                    mib(used.saturating_sub(base_used)),
+                    if kind.contains("650") {
+                        format!(" (as sections of the minute rows: +{was:.2} MiB)")
+                    } else {
+                        String::new()
+                    }
+                );
+                assert!(
+                    grew <= raw * 5 / 2 + 104_858,
+                    "{kind}, {n} clients: the file grew by {grew} bytes for {raw} bytes of sets"
+                );
+                let longest: i64 = r
+                    .conn()
+                    .query_row("SELECT MAX(length(data)) FROM client_set", [], |x| x.get(0))
+                    .unwrap();
+                assert!(usize::try_from(longest).unwrap() <= CLIENT_SET_MAX);
             }
-            size(&r, &path)
-        };
-        let mib = |b: u64| f64::from(u32::try_from(b).unwrap()) / 1_048_576.0;
-        let (base_file, base_used) = week(None);
-        eprintln!(
-            "obs_041 growth: a week of full minute rows with no sets: file {:.2} MiB, pages in use {:.2} MiB",
-            mib(base_file),
-            mib(base_used)
-        );
-        for n in [30u32, 100, 300, 1_000] {
-            let (file, used) = week(Some(n));
-            let raw = 2016 * u64::try_from(section_of(0..n, 0).len() + 1).unwrap();
-            eprintln!(
-                "obs_041 growth: a week of sets of {n} clients a slot: the sections are {:.2} MiB, the file grew by {:.2} MiB, the pages in use by {:.2} MiB",
-                mib(raw),
-                mib(file.saturating_sub(base_file)),
-                mib(used.saturating_sub(base_used))
-            );
         }
     }
 }
