@@ -1824,6 +1824,7 @@ fn run_explain(
         client,
         mac,
         client_id,
+        site: None,
     };
     match explain::run_cli(&cfg, &req, qtype, json, &mut io::stdout().lock()) {
         Ok(()) => ExitCode::SUCCESS,

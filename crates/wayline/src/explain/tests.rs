@@ -122,6 +122,7 @@ fn ask(p: &Pipeline, sources: &HashMap<String, Vec<u8>>, name: &str, client: &st
         client: client.parse().unwrap(),
         mac: None,
         client_id: None,
+        site: None,
     };
     p.explain(&req, |n| sources.get(n).cloned()).unwrap()
 }
@@ -369,6 +370,7 @@ fn api_011_explain_names_a_groups_own_upstreams() {
         client: "10.0.0.7".parse().unwrap(),
         mac: None,
         client_id: None,
+        site: None,
     };
     let e = p.explain(&req, |n| sources.get(n).cloned()).unwrap();
     assert_eq!(e.outcome, Outcome::Special, "{}", e.summary);
@@ -424,6 +426,7 @@ fn flt_013_explain_names_client_groups_rules_and_route() {
         client: "10.0.0.77".parse().unwrap(),
         mac: Some([0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x01]),
         client_id: None,
+        site: None,
     };
     let e = p.explain(&req, |n| sources.get(n).cloned()).unwrap();
     assert_eq!(e.client.identified_by, "neighbor_mac");
@@ -481,6 +484,7 @@ fn flt_013_bad_names_are_errors() {
         client: "10.0.0.5".parse().unwrap(),
         mac: None,
         client_id: None,
+        site: None,
     };
     assert!(p.explain(&req, |n| sources.get(n).cloned()).is_err());
 }
@@ -790,6 +794,7 @@ fn flt_013_a_given_mac_is_reported_as_given() {
         client: ip,
         mac: Some([0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x01]),
         client_id: None,
+        site: None,
     };
     let e = p.explain(&req, |n| sources.get(n).cloned()).unwrap();
     assert_eq!(e.client.identified_by, "neighbor_mac");

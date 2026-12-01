@@ -694,6 +694,7 @@ groups = [\"media\"]
                 client: client.parse().unwrap(),
                 mac: None,
                 client_id: None,
+                site: None,
             },
             |_| None,
         )

@@ -644,6 +644,12 @@ pub struct ExplainParams {
     pub qtype: Option<String>,
     /// The client's MAC address (default: from the neighbor table).
     pub mac: Option<String>,
+    /// REQ: FLT-005, FLT-013 (ADR-220) — the site of the node that would answer: a group with
+    /// `nodes` applies at its sites only, so the same address can be in another group at another
+    /// site. Default: this node's own site (the answer says which, and the groups of every site
+    /// when they differ).
+    #[param(example = "home1")]
+    pub site: Option<String>,
 }
 
 /// Why a name is or isn't blocked for a client, and where it would go (FLT-013).
@@ -694,6 +700,15 @@ pub struct ExplainClient {
     pub identified_by: String,
     /// Highest priority first.
     pub groups: Vec<String>,
+    /// REQ: FLT-005, FLT-013 (ADR-220) — the site `groups` are for, when groups have `nodes`: the
+    /// request's `site`, else this node's own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(example = "home1")]
+    pub site: Option<String>,
+    /// REQ: FLT-005 (ADR-220) — when the group depends on the site (and the device has none of its
+    /// own), the groups at each site a group names and at any other, whichever `site` was asked.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub groups_by_site: Vec<SiteGroups>,
     /// REQ: FLT-017 — the Kubernetes workload a pod address belongs to.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workload: Option<ExplainWorkload>,
@@ -841,6 +856,12 @@ pub struct GroupInfo {
     pub paused_until_unix_seconds: Option<u64>,
     /// Networks (CIDRs) whose devices belong to this group (ADR-050).
     pub networks: Vec<String>,
+    /// REQ: FLT-005 (ADR-220) — the sites the group applies at, each as `site:<name>`: with
+    /// `networks`, only at those sites; with none, it is those sites' default group. Empty: every
+    /// site.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schema(example = json!(["site:home1"]))]
+    pub nodes: Vec<String>,
     /// `#rrggbb` for charts and chips (configured, or a stable pick).
     pub color: String,
     /// Queries from the group's devices over the last 24 hours.
@@ -941,10 +962,18 @@ pub struct ClientInfo {
     /// when it depends on the address it's seen at (a device known only by MAC).
     #[serde(default)]
     pub effective_groups: Vec<String>,
-    /// Where `effectiveGroups` comes from: `device`, `network`, or `default`.
+    /// Where `effectiveGroups` comes from: `device`, `network`, `default`, or `site` (it depends
+    /// on the site of the node that answers: see `groupsBySite`).
     #[serde(default)]
     #[schema(example = "network")]
     pub groups_from: String,
+    /// REQ: FLT-005, AGT-004 (ADR-220) — set when the groups that apply depend on the site of the
+    /// node that answers (groups with `nodes`, and the device has no groups of its own): the
+    /// groups at each site a group names, and, without a `site`, at any other. `effectiveGroups`
+    /// is then empty, and a token restricted to a group sees the device only when every one of
+    /// these has that group.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub groups_by_site: Vec<SiteGroups>,
     /// REQ: OBS-025 — what kind of device it is, as set (`[[client]] kind`), if set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schema(example = "camera")]
@@ -955,6 +984,19 @@ pub struct ClientInfo {
     /// has it).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub identity: Option<DeviceIdentity>,
+}
+
+/// REQ: FLT-005 (ADR-220) — the groups a device gets at one site: the one a node of that site
+/// announces (`[cluster] site` as it was when the node created or joined the cluster).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SiteGroups {
+    /// The site; absent: any other site, one that no group's `nodes` names.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(example = "home1")]
+    pub site: Option<String>,
+    /// Highest priority first.
+    pub groups: Vec<String>,
 }
 
 /// REQ: OBS-025 (T13.3, ADR-117) — what a device looks like: a guess from its MAC vendor,
@@ -3080,7 +3122,8 @@ pub struct HealthReason {
     /// `sync_lag`, `list_failing`, `list_stale`, `rate_limited`, `servfail_rate`, `disk_full`,
     /// `slo_burn`, `probe_failing`, `cert_expiring`, `cert_expired`, `cluster_pinned`,
     /// `rollout_stuck`, `kubernetes_stale`, `history_unavailable` (a node's history store fails:
-    /// degraded, never severe).
+    /// degraded, never severe), `site_differs` (a node's groups follow the site it announced, not
+    /// the one `[cluster] site` says now).
     #[schema(example = "upstream_down")]
     pub code: String,
     /// In words, with the numbers.

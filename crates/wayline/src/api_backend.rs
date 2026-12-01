@@ -1900,6 +1900,7 @@ impl Backend for ApiBackend {
             client,
             mac,
             client_id: None,
+            site: p.site.as_deref().filter(|s| !s.is_empty()),
         };
         let cfg = self.src.config.load();
         let e = self
@@ -1921,6 +1922,8 @@ impl Backend for ApiBackend {
                 device: e.client.device,
                 identified_by: e.client.identified_by.to_owned(),
                 groups: e.client.groups,
+                site: e.client.site,
+                groups_by_site: e.client.groups_by_site,
                 workload: e
                     .client
                     .workload
@@ -2108,6 +2111,7 @@ impl Backend for ApiBackend {
             .enumerate()
             .map(|(i, g)| GroupInfo {
                 networks: g.networks.iter().map(ToString::to_string).collect(),
+                nodes: Vec::new(),
                 color: g
                     .color
                     .as_deref()
@@ -2181,9 +2185,10 @@ impl Backend for ApiBackend {
             .map(|c| {
                 let mut info = client_info(c, &managed);
                 // ADR-050 — a device without its own groups takes its network's.
-                let (effective, from) = effective_groups(clients, c);
+                let (effective, from, by_site) = effective_groups(clients, c);
                 info.effective_groups = effective;
                 from.clone_into(&mut info.groups_from);
+                info.groups_by_site = by_site;
                 // REQ: OBS-025, FLT-006 (ADR-211) — at its address keys, else (a device named only
                 // by its MAC) where the MAC table recognizes it now.
                 info.identity = device_lookup_addresses(&self.src, c)
@@ -2667,6 +2672,11 @@ impl Backend for ApiBackend {
             // REQ: OBS-040 (ADR-225) — its history store failing.
             history: crate::rollup_errors::unavailable_now(),
         });
+        // REQ: FLT-005, CLU-002 (ADR-220) — its groups follow another site than `[cluster] site` says.
+        reasons.extend(crate::site_scope::reasons(
+            &self.src.config.load(),
+            &self.src.pipeline.current().policy.clients,
+        ));
         // REQ: OPS-010 — a standalone node in maintenance leaves its own conditions out (in a
         // cluster, the federated health does it from every node's heartbeats).
         let mut maintenance = Vec::new();
@@ -3977,12 +3987,24 @@ fn device_lookup_addresses(src: &Sources, c: &wayline_config::ClientConfig) -> V
 /// The groups that apply to a configured device and where they come from (ADR-050): its
 /// own, else the network group of the first address or subnet it's matched by, else the
 /// default. A device known only by MAC or client ID gets its group from wherever it's seen.
+///
+/// REQ: FLT-005, AGT-004 (ADR-220) — when the group an address gives depends on the site (groups with
+/// `nodes`), no one group is the answer: `groups_from` is `site` and the groups of every site come
+/// third, so the answer never depends on the site of the node that was asked.
 fn effective_groups(
     clients: &wayline_policy::ClientTable,
     c: &wayline_config::ClientConfig,
-) -> (Vec<String>, &'static str) {
+) -> (
+    Vec<String>,
+    &'static str,
+    Vec<wayline_api::model::SiteGroups>,
+) {
     if !c.groups.is_empty() {
-        return (c.groups.iter().map(ToString::to_string).collect(), "device");
+        return (
+            c.groups.iter().map(ToString::to_string).collect(),
+            "device",
+            Vec::new(),
+        );
     }
     let names = |g: u16| {
         clients
@@ -3996,8 +4018,19 @@ fn effective_groups(
         let ip = key.split('/').next().and_then(|a| a.parse::<IpAddr>().ok());
         if let Some(ip) = ip {
             addressed = true;
+            if clients.depends_on_site(ip) {
+                let by_site = clients
+                    .address_groups_by_site(ip)
+                    .into_iter()
+                    .map(|(site, g)| wayline_api::model::SiteGroups {
+                        site: site.map(str::to_owned),
+                        groups: names(g),
+                    })
+                    .collect();
+                return (Vec::new(), "site", by_site);
+            }
             if let Some(g) = clients.network_group(ip) {
-                return (names(g), "network");
+                return (names(g), "network", Vec::new());
             }
         }
     }
@@ -4008,9 +4041,9 @@ fn effective_groups(
             .find(|g| g.name.as_ref() == "default")
             .map(|g| vec![g.name.to_string()])
             .unwrap_or_default();
-        return (default, "default");
+        return (default, "default", Vec::new());
     }
-    (Vec::new(), "network")
+    (Vec::new(), "network", Vec::new())
 }
 
 fn version_conflict(current: u64) -> Problem {
@@ -5747,6 +5780,7 @@ fn upstream_group_in_use(
 /// its upstream group.
 fn with_group_config(mut info: GroupInfo, cfg: &wayline_config::Config) -> GroupInfo {
     if let Some(c) = cfg.group.iter().find(|x| x.name.as_str() == info.name) {
+        info.nodes = c.nodes.iter().map(ToString::to_string).collect();
         info.rebinding_protection = c.rebinding_protection;
         info.block_answer_ips = c.block_answer_ips.iter().map(ToString::to_string).collect();
         info.rewrites = c
@@ -6156,7 +6190,21 @@ fn plan_override(
             .map(|r| serde_json::to_value(r).unwrap_or_default()),
         _ => named_json(&merged.group, &name),
     };
-    let warnings = wayline_config::validate_config(&merged).unwrap_or_default();
+    let mut warnings = wayline_config::validate_config(&merged).unwrap_or_default();
+    // REQ: FLT-005, CLU-010 (ADR-220) — a group that sets `nodes` is refused by a member on an
+    // earlier version (it keeps serving its last version): the write says which.
+    if w.kind == ManagedKind::Group
+        && w.body.is_some()
+        && let Some(n) = crate::site_scope::nodes_warning(
+            src,
+            merged
+                .group
+                .iter()
+                .any(|g| g.name.as_str() == name && !g.nodes.is_empty()),
+        )
+    {
+        warnings.push(n);
+    }
     let (recent_queries, impact) = managed_impact(src, w.kind, &name, w.body.is_some());
     let impact = with_cascade(impact, &also_groups);
     Ok(ManagedPlan {
@@ -6285,11 +6333,29 @@ impl ApiBackend {
                 .client(id)
                 .map(|c| c.name.to_string())
                 .or_else(|| device_name(&self.src, mapped(ip))),
-            clients
-                .group_names(id)
-                .iter()
-                .map(ToString::to_string)
-                .collect(),
+            // REQ: FLT-005 (ADR-220) — a row of a top list can come from any site (the cluster's
+            // lists merge by address): where the group an address gives depends on the site, every
+            // group it gets at a site is listed, once each, not the one this node's site gives.
+            if clients.depends_on_site(ip) && clients.client(id).is_none_or(|c| c.inherit) {
+                let mut names: Vec<String> = Vec::new();
+                for (_, g) in clients.address_groups_by_site(ip) {
+                    if let Some(n) = clients
+                        .groups()
+                        .get(usize::from(g))
+                        .map(|g| g.name.to_string())
+                        && !names.contains(&n)
+                    {
+                        names.push(n);
+                    }
+                }
+                names
+            } else {
+                clients
+                    .group_names(id)
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect()
+            },
         )
     }
 
@@ -7800,3 +7866,9 @@ mod managed_base_tests;
 #[cfg(test)]
 #[path = "api_backend_client_id_tests.rs"]
 mod client_id_tests;
+
+// REQ: FLT-005, FLT-013, AGT-004 (ADR-220) — groups chosen by the site of the node that answers: what
+// the Groups and Clients pages, `explain` and the top lists say about them.
+#[cfg(test)]
+#[path = "api_backend_site_tests.rs"]
+mod site_tests;
