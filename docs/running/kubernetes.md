@@ -105,6 +105,26 @@ the chart's schema rejects a mistyped value with its path.
     at it, and `service.api.type: LoadBalancer` or an ingress for the UI); or no resolver pods
     (`resolvers.replicas: 0`). The install notes warn when `alsoServe` is combined with
     `externalTrafficPolicy: Local` and resolver pods.
+- **One site for each node: `resolvers.siteFromNode`.** Every pod announces `cluster.site` (default
+  `k8s`). With `resolvers.siteFromNode: true`, each resolver pod's site is the name of the
+  Kubernetes node it runs on (`WAYLINE_CLUSTER_SITE` from `spec.nodeName`), so groups with
+  `nodes = ["site:<node name>"]` apply to the devices whose queries reach that node's pods: give
+  each site its own LoadBalancer with `externalTrafficPolicy: Local`, announced from that site's
+  node (see *Several sites on one cluster* under Groups and devices in
+  [the running guide](../running.md#several-sites-on-one-cluster), which also covers groups for
+  two sites that reuse one network). Only the resolver pods get it: the controller keeps
+  `cluster.site`, and it is a member like the others. A pod's site decides all of these, so
+  choose it knowing each effect:
+  - **its groups:** the groups with `nodes` that select it;
+  - **staged rollouts:** a canary `site:<name>` in `cluster.rollout.canaries` matches the pods of
+    that node;
+  - **reads of the cluster:** `scope=site:<name>` of the API's cluster reads, and the pods listed
+    under each site on the Cluster page (in place of "k8s: 3 resolver pods");
+  - **the shipped query log:** a `to` that names a site;
+  - **alerts and metrics:** the `site` label of the alerts and of the cluster metrics.
+
+  `extraEnv` still goes to the controller as well as the pods, so a site set there is the
+  controller's too: use `siteFromNode` for a site that follows the node.
 - **Pods that shut down leave the cluster.** On SIGTERM (scaled in, replaced by a rollout,
   or deleted) a resolver pod tells the controller it's leaving, and it's dropped from the
   Cluster page at once (event **Left**). A pod that dies without shutting down (a crash, an
