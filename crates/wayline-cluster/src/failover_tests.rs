@@ -471,3 +471,38 @@ fn clu_005_voters_that_joined_with_an_older_build_still_wait_for_a_version() {
     assert_eq!(voted_for(&w), no_vote());
     drop(dirs);
 }
+
+// REQ: CLU-005 (ADR-228) — the rule for who may ask for votes, on plain facts: the nodes the member
+// list names as eligible, and, only for a node that votes and holds no member list, the one node it
+// joined through. A witness or a plain member on the list is no one who may ask, and a node that
+// doesn't vote never takes the second case.
+#[test]
+fn clu_005_the_rule_names_one_node_and_only_for_a_node_that_votes() {
+    let listed = [
+        record("a", true, false),
+        record("w", false, true),
+        record("m", false, false),
+    ];
+    let ask = |has_registry: bool, votes: bool, via: Option<&str>, peer: &str| {
+        may_ask_for_votes(&listed, has_registry, votes, via, peer)
+    };
+    // The list decides.
+    assert!(ask(true, true, None, "a"));
+    assert!(!ask(true, true, None, "w"), "a witness");
+    assert!(!ask(true, true, None, "m"), "a plain member");
+    assert!(!ask(true, true, None, "nobody"));
+    // With a list, the node it joined through counts for nothing.
+    assert!(!ask(true, true, Some("nobody"), "nobody"));
+    // Without one, for a node that votes: that node, and no other.
+    assert!(ask(false, true, Some("p"), "p"));
+    assert!(!ask(false, true, Some("p"), "q"));
+    assert!(!ask(false, true, None, "p"), "joined with an older build");
+    assert!(
+        !ask(false, false, Some("p"), "p"),
+        "a node that doesn't vote"
+    );
+    assert!(
+        ask(false, false, None, "a"),
+        "the list still applies when nothing else does"
+    );
+}
