@@ -20,6 +20,10 @@
   // the Device field holds the bare address and such a MAC is known (`mac`, `macFrom`, `macShared`: the
   // naming dialog's own read), the form says so and opens the naming dialog; once the device is named,
   // the field holds its name.
+  // REQ: FLT-005, OBS-001 (ADR-231, GitHub issue #133) — with `sharedAddress` (the query was of a device
+  // recognized by client ID, so `address` is where its queries came from: a proxy's), the form starts for the
+  // device by its name, says which address the queries came from, and warns when the Device field holds that
+  // address: a rule for an address applies to every query from it.
   import { untrack } from 'svelte';
   import { api, ApiError, type S } from '../api';
   import { endsAt } from '../format';
@@ -43,6 +47,7 @@
     mac = '',
     macFrom = '',
     macShared = false,
+    sharedAddress = false,
     known,
     rule,
     onsaved,
@@ -66,6 +71,11 @@
     macFrom?: string;
     /** The MAC is reported at more than one address (an extender or a bridge shares it): it tells no device apart. */
     macShared?: boolean;
+    /**
+     * `address` is where several devices connect from (a proxy or a tunnel: the query was of a device recognized by
+     * client ID): a rule for it applies to every query from it, so the form warns when the Device field holds it.
+     */
+    sharedAddress?: boolean;
     /** The configured devices, when the page has them already (the Why? drawer): the form doesn't ask again. */
     known?: S['ClientInfo'][];
     rule?: S['RuleInfo'];
@@ -322,7 +332,26 @@
       </p>
     {:else if scope === 'device' && isDevice}
       <p class="muted small seen" data-testid="quick-rule-seen-as">
-        <T ctx="quickRuleForm" msg={'{address} is your device “<bdi>{device}</bdi>”.'} params={{ address, device: who.trim() }}>{#snippet bdi(text: string)}<bdi translate="no">{text}</bdi>{/snippet}</T>
+        {#if sharedAddress}
+          <!-- REQ: FLT-005, OBS-001 (ADR-231) — the query was of this device by its client ID: the rule follows the device, not the address. -->
+          <T
+            ctx="quickRuleForm"
+            msg={'Queries recognized by the client ID of <bdi>{device}</bdi>, which connected from <bdi>{address}</bdi>. The rule follows the device wherever it connects from.'}
+            params={{ device: who.trim(), address }}>{#snippet bdi(text: string)}<bdi translate="no">{text}</bdi>{/snippet}</T
+          >
+        {:else}
+          <T ctx="quickRuleForm" msg={'{address} is your device “<bdi>{device}</bdi>”.'} params={{ address, device: who.trim() }}>{#snippet bdi(text: string)}<bdi translate="no">{text}</bdi>{/snippet}</T>
+        {/if}
+      </p>
+    {:else if scope === 'device' && sharedAddress && who.trim() === address}
+      <!-- REQ: FLT-005, OBS-001 (ADR-231) — a rule for an address applies to every query from it (matched by the transport
+           peer), outranks a group and, at the same rank, an allow beats a block: for a proxy's address that is every device behind it. -->
+      <p class="notice warn small seen" role="status" data-testid="quick-rule-shared-address">
+        <T
+          ctx="quickRuleForm"
+          msg={'<bdi>{address}</bdi> is where several devices connect from (a proxy or a tunnel). A rule for it applies to every query from it, whoever the device is. To make the rule for this device, use its name instead.'}
+          params={{ address }}>{#snippet bdi(text: string)}<bdi translate="no">{text}</bdi>{/snippet}</T
+        >
       </p>
     {:else if scope === 'device' && who.trim() === address}
       <p class="muted small seen" data-testid="quick-rule-seen-as">
