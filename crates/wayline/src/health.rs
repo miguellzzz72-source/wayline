@@ -14,6 +14,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 
+use wayline_api::health_overview::CodedParam;
 use wayline_api::model::{ClusterView, Health, HealthReason, ListInfo, TimeBucket, UpstreamInfo};
 
 pub(crate) const DEGRADED: &str = "degraded";
@@ -52,6 +53,20 @@ pub(crate) fn reason(level: &str, code: &str, summary: String, link: &str) -> He
     }
 }
 
+/// REQ: OBS-040 (ADR-225) — a reason with the numbers and names its summary is made of, so a
+/// page can say it in the reader's language (at most 4: what a part keeps).
+fn with<const N: usize>(mut r: HealthReason, params: [(&str, CodedParam); N]) -> HealthReason {
+    for (k, v) in params {
+        r.params.insert(k.to_owned(), v);
+    }
+    r
+}
+
+/// A share in percent, as the summaries print it (one decimal).
+fn tenths(pct: f64) -> CodedParam {
+    CodedParam::from((pct * 10.0).round() / 10.0)
+}
+
 /// What one node knows about itself.
 pub(crate) struct Local<'a> {
     /// Its DNS listeners are bound and it isn't shutting down.
@@ -87,55 +102,84 @@ fn probe_reasons(l: &Local<'_>, out: &mut Vec<HealthReason>) {
         .filter(|p| p.listener && p.skipped.is_none() && p.proto != crate::probes::API_PROTO)
         .collect();
     if l.serving && !listeners.is_empty() && listeners.iter().all(failing) {
-        out.push(reason(
-            SEVERE,
-            "not_serving",
-            "isn't answering DNS: none of its listeners answers its own probe".into(),
-            "#/settings?tab=system",
+        out.push(with(
+            reason(
+                SEVERE,
+                "not_serving",
+                "isn't answering DNS: none of its listeners answers its own probe".into(),
+                "#/settings?tab=system",
+            ),
+            [
+                ("cause", "probes_fail".into()),
+                ("listeners", CodedParam::from(listeners.len() as u64)),
+            ],
         ));
     } else {
         for p in l.probes.iter().filter(failing) {
-            let what = if p.proto == crate::probes::API_PROTO {
-                "the web UI at"
+            let (what, kind) = if p.proto == crate::probes::API_PROTO {
+                ("the web UI at", "web_ui")
             } else if p.listener {
-                "listener"
+                ("listener", "listener")
             } else {
-                "probe target"
+                ("probe target", "target")
             };
-            out.push(reason(
-                DEGRADED,
-                "probe_failing",
-                format!(
-                    "{what} {} doesn't answer its probe ({} in a row: {})",
-                    p.target,
-                    p.consecutive_failures,
-                    p.error.as_deref().unwrap_or("no answer")
+            out.push(with(
+                reason(
+                    DEGRADED,
+                    "probe_failing",
+                    format!(
+                        "{what} {} doesn't answer its probe ({} in a row: {})",
+                        p.target,
+                        p.consecutive_failures,
+                        p.error.as_deref().unwrap_or("no answer")
+                    ),
+                    "#/settings?tab=system",
                 ),
-                "#/settings?tab=system",
+                [
+                    ("kind", kind.into()),
+                    ("target", p.target.as_str().into()),
+                    ("failures", p.consecutive_failures.into()),
+                ],
             ));
         }
     }
     for p in l.probes {
-        let who = if p.proto == crate::probes::API_PROTO {
-            "browsers and tools can't open the web UI"
+        let (who, kind) = if p.proto == crate::probes::API_PROTO {
+            ("browsers and tools can't open the web UI", "web_ui")
         } else {
-            "encrypted DNS clients can't connect"
+            ("encrypted DNS clients can't connect", "listener")
+        };
+        let about = |r: HealthReason, days: i64| {
+            with(
+                r,
+                [
+                    ("kind", kind.into()),
+                    ("target", p.target.as_str().into()),
+                    ("days", days.into()),
+                ],
+            )
         };
         match p.cert_days_left {
-            Some(d) if d < 0 => out.push(reason(
-                SEVERE,
-                "cert_expired",
-                format!(
-                    "the certificate of {} expired {} day(s) ago: {who}",
-                    p.target, -d
+            Some(d) if d < 0 => out.push(about(
+                reason(
+                    SEVERE,
+                    "cert_expired",
+                    format!(
+                        "the certificate of {} expired {} day(s) ago: {who}",
+                        p.target, -d
+                    ),
+                    "#/settings?tab=system",
                 ),
-                "#/settings?tab=system",
+                -d,
             )),
-            Some(d) if d < i64::from(l.cert_warn_days) => out.push(reason(
-                DEGRADED,
-                "cert_expiring",
-                format!("the certificate of {} expires in {d} day(s)", p.target),
-                "#/settings?tab=system",
+            Some(d) if d < i64::from(l.cert_warn_days) => out.push(about(
+                reason(
+                    DEGRADED,
+                    "cert_expiring",
+                    format!("the certificate of {} expires in {d} day(s)", p.target),
+                    "#/settings?tab=system",
+                ),
+                d,
             )),
             _ => {}
         }
@@ -143,14 +187,18 @@ fn probe_reasons(l: &Local<'_>, out: &mut Vec<HealthReason>) {
 }
 
 /// One node's own conditions.
+#[allow(clippy::too_many_lines)] // one condition after the other, each with its parameters
 pub(crate) fn local_reasons(l: &Local<'_>) -> Vec<HealthReason> {
     let mut out = Vec::new();
     if !l.serving {
-        out.push(reason(
-            SEVERE,
-            "not_serving",
-            "isn't answering DNS: its listeners aren't bound, or it's shutting down".into(),
-            "#/cluster",
+        out.push(with(
+            reason(
+                SEVERE,
+                "not_serving",
+                "isn't answering DNS: its listeners aren't bound, or it's shutting down".into(),
+                "#/cluster",
+            ),
+            [("cause", "not_bound".into())],
         ));
     }
     upstream_reasons(l.upstreams, &mut out);
@@ -160,14 +208,17 @@ pub(crate) fn local_reasons(l: &Local<'_>) -> Vec<HealthReason> {
     let total = sum(&|b| b.total);
     let limited = sum(&|b| b.by_status.get("rate_limited").copied().unwrap_or(0));
     if limited > 0 {
-        out.push(reason(
-            DEGRADED,
-            "rate_limited",
-            format!(
-                "{limited} quer{} rate-limited in the last 5 minutes: a device asked faster than the per-client limit allows",
-                if limited == 1 { "y was" } else { "ies were" }
+        out.push(with(
+            reason(
+                DEGRADED,
+                "rate_limited",
+                format!(
+                    "{limited} quer{} rate-limited in the last 5 minutes: a device asked faster than the per-client limit allows",
+                    if limited == 1 { "y was" } else { "ies were" }
+                ),
+                "#/queries?status=rate_limited&from=-5m",
             ),
-            "#/queries?status=rate_limited&from=-5m",
+            [("total", limited.into())],
         ));
     }
     let servfail = sum(&|b| b.by_rcode.get("SERVFAIL").copied().unwrap_or(0));
@@ -182,21 +233,29 @@ pub(crate) fn local_reasons(l: &Local<'_>) -> Vec<HealthReason> {
             None
         };
         if let Some(level) = level {
-            out.push(reason(
-                level,
-                "servfail_rate",
-                format!("SERVFAIL for {pct:.1}% of {total} queries in the last 5 minutes"),
-                "#/queries?rcode=SERVFAIL&from=-5m",
+            out.push(with(
+                reason(
+                    level,
+                    "servfail_rate",
+                    format!("SERVFAIL for {pct:.1}% of {total} queries in the last 5 minutes"),
+                    "#/queries?rcode=SERVFAIL&from=-5m",
+                ),
+                [("pct", tenths(pct)), ("total", total.into())],
             ));
         }
     }
     for list in l.lists.unwrap_or_default() {
+        // The list's name only: its error stays in the summary (agents read it without the
+        // text of a line it quotes, ADR-206).
         if list.enabled && list.error.is_some() {
-            out.push(reason(
-                DEGRADED,
-                "list_failing",
-                list_failing_summary(list),
-                "#/lists",
+            out.push(with(
+                reason(
+                    DEGRADED,
+                    "list_failing",
+                    list_failing_summary(list),
+                    "#/lists",
+                ),
+                [("list", list.name.as_str().into())],
             ));
         }
         // REQ: OBS-023 (T12.3) — downloads fine, but its content stopped changing.
@@ -204,36 +263,45 @@ pub(crate) fn local_reasons(l: &Local<'_>) -> Vec<HealthReason> {
             && list.error.is_none()
             && let Some(days) = list.stale_days
         {
-            out.push(reason(
-                DEGRADED,
-                "list_stale",
-                format!(
-                    "list {} hasn't changed in {days} days: its source may be abandoned",
-                    list.name
+            out.push(with(
+                reason(
+                    DEGRADED,
+                    "list_stale",
+                    format!(
+                        "list {} hasn't changed in {days} days: its source may be abandoned",
+                        list.name
+                    ),
+                    "#/lists",
                 ),
-                "#/lists",
+                [("list", list.name.as_str().into()), ("days", days.into())],
             ));
         }
     }
     // REQ: FLT-017 (ADR-150) — the API server unreachable for 15 minutes: pods keep their
     // last names, new pods are plain addresses until it's back. DNS is unaffected.
     if let Some(s) = l.kubernetes_stale_s {
-        out.push(reason(
-            DEGRADED,
-            "kubernetes_stale",
-            format!(
-                "the Kubernetes workload table is {} minutes old: pods may be named by address until the API server is reachable",
-                s / 60
+        out.push(with(
+            reason(
+                DEGRADED,
+                "kubernetes_stale",
+                format!(
+                    "the Kubernetes workload table is {} minutes old: pods may be named by address until the API server is reachable",
+                    s / 60
+                ),
+                "#/clients?tab=workloads",
             ),
-            "#/clients?tab=workloads",
+            [("seconds", s.into())],
         ));
     }
     if let Some(d) = l.disk_used_percent.filter(|d| *d > DISK_FULL) {
-        out.push(reason(
-            DEGRADED,
-            "disk_full",
-            format!("its data disk is {d:.0}% full"),
-            "#/settings?tab=system",
+        out.push(with(
+            reason(
+                DEGRADED,
+                "disk_full",
+                format!("its data disk is {d:.0}% full"),
+                "#/settings?tab=system",
+            ),
+            [("pct", tenths(d))],
         ));
     }
     // REQ: OBS-040 (ADR-225) — its history store fails: degraded, never severe.
@@ -260,14 +328,20 @@ fn upstream_reasons(upstreams: &[UpstreamInfo], out: &mut Vec<HealthReason>) {
     let mut covered: HashSet<&str> = HashSet::new();
     for (g, (members, down_names)) in &groups {
         if *members > 0 && down_names.len() == *members {
-            out.push(reason(
-                SEVERE,
-                "upstream_group_down",
-                format!(
-                    "no upstream in group {g} is answering ({}): its devices' lookups fail",
-                    down_names.join(", ")
+            out.push(with(
+                reason(
+                    SEVERE,
+                    "upstream_group_down",
+                    format!(
+                        "no upstream in group {g} is answering ({}): its devices' lookups fail",
+                        down_names.join(", ")
+                    ),
+                    "#/upstreams",
                 ),
-                "#/upstreams",
+                [
+                    ("group", (*g).into()),
+                    ("upstreams", down_names.join(", ").into()),
+                ],
             ));
             covered.extend(down_names.iter().copied());
         }
@@ -276,15 +350,21 @@ fn upstream_reasons(upstreams: &[UpstreamInfo], out: &mut Vec<HealthReason>) {
         .iter()
         .filter(|u| down(u) && !covered.contains(u.name.as_str()))
     {
-        out.push(reason(
-            DEGRADED,
-            "upstream_down",
-            format!(
-                "upstream {} isn't answering (its circuit breaker is {}); the rest of its group answers",
-                u.name,
-                u.breaker.replace('_', "-")
+        out.push(with(
+            reason(
+                DEGRADED,
+                "upstream_down",
+                format!(
+                    "upstream {} isn't answering (its circuit breaker is {}); the rest of its group answers",
+                    u.name,
+                    u.breaker.replace('_', "-")
+                ),
+                "#/upstreams",
             ),
-            "#/upstreams",
+            [
+                ("upstream", u.name.as_str().into()),
+                ("state", u.breaker.as_str().into()),
+            ],
         ));
     }
 }
@@ -300,28 +380,39 @@ fn rollout_reasons(view: &ClusterView) -> Vec<HealthReason> {
     };
     let mut out = Vec::new();
     if let Some(p) = &r.pinned {
-        out.push(reason(
-            DEGRADED,
-            "cluster_pinned",
-            format!(
-                "the cluster is pinned to version {} since {} by {}: {}; configuration changes wait until it's unpinned",
-                p.to, p.since, p.by, p.reason
+        out.push(with(
+            reason(
+                DEGRADED,
+                "cluster_pinned",
+                format!(
+                    "the cluster is pinned to version {} since {} by {}: {}; configuration changes wait until it's unpinned",
+                    p.to, p.since, p.by, p.reason
+                ),
+                "#/cluster?tab=rollouts",
             ),
-            "#/cluster?tab=rollouts",
+            [
+                ("version", p.to.as_str().into()),
+                ("since", p.since.as_str().into()),
+                ("by", p.by.as_str().into()),
+                ("reason", p.reason.as_str().into()),
+            ],
         ));
     }
     if let Some(s) = r
         .canaries_offline_seconds
         .filter(|s| *s >= ROLLOUT_STUCK_SECONDS)
     {
-        out.push(reason(
-            DEGRADED,
-            "rollout_stuck",
-            format!(
-                "no canary node has been online for {} minutes, so configuration changes reach every node without a staged rollout",
-                s / 60
+        out.push(with(
+            reason(
+                DEGRADED,
+                "rollout_stuck",
+                format!(
+                    "no canary node has been online for {} minutes, so configuration changes reach every node without a staged rollout",
+                    s / 60
+                ),
+                "#/cluster?tab=rollouts",
             ),
-            "#/cluster?tab=rollouts",
+            [("seconds", s.into())],
         ));
     }
     out
@@ -336,14 +427,17 @@ pub(crate) fn cluster_reasons(view: &ClusterView) -> Vec<HealthReason> {
     for n in view.nodes.iter().filter(|n| !n.this_node && !n.witness) {
         let name = node_name(n);
         if !n.ephemeral && !n.connected {
-            let mut r = reason(
-                DEGRADED,
-                "node_down",
-                format!(
-                    "cluster node {name} is unreachable (last seen {} s ago)",
-                    n.last_seen_seconds_ago
+            let mut r = with(
+                reason(
+                    DEGRADED,
+                    "node_down",
+                    format!(
+                        "cluster node {name} is unreachable (last seen {} s ago)",
+                        n.last_seen_seconds_ago
+                    ),
+                    "#/cluster",
                 ),
-                "#/cluster",
+                [("seconds", n.last_seen_seconds_ago.into())],
             );
             r.node = Some(name);
             out.push(r);
@@ -351,15 +445,21 @@ pub(crate) fn cluster_reasons(view: &ClusterView) -> Vec<HealthReason> {
             && n.config_lag > 0
             && n.behind_seconds.is_some_and(|s| s >= SYNC_LAG_SECONDS)
         {
-            let mut r = reason(
-                DEGRADED,
-                "sync_lag",
-                format!(
-                    "{name} is {} configuration version(s) behind the primary (for {} s)",
-                    n.config_lag,
-                    n.behind_seconds.unwrap_or(0)
+            let mut r = with(
+                reason(
+                    DEGRADED,
+                    "sync_lag",
+                    format!(
+                        "{name} is {} configuration version(s) behind the primary (for {} s)",
+                        n.config_lag,
+                        n.behind_seconds.unwrap_or(0)
+                    ),
+                    "#/cluster",
                 ),
-                "#/cluster",
+                [
+                    ("versions", n.config_lag.into()),
+                    ("seconds", n.behind_seconds.unwrap_or(0).into()),
+                ],
             );
             r.node = Some(name);
             out.push(r);
@@ -570,6 +670,194 @@ mod tests {
         let h = summarize(local_reasons(&l), vec![], String::new());
         assert_eq!(codes(&h), vec![("degraded", "history_unavailable")]);
         assert_eq!(h.level, "degraded");
+    }
+
+    // REQ: OBS-040, OBS-015 (ADR-225) — every reason carries the numbers and names its
+    // summary is made of, by name and at most 4 (what a part keeps), so a page can say it in the
+    // reader's language; a failing list's error stays in its summary only.
+    #[test]
+    #[allow(clippy::too_many_lines)] // one table of codes
+    fn obs_040_every_reason_carries_its_parameters() {
+        use wayline_api::health_overview::CodedParam as P;
+        use wayline_api::model::{ClusterNode, ClusterPin, ClusterRollout};
+        let list = |name: &str, error: Option<&str>, stale_days: Option<u64>| ListInfo {
+            name: name.into(),
+            kind: "block".into(),
+            enabled: true,
+            mode: "enforce".into(),
+            source: "https://lists.example/x.txt".into(),
+            local: false,
+            state: "ok".into(),
+            error: error.map(Into::into),
+            bytes: 0,
+            lines: 0,
+            entries: 0,
+            unique: 0,
+            regex_skipped: 0,
+            hits: 0,
+            overlap: Vec::new(),
+            last_checked_unix_seconds: None,
+            last_changed_unix_seconds: None,
+            stale_days,
+        };
+        let ups = [
+            up("quad9", &["default"], "open"),
+            up("cf", &["default"], "half_open"),
+            up("kids1", &["kids"], "open"),
+            up("kids2", &["kids"], "closed"),
+        ];
+        let lists = [
+            list("ads", Some("HTTP 404"), None),
+            list("old", None, Some(30)),
+        ];
+        let probes = [
+            probe("udp://127.0.0.1:53", true, 3, None),
+            probe("tls://127.0.0.1:853", true, 0, Some(5)),
+            probe("https://127.0.0.1:443/dns-query", true, 0, Some(-2)),
+        ];
+        let recent = [minute(100, 3, 30)];
+        let mut l = local(&ups, &recent);
+        l.lists = Some(&lists);
+        l.probes = &probes;
+        l.kubernetes_stale_s = Some(1_200);
+        l.disk_used_percent = Some(93.46);
+        let mut all = local_reasons(&l);
+        // The cluster's own: a node down, one behind, a pin, a stuck rollout.
+        let node = |id: &str, connected: bool, lag: u64| ClusterNode {
+            node_id: id.into(),
+            site: id.into(),
+            connected,
+            up: connected,
+            last_seen_seconds_ago: if connected { 2 } else { 40 },
+            config_lag: lag,
+            behind_seconds: (lag > 0).then_some(90),
+            ..ClusterNode::default()
+        };
+        let mut me = node("a1", true, 0);
+        me.this_node = true;
+        let view = ClusterView {
+            enabled: true,
+            cluster_id: None,
+            name: None,
+            this_node: Some("a1".into()),
+            newest_config_seq: 5,
+            healthy: true,
+            checks: Vec::new(),
+            nodes: vec![me, node("pi", false, 0), node("nas", true, 2)],
+            events: Vec::new(),
+            authority: None,
+            conflicts: Vec::new(),
+            failover: None,
+            source: None,
+            rollout: Some(ClusterRollout {
+                pinned: Some(ClusterPin {
+                    to: "3.124".into(),
+                    since: "2026-11-30T10:00:00Z".into(),
+                    by: "alice".into(),
+                    reason: "bake".into(),
+                    ..ClusterPin::default()
+                }),
+                canaries_offline_seconds: Some(900),
+                ..ClusterRollout::default()
+            }),
+            host: None,
+        };
+        all.extend(cluster_reasons(&view));
+        let want: Vec<(&str, Vec<(&str, P)>)> = vec![
+            (
+                "upstream_group_down",
+                vec![
+                    ("group", "default".into()),
+                    ("upstreams", "quad9, cf".into()),
+                ],
+            ),
+            (
+                "upstream_down",
+                vec![("state", "open".into()), ("upstream", "kids1".into())],
+            ),
+            ("rate_limited", vec![("total", 3_u64.into())]),
+            (
+                "servfail_rate",
+                vec![("pct", 30.0.into()), ("total", 100_u64.into())],
+            ),
+            ("list_failing", vec![("list", "ads".into())]),
+            (
+                "list_stale",
+                vec![("days", 30_u64.into()), ("list", "old".into())],
+            ),
+            ("kubernetes_stale", vec![("seconds", 1_200_u64.into())]),
+            ("disk_full", vec![("pct", 93.5.into())]),
+            (
+                "probe_failing",
+                vec![
+                    ("failures", 3_u32.into()),
+                    ("kind", "listener".into()),
+                    ("target", "udp://127.0.0.1:53".into()),
+                ],
+            ),
+            (
+                "cert_expiring",
+                vec![
+                    ("days", 5_i64.into()),
+                    ("kind", "listener".into()),
+                    ("target", "tls://127.0.0.1:853".into()),
+                ],
+            ),
+            (
+                "cert_expired",
+                vec![
+                    ("days", 2_i64.into()),
+                    ("kind", "listener".into()),
+                    ("target", "https://127.0.0.1:443/dns-query".into()),
+                ],
+            ),
+            ("node_down", vec![("seconds", 40_u64.into())]),
+            (
+                "sync_lag",
+                vec![("seconds", 90_u64.into()), ("versions", 2_u64.into())],
+            ),
+            (
+                "cluster_pinned",
+                vec![
+                    ("by", "alice".into()),
+                    ("reason", "bake".into()),
+                    ("since", "2026-11-30T10:00:00Z".into()),
+                    ("version", "3.124".into()),
+                ],
+            ),
+            ("rollout_stuck", vec![("seconds", 900_u64.into())]),
+        ];
+        for (code, params) in want {
+            let got = all.iter().find(|r| r.code == code).unwrap();
+            let params: BTreeMap<String, P> =
+                params.into_iter().map(|(k, v)| (k.to_owned(), v)).collect();
+            assert_eq!(got.params, params, "{code}");
+            assert!(got.params.len() <= 4, "{code}");
+        }
+        assert!(
+            !all.iter()
+                .find(|r| r.code == "list_failing")
+                .unwrap()
+                .params
+                .values()
+                .any(|v| *v == P::from("HTTP 404")),
+            "a list's error isn't a parameter"
+        );
+        // Not serving: its listeners aren't bound, or every listener fails its probe.
+        let mut down = local(&[], &[]);
+        down.serving = false;
+        let r = local_reasons(&down);
+        assert_eq!(r[0].params.get("cause"), Some(&P::from("not_bound")));
+        let dead = [
+            probe("udp://127.0.0.1:53", true, 2, None),
+            probe("tcp://127.0.0.1:53", true, 2, None),
+        ];
+        let mut l = local(&[], &[]);
+        l.probes = &dead;
+        let r = local_reasons(&l);
+        let ns = r.iter().find(|r| r.code == "not_serving").unwrap();
+        assert_eq!(ns.params.get("cause"), Some(&P::from("probes_fail")));
+        assert_eq!(ns.params.get("listeners"), Some(&P::from(2_u64)));
     }
 
     // REQ: FLT-017 (ADR-150) — a watcher's table older than 15 minutes degrades, with the
