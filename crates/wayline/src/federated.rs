@@ -1426,7 +1426,9 @@ impl Backend for Federated {
     }
     // REQ: OBS-028, CLU-007 (ADR-219) — a node's scope: its rows wherever they are kept. A read of
     // its own, as `scoped` makes: the nodes it didn't reach are neither another read's list nor
-    // replace it.
+    // replace it. Since it calls `own.node_log(..)`, not a method of `self`, the CLU-004 guard
+    // (`federated_guard_tests.rs`) no longer counts it as federating and doesn't check its callers:
+    // its one caller, `wayline-api`'s `queries` handler, calls it inside `blocking(..)`.
     fn node_queries(
         &self,
         scope: &str,
