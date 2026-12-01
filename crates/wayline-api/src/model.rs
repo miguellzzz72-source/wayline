@@ -572,13 +572,23 @@ pub struct QueryRow {
     /// When the query arrived (RFC 3339, milliseconds).
     pub time: String,
     pub ts_unix_micros: u64,
-    /// Client address.
+    /// The address the query came from (for a device recognized by client ID behind a proxy or a
+    /// tunnel, the proxy's or the tunnel's).
     pub client: String,
     /// The name shown for the client: a configured device's name, else what the router or mDNS
     /// reports for the address (or a Kubernetes workload's `namespace/kind/name`). Only a
     /// configured device's name works in a quick rule's `devices`; use the address for the others.
+    /// With `byClientId`, the device recognized by client ID that the query was recognized as, found
+    /// from this node's history of which device each number was; `client` stays the address.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub client_name: Option<String>,
+    /// REQ: OBS-001, API-010 (ADR-231) — `clientName` is a configured device that has a client ID,
+    /// found from this node's history of which device each number was: only for a row read from this
+    /// node's own query log (not a row another node shipped here), and not at query-log privacy
+    /// level 2 and above. A row older than the history, or from before the device had an ID, is not
+    /// named this way (it shows the address's name, if any). Absent when false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub by_client_id: bool,
     /// The client's primary group.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub group: Option<String>,

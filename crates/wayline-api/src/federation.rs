@@ -591,6 +591,7 @@ mod tests {
             ts_unix_micros: ts,
             client: "192.168.1.2".into(),
             client_name: None,
+            by_client_id: false,
             group: None,
             name: name.into(),
             qtype: "A".into(),

@@ -14,12 +14,12 @@ use wayline_telemetry::{Proto, QueryEvent, Status};
 use super::local_access_tests::Node;
 
 /// The proxy (a tunnel, a reverse proxy) every device recognized by its ID comes through.
-const PROXY: [u8; 4] = [10, 0, 0, 1];
+pub(super) const PROXY: [u8; 4] = [10, 0, 0, 1];
 /// The TV, recognized by its own address.
-const TV: [u8; 4] = [10, 0, 0, 20];
+pub(super) const TV: [u8; 4] = [10, 0, 0, 20];
 
 /// `phone-a` is recognized by its ID only; `phone-b` by an ID or its address; `tv` by its address.
-const BASE: &str = r#"
+pub(super) const BASE: &str = r#"
 [[group]]
 name = "default"
 lists = []
@@ -41,11 +41,11 @@ groups = ["default"]
 "#;
 
 /// The configured index + 1 of each device, as the pipeline stores it in an event.
-const PHONE_A: u32 = 1;
-const PHONE_B: u32 = 2;
-const TV_REF: u32 = 3;
+pub(super) const PHONE_A: u32 = 1;
+pub(super) const PHONE_B: u32 = 2;
+pub(super) const TV_REF: u32 = 3;
 
-fn config(toml: &str) -> wayline_config::Config {
+pub(super) fn config(toml: &str) -> wayline_config::Config {
     wayline_config::Loader::new()
         .toml_str("t.toml", toml)
         .env(Vec::<(String, String)>::new())
@@ -56,8 +56,21 @@ fn config(toml: &str) -> wayline_config::Config {
 
 /// A node over `toml`, whose policy has its devices.
 pub(super) fn node(toml: &str) -> Node {
+    node_with(toml, false)
+}
+
+/// [`node`] with the query log on: `/queries` reads the segments a test writes under `<data>/qlog`.
+pub(super) fn logging_node(toml: &str) -> Node {
+    node_with(toml, true)
+}
+
+fn node_with(toml: &str, logging: bool) -> Node {
     let cfg = config(toml);
-    let n = Node::new(cfg.clone());
+    let n = if logging {
+        Node::new_logging(cfg.clone())
+    } else {
+        Node::new(cfg.clone())
+    };
     n.src.pipeline.reload(
         std::sync::Arc::new(wayline_upstream::Router::default()),
         crate::pipeline::Policy {
@@ -249,8 +262,9 @@ async fn obs_001_a_source_inside_the_device_prefix_counts_as_one_fixed_value() {
 
 // REQ: API-010, OBS-029, OBS-031, OBS-034 (ADR-218, conditions 2 and 9) — a device recognized by
 // client ID is given by its name: its heatmap and its rhythm answer for it (and name it, never by
-// its key); its day, read from the query log, refuses with the reason until the query log names
-// such devices. An `id:` value is refused the same way whether or not a device has that ID.
+// its key); its day, read from the query log by its name, refuses with the reason (the query log
+// can't be read by such a name yet). An `id:` value is refused the same way whether or not a device
+// has that ID.
 #[tokio::test]
 async fn api_010_device_name_works_as_client_for_heatmap_rhythm_timeline() {
     let n = node(BASE);
@@ -361,7 +375,7 @@ async fn obs_003_privacy_two_hides_client_id_devices() {
 /// Only the ID and what an ID would hash to (the first hex digits of BLAKE3 of the ID, and an
 /// address made from them) are absent from `text`: for the stores that keep the devices' keys
 /// (made from their names), the history file and the rollups' client lists.
-fn no_id_or_its_hash(text: &str, what: &str) {
+pub(super) fn no_id_or_its_hash(text: &str, what: &str) {
     for id in ["fake-alpha-1", "s3cret-xyz"] {
         assert!(!text.contains(id), "{what}: an ID in {text}");
         let h = blake3::hash(id.as_bytes());
@@ -404,7 +418,7 @@ async fn mcp(n: &Node, tool: &str, args: serde_json::Value) -> String {
 #[tokio::test]
 #[allow(clippy::too_many_lines)] // one walk over every read that could show an ID
 async fn obs_001_no_client_id_leaves_the_configuration_views() {
-    let n = node(BASE);
+    let n = logging_node(BASE);
     feed(
         &n,
         &[
@@ -414,12 +428,37 @@ async fn obs_001_no_client_id_leaves_the_configuration_views() {
         ],
     );
     let data = std::path::PathBuf::from(n.data());
+    // The history, and rows in the query log that it names (REQ: OBS-001, API-010; ADR-231): the
+    // log's own answers show a device's name, never an ID, a key or a hash.
+    let now = crate::client_ids::now_us();
     crate::client_ids::record_change(
+        &n.src.client_history,
         &data,
-        crate::client_ids::now_us(),
+        now - 600_000_000,
         crate::client_ids::refs(&n.src.pipeline.current().policy.clients),
         30,
     );
+    {
+        let mut b = wayline_store::qlog::Builder::spawn(wayline_store::qlog::Settings {
+            dir: data.join("qlog"),
+            node: 0,
+            privacy: 0,
+            flush_interval: std::time::Duration::from_secs(3600),
+            fsync: false,
+            retention_days: 30,
+            retention_bytes: u64::MAX,
+            rotate_after: None,
+        })
+        .unwrap();
+        let wire = wayline_proto::NameBuf::from_presentation("example.com").unwrap();
+        for (i, client_ref) in [PHONE_A, PHONE_B, TV_REF, 0].into_iter().enumerate() {
+            let i = u64::try_from(i).unwrap();
+            b.push(
+                &ev(v4(PROXY), client_ref, now - 300_000_000 + i),
+                wire.as_wire(),
+            );
+        }
+    }
     for path in [
         "/api/v1/stats/top?kind=clients&hour=current",
         "/api/v1/stats/top?kind=clients&hour=rolling",
@@ -435,6 +474,8 @@ async fn obs_001_no_client_id_leaves_the_configuration_views() {
         "/api/v1/clients/phone-b/timeline",
         "/api/v1/queries?client=phone-b",
         "/api/v1/queries?client=id:s3cret-xyz",
+        "/api/v1/queries?limit=50",
+        "/api/v1/queries?from=-1h&name=example.com&match=exact",
         "/api/v1/analytics/anomalies",
         "/api/v1/analytics/new-domains",
         "/api/v1/analytics/new-domains?client=phone-b",
@@ -469,6 +510,7 @@ async fn obs_001_no_client_id_leaves_the_configuration_views() {
         ),
         ("device_timeline", serde_json::json!({"client": "phone-b"})),
         ("search_queries", serde_json::json!({"client": "phone-b"})),
+        ("search_queries", serde_json::json!({"limit": 50})),
         ("identify_device", serde_json::json!({"client": "phone-b"})),
         ("find_anomalies", serde_json::json!({})),
     ] {
@@ -527,8 +569,9 @@ async fn obs_001_no_client_id_leaves_the_configuration_views() {
 // REQ: API-010, OBS-034, OBS-003, AGT-012 (ADR-218, condition 9) — every read that takes a
 // `client` either works for a device recognized by client ID, given by its name, or refuses with
 // the reason: the reads from the query log (a device's day, the query log, the live tail, vqlog,
-// a device's flow, the profile's recent queries) say it isn't available until the query log names
-// such devices; explain and drills, which act on an address, say so; the analytics reads work.
+// a device's flow, the profile's recent queries) say they can't take such a device by its name yet
+// (the query log's rows do show its name); explain and drills, which act on an address, say so; the
+// analytics reads work.
 #[tokio::test]
 async fn api_010_client_id_device_reads_work_or_refuse_with_the_reason() {
     let n = node(BASE);

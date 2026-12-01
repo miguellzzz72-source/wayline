@@ -4333,6 +4333,7 @@ mod name_tests {
             ts_unix_micros: 1,
             client: client.into(),
             client_name: name.map(str::to_owned),
+            by_client_id: false,
             group: None,
             name: "example.com".into(),
             qtype: "A".into(),
@@ -4375,6 +4376,34 @@ mod name_tests {
             2,
             "each address is looked up once; text that isn't one, never"
         );
+    }
+
+    // REQ: OBS-003, API-010 (ADR-231) — the name a newer peer put on a row of a device recognized
+    // by client ID (found from that node's own history) stays as it came, with `byClientId`: the
+    // entry node's name for the proxy's address never replaces it.
+    #[test]
+    fn obs_003_a_newer_peers_device_name_is_kept_by_the_entry_node() {
+        let mut rows = vec![QueryRow {
+            by_client_id: true,
+            ..row("10.0.0.1", Some("phone-a"))
+        }];
+        name_rows(&mut rows, |_| Some("the-proxy".to_owned()));
+        assert_eq!(rows[0].client_name.as_deref(), Some("phone-a"));
+        assert!(rows[0].by_client_id);
+    }
+
+    // REQ: OBS-003, OBS-001 (ADR-231, ADR-040) — the entry node names a peer's rows by their address
+    // alone: a row of the API carries no `client_ref`, and the entry node's history is of its own
+    // device list, so a device it has at `client_ref` 3 never names a peer's row. The proxy's row from
+    // a peer stays unnamed and untagged.
+    #[test]
+    fn obs_003_a_peers_rows_are_not_named_by_the_entry_nodes_history() {
+        let mut rows = vec![row("10.0.0.1", None)];
+        name_rows(&mut rows, |ip| {
+            (ip == IpAddr::from([10, 0, 0, 20])).then(|| "tv".to_owned())
+        });
+        assert_eq!(rows[0].client_name, None);
+        assert!(!rows[0].by_client_id);
     }
 }
 
