@@ -676,7 +676,7 @@
           {
             "name": "client",
             "in": "query",
-            "description": "Only this device (its address).",
+            "description": "Only this device: its address, or the name of a device recognized by client ID. A client\nID itself is refused (`client_id_given`).",
             "required": false,
             "schema": {
               "type": "string"
@@ -706,6 +706,16 @@
           },
           "400": {
             "description": "Invalid request: problem+json says which parameter and how to fix it.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "`client_id_given`: a client ID was given as `client` (a device recognized by client ID is given by its name).",
             "content": {
               "application/json": {
                 "schema": {
@@ -837,6 +847,16 @@
           },
           "400": {
             "description": "Invalid request: problem+json says what's wrong in the query and how to fix it.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "`client_id_device_unsupported`: a `client` condition names a device recognized by client ID (the query log keeps the addresses its queries came from); `client_id_given`: a client ID was given.",
             "content": {
               "application/json": {
                 "schema": {
@@ -2306,7 +2326,7 @@
           "config"
         ],
         "summary": "What one device looks like, and why (OBS-025).",
-        "description": "`id` is the device's address, or a named device's name: its first address key (one seen in\nthe last day first), or, for a device named only by its MAC, an address where that MAC is\nrecognized as the device now (REQ: FLT-006, ADR-211; `client` says which; `not_seen` with the\nname when there is none). The answer carries the evidence: the signature's domains the device talked to and their weights, the\nMAC prefix and vendor, the announced name that matched, every name and domain seen, and a\nrunner-up within 0.1 (\"could also be …\"). `available: false` with `reason`: `disabled`,\n`privacy_level`, or `not_seen` (no queries from it in the last day).",
+        "description": "`id` is the device's address, or a named device's name: its first address key (one seen in\nthe last day first), or, for a device named only by its MAC, an address where that MAC is\nrecognized as the device now (REQ: FLT-006, ADR-211; `client` says which; `not_seen` with the\nname when there is none). The answer carries the evidence: the signature's domains the device talked to and their weights, the\nMAC prefix and vendor, the announced name that matched, every name and domain seen, and a\nrunner-up within 0.1 (\"could also be …\"). `available: false` with `reason`: `disabled`,\n`privacy_level`, `not_seen` (no queries from it in the last day), or `client_id` (a device\nrecognized by client ID, given by its name: it isn't classified; REQ: API-010, ADR-218).",
         "operationId": "identity",
         "parameters": [
           {
@@ -2339,6 +2359,16 @@
                 }
               }
             }
+          },
+          "422": {
+            "description": "`client_id_given`: a client ID was given (a device is given by its name).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
           }
         }
       }
@@ -2349,7 +2379,7 @@
           "stats"
         ],
         "summary": "How a device's queries are spaced (OBS-031).",
-        "description": "For each registrable domain the anomaly engine tracks for the device (up to 16 per node),\nthe gaps between its queries as counts in 24 log-spaced bins (`binsS`: under 1 s, then\n1–1.5 s, 1.5–2.2 s, … up to 7,290 s and longer): `hour` (this hour) and `recent` (each hour's\nclose halves it and adds that hour). `dominantBin` and `dominantSharePct` say how regular it\nis (a time-sync loop every 2.5 s puts nearly everything in bin 3, 2.2–3.3 s), `period` says it\nin words, `knownPeriodic` that it was periodic while the device was learning (usual), and\n`regularHours` how long the beacon detector has found it regular (4 reports a new beacon).\nEvery node's, summed by domain. `id` is an address, or a named device's name: its first address\nkey, or, for a device named only by its MAC, an address where that MAC is recognized as the\ndevice now (REQ: FLT-006, ADR-211; `client` says which; 404 when there is none). Needs the\nanomaly engine (`available: false`, `reason: disabled` without it), which runs only at\nquery-log privacy level 0. `bins=false` leaves the bins out. Example:\n`GET /api/v1/clients/192.168.2.14/rhythm`.",
+        "description": "For each registrable domain the anomaly engine tracks for the device (up to 16 per node),\nthe gaps between its queries as counts in 24 log-spaced bins (`binsS`: under 1 s, then\n1–1.5 s, 1.5–2.2 s, … up to 7,290 s and longer): `hour` (this hour) and `recent` (each hour's\nclose halves it and adds that hour). `dominantBin` and `dominantSharePct` say how regular it\nis (a time-sync loop every 2.5 s puts nearly everything in bin 3, 2.2–3.3 s), `period` says it\nin words, `knownPeriodic` that it was periodic while the device was learning (usual), and\n`regularHours` how long the beacon detector has found it regular (4 reports a new beacon).\nEvery node's, summed by domain. `id` is an address, or a named device's name: its first address\nkey, or, for a device named only by its MAC, an address where that MAC is recognized as the\ndevice now (REQ: FLT-006, ADR-211; `client` says which; 404 when there is none). A device\nrecognized by client ID is given by its name and read under its own key, whatever addresses its\nqueries came from (REQ: API-010, ADR-218; `client` is its name). Needs the\nanomaly engine (`available: false`, `reason: disabled` without it), which runs only at\nquery-log privacy level 0. `bins=false` leaves the bins out. Example:\n`GET /api/v1/clients/192.168.2.14/rhythm`.",
         "operationId": "client_rhythm",
         "parameters": [
           {
@@ -2393,7 +2423,7 @@
             }
           },
           "422": {
-            "description": "`privacy_level`: the query log's privacy level hides devices and names.",
+            "description": "`privacy_level`: the query log's privacy level hides devices and names; `client_id_given`: a client ID was given (a device is given by its name).",
             "content": {
               "application/json": {
                 "schema": {
@@ -2486,7 +2516,7 @@
             }
           },
           "422": {
-            "description": "`privacy_level`: the query log's privacy level hides devices.",
+            "description": "`privacy_level`: the query log's privacy level hides devices; `client_id_device_unsupported`: a device recognized by client ID (the query log keeps the addresses its queries came from); `client_id_given`: a client ID was given (a device is given by its name).",
             "content": {
               "application/json": {
                 "schema": {
@@ -2744,7 +2774,7 @@
           "system"
         ],
         "summary": "Compare the nodes.",
-        "description": "Every node side by side over the same window: answered count, q/s, SERVFAIL share, slow\nshare, from-cache share, upstream failure share (each with a Wilson 95 % interval), p50 and\np99 (from the latency histograms), and per-node sparkline series. `findings` names a node\nthat deviates from the others (`odd`: robust z ≥ 3 against the others' median and MAD with\nthree or more nodes, non-overlapping intervals with two) with the time it started\n(`oddSince`), and `note`s a node that only looks worse because it has the same bad count on a\nmuch smaller base. Use it to answer \"is something odd with that node?\". Nodes that didn't\nanswer are in `missingNodes`. Example: `GET /api/v1/cluster/compare?from=-24h`.",
+        "description": "Every node side by side over the same window: answered count, q/s, SERVFAIL share, slow\nshare, from-cache share, upstream failure share (each with a Wilson 95 % interval), p50 and\np99 (from the latency histograms), and per-node sparkline series. `findings` names a node\nthat deviates from the others (`odd`: robust z ≥ 3 against the others' median and MAD, with\nthree or more nodes) with the time it started (`oddSince`), and `note`s a node that only looks\nworse because it has the same bad count on a much smaller base. With exactly two nodes that\nhave a base for a metric, a difference by more than chance (non-overlapping intervals and a\nfloored gap) is `differs`, with the same evidence and `oddSince`: clients pick their resolver,\nso two nodes see different clients, and `differs` is not a fault. `slowMs` is the latency\nobjective's threshold. Use it to answer \"is something odd with that node?\". Nodes that didn't\nanswer are in `missingNodes`. Example: `GET /api/v1/cluster/compare?from=-24h`.",
         "operationId": "cluster_compare",
         "parameters": [
           {
@@ -3542,7 +3572,7 @@
           "config"
         ],
         "summary": "Devices found on the network (API-010; T8.2, T8.3).",
-        "description": "The DHCP clients of the routers Wayline reads (`[[router]]`: UniFi, OPNsense, FRITZ!Box), then the\nnames devices announce over mDNS (`[clients] mdns`), each with the name the device has in\nWayline. Wayline doesn't run a DHCP server itself (ADR-091); the path keeps its name\nbecause these are the router's DHCP leases.",
+        "description": "The DHCP clients of the routers Wayline reads (`[[router]]`: UniFi, OPNsense, MikroTik,\nFRITZ!Box), then the names devices announce over mDNS (`[clients] mdns`), each with the name\nthe device has in Wayline. Wayline doesn't run a DHCP server itself (ADR-091); the\npath keeps its name because these are the router's DHCP leases.",
         "operationId": "dhcp_leases",
         "responses": {
           "200": {
@@ -4022,6 +4052,16 @@
           },
           "400": {
             "description": "Invalid request: problem+json says which parameter and how to fix it.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "`client_id_device_unsupported`: `client` names a device recognized by client ID (an explanation is asked as if from an address); `client_id_given`: a client ID was given.",
             "content": {
               "application/json": {
                 "schema": {
@@ -5366,7 +5406,7 @@
             }
           },
           "422": {
-            "description": "Unusable targets, length, or reason (`drill_targets`).",
+            "description": "Unusable targets, length, or reason (`drill_targets`; a device recognized by client ID can't be a target yet), or a client ID given as a target (`client_id_given`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -5873,7 +5913,7 @@
           {
             "name": "client",
             "in": "query",
-            "description": "Client IP address.",
+            "description": "Client IP address. A device recognized by client ID, given by its name, is refused with\nthe reason (`client_id_device_unsupported`: the query log keeps the addresses its queries\ncame from); a client ID itself too (`client_id_given`).",
             "required": false,
             "schema": {
               "type": "string"
@@ -6013,7 +6053,7 @@
           {
             "name": "scope",
             "in": "query",
-            "description": "`cluster` (default, every node), `site:<name>`, `node:<name or ID>`, or `node:local`\n(this node). Federated reads list nodes that didn't answer in `missingNodes`.",
+            "description": "`cluster` (default, every node), `site:<name>`, `node:<name or ID>`, or `node:local`\n(this node). Federated reads list nodes that didn't answer in `missingNodes`. A node's\nscope is that node's rows wherever they are kept: what a node in ship mode delivered to\nanother node is included, and what other nodes delivered to it is not (ADR-219).",
             "required": false,
             "schema": {
               "type": "string"
@@ -6042,6 +6082,16 @@
           },
           "400": {
             "description": "Invalid request: problem+json says which parameter and how to fix it.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "`client_id_device_unsupported`: `client` names a device recognized by client ID (the query log keeps the addresses its queries came from); `client_id_given`: a client ID was given.",
             "content": {
               "application/json": {
                 "schema": {
@@ -6218,6 +6268,16 @@
           },
           "400": {
             "description": "Invalid request: problem+json says which parameter and how to fix it.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "`client_id_device_unsupported`: `client` names a device recognized by client ID (the stream shows the addresses its queries came from); `client_id_given`: a client ID was given.",
             "content": {
               "application/json": {
                 "schema": {
@@ -6655,7 +6715,7 @@
           "config"
         ],
         "summary": "Add or change a router integration (T8.2, API-002).",
-        "description": "The body has the same fields as `[[router]]` (the name comes from the path), e.g. a UniFi\nconsole: `{\"type\": \"unifi\", \"url\": \"https://192.168.1.1\", \"api_key\": \"…\",\n\"tls_insecure_skip_verify\": true}`. `type = \"fritzbox\"` is taken only with a `username` and its\n`password` (one read without a sign-in is configuration file only). The UniFi API key, the\nOPNsense key and secret, or a UniFi or FRITZ!Box password are sent as `api_key`, `api_secret`,\nand `password`: Wayline writes\neach to a new file only it can read under `<data_dir>/secrets/` on this node and stores that\nfile's path. The value itself is never stored, logged, or returned; with an `Idempotency-Key`,\nthe record kept for a retry holds only a keyed hash of it, for a day (ADR-181). A pasted key goes only\nto an `https://` address (or a loopback one), and with `tls_insecure_skip_verify` only to an\naddress written as a number, not a host name. The body names no key file (`api_key_file`, …)\nbut the router's own, sent back unchanged at the same address: paste the key instead (a file\nelsewhere, such as a Docker or Kubernetes secret, is named in the config file); with a pasted\nvalue, the file named for it is replaced. Leave a credential out to keep the current one,\nunless the type, address, site, or TLS settings change: then it must be entered again. Admins\nonly: an administrator's own sign-in or an admin API token; agent tokens can't. The routers\nare read again within 5 seconds after the reads in progress end; a router the config files\ndefine is overridden until this one is deleted. A key left out with none of its own is\nrefused (422) by the name to paste (`api_key`, `api_secret`, `password`). A FRITZ!Box\n(`\"type\": \"fritzbox\"`, with `client_subnets`) signs in here: a `username` and its `password`;\none read without a sign-in is a `[[router]]` entry in the config file (422).",
+        "description": "The body has the same fields as `[[router]]` (the name comes from the path), e.g. a UniFi\nconsole: `{\"type\": \"unifi\", \"url\": \"https://192.168.1.1\", \"api_key\": \"…\",\n\"tls_insecure_skip_verify\": true}`. `type = \"fritzbox\"` is taken only with a `username` and its\n`password` (one read without a sign-in is configuration file only). The UniFi API key, the\nOPNsense key and secret, or a UniFi, MikroTik or FRITZ!Box password are sent as `api_key`,\n`api_secret`, and `password`: Wayline writes\neach to a new file only it can read under `<data_dir>/secrets/` on this node and stores that\nfile's path. The value itself is never stored, logged, or returned; with an `Idempotency-Key`,\nthe record kept for a retry holds only a keyed hash of it, for a day (ADR-181). A pasted key goes only\nto an `https://` address (or a loopback one), and with `tls_insecure_skip_verify` only to an\naddress written as a number, not a host name. The body names no key file (`api_key_file`, …)\nbut the router's own, sent back unchanged at the same address: paste the key instead (a file\nelsewhere, such as a Docker or Kubernetes secret, is named in the config file); with a pasted\nvalue, the file named for it is replaced. Leave a credential out to keep the current one,\nunless the type, address, site, or TLS settings change: then it must be entered again. Admins\nonly: an administrator's own sign-in or an admin API token; agent tokens can't. The routers\nare read again within 5 seconds after the reads in progress end; a router the config files\ndefine is overridden until this one is deleted. A key left out with none of its own is\nrefused (422) by the name to paste (`api_key`, `api_secret`, `password`). A FRITZ!Box\n(`\"type\": \"fritzbox\"`, with `client_subnets`) signs in here: a `username` and its `password`;\none read without a sign-in is a `[[router]]` entry in the config file (422).",
         "operationId": "put_router",
         "parameters": [
           {
@@ -7628,7 +7688,7 @@
             }
           },
           "422": {
-            "description": "`privacy_level`: the privacy level hides devices.",
+            "description": "`privacy_level`: the privacy level hides devices; `client_id_device_unsupported`: a device recognized by client ID (its flow is read from the query log, which keeps the addresses its queries came from); `client_id_given`: a client ID was given.",
             "content": {
               "application/json": {
                 "schema": {
@@ -7691,7 +7751,7 @@
           {
             "name": "kind",
             "in": "query",
-            "description": "`network` (default), `client` (with `key` an address), or `name` (with `key` a name).",
+            "description": "`network` (default), `client` (with `key` an address, or the name of a device recognized\nby client ID), or `name` (with `key` a name).",
             "required": false,
             "schema": {
               "type": "string"
@@ -7700,7 +7760,7 @@
           {
             "name": "key",
             "in": "query",
-            "description": "The device's address or the name.",
+            "description": "The device's address (or, for a device recognized by client ID, its name: the answer's\n`key` is that name), or the name.",
             "required": false,
             "schema": {
               "type": "string"
@@ -7747,7 +7807,7 @@
             }
           },
           "422": {
-            "description": "`heatmap_window`: the window is too long for the grain, or a device or a name with a finer grain than hours; `privacy_level`: the privacy level hides names or devices.",
+            "description": "`heatmap_window`: the window is too long for the grain, or a device or a name with a finer grain than hours; `privacy_level`: the privacy level hides names or devices; `client_id_given`: a client ID was given (a device is given by its name).",
             "content": {
               "application/json": {
                 "schema": {
@@ -8251,7 +8311,7 @@
           "stats"
         ],
         "summary": "Top domains, blocked domains, NXDOMAIN names, or clients.",
-        "description": "Ranked by a Space-Saving sketch per hour: `count` is an upper bound and `errorBound` how\nfar it may be over. Example: `GET /api/v1/stats/top?kind=blocked&limit=10`. With\n`kind=domains&client=192.168.1.20`, one client's top domains (recently active clients only).\nWith `kind=clients&hour=rolling`, the clients of the last hour (60–65 minutes, whole\n5-minute slots) rather than of the clock hour, with exact counts (`errorBound` 0); with\n`group`, the clients whose settings come from that group.\nWith `from=-24h`, the hours the window overlaps, summed per key (stored hours and the\ncurrent one).",
+        "description": "Ranked by a Space-Saving sketch per hour: `count` is an upper bound and `errorBound` how\nfar it may be over. Example: `GET /api/v1/stats/top?kind=blocked&limit=10`. With\n`kind=domains&client=192.168.1.20`, one client's top domains (recently active clients only).\nWith `kind=clients&hour=rolling`, the clients of the last hour (60–65 minutes, whole\n5-minute slots) rather than of the clock hour, with exact counts (`errorBound` 0); with\n`group`, the clients whose settings come from that group.\nWith `from=-24h`, the hours the window overlaps, summed per key (stored hours and the\ncurrent one). A device recognized by client ID is one client row under its name\n(`byClientId`), whatever addresses its queries came from, and is given by that name as\n`client` (REQ: OBS-001, API-010; ADR-218).",
         "operationId": "stats_top",
         "parameters": [
           {
@@ -8285,7 +8345,7 @@
           {
             "name": "client",
             "in": "query",
-            "description": "Only this client's domains (an IP address; `kind=domains` only).",
+            "description": "Only this client's domains (an IP address, or the name of a device recognized by client\nID; `kind=domains` only). A client ID itself is refused (`client_id_given`).",
             "required": false,
             "schema": {
               "type": "string"
@@ -8341,6 +8401,16 @@
           },
           "400": {
             "description": "Invalid request: problem+json says which parameter and how to fix it.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "`client_id_given`: a client ID was given as `client` (a device recognized by client ID is given by its name).",
             "content": {
               "application/json": {
                 "schema": {
@@ -12482,7 +12552,9 @@
           "update_invalid",
           "update_channel",
           "update_in_progress",
-          "update_failed_recently"
+          "update_failed_recently",
+          "client_id_given",
+          "client_id_device_unsupported"
         ]
       },
       "ConfigChange": {
@@ -12806,7 +12878,7 @@
               "string",
               "null"
             ],
-            "description": "`disabled`, `privacy_level`, or `not_seen` (no queries from it in the last day)."
+            "description": "`disabled`, `privacy_level`, `not_seen` (no queries from it in the last day), or\n`client_id` (a device recognized by client ID, given by its name: it isn't classified;\nADR-218)."
           },
           "recognition": {
             "oneOf": [
@@ -15610,7 +15682,7 @@
                     "string",
                     "null"
                   ],
-                  "description": "`disabled`, `privacy_level`, or `not_seen` (no queries from it in the last day)."
+                  "description": "`disabled`, `privacy_level`, `not_seen` (no queries from it in the last day), or\n`client_id` (a device recognized by client ID, given by its name: it isn't classified;\nADR-218)."
                 },
                 "recognition": {
                   "oneOf": [
@@ -17014,6 +17086,10 @@
                 "errorBound"
               ],
               "properties": {
+                "byClientId": {
+                  "type": "boolean",
+                  "description": "For clients (REQ: OBS-001, API-010; ADR-218): a device recognized by client ID, counted\nunder its name whatever address its queries came from. `key` is then the device's name\n(give it as `client`); the query log, which keeps those addresses, can't be searched by it\nyet."
+                },
                 "byStatus": {
                   "oneOf": [
                     {
@@ -18330,6 +18406,7 @@
           "from",
           "to",
           "step",
+          "slowMs",
           "nodes",
           "findings",
           "partial"
@@ -18340,7 +18417,7 @@
             "items": {
               "$ref": "#/components/schemas/NodeFinding"
             },
-            "description": "`odd` findings first, then notes."
+            "description": "`odd` findings first, then `differs`, then notes."
           },
           "from": {
             "type": "string"
@@ -18362,6 +18439,12 @@
           "partial": {
             "type": "boolean",
             "description": "Some node had answers without latency counts (an older build's): its percentiles are\nmissing."
+          },
+          "slowMs": {
+            "type": "integer",
+            "format": "int32",
+            "description": "The latency objective's threshold in ms (`[slo] latency_ms`): answers slower than this count\nas slow. `GET /api/v1/queries?minLatencyMs=` lists the answers at least this slow.",
+            "minimum": 0
           },
           "step": {
             "type": "string",
@@ -18394,7 +18477,7 @@
           },
           "level": {
             "type": "string",
-            "description": "`odd` (it deviates from the others) or `note` (it looks worse only because its base is\nsmaller). Never an error: this is a lens, not a condition."
+            "description": "`odd` (it deviates from the others), `differs` (two nodes, ADR-219: their shares or\nlatencies differ by more than chance, which with two nodes usually follows which clients\neach node serves; not a fault), or `note` (it looks worse only because its base is smaller).\nNever an error: this is a lens, not a condition."
           },
           "metric": {
             "type": "string",
@@ -21568,6 +21651,10 @@
           "errorBound"
         ],
         "properties": {
+          "byClientId": {
+            "type": "boolean",
+            "description": "For clients (REQ: OBS-001, API-010; ADR-218): a device recognized by client ID, counted\nunder its name whatever address its queries came from. `key` is then the device's name\n(give it as `client`); the query log, which keeps those addresses, can't be searched by it\nyet."
+          },
           "byStatus": {
             "oneOf": [
               {

@@ -12,7 +12,6 @@
 //! never touches DNS answering (CLU-004): a dead cluster link only marks peers down.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -21,7 +20,6 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full, Limited, channel::Channel};
-use hyper::body::Incoming;
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
@@ -43,11 +41,16 @@ use crate::wire::{
     self, Body, Frame, Heartbeat, Hello, KeyShare, ManifestMsg, PROTOCOL, RpcRequest, RpcResponse,
 };
 
+#[path = "net_port.rs"]
+mod port;
+pub use port::{Limits, PortEnd, PortKind};
+
 /// Heartbeat interval; a peer silent for three intervals is down.
 pub const HEARTBEAT: Duration = Duration::from_secs(5);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// REQ: CLU-001 (ADR-212) — the cluster listener's HTTP/2 reset limits, set explicitly so a
-/// hyper or h2 update can't move them (the values it had before: h2's and hyper's defaults).
+/// hyper or h2 update can't move them (the values it had before: h2's and hyper's defaults),
+/// the same on both kinds of connection (`net_port.rs`).
 /// Streams the peer opened and reset that may wait at once to be taken up (the count drops as
 /// the listener takes them up); one more and the connection is closed (GOAWAY
 /// `ENHANCE_YOUR_CALM`).
@@ -713,6 +716,111 @@ pub enum BlobSource {
 /// Joins accepted per minute (T10.7): a rollout of a few dozen pods fits; a loop doesn't.
 const MAX_JOINS_PER_MINUTE: usize = 30;
 
+/// REQ: CLU-009, OBS-005 — why the cluster listener refused a join, as
+/// `wayline_cluster_join_refused_total` labels it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JoinRefusal {
+    /// Its secret is no join token still valid and isn't the bootstrap secret (`403`). It
+    /// doesn't count toward the joins accepted per minute.
+    Secret,
+    /// Its secret was accepted, but the minute's accepted joins (30) were all taken (`429`).
+    Limit,
+    /// The rest, on the node that holds the cluster CA: too large, unreadable, it asks for more
+    /// than its join token allows, or its certificate request can't be signed. (A join sent to a
+    /// node that doesn't hold the CA isn't counted.)
+    Request,
+}
+
+impl JoinRefusal {
+    /// Every reason, in the order [`Cluster::join_refusals`] gives them.
+    pub const ALL: [Self; 3] = [Self::Secret, Self::Limit, Self::Request];
+
+    /// The `reason` label.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Secret => "secret",
+            Self::Limit => "limit",
+            Self::Request => "request",
+        }
+    }
+
+    fn index(self) -> usize {
+        match self {
+            Self::Secret => 0,
+            Self::Limit => 1,
+            Self::Request => 2,
+        }
+    }
+}
+
+/// REQ: CLU-009, OBS-005 — one log line's gate: due the first time, then at most once a minute.
+/// The same gate as the DNS listeners' (`OncePerMinute` in `wayline-net`, private to that crate,
+/// which this one doesn't use). The caller brings the clock, so tests move it by hand.
+#[derive(Debug, Default)]
+struct OncePerMinute {
+    /// The clock at the last line, plus one: zero is "never".
+    last: AtomicU64,
+}
+
+impl OncePerMinute {
+    const EVERY_MS: u64 = 60_000;
+
+    /// Whether the line is due at `now_ms`: the first time, then once a minute has passed. Of
+    /// any number of threads that find it due together, exactly one is told so.
+    fn due(&self, now_ms: u64) -> bool {
+        let stamp = now_ms.saturating_add(1);
+        let last = self.last.load(Ordering::Acquire);
+        if last != 0 && stamp.saturating_sub(last) < Self::EVERY_MS {
+            return false;
+        }
+        self.last
+            .compare_exchange(last, stamp, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+}
+
+/// REQ: CLU-009, OBS-005 — the joins this node refused since it started, by reason, and each
+/// reason's log line: written for the first refusal, then at most once a minute, with the number
+/// refused since the last one. Atomics only.
+#[derive(Debug, Default)]
+struct JoinRefusals {
+    total: [AtomicU64; 3],
+    /// Refused since the reason's last line.
+    unlogged: [AtomicU64; 3],
+    lines: [OncePerMinute; 3],
+}
+
+impl JoinRefusals {
+    /// Counts one join refused for `why` at `now_ms` (the lines' clock). `Some(n)` when the
+    /// reason's line is due: `n` joins were refused for it since the last line, this one
+    /// included.
+    fn record(&self, why: JoinRefusal, now_ms: u64) -> Option<u64> {
+        let i = why.index();
+        self.total[i].fetch_add(1, Ordering::Relaxed);
+        self.unlogged[i].fetch_add(1, Ordering::Relaxed);
+        self.lines[i]
+            .due(now_ms)
+            .then(|| self.unlogged[i].swap(0, Ordering::Relaxed))
+    }
+
+    fn counts(&self) -> [(&'static str, u64); 3] {
+        JoinRefusal::ALL.map(|why| (why.label(), self.total[why.index()].load(Ordering::Relaxed)))
+    }
+}
+
+/// Milliseconds on a monotonic clock that starts with the first call: the clock of the join
+/// refusals' log lines (a wall clock set back would hold a line back).
+fn lines_ms() -> u64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    u64::try_from(
+        START
+            .get_or_init(std::time::Instant::now)
+            .elapsed()
+            .as_millis(),
+    )
+    .unwrap_or(u64::MAX)
+}
+
 /// Largest blob a replica accepts (FST shards of a few million names are ~5 MB).
 const MAX_BLOB: usize = 256 << 20;
 /// Blobs fetched at once.
@@ -738,6 +846,11 @@ pub struct Cluster {
     ephemeral: std::sync::atomic::AtomicBool,
     /// When recent joins were accepted (ms), for [`MAX_JOINS_PER_MINUTE`].
     joins: Mutex<std::collections::VecDeque<u64>>,
+    /// REQ: CLU-009, OBS-005 — the joins refused, by reason (`wayline_cluster_join_refused_total`).
+    join_refusals: JoinRefusals,
+    /// REQ: CLU-001, OBS-005 — the cluster port's connections, open and ended
+    /// (`wayline_cluster_port_connections`, `wayline_cluster_port_ended_total`).
+    port: port::PortStats,
     /// The newest manifest received from a peer (verified by whoever applies it).
     incoming: watch::Sender<Option<Arc<Signed>>>,
     /// This node's own stream to the primary (or to the node it fell back to), while it's up.
@@ -831,6 +944,8 @@ impl Cluster {
             withheld: Mutex::new(std::collections::HashSet::new()),
             ephemeral: std::sync::atomic::AtomicBool::new(false),
             joins: Mutex::new(std::collections::VecDeque::new()),
+            join_refusals: JoinRefusals::default(),
+            port: port::PortStats::default(),
             pending: Mutex::new(HashMap::new()),
             // T10.7 — not guessable from one process to the next.
             next_rpc: std::sync::atomic::AtomicU64::new(rand::random::<u64>() >> 1),
@@ -1007,29 +1122,33 @@ impl Cluster {
         let Some(m) = self.members().into_iter().find(|m| m.node_id == node_id) else {
             return;
         };
-        let mut nodes = self.identity.registry();
-        let known = nodes.iter().find(|n| n.node_id == node_id);
-        let rec = crate::node::NodeRecord {
-            node_id: m.node_id.clone(),
-            site: m.site.clone(),
-            // ADR-051, ADR-058 — eligibility was decided at join: a Hello can't raise it, so
-            // the key share never follows a peer's claim. REQ: CLU-005 (T10.7, ADR-143) — nor
-            // can a member the registry doesn't know (a resolver pod that left, or expired,
-            // and reconnected with its certificate) claim it back: it comes back as a plain
-            // ephemeral member, which expires again when it stops being heard from.
-            eligible: known.is_some_and(|n| n.eligible),
-            advertise: m.advertise.clone(),
-            joined: known.map_or_else(|| now_ms() / 1000, |n| n.joined),
-            // Set at join (ADR-056, CLU-009); Hello doesn't carry them.
-            witness: known.is_some_and(|n| n.witness),
-            ephemeral: known.is_none_or(|n| n.ephemeral),
-        };
-        if nodes.contains(&rec) {
-            return;
-        }
-        nodes.retain(|n| n.node_id != node_id);
-        nodes.push(rec);
-        if let Err(e) = self.identity.save_registry(&nodes) {
+        // REQ: CLU-001, CLU-009 — in one step with the registry's other writes (a join accepted
+        // meanwhile stays in it).
+        let stored = self.identity.update_registry(|nodes| {
+            let known = nodes.iter().find(|n| n.node_id == node_id);
+            let rec = crate::node::NodeRecord {
+                node_id: m.node_id.clone(),
+                site: m.site.clone(),
+                // ADR-051, ADR-058 — eligibility was decided at join: a Hello can't raise it, so
+                // the key share never follows a peer's claim. REQ: CLU-005 (T10.7, ADR-143) — nor
+                // can a member the registry doesn't know (a resolver pod that left, or expired,
+                // and reconnected with its certificate) claim it back: it comes back as a plain
+                // ephemeral member, which expires again when it stops being heard from.
+                eligible: known.is_some_and(|n| n.eligible),
+                advertise: m.advertise.clone(),
+                joined: known.map_or_else(|| now_ms() / 1000, |n| n.joined),
+                // Set at join (ADR-056, CLU-009); Hello doesn't carry them.
+                witness: known.is_some_and(|n| n.witness),
+                ephemeral: known.is_none_or(|n| n.ephemeral),
+            };
+            if nodes.contains(&rec) {
+                return false;
+            }
+            nodes.retain(|n| n.node_id != node_id);
+            nodes.push(rec);
+            true
+        });
+        if let Err(e) = stored {
             warn!("cluster: can't record {node_id} in the registry: {e}");
         }
     }
@@ -1206,28 +1325,31 @@ impl Cluster {
         let now = now_ms();
         let ttl_ms = u64::try_from(ttl.as_millis()).unwrap_or(u64::MAX);
         let members = self.members();
-        let mut nodes = self.identity.registry();
         let mut gone = Vec::new();
-        nodes.retain(|n| {
-            if !n.ephemeral {
-                return true;
-            }
-            // Last heard: from its stream, else when it joined, else when this node started.
-            let heard = members.iter().find(|m| m.node_id == n.node_id).map_or_else(
-                || (n.joined * 1000).max(self.started_ms),
-                |m| m.last_seen_ms,
-            );
-            let keep = members
-                .iter()
-                .any(|m| m.node_id == n.node_id && m.connected)
-                || now.saturating_sub(heard) < ttl_ms;
-            if !keep {
-                gone.push(n.node_id.clone());
-            }
-            keep
+        // REQ: CLU-001, CLU-009 — in one step with the registry's other writes (a join accepted
+        // meanwhile stays in it).
+        let _ = self.identity.update_registry(|nodes| {
+            nodes.retain(|n| {
+                if !n.ephemeral {
+                    return true;
+                }
+                // Last heard: from its stream, else when it joined, else when this node started.
+                let heard = members.iter().find(|m| m.node_id == n.node_id).map_or_else(
+                    || (n.joined * 1000).max(self.started_ms),
+                    |m| m.last_seen_ms,
+                );
+                let keep = members
+                    .iter()
+                    .any(|m| m.node_id == n.node_id && m.connected)
+                    || now.saturating_sub(heard) < ttl_ms;
+                if !keep {
+                    gone.push(n.node_id.clone());
+                }
+                keep
+            });
+            !gone.is_empty()
         });
         if !gone.is_empty() {
-            let _ = self.identity.save_registry(&nodes);
             let mut m = self.members.lock().unwrap_or_else(PoisonError::into_inner);
             for id in &gone {
                 m.remove(id);
@@ -1244,16 +1366,23 @@ impl Cluster {
         if !self.is_primary() {
             return Err("only the primary keeps the member list".into());
         }
-        let mut nodes = self.identity.registry();
-        match nodes.iter().find(|n| n.node_id == id) {
-            Some(n) if !n.ephemeral => {
-                return Err("only ephemeral members (resolver pods) leave this way".into());
-            }
-            Some(_) => {
-                nodes.retain(|n| n.node_id != id);
-                self.identity.save_registry(&nodes)?;
-            }
-            None => {}
+        // REQ: CLU-001, CLU-009 — in one step with the registry's other writes (a join accepted
+        // meanwhile stays in it).
+        let mut lasting = false;
+        self.identity
+            .update_registry(|nodes| match nodes.iter().find(|n| n.node_id == id) {
+                Some(n) if !n.ephemeral => {
+                    lasting = true;
+                    false
+                }
+                Some(_) => {
+                    nodes.retain(|n| n.node_id != id);
+                    true
+                }
+                None => false,
+            })?;
+        if lasting {
+            return Err("only ephemeral members (resolver pods) leave this way".into());
         }
         self.members
             .lock()
@@ -1319,7 +1448,7 @@ impl Cluster {
         if node == self.identity.meta.node_id {
             return Err(RemoveError::IsSelf);
         }
-        let mut nodes = self.identity.registry();
+        let nodes = self.identity.registry();
         let Some(rec) = nodes.iter().find(|n| n.node_id == node).cloned() else {
             return Err(RemoveError::Unknown);
         };
@@ -1331,6 +1460,9 @@ impl Cluster {
         if up && !force {
             return Err(RemoveError::Up);
         }
+        // The answer (voters after, automatic failover after) comes from the registry as read
+        // above. It is informational: with another removal at the same moment, it doesn't count
+        // that one. The writes below each change the files as they are when they run.
         let voters_after = nodes
             .iter()
             .filter(|n| n.node_id != node && n.voter())
@@ -1362,9 +1494,13 @@ impl Cluster {
         self.identity
             .add_removed(node)
             .map_err(RemoveError::Store)?;
-        nodes.retain(|n| n.node_id != node);
+        // REQ: CLU-001, CLU-009 — in one step with the registry's other writes (a join accepted
+        // meanwhile stays in it).
         self.identity
-            .save_registry(&nodes)
+            .update_registry(|nodes| {
+                nodes.retain(|n| n.node_id != node);
+                true
+            })
             .map_err(RemoveError::Store)?;
         self.members
             .lock()
@@ -1409,9 +1545,37 @@ impl Cluster {
             .map(|_| ())
     }
 
+    /// REQ: CLU-009, OBS-005 — counts a join refused for `why` and logs it: the first one, then
+    /// at most one line a minute for each reason, with how many were refused since the last.
+    /// `detail` says why for [`JoinRefusal::Request`] (text this node wrote). Returns the line it
+    /// wrote, or `None` when none was due.
+    fn join_refused(&self, why: JoinRefusal, detail: &str) -> Option<String> {
+        let n = self.join_refusals.record(why, lines_ms())?;
+        let line = match why {
+            JoinRefusal::Secret => format!(
+                "cluster: refused {n} join(s) whose secret is no join token still valid and isn't the bootstrap secret, since the last such line (counted in wayline_cluster_join_refused_total; logged at most once a minute)"
+            ),
+            JoinRefusal::Limit => format!(
+                "cluster: refused {n} join(s) because {MAX_JOINS_PER_MINUTE} joins were accepted in the last minute, since the last such line (counted in wayline_cluster_join_refused_total; logged at most once a minute)"
+            ),
+            JoinRefusal::Request => format!(
+                "cluster: refused {n} join request(s) since the last such line, the latest: {detail} (counted in wayline_cluster_join_refused_total; logged at most once a minute)"
+            ),
+        };
+        warn!(reason = why.label(), refused = n, "{line}");
+        Some(line)
+    }
+
+    /// REQ: CLU-009, OBS-005 — the joins this node refused since it started, by reason
+    /// (`(label, count)`, every reason), for `wayline_cluster_join_refused_total`.
+    pub fn join_refusals(&self) -> [(&'static str, u64); 3] {
+        self.join_refusals.counts()
+    }
+
     /// REQ: CLU-001, CLU-009 (T10.7) — whether another join may be accepted now: at most
     /// [`MAX_JOINS_PER_MINUTE`]. Every join is a new member with its own share of the shipped
-    /// query log's retention, and the bootstrap secret is in every resolver pod.
+    /// query log's retention, and the bootstrap secret is in every resolver pod. Only a join
+    /// whose secret was accepted asks ([`serve_join`]), so only accepted joins take a place.
     fn admit_join(&self, now_ms: u64) -> bool {
         let mut joins = self.joins.lock().unwrap_or_else(PoisonError::into_inner);
         while joins
@@ -2592,11 +2756,23 @@ impl Cluster {
     }
 }
 
+/// A body the cluster port reads: hyper's, or, on a connection without a member certificate, the
+/// one that tells the connection when it has come in whole (`net_port.rs`).
+trait FrameBody:
+    hyper::body::Body<Data = Bytes, Error = hyper::Error> + Send + Unpin + 'static
+{
+}
+
+impl<T> FrameBody for T where
+    T: hyper::body::Body<Data = Bytes, Error = hyper::Error> + Send + Unpin + 'static
+{
+}
+
 /// Reads frames from `body` into `cluster` until it ends, or until `switch` (when given) is
 /// notified; either way the peer is marked disconnected.
 async fn read_frames(
     cluster: &Arc<Cluster>,
-    body: Incoming,
+    body: impl FrameBody,
     mut peer: Option<String>,
     via: &'static str,
     echo: &EchoSlot,
@@ -2638,7 +2814,7 @@ async fn read_frames(
 
 async fn read_loop(
     cluster: &Arc<Cluster>,
-    mut body: Incoming,
+    mut body: impl FrameBody,
     peer: &mut Option<String>,
     via: &'static str,
     echo: &EchoSlot,
@@ -2784,7 +2960,7 @@ fn reply(status: StatusCode, text: String) -> Response<HttpBody> {
 }
 
 /// `POST /cluster/v1/ca` (CLU-009): the CA, with proof this node knows the bootstrap secret.
-async fn serve_ca(cluster: &Cluster, req: Request<Incoming>) -> Response<HttpBody> {
+async fn serve_ca(cluster: &Cluster, req: Request<impl FrameBody>) -> Response<HttpBody> {
     let (Some(secret), true) = (cluster.bootstrap_secret(), cluster.identity.holds_ca()) else {
         return reply(StatusCode::NOT_FOUND, "no bootstrap secret here".into());
     };
@@ -2792,7 +2968,10 @@ async fn serve_ca(cluster: &Cluster, req: Request<Incoming>) -> Response<HttpBod
         return reply(StatusCode::PAYLOAD_TOO_LARGE, "request too large".into());
     };
     let nonce = String::from_utf8_lossy(&body.to_bytes()).into_owned();
-    let ca_pem = cluster.identity.reload().ca_pem;
+    // REQ: CLU-009 — the CA alone, as `ca.crt` holds it now (a CA rotation changes it), not this
+    // node's whole identity. The secret above is still read at every call, so a rotated
+    // Kubernetes Secret applies without a restart.
+    let ca_pem = cluster.identity.ca_pem_now();
     let Ok(fp) = crate::pki::fingerprint(&ca_pem) else {
         return reply(StatusCode::INTERNAL_SERVER_ERROR, "CA unreadable".into());
     };
@@ -2808,55 +2987,76 @@ async fn serve_ca(cluster: &Cluster, req: Request<Incoming>) -> Response<HttpBod
     )
 }
 
+/// `POST /cluster/v1/join` (CLU-009): a node joins with a join token or the bootstrap secret and
+/// gets its certificate.
+///
+/// REQ: CLU-009 (T10.7) — a join is checked before it counts toward the joins accepted per
+/// minute. The secret comes first ([`Identity::join_grant`], which doesn't read the CA key): a
+/// join it refuses gets `403` and takes none of the minute's [`MAX_JOINS_PER_MINUTE`] places.
+/// Only a join with an accepted secret takes one ([`Cluster::admit_join`], `429` past the limit),
+/// and only then is its certificate issued ([`Identity::issue_join`]).
+async fn serve_join(cluster: &Cluster, req: Request<impl FrameBody>) -> Response<HttpBody> {
+    if !cluster.identity.holds_ca() {
+        return reply(
+            StatusCode::FORBIDDEN,
+            "this node can't issue certificates; join through the primary".into(),
+        );
+    }
+    let Ok(body) = Limited::new(req.into_body(), 64 * 1024).collect().await else {
+        cluster.join_refused(JoinRefusal::Request, "request too large");
+        return reply(StatusCode::PAYLOAD_TOO_LARGE, "request too large".into());
+    };
+    let Ok(jr) = serde_json::from_slice::<JoinRequest>(&body.to_bytes()) else {
+        cluster.join_refused(JoinRefusal::Request, "bad join request");
+        return reply(StatusCode::BAD_REQUEST, "bad join request".into());
+    };
+    let grant = match cluster
+        .identity
+        .join_grant(&jr, cluster.bootstrap_secret().as_deref())
+    {
+        Ok(grant) => grant,
+        Err(e) => {
+            cluster.join_refused(JoinRefusal::Secret, &e);
+            return reply(StatusCode::FORBIDDEN, e);
+        }
+    };
+    if !cluster.admit_join(now_ms()) {
+        cluster.join_refused(JoinRefusal::Limit, "");
+        return reply(
+            StatusCode::TOO_MANY_REQUESTS,
+            "too many nodes are joining; try again in a minute".into(),
+        );
+    }
+    // REQ: CLU-001, CLU-009 (T5.4c) — issued by the identity as it is on disk now, as a renewal is
+    // (`renew::answer`): after a CA rotation's switch the new CA signs (its key is `ca.key`, it
+    // comes first in `ca.crt`), and the answer carries the bundle as `ca.crt` holds it now.
+    match cluster.identity.reload().issue_join(&jr, grant) {
+        Ok(resp) => {
+            info!(node = %resp.node_id, site = %jr.site, "a node joined the cluster");
+            cluster.event(
+                "joined",
+                &resp.node_id,
+                format!("site {}, version {}", jr.site, jr.version),
+            );
+            reply(
+                StatusCode::OK,
+                serde_json::to_string(&resp).unwrap_or_default(),
+            )
+        }
+        Err(e) => {
+            cluster.join_refused(JoinRefusal::Request, &e);
+            reply(StatusCode::FORBIDDEN, e)
+        }
+    }
+}
+
 async fn handle(
     cluster: Arc<Cluster>,
     peer: Option<String>,
-    req: Request<Incoming>,
+    req: Request<impl FrameBody>,
 ) -> Response<HttpBody> {
     match (req.method(), req.uri().path()) {
-        (&Method::POST, "/cluster/v1/join") => {
-            if !cluster.identity.holds_ca() {
-                return reply(
-                    StatusCode::FORBIDDEN,
-                    "this node can't issue certificates; join through the primary".into(),
-                );
-            }
-            let body = match Limited::new(req.into_body(), 64 * 1024).collect().await {
-                Ok(b) => b.to_bytes(),
-                Err(_) => return reply(StatusCode::PAYLOAD_TOO_LARGE, "request too large".into()),
-            };
-            let Ok(jr) = serde_json::from_slice::<JoinRequest>(&body) else {
-                return reply(StatusCode::BAD_REQUEST, "bad join request".into());
-            };
-            if !cluster.admit_join(now_ms()) {
-                warn!("join refused: more than {MAX_JOINS_PER_MINUTE} joins in a minute");
-                return reply(
-                    StatusCode::TOO_MANY_REQUESTS,
-                    "too many nodes are joining; try again in a minute".into(),
-                );
-            }
-            match cluster
-                .identity
-                .accept_join(&jr, cluster.bootstrap_secret().as_deref())
-            {
-                Ok(resp) => {
-                    info!(node = %resp.node_id, site = %jr.site, "a node joined the cluster");
-                    cluster.event(
-                        "joined",
-                        &resp.node_id,
-                        format!("site {}, version {}", jr.site, jr.version),
-                    );
-                    reply(
-                        StatusCode::OK,
-                        serde_json::to_string(&resp).unwrap_or_default(),
-                    )
-                }
-                Err(e) => {
-                    warn!("join refused: {e}");
-                    reply(StatusCode::FORBIDDEN, e)
-                }
-            }
-        }
+        (&Method::POST, "/cluster/v1/join") => serve_join(&cluster, req).await,
         // REQ: CLU-009 — a node joining with the bootstrap secret asks for the CA first, and
         // trusts it only if this node proves it knows the secret too.
         (&Method::POST, "/cluster/v1/ca") => serve_ca(&cluster, req).await,
@@ -2971,17 +3171,32 @@ fn identities_of(signed: &Signed) -> Option<String> {
         .map(|b| b.hash)
 }
 
-/// Serves the cluster port until `stop` changes.
+/// Serves the cluster port until `stop` changes, with the production [`Limits`].
 pub async fn serve(
     cluster: Arc<Cluster>,
     addr: SocketAddr,
+    stop: watch::Receiver<bool>,
+) -> std::io::Result<()> {
+    serve_with_limits(cluster, addr, stop, Limits::default()).await
+}
+
+/// REQ: CLU-001, CLU-004 — serves the cluster port until `stop` changes. Each connection is
+/// served by `net_port.rs`: its TLS handshake within `limits`, then as a member connection or as
+/// one without a member certificate, with that kind's limits. Before anything is read from it, a
+/// new connection takes a place in the port's TLS pool (`admission.rs`), closing an older one when
+/// the pool is full.
+pub async fn serve_with_limits(
+    cluster: Arc<Cluster>,
+    addr: SocketAddr,
     mut stop: watch::Receiver<bool>,
+    limits: Limits,
 ) -> std::io::Result<()> {
     let listener = TcpListener::bind(addr).await?;
-    let mut tls = tokio_rustls::TlsAcceptor::from(
-        server_config(&cluster.identity).map_err(std::io::Error::other)?,
-    );
+    let mut tls = server_config(&cluster.identity).map_err(std::io::Error::other)?;
     let mut generation = cluster.cert_generation();
+    let admission = limits.admission();
+    let limits = Arc::new(limits);
+    let mut accepted = 0u64;
     info!(%addr, "cluster port listening");
     loop {
         let (sock, remote) = tokio::select! {
@@ -2991,40 +3206,26 @@ pub async fn serve(
                 continue;
             },
         };
+        accepted = accepted.wrapping_add(1);
+        // REQ: CLU-001, CLU-004 — the per-address check first, then the whole pool's; an older
+        // connection is closed to make room. Only when the places that could make room are all
+        // closing already is the new one closed instead.
+        let Some(place) = admission.enter(remote.ip(), accepted) else {
+            drop(sock);
+            cluster.port_end(PortEnd::UnauthenticatedLimit, &limits);
+            continue;
+        };
         // A renewed certificate is served from the next handshake on (T5.4c).
         if cluster.cert_generation() != generation {
             generation = cluster.cert_generation();
             match server_config(&cluster.identity.reload()) {
-                Ok(c) => tls = tokio_rustls::TlsAcceptor::from(c),
+                Ok(c) => tls = c,
                 Err(e) => warn!("cluster: renewed certificate unusable, keeping the old one: {e}"),
             }
         }
-        let (tls, cluster) = (tls.clone(), Arc::clone(&cluster));
+        let (tls, cluster, limits) = (Arc::clone(&tls), Arc::clone(&cluster), Arc::clone(&limits));
         tokio::spawn(async move {
-            let Ok(Ok(stream)) = tokio::time::timeout(CONNECT_TIMEOUT, tls.accept(sock)).await
-            else {
-                debug!(%remote, "cluster TLS handshake failed");
-                return;
-            };
-            let peer = stream
-                .get_ref()
-                .1
-                .peer_certificates()
-                .and_then(|c| c.first())
-                .and_then(peer_node_id);
-            let svc = hyper::service::service_fn(move |req| {
-                let (cluster, peer) = (Arc::clone(&cluster), peer.clone());
-                async move { Ok::<_, Infallible>(handle(cluster, peer, req).await) }
-            });
-            // REQ: CLU-001 (ADR-212) — the reset limits are the listener's own; a peer needs
-            // one long-lived stream and a few fetches, far under hyper's stream limit (200).
-            let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
-                .timer(TokioTimer::new())
-                .keep_alive_interval(Some(HEARTBEAT * 2))
-                .max_pending_accept_reset_streams(H2_MAX_PENDING_ACCEPT_RESET_STREAMS)
-                .max_local_error_reset_streams(H2_MAX_LOCAL_ERROR_RESET_STREAMS)
-                .serve_connection(TokioIo::new(stream), svc)
-                .await;
+            port::connection(&cluster, sock, remote, tls, &limits, place).await;
         });
     }
 }
@@ -3043,6 +3244,8 @@ fn authority(url: &str) -> Result<String, String> {
     })
 }
 
+/// A TLS connection to the cluster listener at `url`: the CA request, a join, a blob fetch, a
+/// look at the primary, a cluster stream.
 async fn tls_connect(
     url: &str,
     cfg: Arc<ClientConfig>,
@@ -3052,6 +3255,9 @@ async fn tls_connect(
         .await
         .map_err(|_| format!("{a}: timed out"))?
         .map_err(|e| format!("{a}: {e}"))?;
+    // REQ: CLU-001 — small writes go out at once: a joining node's request isn't held back a
+    // round trip behind the end of its TLS handshake (HTTP/2 frames its own writes).
+    let _ = tcp.set_nodelay(true);
     let name = ServerName::try_from(CLUSTER_NAME).map_err(|e| e.to_string())?;
     tokio::time::timeout(
         CONNECT_TIMEOUT,
@@ -3630,3 +3836,7 @@ mod tests;
 #[cfg(test)]
 #[path = "net_trust_tests.rs"]
 mod trust_tests;
+
+#[cfg(test)]
+#[path = "net_join_tests.rs"]
+mod join_tests;

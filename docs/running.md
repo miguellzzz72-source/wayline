@@ -863,6 +863,7 @@ args = ["--datacenter", "home"]
 ```
 - With `exec://`, Wayline starts the program and tells it where to listen in `WAYLINE_PLUGIN_SOCKET` (under `<data_dir>/plugins/`; `WAYLINE_UPSTREAM` has the upstream's name). If it exits, it's restarted after 1 s, then 2, 4, ... up to 60 s (back to 1 s once it has run for a minute). Its output goes to Wayline's log. It's stopped when the configuration changes or Wayline stops.
 - A plugin can't hurt the resolver: it's another process, every exchange has the upstream's timeout, and a dead plugin is a failing upstream like any other (health, breaker, the group's other members).
+- Queries carry the AD bit (RFC 6840 §5.7): build the answer's header rather than copying the query's, and set AD only on data the plugin validated. With [validation](#dnssec-validation) off, clients that set DO or AD see the plugin's AD bit.
 - **The health check asks a plugin the root's NS records (`. NS`)** about once a minute while no query uses it, so a plugin passes it only by answering that question with NOERROR (no records needed) or NXDOMAIN: a REFUSED or SERVFAIL counts as a failure, and on a node that sends it few queries the plugin then stays benched for longer (a plain server that refuses `. NS`, such as an authoritative-only one, belongs in a [stub zone](#stub-zones-the-zones-own-servers) instead, `"stub": true` through the API).
 - **Plugin upstreams are defined in the config file** (`wayline.toml`, the Helm values, or Git), since they name a program the node starts or a socket it connects to. The UI and the API refuse an upstream with `exec://`, `unix://` or `args`, and a forwarded domain with such a server, for every role, an administrator included (422, saying which field), and **Test it** (`POST /api/v1/checks/upstream`) refuses such a draft before anything is started (ADR-180).
 - **After upgrading,** a plugin upstream made earlier in the UI or the API isn't used: nothing is started for it, and an upstream of the same name in the config files is the one in effect. A forwarded domain made there keeps its other servers, under the same names (`forward:<domain>#<n>` counts a server's place among the domain's servers); with none left it isn't used, and its names go to the `default` upstream group (or a route that matches them). What named such an upstream is adjusted, so everything else made in the UI or the API stays in effect: an upstream group made there loses it as a member (left with none, the group isn't used, and the config files' group of that name, if any, is back; a `parallel` group races the members it has left, or with one uses `failover`), and a client group made there that sent its queries to a group that isn't used now goes to the config files' choice or the default. The node logs one warning for each of these, naming it, and a new change that names one of them (an upstream group's member, a client group's upstream group) is refused (422). The entries stay until you remove them (`DELETE /api/v1/upstreams/{name}` or `/api/v1/forwards/{domain}`); define the plugin in the config file instead. In a cluster, **upgrade the primary first**: a replica can't tell an entry an older primary made through the API from one in that primary's config files. On a primary that was promoted from a replica, such an entry can come with the configuration it was promoted with; `DELETE` answers 404 there, and you replace the upstream with a plain one of the same name instead (`PUT /api/v1/upstreams/{name}` with, say, a `udp://` URL).
@@ -1181,16 +1182,16 @@ match = ["10.0.5.0/24"]                  # no groups: its network's group, else 
 - **How a query's device is recognized,** first match wins: client ID (`id:…`, from the DoH URL path `/dns-query/<id>` or the DoT/DoH server name `<id>.dns.example.com`) → MAC address, from a trusted router's EDNS option or from the MAC table (the kernel's neighbor table, then the MAC addresses your routers report: see below) → exact IP → the most specific CIDR → `default`.
 - **MAC addresses** survive DHCP changes and IPv6 privacy addresses, which makes them the most dependable key for a home network. Where a query's MAC address comes from, in this order (the first that has one for the address wins):
   1. **The kernel's neighbor table** (ARP and IPv6 NDP), read every 60 s (`[clients] neighbor_refresh_secs`) while `[clients] neighbor_table` is on (the default). It only holds devices on the node's own subnets, and only with host networking (as on a Pi): in a container's bridge network or a Kubernetes pod, every query appears to come from the gateway.
-  2. **The MAC addresses this node's routers report** ([Names from your router](#names-from-your-router-unifi-opnsense-fritzbox)): UniFi's connected clients, OPNsense's DHCP leases, a FRITZ!Box's active hosts in its `client_subnets`.
+  2. **The MAC addresses this node's routers report** ([Names from your router](#names-from-your-router-unifi-opnsense-mikrotik-fritzbox)): UniFi's connected clients, OPNsense's DHCP leases, MikroTik's bound leases, a FRITZ!Box's active hosts in its `client_subnets`.
   3. **The ones another full cluster member's routers report.** Every node asks the members it has a direct stream to for what their routers know (once a minute, and every 5 seconds, for two minutes at most, until a member that reads a router has answered). A full member is one the cluster's member registry lists and that is not a resolver pod: what a node says about itself doesn't count. Replicas connect to the primary; under automatic failover (`failover = auto`, with three or more voters) the nodes that can be promoted also connect to each other, and in the default `manual` mode they don't. **A resolver pod connects to the primary alone**, so a pod gets the primary's own router view, not a replica's. A router read only by a replica reaches the primary (and, under automatic failover, the other voters), not the pods: **put the router's key on the primary** (and on the node a failover would promote).
 
   With a router on this node or on a member it hears, a device is also recognized by MAC where the kernel can't see it: in Docker's bridge network (rootful Docker on Linux, which keeps the device's address; rootless Docker, Podman and Docker Desktop hide it), in Kubernetes with `externalTrafficPolicy: Local` (the Helm chart's setting, which keeps the device's address; a pod through the primary's router), and on other VLANs. A device that has no entry in either table is recognized by its address, network or `default`, as before.
 - **When a router's MAC doesn't count.** The kernel's table always wins over a router for an address. The routers' lists are IPv4 only (a device's IPv6 queries are recognized by MAC only through the kernel's NDP table). A router's MAC for an address is left out, and the address recognized as it would be without it (by address, network or `default`), when:
   - the client is offline;
   - the router or two of its rows give the address more than one MAC, or one MAC at two or more addresses (a range extender or bridge that shares its MAC: its devices can't be told apart, so a device named by that MAC is recognized at none of them);
-  - UniFi gives only the address the client had before, not the one it has now;
+  - UniFi gives only the address the client had before, not the one it has now, or MikroTik a bound lease without its active address or MAC;
   - the row's MAC is empty, all zeros, or a multicast one;
-  - the router hasn't answered for 15 minutes. While a device is named by its MAC, each router is read at least every 10 minutes whatever its `interval_secs` says, so an answer is never much older than that, and a read that fails is tried again every 15 seconds, well before the 15 minutes are up (a FRITZ!Box whose reads fail in its host entries waits longer between tries, 15 seconds growing to 4 minutes, and still gets five tries inside the 15 minutes: see [Names from your router](#names-from-your-router-unifi-opnsense-fritzbox)). Another node's answer counts for 15 minutes too, and only if the node is listed in the member registry as a full cluster member (not a resolver pod, and not a node that merely says it is the primary) and runs this version.
+  - the router hasn't answered for 15 minutes. While a device is named by its MAC, each router is read at least every 10 minutes whatever its `interval_secs` says, so an answer is never much older than that, and a read that fails is tried again every 15 seconds, well before the 15 minutes are up (a FRITZ!Box whose reads fail in its host entries, and a MikroTik router that refuses a read, wait longer between tries, 15 seconds growing to 4 minutes, and still get five tries inside the 15 minutes: see [Names from your router](#names-from-your-router-unifi-opnsense-mikrotik-fritzbox)). Another node's answer counts for 15 minutes too, and only if the node is listed in the member registry as a full cluster member (not a resolver pod, and not a node that merely says it is the primary) and runs this version.
 
   A router never makes a device: a binding only identifies a `[[client]]` that lists that MAC in `match`. This node's own routers come first: an address they bind is theirs. For an address they don't bind, another member's answer is used only if every member that has one agrees and none of them withholds it. A MAC a member withholds still counts toward "one MAC at two addresses". The rows of a router that has gone silent for 15 minutes do not: they never veto fresh data on any node, so a device that moved while such a router stays configured is recognized at its new address; the node that reads that router keeps the stale row's own address withheld, and no other node does. The kernel's table has no such rule: behind a MAC-translating extender it holds one MAC at every address behind it, and a device named by that MAC is recognized at all of them; the naming dialog flags such a MAC as shared (several IPv4 addresses with one MAC: a device's IPv6 addresses are its own, not an extender's) and doesn't preselect it.
 - **A block on a device named by its MAC applies only while the MAC is vouched for.** A private address that changes, an extender, 15 minutes of router silence, a restart, or a pod that doesn't hear the router all send the device back to its address, network or `default`, and a block on its name stops applying (an allowance is just as lost). A restriction you must enforce belongs on its network's group (**Groups for your networks**), not on a MAC alone.
@@ -1224,6 +1225,24 @@ match = ["10.0.5.0/24"]                  # no groups: its network's group, else 
 - `$client=` rules match the device's name (`$client='Kids tablet'`), its client ID, or its IP or CIDR.
 - A group can also send its questions to its own upstream servers (for example, a family-filtering resolver): see [Upstream servers per group](#upstream-servers-per-group).
 - Changes apply on reload (`SIGHUP`). Metrics: `wayline_neighbors` (entries from the kernel's neighbor table, 0 while it isn't read), `wayline_router_macs{source="router"|"peer"}` (the bindings in use that this node's routers, and other full members' routers, report: 0 until a device is named by its MAC), and `wayline_router_macs_unsure` (bindings withheld, each address once).
+
+### Devices recognized by client ID in the per-device views
+A device with a client ID in its `match` (`id:…`) is one device in every per-device view, under its name, wherever its queries come from: behind a reverse proxy or a tunnel, every such device used to be one row (the proxy's address), and a phone that roams a row per network.
+- **Where it shows:** the dashboard's top clients, **Clients → Last hour** (with a **client ID** tag), the heatmap, the rhythm, anomalies, new devices and new domains, the reliability attribution's clients, and `wayline_client_queries_total`. It is shown by its name, never by its ID: the IDs stay in the configuration views (`GET /api/v1/clients`, which needs `config:read`), while the analytics need only `analytics:read`. `wayline config check` warns when a device's name shows a client ID: one of its own or another device's (in any case, with or without `id:`, with Unicode hyphens for `-`), or an ID of 4 characters or more inside the name.
+- **Every query of such a device counts under it,** whatever recognized it: its ID, its MAC address, or its address. Its queries recognized by an address no longer count under that address's row. A client ID nobody configured is recognized as before (by MAC, address, network), so made-up IDs add no rows.
+- **A device with a client ID and a network** (a CIDR wider than one address in its `match`) keeps its addresses: each host of the network stays a row of its own, as before, so one ID can't merge a whole network into one row. `wayline config check` says so; to count the ID's queries as one device, give the ID a device entry without the network.
+- **Give it by its name** wherever an address is taken (`client=Kids%20phone` for its top domains, the heatmap's `key`, `/api/v1/clients/{name}/rhythm` and `/identity`, MCP's `top_items`, `activity_heatmap` and `get_client_profile`). A client ID itself (`id:…`) is never accepted there: the answer (`422 client_id_given`) is the same whether or not a device has that ID.
+- **The query log keeps the address each query came from** (the proxy's, for many of these devices), as do the live view, dnstap, the event sinks and the exports: that is where you check what the device row adds up. Until the query log names these devices, the views read from it refuse such a device by name with the reason (`422 client_id_device_unsupported`): its day, the query log's client filter, the live view's, a vqlog `client` condition, a device's query flow, and the profile's recent queries. Explain and drills act on an address and can't take such a device yet: an explanation asked for the address its queries come from describes the device and groups that address is recognized as, and a drill by that address leaves these devices' queries out of its report (they count under the device; a drill is refused when nothing else comes from that address).
+- **Links that end in that refusal for now:** on the Anomalies page, a finding's **Show these queries** and **See the day**, and a new domain's link; the rhythm strip's domain links; and the Clients drawer's **Timeline**. These views don't mark such a device yet.
+- **It is only as sure as the ID is secret:** whoever uses the ID is counted as the device (and gets its group). Keep IDs like passwords, and check the query log's addresses when a row looks wrong.
+- **Privacy:** at query-log privacy level 2 and above no device is kept in the analytics, these included; reads by its name answer `privacy_level`. [Exclusions](#keeping-names-and-devices-out-of-the-log) leave queries out by domain or by the address they came from, so they can't leave one such device out yet; privacy level 2 is the way to keep none.
+- **Renaming such a device** starts its per-device history afresh under the new name; the old name's rows leave the lists (a top list can then return fewer rows than its `limit` for a while). After the upgrade that brings this, and after each rename, each such device is a new device once: expect one new-device finding (and alert) per device.
+- **Groups:** a device with a client ID and no `groups` of its own shows `default` in the last hour, even when its queries get their network's group; the last hour's group filter follows that label.
+- **`wayline_client_queries_total`** names such a device by its name; a renamed device's earlier count is shown in `client="other"`, and its old slot stays taken until a restart. Don't name such a device `other`: it would share that label with the rest.
+- **After a restart** the last two hours come back under these devices too: each node keeps `client-refs.json` in its data directory (which device each of its queries was, by time: numbers, times and keys, no IDs and no names; never copied to other nodes, backups or support packages). Without it, or with a file it can't read (said once in the log), those rows come back under their addresses. So do the rows logged after a start whose clock was behind the time the file last recorded (a board without a real-time clock that starts before NTP), until a start whose clock is past it.
+- **A query whose source address is in `100::/64` or `100:0:0:1::/64`** (the prefixes the analytics use for Kubernetes workloads and for these devices; no real device has such an address) is counted under `100:0:0:ffff::`, never under a workload or a device.
+- **In a cluster** a device's row adds up every node's queries. During a rolling upgrade, a node on an earlier version still counts the device's queries under the address they came from, so both rows show until every node runs this version; a node on an earlier version that serves the page shows the device's row by its name, without the tag. The rhythm and the identity ask the other nodes by the device's name: a node on an earlier version answers for the device's first configured address instead (its identity may then show a classification, and the rhythm adds that address's part) until it is upgraded.
+- **An anomaly mute** that names such a device (or a group it is in) covers its row, even when its `match` has no address.
 
 ### Groups for your networks (VLANs)
 A group can own networks: every device on them belongs to it, with no per-device setup. That
@@ -1518,31 +1537,32 @@ window = [{ days = ["weekdays"], start = "08:00", end = "15:00" }]
 - **In the UI:** **Groups → Schedules** adds, changes, or removes schedules (windows one per line, like `weekdays 21:00-07:00`), and a group's editor picks the schedules it follows. Through the API: `PUT`/`DELETE /api/v1/schedules/{name}` with the same fields as `[[schedule]]` (agents need `config:write:groups`, and AI agents can plan one with the MCP tool `plan_set_schedule`).
 
 ### Supported routers
-Wayline reads your router's client list so devices show up by name. For a device named by its MAC address, the list also lets the device keep its name, groups and rules when the router gives it another address. Three router types are supported:
+Wayline reads your router's client list so devices show up by name. For a device named by its MAC address, the list also lets the device keep its name, groups and rules when the router gives it another address. Four router types are supported:
 
-| | UniFi | OPNsense | FRITZ!Box |
-|---|---|---|---|
-| `type` | `unifi` | `opnsense` | `fritzbox` |
-| What it reads | the connected clients, plus the offline ones seen within `offline_days` (30 by default; 0 for none; at most 365) | the DHCP leases (Dnsmasq, Kea or ISC) | the active IPv4 hosts in your `client_subnets`: signed in, the whole host list at once (at most 1,024 hosts); without a sign-in, one TR-064 request per host the box lists, active or not (a box that lists more than 1,024 isn't read) |
-| Names | your UniFi alias, else the host name | the lease's host name (else its description) | the host name the box reports |
-| MAC addresses identify devices (`[clients] router_macs`, on by default) | yes, for the connected clients at their current address (an offline one only names its address) | yes | yes |
-| Sign-in | an API key (Network 9+), or a local read-only user | an API key and secret | optional: a user of the box (`username` and `password_file`) reads the whole host list at once; without one, the box must allow the host reads without credentials (turn on LAN access for applications (TR-064) on the box) |
-| Set up in | the web UI (**Clients → Discovered → Routers**) or the configuration file | the web UI or the configuration file | the web UI when it is signed in (a user and its password); a box without a sign-in is set up in the configuration file only |
-| Address | `https://` (plain `http://` works from the configuration file, with a warning); a self-signed console needs `tls_ca` and `tls_server_name` | `https://` (plain `http://` works from the configuration file, with a warning); a self-signed certificate needs `tls_ca` | `http://` or `https://` in the configuration file, scheme, host and port only (the example below uses port 49000); the web UI takes `https://` for a sign-in |
-| Several of them | one entry per console and site (`site`) | one entry per firewall | one entry per box, each with its own `client_subnets` |
-| In a cluster | one node reading it is enough; keep its key on the primary (and, for a failover, on the node that would take over) | the same | every node that serves DNS reads it itself, as there is no key to place; resolver pods don't, and get what it says from the primary |
+| | UniFi | OPNsense | MikroTik | FRITZ!Box |
+|---|---|---|---|---|
+| `type` | `unifi` | `opnsense` | `mikrotik` | `fritzbox` |
+| What it reads | the connected clients, plus the offline ones seen within `offline_days` (30 by default; 0 for none; at most 365) | the DHCP leases (Dnsmasq, Kea or ISC) | the DHCP server's leases (RouterOS 7.1+, REST API): the bound ones (at most 1,024), plus the static ones not bound now, seen within `offline_days` | the active IPv4 hosts in your `client_subnets`: signed in, the whole host list at once (at most 1,024 hosts); without a sign-in, one TR-064 request per host the box lists, active or not (a box that lists more than 1,024 isn't read) |
+| Names | your UniFi alias, else the host name | the lease's host name (else its description) | the lease's comment (its first line), else the host name | the host name the box reports |
+| MAC addresses identify devices (`[clients] router_macs`, on by default) | yes, for the connected clients at their current address (an offline one only names its address) | yes | yes, for the bound leases at their active address (an offline static lease, or a bound one reported without its active address or MAC, only names its address) | yes |
+| Sign-in | an API key (Network 9+), or a local read-only user | an API key and secret | a RouterOS user (`username`, `password_file`) in a group with the read, api and rest-api policies; not an API key, and no `:` in the username | optional: a user of the box (`username` and `password_file`) reads the whole host list at once; without one, the box must allow the host reads without credentials (turn on LAN access for applications (TR-064) on the box) |
+| Set up in | the web UI (**Clients → Discovered → Routers**) or the configuration file | the web UI or the configuration file | the web UI or the configuration file | the web UI when it is signed in (a user and its password); a box without a sign-in is set up in the configuration file only |
+| Address | `https://` (plain `http://` works from the configuration file, with a warning); a self-signed console needs `tls_ca` and `tls_server_name` | `https://` (plain `http://` works from the configuration file, with a warning); a self-signed certificate needs `tls_ca` | `https://` (the `www-ssl` service; plain `http://`, the `www` service from RouterOS 7.9, works from the configuration file, with a warning), scheme, host and port only | `http://` or `https://` in the configuration file, scheme, host and port only (the example below uses port 49000); the web UI takes `https://` for a sign-in |
+| Several of them | one entry per console and site (`site`) | one entry per firewall | one entry per router | one entry per box, each with its own `client_subnets` |
+| In a cluster | one node reading it is enough; keep its key on the primary (and, for a failover, on the node that would take over) | the same | the same; resolver pods don't read it, and get what it says from the primary | every node that serves DNS reads it itself, as there is no key to place; resolver pods don't, and get what it says from the primary |
 
-- Read every `interval_secs` (300 by default), and at least every 10 minutes while a device is named by its MAC. A router that doesn't answer keeps its last list and is asked again after 15 seconds (a FRITZ!Box that fails inside its host list, or after the password was sent, waits 15, 30, 60 and 120 seconds, then every 240). After 15 minutes without an answer, its list still names devices but no longer recognizes them by MAC.
+- Read every `interval_secs` (300 by default), and at least every 10 minutes while a device is named by its MAC. A router that doesn't answer keeps its last list and is asked again after 15 seconds (a FRITZ!Box that fails inside its host list, or after the password was sent, and a MikroTik router that refuses a read, wait 15, 30, 60 and 120 seconds, then every 240). After 15 minutes without an answer, its list still names devices but no longer recognizes them by MAC.
 - A router's list recognizes devices at IPv4 addresses only for now (a device's IPv6 queries are recognized by MAC only through the kernel's NDP table). A router gives an address and a MAC: a host name never recognizes a device.
 - Names you give devices win, then the router's, then mDNS.
 - The configuration check warns about every router read over plain `http://`, whatever its type: keep the route to such a router private (your LAN or a VPN).
 - In a Mesh, point a FRITZ!Box entry at the Mesh Master.
 - Before going back to an earlier version, remove the FRITZ!Box entry: an older node doesn't start with it in its own file, and an older replica takes no further shared change until it is upgraded.
+- In a cluster, upgrade every node before adding a MikroTik router: `[[router]]` is shared, and a node on an earlier version refuses a shared configuration with `type = "mikrotik"` (it keeps serving the last one it had). Remove it before going back to an earlier version: an older node with it in its own file doesn't start, and an older replica takes no further shared change until it is upgraded.
 - Not on the list? [Open an issue](https://github.com/miguellzzz72-source/wayline/issues) naming the router you use. A router type only reads the router's client list, so each one is small.
 
-The next section, [Names from your router](#names-from-your-router-unifi-opnsense-fritzbox), covers each type in full.
+The next section, [Names from your router](#names-from-your-router-unifi-opnsense-mikrotik-fritzbox), covers each type in full.
 
-### Names from your router (UniFi, OPNsense, FRITZ!Box)
+### Names from your router (UniFi, OPNsense, MikroTik, FRITZ!Box)
 Wayline doesn't hand out addresses: your router's DHCP does that, and Wayline can read its client list, so devices show up by name.
 
 **FRITZ!Box via TR-064:**
@@ -1570,14 +1590,14 @@ client_subnets = ["192.168.50.0/24"]
 **Without a sign-in:**
 Add a separate entry for each router, with distinct client subnets. Enable LAN access for applications (TR-064) on the FRITZ!Box. From the Wayline host, verify that `<url>/tr64desc.xml` is reachable over the LAN or private VPN. The host count and per-host read actions require no extra TR-064 rights. This source supports endpoints that allow those reads without credentials. Keep the API on the private network. For HTTPS, configure certificate trust as for other router sources.
 
-Only active IPv4 entries in the listed networks are used. In a Mesh, configure the Mesh Master for clients it reports. `[clients] router_macs` is on by default: while a device is named by its MAC, this list identifies devices (as UniFi's and OPNsense's do); `[clients] router_macs = false` keeps it to names. List only the networks behind the box: the configuration check warns about a network wider than /16 or outside the private ranges (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16). In a cluster, upgrade every node before adding a FRITZ!Box: `[[router]]` is shared, and a node on an earlier version refuses a shared configuration with `type = "fritzbox"` (it keeps serving the last one it had). Remove the FRITZ!Box entry before going back to an earlier version: an older node with it in its own file doesn't start, and an older replica takes no further shared change until it is upgraded. The URL is the scheme, host and port only. A box read without a sign-in is configuration-file only: the router API and the UI take a FRITZ!Box only with a username and its password. Only full cluster members read a FRITZ!Box (not resolver pods); the other nodes hear what it says from them.
+Only active IPv4 entries in the listed networks are used. In a Mesh, configure the Mesh Master for clients it reports. `[clients] router_macs` is on by default: while a device is named by its MAC, this list identifies devices (as UniFi's, OPNsense's and MikroTik's do); `[clients] router_macs = false` keeps it to names. List only the networks behind the box: the configuration check warns about a network wider than /16 or outside the private ranges (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16). In a cluster, upgrade every node before adding a FRITZ!Box: `[[router]]` is shared, and a node on an earlier version refuses a shared configuration with `type = "fritzbox"` (it keeps serving the last one it had). Remove the FRITZ!Box entry before going back to an earlier version: an older node with it in its own file doesn't start, and an older replica takes no further shared change until it is upgraded. The URL is the scheme, host and port only. A box read without a sign-in is configuration-file only: the router API and the UI take a FRITZ!Box only with a username and its password. Only full cluster members read a FRITZ!Box (not resolver pods); the other nodes hear what it says from them.
 
 Without a sign-in, each host is one request (5 seconds each, 2 minutes for the whole list, at most 1,024 hosts; more fails the read and keeps the last list). A FRITZ!Box keeps its own `interval_secs` (300 by default; at most 600 seconds while a device is named by its MAC) even while another router is failing and asked again every 15 seconds. A FRITZ!Box whose reads fail only before the host entries (at `tr64desc.xml` or `GetHostNumberOfEntries`; signed in, at `X_AVM-DE_GetHostListPath` before the box is sent the password, when it asks for no HTTP Digest, say) is asked again every 15 seconds. Once a read since its last answer has failed in the entries (each such read reads every host; signed in, in the host list, or anywhere after the box was sent the password: a refused password, a user without the right, a box that doesn't answer), it is asked again after 15, 30, 60 and 120 seconds, then every 240 seconds (never later than its own `interval_secs`, except after a failed sign-in, whose waits aren't cut to the interval: a wrong password is tried at most 19 times in the first hour by each full member that holds it, then every 240 seconds), until a read succeeds: a failure before the entries in between doesn't shorten the wait, and neither does a change of the box's other settings (fixing its TLS settings, say), while a new `url`, `client_subnets`, `username` or `password_file` is read at once (a password pasted again in the UI is saved as a new file; a password file edited in place waits for the next try, at most 240 seconds). What the box sends is held to size limits (256 KiB for `tr64desc.xml`, 16 KiB for each answer): a description or count over them fails the read and keeps the last list, and a host entry over the size limits, or one whose answer can't be read (not UTF-8, not XML), leaves out only that entry (the node logs it once, at info); a read that leaves out every entry fails and keeps the last list. A host name longer than 253 bytes isn't kept (the device is listed by its address). Signed in, the host list file has 30 seconds of its own (each SOAP request has 5) and may have 4 MiB and its XML 8,192 attributes and 131,072 nodes (over that, or later, the read fails); a row over 16 KiB, or not UTF-8, is left out like an entry, and a list that isn't XML, or isn't a host list (an error page, say), fails the read and keeps the last list (an empty list is still a list). A failed read's log line names the step: `tr64desc.xml`, `GetHostNumberOfEntries` or `GetGenericHostEntry <n>`; signed in, `X_AVM-DE_GetHostListPath` or `host list`. A plain `http://` URL isn't authenticated: the configuration check warns, and while its list identifies devices by MAC the node logs a warning too, so keep the route to the box private (LAN or VPN). Changing `client_subnets` drops the box's list when that round of reads ends (the box is read again in it); the next read brings it back.
 
 
 Advertise Wayline as the client DNS server (FRITZ!Box **Local DNS server** in the LAN DHCP settings where supported), or set DNS directly on clients. Check the query log for their original LAN IPs. When the router forwards queries under its own IP, those queries have a router-level identity and policy.
 
-**In the UI (admins):** **Clients → Discovered → Routers → Add router**. Pick UniFi, OPNsense or FRITZ!Box, give its `https://` address, and paste the API key (for OPNsense, the key and the secret; for UniFi without a key, a username and password; for a FRITZ!Box, a username and its password, and its client networks). Wayline saves each pasted value to a new file only it can read, `secrets/router-<name>.<key>.<random>` in the data folder (mode 0600, folder 0700), and never shows it again; the router's row says **key saved**. Editing the router later keeps the key unless you type a new one, except that changing the address, the type, the site, or the TLS settings needs the key typed again, so a saved key isn't sent to a router address or TLS setting other than the one it was entered with (where a host name resolves is another matter: see the next points). A router added or changed is read within 5 seconds after the reads in progress end, and a removed router's names go after the next round of reads, without a restart.
+**In the UI (admins):** **Clients → Discovered → Routers → Add router**. Pick UniFi, OPNsense, MikroTik or FRITZ!Box, give its `https://` address, and paste the API key (for OPNsense, the key and the secret; for MikroTik, or UniFi without a key, a username and password; for a FRITZ!Box, a username and its password, and its client networks). Wayline saves each pasted value to a new file only it can read, `secrets/router-<name>.<key>.<random>` in the data folder (mode 0600, folder 0700), and never shows it again; the router's row says **key saved**. Editing the router later keeps the key unless you type a new one, except that changing the address, the type, the site, or the TLS settings needs the key typed again, so a saved key isn't sent to a router address or TLS setting other than the one it was entered with (where a host name resolves is another matter: see the next points). A router added or changed is read within 5 seconds after the reads in progress end, and a removed router's names go after the next round of reads, without a restart.
 - **Only administrators** add, change, or remove routers: their own sign-in or an admin API token. Agent tokens can't, whatever scopes they hold. Others see the routers without their key files or user names, and whether each key is saved.
 - **Paste the key; don't name a file.** The UI and the API take the key itself. A key that lives in a file elsewhere (a Docker secret in `/run/secrets/`, a Kubernetes Secret through the chart's `secretMounts`) is named in the configuration file instead.
 - **`https://` only for a pasted key** (or a loopback address such as `http://127.0.0.1`): over `http://` the key could be read on the way. A self-signed console works over `https://` with `tls_ca` and `tls_server_name`, below.
@@ -1608,10 +1628,28 @@ type = "opnsense"
 url = "https://opnsense.lan"
 api_key_file = "/etc/wayline-secrets/firewall/api_key"     # System → Access → Users → API keys
 api_secret_file = "/etc/wayline-secrets/firewall/api_secret"
+
+[[router]]
+name = "mikrotik"
+type = "mikrotik"                      # RouterOS 7.1 or later (the REST API)
+url = "https://192.168.88.1"           # the www-ssl service
+username = "wayline"                  # a read-only RouterOS user (below)
+password_file = "/etc/wayline-secrets/mikrotik/password"
+tls_ca = "/etc/wayline/mikrotik-ca.crt"   # the CA that signed the router's certificate (below)
+# tls_server_name = "router.lan"       # when the certificate doesn't name the address in url
+# offline_days = 30                    # also name static leases that aren't bound now, seen this recently
 ```
-- UniFi: the connected clients, plus the offline clients UniFi still knows (its client history and configured clients), named by the alias you gave them in UniFi, else their host name. An offline client is one UniFi saw within `offline_days` (30 by default; 0 for only the connected clients; at most 365), and at most the 1,024 most recently seen are kept. It is listed only when it has a name, at its last or fixed address, and never over a connected client's address. It names the device in the query log, but it doesn't count as seen for device identification. A console without the client history (Network before 7) gives the configured clients. OPNsense: the DHCP leases (Dnsmasq, Kea, or ISC, whichever is running).
+- UniFi: the connected clients, plus the offline clients UniFi still knows (its client history and configured clients), named by the alias you gave them in UniFi, else their host name. An offline client is one UniFi saw within `offline_days` (30 by default; 0 for only the connected clients; at most 365), and at most the 1,024 most recently seen are kept. It is listed only when it has a name, at its last or fixed address, and never over a connected client's address. It names the device in the query log, but it doesn't count as seen for device identification. A console without the client history (Network before 7) gives the configured clients. OPNsense: the DHCP leases (Dnsmasq, Kea, or ISC, whichever is running). MikroTik: the DHCP server's leases (every server on the router), read from `/rest/ip/dhcp-server/lease`. A bound lease is a connected device, at the address it holds now; a static lease that isn't bound now is an offline device, kept like UniFi's (named, seen within `offline_days`, at most 1,024, never over a connected device's address). A lease is named by its comment (the first line), else the host name the device sent; disabled leases, and dynamic leases that aren't bound, are skipped.
+- MikroTik setup (RouterOS 7, in a terminal on the router):
+  1. A read-only user for Wayline: `/user group add name=wayline-read policy=read,api,rest-api` then `/user add name=wayline group=wayline-read password=<a long password>` (add `address=` to accept it only from the nodes that hold the password, comma-separated: the primary and the node a failover would promote, such as `address=192.168.1.10/32,192.168.1.11/32`; a node that isn't listed is refused with HTTP 401). Put the password in `password_file`, or paste it in the UI. Every read sends this user's password (HTTP Basic); RouterOS logs a sign-in when it opens a session (about every 10 minutes while the password works) and each one it refuses.
+  2. The REST API is served by the `www-ssl` service (HTTPS), which needs a certificate. A local CA and a certificate for the router: `/certificate add name=wayline-ca common-name=wayline-ca key-usage=key-cert-sign,crl-sign days-valid=3650`, `/certificate sign wayline-ca`, `/certificate add name=router-https common-name=router.lan subject-alt-name=IP:192.168.88.1,DNS:router.lan key-usage=digital-signature,key-encipherment,tls-server`, `/certificate sign router-https ca=wayline-ca`, then `/ip service set www-ssl certificate=router-https tls-version=only-1.2 available-from=192.168.1.10/32,192.168.1.11/32 disabled=no` (`tls-version` and `available-from` are optional: TLS 1.2 only, and only the nodes that hold the password; older RouterOS versions call `available-from` `address`). That list also limits WebFig over HTTPS to those nodes, and a node that isn't in it has its connection closed: Wayline sees no answer, not an HTTP 401. Use the router's own address in place of 192.168.88.1. The binary `api` service can stay disabled (`/ip service disable api`): the REST API doesn't use it. Set the router certificate's `key-usage` as shown: without it, RouterOS gives the certificate every usage, including the right to sign other certificates. The router certificate is valid for 365 days (RouterOS's default `days-valid`): before it expires, sign a new one with the same CA and set it on `www-ssl`; `tls_ca` stays as it is.
+  3. Export the CA (`/certificate export-certificate wayline-ca`, which writes `cert_export_wayline-ca.crt` to the router's Files), download it, and set it as `tls_ca`. With the address in the certificate, `url = "https://192.168.88.1"` is verified as is; if the certificate only names `router.lan`, set `tls_server_name = "router.lan"`. `tls_insecure_skip_verify = true` also works, but anything on your network could then pose as the router and receive the password.
+  4. Check it from another machine: `curl --cacert cert_export_wayline-ca.crt -u wayline https://192.168.88.1/rest/ip/dhcp-server/lease` lists the leases as JSON. An HTTP 401 is the username, the password, the group's `rest-api` and `api` policies, or the user's `address`; a 403 is the REST API turned off for that service (`www-ssl`, or `www`); a 500 is a group without the `api` or `read` policy; a 404 is RouterOS before 7.1. A failed read's log line says the same.
+
+  The plain `www` service (`http://`) serves the REST API from RouterOS 7.9. It works too, but sends the password unencrypted on every read; Wayline warns about it.
+- **How a MikroTik router is read.** Each read is one request, and it carries the password (HTTP Basic). So a MikroTik router keeps its own `interval_secs` (300 by default; at most 600 seconds while a device is named by its MAC), as a FRITZ!Box does, even while another router is failing and asked again every 15 seconds. A read the router answers with anything but its lease list (a refused password, a group without the policies, an error page) is tried again after 15, 30, 60 and 120 seconds, then every 240 seconds, whatever its `interval_secs`: a wrong password is tried at most 19 times in the first hour by each node that holds it, then every 240 seconds. A read that gets no answer (the router unreachable, a TLS error, nothing within 15 seconds) waits the same way, but never longer than its `interval_secs`. A new `username` or `password_file` is tried at once (a password pasted again in the UI is saved as a new file; a password file edited in place waits for the next try, at most 240 seconds). What the router sends is held to size limits: the answer may have 4 MiB and 4,096 leases, 1,024 of them bound; more fails the read and keeps the last list. An odd value in one lease (a byte that isn't UTF-8, a number or `null` where RouterOS sends text) affects only that lease. A comment line or host name longer than 253 bytes isn't used as a name (a long comment falls back to the host name), and control characters are dropped from names. A router's leases may take 500 KiB of what this node tells the other cluster members (`devices.names`); past that, the rest of its names are left out (connected devices keep theirs first; every device stays listed by its address, and its MAC still recognizes it), so one router can't make that answer too large to send. A bound lease that RouterOS reports without its active address or MAC (`active-address`, `active-mac-address`) names the address it was given, but doesn't recognize a device there by MAC. Only full cluster members read a MikroTik router (not resolver pods, which would each need its password); the other nodes hear what it says from them.
 - A self-signed console: save its certificate (`openssl s_client -connect 192.168.1.1:443 </dev/null | openssl x509 > udm.pem`) as `tls_ca`. Its certificate names `unifi.local`, not the address you reach it at, so set `tls_server_name` to the name in it (`openssl x509 -in udm.pem -noout -ext subjectAltName` shows it): the console is then verified, and only that certificate is trusted. An exact copy of the certificate in a router's `tls_ca` is accepted as the console's own whatever its dates (ADR-208), so save it again when the console makes a new one. `tls_insecure_skip_verify = true` also works, but then anything on your network could pose as the console and receive the API key.
-- Read every `interval_secs` (300); a router that doesn't answer is asked again after 15 seconds and keeps its last list meanwhile (a FRITZ!Box whose reads fail in its host entries waits longer: see [Names from your router](#names-from-your-router-unifi-opnsense-fritzbox)). While a device is named by its MAC address and `[clients] router_macs` is on (the default), the MAC addresses a router lists identify devices, so it is read at least every 10 minutes (600 seconds) whatever `interval_secs` says: a list older than 15 minutes doesn't say who holds an address, and a read that fails is asked again every 15 seconds inside that time (a FRITZ!Box: as above). With `interval_secs = 3600` that makes 600 while a device is named by its MAC, and 3600 otherwise: before the first device is named by a MAC, a list is older than 15 minutes for most of each hour, and the "Name this device…" dialog offers a router's MAC only while its list is fresher than that, so the first naming may have to wait for the next read (a shorter `interval_secs` avoids it).
+- Read every `interval_secs` (300); a router that doesn't answer is asked again after 15 seconds and keeps its last list meanwhile (a FRITZ!Box whose reads fail in its host entries, and a MikroTik router that refuses a read, wait longer: see [Names from your router](#names-from-your-router-unifi-opnsense-mikrotik-fritzbox)). While a device is named by its MAC address and `[clients] router_macs` is on (the default), the MAC addresses a router lists identify devices, so it is read at least every 10 minutes (600 seconds) whatever `interval_secs` says: a list older than 15 minutes doesn't say who holds an address, and a read that fails is asked again every 15 seconds inside that time (a FRITZ!Box or a MikroTik router: as above). With `interval_secs = 3600` that makes 600 while a device is named by its MAC, and 3600 otherwise: before the first device is named by a MAC, a list is older than 15 minutes for most of each hour, and the "Name this device…" dialog offers a router's MAC only while its list is fresher than that, so the first naming may have to wait for the next read (a shorter `interval_secs` avoids it).
 - Names you give devices in Wayline win; then the routers'. `GET /api/v1/dhcp/leases` lists them (`source = router`).
 - **The routers' MAC addresses also recognize devices.** A device you named by its MAC address (`match = ["aa:bb:cc:dd:ee:ff"]`) is recognized at whatever address your router says it has now, so its name, groups and rules follow it when the router gives it another address, including where the kernel's neighbor table can't see it (in Docker, in a Kubernetes pod, on another VLAN: see [Groups and devices](#groups-and-devices)). A router only ever gives the address and the MAC: it never makes a device, and a host name or alias never recognizes one.
   - **Read the router often enough.** A device that moves to a new address is recognized there at the next read, so `interval_secs = 60` is a good value when that matters (a router is never read more often than every 30 seconds). A router that is silent for 15 minutes stops recognizing devices until it answers again (they are recognized by address, network or `default` meanwhile), and while a device is named by its MAC every router is read at least every 10 minutes whatever `interval_secs` says.
@@ -2010,7 +2048,9 @@ node; Kubernetes pods are told apart by pod name.
 - **Charts:** the hit rate and the lookups per 15 s over the last hour, one line per node. A
   pod that just started shows a low hit rate while its cache fills.
 - **What's cached:** what each cache holds by kind (answers, names that don't exist, no data,
-  SERVFAIL, stale answers kept for serving stale, DNSSEC-validated), and its top 25 entries
+  SERVFAIL, stale answers kept for serving stale, DNSSEC-validated: answers with the AD bit,
+  which with [validation](#dnssec-validation) off is the upstream's claim, not a check made
+  here; `validated` in the API), and its top 25 entries
   by hits, size, or nearest expiry. These walk the whole cache (a few milliseconds per 100,000
   entries, one shard at a time, off the query path), so they load when you open the page or
   press **Refresh**, not every few seconds. Select a name to look it up.
@@ -2022,7 +2062,8 @@ API: `GET /api/v1/cache/stats` (with `settings`, `warmStart`, and `history`) and
 the agent scope `analytics:read`.
 - **Look up** lists every cached answer for exactly that name: the query type (and the
   variants for clients that set DO or CD), the response code, the number of answers, whether
-  DNSSEC validated it, how long it stays fresh (or how long it has been stale), and its hits.
+  DNSSEC validated it (the AD bit, `authentic` in the API: with validation off, the upstream's
+  claim), how long it stays fresh (or how long it has been stale), and its hits.
   Looking doesn't count as a hit.
 - **Flush this name** removes it; tick *and everything under it* to flush a whole subtree
   (`example.com` takes `www.example.com` with it). **Flush everything…** empties the cache
@@ -2067,12 +2108,19 @@ upstream:
 mode = "validate"            # off (default) | validate | permissive
 negative_trust_anchors = ["corp.example"]   # internal zones that aren't signed
 ```
-- **Signed and valid:** the answer carries AD, for clients that ask (DO or AD set).
+- **Signed and valid:** the answer carries AD, for clients that ask (DO or AD set), whichever
+  client asked for the name first.
 - **Unsigned:** it's answered as usual, without AD.
 - **The AD bit:** with validation on, only answers validated here carry AD; any other answer (a
   name in a zone proven unsigned, one whose validation left nothing to serve, a client that
   sets CD, a name under a negative trust anchor) never does, whatever the upstream set. With
-  validation off, the upstream's AD bit is kept for clients that ask.
+  validation off, Wayline asks its upstreams for the AD bit on every query (RFC 6840
+  §5.7) and passes it on to clients that set DO or AD. That AD bit is the upstream's own claim,
+  not a check made here: it is only as trustworthy as the upstream and the path to it (an
+  encrypted upstream protects the path), and a server or device on the path that copies a
+  query's header bits into its answers makes every answer carry AD (the case RFC 4035 §4.6
+  describes). Where that matters, turn validation on: then only answers validated here carry
+  AD.
 - **Signed but broken** (forged, expired, or tampered): SERVFAIL with Extended DNS Error 6
   (DNSSEC Bogus). In `permissive` mode it's answered anyway and only counted, which is
   useful for trying validation out.
@@ -2084,12 +2132,22 @@ negative_trust_anchors = ["corp.example"]   # internal zones that aren't signed
     validated. Domains forwarded from the UI's "Send a domain to another server" set that
     automatically. An entry in `negative_trust_anchors` that isn't a domain name is left out
     (and logged); write internationalised names in their `xn--` form.
-- **Changing the setting:** a reload that changes `mode` empties the cache, and one that adds
-  or removes a negative trust anchor drops the cached names under it. An answer still being
-  fetched at that moment is served to its client but not cached.
+- **Changing the setting:** a reload that changes `mode`, or the trust anchors
+  (`trust_anchors_file`, or the keys in it), empties the cache, and one that adds or removes a
+  negative trust anchor drops the cached names under it. An answer still being fetched at that
+  moment is served to its client but not cached.
 - **Speed:** it works on cache misses only, and a validated answer is cached with its AD bit.
   The first lookup in a new zone fetches its keys, and a cold start fetches the root's and
-  the TLD's; after that they're cached.
+  the TLD's; after that the proofs of the keys are cached, and so are the validator's own
+  answers. The validator keeps its upstream group's answers to the NS, DS, DNSKEY and SOA
+  questions it asks itself (where a zone is cut, its DS, its keys, whether a name is a zone's
+  apex): for their TTL, no longer than their signatures are valid, and 15 minutes at most. So one
+  validation, or the next, doesn't ask the same question twice: a name three CNAMEs deep in an
+  unsigned zone asks the zone's NS and DS once instead of once per name in the chain, and
+  questions asked at the same moment (a device's A, AAAA and HTTPS questions for one name) share
+  them. Every answer it serves is validated again, as a fresh one is; a validation that ends bogus,
+  undecided or without an answer drops the answers it used, so the next one asks again; a client's
+  own question always goes upstream; and a reload starts it empty (ADR-217).
 - **A slow first lookup:** a validated miss waits as any miss does, the query budget plus
   100 ms (2.1 s by default). If its validation is still running then (a cold start with a
   slow upstream, or full recursion to distant servers), the client gets SERVFAIL with EDE 22
@@ -2100,7 +2158,19 @@ negative_trust_anchors = ["corp.example"]   # internal zones that aren't signed
   keys, the proofs, its own work), is in `wayline_stage_duration_seconds{stage="dnssec"}`,
   beside the wait for upstreams in `stage="upstream"` (validations that finished within the
   client's wait; one that asked nothing, for a zone already proven unsigned, isn't counted)
-  (ADR-202).
+  (ADR-202). Which questions the validator asked, and how long each kind waited, is in
+  `wayline_dnssec_questions_total{type}` and `wayline_dnssec_question_seconds_total{type}`:
+  `question` (the query's own), `ns`, `ds`, `dnskey` and `soa` (the lookups the proof of its answer
+  needs: where the zone is cut, its keys, whether a name is a zone's apex; a question of the
+  link-by-link validation below of one of those types counts there too), and `other` (any other
+  type: the link-by-link validation's CNAME and end questions). They count every validation, also
+  one that ends after the client's wait, and each question once however many upstreams the group
+  tries. With `WAYLINE_LOG=debug`, each validation also logs one line, `DNSSEC: questions`, with
+  the name and type, the verdict, whether it is a bogus answer's second validation (`retry`), its
+  questions by kind with the milliseconds each kind waited (`by_kind`, such as `question 1/310ms
+  ns 5/1490ms ds 1/12ms +3 kept`, where `+3 kept` are answers from the question cache below, or
+  from the same question in flight, also counted in `kept`), and its own time after the question's
+  answer arrived (`own_ms`) (ADR-216).
 - **A bogus answer from one upstream:** in a group with more than one upstream, an answer that
   ends bogus is validated once more through the other members, before it is refused (or, in
   `permissive`, served), within the same deadline, when another member's breaker is closed.
@@ -2169,7 +2239,13 @@ negative_trust_anchors = ["corp.example"]   # internal zones that aren't signed
   or SERVFAIL as for any upstream failure).
 - **Memory:** each upstream group's validation cache keeps at most 8,192 record-set proofs,
   about 13 MiB at most; the least recently used go first (ADR-196). A record set validated
-  again while its proof is still kept costs no key lookups.
+  again while its proof is still kept costs no key lookups. Each group's question cache (above)
+  keeps at most 2,048 answers and 4 MiB, and no answer over 4 KiB; when it's full, expired answers
+  go first, then the half that expires soonest. A bogus answer's second validation through the
+  other upstreams has a question cache of its own per upstream it leaves out, an eighth of that,
+  and never reads the group's (ADR-217). `wayline_dnssec_question_cache_total{type,result}`
+  counts its answers (`hit`) and the questions it could have answered that went upstream (`miss`),
+  and `wayline_dnssec_question_cache_entries` and `_bytes` what it keeps.
 - **Denials behind a CNAME:** the validation library checks a "no such record" or "no such
   name" proof against the name that was asked, but after a CNAME the proof is about the chain's
   last name (`www.paypal.com AAAA`). Before refusing such an answer, Wayline validates it
@@ -2212,7 +2288,7 @@ negative_trust_anchors = ["corp.example"]   # internal zones that aren't signed
   mode = "validate"
   trust_anchors_file = "/etc/wayline/root.key"
   ```
-  It replaces the built-in anchors; a file that can't be read or holds no key is logged and the built-in anchors stay. Automatic tracking of key changes (RFC 5011) isn't done (ADR-086).
+  It replaces the built-in anchors; a file that can't be read or holds no key is logged and the built-in anchors stay. The file is for the root's keys: `wayline config check` warns when it holds keys of other names, and names them. Automatic tracking of key changes (RFC 5011) isn't done (ADR-086).
 
 ## Clusters
 
@@ -2330,6 +2406,13 @@ mode = "ship"
   link. Once the target has checked and stored the whole file, the node deletes its copy.
 - The target keeps shipped logs under `<data_dir>/qlog-nodes/<node-id>/`, with its own
   retention. Its query-log search includes them, and each row shows the node it came from.
+- A query-log search scoped to one node (`scope=node:<name or ID>`, or `node:local`) reads that
+  node's rows wherever they are: its buffer on the node, and what it delivered on the node that
+  keeps it (every other node is asked for what the node delivered to it; a node too old to know
+  that read is listed in `missingNodes`, and so is every member that isn't connected, since it
+  may keep part of that node's log). On the target itself, it reads only the target's own rows,
+  not the logs others shipped to it. While the target runs an older version (a rolling upgrade),
+  it still answers with the logs shipped to it too; those rows keep the node they came from.
 - Every row lives in one place at a time: the sender's buffer until it's delivered, then the
   target. So cluster-wide searches never count a row twice, and recent rows are searchable
   from the sender through the cluster until they're delivered.
@@ -2669,9 +2752,40 @@ wayline cluster status
   is in a cluster. Only the first node's port must be reachable: joining nodes connect out
   to it, so they can sit behind NAT. If you also serve DoH on 8443, change one of them
   (`wayline config check` warns about the clash).
+- **Connections on the cluster port:** a new connection has 5 s to send its TLS `ClientHello`
+  and 10 s to finish its handshake. Then a connection whose client certificate is a member's (a
+  cluster certificate naming a node that wasn't removed) keeps the port's HTTP/2 limits: up to 200
+  requests at once, 1 MiB request windows, 16 KiB of request headers. Any other connection, a node
+  joining or asking for the CA (it has no certificate yet) or a removed node, gets limits sized
+  for a join: 2 requests at once, a 64 KiB request window (128 KiB for the connection), 4 KiB of
+  request headers. It has 5 s from the end of its TLS handshake to send its first request, and 10
+  s in all, a request body still coming in included: it is then sent GOAWAY and closed, and a
+  request whose answer is still being made gets 2 s more. It may make 2 requests: after the
+  second it is sent GOAWAY, and at a further request it is closed at once, without that request
+  being handled or answered. A join takes one request and well under a second. These are
+  constants, not keys.
+- **Places on the cluster port:** it holds at most 256 connections whose TLS handshake isn't done
+  (32 from one address: an IPv4 address, or an IPv6 /64) and 64 connections without a member
+  certificate after theirs (16 from one address). A new connection that finds no room isn't
+  turned away: an older one is closed at once to make room. When the new connection's address
+  already holds its share, it is that address's oldest; otherwise it is the oldest connection of
+  the address that holds the most places (of addresses that hold as many, the oldest of their
+  connections). The rule is the same in both pools, whatever a
+  connection has sent so far (its `ClientHello`, or a request). A closed connection counts until
+  its socket is closed (only when the connections that could make room are all closing already is
+  the new one closed instead). A member's connection holds a place only during its
+  TLS handshake, so members behind one address (NAT, or a load balancer that hides client
+  addresses) share that address's places only for that moment, and established member
+  connections are never closed to make room.
 - **Trust:** the token carries the fingerprint of the cluster's CA, so a joining node can't be
   tricked into joining another server; the token's secret proves the node may join. Each node
   gets a certificate valid for 90 days.
+- **Joins:** the first node accepts at most 30 joins a minute; a node past that is told to try
+  again in a minute (`429`). A join's secret is checked before the join counts toward them: a
+  join whose secret is neither a join token still valid nor the Helm chart's bootstrap secret is
+  refused (`403`) and doesn't count toward the 30. A join with a valid secret takes one of the
+  30 places when one is free, also when it's then refused (for example a token that can't bring
+  what the node asks to be).
 - **State** lives in `<data_dir>/cluster/` (keys are readable only by their owner). Removing
   that directory takes a node out of the cluster.
 - **The Cluster page** (and `GET /api/v1/cluster`) answers "is the cluster healthy and
@@ -2704,7 +2818,24 @@ wayline cluster status
     (over 4,096 calls, or over 256 windows of time a node); `bytes`: it was sent, but an answer
     was dropped because it would have passed the 20 MiB a read may hold or the 40 MiB all may.
     The nodes it was for are in that read's `missingNodes`. A rate above zero for long means the
-    pages show partial results: see "One view of the whole cluster" under [Clusters](#clusters).
+    pages show partial results: see "One view of the whole cluster" under [Clusters](#clusters);
+  - the joins this node refused since it started: `wayline_cluster_join_refused_total{reason}`,
+    a counter, on the node that holds the cluster CA (a join sent to another node is refused
+    with "join through the primary" and isn't counted). `secret`: the secret is no join token
+    still valid and isn't the bootstrap secret (these don't count toward the 30 joins accepted a
+    minute); `limit`: 30 joins were accepted in the last minute; `request`: the rest (too large,
+    unreadable, asking for more than its join token allows, or a certificate request that can't
+    be signed). The log says the same, at most once a minute for each reason, with how many
+    since its last line;
+  - the cluster port's connections: `wayline_cluster_port_connections{kind}`, a gauge of those
+    open now (`handshake`: its TLS handshake isn't done; `unauthenticated`: without a member
+    certificate; `member`), and `wayline_cluster_port_ended_total{reason}`, a counter of those
+    the port ended. `handshake`: its TLS handshake didn't finish in time; `unauthenticated_lifetime`:
+    a connection without a member certificate reached its time limit (5 s to its first request,
+    10 s in all); `request_budget`: such a connection made its 2 requests; `unauthenticated_limit`:
+    such a connection, or one whose TLS handshake wasn't done, was closed for lack of room (see
+    "Places on the cluster port"). The log says the same, at most once a minute for each reason,
+    with how many since its last line.
 
   The Helm chart's PrometheusRule alerts on a peer down for over a minute, configuration behind
   for over 30 s, failing syncs, and a certificate within 14 days of expiry.
@@ -2712,10 +2843,13 @@ wayline cluster status
 ### Compare nodes
 **Cluster → Compare** puts every node side by side over the same window (1 hour to 30 days), for when "something seems odd with that node":
 - One row per measure: queries per second, the SERVFAIL share, the slow share (answers over the latency objective's threshold), the share answered from the cache, the share of upstream exchanges that failed, p50 and p99. Each cell has the window's number and a sparkline; the sparklines of a row share one scale.
-- **A node that deviates is outlined**, with one line saying how and since when. With three or more nodes, a node is odd when it sits at least 3 robust standard deviations (from the median and MAD of the *other* nodes, with a floor) away from them and its own 95 % interval leaves their median out. With two nodes, it's odd when the two 95 % intervals don't overlap by a clear margin, and the worse one is marked. **Since** is when its excess over the others began.
+- **A node that deviates is outlined**, with one line saying how and since when. With three or more nodes, a node is odd when it sits at least 3 robust standard deviations (from the median and MAD of the *other* nodes, with a floor) away from them and its own 95 % interval leaves their median out. **Since** is when its excess over the others began.
+- **With two nodes, a difference is "differs", never odd** (a dashed outline, and the tab doesn't count it): the two 95 % intervals don't overlap by a clear margin, and the worse one is marked, with the same numbers and **since**. Every measure compared here follows who asks, and two nodes rarely see the same clients, so a difference between two nodes says more about their clients than about either node. "Two" counts the nodes with answers for that measure in the window: a third node that answered nothing doesn't make it a comparison of three. With three or more nodes, findings are as above, also when clients pick their own resolver: that remains a limit of the comparison.
 - **A grey note** says when a node only looks worse: the same number of failures as the others on a much smaller base, such as a Pi with a tenth of the traffic.
+- **Nodes only look alike when clients are split evenly between them**, which a resolver can't control: a different mix of clients (a test page, one busy app) changes a node's shares while nothing is wrong with it.
+- **Each finding links to the query log** for that node and window (from when it started, else the window's start), with the answers behind it: SERVFAIL answers, answers slower than the latency objective's threshold, answers forwarded to an upstream (for the from-cache share), and, for p50 or p99, answers slower than the lower of the two values (the node's, and the other node's or, with three or more nodes, the others' median). The log filters whole milliseconds, so a p50 or p99 under 1 ms links to the answers of 1 ms and slower, and its link says so. The link for upstream failures is approximate: the share counts exchanges with upstreams, and the log counts answers (`servfail` and `stale` ones). The log shows the node as **Only node …** and the end as **Until …**, each with a × to remove it; for a node in ship mode it includes what the node already delivered to another node. A link whose node the cluster doesn't have now (a pod that was replaced, a node that was removed) shows every node, and says so. For SERVFAIL and slow answers, **Who is behind it?** reads that node's clients and names from the error budget's attribution (Analyze → Budget) for the window, when you ask; it says when the node's lists cover only part of the window.
 - **Table** shows the same numbers with their 95 % intervals, such as `0.04 % (0.02–0.06 %)`: a wide interval means few answers. **Open in dashboard** opens the dashboard for that node alone. On a phone, pick one measure at a time.
-- The tab says **1 odd** from any tab of the Cluster page. It's a lens, not an alarm: it doesn't change the health icon or alert. Nodes that don't answer are listed and the rest compared; one node alone has nothing to compare.
+- The tab says **1 odd** from any tab of the Cluster page, in plain colours. It's a lens, not an alarm: it doesn't change the health icon or alert. Nodes that don't answer are listed and the rest compared; one node alone has nothing to compare.
 - `GET /api/v1/cluster/compare?from=-24h` and the MCP tool `compare_nodes` return the numbers and the findings. Grafana's **Nodes** row has the SERVFAIL and slow shares by node and a table that highlights a node with little traffic.
 
 ## Upgrading from the cluster
@@ -3286,6 +3420,8 @@ Main metrics:
 | `wayline_queries_total{proto,status}` | queries by outcome: `cached`, `refreshed` (an expired answer given at once while it's refreshed), `forwarded`, `stale`, `local`, `special`, `blocked`, `refused`, `rate_limited`, `malformed`, `servfail`, `dropped` |
 | `wayline_query_duration_seconds{path}` | latency histogram per path (`cache`, `upstream`, `local`, `synthesized`) |
 | `wayline_stage_duration_seconds{stage}` | time spent waiting for upstreams, per query that waited (`stage="upstream"`); and, within it, the DNSSEC validation's own time for the query's own miss, after its answer arrived, per validated miss that finished before its answer (`stage="dnssec"`; one still running when its client's wait ends, and one that asked nothing, aren't counted here) |
+| `wayline_dnssec_questions_total{type}`, `wayline_dnssec_question_seconds_total{type}` | the DNSSEC validator's questions to the upstream group and the time they waited, by `type`: `question` (the query's own), `ns`, `ds`, `dnskey`, `soa` (the lookups the proof needs, and link-by-link questions of those types), `other` (any other type: link-by-link validation's CNAME and end questions); also those of a validation that ends after the client's wait. The seconds' rate over the questions' rate is the average wait per question |
+| `wayline_dnssec_question_cache_total{type,result}`, `wayline_dnssec_question_cache_entries`, `wayline_dnssec_question_cache_bytes` | the validator's question cache: its own NS, DS, DNSKEY and SOA questions by `type`, answered from it (`result="hit"`, also the outcome of the same question in flight) or sent upstream (`miss`); and the answers it keeps, and their bytes |
 | `wayline_responses_total{rcode}`, `wayline_queries_by_qtype_total{qtype}` | answers by RCODE; queries by type |
 | `wayline_cache_*` | hits, misses, stale answers served, prefetches, entries, bytes, evictions |
 | `wayline_upstream_requests_total{upstream,outcome}` | attempts per upstream, `outcome` = `success` or `failure` (timeouts, errors, SERVFAIL/REFUSED) |
@@ -3691,7 +3827,7 @@ note    = "hourly reverse-DNS sweep"
 - **Decided when the finding is created.** Removing a mute or letting it expire doesn't change findings already recorded; ones made afterwards count. Muting is not blocking: nothing about the device's queries changes.
 - **Kinds are explicit.** A mute covers the kinds it lists and no other: one of `nxdomain_storm` doesn't cover `reverse_sweep`, and one of `reverse_sweep` leaves a real burst of failed lookups from the device counted.
 - **Mutes made before 0.9.** Until 0.9 a sweep of local addresses counted as a burst of failed lookups, so a mute made to quiet one lists `nxdomain_storm`. After the upgrade that mute keeps meaning exactly that: it now mutes only the device's real bursts, and its sweeps count again. Change its kinds to `reverse_sweep` (or add it). On such a sweep the Anomalies page names the mute (`stormMute` on the finding) and says why, with **Mute for this device…** (the sweep ticked) and **Remove** for the old mute. If you raised `nxdomain_per_minute` to quiet a sweep, set it back and mute the sweep instead. An Alertmanager silence on `kind="nxdomain_storm"` doesn't cover `kind="reverse_sweep"` either.
-- **Narrow on purpose.** A mute names at least one device or group and at least one kind: there is no mute for everyone or for every kind (to switch the detector off, `[telemetry.anomaly] enabled = false`). A MAC address isn't accepted: a device's address changes with its lease, and findings are made from addresses. Name the device (a `[[client]]` with an IP or network in its `match`) or give its IP: a device named only by its MAC address can't be muted by name, because it has no address to match findings against (keep an address among its keys if you need a mute). A group means its networks and the devices that name it.
+- **Narrow on purpose.** A mute names at least one device or group and at least one kind: there is no mute for everyone or for every kind (to switch the detector off, `[telemetry.anomaly] enabled = false`). A MAC address isn't accepted: a device's address changes with its lease, and findings are made from addresses. Name the device (a `[[client]]` with an IP or network in its `match`, or a client ID: such a device has [a row of its own](#devices-recognized-by-client-id-in-the-per-device-views)) or give its IP: a device named only by its MAC address can't be muted by name, because it has no address to match findings against (keep an address among its keys if you need a mute). A group means its networks and the devices that name it.
 - **In a cluster** a mute is shared like groups and schedules: set on the primary, it reaches every node, including ones that were down. In a cluster whose configuration comes from Git the page and the API refuse the change (409 `gitops_managed`): add the `[[anomaly_mute]]` block to the repository (or the Helm values' `config:`) instead. On a single node that loads its configuration from Git, a mute made here is saved and the response includes the TOML to keep. Name `reverse_sweep` in a mute only once every node runs 0.9: a node on an older version refuses a shared configuration that names it, and an older build won't start with it in its own file. Such a node keeps serving the last version it took (DNS isn't affected), and it takes no later shared change either. Until it's upgraded, it logs `cluster configuration not applied (will retry)` with `unknown variant reverse_sweep` every few seconds. Its `sync_errors` cluster check ("Last sync failed: …") and `wayline_cluster_sync_error` show the same. Until every node is upgraded, one sweep can show twice: as a burst of failed lookups from an older node and as a sweep from a newer one.
 - **Going back to an older version** after naming `reverse_sweep`: take it out of the mutes in your files first (one made on the page or through the API is skipped, with a warning, by the older version). Anomaly baselines saved after a sweep was found can't be read by an older version, so its devices learn again for 7 days; DNS isn't affected.
 - **Through the API:** `PUT /api/v1/anomaly-mutes/<name>` with the same fields (add `?dryRun=true` to preview), `DELETE` to remove, `GET /api/v1/config/entries?kind=anomaly_mute` to list. The operator role; agents need `config:write:anomalies` (a mute can hide a compromised device, so it isn't part of any other scope, though `config:write:*` includes it) and use `plan_set_anomaly_mute` / `plan_remove_anomaly_mute`. Every change is audited as `config.anomaly_mute`.

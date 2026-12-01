@@ -1108,3 +1108,120 @@ fn api_005_record_and_replay_fill_the_last_hour() {
         .collect();
     assert_eq!(hourly, ["10.0.0.2"]);
 }
+
+// REQ: FLT-017, OBS-001 (ADR-218, condition 4) — a query whose source address lies in the
+// workload keys' prefix (`100::/64`; no real device has such an address) is never counted under a
+// workload: the workload's counts and its top-client row hold its pods' queries only, and such
+// queries count under the one fixed value `100:0:0:ffff::`.
+#[test]
+fn flt_017_a_source_inside_the_workload_prefix_counts_as_one_fixed_value() {
+    let hub = Hub::new(1 << 16);
+    let mut drainer = hub.drainer();
+    let key = crate::workload::key("media/deploy/jellyfin");
+    let pod = ipv4(10, 42, 0, 5);
+    hub.set_workload_keys(Some(HashMap::from([(pod, key)])));
+    let t0 = 1_800_000_000_000_000_u64;
+    for i in 0..3 {
+        hub.emit_query(
+            &query(t0 + i, pod, Status::Forwarded, 100),
+            &wire("a.example"),
+        );
+    }
+    for i in 0..5 {
+        hub.emit_query(
+            &query(t0 + 10 + i, key, Status::Forwarded, 100),
+            &wire("b.example"),
+        );
+    }
+    assert_eq!(hub.drain_once(&mut drainer), 8);
+    let agg = hub.aggregates();
+    assert_eq!(
+        agg.workload_counts()
+            .get(&key)
+            .map(|c| c.day(t0 / 1_000_000)),
+        Some((3, 0))
+    );
+    let tops = agg.top_names(TopKind::Clients, HourSel::Current, 10);
+    let key_text = crate::agg::client_text(key);
+    assert_eq!(
+        tops.iter().find(|t| t.key == key_text).map(|t| t.count),
+        Some(3),
+        "{tops:?}"
+    );
+    let fixed = crate::agg::client_text(crate::client_id::FORGED);
+    assert_eq!(
+        tops.iter().find(|t| t.key == fixed).map(|t| t.count),
+        Some(5),
+        "{tops:?}"
+    );
+}
+
+// REQ: OBS-001, OBS-008 (ADR-218) — with a device recognized by client ID, the aggregator thread
+// hands the sinks that log a query (the query log, the live tail, dnstap, the event sinks) the
+// transport address, and the analytics (the aggregates and the anomaly engine) the device's key;
+// a query with no device (client_ref 0) keeps its address in both.
+#[test]
+fn obs_001_the_log_keeps_the_transport_address_the_analytics_get_the_key() {
+    use std::sync::Mutex;
+    #[derive(Default)]
+    struct Seen {
+        log: Vec<[u8; 16]>,
+        analytics: Vec<[u8; 16]>,
+    }
+    struct Probe(Arc<Mutex<Seen>>);
+    impl crate::ring::Sink for Probe {
+        fn record(&mut self, r: &Record) {
+            if let Record::Query(e, _) = r {
+                self.0.lock().unwrap().log.push(e.client_ip);
+            }
+        }
+        fn record_analytics(&mut self, keyed: &Record) {
+            if let Record::Query(e, _) = keyed {
+                self.0.lock().unwrap().analytics.push(e.client_ip);
+            }
+        }
+    }
+    let hub = Hub::new(1 << 16);
+    let key = crate::client_id::key("phone-a");
+    hub.switch_client_ids(0, vec![(1, key)]);
+    let seen = Arc::new(Mutex::new(Seen::default()));
+    let aggregator = hub
+        .spawn_aggregator(
+            Duration::from_millis(5),
+            Some(Box::new(Probe(Arc::clone(&seen)))),
+        )
+        .unwrap();
+    let proxy = ipv4(10, 0, 0, 1);
+    let now = hub.ts_us(Instant::now());
+    let mut e = query(now, proxy, Status::Forwarded, 100);
+    e.client_ref = 1;
+    hub.emit_query(&e, &wire("a.example"));
+    e.client_ref = 0;
+    hub.emit_query(&e, &wire("b.example"));
+    // Bounded wait for the aggregator thread's next drains.
+    for _ in 0..400 {
+        if seen.lock().unwrap().analytics.len() == 2 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    drop(aggregator);
+    let s = seen.lock().unwrap();
+    assert_eq!(
+        s.log,
+        vec![proxy, proxy],
+        "the log keeps the transport address"
+    );
+    assert_eq!(
+        s.analytics,
+        vec![key, proxy],
+        "the analytics get the device's key"
+    );
+    let agg = hub.aggregates();
+    let tops = agg.top_names(TopKind::Clients, HourSel::Current, 10);
+    assert!(
+        tops.iter()
+            .any(|t| t.key == crate::agg::client_text(key) && t.count == 1),
+        "{tops:?}"
+    );
+}

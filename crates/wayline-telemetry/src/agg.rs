@@ -1035,10 +1035,18 @@ impl Aggregates {
                 self.recent.add(e.client_ip, ts_s);
                 self.last_hour.add(e.client_ip, ts_s);
                 self.count_workload(e, ts_s);
-                // REQ: CLU-014 — one hash update; the window only while a drill runs.
-                self.seen.add(e.client_ip, ts_s);
-                if let Some(w) = &mut self.window {
-                    w.add(e);
+                // REQ: CLU-014 — one hash update; the window only while a drill runs. A client-ID
+                // device's key and the forged-source value are no address a drill can hold back
+                // or a device asks a server by: they stay out of the drill's tables (REQ: OBS-001,
+                // ADR-218 condition 8).
+                if !matches!(
+                    crate::client_id::synthetic(&e.client_ip),
+                    Some(crate::client_id::Synthetic::Device | crate::client_id::Synthetic::Forged)
+                ) {
+                    self.seen.add(e.client_ip, ts_s);
+                    if let Some(w) = &mut self.window {
+                        w.add(e);
+                    }
                 }
                 let slow_us = self.slo_latency_us;
                 if let Some(c) = self.seconds.at(ts_s) {

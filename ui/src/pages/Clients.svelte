@@ -72,15 +72,15 @@
     return { text: keyText.saved, cls: 'ok' };
   };
   const routerFields: Field[] = [
-    { key: 'type', label: t('Type'), type: 'select', options: ['unifi', 'opnsense', 'fritzbox'], optionLabels: { unifi: 'UniFi', opnsense: 'OPNsense', fritzbox: 'FRITZ!Box' }, initial: 'unifi' },
+    { key: 'type', label: t('Type'), type: 'select', options: ['unifi', 'opnsense', 'mikrotik', 'fritzbox'], optionLabels: { unifi: 'UniFi', opnsense: 'OPNsense', mikrotik: 'MikroTik (RouterOS 7)', fritzbox: 'FRITZ!Box' }, initial: 'unifi' },
     { key: 'url', label: t('Address'), type: 'text', placeholder: 'https://192.168.1.1',
-      help: t('UniFi OS consoles: https://192.168.1.1. The classic Network application: https://controller:8443. OPNsense: https://opnsense.lan. FRITZ!Box: https://192.168.178.1:49443, with a username and password. A pasted key is sent only over https://. Changing the address (or the type, site or TLS settings) needs the key pasted again.') },
+      help: t('UniFi OS consoles: https://192.168.1.1. The classic Network application: https://controller:8443. OPNsense: https://opnsense.lan. MikroTik: https://192.168.88.1 (the www-ssl service). FRITZ!Box: https://192.168.178.1:49443, with a username and password. A pasted key is sent only over https://. Changing the address (or the type, site or TLS settings) needs the key pasted again.') },
     { key: 'api_key', label: t('API key'), type: 'secret', placeholderFor: kept('api_key', t('API key')),
       help: t('UniFi Network 9+: Settings → Control Plane → Integrations. OPNsense: System → Access → Users → API keys. It is saved on the node that takes configuration changes, and not in backups.') },
     { key: 'api_secret', label: t('API secret (OPNsense)'), type: 'secret', placeholderFor: kept('api_secret', t('API secret')) },
-    { key: 'username', label: t('Username (FRITZ!Box; UniFi instead of an API key)'), type: 'text', placeholder: t('wayline'),
-      help: t('A local UniFi user; read-only is enough. FRITZ!Box: a user of the box (System → FRITZ!Box Users), with access to its settings.') },
-    { key: 'password', label: t('Password (UniFi, FRITZ!Box)'), type: 'secret', placeholderFor: kept('password', t('password')) },
+    { key: 'username', label: t('Username (MikroTik, FRITZ!Box; UniFi instead of an API key)'), type: 'text', placeholder: t('wayline'),
+      help: t('A local UniFi user; read-only is enough. MikroTik: a user in a group with the read, api and rest-api policies. FRITZ!Box: a user of the box (System → FRITZ!Box Users), with access to its settings.') },
+    { key: 'password', label: t('Password (UniFi, MikroTik, FRITZ!Box)'), type: 'secret', placeholderFor: kept('password', t('password')) },
     { key: 'client_subnets', label: t('Client networks (FRITZ!Box, one per line)'), type: 'lines', placeholder: '192.168.178.0/24',
       help: t("The box's IPv4 networks whose hosts it may name: required for a FRITZ!Box, and not overlapping another box's.") },
     { key: 'site', label: t('Site (UniFi)'), type: 'text', placeholder: t('default'), advanced: true },
@@ -91,8 +91,8 @@
     { key: 'tls_insecure_skip_verify', label: t("Don't check the certificate"), type: 'bool',
       help: t('Works with any console, but anything on your network could pose as it and receive the key. With a pasted key, give the address as a number (https://192.168.1.1).') },
     { key: 'interval_secs', label: t('Read every (seconds)'), type: 'number', placeholder: '300', advanced: true },
-    { key: 'offline_days', label: t('Offline devices seen within (days, UniFi)'), type: 'number', placeholder: '30', advanced: true,
-      help: t('0: only the connected clients.') },
+    { key: 'offline_days', label: t('Offline devices seen within (days, UniFi and MikroTik)'), type: 'number', placeholder: '30', advanced: true,
+      help: t('0: only the connected clients. MikroTik: static leases that are not bound now.') },
   ];
   // REQ: API-002, T8.2 (ADR-181) — the key files stay the server's: never sent back.
   const routerFiles = ['api_key_file', 'api_secret_file', 'password_file'];
@@ -162,7 +162,13 @@
   };
   const notLately = t('not in the last day');
   // The words of the rows: one call for each place the English stood.
-  const seenLinks = { queries: t('Queries'), when: t('When'), rhythm: t('Rhythm'), day: t('Day') };
+  const seenLinks = {
+    queries: t('Queries'),
+    when: t('When'),
+    rhythm: t('Rhythm'),
+    day: t('Day'),
+    notInLog: t("The query log keeps the addresses this device's queries came from, so its queries and its day can't be shown by its name yet."),
+  };
   const workloadLinks = { queries: t('Queries'), day: t('Day') };
   const rowWords = { ownGroup: t("its network's group, wherever it's seen"), forget: t('Forget'), notNamed: t('not named yet') };
 
@@ -241,8 +247,9 @@
             <tbody>
               {#each seen as c (c.key)}
                 <tr>
-                  <td class="mono"><ClientChip ip={c.key} onchanged={load} /></td>
-                  <td><span translate="no">{c.name ?? ''}</span><IdentityLine identity={identities[c.key]} /></td>
+                  <!-- REQ: OBS-001, API-010 (ADR-218) — a device recognized by client ID: its name, a tag, no address to name. -->
+                  <td class="mono"><ClientChip ip={c.key} name={c.byClientId ? c.name : null} byClientId={!!c.byClientId} onchanged={load} /></td>
+                  <td><span translate="no">{c.name ?? ''}</span>{#if !c.byClientId}<IdentityLine identity={identities[c.key]} />{/if}</td>
                   <td class="small">
                     {#each c.groups ?? [] as g, i (i)}<span class="group-chip" translate="no" style:--gc={groupColor(g)}>{g}</span>{/each}
                   </td>
@@ -251,7 +258,12 @@
                     <td class="small" data-testid="affinity" title={a ? a.nodes.map((n) => `${n.node}: ${num(n.queries)}`).join('\n') : ''}><span translate="no">{a?.label ?? ''}</span></td>
                   {/if}
                   <td class="num">{num(c.count)}</td>
-                  <td class="num"><a href={href('/queries', { client: c.key })}>{seenLinks.queries}</a> · <a href={href('/heatmap', { kind: 'client', key: c.key })}>{seenLinks.when}</a> · <button type="button" class="link small" onclick={() => openDevice(c.key, 'rhythm')} data-testid="open-rhythm">{seenLinks.rhythm}</button> · <button type="button" class="link small" onclick={() => openDevice(c.key, 'timeline')} data-testid="open-timeline">{seenLinks.day}</button></td>
+                  {#if c.byClientId}
+                    <!-- The query log keeps the addresses its queries came from: no Queries or Day by its name yet. -->
+                    <td class="num" title={seenLinks.notInLog}><a href={href('/heatmap', { kind: 'client', key: c.key })}>{seenLinks.when}</a> · <button type="button" class="link small" onclick={() => openDevice(c.key, 'rhythm')} data-testid="open-rhythm">{seenLinks.rhythm}</button></td>
+                  {:else}
+                    <td class="num"><a href={href('/queries', { client: c.key })}>{seenLinks.queries}</a> · <a href={href('/heatmap', { kind: 'client', key: c.key })}>{seenLinks.when}</a> · <button type="button" class="link small" onclick={() => openDevice(c.key, 'rhythm')} data-testid="open-rhythm">{seenLinks.rhythm}</button> · <button type="button" class="link small" onclick={() => openDevice(c.key, 'timeline')} data-testid="open-timeline">{seenLinks.day}</button></td>
+                  {/if}
                 </tr>
               {/each}
             </tbody>
@@ -340,7 +352,7 @@
     <section class="card" data-testid="discovered">
       <h2>{t('Discovered on your network')}</h2>
       <p class="muted small">
-        <T ctx="clients" msg={"Names your router's DHCP knows (<routerentry/>: UniFi, OPNsense), or that devices announced themselves over mDNS (<mdnskey/>). Unnamed devices already show these names; click an address to keep one, change it, or put the device in a group."} {routerentry} {mdnskey} />
+        <T ctx="clients" msg={"Names your router's DHCP knows (<routerentry/>: UniFi, OPNsense, MikroTik), or that devices announced themselves over mDNS (<mdnskey/>). Unnamed devices already show these names; click an address to keep one, change it, or put the device in a group."} {routerentry} {mdnskey} />
       </p>
       {#if found.length === 0}
         <p class="empty"><T ctx="clients" msg={'Nothing discovered yet. Connect your router under <strong>Routers</strong>, below, or set <mdnson/>.'} {strong} {mdnson} /></p>

@@ -404,13 +404,27 @@ fn read(b: &Shared, text: &str, from_us: u64, to_us: u64) -> Result<VqlogResult,
     responses(
         (status = 200, body = DeviceTimeline, description = "The lanes and the events."),
         (status = 400, body = Problem, description = "Invalid request: problem+json says which parameter and how to fix it."),
-        (status = 422, body = Problem, description = "`privacy_level`: the query log's privacy level hides devices.")))]
+        (status = 422, body = Problem, description = "`privacy_level`: the query log's privacy level hides devices; `client_id_device_unsupported`: a device recognized by client ID (the query log keeps the addresses its queries came from); `client_id_given`: a client ID was given (a device is given by its name).")))]
 #[allow(clippy::too_many_lines)]
 pub(crate) async fn client_timeline(
     State(b): State<Shared>,
     Path(id): Path<String>,
     Query(p): Query<TimelineParams>,
 ) -> Result<Json<DeviceTimeline>, Problem> {
+    // REQ: API-010, OBS-034 (ADR-218, conditions 5 and 9) — a device's day is read from the query
+    // log, which can't follow a device recognized by client ID yet: refused with the reason, after
+    // the privacy level (as for an address). An ID names nothing.
+    if let Some((_, name)) = crate::client_ids::analytics(b.as_ref(), &id)? {
+        let privacy = b.qlog_privacy_level();
+        if privacy >= 2 {
+            return Err(Problem::new(
+                Code::PrivacyLevel,
+                format!("the query log's privacy level ({privacy}) hides devices"),
+            )
+            .hint("The network's heatmap and flow work at every level."));
+        }
+        return Err(crate::client_ids::query_log_refused(&name));
+    }
     // REQ: FLT-017 — a Kubernetes workload (its name or analytics key): the analytics use its
     // key, the query-log reads its name (every pod address it held, while it held it).
     let (ip, log_client) = if let Some((text, key)) = b.workload(&id) {

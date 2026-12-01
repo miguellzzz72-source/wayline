@@ -1251,8 +1251,8 @@ pub(crate) async fn put_schedule(
 /// console: `{"type": "unifi", "url": "https://192.168.1.1", "api_key": "…",
 /// "tls_insecure_skip_verify": true}`. `type = "fritzbox"` is taken only with a `username` and its
 /// `password` (one read without a sign-in is configuration file only). The UniFi API key, the
-/// OPNsense key and secret, or a UniFi or FRITZ!Box password are sent as `api_key`, `api_secret`,
-/// and `password`: Wayline writes
+/// OPNsense key and secret, or a UniFi, MikroTik or FRITZ!Box password are sent as `api_key`,
+/// `api_secret`, and `password`: Wayline writes
 /// each to a new file only it can read under `<data_dir>/secrets/` on this node and stores that
 /// file's path. The value itself is never stored, logged, or returned; with an `Idempotency-Key`,
 /// the record kept for a retry holds only a keyed hash of it, for a day (ADR-181). A pasted key goes only

@@ -160,9 +160,18 @@ fn announced<'a>(
 }
 
 fn observe(agg: &Aggregates, max: usize) -> BTreeMap<String, (IpAddr, Vec<String>)> {
+    // REQ: OBS-025, OBS-001 (ADR-218, condition 8) — a client-ID device's key and the forged
+    // value are no address: never classified, never read from the query log, never looked up.
+    let device_or_forged = |c: &[u8; 16]| {
+        use wayline_telemetry::client_id::{Synthetic, synthetic};
+        matches!(synthetic(c), Some(Synthetic::Device | Synthetic::Forged))
+    };
     let mut out: BTreeMap<String, (IpAddr, Vec<String>)> = BTreeMap::new();
     for sel in [HourSel::Previous, HourSel::Current] {
         for c in agg.clients_with_domains(sel) {
+            if device_or_forged(&c) {
+                continue;
+            }
             let ip = Ipv6Addr::from(c).to_canonical();
             let key = wayline_telemetry::agg::client_text(c);
             let names = agg
@@ -175,7 +184,9 @@ fn observe(agg: &Aggregates, max: usize) -> BTreeMap<String, (IpAddr, Vec<String
             e.1 = top_registrable(all);
         }
         for t in agg.top_names(TopKind::Clients, sel, max) {
-            if let Ok(ip) = t.key.parse::<IpAddr>() {
+            if let Ok(ip) = t.key.parse::<IpAddr>()
+                && !device_or_forged(&octets(ip))
+            {
                 out.entry(t.key).or_insert_with(|| (ip, Vec::new()));
             }
         }
@@ -551,10 +562,11 @@ impl Identifier {
                 observed.get(*k).is_none_or(|o| o.1.is_empty())
                     && s.domains_s + LOG_REFRESH_S < now
                     // REQ: FLT-017 — a workload's key never appears in the log (and needs no
-                    // domains: it isn't scored).
+                    // domains: it isn't scored). REQ: OBS-001 (ADR-218, condition 8) — nor does a
+                    // client-ID device's key or the forged value: no key is read from the log.
                     && !k
                         .parse::<IpAddr>()
-                        .is_ok_and(|ip| wayline_telemetry::workload::is_key(&octets(ip)))
+                        .is_ok_and(|ip| wayline_telemetry::client_id::is_synthetic(&octets(ip)))
             })
             .map(|(k, s)| (s.domains_s, k.clone()))
             .collect();

@@ -513,6 +513,9 @@ impl Neighbors {
 pub struct ClientTable {
     groups: Vec<Group>,
     clients: Vec<Client>,
+    /// REQ: OBS-001 (ADR-218) — by client index: the analytics count the device under a key of its
+    /// own (`wayline_config::client_id_keyed`). Never read on the query path.
+    keyed: Vec<bool>,
     by_id: HashMap<Box<str>, u16>,
     by_mac: HashMap<[u8; 6], u16>,
     by_ip: HashMap<IpAddr, u16>,
@@ -644,6 +647,7 @@ impl ClientTable {
         let any_answers = groups.iter().any(|g| g.answers.is_some());
         let any_dns64 = groups.iter().any(|g| g.dns64.is_some());
         let mut t = Self {
+            keyed: Vec::new(),
             by_id: HashMap::new(),
             by_mac: HashMap::new(),
             by_ip: HashMap::new(),
@@ -689,6 +693,7 @@ impl ClientTable {
                 groups: gs,
                 inherit,
             });
+            t.keyed.push(wayline_config::client_id_keyed(c));
             for key in &c.match_keys {
                 match MatchKey::parse(key) {
                     Ok(MatchKey::ClientId(id)) => {
@@ -748,6 +753,12 @@ impl ClientTable {
         &self.clients
     }
 
+    /// REQ: OBS-001 (ADR-218) — whether the analytics count the device at `index` in
+    /// [`Self::clients`] under a key of its own (`wayline_config::client_id_keyed`).
+    pub fn client_id_keyed(&self, index: usize) -> bool {
+        self.keyed.get(index).copied().unwrap_or(false)
+    }
+
     pub fn client(&self, id: Identity) -> Option<&Client> {
         self.clients.get(usize::from(id.client?))
     }
@@ -757,7 +768,7 @@ impl ClientTable {
         self.group_index.get(name).copied()
     }
 
-    /// REQ: FLT-006 (ADR-216) — whether `sender` (the listener's peer, never an address from an
+    /// REQ: FLT-006 (ADR-225) — whether `sender` (the listener's peer, never an address from an
     /// option) may name its client in an ECS option.
     pub fn trusts_ecs(&self, sender: IpAddr) -> bool {
         self.trust_ecs
@@ -777,7 +788,7 @@ impl ClientTable {
         self.identify_from(peer, peer, client_id, edns_mac, neighbors, workloads)
     }
 
-    /// REQ: FLT-006 (ADR-216) — identifies `client`, whose query `sender` (the listener's peer)
+    /// REQ: FLT-006 (ADR-225) — identifies `client`, whose query `sender` (the listener's peer)
     /// sent: the EDNS MAC is trusted by `sender`, everything else is looked up by `client`.
     pub fn identify_from(
         &self,

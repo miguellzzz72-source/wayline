@@ -216,7 +216,7 @@ export const api = {
   flow: (q: { from?: string; client?: string; scope?: string }) => get<S['QueryFlow']>('/stats/flow', q),
   compare: (q: { from?: string; to?: string; step?: string }) => get<S['NodeCompare']>('/cluster/compare', q),
   // REQ: OBS-027 — who and what spent an objective's error budget.
-  sloAttribution: (q: { objective?: string; from?: string; scope?: string; limit?: number; step?: string }) =>
+  sloAttribution: (q: { objective?: string; from?: string; to?: string; scope?: string; limit?: number; step?: string }) =>
     get<S['SloAttribution']>('/stats/slo/attribution', q),
   queries: (q: Query) => get<S['QueryPage']>('/queries', q),
   explain: (q: { name: string; client?: string; qtype?: string }) => get<S['Explanation']>('/explain', q),

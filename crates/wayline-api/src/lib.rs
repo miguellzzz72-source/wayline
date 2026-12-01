@@ -16,6 +16,7 @@ pub mod attribution;
 pub mod auth;
 pub mod blocking_api;
 pub mod cache_api;
+pub mod client_ids;
 pub mod cluster_nodes_api;
 pub mod compare;
 pub mod config_api;
@@ -295,6 +296,33 @@ pub trait Backend: Send + Sync + 'static {
         to_us: u64,
         limit: usize,
     ) -> Result<QueryPage, Problem>;
+    /// REQ: OBS-028, CLU-007 (ADR-219) — `GET /queries?scope=node:<…>`: one node's rows, wherever
+    /// they are kept, with `missingNodes` filled in. `None` where reads aren't federated: the scoped
+    /// read answers then.
+    fn node_queries(
+        &self,
+        scope: &str,
+        q: &QueryParams,
+        from_us: u64,
+        to_us: u64,
+        limit: usize,
+    ) -> Option<Result<QueryPage, Problem>> {
+        let _ = (scope, q, from_us, to_us, limit);
+        None
+    }
+    /// REQ: OBS-028, CLU-007 (ADR-219) — the query-log rows `node` (a node ID) shipped to this node
+    /// in ship mode, and no others: an empty page when it shipped nothing here.
+    fn shipped_queries(
+        &self,
+        node: &str,
+        q: &QueryParams,
+        from_us: u64,
+        to_us: u64,
+        limit: usize,
+    ) -> Result<QueryPage, Problem> {
+        let _ = (node, q, from_us, to_us, limit);
+        Ok(QueryPage::default())
+    }
     fn explain(&self, p: &ExplainParams) -> Result<Explanation, Problem>;
     /// Configured lists; `GET /api/v1/lists` fills each one's `hits` from
     /// [`Backend::list_hits`].
@@ -534,6 +562,14 @@ pub trait Backend: Send + Sync + 'static {
     /// REQ: FLT-017 — the Kubernetes workload `client` names (its text form
     /// `media/deploy/jellyfin` or its analytics key `100::…`): (text form, analytics key).
     fn workload(&self, client: &str) -> Option<(String, String)> {
+        let _ = client;
+        None
+    }
+    /// REQ: API-010, OBS-001 (ADR-218) — the device recognized by client ID that `client` names
+    /// (its configured name, in any case): (its analytics key, as an address; its configured
+    /// name). `None` for anything else. Never matches an ID: `client_ids::analytics` refuses an
+    /// `id:` value before it asks.
+    fn client_id_device(&self, client: &str) -> Option<(IpAddr, String)> {
         let _ = client;
         None
     }
@@ -914,8 +950,9 @@ pub enum ManagedKind {
     /// `*` for any): the group of the workloads it matches. API rules come before the files'.
     KubernetesMap,
     /// REQ: T8.2, API-002 — a router integration (`/routers/{name}`): a UniFi console, an
-    /// OPNsense box, or a FRITZ!Box that signs in (ADR-208), whose clients name devices. Its key, secret, or password may come in the
-    /// body; they're written to files in the data directory, never stored or returned (ADR-181).
+    /// OPNsense box, a MikroTik router, or a FRITZ!Box that signs in (ADR-208), whose clients name
+    /// devices. Its key, secret, or password may come in the body; they're written to files in the
+    /// data directory, never stored or returned (ADR-181).
     Router,
 }
 
@@ -1735,6 +1772,7 @@ async fn stats_timeseries(
         (status = 200, description = "`text/event-stream` of `query` (QueryRow) and `dropped` (TailDropped) events.",
             content_type = "text/event-stream", body = String),
         (status = 400, body = Problem, description = "Invalid request: problem+json says which parameter and how to fix it."),
+        (status = 422, body = Problem, description = "`client_id_device_unsupported`: `client` names a device recognized by client ID (the stream shows the addresses its queries came from); `client_id_given`: a client ID was given."),
         (status = 503, body = Problem, description = "Not available on this node right now.")))]
 async fn queries_stream(
     State(b): State<Shared>,
@@ -1757,6 +1795,12 @@ async fn queries_stream(
         ),
         ("qtypeNot", p.qtype_not, "qtype", listed(p.qtype.as_ref())),
     ])?;
+    // REQ: API-010, OBS-008 (ADR-218, condition 9) — the live tail shows the address each query
+    // came from, so it can't follow a device recognized by client ID yet: refused with the
+    // reason. An ID names nothing.
+    if let Some(c) = &p.client {
+        client_ids::query_log(b.as_ref(), c)?;
+    }
     let rx = b.tail(&p)?;
     let stream = futures_util::stream::unfold(rx, |mut rx| async move {
         let event = match rx.recv().await? {
@@ -1789,21 +1833,30 @@ async fn queries_stream(
 /// 5-minute slots) rather than of the clock hour, with exact counts (`errorBound` 0); with
 /// `group`, the clients whose settings come from that group.
 /// With `from=-24h`, the hours the window overlaps, summed per key (stored hours and the
-/// current one).
+/// current one). A device recognized by client ID is one client row under its name
+/// (`byClientId`), whatever addresses its queries came from, and is given by that name as
+/// `client` (REQ: OBS-001, API-010; ADR-218).
 #[utoipa::path(get, path = "/api/v1/stats/top", tag = "stats", params(TopParams),
-    responses((status = 200, body = Items<TopItem>, description = "The result."), (status = 400, body = Problem, description = "Invalid request: problem+json says which parameter and how to fix it.")))]
+    responses((status = 200, body = Items<TopItem>, description = "The result."), (status = 400, body = Problem, description = "Invalid request: problem+json says which parameter and how to fix it."),
+        (status = 422, body = Problem, description = "`client_id_given`: a client ID was given as `client` (a device recognized by client ID is given by its name).")))]
 async fn stats_top(
     State(b): State<Shared>,
     Query(p): Query<TopParams>,
 ) -> Result<Json<Items<TopItem>>, Problem> {
     let b = pick(&b, p.scope.as_deref())?;
     let limit = p.limit.unwrap_or(10).clamp(1, 100);
+    // REQ: API-010 (ADR-218) — an address, or a device recognized by client ID by its name (its
+    // key: the analytics keep its domains under it); an ID never.
     let client = match &p.client {
         None => None,
-        Some(c) => Some(
-            c.parse::<IpAddr>()
-                .map_err(|_| Problem::invalid(format!("`client`: `{c}` is not an IP address")))?,
-        ),
+        Some(c) => Some(match client_ids::analytics(b.as_ref(), c)? {
+            Some((key, _)) => key,
+            None => c.parse::<IpAddr>().map_err(|_| {
+                Problem::invalid(format!("`client`: `{c}` is not an IP address")).hint(
+                    "Give an address, or the name of a device recognized by client ID (Clients page).",
+                )
+            })?,
+        }),
     };
     if client.is_some() && p.kind != TopKind::Domains {
         return Err(Problem::invalid("`client` only applies to kind=domains"));
@@ -1920,11 +1973,16 @@ pub const MAX_QUERY_PAGE: usize = 1_000;
 /// the other filters leave, so give a time range or another filter on a long log.
 #[utoipa::path(get, path = "/api/v1/queries", tag = "queries", params(QueryParams),
     responses((status = 200, body = QueryPage, description = "The result."), (status = 400, body = Problem, description = "Invalid request: problem+json says which parameter and how to fix it."),
+        (status = 422, body = Problem, description = "`client_id_device_unsupported`: `client` names a device recognized by client ID (the query log keeps the addresses its queries came from); `client_id_given`: a client ID was given."),
         (status = 503, body = Problem, description = "The query log is off.")))]
 async fn queries(
     State(b): State<Shared>,
     Query(p): Query<QueryParams>,
 ) -> Result<Json<QueryPage>, Problem> {
+    // REQ: OBS-028, CLU-007 (ADR-219) — a node's scope is read by the whole backend, which finds the
+    // node's rows wherever they are kept (the parts a node in ship mode delivered are on another node).
+    let whole = Arc::clone(&b);
+    let node_scope = p.scope.clone().filter(|s| s.starts_with("node:"));
     let b = pick(&b, p.scope.as_deref())?;
     let now = b.now_unix_seconds();
     let from = time_param(p.from.as_deref(), 0, now, "from")?;
@@ -1945,6 +2003,12 @@ async fn queries(
         ("qtypeNot", p.qtype_not, "qtype", listed(p.qtype.as_ref())),
         ("rcodeNot", p.rcode_not, "rcode", listed(p.rcode.as_ref())),
     ])?;
+    // REQ: API-010, OBS-003 (ADR-218, condition 9) — the query log keeps the address each query
+    // came from, so it can't be searched by a device recognized by client ID yet: refused with
+    // the reason. An ID names nothing.
+    if let Some(c) = &p.client {
+        client_ids::query_log(b.as_ref(), c)?;
+    }
     // REQ: OBS-017 (ADR-110) — a trace ID names the microsecond its query started; of the rows
     // logged then, the one whose fields give the same ID. Checked here, after every node
     // answered, so nodes that don't know `trace` still help.
@@ -1963,7 +2027,15 @@ async fn queries(
         None => (from.saturating_mul(1_000_000), to.saturating_mul(1_000_000)),
     };
     let bk = Arc::clone(&b);
-    let mut page = blocking(move || bk.queries(&p, from_us, to_us, limit)).await?;
+    let (mut page, by_node) = blocking(move || {
+        if let Some(s) = node_scope.as_deref()
+            && let Some(page) = whole.node_queries(s, &p, from_us, to_us, limit)
+        {
+            return Ok((page?, true));
+        }
+        Ok((bk.queries(&p, from_us, to_us, limit)?, false))
+    })
+    .await?;
     if let Some(id) = trace {
         page.items.retain(|r| {
             wayline_telemetry::event::trace_id(r.ts_unix_micros, &r.client, &r.qtype, &r.name)
@@ -1971,7 +2043,10 @@ async fn queries(
         });
         page.next_cursor = None;
     }
-    page.missing_nodes = b.missing_nodes();
+    // A node's read names the nodes it missed itself.
+    if !by_node {
+        page.missing_nodes = b.missing_nodes();
+    }
     Ok(Json(page))
 }
 
@@ -1981,7 +2056,8 @@ async fn queries(
 /// every matching rule in every list (with the list line), which rule decides, and where the
 /// query would be forwarded. Example: `GET /api/v1/explain?name=ads.example.com&client=192.168.1.20`.
 #[utoipa::path(get, path = "/api/v1/explain", tag = "queries", params(ExplainParams),
-    responses((status = 200, body = Explanation, description = "The result."), (status = 400, body = Problem, description = "Invalid request: problem+json says which parameter and how to fix it.")))]
+    responses((status = 200, body = Explanation, description = "The result."), (status = 400, body = Problem, description = "Invalid request: problem+json says which parameter and how to fix it."),
+        (status = 422, body = Problem, description = "`client_id_device_unsupported`: `client` names a device recognized by client ID (an explanation is asked as if from an address); `client_id_given`: a client ID was given.")))]
 async fn explain(
     State(b): State<Shared>,
     ext: axum::http::Extensions,
@@ -2163,10 +2239,10 @@ async fn anomalies(
 
 /// Devices found on the network (API-010; T8.2, T8.3).
 ///
-/// The DHCP clients of the routers Wayline reads (`[[router]]`: UniFi, OPNsense, FRITZ!Box), then the
-/// names devices announce over mDNS (`[clients] mdns`), each with the name the device has in
-/// Wayline. Wayline doesn't run a DHCP server itself (ADR-091); the path keeps its name
-/// because these are the router's DHCP leases.
+/// The DHCP clients of the routers Wayline reads (`[[router]]`: UniFi, OPNsense, MikroTik,
+/// FRITZ!Box), then the names devices announce over mDNS (`[clients] mdns`), each with the name
+/// the device has in Wayline. Wayline doesn't run a DHCP server itself (ADR-091); the
+/// path keeps its name because these are the router's DHCP leases.
 #[utoipa::path(get, path = "/api/v1/dhcp/leases", tag = "config",
     responses((status = 200, body = Items<DhcpLease>, description = "The result.")))]
 async fn dhcp_leases(State(b): State<Shared>) -> Json<Items<DhcpLease>> {
@@ -2184,13 +2260,19 @@ async fn dhcp_leases(State(b): State<Shared>) -> Json<Items<DhcpLease>> {
 /// in an hour also shows up in `/analytics/anomalies` as `dga`.
 #[utoipa::path(get, path = "/api/v1/analytics/new-domains", tag = "stats",
     params(NewDomainParams),
-    responses((status = 200, body = Items<NewDomain>, description = "The result."), (status = 400, body = Problem, description = "Invalid request: problem+json says which parameter and how to fix it.")))]
+    responses((status = 200, body = Items<NewDomain>, description = "The result."), (status = 400, body = Problem, description = "Invalid request: problem+json says which parameter and how to fix it."),
+        (status = 422, body = Problem, description = "`client_id_given`: a client ID was given as `client` (a device recognized by client ID is given by its name).")))]
 async fn new_domains(
     State(b): State<Shared>,
     Query(p): Query<NewDomainParams>,
 ) -> Result<Json<Items<NewDomain>>, Problem> {
     let now = b.now_unix_seconds();
     let since = time_param(p.since.as_deref(), now.saturating_sub(86_400), now, "since")?;
+    // REQ: API-010 (ADR-218) — `client` is an address or a device recognized by client ID by its
+    // name (as the rows show it); an ID names nothing.
+    if let Some(c) = &p.client {
+        client_ids::no_id(c)?;
+    }
     Ok(Json(Items {
         missing_nodes: Vec::new(),
         items: b.new_domains(
@@ -2218,6 +2300,7 @@ async fn new_domains(
 #[utoipa::path(get, path = "/api/v1/analytics/vqlog", tag = "queries",
     params(VqlogParams),
     responses((status = 200, body = VqlogResult, description = "The result."), (status = 400, body = Problem, description = "Invalid request: problem+json says what's wrong in the query and how to fix it."),
+        (status = 422, body = Problem, description = "`client_id_device_unsupported`: a `client` condition names a device recognized by client ID (the query log keeps the addresses its queries came from); `client_id_given`: a client ID was given."),
         (status = 503, body = Problem, description = "The query log is off.")))]
 async fn vqlog_query(
     State(b): State<Shared>,
@@ -2227,6 +2310,16 @@ async fn vqlog_query(
         let p = Problem::invalid(format!("`q`: {}", e.message));
         if e.hint.is_empty() { p } else { p.hint(e.hint) }
     })?;
+    // REQ: API-010, AGT-012 (ADR-218, condition 9) — the query log keeps the address each query
+    // came from, so a `client` condition can't name a device recognized by client ID yet: refused
+    // with the reason. An ID names nothing.
+    for c in q.conds.iter().chain(q.any_of.iter().flatten().flatten()) {
+        if c.field == vqlog::Field::Client {
+            for v in &c.values {
+                client_ids::query_log(b.as_ref(), v)?;
+            }
+        }
+    }
     let now = b.now_unix_seconds();
     let from = time_param(Some(q.from.as_deref().unwrap_or("-24h")), 0, now, "from")?;
     let to = time_param(q.to.as_deref(), 0, now, "to")?;

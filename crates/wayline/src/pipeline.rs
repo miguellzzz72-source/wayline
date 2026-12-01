@@ -336,7 +336,7 @@ impl Who {
     }
 }
 
-/// REQ: FLT-006 (ADR-216) — the client `sender` names in its ECS option, when `sender` is a
+/// REQ: FLT-006 (ADR-225) — the client `sender` names in its ECS option, when `sender` is a
 /// listed forwarder and the option is one whole host that can be a client: not unspecified,
 /// loopback (a program on the forwarder itself), multicast or broadcast, and not in the prefix
 /// of the workloads' analytics keys. Otherwise the query is the sender's own.
@@ -581,14 +581,21 @@ pub(crate) fn name_and_groups(
 
 /// REQ: CLU-014 — a device's group for a drill report (a workload's from its labels).
 pub(crate) fn group_of(p: &Pipeline, ip: std::net::IpAddr) -> Option<String> {
-    if let std::net::IpAddr::V6(v6) = ip
-        && wayline_telemetry::workload::is_key(&v6.octets())
-    {
-        return p
-            .workloads
-            .snapshot()
-            .by_key(&v6.octets())
-            .and_then(|w| w.group.as_deref().map(str::to_owned));
+    use wayline_telemetry::client_id::{Synthetic, synthetic};
+    if let std::net::IpAddr::V6(v6) = ip {
+        match synthetic(&v6.octets()) {
+            Some(Synthetic::Workload) => {
+                return p
+                    .workloads
+                    .snapshot()
+                    .by_key(&v6.octets())
+                    .and_then(|w| w.group.as_deref().map(str::to_owned));
+            }
+            // REQ: CLU-014, OBS-001 (ADR-218, condition 8) — a client-ID device's key or the
+            // forged value is no address: no group is read from it (no MAC lookup either).
+            Some(Synthetic::Device | Synthetic::Forged) => return None,
+            None => {}
+        }
     }
     name_and_groups(p, ip).1.first().map(ToString::to_string)
 }
@@ -772,10 +779,14 @@ impl Pipeline {
         router: Arc<Router>,
         policy: Policy,
     ) -> Arc<Self> {
+        let telemetry = Hub::new(settings.ring_bytes);
+        // REQ: OBS-001 (ADR-218) — the analytics key the devices recognized by client ID from this
+        // process's first query on (a span from time 0: everything this process counts).
+        telemetry.switch_client_ids(0, crate::client_ids::refs(&policy.clients));
         Arc::new(Self {
             inflight: Arc::new(Semaphore::new(settings.max_inflight.max(1))),
             metrics: Arc::new(Metrics::new(wayline_net::default_workers() * 2 + 4)),
-            telemetry: Hub::new(settings.ring_bytes),
+            telemetry,
             settings,
             cache,
             state: ArcSwap::from_pointee(Dynamic { router, policy }),
@@ -893,15 +904,18 @@ impl Pipeline {
     }
 
     /// REQ: DNS-011, DNS-009 (ADR-098) — after the DNSSEC setting changed from `before` to `after`
-    /// (`None`: off), what was cached under the old one doesn't outlive it: a change of mode drops
-    /// the whole cache, and the negative trust anchors added or removed drop the names under them
-    /// (one pass for all of them). Before it drops anything it moves the epoch on, so that a miss
-    /// still out under the old setting doesn't cache its answer afterwards. Run on a reload, off
-    /// the query path; at start the cache is still empty.
+    /// (`None`: off), what was cached under the old one doesn't outlive it: a change of mode, or of
+    /// the trust anchors (the anchors file, or the keys in it), drops the whole cache, and the
+    /// negative trust anchors added or removed drop the names under them (one pass for all of
+    /// them). Before it drops anything it moves the epoch on, so that a miss still out under the
+    /// old setting doesn't cache its answer afterwards. Run on a reload, off the query path; at
+    /// start the cache is still empty.
     fn drop_cached_under(&self, before: Option<&Dnssec>, after: Option<&Dnssec>) {
         use std::sync::atomic::Ordering;
         let mode = |d: Option<&Dnssec>| d.map(|d| d.permissive);
-        if mode(before) != mode(after) {
+        let anchors_changed = before.map(|d| d.validator.trust_anchor_keys())
+            != after.map(|d| d.validator.trust_anchor_keys());
+        if mode(before) != mode(after) || anchors_changed {
             self.dnssec_epoch.fetch_add(1, Ordering::Release);
             self.cache.flush_all();
             return;
@@ -985,6 +999,14 @@ impl Pipeline {
                 agg.exported
                     .reupstream(&upstreams(&current.router), &upstreams(&router));
             }
+            // REQ: OBS-001 (ADR-218) — the devices recognized by client ID by the new list from
+            // now on; a query from before still counts by the list it was identified with (the
+            // drainer keeps the previous span, and near the switch keeps the address where the
+            // two lists disagree).
+            self.telemetry.switch_client_ids(
+                self.telemetry.ts_us(std::time::Instant::now()),
+                crate::client_ids::refs(&policy.clients),
+            );
             let old = self.state.swap(Arc::new(Dynamic { router, policy }));
             if let Some(s) = schedules {
                 self.schedules.store(Arc::new(s));
@@ -2632,9 +2654,10 @@ impl Pipeline {
             attempts,
         });
         let mut answer = result.ok()?;
-        // REQ: DNS-011 (ADR-098) — with DNSSEC validation on, an answer not validated here (a
-        // client that set CD, a name under a negative trust anchor) never carries AD, whatever the
-        // upstream set; with it off, the upstream's AD is kept for clients that ask.
+        // REQ: DNS-011 (ADR-098, ADR-222) — with DNSSEC validation on, an answer not validated here
+        // (a client that set CD, a name under a negative trust anchor) never carries AD, whatever
+        // the upstream set; with it off, the upstream's AD (every query asks for it) is kept for
+        // clients that set DO or AD.
         if dnssec.is_some() {
             without_ad(&mut answer.bytes);
         }
@@ -2662,15 +2685,13 @@ impl Pipeline {
         let (started, epoch) = begun;
         let client_do = q.edns.is_some_and(|e| e.dnssec_ok);
         ValidationStage::started();
+        // REQ: DNS-011 (ADR-222) — AD asked for on every answer validated: a secure answer is
+        // cached with AD whichever client asked first, and each client's copy keeps it only if
+        // that client set DO or AD (`Client::ad_ok`, this miss's own client too).
+        let ask_ad = true;
         let (result, answered_at) = d
             .validator
-            .resolve_timed(
-                group,
-                *question,
-                self.settings.budget,
-                client_do,
-                q.header.flags.ad(),
-            )
+            .resolve_timed(group, *question, self.settings.budget, client_do, ask_ad)
             .await;
         // REQ: OBS-001 (ADR-202) — one clock read ends both times: the upstream
         // event's, from `started`, and the validation's own, from when its question's answer

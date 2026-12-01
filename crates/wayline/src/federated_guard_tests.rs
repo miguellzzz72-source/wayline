@@ -92,6 +92,8 @@ const FEDERATED_OWN_PARTS: &[(&str, &str, usize)] = &[
     ("kubernetes_workloads", "kubernetes_workloads", 1),
     ("list_hits", "list_hits", 1),
     ("new_devices", "new_devices", 1),
+    // REQ: OBS-028, CLU-007 (ADR-219) — a node's scope: this node's own rows when it is the node.
+    ("node_log", "queries", 1),
     ("overblocking", "overblocking", 1),
     ("probes", "probes", 1),
     ("queries", "queries", 1),
@@ -163,10 +165,18 @@ const ALLOWED: &[Allowed] = &[
         file: "wayline/src/api_backend.rs",
         in_fn: "*",
         method: "*",
-        count: 11,
+        count: 12,
         why: "this is the node's own backend: its methods read this node's data and each other, \
               and never ask a peer. The federating backend is `federated.rs`. Any new call in the \
               file changes the count, and has to be looked at",
+    },
+    Allowed {
+        file: "wayline/src/client_ids.rs",
+        in_fn: "*",
+        method: "clients",
+        count: 2,
+        why: "not a backend: `clients.clients()` is the client table's rows (`refs`, \
+              `Names::of`: the devices recognized by client ID, ADR-218)",
     },
     Allowed {
         file: "wayline/src/federated.rs",

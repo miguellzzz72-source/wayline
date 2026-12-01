@@ -134,6 +134,15 @@ pub struct JoinRequest {
     pub ephemeral: bool,
 }
 
+/// REQ: CLU-009 — what a join request's secret allows, from [`Identity::join_grant`]: a join
+/// token's grants, or the bootstrap secret's (an ephemeral member). Only `join_grant` makes one,
+/// so [`Identity::issue_join`] never runs for a secret that wasn't checked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct JoinGrant {
+    /// The join token's grants; `None`: the bootstrap secret.
+    token: Option<TokenGrants>,
+}
+
 /// What it gets back.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JoinResponse {
@@ -237,6 +246,36 @@ pub(crate) fn key_files_lock(dir: &Path) -> Arc<Mutex<()>> {
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
     Arc::clone(locks.entry(dir.to_owned()).or_default())
+}
+
+/// REQ: CLU-001, CLU-009 — the lock for the member registry (`nodes.json`) of the cluster
+/// directory `dir`. A change of the registry reads it, changes it and writes it back; two at once
+/// (joins accepted at the same time, a member recorded while another leaves) would each write
+/// back what they read, and one would lose the other's change. Every write holds this lock, and
+/// a change holds it from its read to its write ([`Identity::update_registry`]). Per directory and
+/// not in [`Identity`], for the reason [`key_files_lock`] gives.
+fn registry_lock(dir: &Path) -> Arc<Mutex<()>> {
+    file_lock(dir, "nodes.json")
+}
+
+/// REQ: CLU-001, CLU-009 (ADR-155) — the lock for the list of removed nodes (`removed.json`) of the
+/// cluster directory `dir`, for the same reason as [`registry_lock`]: removals made at the same
+/// time each read the list, add their node and write it back. Every write holds it, and
+/// [`Identity::add_removed`] holds it from its read to its write.
+fn removed_lock(dir: &Path) -> Arc<Mutex<()>> {
+    file_lock(dir, "removed.json")
+}
+
+/// The lock for the file `file` of the cluster directory `dir`. No code takes one file's lock
+/// while it holds another's (each is held only around that file's own read and write), so they
+/// need no order.
+fn file_lock(dir: &Path, file: &str) -> Arc<Mutex<()>> {
+    static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
+    let mut locks = LOCKS
+        .get_or_init(Mutex::default)
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    Arc::clone(locks.entry(dir.join(file)).or_default())
 }
 
 #[cfg(test)]
@@ -343,6 +382,31 @@ impl Identity {
 
     /// Replaces the registry (a promoted node takes over the one it last received).
     pub fn save_registry(&self, nodes: &[NodeRecord]) -> Result<(), String> {
+        let lock = registry_lock(&self.dir);
+        let _held = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        self.write_registry(nodes)
+    }
+
+    /// REQ: CLU-001, CLU-009 — changes the registry in one step: `change` gets the registry as it
+    /// is now and says whether to store what it made of it. No other write of this node's
+    /// registry runs in between (one lock per cluster directory), so joins accepted at the same
+    /// time all stay in it.
+    pub fn update_registry(
+        &self,
+        change: impl FnOnce(&mut Vec<NodeRecord>) -> bool,
+    ) -> Result<(), String> {
+        let lock = registry_lock(&self.dir);
+        let _held = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut nodes = self.registry();
+        if change(&mut nodes) {
+            self.write_registry(&nodes)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Writes `nodes.json`; the caller holds [`registry_lock`].
+    fn write_registry(&self, nodes: &[NodeRecord]) -> Result<(), String> {
         let b = serde_json::to_vec_pretty(nodes).map_err(|e| e.to_string())?;
         write(&self.dir.join("nodes.json"), &b, false).map_err(|e| e.to_string())
     }
@@ -360,13 +424,19 @@ impl Identity {
 
     /// Replaces the list of removed nodes (what the primary's manifest carries).
     pub fn save_removed(&self, ids: &[String]) -> Result<(), String> {
-        let b = serde_json::to_vec_pretty(ids).map_err(|e| e.to_string())?;
-        write(&self.dir.join("removed.json"), &b, false).map_err(|e| e.to_string())
+        let lock = removed_lock(&self.dir);
+        let _held = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        self.write_removed(ids)
     }
 
     /// Adds `node_id` to the removed nodes (the oldest entries go once there are
     /// [`MAX_REMOVED`]).
+    ///
+    /// REQ: CLU-001, CLU-009 (ADR-155) — in one step, from its read of the list to its write (one
+    /// lock per cluster directory), so removals made at the same time all stay on the list.
     pub fn add_removed(&self, node_id: &str) -> Result<(), String> {
+        let lock = removed_lock(&self.dir);
+        let _held = lock.lock().unwrap_or_else(PoisonError::into_inner);
         let mut ids = self.removed();
         if ids.iter().any(|n| n == node_id) {
             return Ok(());
@@ -375,7 +445,13 @@ impl Identity {
         if ids.len() > MAX_REMOVED {
             ids.drain(..ids.len() - MAX_REMOVED);
         }
-        self.save_removed(&ids)
+        self.write_removed(&ids)
+    }
+
+    /// Writes `removed.json`; the caller holds [`removed_lock`].
+    fn write_removed(&self, ids: &[String]) -> Result<(), String> {
+        let b = serde_json::to_vec_pretty(ids).map_err(|e| e.to_string())?;
+        write(&self.dir.join("removed.json"), &b, false).map_err(|e| e.to_string())
     }
 
     /// Stores the CA key received from the primary (eligible nodes, ADR-051), after checking it
@@ -552,6 +628,13 @@ impl Identity {
     /// The next CA's key during a rotation, on nodes holding it (T5.4c).
     pub fn next_ca_key_pem(&self) -> Option<String> {
         std::fs::read_to_string(self.dir.join("ca-next.key")).ok()
+    }
+
+    /// REQ: CLU-009 — the trusted CAs as `ca.crt` holds them now (a CA rotation changes it): that
+    /// one file, not the whole identity [`Self::reload`] reads (this node's key included). When
+    /// it can't be read, the bundle this identity was loaded with, as `reload` would give.
+    pub fn ca_pem_now(&self) -> String {
+        std::fs::read_to_string(self.dir.join("ca.crt")).unwrap_or_else(|_| self.ca_pem.clone())
     }
 
     /// This identity as it is on disk now (another task may have updated `cluster.json`).
@@ -828,30 +911,53 @@ impl Identity {
     }
 
     /// Checks a join request's secret against the stored tokens (constant time over the
-    /// hash) and issues the node's certificate.
+    /// hash) and issues the node's certificate: [`Self::join_grant`], then
+    /// [`Self::issue_join`].
     pub fn accept_join(
         &self,
         req: &JoinRequest,
         bootstrap: Option<&str>,
     ) -> Result<JoinResponse, String> {
-        let ca = self.ca()?;
-        let recs: Vec<TokenRecord> = std::fs::read(self.dir.join("tokens.json"))
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default();
+        let grant = self.join_grant(req, bootstrap)?;
+        self.issue_join(req, grant)
+    }
+
+    /// REQ: CLU-009 — the first part of a join: whether its secret is a join token still valid
+    /// (constant time over the hash) or the shared bootstrap secret, and what that allows. It
+    /// reads `tokens.json` and never the CA key, so the cluster listener checks a join with it
+    /// before the join counts toward the joins accepted per minute.
+    pub fn join_grant(
+        &self,
+        req: &JoinRequest,
+        bootstrap: Option<&str>,
+    ) -> Result<JoinGrant, String> {
         let h = Token::secret_hash(&req.secret);
         let t = now();
-        let token = recs
-            .iter()
-            .find(|r| r.exp > t && same(r.hash.as_bytes(), h.as_bytes()));
-        let by_token = token.is_some();
-        // REQ: CLU-009 — the shared bootstrap secret works like a token that never expires.
-        let by_bootstrap = !by_token
-            && bootstrap
-                .is_some_and(|b| !b.is_empty() && same(b.as_bytes(), req.secret.as_bytes()));
-        if !by_token && !by_bootstrap {
-            return Err("the join token is unknown or expired".into());
+        if let Some(r) = self
+            .token_records()
+            .into_iter()
+            .find(|r| r.exp > t && same(r.hash.as_bytes(), h.as_bytes()))
+        {
+            return Ok(JoinGrant {
+                token: Some(TokenGrants {
+                    eligible: r.eligible,
+                    witness: r.witness,
+                }),
+            });
         }
+        // REQ: CLU-009 — the shared bootstrap secret works like a token that never expires.
+        if bootstrap.is_some_and(|b| !b.is_empty() && same(b.as_bytes(), req.secret.as_bytes())) {
+            return Ok(JoinGrant { token: None });
+        }
+        Err("the join token is unknown or expired".into())
+    }
+
+    /// REQ: CLU-009 — the second part of a join, for a request whose secret
+    /// [`Self::join_grant`] accepted: decides what the node may be, and issues its certificate
+    /// with the cluster CA's key.
+    pub fn issue_join(&self, req: &JoinRequest, grant: JoinGrant) -> Result<JoinResponse, String> {
+        let ca = self.ca()?;
+        let by_bootstrap = grant.token.is_none();
         // REQ: CLU-001, CLU-009 (ADR-051, ADR-058) — standing is decided here, not claimed.
         // The bootstrap secret is in every resolver pod, so a join with it is an ephemeral
         // member whatever it asks for: eligibility (and with it the cluster key) and a
@@ -859,7 +965,7 @@ impl Identity {
         let ephemeral = req.ephemeral || by_bootstrap;
         // REQ: CLU-001 (review 05 q1) — and the token says whether it may bring an eligible
         // node or a witness; a plain token brings a plain member.
-        if let Some(r) = token.filter(|_| !ephemeral) {
+        if let Some(r) = grant.token.filter(|_| !ephemeral) {
             if req.eligible && !req.witness && !r.eligible {
                 return Err("this join token can't bring an eligible node: create one with `wayline cluster token create --eligible`".into());
             }
@@ -867,11 +973,10 @@ impl Identity {
                 return Err("this join token can't bring a witness: create one with `wayline cluster token create --witness`".into());
             }
         }
+        let t = now();
         let (node_id, cert_pem) =
             pki::issue(&ca, &req.csr_pem, &hosts(&req.advertise)).map_err(|e| e.to_string())?;
-        let mut nodes = self.registry();
-        nodes.retain(|n| n.node_id != node_id);
-        nodes.push(NodeRecord {
+        let record = NodeRecord {
             node_id: node_id.clone(),
             site: req.site.clone(),
             eligible: req.eligible && !req.witness && !ephemeral,
@@ -879,8 +984,13 @@ impl Identity {
             joined: t,
             witness: req.witness && !ephemeral,
             ephemeral,
-        });
-        self.save_registry(&nodes)?;
+        };
+        // REQ: CLU-009 — in one step, so joins accepted at the same time all stay in it.
+        self.update_registry(|nodes| {
+            nodes.retain(|n| n.node_id != node_id);
+            nodes.push(record);
+            true
+        })?;
         let mut primary_urls = self.meta.advertise.clone();
         primary_urls.extend(self.meta.primary_urls.iter().cloned());
         Ok(JoinResponse {

@@ -53,6 +53,9 @@ pub struct Hub {
     excluded: AtomicU64,
     /// REQ: FLT-017 — pod address → workload analytics key, read once per drain.
     workload_keys: Mutex<Option<Arc<crate::workload::Keys>>>,
+    /// REQ: OBS-001 (ADR-218) — `client_ref` → client-ID device key (the two newest spans), read
+    /// once per drain; `None` while no device has an `id:` key.
+    client_ids: Mutex<Option<Arc<crate::client_id::Spans>>>,
 }
 
 static NEXT_HUB: AtomicU64 = AtomicU64::new(1);
@@ -98,6 +101,7 @@ impl Hub {
             exclusions: Mutex::new(None),
             excluded: AtomicU64::new(0),
             workload_keys: Mutex::new(None),
+            client_ids: Mutex::new(None),
         })
     }
 
@@ -171,6 +175,34 @@ impl Hub {
     /// The pod address → workload key map in force (for replays from the query log).
     pub fn workload_keys(&self) -> Option<Arc<crate::workload::Keys>> {
         self.workload_keys
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// REQ: OBS-001 (ADR-218) — the device list changed at `at_us`: from then on a query of a device
+    /// in `refs` (`client_ref` → its key: the devices with an `id:` key) counts in the analytics
+    /// under that key; one from before still counts by the list it was made with (the previous
+    /// span is kept). Nothing is kept while no device ever had an `id:` key, so the drainer then
+    /// does nothing more per event than check the address's prefix.
+    pub fn switch_client_ids(&self, at_us: u64, refs: Vec<(u32, [u8; 16])>) {
+        let mut slot = self
+            .client_ids
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if slot.is_none() && refs.is_empty() {
+            return;
+        }
+        let mut spans = slot.as_deref().cloned().unwrap_or_default();
+        if spans.push(at_us, refs) {
+            let live = spans.newest(2);
+            *slot = live.any().then(|| Arc::new(live));
+        }
+    }
+
+    /// The client-ID spans the drainer keys by now (`None`: no device has an `id:` key).
+    pub fn client_ids(&self) -> Option<Arc<crate::client_id::Spans>> {
+        self.client_ids
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
@@ -315,6 +347,7 @@ impl Hub {
                         let level = hub.privacy.load(Ordering::Relaxed);
                         let excluded = hub.exclusions();
                         let keys = hub.workload_keys();
+                        let ids = hub.client_ids();
                         let mut agg = hub.aggregates();
                         let analytics =
                             |agg: &mut Aggregates, sink: &mut Option<Box<dyn Sink>>, k: &Record| {
@@ -325,7 +358,7 @@ impl Hub {
                             };
                         let now = Instant::now();
                         hold.release(keys.as_ref(), now, |k| analytics(&mut agg, &mut sink, k));
-                        drainer.drain(|r| {
+                        drainer.drain(|mut r| {
                             // REQ: OBS-020 — the listener probes stay out of the analytics,
                             // the query log, and every export; so do excluded queries (OBS-022).
                             if r.is_probe() || hub.left_out(excluded.as_deref(), &r) {
@@ -337,6 +370,9 @@ impl Hub {
                             if let Some(s) = sink.as_mut() {
                                 s.record_log(&r);
                             }
+                            // REQ: OBS-001 (ADR-218) — a client-ID device's query under its
+                            // key, before the privacy level and the workload keys.
+                            rekey(ids.as_deref(), &mut r);
                             hold.offer(keys.as_deref(), r, now, |k| {
                                 analytics(&mut agg, &mut sink, k);
                             });
@@ -374,9 +410,11 @@ impl Hub {
         let level = self.privacy.load(Ordering::Relaxed);
         let excluded = self.exclusions();
         let keys = self.workload_keys();
+        let ids = self.client_ids();
         let mut agg = self.aggregates();
-        drainer.drain(|r| {
+        drainer.drain(|mut r| {
             if !r.is_probe() && !self.left_out(excluded.as_deref(), &r) {
+                rekey(ids.as_deref(), &mut r);
                 let keyed = keyed(keys.as_deref(), &r);
                 agg.record_private(keyed.as_ref().unwrap_or(&r), level);
             }
@@ -389,6 +427,21 @@ impl Hub {
             hub: Arc::clone(self),
             rings: Vec::new(),
             scratch: Vec::new(),
+        }
+    }
+}
+
+/// REQ: OBS-001 (ADR-218, conditions 4 and 5) — `r` as the analytics count it, before the privacy
+/// level is applied: a transport address inside a key prefix is the one forged value (it can never
+/// stand for a workload or a device), then a query of a device that has an `id:` key, whatever
+/// recognized it, is under that device's key, by the span in force at the query's time. Two
+/// 8-byte comparisons per query event, plus two binary searches while some device has an ID.
+#[inline]
+pub fn rekey(ids: Option<&crate::client_id::Spans>, r: &mut Record) {
+    if let Record::Query(e, _) = r {
+        e.client_ip = crate::client_id::unforged(e.client_ip);
+        if let Some(k) = ids.and_then(|s| s.key_at(e.client_ref, e.ts_us)) {
+            e.client_ip = k;
         }
     }
 }
@@ -473,9 +526,12 @@ impl Hold {
             out(&kr);
             return;
         }
-        // The node itself (its probes, local programs) is never a pod: nothing to wait for.
+        // The node itself (its probes, local programs) is never a pod: nothing to wait for. Nor is
+        // a client-ID device's key or the forged value (REQ: OBS-001, ADR-218).
         let own = match &r {
-            Record::Query(e, _) => is_own_loopback(&e.client_ip),
+            Record::Query(e, _) => {
+                is_own_loopback(&e.client_ip) || crate::client_id::is_synthetic(&e.client_ip)
+            }
             Record::Upstream(_) => true,
         };
         if own {

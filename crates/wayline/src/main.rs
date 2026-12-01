@@ -15,6 +15,7 @@ mod build_info;
 mod cache_history;
 mod cache_sizing;
 mod checks;
+mod client_ids;
 mod cluster;
 mod ctl;
 mod datadir;
@@ -1880,6 +1881,12 @@ fn run_config(cmd: ConfigCommand) -> io::Result<ExitCode> {
                     let (_, report) = LocalData::from_config(&cfg.config);
                     for w in &report.warnings {
                         eprintln!("warning: {w}");
+                    }
+                    // REQ: DNS-011 (T9.8) — and the trust anchors file, which is for the root's keys.
+                    if let Some(path) = cfg.config.dnssec.trust_anchors_file.as_deref() {
+                        for w in wayline_upstream::dnssec::trust_anchors_file_warnings(path) {
+                            eprintln!("warning: dnssec.trust_anchors_file: {w}");
+                        }
                     }
                     if !report.errors.is_empty() {
                         for e in &report.errors {

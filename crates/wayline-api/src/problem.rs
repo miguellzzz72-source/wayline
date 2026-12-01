@@ -111,6 +111,13 @@ pub enum Code {
     /// downloads doesn't count): it isn't asked for again for a day (install it by hand
     /// with `self-update --to`, or wait).
     UpdateFailedRecently,
+    /// REQ: API-010 (ADR-218) — a `client` given as a client ID (`id:…`): a device recognized by
+    /// client ID is given by its name. The same answer whether or not a device has that ID.
+    ClientIdGiven,
+    /// REQ: API-010, OBS-034 (ADR-218) — a read from the query log for a device recognized by
+    /// client ID: the query log keeps the address each query came from, so it can't follow such a
+    /// device yet.
+    ClientIdDeviceUnsupported,
 }
 
 impl Code {
@@ -159,6 +166,10 @@ impl Code {
             Self::UpdateChannel => "https://wayline.dev/problems/update_channel",
             Self::UpdateInProgress => "https://wayline.dev/problems/update_in_progress",
             Self::UpdateFailedRecently => "https://wayline.dev/problems/update_failed_recently",
+            Self::ClientIdGiven => "https://wayline.dev/problems/client_id_given",
+            Self::ClientIdDeviceUnsupported => {
+                "https://wayline.dev/problems/client_id_device_unsupported"
+            }
         }
     }
 
@@ -207,6 +218,8 @@ impl Code {
             Self::UpdateChannel => "Not on the node's channel",
             Self::UpdateInProgress => "An update is already under way on the node",
             Self::UpdateFailedRecently => "This version didn't come up on the node in the last day",
+            Self::ClientIdGiven => "A client ID doesn't name a device",
+            Self::ClientIdDeviceUnsupported => "Not available for a device recognized by client ID",
         }
     }
 
@@ -247,7 +260,9 @@ impl Code {
             | Self::HeatmapWindow
             | Self::PrivacyLevel
             | Self::DrillTargets
-            | Self::UpdateInvalid => StatusCode::UNPROCESSABLE_ENTITY,
+            | Self::UpdateInvalid
+            | Self::ClientIdGiven
+            | Self::ClientIdDeviceUnsupported => StatusCode::UNPROCESSABLE_ENTITY,
             Self::MethodNotAllowed => StatusCode::METHOD_NOT_ALLOWED,
         }
     }
