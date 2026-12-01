@@ -389,7 +389,8 @@ impl ApiBackend {
         let stored = |level| {
             db.map(|d| {
                 d.range(level, from_s, to_s).unwrap_or_else(|e| {
-                    tracing::warn!("rollups: {e}");
+                    // REQ: OBS-040 (ADR-225) — logged and counted.
+                    crate::rollup_errors::read_failed(&e);
                     Vec::new()
                 })
             })
@@ -468,7 +469,7 @@ impl ApiBackend {
                             e.1 += r.error;
                         }
                     }
-                    Err(e) => tracing::warn!("rollups: {e}"),
+                    Err(e) => crate::rollup_errors::read_failed(&e),
                 }
             }
             let agg = self.src.pipeline.telemetry.aggregates();
@@ -1100,7 +1101,7 @@ impl Backend for ApiBackend {
             return Vec::new();
         };
         let rows = db.shipped_range(from_s, to_s, live).unwrap_or_else(|e| {
-            tracing::warn!("rollups: {e}");
+            crate::rollup_errors::read_failed(&e);
             Vec::new()
         });
         let mut by = std::collections::BTreeMap::<u64, Counts>::new();
@@ -1223,7 +1224,10 @@ impl Backend for ApiBackend {
             };
             let (found, hours) = d
                 .top_key_hours(q.from_s, stored_to, stored_kind, &key)
-                .map_err(|e| Problem::internal(e.to_string()))?;
+                .map_err(|e| {
+                    crate::rollup_errors::read_failed(&e);
+                    Problem::internal(e.to_string())
+                })?;
             for h in hours {
                 if let Some(i) = slot(h) {
                     part.covered[i] = false;
@@ -1280,7 +1284,7 @@ impl Backend for ApiBackend {
             let shipped = db
                 .shipped_hours_by_node(q.from_s, q.to_s, &q.live)
                 .unwrap_or_else(|e| {
-                    tracing::warn!("rollups: {e}");
+                    crate::rollup_errors::read_failed(&e);
                     Vec::new()
                 });
             for (node, rows) in shipped {
@@ -1367,7 +1371,7 @@ impl Backend for ApiBackend {
                         e.1 += r.error;
                     }
                 }
-                Err(e) => tracing::warn!("rollups: {e}"),
+                Err(e) => crate::rollup_errors::read_failed(&e),
             }
             if kind == TopKind::Clients {
                 for (i, list) in ["clients_blocked", "clients_cached", "clients_forwarded"]
@@ -1381,7 +1385,7 @@ impl Backend for ApiBackend {
                                 split.entry(r.key).or_default()[i] += r.count;
                             }
                         }
-                        Err(e) => tracing::warn!("rollups: {e}"),
+                        Err(e) => crate::rollup_errors::read_failed(&e),
                     }
                 }
             }
@@ -2459,6 +2463,8 @@ impl Backend for ApiBackend {
                 let k = &self.src.pipeline.kube;
                 k.stale(now).then(|| k.age_s(now).unwrap_or(0))
             },
+            // REQ: OBS-040 (ADR-225) — its history store failing.
+            history: crate::rollup_errors::unavailable_now(),
         });
         // REQ: OPS-010 — a standalone node in maintenance leaves its own conditions out (in a
         // cluster, the federated health does it from every node's heartbeats).

@@ -41,7 +41,7 @@ pub(crate) fn list_failing_summary(list: &ListInfo) -> String {
     format!("list {} fails to update: {why}", list.name)
 }
 
-fn reason(level: &str, code: &str, summary: String, link: &str) -> HealthReason {
+pub(crate) fn reason(level: &str, code: &str, summary: String, link: &str) -> HealthReason {
     HealthReason {
         level: level.to_owned(),
         code: code.to_owned(),
@@ -68,6 +68,8 @@ pub(crate) struct Local<'a> {
     /// REQ: FLT-017 — this node watches Kubernetes and its table is this many seconds old
     /// (`None`: it doesn't watch, or the table is fresh).
     pub(crate) kubernetes_stale_s: Option<u64>,
+    /// REQ: OBS-040 (ADR-225) — its history store fails (`None`: it works).
+    pub(crate) history: Option<crate::rollup_errors::Unavailable>,
 }
 
 /// REQ: OBS-020 (ADR-107) — listeners (or extra targets) that failed their probe twice in a
@@ -233,6 +235,10 @@ pub(crate) fn local_reasons(l: &Local<'_>) -> Vec<HealthReason> {
             format!("its data disk is {d:.0}% full"),
             "#/settings?tab=system",
         ));
+    }
+    // REQ: OBS-040 (ADR-225) — its history store fails: degraded, never severe.
+    if let Some(r) = l.history.as_ref().and_then(crate::rollup_errors::reason) {
+        out.push(r);
     }
     out
 }
@@ -505,7 +511,25 @@ mod tests {
             probes: &[],
             cert_warn_days: 14,
             kubernetes_stale_s: None,
+            history: None,
         }
+    }
+
+    // REQ: OBS-040, OBS-015 (ADR-225) — a node whose history store fails says so in its own
+    // reasons: degraded, never severe, the rest of its reasons unchanged.
+    #[test]
+    fn obs_040_a_failing_history_store_is_a_node_reason() {
+        use crate::rollup_errors::{Op, Unavailable};
+        let ups = [up("quad9", &["default"], "closed")];
+        let mut l = local(&ups, &[]);
+        assert!(local_reasons(&l).is_empty());
+        l.history = Some(Unavailable {
+            op: Op::Write,
+            failures: 3,
+        });
+        let h = summarize(local_reasons(&l), vec![], String::new());
+        assert_eq!(codes(&h), vec![("degraded", "history_unavailable")]);
+        assert_eq!(h.level, "degraded");
     }
 
     // REQ: FLT-017 (ADR-150) — a watcher's table older than 15 minutes degrades, with the
