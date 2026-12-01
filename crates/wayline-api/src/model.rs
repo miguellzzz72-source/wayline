@@ -414,8 +414,7 @@ pub struct TopItem {
     pub by_status: Option<ClientStatusCounts>,
     /// For clients (REQ: OBS-001, API-010; ADR-218): a device recognized by client ID, counted
     /// under its name whatever address its queries came from. `key` is then the device's name
-    /// (give it as `client`); the query log, which keeps those addresses, can't be searched by it
-    /// yet.
+    /// (give it as `client`); the query log can't be searched by that name yet (its rows show it).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub by_client_id: bool,
 }
@@ -504,9 +503,11 @@ pub struct QueryParams {
     /// does not contain, is not, is not under, doesn't match the wildcard or the regex. Needs
     /// `name`. Default: false.
     pub name_not: Option<bool>,
-    /// Client IP address. A device recognized by client ID, given by its name, is refused with
-    /// the reason (`client_id_device_unsupported`: the query log keeps the addresses its queries
-    /// came from); a client ID itself too (`client_id_given`).
+    /// Client IP address, or a Kubernetes workload (`namespace/kind/name`). A device recognized by
+    /// client ID can't be given by its name yet: that is refused with the reason
+    /// (`client_id_device_unsupported`; `privacy_level` at privacy level 2 and above), and its rows
+    /// show its name in `clientName` (`byClientId`) and the address the query came from in `client`.
+    /// A client ID itself is refused too (`client_id_given`).
     pub client: Option<String>,
     /// Keep the rows from every client except `client`. Needs `client`. Default: false.
     pub client_not: Option<bool>,

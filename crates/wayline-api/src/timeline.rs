@@ -404,7 +404,7 @@ fn read(b: &Shared, text: &str, from_us: u64, to_us: u64) -> Result<VqlogResult,
     responses(
         (status = 200, body = DeviceTimeline, description = "The lanes and the events."),
         (status = 400, body = Problem, description = "Invalid request: problem+json says which parameter and how to fix it."),
-        (status = 422, body = Problem, description = "`privacy_level`: the query log's privacy level hides devices; `client_id_device_unsupported`: a device recognized by client ID (the query log keeps the addresses its queries came from); `client_id_given`: a client ID was given (a device is given by its name).")))]
+        (status = 422, body = Problem, description = "`privacy_level`: the query log's privacy level hides devices; `client_id_device_unsupported`: a device recognized by client ID (the query log can't be read by such a name yet); `client_id_given`: a client ID was given (a device is given by its name).")))]
 #[allow(clippy::too_many_lines)]
 pub(crate) async fn client_timeline(
     State(b): State<Shared>,
