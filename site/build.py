@@ -739,9 +739,11 @@ def render_glossary(page):
     data = json.loads(read(os.path.join(ROOT, "docs", "help", "topics.json")))
     out = []
     for t in sorted(data["topics"], key=lambda t: t["title"].lower()):
+        # REQ: DOC-006 (ADR-226) — `anchor` of the start page or `page#anchor` of a topic page;
+        # a value in neither form is reported by docs_link_errors() and gets no link here.
         docs = (
-            ' <a href="https://github.com/miguellzzz72-source/wayline/blob/main/docs/running.md#{}">Docs</a>'.format(t["docs"])
-            if t.get("docs") else ""
+            ' <a href="{}">Docs</a>'.format(help_docs_url(t["docs"]))
+            if t.get("docs") and help_docs_url(t["docs"]) else ""
         )
         path = ' <span class="pill supported">{}</span>'.format(FLOW_TEXT[t["diagram"]]) if t.get("diagram") else ""
         out.append(
@@ -1113,9 +1115,32 @@ DOCS_MAX_BYTES = 512000
 # Historical records name sections as they were: their links are neither rewritten nor checked.
 DOCS_LINK_SKIP = ("spec/10-roadmap-and-tasks.md", "spec/11-decisions.md", "docs/review/", "docs/design/")
 
-# The page a help topic's `docs` anchor belongs to: ui/src/lib/help.ts and render_glossary() both
-# build `<repo>/docs/running.md#<docs>` from it.
+# REQ: DOC-006 (ADR-226) — where a help topic's `docs` points. The running guide is a start page
+# (docs/running.md) and topic pages under docs/running/, so a topic gives either an `anchor` of the
+# start page (every heading it ever had still resolves there, as content or as a stub) or
+# `page#anchor`, an anchor of docs/running/<page>.md. ui/src/lib/help.ts (docsUrl) and
+# render_glossary() build the same links from it; keep the three together.
 HELP_DOCS_PAGE = "docs/running.md"
+HELP_DOCS_DIR = "docs/running"
+HELP_DOCS_ANCHOR = re.compile(r"^[\w-]+$")
+HELP_DOCS_PAGE_ANCHOR = re.compile(r"^([a-z0-9][a-z0-9-]*)#([\w-]+)$")
+
+
+def help_docs_target(docs):
+    """(path in the repository, anchor) a help topic's `docs` names, or None when it is neither
+    form: `anchor` (a heading of docs/running.md) or `page#anchor` (a heading of docs/running/<page>.md)."""
+    m = HELP_DOCS_PAGE_ANCHOR.match(docs)
+    if m:
+        return "{}/{}.md".format(HELP_DOCS_DIR, m.group(1)), m.group(2)
+    if HELP_DOCS_ANCHOR.match(docs):
+        return HELP_DOCS_PAGE, docs
+    return None
+
+
+def help_docs_url(docs):
+    """The GitHub link for a help topic's `docs`, or None when the value isn't a valid form."""
+    target = help_docs_target(docs)
+    return "{}{}#{}".format(GH, target[0], target[1]) if target else None
 
 REPO_URL = re.compile(r"^https://github\.com/miguellzzz72-source/wayline/(?:blob|tree)/main/")
 # `docs/x.md#anchor` anywhere in a source file: a GitHub URL, a relative path (`../../docs/...`) or a
@@ -1157,21 +1182,29 @@ def md_plain(text):
     return MD_INLINE.sub(one, text)
 
 
-def md_anchors(text):
-    """The anchors GitHub gives the headings of one Markdown text. A repeated heading gets -1, -2, ...
-    the way GitHub numbers them (a heading that already ends in -1 counts too)."""
-    seen, anchors = {}, set()
-    for _, line in md_lines(text):
+def md_headings(text):
+    """(line number, level, text, anchor) for each heading of one Markdown text outside code, in
+    order: the text as written (closing #s dropped) and the anchor GitHub gives it. A repeated
+    heading gets -1, -2, ... the way GitHub numbers them (a heading that already ends in -1 counts too)."""
+    seen, found = {}, []
+    for n, line in md_lines(text):
         m = MD_HEADING.match(line)
         if not m:
             continue
-        base = anchor = gh_anchor(md_plain(re.sub(r"[ \t]+#+[ \t]*$", "", m.group(1) or "")))
+        title = re.sub(r"[ \t]+#+[ \t]*$", "", m.group(1) or "")
+        mark = line.lstrip(" ")
+        base = anchor = gh_anchor(md_plain(title))
         while anchor in seen:
             seen[base] += 1
             anchor = "{}-{}".format(base, seen[base])
         seen[anchor] = 0
-        anchors.add(anchor)
-    return anchors
+        found.append((n, len(mark) - len(mark.lstrip("#")), title, anchor))
+    return found
+
+
+def md_anchors(text):
+    """The anchors GitHub gives the headings of one Markdown text (see md_headings)."""
+    return {anchor for _, _, _, anchor in md_headings(text)}
 
 
 def md_links(text):
@@ -1284,15 +1317,23 @@ def docs_link_errors(root=ROOT, warnings=None):
                 continue
             at = text.count("\n", 0, max(text.find('"id": "{}"'.format(t.get("id"))), 0)) + 1
             where = 'help topic "{}"'.format(t.get("id"))
-            if "#" in docs or "/" in docs or docs.endswith(".md"):
+            target = help_docs_target(docs)
+            if target is None:
                 found.append(("docs/help/topics.json", at,
-                              '{}: docs "{}" must be the anchor only (the UI and the site add {})'.format(
-                                  where, docs, HELP_DOCS_PAGE)))
-            elif docs not in (anchors_of(HELP_DOCS_PAGE) or ()):
-                near = difflib.get_close_matches(docs, sorted(anchors_of(HELP_DOCS_PAGE) or ()), n=1)
+                              '{}: docs "{}" must be an anchor of {} or page#anchor, a heading of a page '
+                              "under {}/ (the UI and the site add the folder and the .md)".format(
+                                  where, docs, HELP_DOCS_PAGE, HELP_DOCS_DIR)))
+                continue
+            path, anchor = target
+            have = anchors_of(path)
+            if have is None:
+                found.append(("docs/help/topics.json", at,
+                              '{}: docs "{}" points at {}, which does not exist'.format(where, docs, path)))
+            elif anchor not in have:
+                near = difflib.get_close_matches(anchor, sorted(have), n=1)
                 found.append(("docs/help/topics.json", at,
                               '{}: docs "{}" has no matching heading in {}{}'.format(
-                                  where, docs, HELP_DOCS_PAGE, " (closest: #{})".format(near[0]) if near else "")))
+                                  where, docs, path, " (closest: #{})".format(near[0]) if near else "")))
 
     # Size of every docs page.
     for path in walk("docs", lambda p: p.endswith(".md")):
