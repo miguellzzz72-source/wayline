@@ -837,8 +837,10 @@ pub(crate) fn mikrotik_rows(body: &[u8]) -> Result<Vec<LeaseRow>, String> {
 /// the bound ones are connected; the static ones that aren't bound, with a name, last seen within
 /// `max_age` seconds (`None`: none of them), are the offline devices it knows, most recently seen
 /// first, at most [`OFFLINE_MAX`]. Disabled leases are skipped. A lease is named by its comment
-/// (its first line), else the host name the device sent, each at most [`MIKROTIK_NAME_MAX`]
-/// bytes. More than [`MIKROTIK_BOUND_MAX`] bound leases fail the read. A bound lease without its
+/// (its first line), else the host name the device sent, each without control characters and at
+/// most [`MIKROTIK_NAME_MAX`] bytes, and the router's names together within
+/// [`MIKROTIK_NAMES_BUDGET`] ([`fit_names`]). More than [`MIKROTIK_BOUND_MAX`] bound leases fail
+/// the read. A bound lease without its
 /// `active-address` or `active-mac-address` names its address but can't identify a device there
 /// (`not_current`).
 pub(crate) fn mikrotik_leases(rows: &[LeaseRow], max_age: Option<u64>) -> Result<Polled, String> {
@@ -872,16 +874,17 @@ pub(crate) fn mikrotik_leases(rows: &[LeaseRow], max_age: Option<u64>) -> Result
         if ip.is_unspecified() {
             continue;
         }
-        // REQ: T8.2 (ADR-207, ADR-224) — a name over 253 bytes isn't used.
+        // REQ: T8.2 (ADR-207, ADR-224) — control characters are dropped from a name, and a name
+        // over 253 bytes isn't used.
         let name = [
             l.comment.as_deref().and_then(|c| c.lines().next()),
             l.host_name.as_deref(),
         ]
         .into_iter()
         .flatten()
-        .map(str::trim)
-        .find(|s| !s.is_empty() && s.len() <= MIKROTIK_NAME_MAX)
-        .map(str::to_owned);
+        .map(|s| s.chars().filter(|c| !c.is_control()).collect::<String>())
+        .map(|s| s.trim().to_owned())
+        .find(|s| !s.is_empty() && s.len() <= MIKROTIK_NAME_MAX);
         let dev = (mac.to_ascii_lowercase(), ip, name);
         if bound {
             // REQ: T8.2, FLT-006 (ADR-207, ADR-224) — the frame budget.
@@ -911,10 +914,60 @@ pub(crate) fn mikrotik_leases(rows: &[LeaseRow], max_age: Option<u64>) -> Result
     }
     known.sort_by_key(|k| k.0);
     known.truncate(OFFLINE_MAX);
-    Ok(Polled {
+    let mut polled = Polled {
         not_current,
         ..split_known(now, known.into_iter().map(|(_, d)| d).collect())
-    })
+    };
+    fit_names(&mut polled);
+    Ok(polled)
+}
+
+/// REQ: T8.2, FLT-006, CLU-002 (ADR-224) — the most bytes a MikroTik router's rows (bound and
+/// offline, names included) may take in this node's answer to `devices.names`, as `devices::own`
+/// writes it (JSON): two routers at it, with the answer's own fields, still fit the cluster
+/// channel's answer limit (1 MiB less 1 KiB).
+const MIKROTIK_NAMES_BUDGET: usize = 500 << 10;
+
+/// The most bytes of `s` as the content of a JSON string, as `serde_json` writes it: `"` and `\`
+/// take two bytes, a control character below U+0020 at most six (`\u0001`), any other character
+/// its UTF-8 bytes.
+fn json_len(s: &str) -> usize {
+    s.chars()
+        .map(|c| match c {
+            '"' | '\\' => 2,
+            c if u32::from(c) < 0x20 => 6,
+            c => c.len_utf8(),
+        })
+        .sum()
+}
+
+/// REQ: T8.2, FLT-006, CLU-002 (ADR-224) — keeps a router's rows within
+/// [`MIKROTIK_NAMES_BUDGET`] of the `devices.names` answer. Each row is counted at most as it can
+/// be written without a name: `"<ip>":{"mac":"<mac>","ip":"<ip>","expires":0}` with every flag
+/// (`offline`, `unsure`, `stale`) and a comma, 76 bytes plus its address twice and its MAC; a
+/// MikroTik row is at most 208 bytes so, 2,048 of them at most 425,984. Then the names, at
+/// `,"hostname":"<name>"` (14 bytes plus the name), connected leases first (in the answer's order),
+/// then offline ones (most recently seen first), while they fit; the rest are left out, and their
+/// rows stay (named by nothing; a MAC still identifies as before).
+fn fit_names(polled: &mut Polled) {
+    const ROW: usize = 76;
+    const NAME: usize = 14;
+    let mut used: usize = polled
+        .now
+        .iter()
+        .chain(&polled.offline)
+        .map(|d| ROW + 2 * d.1.to_string().len() + json_len(&d.0))
+        .sum();
+    for d in polled.now.iter_mut().chain(polled.offline.iter_mut()) {
+        let Some(cost) = d.2.as_deref().map(|name| NAME + json_len(name)) else {
+            continue;
+        };
+        if used + cost <= MIKROTIK_NAMES_BUDGET {
+            used += cost;
+        } else {
+            d.2 = None;
+        }
+    }
 }
 
 /// REQ: T8.2, FLT-006 (ADR-224) — the time one MikroTik read has: its request, the answer's head
