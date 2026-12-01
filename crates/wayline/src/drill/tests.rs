@@ -562,3 +562,58 @@ fn tmp() -> std::path::PathBuf {
     let r: u32 = rand::random();
     std::env::temp_dir().join(format!("wayline-drill-{}-{r:08x}", std::process::id()))
 }
+
+// REQ: CLU-014, OBS-001 (ADR-218, condition 8) — a client-ID device's key and the forged-source
+// value are never a drill's targets, even under `all`: a drill holds queries back by the address
+// they come from. A device recognized by client ID can't be named as a target (refused with the
+// reason), and an ID names no device (the same refusal whether or not it is configured).
+#[test]
+fn clu_014_client_id_key_is_never_a_drill_target() {
+    let cfg: wayline_config::Config = wayline_config::Loader::new()
+        .toml_str(
+            "t.toml",
+            "[[client]]\nname = \"phone-a\"\nmatch = [\"id:fake-alpha-1\"]\n",
+        )
+        .env(Vec::<(String, String)>::new())
+        .load()
+        .unwrap()
+        .config;
+    let src = crate::http::tests::sources();
+    src.config.store(Arc::new(cfg.clone()));
+    src.pipeline.reload(
+        Arc::new(wayline_upstream::Router::default()),
+        crate::pipeline::Policy::from_config(&cfg, wayline_policy::LocalData::default()),
+    );
+    let device = wayline_telemetry::client_id::key("phone-a");
+    let now_s = now_ms() / 1000;
+    {
+        let mut agg = src.pipeline.telemetry.aggregates();
+        let seen = agg.seen_mut();
+        seen.add(device, now_s - 10);
+        seen.add(wayline_telemetry::client_id::FORGED, now_s - 10);
+        seen.add(key(20), now_s - 10);
+    }
+    let all = Targets {
+        all: true,
+        ..Targets::default()
+    };
+    let (base, hit) = baseline(&src, &all, now_ms());
+    assert_eq!(base.len(), 3, "{base:?}");
+    assert_eq!(hit, vec![key(20)]);
+    let named = |c: &str| {
+        build_targets(
+            &src,
+            &DrillTargets::Clients {
+                clients: vec![c.to_owned()],
+            },
+        )
+    };
+    let e = named("Phone-A").unwrap_err();
+    assert_eq!(e.code, Code::DrillTargets, "{e:?}");
+    assert!(e.detail.contains("client ID"), "{e:?}");
+    for id in ["id:fake-alpha-1", "id:not-configured"] {
+        let e = named(id).unwrap_err();
+        assert_eq!(e.code, Code::ClientIdGiven, "{id}: {e:?}");
+        assert!(!e.detail.contains("fake") && !e.detail.contains("not-configured"));
+    }
+}

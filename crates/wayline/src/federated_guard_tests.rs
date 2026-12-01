@@ -163,10 +163,18 @@ const ALLOWED: &[Allowed] = &[
         file: "wayline/src/api_backend.rs",
         in_fn: "*",
         method: "*",
-        count: 11,
+        count: 12,
         why: "this is the node's own backend: its methods read this node's data and each other, \
               and never ask a peer. The federating backend is `federated.rs`. Any new call in the \
               file changes the count, and has to be looked at",
+    },
+    Allowed {
+        file: "wayline/src/client_ids.rs",
+        in_fn: "*",
+        method: "clients",
+        count: 2,
+        why: "not a backend: `clients.clients()` is the client table's rows (`refs`, \
+              `Names::of`: the devices recognized by client ID, ADR-218)",
     },
     Allowed {
         file: "wayline/src/federated.rs",

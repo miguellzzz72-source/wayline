@@ -88,14 +88,23 @@ fn local_node(src: &Sources, node: &str) -> Result<(), Problem> {
 }
 
 pub(crate) fn device_name(src: &Sources, ip: [u8; 16]) -> Option<String> {
-    // REQ: FLT-017 — a workload's analytics key, or a pod address, is named by the workload.
-    if wayline_telemetry::workload::is_key(&ip) {
-        return src
-            .pipeline
-            .workloads
-            .load()
-            .key_name(&ip)
-            .map(str::to_owned);
+    use wayline_telemetry::client_id::{Synthetic, synthetic};
+    match synthetic(&ip) {
+        // REQ: FLT-017 — a workload's analytics key, or a pod address, is named by the workload.
+        Some(Synthetic::Workload) => {
+            return src
+                .pipeline
+                .workloads
+                .load()
+                .key_name(&ip)
+                .map(str::to_owned);
+        }
+        // REQ: OBS-001 (ADR-218, conditions 4 and 8) — an address in a client-ID device's prefix,
+        // or the forged value, names nothing and is looked up nowhere: a query-log row from such a
+        // transport address (a forged source) is never named as a device. The analytics name a
+        // device's key with `shown_client`.
+        Some(Synthetic::Device | Synthetic::Forged) => return None,
+        None => {}
     }
     let v6 = std::net::Ipv6Addr::from(ip);
     let ip = v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4);
@@ -140,6 +149,46 @@ pub(crate) fn device_name(src: &Sources, ip: [u8; 16]) -> Option<String> {
                     .find_map(|t| t.get(&v4).and_then(|l| l.hostname.clone()))
             })
     })
+}
+
+/// REQ: OBS-001, API-010 (ADR-218) — an analytics client as the API shows it: a client-ID device's
+/// key as the device's name (and `true`), any other address as its text. `None` for a client-ID key
+/// no device has now (renamed or removed): such a row is left out, so a key is never shown.
+pub(crate) fn shown_client(
+    names: &crate::client_ids::Names,
+    ip: [u8; 16],
+) -> Option<(String, bool)> {
+    if wayline_telemetry::client_id::is_key(&ip) {
+        names.name(&ip).map(|n| (n.to_owned(), true))
+    } else {
+        Some((wayline_telemetry::agg::client_text(ip), false))
+    }
+}
+
+/// REQ: OBS-001, API-010 (ADR-218) — a top list's key as the API shows it: for clients, a
+/// client-ID device's key becomes its name (and `true`); `None` leaves out a key no device has now
+/// (renamed or removed), so a key is never shown.
+fn client_row(
+    ids: &crate::client_ids::Names,
+    kind: TopKind,
+    key: String,
+) -> Option<(String, bool)> {
+    if kind == TopKind::Clients {
+        shown_client_text(ids, &key)
+    } else {
+        Some((key, false))
+    }
+}
+
+/// [`shown_client`] for a client already in text (a top list's key).
+pub(crate) fn shown_client_text(
+    names: &crate::client_ids::Names,
+    key: &str,
+) -> Option<(String, bool)> {
+    match key.parse::<IpAddr>() {
+        Ok(ip) => shown_client(names, mapped(ip)),
+        Err(_) => Some((key.to_owned(), false)),
+    }
 }
 
 /// REQ: FLT-006, API-010 (ADR-183) — how the address `ip` is recognized on this node now, and the
@@ -489,22 +538,34 @@ impl ApiBackend {
         }
         hours += u64::from(in_window(current)) + u64::from(prev_live.is_some_and(in_window));
         let [clients, names] = out;
+        let ids = self.id_names();
         let items = |m: std::collections::BTreeMap<String, (u64, u64)>, named: bool| {
             let mut v: Vec<TopItem> = m
                 .into_iter()
-                .map(|(key, (count, error_bound))| TopItem {
-                    name: if named {
-                        key.parse::<IpAddr>()
-                            .ok()
-                            .and_then(|ip| self.client_name(ip))
+                .filter_map(|(key, (count, error_bound))| {
+                    // REQ: OBS-001 (ADR-218) — a client-ID device by its name, never its key.
+                    let (key, by_client_id) = if named {
+                        shown_client_text(&ids, &key)?
                     } else {
-                        None
-                    },
-                    key,
-                    count,
-                    error_bound,
-                    groups: Vec::new(),
-                    by_status: None,
+                        (key, false)
+                    };
+                    Some(TopItem {
+                        name: if by_client_id {
+                            Some(key.clone())
+                        } else if named {
+                            key.parse::<IpAddr>()
+                                .ok()
+                                .and_then(|ip| self.client_name(ip))
+                        } else {
+                            None
+                        },
+                        key,
+                        count,
+                        error_bound,
+                        groups: Vec::new(),
+                        by_status: None,
+                        by_client_id,
+                    })
                 })
                 .collect();
             v.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.key.cmp(&b.key)));
@@ -681,6 +742,12 @@ fn qlog_filter(q: &QueryParams, from_us: u64, to_us: u64) -> Result<qlog::Filter
 }
 
 impl ApiBackend {
+    /// REQ: API-010, OBS-001 (ADR-218) — the devices recognized by client ID in the device list in
+    /// force (what the aggregator keys by).
+    pub(crate) fn id_names(&self) -> crate::client_ids::Names {
+        crate::client_ids::Names::of(&self.src.pipeline.current().policy.clients)
+    }
+
     /// One device's identity (by address, or a named device's name), with the evidence, and, for an
     /// address and when `with_recognition`, how it is recognized here (REQ: FLT-006, API-010,
     /// ADR-183): the entry node's own read has it, what a node answers a peer doesn't.
@@ -689,6 +756,15 @@ impl ApiBackend {
         client: &str,
         with_recognition: bool,
     ) -> Result<wayline_api::model::DeviceIdentity, Problem> {
+        // REQ: API-010, OBS-025 (ADR-218, conditions 2 and 8) — an ID never names a device; a
+        // device recognized by client ID is never classified (its key isn't an address anything
+        // can be learnt from), and its key is never shown.
+        if crate::client_ids::is_id_value(client) {
+            return Err(crate::client_ids::id_value_refused());
+        }
+        if let Some((_, name)) = self.id_names().device(client) {
+            return Ok(crate::identify::unavailable(name, "client_id"));
+        }
         // REQ: FLT-017 — a workload's identity is under its analytics key.
         if let Some((_, key)) = self.workload(client) {
             return Ok(self.src.identify.get(&key));
@@ -1331,6 +1407,7 @@ impl Backend for ApiBackend {
     // REQ: OBS-004 (ADR-160) — a top list over a window: the stored hours (`hour_top`) plus
     // the current hour (and the previous one until it's stored) from memory, summed per key.
     // Hour granularity: every hour the window overlaps counts whole.
+    #[allow(clippy::too_many_lines)] // the stored hours, the live ones, then the rows as shown
     fn top_range(&self, kind: TopKind, from_s: u64, to_s: u64, limit: usize) -> Vec<TopItem> {
         use wayline_telemetry::agg::{HourSel, TopKind as Mem};
         let (stored_kind, mem_kind) = match kind {
@@ -1416,9 +1493,10 @@ impl Backend for ApiBackend {
         let mut v: Vec<(String, (u64, u64))> = by.into_iter().collect();
         v.sort_by(|a, b| b.1.0.cmp(&a.1.0).then_with(|| a.0.cmp(&b.0)));
         v.truncate(limit);
+        let ids = self.id_names();
         v.into_iter()
-            .map(|(key, (count, error_bound))| {
-                let (name, groups) = self.client_labels(kind, &key);
+            .filter_map(|(key, (count, error_bound))| {
+                let (name, groups) = self.client_labels_with(&ids, kind, &key);
                 let by_status = split
                     .get(&key)
                     .map(|s| wayline_api::model::ClientStatusCounts {
@@ -1426,14 +1504,18 @@ impl Backend for ApiBackend {
                         cached: s[1],
                         forwarded: s[2],
                     });
-                TopItem {
+                // REQ: OBS-001, API-010 (ADR-218) — a client-ID device by its name, never its
+                // key (the rollups keep the key).
+                let (key, by_client_id) = client_row(&ids, kind, key)?;
+                Some(TopItem {
                     key,
                     name,
                     groups,
                     count,
                     error_bound,
                     by_status,
-                }
+                    by_client_id,
+                })
             })
             .collect()
     }
@@ -1482,10 +1564,13 @@ impl Backend for ApiBackend {
             .telemetry
             .aggregates()
             .last_hour_counts(now);
+        let ids = self.id_names();
         let item = |(ip, count): ([u8; 16], u64)| {
             let key = wayline_telemetry::agg::client_text(ip);
-            let (name, groups) = self.client_labels(TopKind::Clients, &key);
-            TopItem {
+            let (name, groups) = self.client_labels_with(&ids, TopKind::Clients, &key);
+            // REQ: OBS-001, API-010 (ADR-218) — a client-ID device by its name, never its key.
+            let (key, by_client_id) = shown_client(&ids, ip)?;
+            Some(TopItem {
                 key,
                 name,
                 groups,
@@ -1493,19 +1578,20 @@ impl Backend for ApiBackend {
                 error_bound: 0,
                 // The rolling hour keeps one count per client, no split by status.
                 by_status: None,
-            }
+                by_client_id,
+            })
         };
         Ok(match group {
             // Ranked first, so only the kept ones are labelled.
             None => wayline_telemetry::last_hour::rank(counts, limit)
                 .into_iter()
-                .map(item)
+                .filter_map(item)
                 .collect(),
             // A client's group needs its labels, so every client is labelled, then ranked.
             Some(g) => {
                 let mut v: Vec<TopItem> = counts
                     .into_iter()
-                    .map(item)
+                    .filter_map(item)
                     .filter(|t| t.groups.first().is_some_and(|f| f == g))
                     .collect();
                 v.sort_unstable_by(|a, b| b.count.cmp(&a.count).then(a.key.cmp(&b.key)));
@@ -1687,6 +1773,24 @@ impl Backend for ApiBackend {
         let qtype = wayline_proto::rtype::from_name(&qtype_text)
             .ok_or_else(|| Problem::invalid(format!("`qtype`: unknown type `{qtype_text}`")))?;
         let given = p.client.as_deref().unwrap_or("127.0.0.1");
+        // REQ: API-010 (ADR-218, conditions 2 and 9) — an ID names nothing; a device recognized by
+        // client ID is refused with the reason: an explanation is asked as if from an address.
+        if crate::client_ids::is_id_value(given) {
+            return Err(crate::client_ids::id_value_refused());
+        }
+        if let Some((_, name)) = self.id_names().device(given) {
+            return Err(Problem::new(
+                Code::ClientIdDeviceUnsupported,
+                format!(
+                    "`{name}` is recognized by client ID: an explanation is asked as if from an \
+                     address"
+                ),
+            )
+            .hint(
+                "Not available yet for a device recognized by client ID. An explanation asked for \
+                 an address describes the device and groups that address is recognized as.",
+            ));
+        }
         // REQ: FLT-017 — a Kubernetes workload: as if from one of its pods.
         let pod_ip = {
             let t = self.src.pipeline.workloads.load();
@@ -2024,7 +2128,18 @@ impl Backend for ApiBackend {
         &self,
         client: &str,
     ) -> Result<wayline_api::rhythm_api::ClientRhythm, Problem> {
-        let addr = if let Some(ip) = self
+        // REQ: API-010, OBS-031 (ADR-218) — a device recognized by client ID by its name: its
+        // rhythm is under its key, and it is named, never shown by its key; an ID names nothing.
+        if crate::client_ids::is_id_value(client) {
+            return Err(crate::client_ids::id_value_refused());
+        }
+        let device = self
+            .id_names()
+            .device(client)
+            .map(|(k, n)| (k, n.to_owned()));
+        let addr = if let Some((k, _)) = &device {
+            IpAddr::V6(std::net::Ipv6Addr::from(*k))
+        } else if let Some(ip) = self
             .workload(client)
             .and_then(|(_, key)| key.parse::<IpAddr>().ok())
         {
@@ -2066,7 +2181,7 @@ impl Backend for ApiBackend {
                     )
                 })?
         };
-        let text = addr.to_string();
+        let text = device.map_or_else(|| addr.to_string(), |(_, n)| n);
         let Some(a) = &self.src.anomalies else {
             return Ok(wayline_api::rhythm_api::ClientRhythm {
                 client: text,
@@ -2107,6 +2222,13 @@ impl Backend for ApiBackend {
         let text = crate::kubernetes::workload_ref(client, &t)?;
         let key = wayline_telemetry::workload::key(&text);
         Some((text, std::net::Ipv6Addr::from(key).to_string()))
+    }
+
+    // REQ: API-010, OBS-001 (ADR-218) — a device recognized by client ID, by its name.
+    fn client_id_device(&self, client: &str) -> Option<(IpAddr, String)> {
+        self.id_names()
+            .device(client)
+            .map(|(k, n)| (IpAddr::V6(std::net::Ipv6Addr::from(k)), n.to_owned()))
     }
 
     fn kubernetes_workloads(&self) -> Result<Vec<wayline_api::model::WorkloadInfo>, Problem> {
@@ -2271,12 +2393,15 @@ impl Backend for ApiBackend {
         };
         // REQ: OBS-025 — findings say what the device looks like, when that's known.
         let snap = self.src.identify.snapshot();
+        // REQ: OBS-001, API-010 (ADR-218) — a client-ID device by its name, never its key (its
+        // findings' IDs follow the name, the same on every node).
+        let ids = self.id_names();
         let mut items: Vec<wayline_api::model::AnomalyFinding> = a
             .findings_with_rhythm()
             .into_iter()
             .filter(|(f, _)| f.window_start_s >= since_s)
-            .map(|(f, rhythm)| {
-                let client = wayline_telemetry::agg::client_text(f.client);
+            .filter_map(|(f, rhythm)| {
+                let (client, by_id) = shown_client(&ids, f.client)?;
                 let kind = f.kind.label();
                 let detail = match snap
                     .by_client
@@ -2286,7 +2411,7 @@ impl Backend for ApiBackend {
                     Some(l) => format!("{} The device {l}.", f.detail),
                     None => f.detail,
                 };
-                wayline_api::model::AnomalyFinding {
+                Some(wayline_api::model::AnomalyFinding {
                     // REQ: OBS-014 — the same ID on every node that finds it.
                     id: wayline_api::model::anomaly_id(
                         kind,
@@ -2296,8 +2421,12 @@ impl Backend for ApiBackend {
                         f.window_s,
                     ),
                     kind: kind.to_owned(),
+                    client_name: if by_id {
+                        Some(client.clone())
+                    } else {
+                        device_name(&self.src, f.client)
+                    },
                     client,
-                    client_name: device_name(&self.src, f.client),
                     domain: f.domain,
                     window_start: format_us(f.window_start_s.saturating_mul(1_000_000)),
                     window_seconds: f.window_s,
@@ -2314,7 +2443,7 @@ impl Backend for ApiBackend {
                     muted_by: f.muted_by,
                     // REQ: OBS-038 (ADR-186) — a storm-only mute a counted sweep names.
                     storm_mute: f.storm_mute,
-                }
+                })
             })
             .collect();
         self.annotate_acks(&mut items);
@@ -2763,12 +2892,21 @@ impl Backend for ApiBackend {
         let Some(a) = &self.src.anomalies else {
             return Vec::new();
         };
+        // REQ: OBS-001, API-010 (ADR-218) — a client-ID device by its name, never its key.
+        let ids = self.id_names();
         a.new_clients(since_s)
             .into_iter()
-            .map(|(ip, first)| wayline_api::model::NewDevice {
-                client: wayline_telemetry::agg::client_text(ip),
-                client_name: device_name(&self.src, ip),
-                first_seen_unix_seconds: first,
+            .filter_map(|(ip, first)| {
+                let (client, by_id) = shown_client(&ids, ip)?;
+                Some(wayline_api::model::NewDevice {
+                    client_name: if by_id {
+                        Some(client.clone())
+                    } else {
+                        device_name(&self.src, ip)
+                    },
+                    client,
+                    first_seen_unix_seconds: first,
+                })
             })
             .collect()
     }
@@ -2891,15 +3029,30 @@ impl Backend for ApiBackend {
             return Vec::new();
         };
         let want = client.map(str::trim).filter(|c| !c.is_empty());
+        // REQ: OBS-001, API-010 (ADR-218) — a client-ID device by its name, never its key; it is
+        // asked for by that name.
+        let ids = self.id_names();
         a.new_domains(since_s, usize::MAX)
             .into_iter()
-            .map(|d| (wayline_telemetry::agg::client_text(d.client), d))
-            .filter(|(c, _)| want.is_none_or(|w| w == c))
+            .filter_map(|d| Some((shown_client(&ids, d.client)?, d)))
+            .filter(|((c, by_id), _)| {
+                want.is_none_or(|w| {
+                    if *by_id {
+                        w.eq_ignore_ascii_case(c)
+                    } else {
+                        w == c
+                    }
+                })
+            })
             .take(limit)
-            .map(|(c, d)| wayline_api::model::NewDomain {
+            .map(|((c, by_id), d)| wayline_api::model::NewDomain {
                 time: format_us(d.ts_s.saturating_mul(1_000_000)),
+                client_name: if by_id {
+                    Some(c.clone())
+                } else {
+                    device_name(&self.src, d.client)
+                },
                 client: c,
-                client_name: device_name(&self.src, d.client),
                 domain: d.domain,
                 dga_score: (d.dga_score * 100.0).round() / 100.0,
             })
@@ -5936,11 +6089,14 @@ impl ApiBackend {
             Option<wayline_telemetry::agg::ClientStatus>,
         )>,
     ) -> Vec<TopItem> {
+        let ids = self.id_names();
         tops.into_iter()
-            .map(|(t, s)| {
-                let (name, groups) = self.client_labels(kind, &t.key);
-                TopItem {
-                    key: t.key,
+            .filter_map(|(t, s)| {
+                let (name, groups) = self.client_labels_with(&ids, kind, &t.key);
+                // REQ: OBS-001, API-010 (ADR-218) — a client-ID device by its name, never its key.
+                let (key, by_client_id) = client_row(&ids, kind, t.key)?;
+                Some(TopItem {
+                    key,
                     name,
                     groups,
                     count: t.count,
@@ -5950,13 +6106,27 @@ impl ApiBackend {
                         cached: s.cached,
                         forwarded: s.forwarded,
                     }),
-                }
+                    by_client_id,
+                })
             })
             .collect()
     }
 
-    /// For a client row of a top list: its device name and the groups that apply to it now.
+    /// For a client row of a top list: its device name and the groups that apply to it now (the
+    /// lists look the client-ID devices up once, with [`Self::client_labels_with`]).
+    #[cfg(test)]
     fn client_labels(&self, kind: TopKind, key: &str) -> (Option<String>, Vec<String>) {
+        self.client_labels_with(&self.id_names(), kind, key)
+    }
+
+    /// [`Self::client_labels`] with the client-ID devices already looked up.
+    fn client_labels_with(
+        &self,
+        ids: &crate::client_ids::Names,
+        kind: TopKind,
+        key: &str,
+    ) -> (Option<String>, Vec<String>) {
+        use wayline_telemetry::client_id::{Synthetic, synthetic};
         let Some(ip) = (kind == TopKind::Clients)
             .then(|| key.parse::<IpAddr>().ok())
             .flatten()
@@ -5965,15 +6135,45 @@ impl ApiBackend {
         };
         let state = self.src.pipeline.current();
         let clients = &state.policy.clients;
-        // REQ: FLT-017 — a workload's key: its name, and its group (else the default's).
-        if wayline_telemetry::workload::is_key(&mapped(ip)) {
-            let t = self.src.pipeline.workloads.load();
-            let name = t.key_name(&mapped(ip)).map(str::to_owned);
-            let group = t
-                .by_key(&mapped(ip))
-                .and_then(|w| w.group.as_deref().map(str::to_owned))
-                .unwrap_or_else(|| "default".to_owned());
-            return (name, vec![group]);
+        match synthetic(&mapped(ip)) {
+            // REQ: FLT-017 — a workload's key: its name, and its group (else the default's).
+            Some(Synthetic::Workload) => {
+                let t = self.src.pipeline.workloads.load();
+                let name = t.key_name(&mapped(ip)).map(str::to_owned);
+                let group = t
+                    .by_key(&mapped(ip))
+                    .and_then(|w| w.group.as_deref().map(str::to_owned))
+                    .unwrap_or_else(|| "default".to_owned());
+                return (name, vec![group]);
+            }
+            // REQ: OBS-001 (ADR-218, condition 8) — a client-ID device's key: its name and its own
+            // groups, from the device list; nothing is looked up by the key.
+            Some(Synthetic::Device) => {
+                let Some(name) = ids.name(&mapped(ip)) else {
+                    return (None, Vec::new());
+                };
+                let groups = clients
+                    .clients()
+                    .iter()
+                    .position(|c| &*c.name == name)
+                    .and_then(|i| u16::try_from(i).ok())
+                    .map(|i| {
+                        clients
+                            .group_names(wayline_policy::Identity {
+                                client: Some(i),
+                                source: wayline_policy::IdSource::ClientId,
+                                net: None,
+                            })
+                            .iter()
+                            .map(ToString::to_string)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                return (Some(name.to_owned()), groups);
+            }
+            // The forged-source value names nothing and is looked up nowhere.
+            Some(Synthetic::Forged) => return (None, Vec::new()),
+            None => {}
         }
         let id = clients.identify(
             ip,
@@ -7499,3 +7699,9 @@ mod recognition_tests;
 #[cfg(test)]
 #[path = "api_backend_managed_base_tests.rs"]
 mod managed_base_tests;
+
+// REQ: OBS-001, OBS-003, API-010 (ADR-218) — devices recognized by client ID in the per-device
+// analytics, by their names.
+#[cfg(test)]
+#[path = "api_backend_client_id_tests.rs"]
+mod client_id_tests;
