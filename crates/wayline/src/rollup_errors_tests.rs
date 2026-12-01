@@ -4,6 +4,19 @@ use super::*;
 
 const T0: u64 = 1_791_072_000_000;
 
+// REQ: OBS-040 (ADR-225) — minutes another node shipped here that can't be stored
+// count as write errors, without making this node's own history unavailable (its own flushes
+// work; the shipping node retries).
+#[test]
+fn obs_040_a_shipped_minute_that_cant_be_stored_is_a_write_error() {
+    let e = RollupErrors::new();
+    for _ in 0..5 {
+        e.shipped_write_failed();
+    }
+    assert_eq!(e.count(Op::Write), 5);
+    assert!(e.unavailable(T0).is_none());
+}
+
 // REQ: OBS-040 (ADR-225) — every failure is counted by its operation, and the metric shows all
 // three (zero included).
 #[test]
