@@ -2425,11 +2425,17 @@ fn group_site_warnings(
             }
         }
     }
-    if cfg.clients.router_macs {
+    // Only a device named by its MAC address is recognized by a router's MAC list.
+    let named_by_mac = cfg.client.iter().any(|c| {
+        c.match_keys
+            .iter()
+            .any(|k| matches!(MatchKey::parse(k), Ok(MatchKey::Mac(_))))
+    });
+    if cfg.clients.router_macs && named_by_mac {
         for (i, g) in cfg.group.iter().enumerate() {
             if !g.nodes.is_empty() && g.networks.is_empty() {
                 r.warn(format!(
-                    "group[{i}]: `{}` is a site default, and `[clients] router_macs` is on: MAC addresses that routers report identify devices only at the site of the router that listed them; a router's MAC list identifies no device inside a network that a group with `nodes` lists, so list each site's networks in such groups",
+                    "group[{i}]: `{}` is a site default, a `[[client]]` is named by a MAC address, and `[clients] router_macs` is on: MAC addresses that routers report identify devices only at the site of the router that listed them; a router's MAC list identifies no device inside a network that a group with `nodes` lists, so list each site's networks in groups with `nodes`, or set `router_macs = false`",
                     g.name
                 ));
             }
