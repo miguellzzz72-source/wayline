@@ -43,5 +43,21 @@ fi
 # extraEnv still goes to both, as before: a site set there is the operator's own choice.
 both=$(render "${scaled[@]}" --set 'extraEnv[0].name=WAYLINE_CLUSTER_SITE' --set 'extraEnv[0].value=x')
 [ "$(grep -c 'name: WAYLINE_CLUSTER_SITE' <<<"$both")" = 2 ] && ok "extraEnv reaches both (documented)" || bad "extraEnv: $(grep -c 'name: WAYLINE_CLUSTER_SITE' <<<"$both")"
+# A site in extraEnv and siteFromNode together: the pod has one entry of that name (a client that applies
+# server-side refuses two), and it is the one in extraEnv.
+set_both=(--set resolvers.siteFromNode=true --set 'extraEnv[0].name=WAYLINE_CLUSTER_SITE' --set 'extraEnv[0].value=hq')
+res=$(render "${scaled[@]}" "${set_both[@]}" --show-only templates/resolvers.yaml)
+sts=$(render "${scaled[@]}" "${set_both[@]}" --show-only templates/statefulset.yaml)
+[ "$(grep -c 'name: WAYLINE_CLUSTER_SITE' <<<"$res")" = 1 ] && ok "siteFromNode with an extraEnv site: one entry in the resolver pods" || bad "the resolver Deployment has $(grep -c 'name: WAYLINE_CLUSTER_SITE' <<<"$res") entries of the name"
+e=$(env_of "$res")
+if grep -q 'value: hq' <<<"$e" && ! grep -q 'fieldPath: spec.nodeName' <<<"$e"; then
+  ok "the extraEnv site wins, as documented"
+else
+  bad "the extraEnv site doesn't win: $e"
+fi
+[ "$(grep -c 'name: WAYLINE_CLUSTER_SITE' <<<"$sts")" = 1 ] && ok "the controller has its one extraEnv entry, as before" || bad "the controller has $(grep -c 'name: WAYLINE_CLUSTER_SITE' <<<"$sts") entries of the name"
+# Another extraEnv entry doesn't hide siteFromNode.
+other=$(render "${scaled[@]}" --set resolvers.siteFromNode=true --set 'extraEnv[0].name=SOMETHING_ELSE' --set 'extraEnv[0].value=1' --show-only templates/resolvers.yaml)
+{ [ "$(grep -c 'name: WAYLINE_CLUSTER_SITE' <<<"$other")" = 1 ] && grep -q 'fieldRef: { fieldPath: spec.nodeName }' <<<"$(env_of "$other")"; } && ok "an unrelated extraEnv entry leaves siteFromNode on" || bad "an unrelated extraEnv entry changed the site: $(env_of "$other")"
 
 exit "$fail"

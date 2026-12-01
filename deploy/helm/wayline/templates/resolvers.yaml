@@ -66,10 +66,15 @@ spec:
             - name: WAYLINE_POD
               valueFrom:
                 fieldRef: { fieldPath: metadata.name }
-            {{- if .Values.resolvers.siteFromNode }}
+            {{- $siteSet := false }}
+            {{- range .Values.extraEnv }}
+            {{- if eq (toString .name) "WAYLINE_CLUSTER_SITE" }}{{ $siteSet = true }}{{ end }}
+            {{- end }}
+            {{- if and .Values.resolvers.siteFromNode (not $siteSet) }}
             # REQ: FLT-005, CLU-009 (ADR-220) — each pod's site is the name of its Kubernetes node:
             # groups with `nodes = ["site:<node>"]` follow the node a pod runs on. Only the resolver
-            # pods: the controller keeps `cluster.site`.
+            # pods: the controller keeps `cluster.site`. A site set in `extraEnv` is used instead
+            # (one entry of the name, never two).
             - name: WAYLINE_CLUSTER_SITE
               valueFrom:
                 fieldRef: { fieldPath: spec.nodeName }
