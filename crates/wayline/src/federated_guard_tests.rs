@@ -92,6 +92,8 @@ const FEDERATED_OWN_PARTS: &[(&str, &str, usize)] = &[
     ("kubernetes_workloads", "kubernetes_workloads", 1),
     ("list_hits", "list_hits", 1),
     ("new_devices", "new_devices", 1),
+    // REQ: OBS-028, CLU-007 (ADR-219) — a node's scope: this node's own rows when it is the node.
+    ("node_log", "queries", 1),
     ("overblocking", "overblocking", 1),
     ("probes", "probes", 1),
     ("queries", "queries", 1),
