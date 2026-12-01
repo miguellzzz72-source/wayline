@@ -506,3 +506,30 @@ fn clu_005_the_rule_names_one_node_and_only_for_a_node_that_votes() {
         "the list still applies when nothing else does"
     );
 }
+
+// REQ: CLU-005 (ADR-228) — a refused vote request is logged at most once a minute per asker, and
+// the askers kept are bounded: the first refusal of an asker writes a line, the next ones within the
+// minute none, another asker has a minute of its own; with every place taken and each in its minute a
+// new asker gets no line (and nothing grows), and a minute on the old ones make room.
+#[test]
+fn clu_005_a_refusal_is_logged_once_a_minute_per_asker() {
+    let mut log = LogEvery::default();
+    assert!(log.due("a", 1_000), "the first at once");
+    assert!(!log.due("a", 1_001));
+    assert!(!log.due("a", 60_999), "not a minute yet");
+    assert!(log.due("b", 2_000), "another asker has a minute of its own");
+    assert!(log.due("a", 61_000), "a minute after its line");
+    assert!(!log.due("a", 61_001));
+
+    let mut full = LogEvery::default();
+    for i in 0..LogEvery::KEYS {
+        assert!(full.due(&format!("k{i}"), 10_000), "place {i}");
+    }
+    assert!(!full.due("new", 10_001), "every place is in its minute");
+    assert_eq!(full.0.len(), LogEvery::KEYS, "nothing grew");
+    assert!(
+        full.due("new", 70_000),
+        "a minute on, the old ones make room"
+    );
+    assert_eq!(full.0.len(), 1);
+}
