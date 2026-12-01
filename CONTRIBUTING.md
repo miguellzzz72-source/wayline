@@ -113,6 +113,15 @@ A change people can see (a setting, a page, a command) updates the user docs in 
 and the matching page of the project site in [`site/`](site/), in the same pull request.
 `python3 site/build.py --check` checks that the site builds and that its links resolve.
 
+Links to a heading in the docs (`docs/running.md#clusters`, in the docs themselves, the site, the
+README, the Helm chart notes, and the `?` help in the web UI) are checked in CI too, and so is the
+size of each docs page (a warning over 450,000 bytes, a failure at 512,000). If you rename or move
+a heading, the check names every link that no longer finds it; update those links in the same
+pull request. Run it locally with
+`python3 site/build.py --check` (the tests of the check itself: `python3 site/build.py --selftest`).
+A heading's anchor is what GitHub makes of it: lower case, punctuation dropped, spaces turned into
+hyphens, and `-1`, `-2` added to a repeated heading.
+
 ## Pull requests
 
 - **One change per pull request.** Say what it changes and why, and link the issue it closes
