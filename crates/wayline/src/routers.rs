@@ -105,8 +105,8 @@ pub(crate) fn next_poll_secs(failing: bool, interval: u32, identifies: bool) -> 
 
 /// REQ: T8.2, FLT-006 (ADR-207, ADR-224) — the kinds that keep their own `interval_secs` and come
 /// last in a round ([`read_in_round`], [`round_order`]): a FRITZ!Box (one request per host) and a
-/// MikroTik router (each read is a RouterOS login the router logs). UniFi and OPNsense are read in
-/// every round.
+/// MikroTik router (every read sends the password, and RouterOS logs each one it refuses). UniFi
+/// and OPNsense are read in every round.
 fn own_schedule(kind: RouterKind) -> bool {
     matches!(kind, RouterKind::Fritzbox | RouterKind::Mikrotik)
 }
@@ -114,8 +114,8 @@ fn own_schedule(kind: RouterKind) -> bool {
 /// REQ: T8.2, FLT-006 (ADR-207) — whether a router is read in this round. The rounds come every
 /// `interval` (the shortest `interval_secs`), or every 15 s while a router is failing, and a UniFi
 /// console or an OPNsense box is read in every round, as before. A FRITZ!Box answers one request
-/// per host (signed in, ADR-208, the whole list at once, on the same schedule), and each read of a
-/// MikroTik router is a RouterOS login (ADR-224), so they keep their
+/// per host (signed in, ADR-208, the whole list at once, on the same schedule), and every read of a
+/// MikroTik router sends the password (ADR-224), so they keep their
 /// own `interval_secs` (at most [`IDENTIFY_POLL_MAX_S`] while the routers feed identification, as
 /// [`next_poll_secs`] has it): one is read when it hasn't been read
 /// on this node yet (`last_read`: the monotonic second its last read started), or when the next
@@ -126,7 +126,7 @@ fn own_schedule(kind: RouterKind) -> bool {
 /// before them, at the description or the count); after [`entry_backoff_secs`] (at most its own
 /// interval, except after a failed sign-in: ADR-208) once `backoff.failures` reads since its last
 /// answer failed in them, each of which was a full read. A MikroTik router whose reads fail backs
-/// off the same way (ADR-224): each read is a RouterOS login, so one the router answered with
+/// off the same way (ADR-224): every read sends the password, so one the router answered with
 /// anything but its leases counts as a failed sign-in.
 pub(crate) fn read_in_round(
     r: &RouterConfig,
@@ -841,9 +841,10 @@ pub(crate) fn mikrotik_leases(rows: &[LeaseRow], max_age: Option<u64>) -> Result
 const MIKROTIK_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// REQ: T8.2, FLT-006 (ADR-224) — a MikroTik router's answer to `req` (its status and at most
-/// `max` bytes of body), within [`MIKROTIK_TIMEOUT`]. Every request carries the password (HTTP
-/// Basic) and RouterOS logs each one as a login, so a failure once the router answered (it checked
-/// the password) is a failed sign-in, which backs off whatever the router's interval
+/// `max` bytes of body), within [`MIKROTIK_TIMEOUT`]. Every request sends the password (HTTP
+/// Basic); RouterOS logs a sign-in when it opens a session (about every 10 minutes while the
+/// password works) and each one it refuses. So a failure once the router answered (it checked the
+/// password) is a failed sign-in, which backs off whatever the router's interval
 /// ([`Failed::after_sign_in`]); a read that got no answer (no address, no connection, TLS, nothing
 /// in time) backs off up to the router's interval ([`Failed::in_entries`]). Which of the two is
 /// told by whether an answer came, never by an error's text. `url` names the request in errors.
@@ -1081,7 +1082,7 @@ fn same_device(a: &RouterConfig, b: &RouterConfig) -> bool {
 
 /// REQ: T8.2, CLU-009 (ADR-207, ADR-224) — whether this node reads a router of `kind`: a Helm
 /// resolver pod doesn't read a FRITZ!Box (one box isn't polled by every resolver pod) or a MikroTik
-/// router (each read is a RouterOS login, and the password would have to be in every pod); the
+/// router (every read sends the password, which would have to be in every pod); the
 /// names they give come from a full member over `devices.names`. Every node reads UniFi and
 /// OPNsense, as before.
 pub(crate) fn read_here(resolver_pod: bool, kind: RouterKind) -> bool {
@@ -2469,8 +2470,8 @@ mod tests {
     }
 
     /// REQ: T8.2, CLU-009 (ADR-224) — a Helm resolver pod doesn't read a MikroTik router, as it
-    /// doesn't read a FRITZ!Box: each read is a RouterOS login, and its password would have to be in
-    /// every pod. A full member reads it, and the pods get its names over `devices.names`.
+    /// doesn't read a FRITZ!Box: every read sends the password, which would have to be in every pod.
+    /// A full member reads it, and the pods get its names over `devices.names`.
     #[test]
     fn clu_009_resolver_pod_does_not_read_a_mikrotik() {
         assert!(!read_here(true, RouterKind::Mikrotik));

@@ -145,8 +145,8 @@ fn bound(i: usize) -> serde_json::Value {
     })
 }
 
-/// REQ: T8.2, FLT-006 (ADR-224) — every MikroTik read carries the password, and RouterOS logs each
-/// as a login, so a read the router refuses (HTTP 401) backs off whatever the router's own
+/// REQ: T8.2, FLT-006 (ADR-224) — every MikroTik read sends the password, and RouterOS logs each
+/// one it refuses, so a read the router refuses (HTTP 401) backs off whatever the router's own
 /// interval: on the routers' schedule (`simulate`, the decisions of `run` on a monotonic clock) it
 /// is asked again after 15, 30, 60 and 120 s, then every 240 s, at `interval_secs` 30 and 300,
 /// identifying devices or not: 19 tries in the first hour. The error names the router's address,
