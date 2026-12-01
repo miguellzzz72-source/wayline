@@ -2433,3 +2433,128 @@ fn flt_006_client_named_like_its_id_warns() {
         );
     }
 }
+
+/// REQ: FLT-006, OBS-001 (ADR-218) — a name that would show a client ID in the analytics: one equal
+/// to ANOTHER device's ID, one that contains an ID (of 4 characters or more), one written with
+/// leading spaces or with a Unicode hyphen that looks like an ID's: `config check` warns about each,
+/// naming the device's place, never the ID. A short ID inside a name, and names unlike every ID,
+/// give no such warning. The IDs here are made up.
+#[test]
+fn flt_006_a_name_that_shows_any_client_id_warns() {
+    let two = |name: &str, other_keys: &str| {
+        format!(
+            "[[client]]\nname = \"{name}\"\nmatch = [\"10.0.0.7\"]\n\n\
+             [[client]]\nname = \"phone\"\nmatch = [{other_keys}]\n"
+        )
+    };
+    let warned = |toml: &str| -> Vec<String> {
+        let loaded = load_str(toml).unwrap();
+        loaded
+            .warnings
+            .iter()
+            .filter(|w| w.contains("client[0].name"))
+            .cloned()
+            .collect()
+    };
+    for (name, keys) in [
+        // Another device's ID.
+        ("fake-beta-2", "\"id:fake-beta-2\""),
+        // An ID inside the name.
+        ("tablet fake-beta-2", "\"id:fake-beta-2\""),
+        // Leading spaces, and a Unicode hyphen (U+2010) for the ASCII one.
+        ("  id:fake-beta-2", "\"id:fake-beta-2\""),
+        ("fake\u{2010}beta\u{2010}2", "\"id:fake-beta-2\""),
+    ] {
+        let w = warned(&two(name, keys));
+        assert_eq!(w.len(), 1, "{name:?}: {w:?}");
+        assert!(w[0].contains("client ID"), "{w:?}");
+        assert!(!w[0].contains("fake-beta-2"), "{w:?}");
+    }
+    for (name, keys) in [
+        // A short ID inside a name says too little to matter.
+        ("tv-room", "\"id:tv\""),
+        ("living-room-tv", "\"id:fake-beta-2\""),
+    ] {
+        let w = warned(&two(name, keys));
+        assert!(w.is_empty(), "{name:?}: {w:?}");
+    }
+}
+
+/// REQ: FLT-006, OBS-001 (ADR-218) — a device with a client ID and a network wider than one address
+/// in its `match` keeps its addresses in the analytics (one row per host), and `config check` says
+/// so; a single-host network, or a device without an ID, gives no such warning.
+#[test]
+fn flt_006_a_device_with_an_id_and_a_network_warns() {
+    let net_warnings = |keys: &str| -> Vec<String> {
+        let loaded = load_str(&format!(
+            "[[client]]\nname = \"office\"\nmatch = [{keys}]\n"
+        ))
+        .unwrap();
+        loaded
+            .warnings
+            .iter()
+            .filter(|w| w.contains("client[0].match"))
+            .cloned()
+            .collect()
+    };
+    for keys in [
+        "\"10.0.5.0/24\", \"id:fake-office-1\"",
+        "\"id:fake-office-1\", \"fd00:0:0:5::/64\"",
+    ] {
+        let w = net_warnings(keys);
+        assert_eq!(w.len(), 1, "{keys}: {w:?}");
+        assert!(w[0].contains("network"), "{w:?}");
+        assert!(!w[0].contains("fake-office-1"), "{w:?}");
+    }
+    for keys in [
+        "\"10.0.5.7/32\", \"id:fake-office-1\"",
+        "\"10.0.5.0/24\"",
+        "\"id:fake-office-1\"",
+    ] {
+        assert!(net_warnings(keys).is_empty(), "{keys}");
+    }
+}
+
+/// REQ: OBS-038, OBS-001 (ADR-218) — a device recognized by client ID is muted under its own row:
+/// a mute may name such a device, or a group it is in, even without an address in its `match`. A
+/// device with only a MAC address still can't be.
+#[test]
+fn obs_038_a_mute_may_name_a_device_recognized_by_client_id() {
+    let base = r#"
+[[group]]
+name = "phones"
+
+[[client]]
+name = "phone"
+match = ["id:fake-phone-1"]
+groups = ["phones"]
+
+[[client]]
+name = "mac-only"
+match = ["aa:bb:cc:dd:ee:01"]
+"#;
+    for mute in [
+        "devices = [\"phone\"]",
+        "devices = [\"Phone\"]",
+        "groups = [\"phones\"]",
+    ] {
+        let toml =
+            format!("{base}\n[[anomaly_mute]]\nname = \"m\"\n{mute}\nkinds = [\"rate_spike\"]\n");
+        let loaded = load_str(&toml);
+        assert!(loaded.is_ok(), "{mute}: {:?}", loaded.err());
+        assert_eq!(
+            wayline_config::mute::resolve(&loaded.unwrap().config).len(),
+            1,
+            "{mute}"
+        );
+    }
+    let errs = load_str(&format!(
+        "{base}\n[[anomaly_mute]]\nname = \"m\"\ndevices = [\"mac-only\"]\nkinds = [\"rate_spike\"]\n"
+    ))
+    .unwrap_err();
+    assert!(
+        errs.iter()
+            .any(|e| e.message.contains("has no IP or network")),
+        "{errs:?}"
+    );
+}

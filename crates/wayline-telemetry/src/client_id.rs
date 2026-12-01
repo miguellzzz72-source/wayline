@@ -125,12 +125,19 @@ pub const MAX_REFS: usize = 65_536;
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Spans {
     spans: Vec<Span>,
+    /// The latest time recorded (a span's start, a clean stop); it never goes back.
+    floor_us: u64,
 }
 
 impl Spans {
     /// Spans as saved: sorted by start, each one's refs sorted, deduplicated, and limited to device
     /// keys (anything else is dropped: a file is never trusted to name another kind of key).
-    pub fn new(mut spans: Vec<Span>) -> Self {
+    pub fn new(spans: Vec<Span>) -> Self {
+        Self::restore(spans, 0)
+    }
+
+    /// [`Self::new`], with the latest time the history had recorded (`floor_us`, saved with it).
+    pub fn restore(mut spans: Vec<Span>, floor_us: u64) -> Self {
         spans.retain(|s| s.to_us.is_none_or(|t| t >= s.from_us));
         for s in &mut spans {
             s.refs.retain(|(r, k)| *r != 0 && is_key(k));
@@ -140,13 +147,26 @@ impl Spans {
         }
         spans.sort_by_key(|s| s.from_us);
         spans.dedup_by_key(|s| s.from_us);
-        let mut out = Self { spans };
+        let recorded = spans
+            .iter()
+            .map(|s| s.to_us.unwrap_or(s.from_us).max(s.from_us))
+            .max()
+            .unwrap_or(0);
+        let mut out = Self {
+            spans,
+            floor_us: floor_us.max(recorded),
+        };
         out.cap(MAX_SPANS);
         out
     }
 
     pub fn spans(&self) -> &[Span] {
         &self.spans
+    }
+
+    /// The latest time recorded (a span's start, a clean stop).
+    pub fn floor_us(&self) -> u64 {
+        self.floor_us
     }
 
     pub fn is_empty(&self) -> bool {
@@ -219,15 +239,40 @@ impl Spans {
             to_us: None,
             refs,
         });
+        self.floor_us = self.floor_us.max(from_us);
         self.cap(MAX_SPANS);
         true
     }
 
-    /// REQ: OBS-004 (ADR-218) — a clean stop at `to_us`: the span in force ends there.
-    pub fn close(&mut self, to_us: u64) {
+    /// REQ: OBS-004 (ADR-218, ADR-040) — [`Self::push`] for the saved history, whose times come
+    /// from the wall clock across restarts. A time at or before the latest one recorded (a start
+    /// whose clock is behind, such as a host without a real-time clock before NTP) can't tell the
+    /// rows logged from then on from the earlier ones: from `from_us` on the history names nothing
+    /// (the spans after it are dropped and the one in force is ended there), so those rows keep
+    /// their addresses, until a later time past everything recorded starts a span again. What was
+    /// recorded before `from_us` stays. Returns whether the history changed.
+    pub fn record(&mut self, from_us: u64, refs: Vec<(u32, [u8; 16])>) -> bool {
+        if self.floor_us == 0 || from_us > self.floor_us {
+            return self.push(from_us, refs);
+        }
+        let before = self.spans.clone();
+        self.spans.retain(|s| s.from_us < from_us);
         if let Some(last) = self.spans.last_mut() {
+            last.to_us = Some(last.to_us.map_or(from_us, |t| t.min(from_us)));
+        }
+        self.spans != before
+    }
+
+    /// REQ: OBS-004 (ADR-218) — a clean stop at `to_us`: the span in force ends there. A span that
+    /// has ended already (a start whose clock was behind ended it, [`Self::record`]) stays as it
+    /// is: it never grows over the rows of the run that ended it.
+    pub fn close(&mut self, to_us: u64) {
+        if let Some(last) = self.spans.last_mut()
+            && last.to_us.is_none()
+        {
             last.to_us = Some(to_us.max(last.from_us));
         }
+        self.floor_us = self.floor_us.max(to_us);
     }
 
     /// REQ: OBS-004 (ADR-218, condition 7) — keeps what can still name a row at or after
@@ -253,6 +298,7 @@ impl Spans {
     pub fn newest(&self, n: usize) -> Self {
         Self {
             spans: self.spans[self.spans.len().saturating_sub(n)..].to_vec(),
+            floor_us: self.floor_us,
         }
     }
 
@@ -430,5 +476,51 @@ mod tests {
         ]);
         assert_eq!(loaded.spans()[0].from_us, 10);
         assert_eq!(loaded.spans()[1].refs, vec![(3, a)]);
+    }
+
+    // REQ: OBS-004 (ADR-218, ADR-040) — the saved history across restarts: a start whose clock is
+    // at or behind what was recorded (a span's start, a clean stop) names nothing from then on; the
+    // clean stop of that run doesn't stretch the span it ended; only a start past everything
+    // recorded names rows again. A saved history keeps at most [`MAX_SPANS`] spans, the newest.
+    #[test]
+    fn obs_004_a_clock_behind_the_history_names_nothing() {
+        let (a, b) = (key("phone-a"), key("phone-b"));
+        let mut s = Spans::default();
+        assert!(s.record(1_000, vec![(1, a)]));
+        s.close(2_000);
+        assert!(s.record(1_500, vec![(1, b)]));
+        assert_eq!(s.key_at(1, 1_200), Some(a));
+        assert_eq!(s.key_at(1, 1_600), None);
+        s.close(1_900);
+        assert_eq!(
+            s.spans()[0].to_us,
+            Some(1_500),
+            "not stretched by that run's stop"
+        );
+        assert_eq!(s.key_at(1, 1_800), None);
+        assert_eq!(s.floor_us(), 2_000);
+        // At the latest recorded time: still behind, nothing changes.
+        assert!(!s.record(2_000, vec![(1, b)]));
+        assert_eq!(s.key_at(1, 2_100), None);
+        assert!(s.record(2_001, vec![(1, b)]));
+        assert_eq!(s.key_at(1, 2_100), Some(b));
+        assert_eq!(s.key_at(1, 1_800), None);
+        // The floor is saved with the spans; without it, the spans' own times give it.
+        assert_eq!(Spans::restore(s.spans().to_vec(), 5_000).floor_us(), 5_000);
+        assert_eq!(Spans::new(s.spans().to_vec()).floor_us(), 2_001);
+        // The cap.
+        let many: Vec<Span> = (0..300_u64)
+            .map(|i| Span {
+                from_us: i,
+                to_us: None,
+                refs: vec![(1, if i % 2 == 0 { a } else { b })],
+            })
+            .collect();
+        let capped = Spans::new(many);
+        assert_eq!(capped.spans().len(), MAX_SPANS);
+        assert_eq!(
+            capped.spans()[0].from_us,
+            300 - u64::try_from(MAX_SPANS).unwrap()
+        );
     }
 }

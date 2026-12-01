@@ -1786,7 +1786,10 @@ impl Backend for ApiBackend {
                      address"
                 ),
             )
-            .hint("Give the address its queries come from; the explanation says which device that is."));
+            .hint(
+                "Not available yet for a device recognized by client ID. An explanation asked for \
+                 an address describes the device and groups that address is recognized as.",
+            ));
         }
         // REQ: FLT-017 — a Kubernetes workload: as if from one of its pods.
         let pod_ip = {
