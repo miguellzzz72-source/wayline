@@ -498,7 +498,7 @@
               <li>
                 <div class="row">
                   {#if l.id === 'clients'}
-                    <span class="name"><ClientChip ip={i.key} name={i.name} onchanged={() => void load()} /></span>
+                    <span class="name"><ClientChip ip={i.key} name={i.name} byClientId={!!i.byClientId} onchanged={() => void load()} /></span>
                     <!-- ADR-050 — the groups whose settings apply to the device. -->
                     {#each i.groups ?? [] as g, gi (gi)}<span class="group-chip small" style:--gc={groupColor(g)} translate="no">{g}</span>{/each}
                   {:else}

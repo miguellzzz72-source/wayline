@@ -336,6 +336,32 @@ fn flt_017_workload_refs() {
     assert_eq!(workload_ref("a/b", &t), None);
 }
 
+// REQ: FLT-017, OBS-001 (ADR-218, condition 8) — only a workload's key names a workload: a
+// client-ID device's key and the fixed value for sources inside the key prefixes never do, in a
+// table that has workloads. The code before ADR-218 answered the same (neither is in `100::/64`),
+// so this can't fail there: it keeps the site on the one shared check if a prefix ever moves.
+#[test]
+fn flt_017_client_id_key_is_not_a_workload() {
+    let mut m = Model::default();
+    m.pod_list(None, &fixture(), 1_000);
+    let t = m
+        .build(
+            &KubernetesConfig::default(),
+            &|_: &str| true,
+            &mut HashSet::new(),
+            1_000,
+        )
+        .table;
+    for k in [
+        wayline_telemetry::client_id::key("db/sts/postgres"),
+        wayline_telemetry::client_id::key("phone-a"),
+        wayline_telemetry::client_id::FORGED,
+    ] {
+        let text = std::net::Ipv6Addr::from(k).to_string();
+        assert_eq!(workload_ref(&text, &t), None, "{text}");
+    }
+}
+
 // ---- A fake API server ----
 
 #[derive(Default)]

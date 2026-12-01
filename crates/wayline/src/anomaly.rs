@@ -73,9 +73,39 @@ fn mute_table(cfg: &Config) -> MuteTable {
     let mut t = MuteTable::default();
     for m in wayline_config::mute::resolve(cfg) {
         let kinds: Vec<Kind> = m.kinds.iter().map(|k| kind(*k)).collect();
-        t.add(&m.name, m.nets.iter().map(mapped), &kinds, m.expires_unix);
+        // REQ: OBS-038, OBS-001 (ADR-218) — a device recognized by client ID is counted under its
+        // own key: a mute that names it, or a group it is in, covers that key too.
+        let keys = cfg
+            .anomaly_mute
+            .iter()
+            .find(|x| x.name.as_str() == m.name)
+            .map(|x| client_id_keys(cfg, x))
+            .unwrap_or_default();
+        t.add(
+            &m.name,
+            m.nets
+                .iter()
+                .map(mapped)
+                .chain(keys.into_iter().map(|k| (k, 128))),
+            &kinds,
+            m.expires_unix,
+        );
     }
     t
+}
+
+/// The keys of the devices counted under a key of their own (ADR-218) that the mute `m` names, by
+/// name or by group.
+fn client_id_keys(cfg: &Config, m: &wayline_config::AnomalyMuteConfig) -> Vec<[u8; 16]> {
+    cfg.client
+        .iter()
+        .filter(|c| wayline_config::client_id_keyed(c))
+        .filter(|c| {
+            m.devices.iter().any(|d| d.eq_ignore_ascii_case(&c.name))
+                || c.groups.iter().any(|g| m.groups.iter().any(|x| x == g))
+        })
+        .map(|c| wayline_telemetry::client_id::key(&c.name))
+        .collect()
 }
 
 impl Anomalies {
@@ -259,6 +289,62 @@ mod tests {
             cfg.telemetry.qlog.privacy_level = level;
             assert!(Anomalies::start(&cfg).is_none(), "level {level}");
         }
+    }
+
+    // REQ: OBS-038, OBS-001 (ADR-218) — a mute that names a device recognized by client ID (with no
+    // address in its `match`), or a group it is in, covers the device's own row; a device with an
+    // ID and a network keeps its hosts' rows, which the mute covers by the network. The IDs here
+    // are made up.
+    #[test]
+    fn obs_038_a_mute_covers_a_device_recognized_by_client_id() {
+        let cfg = wayline_config::Loader::new()
+            .toml_str(
+                "t.toml",
+                r#"
+[[group]]
+name = "phones"
+
+[[client]]
+name = "phone"
+match = ["id:fake-phone-1"]
+
+[[client]]
+name = "tablet"
+match = ["id:fake-tablet-1"]
+groups = ["phones"]
+
+[[client]]
+name = "office"
+match = ["10.0.5.0/24", "id:fake-office-1"]
+
+[[anomaly_mute]]
+name = "by-name"
+devices = ["phone", "office"]
+kinds = ["rate_spike"]
+
+[[anomaly_mute]]
+name = "by-group"
+groups = ["phones"]
+kinds = ["dga"]
+"#,
+            )
+            .env(Vec::<(String, String)>::new())
+            .load()
+            .unwrap()
+            .config;
+        let t = mute_table(&cfg);
+        let key = wayline_telemetry::client_id::key;
+        assert_eq!(
+            t.matching(key("phone"), Kind::RateSpike, 0),
+            Some("by-name")
+        );
+        assert_eq!(t.matching(key("phone"), Kind::Dga, 0), None);
+        assert_eq!(t.matching(key("tablet"), Kind::Dga, 0), Some("by-group"));
+        assert_eq!(t.matching(key("office"), Kind::RateSpike, 0), None);
+        let host = std::net::Ipv4Addr::new(10, 0, 5, 9)
+            .to_ipv6_mapped()
+            .octets();
+        assert_eq!(t.matching(host, Kind::RateSpike, 0), Some("by-name"));
     }
 
     // REQ: OBS-038 (ADR-186) — every kind the engine reports can be named in a mute, and the

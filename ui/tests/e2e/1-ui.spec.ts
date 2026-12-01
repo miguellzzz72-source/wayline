@@ -5004,3 +5004,46 @@ test('flt_013 explain says where the MAC that identified the client comes from',
     }
   }
 });
+
+// REQ: OBS-001, API-010 (ADR-218) — Clients > Last hour shows a device recognized by client ID by its
+// name with a "client ID" tag: no menu, so no "Name this device" (it is named in the configuration,
+// and its row has no address); no Queries or Day links (the query log keeps the addresses its
+// queries came from); its When and Rhythm links use its name. An address row keeps its menu.
+test('obs_001 a device recognized by client ID on Clients, last hour', async () => {
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await page.route('**/api/v1/stats/top?**', (route) => {
+    const u = route.request().url();
+    if (!u.includes('kind=clients') || !u.includes('hour=rolling')) return route.fallback();
+    return route.fulfill({
+      json: {
+        missingNodes: [],
+        items: [
+          { key: 'e2e-phone', name: 'e2e-phone', count: 12, errorBound: 0, groups: ['default'], byClientId: true },
+          { key: '127.0.0.1', count: 3, errorBound: 0, groups: ['default'] },
+        ],
+      },
+    });
+  });
+  try {
+    await page.goto('/#/');
+    await page.goto('/#/clients?tab=seen');
+    const chip = page.getByTestId('client-id-chip');
+    await expect(chip).toHaveCount(1);
+    await expect(chip).toContainText('e2e-phone');
+    await expect(chip).toContainText('client ID');
+    const row = page.getByRole('row').filter({ has: chip });
+    await expect(row.getByRole('button', { name: 'e2e-phone' })).toHaveCount(0);
+    await expect(row.getByRole('menuitem')).toHaveCount(0);
+    await expect(row.getByRole('link', { name: 'Queries' })).toHaveCount(0);
+    await expect(row.getByTestId('open-timeline')).toHaveCount(0);
+    await expect(row.getByRole('link', { name: 'When' })).toHaveAttribute('href', /key=e2e-phone/);
+    await expect(row.getByTestId('open-rhythm')).toBeVisible();
+    const other = page.getByRole('row').filter({ hasText: '127.0.0.1' }).first();
+    await expect(other.getByRole('link', { name: 'Queries' })).toBeVisible();
+    await other.getByRole('button', { name: '127.0.0.1' }).first().click();
+    await expect(other.getByRole('menuitem', { name: /Name this device/ })).toBeVisible();
+    await page.keyboard.press('Escape');
+  } finally {
+    await page.unroute('**/api/v1/stats/top?**');
+  }
+});

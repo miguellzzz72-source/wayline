@@ -64,6 +64,7 @@
     onchanged,
     display,
     chip = true,
+    byClientId = false,
   }: {
     ip: string;
     name?: string | null;
@@ -72,6 +73,12 @@
     display?: string;
     /** False: no chip and no menu, only the dialogs, opened with `nameDevice()` (the quick rule form's MAC hint). */
     chip?: boolean;
+    /**
+     * REQ: OBS-001, API-010 (ADR-218) — a device recognized by client ID: `ip` is its name (a top list's
+     * `key` for it). It is named in the configuration already and has no address to name or to search
+     * the query log by, so the chip has no menu: the name and a "client ID" tag.
+     */
+    byClientId?: boolean;
   } = $props();
 
   let open = $state(false);
@@ -354,7 +361,14 @@
 
 <svelte:window onclick={outside} onkeydown={key} />
 
-{#if chip}
+{#if chip && byClientId}
+<span
+  class="chip"
+  data-testid="client-id-chip"
+  title={t('{name} is recognized by its client ID (DoT or DoH), whatever address its queries come from.', { name: name ?? ip })}
+  ><span translate="no">{display ?? name ?? ip}</span> <span class="id-tag">{t('client ID')}</span></span
+>
+{:else if chip}
 <span class="chip" bind:this={root}>
   <button
     class="link chip-button"
@@ -568,6 +582,14 @@
     vertical-align: -2px;
     margin-right: 3px;
     color: var(--accent, currentColor);
+  }
+  .id-tag {
+    font-size: 0.75em;
+    padding: 0 5px;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    color: var(--muted, currentColor);
+    white-space: nowrap;
   }
   .menu button:disabled {
     opacity: 0.6;

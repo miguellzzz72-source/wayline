@@ -1976,18 +1976,25 @@ fn render_exported(w: &mut PromWriter, src: &Sources) {
         );
         let mut clients: Vec<_> = ex.clients.iter().collect();
         clients.sort();
+        // REQ: OBS-005, OBS-001 (ADR-218) — a client-ID device by its name, never its key; a key
+        // no device has now (renamed, removed) counts in `other`.
+        let ids = crate::client_ids::Names::of(&src.pipeline.current().policy.clients);
+        let mut other = ex.clients_other;
         for (ip, n) in clients {
-            let ip = wayline_telemetry::agg::client_text(*ip);
+            let Some((client, _)) = crate::api_backend::shown_client(&ids, *ip) else {
+                other = other.saturating_add(*n);
+                continue;
+            };
             w.sample(
                 "wayline_client_queries_total",
-                &[("client", ip.as_str())],
+                &[("client", client.as_str())],
                 *n,
             );
         }
         w.sample(
             "wayline_client_queries_total",
             &[("client", "other")],
-            ex.clients_other,
+            other,
         );
     }
 

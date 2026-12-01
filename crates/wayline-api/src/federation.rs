@@ -204,6 +204,8 @@ pub fn merge_top(parts: Vec<Vec<TopItem>>, limit: usize) -> Vec<TopItem> {
                 if t.groups.is_empty() {
                     t.groups = item.groups;
                 }
+                // REQ: OBS-012 (ADR-218) — a device recognized by client ID is one row everywhere.
+                t.by_client_id |= item.by_client_id;
                 // A peer on an older build sends no split: its queries count in `count` only.
                 t.by_status = match (t.by_status, item.by_status) {
                     (Some(a), Some(b)) => Some(ClientStatusCounts {
@@ -635,6 +637,7 @@ mod tests {
             error_bound: e,
             groups: Vec::new(),
             by_status: None,
+            by_client_id: false,
         };
         let m = merge_top(
             vec![
@@ -649,6 +652,38 @@ mod tests {
             ("b.test", 13, 2)
         );
         assert_eq!((m[1].key.as_str(), m[1].count), ("a.test", 10));
+    }
+
+    // REQ: OBS-012, OBS-001 (ADR-218) — a device recognized by client ID is the same row on every
+    // node (its name, from the shared device list): the nodes' counts add up into one row that
+    // keeps `byClientId`, while an older node, which never keys it, adds a row of the proxy's
+    // address and nothing to the device's.
+    #[test]
+    fn obs_012_federated_top_clients_merge_one_device() {
+        let item = |k: &str, c, by_client_id: bool| TopItem {
+            key: k.into(),
+            name: by_client_id.then(|| k.to_owned()),
+            count: c,
+            error_bound: 0,
+            groups: vec!["default".into()],
+            by_status: None,
+            by_client_id,
+        };
+        let m = merge_top(
+            vec![
+                vec![item("phone-a", 3, true), item("10.0.0.1", 1, false)],
+                vec![item("phone-a", 4, true)],
+                // A node one version behind: the device's queries under the proxy's address.
+                vec![item("10.0.0.1", 5, false)],
+            ],
+            10,
+        );
+        assert_eq!(m.len(), 2, "{m:?}");
+        let phone = m.iter().find(|t| t.key == "phone-a").unwrap();
+        assert_eq!((phone.count, phone.by_client_id), (7, true));
+        assert_eq!(phone.name.as_deref(), Some("phone-a"));
+        let proxy = m.iter().find(|t| t.key == "10.0.0.1").unwrap();
+        assert_eq!((proxy.count, proxy.by_client_id), (6, false));
     }
 
     // REQ: OBS-012 — clients' status splits add up across nodes; a node that sends none (an
@@ -666,6 +701,7 @@ mod tests {
                 cached,
                 forwarded,
             }),
+            by_client_id: false,
         };
         let m = merge_top(
             vec![

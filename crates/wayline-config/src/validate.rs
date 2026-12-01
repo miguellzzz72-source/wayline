@@ -2165,6 +2165,7 @@ impl MatchKey {
 }
 
 // REQ: FLT-005, FLT-006 — groups, clients, identification.
+#[allow(clippy::too_many_lines)] // one pass over the groups, then the devices, then the routes
 fn clients(cfg: &Config, r: &mut Report<'_>) {
     let lists: HashSet<&str> = cfg.list.iter().map(|l| l.name.as_str()).collect();
     let mut groups = HashSet::from(["default"]);
@@ -2221,6 +2222,16 @@ fn clients(cfg: &Config, r: &mut Report<'_>) {
     }
     let mut names = HashSet::new();
     let mut keys: std::collections::HashMap<MatchKey, usize> = std::collections::HashMap::new();
+    // REQ: OBS-001 (ADR-218) — every configured client ID, for the names that would show one.
+    let all_ids: Vec<String> = cfg
+        .client
+        .iter()
+        .flat_map(|c| c.match_keys.iter())
+        .filter_map(|k| match MatchKey::parse(k) {
+            Ok(MatchKey::ClientId(id)) => Some(id),
+            _ => None,
+        })
+        .collect();
     for (i, c) in cfg.client.iter().enumerate() {
         let p = format!("client[{i}]");
         if c.name.is_empty() {
@@ -2255,6 +2266,7 @@ fn clients(cfg: &Config, r: &mut Report<'_>) {
                 r.err(format!("{p}.groups[{j}]"), format!("unknown group `{g}`"));
             }
         }
+        client_id_name(&p, c, &all_ids, r);
     }
     for (i, route) in cfg.route.iter().enumerate() {
         for g in &route.match_group {
@@ -2267,6 +2279,100 @@ fn clients(cfg: &Config, r: &mut Report<'_>) {
     }
     if cfg.clients.neighbor_refresh_secs < 5 {
         r.err("clients.neighbor_refresh_secs", "must be at least 5");
+    }
+}
+
+/// REQ: OBS-001 (ADR-218) — whether a device of this name can be counted under a key of its own:
+/// a name that is an address, or starts with `id:`, couldn't be given back as a `client` (it would
+/// read as an address, or be refused as an ID). Spaces at its ends don't count.
+#[must_use]
+pub fn client_id_keyable_name(name: &str) -> bool {
+    let n = name.trim();
+    !n.is_empty()
+        && n.parse::<std::net::IpAddr>().is_err()
+        && !n.get(..3).is_some_and(|p| p.eq_ignore_ascii_case("id:"))
+}
+
+/// REQ: OBS-001 (ADR-218) — whether the analytics count the device `c` under a key of its own: it
+/// has an `id:` key, no network wider than one address in its `match` (a network's hosts stay
+/// rows of their own), and a name that can be keyed ([`client_id_keyable_name`]).
+#[must_use]
+pub fn client_id_keyed(c: &crate::ClientConfig) -> bool {
+    let mut has_id = false;
+    for k in &c.match_keys {
+        match MatchKey::parse(k) {
+            Ok(MatchKey::ClientId(_)) => has_id = true,
+            Ok(MatchKey::Cidr(n)) if wide(&n) => return false,
+            _ => {}
+        }
+    }
+    has_id && client_id_keyable_name(&c.name)
+}
+
+/// A network wider than one address.
+fn wide(n: &crate::Cidr) -> bool {
+    n.prefix < if n.addr.is_ipv4() { 32 } else { 128 }
+}
+
+/// Shortest client ID whose appearance inside a longer name is warned about: a shorter one (`tv`)
+/// says too little on its own, and would match many ordinary names.
+const ID_IN_NAME_MIN: usize = 4;
+
+/// A name as compared with the client IDs: without spaces at its ends, in lower case, and with
+/// the Unicode hyphens and dashes that look like `-` written as `-` (an ID is only `a-z0-9-`).
+fn id_folded(name: &str) -> String {
+    name.trim()
+        .chars()
+        .map(|ch| match ch {
+            '\u{2010}'..='\u{2015}' | '\u{2212}' | '\u{FE58}' | '\u{FE63}' | '\u{FF0D}' => '-',
+            ch => ch.to_ascii_lowercase(),
+        })
+        .collect()
+}
+
+/// REQ: FLT-006, OBS-001 (ADR-218) — the analytics (`analytics:read`) show devices by their names,
+/// while client IDs are shown only to who may read the configuration: a name that is a client ID
+/// (of this device or another, in any case, with or without `id:`, with spaces at its ends or a
+/// Unicode hyphen for `-`), or contains one of [`ID_IN_NAME_MIN`] characters or more, would show
+/// the ID there. A device with an ID whose name is an address, or starts with `id:`, can't be
+/// named in a `client` parameter, and one with a network wider than one address would make the
+/// network one row, so such devices keep their addresses in the analytics. Warnings only: the
+/// device still works. Each warning names the entry's place, never the ID.
+fn client_id_name(p: &str, c: &crate::ClientConfig, all_ids: &[String], r: &mut Report<'_>) {
+    let mut has_id = false;
+    let mut has_net = false;
+    for k in &c.match_keys {
+        match MatchKey::parse(k) {
+            Ok(MatchKey::ClientId(_)) => has_id = true,
+            Ok(MatchKey::Cidr(n)) if wide(&n) => has_net = true,
+            _ => {}
+        }
+    }
+    let folded = id_folded(&c.name);
+    let bare = folded.strip_prefix("id:").unwrap_or(&folded);
+    let shows_id = all_ids
+        .iter()
+        .any(|id| id == bare || (id.len() >= ID_IN_NAME_MIN && folded.contains(id.as_str())));
+    if shows_id {
+        r.warn(format!(
+            "{p}.name: the name shows a client ID (of this device or another), and the analytics \
+             show devices by their names to everyone who may read them (client IDs only to who may \
+             read the configuration): give it another name"
+        ));
+    } else if has_id && !client_id_keyable_name(&c.name) {
+        r.warn(format!(
+            "{p}.name: a name that is an address or starts with `id:` can't name a device \
+             recognized by client ID in the analytics, so its queries stay under the addresses \
+             they came from: give it another name"
+        ));
+    }
+    if has_id && has_net {
+        r.warn(format!(
+            "{p}.match: a device with both a client ID and a network wider than one address isn't \
+             counted as one device in the analytics: each address its queries come from stays a \
+             row of its own, as the network's hosts are; for a row of its own, give the client ID \
+             a device entry without the network"
+        ));
     }
 }
 

@@ -760,9 +760,12 @@ pub(crate) fn workload_ref(client: &str, t: &WorkloadTable) -> Option<String> {
             IpAddr::V6(v6) => v6,
         };
         let o = v6.octets();
-        return wayline_telemetry::workload::is_key(&o)
-            .then(|| t.key_name(&o).map(str::to_owned))
-            .flatten();
+        // REQ: FLT-017, OBS-001 (ADR-218, condition 8) — only a workload's key names a workload:
+        // a client-ID device's key or the forged value never does.
+        return (wayline_telemetry::client_id::synthetic(&o)
+            == Some(wayline_telemetry::client_id::Synthetic::Workload))
+        .then(|| t.key_name(&o).map(str::to_owned))
+        .flatten();
     }
     let mut parts = c.split('/');
     let (Some(ns), Some(_kind), Some(name), None) =

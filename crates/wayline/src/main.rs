@@ -15,6 +15,7 @@ mod build_info;
 mod cache_history;
 mod cache_sizing;
 mod checks;
+mod client_ids;
 mod cluster;
 mod ctl;
 mod datadir;

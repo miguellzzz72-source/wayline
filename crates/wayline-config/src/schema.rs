@@ -1191,8 +1191,10 @@ pub struct AnomalyMuteConfig {
     /// Unique name; the key the API and the Anomalies page use.
     pub name: SafeString,
     /// Devices it applies to: device names (`[[client]] name`), IPs, or CIDRs. A name stands for
-    /// the IPs and networks its `match` lists (a MAC address or client ID can't be muted by:
-    /// the address changes with the lease, and the engine sees addresses).
+    /// the IPs and networks its `match` lists, and for a device recognized by client ID its own
+    /// row in the analytics (so such a device can be muted by name without an address). A MAC
+    /// address can't be muted by: the address changes with the lease, and the engine sees
+    /// addresses.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub devices: Vec<SafeString>,
     /// Groups it applies to: the networks of the group and the devices that name it.
