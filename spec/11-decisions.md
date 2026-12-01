@@ -4543,6 +4543,7 @@ REQ: OBS-040, OBS-041, OBS-042, OBS-043, OBS-044, OBS-045, OBS-015, OBS-016, CLU
 - Links keep working: through the stubs for every old heading, and straight to the text for the links in the repository, which the docs check keeps pointing at real headings (a moved section's links are rewritten and verified in the same change).
 - `running.md` keeps about a hundred bytes per heading of each moved section and a short list, and shrinks by the size of the text it gives up. A page that is edited in a branch conflicts only with edits to the same topic.
 - Messages that released binaries print, and that name `docs/running.md` and a section, still lead to the heading; new text names the page.
+- A branch that edits a moved section conflicts once in `running.md` and re-applies its lines on the new page (CONTRIBUTING.md gives the commands). The tool reports text left inside a stub, names the page it belongs on, and does not overwrite it.
 - A page's title must not repeat a heading inside it, or that heading's anchor would get a `-1`. `topics.toml` claims whole H2 sections; a page that takes sub-sections of one (the planned router page) needs that added when it moves.
 - Python 3.11 or later runs `docs/index.py` (it reads `topics.toml`), as `spec/trace.py` does.
 
