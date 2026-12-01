@@ -63,6 +63,7 @@ mod shadow;
 mod ship;
 mod simulate;
 mod sinks;
+mod site_scope;
 mod smtp;
 mod support;
 mod support_cli;

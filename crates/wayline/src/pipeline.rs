@@ -134,8 +134,19 @@ pub(crate) struct Zone {
 }
 
 impl Policy {
+    #[cfg(test)]
     pub(crate) fn from_config(cfg: &wayline_config::Config, local: LocalData) -> Self {
-        let clients = ClientTable::from_config(cfg);
+        Self::from_config_for_site(cfg, local, cfg.cluster.site.as_str())
+    }
+
+    /// REQ: FLT-005 (ADR-220) — the policy of a node of `site` (the one it announces: see
+    /// [`crate::site_scope`]); the groups with `nodes` apply as that site has them.
+    pub(crate) fn from_config_for_site(
+        cfg: &wayline_config::Config,
+        local: LocalData,
+        site: &str,
+    ) -> Self {
+        let clients = ClientTable::for_site(cfg, site);
         let quick = Arc::new(wayline_policy::QuickRules::from_config(cfg, &clients));
         Self {
             allowed: cfg.access.allowed_networks.clone(),
