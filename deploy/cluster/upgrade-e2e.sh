@@ -4,7 +4,9 @@
 #   1. both nodes on N-1; the replica follows;
 #   2. the replica upgraded to N follows the N-1 primary (an edit reaches it);
 #   3. the primary upgraded to N; the N replica follows;
-#   4. the replica back on N-1 follows the N primary (an edit reaches it);
+#   4. the replica back on N-1 follows the N primary (an edit reaches it); REQ: OBS-040, OBS-045
+#      (ADR-225) — when N-1 has no Service health overview, the N primary's names the N-1 replica
+#      "older_version" (no history), not missing;
 #   5. REQ: CLU-013 — a staged rollout with an N-1 replica: a canary on N gets the change first;
 #      the N-1 replica gets it only after the bake (an N-1 build without staged rollouts is
 #      named a canary too, and is still only ever sent stable versions);
@@ -144,6 +146,23 @@ stop_r; start_r "$OLD"
 wait_answer 25502 10.0.0.3 10 || fail "the old replica doesn't answer"
 edit 10.0.0.4
 wait_answer 25502 10.0.0.4 15 || fail "an edit on the N primary didn't reach the N-1 replica"
+# (Only while N-1 is a build without the read: one that has it answers it.)
+if ! grep -aq 'monitoring_parts' "$OLD"; then
+  ST=$(cat "$E/p/setup-token" 2>/dev/null || true)
+  [ -n "$ST" ] || fail "the N primary has no setup token"
+  curl -sf -c "$E/jar" -H 'content-type: application/json' \
+    -d "{\"setupToken\":\"$ST\",\"username\":\"admin\",\"password\":\"e2e-password-123\"}" \
+    http://127.0.0.1:29301/api/v1/auth/setup > /dev/null || fail "couldn't set up the N primary's admin"
+  older=
+  for _ in $(seq 30); do
+    curl -sf -b "$E/jar" 'http://127.0.0.1:29301/api/v1/health/overview?range=1h&detail=summary' > "$E/ov.json" \
+      && python3 -c "import json,sys; d=json.load(open(sys.argv[1])); sys.exit(0 if {'node': 'r', 'reason': 'older_version'} in d['missingNodes'] else 1)" "$E/ov.json" \
+      && { older=1; break; }
+    sleep 1   # an answer is kept 10 s
+  done
+  [ -n "$older" ] || fail "the N primary's overview doesn't name the N-1 replica as an older version: $(cat "$E/ov.json" 2>/dev/null)"
+  echo "  the N primary's overview names the N-1 replica: older_version"
+fi
 echo ok
 
 echo "== 5. a staged rollout: the N-1 replica gets stable versions only (CLU-013)"

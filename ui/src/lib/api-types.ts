@@ -1723,6 +1723,38 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/health/overview": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * The Service health overview.
+         * @description One read for the Service health page: the OBS-015 level and its reasons in one sentence
+         *     (`status`), five signals (`signals`: resolution and latency over the last 5 minutes, nodes
+         *     answering, upstreams serving, distinct clients), and the evidence over `range`: answers,
+         *     SERVFAIL by cause, served stale, latency percentiles (estimates from the latency buckets),
+         *     answers per node, answers per upstream, what changed (the change markers), and the slow-moving
+         *     checks. It adds no health model: every level comes from OBS-015 or `[slo]`. DNS state comes
+         *     from the nodes' own checks carried by heartbeats, history from storage, and they are kept
+         *     apart: a node whose part of the read is missing is in `missingNodes` with why, and its row
+         *     still says whether it answers. Upstreams are named, never addressed. The answer is worked out
+         *     at most once every 10 s for each range, detail, and scope (`Cache-Control: private,
+         *     max-age=10`). `detail=summary` is at most 4 KB, in its own shape (`HealthSummary`, whose
+         *     events are `SummaryEvent`s). An answer that takes longer than 20 s is a 503. Example:
+         *     `GET /api/v1/health/overview?range=1h&detail=summary`.
+         */
+        get: operations["health_overview"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/hooks/git": {
         parameters: {
             query?: never;
@@ -3982,6 +4014,16 @@ export interface components {
             /** @description Why nothing was loaded (no dump, a dump from other upstreams, ...). */
             note?: string | null;
         };
+        /** @description One SERVFAIL cause over the range. */
+        CauseSeries: {
+            /**
+             * @description `upstream`, `resolver`, or `other` (see `servfailCauses`).
+             * @example resolver
+             */
+            cause: string;
+            /** @description One per bucket; null before any node has data, as `answers`. */
+            counts: (number | null)[];
+        };
         /** @description REQ: API-002 (T9.12) — a pre-save check of a draft upstream or list. */
         CheckResult: {
             /** @description What was seen: `answered NOERROR, 13 records` or `81,234 rules from 81,512 lines`. */
@@ -4107,6 +4149,33 @@ export interface components {
              * @description Answered by an upstream.
              */
             forwarded: number;
+        };
+        /** @description REQ: OBS-041 — distinct clients. Informational: no level. */
+        ClientsSignal: {
+            /**
+             * Format: int64
+             * @description Distinct clients in the last closed 5-minute slot, every node together (null when not
+             *     available).
+             */
+            active?: number | null;
+            /**
+             * @description Distinct clients over time can be shown. False at query-log privacy level 2 and above
+             *     (no client is kept), or where nothing is recorded yet: `note` says which.
+             */
+            available: boolean;
+            /**
+             * @description Client addresses look masked on some node (a forwarder, a NAT, or a Kubernetes node in
+             *     front): the counts are addresses, not devices.
+             */
+            masked: boolean;
+            note?: components["schemas"]["Coded"] | null;
+            /**
+             * Format: int64
+             * @description The most in any slot of the range.
+             */
+            peak?: number | null;
+            /** @description A node saw 4,096 clients or more in a slot: show the count as "4,096 or more". */
+            saturated: boolean;
         };
         /** @description One health check with a plain-language fix when it fails. */
         ClusterCheck: {
@@ -4476,6 +4545,32 @@ export interface components {
          * @enum {string}
          */
         Code: "invalid_parameter" | "not_found" | "unsupported_scope" | "unavailable" | "internal" | "unauthorized" | "totp_required" | "forbidden" | "csrf_rejected" | "conflict" | "version_conflict" | "invalid_config" | "rate_limited" | "gitops_managed" | "maintenance_too_long" | "maintenance_invalid" | "node_unreachable" | "node_unknown" | "simulation_busy" | "simulation_window" | "cluster_pinned" | "no_rollout" | "version_unknown" | "version_blobs_missing" | "annotation_text" | "annotation_time" | "method_not_allowed" | "heatmap_window" | "privacy_level" | "kubernetes_disabled" | "drill_refused" | "drill_active" | "drill_targets" | "node_is_primary" | "node_is_up" | "change_in_progress" | "update_unsupported" | "update_not_enabled" | "update_downgrade" | "update_invalid" | "update_channel" | "update_in_progress" | "update_failed_recently" | "client_id_given" | "client_id_device_unsupported";
+        /**
+         * @description A sentence as a stable code with its parameters, for the web UI to put in the reader's
+         *     language, and the same sentence in English (`text`) for agents and logs.
+         */
+        Coded: {
+            /**
+             * @description Stable, e.g. `all_healthy`, `upstream_down`, `servfail_rate`. Always there (a summary's
+             *     events don't use this type: see `SummaryEvent`).
+             * @example upstream_down
+             */
+            code: string;
+            /**
+             * @description The numbers and names the sentence needs. Names (nodes, upstreams, lists) are data: show
+             *     them as written, never as markup.
+             */
+            params?: {
+                [key: string]: components["schemas"]["CodedParam"];
+            };
+            /**
+             * @description The sentence in English.
+             * @example upstream quad9 isn't answering (its circuit breaker is open)
+             */
+            text: string;
+        };
+        /** @description One parameter of a [`Coded`] sentence: a whole number, a number, or a text. */
+        CodedParam: number | string;
         /** @description What a change to local names or forwarded domains did (or would do, with `dryRun`). */
         ConfigChange: {
             /** @description The entry after (absent after a delete). */
@@ -5317,13 +5412,73 @@ export interface components {
             /** @description Every condition found, the most serious first. Empty when healthy. */
             reasons: components["schemas"]["HealthReason"][];
         };
+        /** @description REQ: OBS-040 — the Service health overview over one range. */
+        HealthOverview: {
+            /** @description The slow-moving supporting checks (`full` only). */
+            checks?: components["schemas"]["OverviewCheck"][];
+            /**
+             * Format: int64
+             * @description The first bucket any node has data for, when that is after `fromUnixSeconds` (a new
+             *     install, or history kept for less than the range): draw nothing before it.
+             */
+            collectingSinceUnixSeconds?: number | null;
+            /**
+             * @description `full`.
+             * @example full
+             */
+            detail: string;
+            /** @description What changed in the range, newest first: the change markers (at most 50). */
+            events: components["schemas"]["OverviewEvent"][];
+            /**
+             * Format: int64
+             * @description The first bucket's start and the end of the last (Unix seconds). The last bucket holds
+             *     now and is still filling.
+             */
+            fromUnixSeconds: number;
+            /** @description When it was worked out (RFC 3339). Answers are kept 10 s, so it can be that old. */
+            generatedAt: string;
+            /** Format: int64 */
+            generatedUnixSeconds: number;
+            /**
+             * @description Nodes whose part of the read is missing, and why. What heartbeats say about them (DNS
+             *     answering or not) is still in `nodes`: their history is what's missing.
+             */
+            missingNodes: components["schemas"]["MissingNode"][];
+            /** @description Every node, this node first, then the primary, then by name (`full` only; at most 32). */
+            nodes?: components["schemas"]["NodeRow"][];
+            /**
+             * Format: int32
+             * @description Nodes past the 32-row cap, left out of `nodes`.
+             */
+            nodesOmitted?: number;
+            /**
+             * @description `1h`, `6h`, `24h`, or `7d`.
+             * @example 6h
+             */
+            range: string;
+            series?: components["schemas"]["OverviewSeries"] | null;
+            signals: components["schemas"]["OverviewSignals"];
+            status: components["schemas"]["OverviewStatus"];
+            /** Format: int64 */
+            stepSeconds: number;
+            /** @description Each bucket's start, Unix seconds (`full` only). */
+            times?: number[];
+            /** Format: int64 */
+            toUnixSeconds: number;
+            /**
+             * @description Every upstream by name, busiest first (`full` only; at most 16, the rest summed into one
+             *     row named `other`).
+             */
+            upstreams?: components["schemas"]["UpstreamRow"][];
+        };
         /** @description REQ: OBS-015 — one condition behind [`Health`]. */
         HealthReason: {
             /**
              * @description Stable: `upstream_down`, `upstream_group_down`, `not_serving`, `node_down`,
              *     `sync_lag`, `list_failing`, `list_stale`, `rate_limited`, `servfail_rate`, `disk_full`,
              *     `slo_burn`, `probe_failing`, `cert_expiring`, `cert_expired`, `cluster_pinned`,
-             *     `rollout_stuck`.
+             *     `rollout_stuck`, `kubernetes_stale`, `history_unavailable` (a node's history store fails:
+             *     degraded, never severe).
              * @example upstream_down
              */
             code: string;
@@ -5337,10 +5492,61 @@ export interface components {
             /** @description The node it's about (cluster nodes only). */
             node?: string | null;
             /**
+             * @description REQ: OBS-040 (ADR-225) — the numbers and names `summary` is made of, by name (the table
+             *     of every code's parameters is in the running guide's Service health section), so a page
+             *     can say it in the reader's language from `code`. Every reason this build raises has them
+             *     (at most 4); one from a node on an older build has none. Texts are names or words as
+             *     written, never markup.
+             */
+            params?: {
+                [key: string]: components["schemas"]["CodedParam"];
+            };
+            /**
              * @description In words, with the numbers.
              * @example upstream quad9 isn't answering (its circuit breaker is open)
              */
             summary: string;
+        };
+        /**
+         * @description REQ: OBS-045 (ADR-225) — the overview with `detail=summary`, at most 4 KB as JSON: what the MCP
+         *     tool `health_overview` reads. The verdict, the signals, the nodes whose part is missing, and
+         *     the 10 newest changes as plain sentences. No series, node rows, upstream rows, or checks.
+         */
+        HealthSummary: {
+            /**
+             * @description `summary`.
+             * @example summary
+             */
+            detail: string;
+            /** @description The 10 newest changes, newest first. */
+            events: components["schemas"]["SummaryEvent"][];
+            /**
+             * Format: int64
+             * @description The first bucket's start and the end of the last (Unix seconds).
+             */
+            fromUnixSeconds: number;
+            /** @description When it was worked out (RFC 3339). Answers are kept 10 s, so it can be that old. */
+            generatedAt: string;
+            /** Format: int64 */
+            generatedUnixSeconds: number;
+            /** @description Nodes whose part of the read is missing, and why. */
+            missingNodes: components["schemas"]["MissingNode"][];
+            /**
+             * @description `1h`, `6h`, `24h`, or `7d`.
+             * @example 6h
+             */
+            range: string;
+            signals: components["schemas"]["OverviewSignals"];
+            status: components["schemas"]["OverviewStatus"];
+            /** Format: int64 */
+            stepSeconds: number;
+            /** Format: int64 */
+            toUnixSeconds: number;
+            /**
+             * @description Something was left out to stay within 4 KB (the oldest events first, then the least
+             *     serious reasons).
+             */
+            truncated?: boolean;
         };
         /** @description REQ: OBS-029 — queries per slot. */
         Heatmap: {
@@ -6532,6 +6738,41 @@ export interface components {
             /** Format: double */
             p99Ms: number;
         };
+        /** @description Latency over the last 5 minutes, every node together. */
+        LatencySignal: {
+            /** @description The latency objective spends its error budget fast (an `slo_burn` reason). */
+            burning: boolean;
+            /**
+             * @description `degraded` while the latency objective burns its budget fast (`slo_burn`), else
+             *     `healthy`: no threshold of its own.
+             * @example healthy
+             */
+            level: string;
+            /**
+             * Format: double
+             * @description Estimates (show them with "≈"): the upper edge of the latency bucket the percentile
+             *     falls in (buckets end at 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 25, 50, 100, 250, 500 ms
+             *     and 1, 2.5, 5 s), so the true value is at or below it; 5000 means 5 s or more. Null
+             *     without answers.
+             */
+            p50Ms?: number | null;
+            /** Format: double */
+            p95Ms?: number | null;
+            /**
+             * Format: double
+             * @description Answers slower than `targetMs`, percent: exact, counted per answer.
+             */
+            slowPct?: number | null;
+            /**
+             * Format: int32
+             * @description `[slo] latency_ms` and `latency_target` (null when `[slo]` is off).
+             */
+            targetMs?: number | null;
+            /** Format: double */
+            targetPct?: number | null;
+            /** Format: int64 */
+            windowSeconds: number;
+        };
         /** @description A filter list and its download state. */
         ListInfo: {
             /** Format: int64 */
@@ -6861,6 +7102,20 @@ export interface components {
             /** @description How this request authenticated: `session`, `token`, or `basic`. */
             via: string;
         };
+        /** @description A node whose part of the read is missing. */
+        MissingNode: {
+            /** @description Its pod, site, or ID. */
+            node: string;
+            /**
+             * @description `not_connected`, `timeout` (no answer within 2 s), `refused` (this node had too many
+             *     cluster reads waiting), `too_large` (its answer was over what a read may hold),
+             *     `older_version` (it runs a build without this read), or `error` (anything else: also a
+             *     node that refused the request because its clock differs from this node's by more than a
+             *     minute, and a part that couldn't be read).
+             * @example timeout
+             */
+            reason: string;
+        };
         /** @description A name and how often. */
         NameCount: {
             /** Format: int64 */
@@ -7073,6 +7328,116 @@ export interface components {
             witness: boolean;
         };
         /**
+         * @description REQ: OBS-040, OBS-042 — one node. Whether it answers DNS comes from its own checks, carried
+         *     by heartbeats; whether its history could be read is separate (`history`).
+         */
+        NodeRow: {
+            /**
+             * Format: int64
+             * @description What its last heartbeat said: answers in the last minute, its listener probes failing,
+             *     ready to serve.
+             */
+            answersLastMinute?: number | null;
+            /** Format: int64 */
+            configLag: number;
+            /**
+             * @description `heard` (see `observer`), `partial` (linked to this node and not heard here, heard by
+             *     another), or `silent` (by none that answered). A member this node has no link to by
+             *     design (known from the registry only) isn't judged by this node: another's observation
+             *     counts.
+             * @example heard
+             */
+            contact: string;
+            /**
+             * @description `ok`, `missing` (its part of the read didn't arrive), `older_version` (it runs a build
+             *     without this read: no history), `unavailable` (its history store fails: see
+             *     `historyNote`), or `none` (a witness keeps no history).
+             * @example ok
+             */
+            history: string;
+            historyNote?: components["schemas"]["Coded"] | null;
+            /** @description Its node ID (`local` for a standalone node). */
+            id: string;
+            /**
+             * Format: int64
+             * @description How long it has been behind the primary's configuration, and by how many versions.
+             */
+            lagSeconds?: number | null;
+            /** @description Where its main cluster link goes: not available yet (always null). */
+            link?: string | null;
+            /**
+             * @description Its pod, else its site, else its ID: as every other page names it. This label is also
+             *     how an event's `node`, a reason's `node`, `missingNodes[].node`, and `observer` name a
+             *     node: join on `name`, not on `id`. Two nodes of one site that have no pod name share it.
+             */
+            name: string;
+            /**
+             * @description Whose observation `contact` and `state` come from: this node (it hears it, or its part
+             *     of the read arrived over this node's link), or the node that heard it most recently;
+             *     absent when no node that answered hears it.
+             */
+            observer?: string | null;
+            probeFailing?: boolean | null;
+            /** @description Answers per second, one per bucket (`full` only; null where it has no data). */
+            qps?: (number | null)[];
+            /**
+             * Format: double
+             * @description Answers per second over the last minute.
+             */
+            qpsNow?: number | null;
+            ready?: boolean | null;
+            /**
+             * Format: int32
+             * @description Restarts after a run that didn't stop cleanly, in the last hour (from its own change
+             *     markers; null when its part didn't answer).
+             */
+            restartsUnclean1h?: number | null;
+            /**
+             * @description `primary`, `replica`, `resolver` (a Kubernetes resolver pod), `witness` (votes only), or
+             *     `standalone`.
+             * @example replica
+             */
+            role: string;
+            /**
+             * @description Its state over the range, oldest first, from the change markers that record it (empty
+             *     until such markers exist in the range).
+             */
+            runs?: components["schemas"]["NodeRun"][];
+            /**
+             * Format: int64
+             * @description Since the freshest heartbeat any node had from it; 0 for this node, and for a node whose
+             *     part of the read arrived (that shows it answered just now, whatever its last heartbeat's
+             *     age).
+             */
+            seenAgoSeconds?: number | null;
+            site: string;
+            /**
+             * @description `answering` (heard from, ready, its own probes pass), `not_answering` (heard from, and
+             *     it says it can't: not ready, or its listener probes fail), `unreachable` (no node that
+             *     could be asked hears it: nothing says whether it answers DNS), `no_contact` (linked to
+             *     this node and not heard here, heard by another), `maintenance`, `reachable` (a witness
+             *     that is heard), or `left` (a resolver pod that went away). Reachability alone never
+             *     makes `not_answering`.
+             * @example answering
+             */
+            state: string;
+            syncError?: components["schemas"]["Coded"] | null;
+            /** @description The node answering this request. */
+            thisNode: boolean;
+            version: string;
+            /** @description It runs another version than the primary. */
+            versionDiffers: boolean;
+        };
+        /** @description One stretch of a node's state. */
+        NodeRun: {
+            /** Format: int64 */
+            fromUnixSeconds: number;
+            /** @description A [`NodeRow`] `state`. */
+            state: string;
+            /** Format: int64 */
+            toUnixSeconds: number;
+        };
+        /**
          * @description One node's ratios over time, for the sparklines (at most 240 points: buckets summed into
          *     spans). A span without a base (no answers, no upstream exchanges) is null.
          */
@@ -7192,6 +7557,45 @@ export interface components {
             /** @example 0.8.0 */
             to: string;
         };
+        /** @description Whether the nodes answer DNS, from their own checks carried by heartbeats. */
+        NodesSignal: {
+            /**
+             * Format: int32
+             * @description Heard from, ready, and their own listener probes pass.
+             */
+            answering: number;
+            /**
+             * @description The worst level among the OBS-015 reasons about nodes answering (`node_down`,
+             *     `not_serving`, `probe_failing`): not worked out from the rows, so the two can differ
+             *     (`node_down` also fires for a member only the registry knows, which another node hears
+             *     and whose row says `answering`): show both.
+             * @example healthy
+             */
+            level: string;
+            /** Format: int32 */
+            maintenance: number;
+            /**
+             * Format: int32
+             * @description Linked to this node but not heard from here, heard by another node: a link problem,
+             *     not a node problem.
+             */
+            noContact: number;
+            /**
+             * Format: int32
+             * @description Heard from, and saying they can't answer (not ready, or their listener probes fail).
+             */
+            notAnswering: number;
+            /**
+             * Format: int32
+             * @description Nodes that answer DNS (witnesses don't, and aren't counted).
+             */
+            total: number;
+            /**
+             * Format: int32
+             * @description Not heard from by any node that could be asked: nothing says whether they answer DNS.
+             */
+            unreachable: number;
+        };
         /** @description REQ: OBS-033 — `POST /api/v1/annotations`: a note on every time chart. */
         NoteRequest: {
             /**
@@ -7246,6 +7650,126 @@ export interface components {
              *     (apps that break retry; ad libraries do too).
              */
             retryBursts: number;
+        };
+        /**
+         * @description What `GET /api/v1/health/overview` answers: the overview, or with `detail=summary` the
+         *     summary. Both are serialized from their own types (`Answer::of`); this names the choice for
+         *     the schema.
+         */
+        OverviewAnswer: components["schemas"]["HealthOverview"] | components["schemas"]["HealthSummary"];
+        /** @description REQ: OBS-040 — one supporting check, only where a source exists. */
+        OverviewCheck: {
+            /**
+             * @description Where the web UI shows more (a `#/…` path).
+             * @example #/settings?tab=system
+             */
+            href: string;
+            /**
+             * @description `certificates`, `blocklists`, `storage`, `listeners`, `telemetry`, `alerts`, `config`,
+             *     `clocks`, or `kubernetes`.
+             * @example certificates
+             */
+            key: string;
+            /**
+             * @description `healthy`, `degraded`, or `severe` from the OBS-015 reasons the check covers; `info`
+             *     when none covers it.
+             * @example healthy
+             */
+            level: string;
+            value: components["schemas"]["Coded"];
+        };
+        /** @description REQ: OBS-040, OBS-033 — one change in the range. */
+        OverviewEvent: {
+            /** @description Where the web UI shows more: always a `#/…` path (anything else is left out). */
+            href?: string | null;
+            /**
+             * @description The change marker's kind (`config.applied`, `upstream.breaker`, ...).
+             * @example upstream.breaker
+             */
+            kind: string;
+            /**
+             * @description `info`, `healthy` (something recovered), `degraded`, or `severe`.
+             * @example degraded
+             */
+            level: string;
+            /** @description The node it happened on, by its label (see `NodeRow.name`). */
+            node?: string | null;
+            /** @description When, RFC 3339, and Unix milliseconds. */
+            t: string;
+            /** Format: int64 */
+            tUnixMs: number;
+            text: components["schemas"]["Coded"];
+        };
+        /** @description A problem that started and cleared within the range. */
+        OverviewIncident: {
+            /** Format: int64 */
+            fromUnixSeconds: number;
+            /** @description `degraded` or `severe`. */
+            level: string;
+            text: components["schemas"]["Coded"];
+            /** Format: int64 */
+            toUnixSeconds: number;
+        };
+        /** @description REQ: OBS-040 — the series over the range, one value per bucket of `times`. */
+        OverviewSeries: {
+            /**
+             * @description Answers (queries less those dropped or held back by a drill), every node together; null
+             *     before any node has data.
+             */
+            answers: (number | null)[];
+            /**
+             * @description REQ: OBS-041 — distinct clients per bucket, every node together without counting a
+             *     device twice; null where nothing is recorded (see `signals.clients`).
+             */
+            clients: (number | null)[];
+            /**
+             * @description Latency percentiles of the bucket's answers, estimated as in `signals.latency` (null
+             *     without answers).
+             */
+            p50Ms: (number | null)[];
+            p95Ms: (number | null)[];
+            p99Ms: (number | null)[];
+            /** @description SERVFAIL answers. */
+            servfail: (number | null)[];
+            /**
+             * @description SERVFAIL answers split by what can be told apart from what is stored: `upstream` (an
+             *     upstream answered SERVFAIL and it was passed on), `resolver` (this resolver's own: no
+             *     upstream answered in time, the answer failed DNSSEC validation, the resolver was
+             *     overloaded, or the answer was unusable; not split further yet), and `other` (from the
+             *     cache, or stored by builds that didn't split them).
+             */
+            servfailCauses: components["schemas"]["CauseSeries"][];
+            /** @description Answers served stale because the upstreams failed or were slow (RFC 8767). */
+            stale: (number | null)[];
+        };
+        /** @description REQ: OBS-040 — the five signals at a glance. Each level comes from OBS-015 or `[slo]`. */
+        OverviewSignals: {
+            clients: components["schemas"]["ClientsSignal"];
+            latency: components["schemas"]["LatencySignal"];
+            nodes: components["schemas"]["NodesSignal"];
+            resolution: components["schemas"]["ResolutionSignal"];
+            upstreams: components["schemas"]["UpstreamsSignal"];
+        };
+        /** @description REQ: OBS-040, OBS-015 — the verdict: OBS-015's level and reasons, put in one sentence. */
+        OverviewStatus: {
+            /**
+             * @description Up to two more reasons after the headline, in order (`full` only: a summary says each
+             *     thing once, and `reasons` has them all).
+             */
+            detail?: components["schemas"]["Coded"][];
+            earlier?: components["schemas"]["OverviewIncident"] | null;
+            /** @description One sentence: the most serious reason, or `all_healthy`. */
+            headline: components["schemas"]["Coded"];
+            /**
+             * @description `healthy`, `degraded`, or `severe`: the OBS-015 level, the same as
+             *     `GET /api/v1/system/health` gives for the same nodes.
+             * @example degraded
+             */
+            level: string;
+            /** @description Nodes in maintenance: left out of the level until their window ends. */
+            maintenance?: components["schemas"]["NodeMaintenance"][];
+            /** @description Every OBS-015 reason, the most serious first, each with its node and where to look. */
+            reasons: components["schemas"]["HealthReason"][];
         };
         PasswordChange: {
             currentPassword: string;
@@ -7581,6 +8105,45 @@ export interface components {
         /** @description Single-use recovery codes, shown once. */
         RecoveryCodes: {
             codes: string[];
+        };
+        /** @description Resolution over the last 5 minutes, every node together. */
+        ResolutionSignal: {
+            /** @description The availability objective spends its error budget fast (an `slo_burn` reason). */
+            burning: boolean;
+            /**
+             * @description OBS-015's SERVFAIL thresholds (degraded from 5 %, severe from 25 %, judged once there
+             *     are `minAnswers`) over the same 5 minutes, with answers served stale counted against it;
+             *     at least `degraded` while the availability objective burns its budget fast
+             *     (`slo_burn`).
+             * @example healthy
+             */
+            level: string;
+            /**
+             * Format: int64
+             * @description Below this many queries the share isn't judged (the level stays healthy).
+             */
+            minQueries: number;
+            /**
+             * Format: int64
+             * @description Queries in the window (OBS-015's denominator).
+             */
+            queries: number;
+            /** Format: double */
+            servfailPct?: number | null;
+            /** Format: double */
+            stalePct?: number | null;
+            /**
+             * Format: double
+             * @description Queries answered neither SERVFAIL nor stale, percent (null without queries).
+             */
+            successPct?: number | null;
+            /**
+             * Format: double
+             * @description `[slo] availability_target`, percent (null when `[slo]` is off).
+             */
+            targetPct?: number | null;
+            /** Format: int64 */
+            windowSeconds: number;
         };
         /** @description A group's rewrite: `domain` (or `*.domain`) answered with `answer`. */
         RewriteInfo: {
@@ -8129,6 +8692,36 @@ export interface components {
             /** Format: int64 */
             toUnixSeconds: number;
         };
+        /**
+         * @description REQ: OBS-045 (ADR-225) — one change in a summary: its kind, level, node, time, and English
+         *     sentence, and nothing else (a summary says each thing once and fits 4 KB).
+         */
+        SummaryEvent: {
+            /**
+             * @description The change marker's kind (`config.applied`, `upstream.breaker`, ...).
+             * @example upstream.breaker
+             */
+            kind: string;
+            /**
+             * @description `info`, `healthy` (something recovered), `degraded`, or `severe`.
+             * @example degraded
+             */
+            level: string;
+            /** @description The node it happened on, by its label (see `NodeRow.name` of the full answer). */
+            node: string;
+            /**
+             * Format: int64
+             * @description When, Unix milliseconds: work out "ago" from the answer's `generatedUnixSeconds`.
+             */
+            tUnixMs: number;
+            /** @description The sentence in English. */
+            text: components["schemas"]["SummaryText"];
+        };
+        /** @description A summary event's sentence: its English words only (no code, and no parameters). */
+        SummaryText: {
+            /** @example upstream quad9 isn't answering (its circuit breaker is open) */
+            text: string;
+        };
         /** @description REQ: OPS-011 (ADR-156) — `POST /system/support-package`: what the package should hold. */
         SupportPackageRequest: {
             /**
@@ -8535,6 +9128,89 @@ export interface components {
             /** Format: int64 */
             unanswered: number;
             upstream: string;
+        };
+        /** @description REQ: OBS-040 — one upstream, by its configured name, every node together. */
+        UpstreamRow: {
+            /**
+             * @description Answers it was asked for, per bucket. Three states: left out when a node that counted it
+             *     didn't send its answers per bucket (each node sends them for its 8 busiest upstreams;
+             *     `answersTotal` still holds every answer); an array with null in a bucket no node has
+             *     data for (a real 0 is a number); an array of nothing but null when it had no answers in
+             *     the range. Draw nothing for the first and the last.
+             */
+            answers?: (number | null)[];
+            /**
+             * Format: int64
+             * @description Answers it was asked for over the range.
+             */
+            answersTotal: number;
+            /** @description The nodes where it isn't `closed`. */
+            benchedOn?: string[];
+            /**
+             * @description Its worst circuit breaker over the nodes: `closed`, `half_open` (probing), `open`
+             *     (benched), or `unknown` (no node is configured with it any more).
+             * @example closed
+             */
+            breaker: string;
+            /**
+             * @description Some node is configured with it. False: it answered within the range and was removed
+             *     since (it isn't counted in `signals.upstreams`).
+             */
+            configured: boolean;
+            /**
+             * @description The quietest upstreams past a cap, summed: not one upstream. An upstream really named
+             *     `other` is a row of its own.
+             */
+            folded?: boolean;
+            groups: string[];
+            /**
+             * @description Its configured name (never its address or URL); `other` for the row past the cap (see
+             *     `folded`).
+             * @example quad9
+             */
+            name: string;
+            /**
+             * Format: double
+             * @description The 95th percentile of the answers it gave, estimated as in `signals.latency`.
+             */
+            p95Ms?: number | null;
+            /**
+             * Format: double
+             * @description Its share of the answers an upstream was asked for, percent.
+             */
+            sharePct?: number | null;
+            /**
+             * Format: double
+             * @description Of the answers it was asked for, those that weren't SERVFAIL, percent.
+             */
+            successPct?: number | null;
+            /**
+             * @description `udp`, `tcp`, `dot`, `doh`, `doh3`, `doq`, `dnscrypt`, `recursive`, `unix`, `exec`, or
+             *     `other`.
+             * @example dot
+             */
+            transport: string;
+        };
+        /** @description Whether the upstreams serve, by their circuit breakers on every node. */
+        UpstreamsSignal: {
+            /**
+             * Format: int32
+             * @description Open or half-open (benched or probing) on at least one node.
+             */
+            benched: number;
+            /**
+             * Format: int32
+             * @description Closed on every node that reported it.
+             */
+            healthy: number;
+            /**
+             * @description The worst level among the OBS-015 reasons about upstreams (`upstream_down`,
+             *     `upstream_group_down`).
+             * @example healthy
+             */
+            level: string;
+            /** Format: int32 */
+            total: number;
         };
         UserInfo: {
             allowBasicApi: boolean;
@@ -12125,6 +12801,65 @@ export interface operations {
                 };
             };
             /** @description Too many configuration changes are running at once (`Retry-After`: retry shortly). */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    health_overview: {
+        parameters: {
+            query?: {
+                /**
+                 * @description `1h` (one-minute buckets), `6h` (the default, 5-minute buckets), `24h` (5-minute
+                 *     buckets), or `7d` (hour buckets).
+                 * @example 6h
+                 */
+                range?: string;
+                /**
+                 * @description `full` (the default: every series, node and upstream row, event, and check) or `summary`
+                 *     (the level and its reasons, the signals, the nodes that didn't answer, and the 10 newest
+                 *     events, at most 4 KB as JSON, in its own shape, `HealthSummary`: what the MCP tool
+                 *     `health_overview` reads).
+                 * @example summary
+                 */
+                detail?: string;
+                /**
+                 * @description `cluster` (default, every node), `site:<name>`, `node:<name or ID>`, or `node:local`
+                 *     (this node). Nodes that didn't answer are in `missingNodes`.
+                 * @example cluster
+                 */
+                scope?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The overview (`HealthOverview`), or with `detail=summary` the summary (`HealthSummary`). */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OverviewAnswer"];
+                };
+            };
+            /** @description Invalid request: problem+json says which parameter and how to fix it. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The overview isn't available on this node, or took longer than 20 s to work out. */
             503: {
                 headers: {
                     [name: string]: unknown;

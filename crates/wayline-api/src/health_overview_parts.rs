@@ -1,0 +1,601 @@
+//! REQ: OBS-040, CLU-002, CLU-004 (ADR-225) — each node's part of the overview, as it crosses
+//! the cluster channel (the read `monitoring_parts`), and how a node makes its own from what it
+//! already keeps.
+//!
+//! A part is what the node has already summed into the overview's buckets: counts per bucket, a
+//! latency histogram per bucket, per-upstream counts, its last minutes, its own health reasons
+//! and change markers, and what it hears from its peers. Never time buckets or raw counts: a
+//! part for 7 days at every cap is well under 256 KiB (`obs_045_a_part_at_the_caps_is_small`).
+//! Every list has a cap, applied again to a part that arrives ([`OverviewPart::bounded`]).
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+
+use super::{CodedParam, MAX_BUCKETS, Plan, Range};
+use crate::model::{Annotation, HealthReason, TimeBucket};
+
+/// Latency buckets of a histogram: the 16 bounds of `wayline_query_duration_seconds` and the
+/// overflow.
+pub const LAT_BUCKETS: usize = 17;
+/// The most upstreams a part carries (the rest are summed into `other`).
+pub const PART_UPSTREAMS: usize = 32;
+/// Of those, the busiest that carry their answers per bucket (the rest carry their totals only:
+/// on the chart of answers by upstream they show in their row, not per bucket).
+pub const PART_UPSTREAM_SERIES: usize = 8;
+/// The most groups an upstream lists.
+pub const PART_GROUPS: usize = 8;
+/// The most peers a part reports.
+pub const PART_PEERS: usize = 64;
+/// The most change markers a part carries, newest first.
+pub const PART_MARKERS: usize = 50;
+/// The most health reasons a part carries (the most serious first), and parameters per reason.
+pub const PART_REASONS: usize = 48;
+pub const PART_PARAMS: usize = 4;
+/// The longest sentence kept from a part, in characters (a reason's summary, a sync error, a
+/// link): the length a note may have.
+pub const PART_TEXT: usize = 200;
+/// The longest name kept from a part, in characters (an upstream, a group, a node, a parameter).
+pub const PART_NAME: usize = 64;
+/// The most bytes a part takes as JSON, whatever its texts hold (a character can take 4 bytes,
+/// and a control character 6 once escaped): what a node sends, and what is kept of a peer's.
+pub const PART_BYTES: usize = 256 * 1024;
+/// Minutes of SLO counts a part carries (6 hours: the longest burn window read from minutes).
+pub const SLO_MINUTES: usize = 360;
+/// The window the signals judge: OBS-015's last 5 minutes.
+pub const RECENT_S: u64 = 300;
+/// How far past now (beyond its last bucket) a peer's plan may end: the asking node's clock
+/// may run ahead of this one's by a little (heartbeats measure the offset).
+pub const PLAN_CLOCK_SLACK_S: u64 = 60;
+
+/// What each node is asked for its part.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PartQuery {
+    pub plan: Plan,
+    /// The series over the range (`detail=full`); a summary needs only the last minutes.
+    pub series: bool,
+}
+
+impl PartQuery {
+    /// REQ: CLU-004 (ADR-225) — what a node answers for a peer: only a plan the overview makes:
+    /// one of its four ranges (a minute a bucket over an hour, 5 minutes over 6 or 24 hours, an
+    /// hour over 7 days; at most [`MAX_BUCKETS`] buckets), ending at most one bucket, and a
+    /// minute of clock difference, after now. Anything else is refused before a row is read, so
+    /// a peer can't ask for 7 days of minute rows.
+    pub fn check(&self, now_s: u64) -> Result<(), String> {
+        let p = &self.plan;
+        if p.to_s < p.from_s {
+            return Err("the range ends before it starts".into());
+        }
+        let span = p.to_s - p.from_s;
+        if !Range::ALL
+            .iter()
+            .any(|r| r.step_seconds() == p.step_s && r.seconds() == span)
+        {
+            return Err(format!(
+                "buckets of {} s over {span} s aren't a plan the overview makes",
+                p.step_s
+            ));
+        }
+        if span / p.step_s > MAX_BUCKETS as u64 {
+            return Err(format!("more than {MAX_BUCKETS} buckets"));
+        }
+        if p.to_s > now_s.saturating_add(p.step_s + PLAN_CLOCK_SLACK_S) {
+            return Err("the range ends after now".into());
+        }
+        Ok(())
+    }
+}
+
+/// REQ: OBS-040 — one node's part.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OverviewPart {
+    pub node_id: String,
+    pub version: String,
+    /// The query log's privacy level on the node.
+    pub privacy: u8,
+    /// Client addresses look masked on the node.
+    pub masked: bool,
+    /// Per bucket of the plan (empty without `series`).
+    pub series: PartSeries,
+    /// Its upstreams by name, busiest first (at most [`PART_UPSTREAMS`]).
+    pub upstreams: Vec<PartUpstream>,
+    /// The last 5 minutes.
+    pub recent: PartRecent,
+    /// The last 6 hours of minutes for the SLO burn rates: `[start, responses, servfail,
+    /// answered, slow]`.
+    pub slo_minutes: Vec<[u64; 5]>,
+    /// Its own OBS-015 reasons.
+    pub reasons: Vec<HealthReason>,
+    /// Its own change markers in the range, newest first.
+    pub markers: Vec<Annotation>,
+    /// Restarts after an unclean stop in the last hour, from its own markers.
+    pub unclean_restarts_1h: u32,
+    /// What it says about itself.
+    pub me: SelfReport,
+    /// What its heartbeats say about its peers.
+    pub peers: Vec<PeerReport>,
+    pub checks: PartChecks,
+}
+
+/// Counts per bucket of the plan, one entry per bucket.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PartSeries {
+    /// Answers; `None` where the node has no data for the bucket.
+    pub answers: Vec<Option<u64>>,
+    /// Queries (OBS-015's denominator: answers and those dropped or held back by a drill).
+    pub queries: Vec<u64>,
+    pub servfail: Vec<u64>,
+    pub stale: Vec<u64>,
+    /// SERVFAIL answers an upstream gave and that were passed on, and this resolver's own.
+    pub servfail_upstream: Vec<u64>,
+    pub servfail_resolver: Vec<u64>,
+    /// Answers per latency bucket ([`LAT_BUCKETS`] counts; empty without answers).
+    pub hist: Vec<Vec<u64>>,
+}
+
+/// One upstream on one node.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PartUpstream {
+    pub name: String,
+    pub transport: String,
+    pub groups: Vec<String>,
+    /// `closed`, `half_open`, or `open` (empty when it isn't configured).
+    pub breaker: String,
+    /// It is configured on the node (false: it answered in the range and was removed since).
+    pub configured: bool,
+    /// The quietest upstreams past the cap, summed: not one upstream (its name is `other`).
+    pub folded: bool,
+    /// Answers it was asked for, per bucket (empty when not sent: without `series`, or past
+    /// the [`PART_UPSTREAM_SERIES`] busiest).
+    pub answers: Vec<u64>,
+    /// Over the range: answers it was asked for, those that were SERVFAIL, and the latency of
+    /// the answers it gave.
+    pub total: u64,
+    pub servfail: u64,
+    pub hist: Vec<u64>,
+}
+
+/// The last 5 minutes on one node.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PartRecent {
+    /// Queries (OBS-015's denominator), answers (queries less those not answered), SERVFAIL,
+    /// served stale, slower than the latency objective.
+    pub queries: u64,
+    pub answered: u64,
+    pub servfail: u64,
+    pub stale: u64,
+    pub slow: u64,
+    pub hist: Vec<u64>,
+}
+
+/// What a node says about itself.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SelfReport {
+    /// Its DNS listeners are bound and it isn't shutting down.
+    pub ready: bool,
+    /// One of its listener probes fails.
+    pub probe_failing: bool,
+    pub answers_last_minute: Option<u64>,
+    /// Its last attempt to take the primary's configuration failed (cluster replicas).
+    pub sync_error: Option<String>,
+}
+
+/// What a node's heartbeats from one peer say.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PeerReport {
+    pub node_id: String,
+    /// Heard from within the last three heartbeats (15 s).
+    pub up: bool,
+    pub seen_ago_seconds: u64,
+    pub ready: bool,
+    pub probe_failing: bool,
+    pub answers_last_minute: u64,
+    pub sync_error: Option<String>,
+}
+
+/// What a node knows for the supporting checks.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PartChecks {
+    /// The listener (or web UI) certificate closest to expiry: days left (negative: expired).
+    pub cert_days_left: Option<i64>,
+    /// Its cluster certificate.
+    pub cluster_cert_days_left: Option<i64>,
+    pub disk_used_pct: Option<f64>,
+    /// History store errors since start: open, write, read.
+    pub rollup_errors: [u64; 3],
+    /// Listener probes, and those failing.
+    pub probes: u32,
+    pub probes_failing: u32,
+    pub filter_snapshot: Option<u64>,
+    /// Alerts, where they are evaluated (the primary, or a standalone node).
+    pub alerts: Option<AlertsBrief>,
+    /// Query events the analytics dropped since start (a ring was full: the counters never drop).
+    pub telemetry_dropped: u64,
+}
+
+/// The alerts in brief: counts only.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AlertsBrief {
+    pub firing: u32,
+    pub destinations: u32,
+    /// Destinations whose last delivery failed.
+    pub failing: u32,
+}
+
+/// At most `n` characters of `s`: a note of 200 characters comes out whole in any script. How
+/// many bytes that takes is [`OverviewPart::within`]'s to hold, not this cut's.
+fn cut(s: &str, n: usize) -> String {
+    s.chars().take(n).collect()
+}
+
+fn name(s: &str) -> String {
+    cut(s, PART_NAME)
+}
+
+fn sentence(s: &str) -> String {
+    cut(s, PART_TEXT)
+}
+
+impl OverviewPart {
+    /// REQ: CLU-004, CLU-002 (ADR-225) — the part with every list cut to its cap, every series to
+    /// `buckets`, every text to its length in characters, and the change markers to the fields
+    /// the overview uses; then at most [`PART_BYTES`] as JSON. What this node sends, and what it
+    /// keeps from a peer (never trusted to be small).
+    #[must_use]
+    pub fn bounded(mut self, buckets: usize) -> Self {
+        let s = &mut self.series;
+        s.answers.truncate(buckets);
+        s.queries.truncate(buckets);
+        s.servfail.truncate(buckets);
+        s.stale.truncate(buckets);
+        s.servfail_upstream.truncate(buckets);
+        s.servfail_resolver.truncate(buckets);
+        s.hist.truncate(buckets);
+        for h in &mut s.hist {
+            h.truncate(LAT_BUCKETS);
+        }
+        self.node_id = name(&self.node_id);
+        self.version = name(&self.version);
+        self.upstreams
+            .sort_by(|a, b| b.total.cmp(&a.total).then_with(|| a.name.cmp(&b.name)));
+        self.upstreams.truncate(PART_UPSTREAMS);
+        for (k, u) in self.upstreams.iter_mut().enumerate() {
+            u.name = name(&u.name);
+            u.transport = name(&u.transport);
+            u.breaker = name(&u.breaker);
+            if k < PART_UPSTREAM_SERIES {
+                u.answers.truncate(buckets);
+            } else {
+                u.answers.clear();
+            }
+            u.hist.truncate(LAT_BUCKETS);
+            u.groups.truncate(PART_GROUPS);
+            for g in &mut u.groups {
+                *g = name(g);
+            }
+        }
+        self.recent.hist.truncate(LAT_BUCKETS);
+        if self.slo_minutes.len() > SLO_MINUTES {
+            self.slo_minutes
+                .drain(..self.slo_minutes.len() - SLO_MINUTES);
+        }
+        // The most serious first, so a cut never changes the level.
+        self.reasons.sort_by_key(|r| u8::from(r.level != "severe"));
+        self.reasons.truncate(PART_REASONS);
+        for r in &mut self.reasons {
+            r.level = name(&r.level);
+            r.code = name(&r.code);
+            r.summary = sentence(&r.summary);
+            r.node = r.node.as_deref().map(name);
+            r.link = r.link.as_deref().map(name);
+            let kept: BTreeMap<String, CodedParam> = std::mem::take(&mut r.params)
+                .into_iter()
+                .take(PART_PARAMS)
+                .map(|(k, v)| {
+                    let v = match v {
+                        CodedParam::Text(t) => CodedParam::Text(name(&t)),
+                        other => other,
+                    };
+                    (name(&k), v)
+                })
+                .collect();
+            r.params = kept;
+        }
+        self.markers.truncate(PART_MARKERS);
+        self.markers = std::mem::take(&mut self.markers)
+            .into_iter()
+            .map(|a| Annotation {
+                t: name(&a.t),
+                t_unix_ms: a.t_unix_ms,
+                kind: name(&a.kind),
+                summary: cut(&a.summary, crate::annotations_api::MAX_TEXT),
+                seq: a.seq,
+                source: a.source.as_deref().map(name),
+                version: a.version.as_deref().map(name),
+                unclean_shutdown: a.unclean_shutdown,
+                rules_delta: a.rules_delta,
+                stage: a.stage.as_deref().map(name),
+                upstream: a.upstream.as_deref().map(name),
+                state: a.state.as_deref().map(name),
+                href: a.href.as_deref().map(name),
+                ..Annotation::default()
+            })
+            .collect();
+        self.peers.truncate(PART_PEERS);
+        for p in &mut self.peers {
+            p.node_id = name(&p.node_id);
+            p.sync_error = p.sync_error.as_deref().map(sentence);
+        }
+        self.me.sync_error = self.me.sync_error.as_deref().map(sentence);
+        self.within(PART_BYTES);
+        self
+    }
+
+    /// REQ: CLU-004 (ADR-225) — at most `budget` bytes as JSON: the only byte guard. The caps
+    /// hold a part to about 240 KiB in plain ASCII, but a character can take 4 bytes and a
+    /// control character 6 once escaped: then the oldest markers go first, then the least serious reasons (the most
+    /// serious stays, so the level doesn't change), then the peers, then the upstreams' answers
+    /// per bucket, then the quietest upstreams, each by halves. What is left (the counts per
+    /// bucket, the SLO minutes) is bounded by the plan.
+    fn within(&mut self, budget: usize) {
+        let size = |p: &Self| serde_json::to_vec(p).map_or(usize::MAX, |v| v.len());
+        while size(self) > budget {
+            if !self.markers.is_empty() {
+                self.markers.truncate(self.markers.len() / 2);
+            } else if self.reasons.len() > 1 {
+                self.reasons.truncate((self.reasons.len() / 2).max(1));
+            } else if !self.peers.is_empty() {
+                self.peers.truncate(self.peers.len() / 2);
+            } else if self.upstreams.iter().any(|u| !u.answers.is_empty()) {
+                for u in &mut self.upstreams {
+                    u.answers.clear();
+                }
+            } else if !self.upstreams.is_empty() {
+                self.upstreams.truncate(self.upstreams.len() / 2);
+            } else {
+                break;
+            }
+        }
+    }
+}
+
+/// Answers in a bucket: queries less those dropped or held back by a drill.
+fn answered(b: &TimeBucket) -> u64 {
+    let st = |k: &str| u64::from(b.by_status.get(k).copied().unwrap_or(0));
+    u64::from(b.total).saturating_sub(st("dropped") + st("drilled"))
+}
+
+/// The bucket's answers per latency bucket, every path together (the `upstream:` rows count the
+/// same answers again).
+fn path_hist(b: &TimeBucket) -> Option<Vec<u64>> {
+    let mut h = vec![0u64; LAT_BUCKETS];
+    let mut any = false;
+    for (_, row) in b
+        .latency_hist
+        .iter()
+        .filter(|(k, _)| !k.starts_with("upstream:"))
+    {
+        for (x, n) in h.iter_mut().zip(row) {
+            *x += u64::from(*n);
+            any |= *n > 0;
+        }
+    }
+    any.then_some(h)
+}
+
+fn add_hist(into: &mut Vec<u64>, h: &[u64]) {
+    if into.len() < LAT_BUCKETS {
+        into.resize(LAT_BUCKETS, 0);
+    }
+    for (x, n) in into.iter_mut().zip(h) {
+        *x += n;
+    }
+}
+
+/// `su:<status>/<upstream>` → the upstream (statuses never hold a `/`).
+fn su_upstream(key: &str) -> Option<&str> {
+    key.strip_prefix("su:")?.split_once('/').map(|(_, u)| u)
+}
+
+/// `ur:<upstream>/SERVFAIL` → the upstream.
+fn ur_servfail(key: &str) -> Option<&str> {
+    key.strip_prefix("ur:")?
+        .rsplit_once('/')
+        .filter(|(_, rc)| *rc == "SERVFAIL")
+        .map(|(u, _)| u)
+}
+
+/// What an upstream's URL scheme says about its transport (the address is never kept).
+pub fn transport_of(endpoint: &str) -> &'static str {
+    match endpoint.split_once("://").map(|(s, _)| s) {
+        Some("udp") => "udp",
+        Some("tcp") => "tcp",
+        Some("tls") => "dot",
+        Some("https") => "doh",
+        Some("h3") => "doh3",
+        Some("quic") => "doq",
+        // An upstream's endpoint shows as `dnscrypt://…`; a stamp is `sdns://…`.
+        Some("dnscrypt" | "sdns") => "dnscrypt",
+        Some("recursive") => "recursive",
+        Some("unix") => "unix",
+        Some("exec") => "exec",
+        _ => "other",
+    }
+}
+
+/// REQ: OBS-040 — a node's own series from its time buckets: summed into the plan's buckets (each
+/// node sums its own; the buckets never cross the network), with its upstreams' answers.
+pub fn part_series(buckets: &[TimeBucket], plan: &Plan) -> (PartSeries, Vec<PartUpstream>) {
+    let n = plan.buckets();
+    let mut s = PartSeries {
+        answers: vec![None; n],
+        queries: vec![0; n],
+        servfail: vec![0; n],
+        stale: vec![0; n],
+        servfail_upstream: vec![0; n],
+        servfail_resolver: vec![0; n],
+        hist: vec![Vec::new(); n],
+    };
+    let mut ups: BTreeMap<String, PartUpstream> = BTreeMap::new();
+    for b in buckets {
+        let Some(i) = plan.index(b.start_unix_seconds) else {
+            continue;
+        };
+        let got = |m: &BTreeMap<String, u32>, k: &str| u64::from(m.get(k).copied().unwrap_or(0));
+        s.answers[i] = Some(s.answers[i].unwrap_or(0) + answered(b));
+        s.queries[i] += u64::from(b.total);
+        s.servfail[i] += got(&b.by_rcode, "SERVFAIL");
+        s.stale[i] += got(&b.by_status, "stale");
+        s.servfail_upstream[i] += got(&b.servfail_by_status, "forwarded");
+        s.servfail_resolver[i] += got(&b.servfail_by_status, "servfail");
+        if let Some(h) = path_hist(b) {
+            add_hist(&mut s.hist[i], &h);
+        }
+        for (k, v) in &b.flow {
+            if let Some(name) = su_upstream(k) {
+                let u = ups.entry(name.to_owned()).or_default();
+                if u.answers.len() < n {
+                    u.answers.resize(n, 0);
+                }
+                u.answers[i] += u64::from(*v);
+                u.total += u64::from(*v);
+            } else if let Some(name) = ur_servfail(k) {
+                ups.entry(name.to_owned()).or_default().servfail += u64::from(*v);
+            }
+        }
+        for (k, row) in &b.latency_hist {
+            if let Some(name) = k.strip_prefix("upstream:") {
+                let h: Vec<u64> = row.iter().map(|x| u64::from(*x)).collect();
+                add_hist(&mut ups.entry(name.to_owned()).or_default().hist, &h);
+            }
+        }
+    }
+    let ups = ups
+        .into_iter()
+        .map(|(name, mut u)| {
+            u.name = name;
+            u.answers.resize(n, 0);
+            u
+        })
+        .collect();
+    (s, ups)
+}
+
+/// REQ: CLU-004 (ADR-225) — at most `cap` upstreams, busiest first: the quietest past the cap
+/// summed into one row named `other` and marked `folded` (so an upstream really named `other`
+/// stays itself), benched when any of them is.
+pub fn cap_upstreams(mut ups: Vec<PartUpstream>, cap: usize) -> Vec<PartUpstream> {
+    ups.sort_by(|a, b| b.total.cmp(&a.total).then_with(|| a.name.cmp(&b.name)));
+    if ups.len() <= cap {
+        return ups;
+    }
+    let rest = ups.split_off(cap.saturating_sub(1));
+    let mut other = PartUpstream {
+        name: "other".into(),
+        transport: "other".into(),
+        breaker: "closed".into(),
+        folded: true,
+        ..PartUpstream::default()
+    };
+    for u in rest {
+        other.configured |= u.configured;
+        if u.configured && u.breaker != "closed" {
+            other.breaker = "open".into();
+        }
+        if other.answers.len() < u.answers.len() {
+            other.answers.resize(u.answers.len(), 0);
+        }
+        for (x, v) in other.answers.iter_mut().zip(&u.answers) {
+            *x += v;
+        }
+        other.total += u.total;
+        other.servfail += u.servfail;
+        add_hist(&mut other.hist, &u.hist);
+    }
+    ups.push(other);
+    ups
+}
+
+/// REQ: OBS-040, OBS-015 — the last 5 minutes of `minutes` (minute buckets) before `now_s`.
+pub fn part_recent(minutes: &[TimeBucket], now_s: u64) -> PartRecent {
+    let from = now_s.saturating_sub(RECENT_S);
+    let mut r = PartRecent::default();
+    for b in minutes.iter().filter(|b| b.start_unix_seconds >= from) {
+        let got = |m: &BTreeMap<String, u32>, k: &str| u64::from(m.get(k).copied().unwrap_or(0));
+        r.queries += u64::from(b.total);
+        r.answered += answered(b);
+        r.servfail += got(&b.by_rcode, "SERVFAIL");
+        r.stale += got(&b.by_status, "stale");
+        r.slow += u64::from(b.slow);
+        if let Some(h) = path_hist(b) {
+            add_hist(&mut r.hist, &h);
+        }
+    }
+    r
+}
+
+/// REQ: OBS-016 — the counts the SLO burn rates read, per minute of `minutes`: `[start,
+/// responses, servfail, answered, slow]` (as [`crate::slo::tally`] counts them).
+pub fn part_slo_minutes(minutes: &[TimeBucket]) -> Vec<[u64; 5]> {
+    let mut out: Vec<[u64; 5]> = minutes
+        .iter()
+        .map(|b| {
+            let responses: u64 = b.by_rcode.values().map(|n| u64::from(*n)).sum();
+            // As `slo::tally` counts the latency objective: every query but the dropped ones.
+            let dropped = u64::from(b.by_status.get("dropped").copied().unwrap_or(0));
+            [
+                b.start_unix_seconds,
+                responses,
+                u64::from(b.by_rcode.get("SERVFAIL").copied().unwrap_or(0)),
+                u64::from(b.total).saturating_sub(dropped),
+                u64::from(b.slow),
+            ]
+        })
+        .collect();
+    if out.len() > SLO_MINUTES {
+        out.drain(..out.len() - SLO_MINUTES);
+    }
+    out
+}
+
+/// The minute buckets [`crate::slo::burning`] reads, from every part's SLO counts summed per
+/// minute.
+pub fn slo_buckets<'a>(parts: impl IntoIterator<Item = &'a OverviewPart>) -> Vec<TimeBucket> {
+    let mut by: BTreeMap<u64, [u64; 4]> = BTreeMap::new();
+    for p in parts {
+        for m in &p.slo_minutes {
+            let e = by.entry(m[0]).or_default();
+            for (x, v) in e.iter_mut().zip(&m[1..]) {
+                *x += v;
+            }
+        }
+    }
+    let u32_of = |v: u64| u32::try_from(v).unwrap_or(u32::MAX);
+    by.into_iter()
+        .map(|(start, [responses, servfail, answered, slow])| {
+            let mut b = TimeBucket {
+                start_unix_seconds: start,
+                total: u32_of(answered),
+                slow: u32_of(slow),
+                ..TimeBucket::default()
+            };
+            if servfail > 0 {
+                b.by_rcode.insert("SERVFAIL".into(), u32_of(servfail));
+            }
+            let rest = responses.saturating_sub(servfail);
+            if rest > 0 {
+                b.by_rcode.insert("NOERROR".into(), u32_of(rest));
+            }
+            b
+        })
+        .collect()
+}
