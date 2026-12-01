@@ -141,8 +141,8 @@ pub(crate) fn load_noting(data_dir: &Path, logged: &AtomicBool) -> Option<Spans>
     }
 }
 
-/// Writes the history atomically (a temporary file, then a rename).
-fn save(data_dir: &Path, spans: &Spans) {
+/// Writes the history atomically (a temporary file, then a rename); whether it worked.
+fn save(data_dir: &Path, spans: &Spans) -> bool {
     let saved = Saved {
         version: VERSION,
         floor_us: spans.floor_us(),
@@ -166,19 +166,43 @@ fn save(data_dir: &Path, spans: &Spans) {
         .map_err(std::io::Error::other)
         .and_then(|b| std::fs::write(&tmp, b))
         .and_then(|()| std::fs::rename(&tmp, &file));
-    if let Err(e) = r {
+    if let Err(e) = &r {
         tracing::warn!(
             "analytics: the client-ID device history wasn't saved to {}: {e}",
             file.display()
         );
     }
+    r.is_ok()
 }
 
-/// REQ: OBS-004 (ADR-218, condition 7) — the device list in force from `at_us` on (a start, a
+/// REQ: OBS-004 (ADR-218, ADR-231) — what the history is now: the process's own copy, and the file only
+/// while the process holds none (at start).
+fn current(history: &History, data_dir: &Path) -> Option<Spans> {
+    match history.spans.load_full() {
+        Some(held) => Some((*held).clone()),
+        None => load(data_dir),
+    }
+}
+
+/// REQ: OBS-004 (ADR-218, ADR-231) — `spans` is the history from now on: the process holds it, and
+/// the file is written whole when `write` says so or an earlier write failed (so a failed write
+/// leaves the file behind, never the names, and the next call catches it up).
+fn keep(history: &History, data_dir: &Path, spans: Spans, write: bool) {
+    let write = write || history.unsaved.load(Ordering::Relaxed);
+    if write {
+        let saved = save(data_dir, &spans);
+        history.unsaved.store(!saved, Ordering::Relaxed);
+    }
+    history.spans.store(Some(Arc::new(spans)));
+}
+
+/// REQ: OBS-004 (ADR-218, condition 7; ADR-231) — the device list in force from `at_us` on (a start, a
 /// reload): a span is added when it differs from the last, the history is pruned to what the
-/// query log keeps (`retention_days`) and to [`client_id::MAX_SPANS`], and written. Nothing is
-/// written while no device ever had an `id:` key. A clock behind what the history recorded names
-/// nothing from `at_us` on ([`Spans::record`]).
+/// query log keeps (`retention_days`) and to [`client_id::MAX_SPANS`], held by the process (`history`)
+/// and written. The history is taken from the process's own copy; the file is read only while the
+/// process holds none. The file is written when the list changed, a span was pruned, the file is
+/// missing, or an earlier write failed. Nothing is written while no device ever had an `id:` key. A
+/// clock behind what the history recorded names nothing from `at_us` on ([`Spans::record`]).
 pub(crate) fn record_change(
     history: &History,
     data_dir: &Path,
@@ -186,31 +210,30 @@ pub(crate) fn record_change(
     refs: Vec<(u32, [u8; 16])>,
     retention_days: u32,
 ) {
-    let _ = history;
     let had = path(data_dir).exists();
-    if !had && refs.is_empty() {
+    if !had && refs.is_empty() && history.spans.load().is_none() {
         return;
     }
-    let mut spans = load(data_dir).unwrap_or_default();
+    let mut spans = current(history, data_dir).unwrap_or_default();
     let added = spans.record(at_us, refs);
     let before = spans.spans().len();
     spans.prune(at_us.saturating_sub(u64::from(retention_days).saturating_mul(86_400_000_000)));
-    if added || !had || spans.spans().len() != before {
-        save(data_dir, &spans);
-    }
+    let pruned = spans.spans().len() != before;
+    keep(history, data_dir, spans, added || pruned || !had);
 }
 
-/// REQ: OBS-004 (ADR-218) — a clean stop at `at_us`: the span in force ends there.
+/// REQ: OBS-004 (ADR-218; ADR-231) — a clean stop at `at_us`: the span in force ends there.
 pub(crate) fn record_stop(history: &History, data_dir: &Path, at_us: u64) {
-    let _ = history;
-    if let Some(mut spans) = load(data_dir) {
+    if let Some(mut spans) = current(history, data_dir) {
         spans.close(at_us);
-        save(data_dir, &spans);
+        keep(history, data_dir, spans, true);
     }
 }
 
-/// REQ: OBS-004 (ADR-218) — a reload: the pipeline takes the new policy, then the device list in
-/// force is recorded in the history.
+/// REQ: OBS-004 (ADR-218, ADR-040; ADR-231) — a reload: the pipeline takes the new policy, then the
+/// device list in force is recorded in the history. The time is taken before the pipeline swaps the
+/// list in, as the analytics take theirs (`Pipeline::reload`), so the history's span starts no later
+/// than the analytics': a row logged between the two is never read through the old list.
 pub(crate) fn apply_reload(
     pipeline: &crate::pipeline::Pipeline,
     history: &History,
@@ -219,11 +242,12 @@ pub(crate) fn apply_reload(
     router: Arc<wayline_upstream::Router>,
     policy: crate::pipeline::Policy,
 ) {
+    let at_us = pipeline.telemetry.ts_us(std::time::Instant::now());
     pipeline.reload(router, policy);
     record_change(
         history,
         data_dir,
-        now_us(),
+        at_us,
         refs(&pipeline.current().policy.clients),
         retention_days,
     );
