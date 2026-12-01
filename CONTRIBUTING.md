@@ -149,7 +149,7 @@ A change to a topic edits its page and, where one exists, the matching guide of 
 |---|---|
 | [`docs/running/monitoring.md`](docs/running/monitoring.md) | `guide-monitoring`, `monitoring` |
 | [`docs/running/kubernetes.md`](docs/running/kubernetes.md) | `guide-kubernetes`, `kubernetes`, `kubernetes-workloads` |
-| [`docs/running/web-ui-api-and-agents.md`](docs/running/web-ui-api-and-agents.md) | `guide-settings`, `agents` |
+| [`docs/running/web-ui-api-and-agents.md`](docs/running/web-ui-api-and-agents.md) | `guide-settings`, `guide-monitoring` (the Service health section), `agents` |
 | [`docs/running/users-and-sign-in.md`](docs/running/users-and-sign-in.md) | `guide-users` |
 
 The other topics are still sections of `docs/running.md` until their page exists; the pages

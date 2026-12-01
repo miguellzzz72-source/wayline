@@ -434,9 +434,19 @@ def freeze(root):
     return new
 
 
+# Words changed on purpose after a move, as (the old text, the new text): the proof applies them to the old
+# page first, so that it still says "nothing was lost" and every other difference is still found.
+EDITED = [
+    # A shell comment that said "below" for a section that is now on another page.
+    ('TOKEN=tt_...   # create one under "API tokens" below', 'TOKEN=tt_...   # create one under "API tokens" in users-and-sign-in.md'),
+]
+
+
 def lossless(root, base):
     """Problems with the claim that the split lost nothing, compared with `base`, the text of the start page before it."""
     base = base.replace("\r\n", "\n")
+    for was, now in EDITED:
+        base = base.replace(was, now)
     errors, old = [], base.split("\n")
     pages = [(p, (read(root, page_path(p)) or "").split("\n")) for p in (load_topics(root, errors) or {"pages": []})["pages"] if p["moved"]]
     lines = (read(root, START) or "").split("\n")
@@ -476,7 +486,9 @@ def main(argv, root=ROOT):
         rev = argv[argv.index("--lossless") + 1]
         got = subprocess.run(["git", "show", "{}:{}".format(rev, START)], cwd=root, capture_output=True, text=True, encoding="utf-8")
         errors = [got.stderr.strip()] if got.returncode else lossless(root, got.stdout)
-        print("\n".join("error: " + e for e in errors) if errors else "lossless OK: nothing of {} at {} was lost".format(START, rev))
+        edited = sum(was in got.stdout.replace("\r\n", "\n") for was, _ in EDITED)
+        print("\n".join("error: " + e for e in errors) if errors else "lossless OK: nothing of {} at {} was lost{}".format(
+            START, rev, " (apart from {} line(s) changed on purpose: EDITED in docs/index.py)".format(edited) if edited else ""))
         return 1 if errors else 0
     errors = check(root) if "--check" in argv else update(root, print)
     for e in errors:
