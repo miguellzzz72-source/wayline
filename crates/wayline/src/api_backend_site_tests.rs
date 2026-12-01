@@ -91,7 +91,7 @@ async fn flt_005_the_groups_page_shows_the_selectors() {
     );
 }
 
-// REQ: FLT-005, AGT-004 (ADR-220, condition 2) — a device with no groups of its own, at an address
+// REQ: FLT-005, AGT-004 (ADR-220) — a device with no groups of its own, at an address
 // whose group depends on the site, has no one group on the Clients page: the answer lists each
 // site's, so it is the same whichever node was asked. Other devices are as they were.
 #[tokio::test]
@@ -132,7 +132,7 @@ async fn flt_005_the_clients_page_lists_every_sites_group() {
     assert_eq!(row(&v, "tv")["effectiveGroups"], serde_json::json!(["iot"]));
 }
 
-// REQ: FLT-013, FLT-005 (ADR-220, condition 2) — `explain` answers for the site asked, says which
+// REQ: FLT-013, FLT-005 (ADR-220) — `explain` answers for the site asked, says which
 // site its groups are for, and lists the groups of every site when they differ: with no `site` it
 // is this node's, and says so.
 #[tokio::test]

@@ -975,7 +975,7 @@ const HOMES: &str = "\n[cluster]\nsite = \"home1\"\n\n\
     [[group]]\nname = \"pop1\"\nnodes = [\"site:home1\"]\nnetworks = [\"10.0.0.0/24\"]\nlists = [\"ads\"]\n\n\
     [[group]]\nname = \"pop2\"\nnodes = [\"site:home2\"]\nnetworks = [\"10.0.0.0/24\"]\nlists = []\n";
 
-// REQ: OBS-024, FLT-005 (ADR-220, condition 2) — a logged query is decided with the groups of the
+// REQ: OBS-024, FLT-005 (ADR-220) — a logged query is decided with the groups of the
 // site of the node that logged it: the device at `10.0.0.9` of the log shipped from a node of
 // `home2` is in `pop2` there, whatever this node's own site gives the address. Rows of the other
 // site are decided and counted apart from this node's, though the address is the same.
@@ -1012,7 +1012,7 @@ fn obs_024_simulation_uses_the_rows_site() {
     );
 }
 
-// REQ: OBS-024, FLT-005 (ADR-220, condition 2) — the replay for a change to devices only answers per
+// REQ: OBS-024, FLT-005 (ADR-220) — the replay for a change to devices only answers per
 // site and address: the same address asked at two sites is two devices.
 #[test]
 fn obs_024_the_devices_only_replay_keeps_its_answers_by_site_and_address() {
@@ -1034,7 +1034,7 @@ fn obs_024_the_devices_only_replay_keeps_its_answers_by_site_and_address() {
     assert_eq!((t.unchanged, t.undetermined), (4, 3));
 }
 
-// REQ: FLT-005, OBS-024 (ADR-220, condition 3) — a site's default is not a network match: a row
+// REQ: FLT-005, OBS-024 (ADR-220) — a site's default is not a network match: a row
 // logged for a device recognized by MAC or client ID keeps the group it was logged with, as it does
 // where no site has a default.
 #[test]
