@@ -64,9 +64,11 @@ impl Allowed {
 /// method of `Federated` asks this node's own backend for its part (`self.local.<method>(..)`),
 /// and its callers are what the scan checks. By function, method and count (`clients` also reads
 /// this node's identities, and, for a device named only by its MAC with no identity in its row,
-/// this node's own identity of it by name: ADR-211), not one entry for the file: a federating call moved into code that
-/// runs on the runtime (`rpc_handler`, `remote_tail`), or swapped for another in its function, is
-/// seen.
+/// this node's own identity of it by name when its backend does not say where it looked the device
+/// up: ADR-211, ADR-229; it reads this node's devices with `clients_and_lookups`, which `Federated`
+/// answers with its own `clients`), not one entry for the file: a federating call moved into code
+/// that runs on the runtime (`rpc_handler`, `remote_tail`), or swapped for another in its function,
+/// is seen.
 const FEDERATED_OWN_PARTS: &[(&str, &str, usize)] = &[
     ("annotations", "annotations", 1),
     ("anomalies", "anomalies", 1),
@@ -78,9 +80,10 @@ const FEDERATED_OWN_PARTS: &[(&str, &str, usize)] = &[
     ("cache_lookup", "cache_lookup", 1),
     ("cache_stats", "cache_stats", 1),
     ("client_rhythm", "client_rhythm", 1),
-    ("clients", "clients", 1),
+    ("clients", "clients_and_lookups", 1),
     ("clients", "identities", 1),
     ("clients", "identity", 1),
+    ("clients_and_lookups", "clients", 1),
     ("config_entries", "config_entries", 1),
     ("config_version", "config_version", 1),
     ("exemplars", "exemplars", 1),
@@ -137,6 +140,16 @@ const ALLOWED: &[Allowed] = &[
         count: 1,
         why: "the `Backend` trait's default: it reads this backend's own `timeseries`. Whoever \
               calls `heatmap_network` is a call the scan checks (it federates)",
+    },
+    Allowed {
+        file: "wayline-api/src/lib.rs",
+        in_fn: "clients_and_lookups",
+        method: "clients",
+        count: 1,
+        why: "REQ: OBS-025, CLU-002 (ADR-229) — the `Backend` trait's default: it reads this \
+              backend's own `clients` and says no lookups. `Federated` answers it itself (an \
+              entry of `FEDERATED_OWN_PARTS`), and any other backend's `clients` is its own \
+              devices",
     },
     Allowed {
         file: "wayline/src/alerts.rs",
@@ -1075,6 +1088,10 @@ fn clu_004_the_federating_methods_are_derived_from_the_bridge() {
         "annotations",
         // REQ: OBS-040 (ADR-225) — through `overview` in `federated_health.rs`.
         "health_overview",
+        // REQ: OBS-025, CLU-002 (ADR-229) — the devices, and the devices with their lookups, which
+        // `Federated` answers with its own `clients`.
+        "clients",
+        "clients_and_lookups",
     ] {
         assert!(
             methods.contains(m),
@@ -1093,6 +1110,27 @@ fn clu_004_the_federating_methods_are_derived_from_the_bridge() {
         assert!(!methods.contains(m), "{m} is this node's own");
     }
     assert!(methods.len() >= 25, "{methods:?}");
+}
+
+// REQ: CLU-004, OBS-025 (ADR-229) — a call of the devices read with its lookups, made outside
+// `blocking(..)` by a handler, is a problem, as one of `clients` is: `Federated` answers it by
+// asking its peers for identities, so it federates, and the scan, which takes the methods from what
+// `Federated` implements, sees it. Inside `blocking(..)` it is not one.
+#[test]
+fn clu_004_a_bare_call_of_the_devices_read_with_its_lookups_is_flagged() {
+    let (fan, _) = federating_methods(include_str!("federated.rs"), &federated_parts());
+    assert!(fan.contains("clients_and_lookups"), "{fan:?}");
+    let bare = "async fn handler(b: Shared) {\n    let x = b.clients_and_lookups();\n}\n";
+    let r = scan(&[("x.rs".to_owned(), bare.to_owned())], &fan, &[]);
+    assert_eq!(r.problems.len(), 1, "{:?}", r.problems);
+    assert!(
+        r.problems[0].contains(".clients_and_lookups("),
+        "{}",
+        r.problems[0]
+    );
+    let wrapped = "async fn handler(b: Shared) {\n    let x = blocking(&b, |b| b.clients_and_lookups()).await;\n}\n";
+    let r = scan(&[("x.rs".to_owned(), wrapped.to_owned())], &fan, &[]);
+    assert_eq!((r.problems.len(), r.behind), (0, 1), "{:?}", r.problems);
 }
 
 // REQ: CLU-004 (ADR-174) — the guard itself. Every backend call that can federate, in the

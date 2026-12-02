@@ -869,6 +869,57 @@ impl ApiBackend {
         Ok(Some((keys, truncated)))
     }
 
+    /// REQ: OBS-025, FLT-006, CLU-002 (ADR-211, ADR-229) — the configured devices, each looked up
+    /// at its address keys, else (a device named only by its MAC) where the MAC table recognizes it
+    /// now, by ONE pass over the table for the whole read. With `want_lookups`, also, for each
+    /// device named only by its MAC that has no identity at those addresses, the addresses (what
+    /// the cluster's page asks the other nodes about); the map is built only then.
+    fn devices(
+        &self,
+        want_lookups: bool,
+    ) -> (
+        Vec<ClientInfo>,
+        std::collections::HashMap<String, Vec<String>>,
+    ) {
+        let managed = managed_names(&self.src);
+        let state = self.src.pipeline.current();
+        let clients = &state.policy.clients;
+        // REQ: OBS-025 — what each named device looks like (its first address seen).
+        let identities: std::collections::HashMap<String, wayline_api::model::DeviceIdentity> =
+            self.src
+                .identify
+                .list()
+                .into_iter()
+                .map(|i| (i.client.clone(), i))
+                .collect();
+        let cfg = self.src.config.load();
+        let lookup = DeviceLookup::new(&self.src, cfg.client.iter());
+        let mut looked_up = std::collections::HashMap::new();
+        let mut rows = Vec::with_capacity(cfg.client.len());
+        for c in &cfg.client {
+            let mut info = client_info(c, &managed);
+            // ADR-050 — a device without its own groups takes its network's.
+            let (effective, from) = effective_groups(clients, c);
+            info.effective_groups = effective;
+            from.clone_into(&mut info.groups_from);
+            // REQ: OBS-025, FLT-006 (ADR-211) — at its address keys, else (a device named only
+            // by its MAC) where the MAC table recognizes it now.
+            let (keys, by_address) = lookup.lookup(c);
+            let addrs: Vec<String> = keys
+                .into_iter()
+                .map(wayline_telemetry::agg::client_text)
+                .collect();
+            info.identity = addrs.iter().find_map(|a| identities.get(a).cloned());
+            // A device with an address key is never looked up by name again: only one named by its
+            // MAC alone has anything to say.
+            if want_lookups && info.identity.is_none() && !by_address && !addrs.is_empty() {
+                looked_up.insert(c.name.to_string(), addrs);
+            }
+            rows.push(info);
+        }
+        (rows, looked_up)
+    }
+
     /// REQ: FLT-017 — the addresses a Kubernetes workload held in the window, as the filter's
     /// client set (the newest [`MAX_WORKLOAD_ADDRESSES`]), and whether more were left out. Held
     /// none: the filter matches no row (no address is a key).
@@ -2250,36 +2301,20 @@ impl Backend for ApiBackend {
     }
 
     fn clients(&self) -> Vec<ClientInfo> {
-        let managed = managed_names(&self.src);
-        let state = self.src.pipeline.current();
-        let clients = &state.policy.clients;
-        // REQ: OBS-025 — what each named device looks like (its first address seen).
-        let identities: std::collections::HashMap<String, wayline_api::model::DeviceIdentity> =
-            self.src
-                .identify
-                .list()
-                .into_iter()
-                .map(|i| (i.client.clone(), i))
-                .collect();
-        self.src
-            .config
-            .load()
-            .client
-            .iter()
-            .map(|c| {
-                let mut info = client_info(c, &managed);
-                // ADR-050 — a device without its own groups takes its network's.
-                let (effective, from) = effective_groups(clients, c);
-                info.effective_groups = effective;
-                from.clone_into(&mut info.groups_from);
-                // REQ: OBS-025, FLT-006 (ADR-211) — at its address keys, else (a device named only
-                // by its MAC) where the MAC table recognizes it now.
-                info.identity = device_lookup_addresses(&self.src, c)
-                    .into_iter()
-                    .find_map(|a| identities.get(&a).cloned());
-                info
-            })
-            .collect()
+        self.devices(false).0
+    }
+
+    // REQ: OBS-025, FLT-006, CLU-002 (ADR-211, ADR-229) — the devices, each looked up by one pass
+    // over the MAC table for the whole read; for a device with no identity at the addresses it is
+    // looked up at, those addresses (what the cluster's page asks the other nodes about).
+    fn clients_and_lookups(
+        &self,
+    ) -> (
+        Vec<ClientInfo>,
+        Option<std::collections::HashMap<String, Vec<String>>>,
+    ) {
+        let (rows, looked_up) = self.devices(true);
+        (rows, Some(looked_up))
     }
 
     // REQ: OBS-025 (T13.3)

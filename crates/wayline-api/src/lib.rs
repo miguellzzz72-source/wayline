@@ -336,6 +336,20 @@ pub trait Backend: Send + Sync + 'static {
     }
     fn groups(&self) -> Vec<GroupInfo>;
     fn clients(&self) -> Vec<ClientInfo>;
+    /// REQ: OBS-025, FLT-006, CLU-002 (ADR-211, ADR-229) — [`Backend::clients`] with, for each device
+    /// named only by its MAC that has no identity at the addresses this node looks it up at by name,
+    /// those addresses (as the query log shows them, in the order [`Backend::identity`] takes them):
+    /// what the cluster's page asks the other nodes about, so it does not look every such device up
+    /// again. `None` when the backend does not say (the page then looks a device up with
+    /// `identity`).
+    fn clients_and_lookups(
+        &self,
+    ) -> (
+        Vec<ClientInfo>,
+        Option<std::collections::HashMap<String, Vec<String>>>,
+    ) {
+        (self.clients(), None)
+    }
     fn upstreams(&self) -> Vec<UpstreamInfo>;
     /// The configuration version (bumped by every change made through the API; ADR-040).
     /// Device anomaly findings whose window started at or after `since_s`, newest first.
