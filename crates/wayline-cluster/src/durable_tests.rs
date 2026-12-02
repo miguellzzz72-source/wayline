@@ -292,6 +292,12 @@ fn clu_005_a_vote_that_could_not_be_stored_is_not_answered_and_a_retry_is() {
         with_disk(disk.clone(), || {
             let err = ask(&c, "node-c", 2).unwrap_err();
             assert!(err.contains("injected"), "{err}");
+            if election_runs {
+                // The vote stays in memory (the safe direction): it isn't taken back.
+                let el = c.election.lock().unwrap();
+                let ballot = &el.as_ref().unwrap().ballot;
+                assert_eq!((ballot.epoch, ballot.candidate.as_str()), (2, "node-c"));
+            }
             let other = ask(&c, "node-d", 2).unwrap();
             assert!(!other.granted, "election running: {election_runs}");
             disk.take();
@@ -387,5 +393,120 @@ fn clu_005_a_registry_write_that_cannot_sync_is_reported() {
         id.registry().len(),
         2,
         "the registry before the failed sync is kept"
+    );
+}
+
+/// REQ: CLU-005 (ADR-056) — a vote counts as durable only after a write of it that synced the
+/// directory: a failed write leaves it not durable (its next write is a full one), a lease
+/// renewal that fails to store leaves a durable vote durable, and another vote isn't covered by
+/// the one stored.
+#[test]
+fn clu_005_a_vote_is_durable_only_after_a_write_that_synced_the_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let id = Identity::init(dir.path(), "home", vec![], "k8s").unwrap();
+    let vote = |epoch, who: &str, lease| Ballot {
+        epoch,
+        candidate: who.into(),
+        lease_until_ms: lease,
+        clock: 7,
+    };
+    assert!(!id.vote_is_durable(&vote(2, "node-c", 1_000)), "none yet");
+    let disk = Recorder::failing("sync_dir");
+    with_disk(disk, || {
+        assert!(id.save_ballot(&vote(2, "node-c", 1_000)).is_err());
+    });
+    assert!(
+        !id.vote_is_durable(&vote(2, "node-c", 1_000)),
+        "the directory sync failed"
+    );
+    let disk = Recorder::new();
+    with_disk(disk.clone(), || {
+        id.save_ballot(&vote(2, "node-c", 1_000)).unwrap();
+    });
+    assert_eq!(disk.take(), durable("ballot.tmp", "ballot.json"));
+    assert!(id.vote_is_durable(&vote(2, "node-c", 99_000)), "any lease");
+    assert!(!id.vote_is_durable(&vote(3, "node-c", 99_000)), "an epoch");
+    assert!(
+        !id.vote_is_durable(&vote(2, "node-d", 99_000)),
+        "a candidate"
+    );
+    // A renewal whose file sync fails doesn't make the stored vote any less durable.
+    let disk = Recorder::failing("sync_file");
+    with_disk(disk, || {
+        assert!(id.save_ballot(&vote(2, "node-c", 6_000)).is_err());
+    });
+    assert!(id.vote_is_durable(&vote(2, "node-c", 11_000)));
+    // A vote after it whose write fails is not durable, and the stored one is no longer the
+    // vote of the ballot: the next write of the new vote is a full one.
+    let disk = Recorder::failing("sync_dir");
+    with_disk(disk, || {
+        assert!(id.save_ballot(&vote(3, "node-d", 30_000)).is_err());
+    });
+    assert!(!id.vote_is_durable(&vote(3, "node-d", 30_000)));
+    let disk = Recorder::new();
+    with_disk(disk.clone(), || {
+        id.save_ballot(&vote(3, "node-d", 30_000)).unwrap();
+    });
+    assert_eq!(disk.take(), durable("ballot.tmp", "ballot.json"));
+}
+
+/// REQ: CLU-005 (ADR-056) — what a voter answers to the primary's renewals of a vote it stored:
+/// each one is stored with the file synced and renamed, and no directory sync (a renewal comes
+/// every 5 s on every voter).
+#[test]
+fn clu_005_a_renewal_answered_by_a_voter_adds_no_directory_sync() {
+    for election_runs in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let c = voter(dir.path());
+        if election_runs {
+            start_election(&c);
+        }
+        let disk = Recorder::new();
+        with_disk(disk.clone(), || {
+            assert!(ask(&c, "node-c", 2).unwrap().granted);
+            assert_eq!(
+                disk.take(),
+                durable("ballot.tmp", "ballot.json"),
+                "the vote"
+            );
+            for _ in 0..3 {
+                // The lease end moves with the clock, so the renewal changes the ballot.
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                assert!(ask(&c, "node-c", 2).unwrap().granted);
+                assert_eq!(
+                    disk.take(),
+                    ["sync_file", "rename ballot.tmp ballot.json"],
+                    "a renewal, election running: {election_runs}"
+                );
+            }
+        });
+    }
+}
+
+/// REQ: CLU-005 (ADR-056) — what a power cut can leave: `ballot.json` holding the vote with the
+/// lease end of an earlier renewal (a later renewal's rename lost). A restarted voter doesn't
+/// read that lease end: its ballot is on another process's clock, so the lease it granted runs a
+/// full term from the restart, whatever the file says.
+#[test]
+fn clu_005_a_restarted_voter_ignores_the_lease_end_the_file_holds() {
+    let dir = tempfile::tempdir().unwrap();
+    let c = voter(dir.path());
+    c.identity
+        .save_ballot(&Ballot {
+            epoch: 2,
+            candidate: "node-c".into(),
+            lease_until_ms: 1,
+            clock: crate::clock::id().wrapping_add(2),
+        })
+        .unwrap();
+    let newer = ask(&c, "node-d", 3).unwrap();
+    assert!(
+        !newer.granted,
+        "node-c's lease runs a full term from the restart"
+    );
+    assert_eq!(newer.epoch, 2);
+    assert!(
+        ask(&c, "node-c", 2).unwrap().granted,
+        "its renewal is granted"
     );
 }
