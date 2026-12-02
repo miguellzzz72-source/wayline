@@ -142,6 +142,57 @@ fn dns_011_a_plan_that_ended_claims_nothing() {
     assert_eq!(kind(&claim(&env, &mut plan, &h, &key(1))), "stop");
 }
 
+/// REQ: DNS-011, NFR-004 (ADR-230) — a library ask that waits for its own plan's question outlasts it: when
+/// the question ends a little after the ask's own budget (a busy runtime fires the two timers in either
+/// order), the ask still returns after it, so that what the question's end sets (the member's hint) is set
+/// before the validation goes on. Here the budget is 100 ms and the question ends at 120 ms.
+#[tokio::test]
+async fn dns_011_an_ask_that_waits_for_its_plans_own_question_outlasts_it() {
+    use std::sync::atomic::AtomicBool;
+
+    use crate::dnssec::Claimed;
+    let stats = Arc::new(Stats::default());
+    let h = handle(&stats).with_budget_for_tests(Duration::from_millis(100));
+    let env = env(&stats, Duration::from_secs(5));
+    let inputs = PlanInputs {
+        env: env.clone(),
+        own: (NameBuf::from_presentation("own.example").unwrap(), 1),
+        anchors: Arc::from(Vec::<NameBuf>::new()),
+        proof_free: 8,
+        test_keys: Arc::from(Vec::<Candidate>::new()),
+    };
+    PLAN.scope(PlanSlot::new(inputs), async {
+        let led = PLAN
+            .with(
+                |slot| match claim(&env, &mut slot.plan.borrow_mut(), &h, &key(0)) {
+                    Claim::Led(led) => Some(led),
+                    _ => None,
+                },
+            )
+            .unwrap();
+        let ended = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&ended);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            flag.store(true, Ordering::SeqCst);
+            drop(led);
+        });
+        let got = h.claim(&key(0).key).await;
+        assert!(
+            ended.load(Ordering::SeqCst),
+            "the ask went on before its plan's question ended"
+        );
+        assert!(matches!(
+            got,
+            Claimed::Ask {
+                waited: Some(_),
+                ..
+            }
+        ));
+    })
+    .await;
+}
+
 /// A NOERROR answer of `len` bytes to `x. NS` that holds nothing the cache keeps (no answer or authority
 /// record: answered, not kept), made that long by an EDNS padding option.
 fn padded_answer(len: usize) -> Vec<u8> {

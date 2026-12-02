@@ -56,6 +56,12 @@ pub(crate) const PREFETCH_MIN_LEFT: Duration = crate::dnssec::MIN_RETRY;
 /// The ancestors of an owner whose NS the walk asks for have at least this many labels (the owner
 /// itself whatever it has): a top-level domain is left to the library.
 pub(crate) const PREFETCH_NS_MIN_LABELS: usize = 2;
+/// REQ: DNS-011, NFR-004 (ADR-230) — a library ask that waits for its own plan's question waits this much
+/// longer than the handle's budget. The question ends by its own deadline, the same budget counted from a
+/// moment before the ask began to wait, but on a busy runtime the two timers fire in either order: the
+/// ask must not give up before the question's group call has returned, because the member's failure
+/// is recorded (and its hint set) before that, and the validation goes on from what the ask returns.
+pub(crate) const PREFETCH_WAIT_MARGIN: Duration = Duration::from_millis(50);
 /// The bytes of answers a plan holds that the cache doesn't keep, for its validation's own ask of
 /// the key (each at most [`MAX_ANSWER`]): an answer beyond is dropped, and the library asks for itself.
 pub(crate) const PREFETCH_STASH_BYTES: usize = 16 * 1024;
@@ -286,6 +292,15 @@ impl Plan {
         let st = self.state.lock();
         st.claimed.iter().any(|c| c.key == *key && c.lead == lead)
             && (timed_out || st.failed.contains(&lead))
+    }
+
+    /// Whether `lead` is this plan's own leader of `key`.
+    fn owns(&self, key: &Key, lead: u64) -> bool {
+        self.state
+            .lock()
+            .claimed
+            .iter()
+            .any(|c| c.key == *key && c.lead == lead)
     }
 
     /// The answer of the plan's question for `key` that the cache didn't keep, once.
@@ -684,6 +699,26 @@ pub(crate) fn gave_up(key: &Key, lead: u64, timed_out: bool) -> bool {
             .unwrap_or(false)
     })
     .unwrap_or(false)
+}
+
+/// REQ: DNS-011, NFR-004 (ADR-230) — how much longer than its budget a library ask waits for the leader
+/// `lead` of `key`: [`PREFETCH_WAIT_MARGIN`] when it is the running validation's own plan's question for
+/// the key (which ends by its own deadline), nothing for any other leader (ADR-217).
+pub(crate) fn wait_margin(key: &Key, lead: u64) -> Duration {
+    let own = PLAN
+        .try_with(|slot| {
+            slot.plan
+                .try_borrow()
+                .ok()
+                .and_then(|p| p.as_ref().map(|p| p.owns(key, lead)))
+                .unwrap_or(false)
+        })
+        .unwrap_or(false);
+    if own {
+        PREFETCH_WAIT_MARGIN
+    } else {
+        Duration::ZERO
+    }
 }
 
 /// The error a library ask that waited for a failed question of the plan gets: as a failure of its

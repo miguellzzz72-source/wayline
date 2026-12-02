@@ -567,7 +567,7 @@ impl DnsHandle for GroupHandle {
 
 /// REQ: DNS-011, NFR-004 (ADR-217) — what claiming a question's slot in the question cache came to.
 #[allow(clippy::large_enum_variant)] // a value returned once per claim and taken apart at once
-enum Claimed {
+pub(crate) enum Claimed {
     /// A kept answer, or the outcome of the same question another validation was asking.
     Found(crate::dnssec_questions::Kept),
     /// Nothing: ask, and tell the validations waiting for the question its outcome through the
@@ -610,6 +610,13 @@ impl GroupHandle {
         }
     }
 
+    /// REQ: DNS-011 (ADR-230) — this handle with another budget, for the plan's unit tests.
+    #[cfg(test)]
+    pub(crate) fn with_budget_for_tests(mut self, budget: Duration) -> Self {
+        self.budget = budget;
+        self
+    }
+
     /// REQ: DNS-011, NFR-004 (ADR-217) — what the question cache has for `key` now (its lookup, for
     /// a claim that must not wait).
     pub(crate) fn lookup(&self, key: &Key) -> Lookup {
@@ -619,14 +626,17 @@ impl GroupHandle {
     /// REQ: DNS-011, NFR-004 (ADR-217) — the question cache's part of asking `key`: a kept answer,
     /// or the outcome of the same question in flight (waited for within the handle's budget), or the
     /// lead of asking it.
-    async fn claim(&self, key: &Key) -> Claimed {
+    pub(crate) async fn claim(&self, key: &Key) -> Claimed {
         match self.lookup(key) {
             Lookup::Hit(kept) => Claimed::Found(kept),
             // REQ: NFR-004 (ADR-217) — a question whose wait gave nothing (the one it waited
             // for failed) asks with its whole budget: the validation's own deadlines bound it.
             Lookup::Wait(outcome, leader) => {
                 let began = std::time::Instant::now();
-                match shared(outcome, self.budget).await {
+                // REQ: DNS-011, NFR-004 (ADR-230) — a wait for the validation's own plan's question
+                // outlasts it by a margin, so that the question's end is processed first.
+                let wait = self.budget + crate::dnssec_prefetch::wait_margin(key, leader);
+                match shared(outcome, wait).await {
                     Some(kept) => Claimed::Found(kept),
                     None => Claimed::Ask {
                         waited: Some(leader),
