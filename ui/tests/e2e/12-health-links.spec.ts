@@ -74,6 +74,7 @@ test('obs_040 the app registers the paths of its own table, and the wall and the
 
 test('obs_040 every place that follows a server link asks the one rule', () => {
   const must: [string, string][] = [
+    ['src/pages/ServiceHealth.svelte', 'appLink('],
     ['src/lib/dash/SmoothChart.svelte', 'appLink('],
     ['src/lib/components/Chart.svelte', 'appLink('],
     ['src/lib/components/HealthIcon.svelte', 'appLink('],

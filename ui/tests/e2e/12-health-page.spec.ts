@@ -144,7 +144,10 @@ test('obs_040 a degraded service says what is wrong, what cleared earlier, and t
   await expect(tile(page, 'nodes')).toHaveAttribute('data-level', 'healthy');
   await expect(page.getByTestId('mon-up-up:quad-one')).toContainText('Benched');
   await expect(page.getByTestId('mon-up-up:quad-one')).toContainText('benched on beta');
-  await expect(page.getByTestId('mon-up-up:quad-one').locator('.bad-text')).toHaveText(/93\.2%/);
+  // The page judges no colour of its own: a low success is a number, not a red one.
+  await expect(page.getByTestId('mon-up-up:quad-one')).toContainText('93.2%');
+  const colour = (id: string) => page.getByTestId(id).locator('.num').nth(1).evaluate((e) => getComputedStyle(e).color);
+  expect(await colour('mon-up-up:quad-one')).toBe(await colour('mon-up-up:fast-two'));
 });
 
 test('obs_040 a severe service is red with the octagon, and a tile can differ from the banner in the server own way', async ({ page }) => {
@@ -214,7 +217,7 @@ test('obs_040 every state of a node is said as measured: not heard from is never
   await expect(eta).toContainText('Answering');
   await expect(eta).toContainText('Older version: no history');
   await expect(eta).toContainText('differs from the primary');
-  await expect(eta.locator('.ver')).toHaveText('0.8.0');
+  await expect(eta.locator('.ver .vn')).toHaveText('0.8.0');
   await expect(page.getByTestId('mon-partial')).toContainText("eta didn't answer the cluster read");
   await expect(page.getByTestId('mon-partial')).toContainText('Their DNS state below comes from heartbeats.');
   // "no data" in the legend of a node whose numbers are missing, never a 0 or a flat line.
@@ -554,7 +557,7 @@ test('obs_040 every Look link is named by what it looks at, and the names of nod
   await expect(page.getByRole('link', { name: 'Look: Certificates: The certificate closest to expiry has 30 days left (cluster: 200)' })).toHaveAttribute('href', '#/settings?tab=system');
   // A name that stands alone is data.
   for (const name of ['alpha', 'beta', 'gamma', 'zeta', 'eta']) await expect(row(page, name).locator('strong')).toHaveAttribute('translate', 'no');
-  await expect(row(page, 'alpha').locator('.ver')).toHaveAttribute('translate', 'no');
+  await expect(row(page, 'alpha').locator('.ver .vn')).toHaveAttribute('translate', 'no');
   await expect(page.getByTestId('mon-up-up:quad-one').locator('strong')).toHaveAttribute('translate', 'no');
   await expect(page.getByTestId('mon-events').locator('li').first().locator('[translate="no"]')).toHaveCount(1);
   // The sentences of the changes and the checks of every known code.
@@ -579,7 +582,7 @@ test('obs_040 on a phone and in the dark nothing scrolls sideways, and the lesse
   await noOverflow();
   const more = page.locator('details.more');
   await expect(more).not.toHaveAttribute('open', /.*/);
-  await expect(more.locator('summary')).toHaveText('More charts');
+  await expect(more.locator('summary')).toHaveText('More charts: Latency, Active clients');
   await expect(page.getByTestId('mon-chart-latency')).toBeHidden();
   await more.locator('summary').click();
   await expect(page.getByTestId('mon-chart-latency')).toBeVisible();

@@ -4,7 +4,7 @@
   // 30 s while the tab is visible (`lib/health/overview.svelte.ts`), and works out nothing of its own: every level, tone and
   // verdict is a field of the answer, and every sentence is written from a code and its parameters (`lib/health/says.ts`).
   // `#/health?range=1h|6h|24h|7d`.
-  import { untrack } from 'svelte';
+  import { tick, untrack } from 'svelte';
   import SmoothChart from '../lib/dash/SmoothChart.svelte';
   import BreakerBadge from '../lib/components/BreakerBadge.svelte';
   import ErrorNote from '../lib/components/ErrorNote.svelte';
@@ -12,7 +12,7 @@
   import StatusGlyph from '../lib/health/StatusGlyph.svelte';
   import StateStrip from '../lib/health/StateStrip.svelte';
   import StripAxis from '../lib/health/StripAxis.svelte';
-  import { OverviewStore, UnreadableAnswer } from '../lib/health/overview.svelte';
+  import { OverviewStore, TimedOut, UnreadableAnswer } from '../lib/health/overview.svelte';
   import {
     RANGES,
     TRANSPORT,
@@ -37,6 +37,7 @@
   import { route, navigate } from '../lib/router.svelte';
   import { clock, duration, endsAt, num, pct, rate, short } from '../lib/format';
   import { keyed } from '../lib/keys';
+  import { appLink } from '../lib/routes';
   import { own, tr } from '../lib/i18n';
   const { t, tn } = tr('serviceHealth');
 
@@ -50,12 +51,18 @@
   });
   const go = (r: Range) => navigate('/health', { range: r }, true);
 
-  const answer = $derived(store.held[range]?.answer ?? null);
-  const common = $derived(answer?.common ?? null);
-  const full = $derived(answer?.kind === 'full' ? answer.o : null);
+  // The verdict and the five signals are read from the newest answer held, of any range; the evidence under them (charts, rows,
+  // changes) from the answer of the range shown. A range that is not held yet waits in its evidence and leaves the verdict alone.
+  const verdict = $derived(store.newest?.answer ?? null);
+  const common = $derived(verdict?.common ?? null);
+  const verdictFull = $derived(verdict?.kind === 'full' ? verdict.o : null);
   const status = $derived(common?.status ?? null);
   const sig = $derived(common?.signals ?? null);
-  const firstLoad = $derived(answer === null);
+  const firstLoad = $derived(verdict === null);
+  const answer = $derived(store.held[range]?.answer ?? null);
+  const full = $derived(answer?.kind === 'full' ? answer.o : null);
+  /** The range shown has no answer and the last request failed: said where its evidence would be, over the verdict that stays. */
+  const rangeFailed = $derived(!firstLoad && answer === null && !store.loading && store.error != null);
 
   // ---- Words
   const rangeWord: Record<Range, string> = { '1h': t('1 h'), '6h': t('6 h'), '24h': t('24 h'), '7d': t('7 d') };
@@ -71,17 +78,18 @@
   );
 
   // ---- The five signals (every level is the server's)
-  type Cell = { key: string; id: string; label: string; level: string | null; value: string; subs: Said[]; aria: string };
+  // `fold`: the tile's chart is in the fold of lesser charts (on a phone), which the tile opens.
+  type Cell = { key: string; id: string; fold: boolean; label: string; level: string | null; value: string; subs: Said[]; aria: string };
   const cells = $derived.by((): Cell[] => {
     const label = { res: t('Resolution'), lat: t('Latency p95'), nodes: t('Nodes'), ups: t('Upstreams'), cli: t('Active clients') };
-    const mk = (key: string, id: string, l: string, level: string | null, value: string, given: (string | Said)[]): Cell => {
+    const mk = (key: string, id: string, l: string, level: string | null, value: string, given: (string | Said)[], fold = false): Cell => {
       const subs = given.map((x): Said => (typeof x === 'string' ? { text: x, en: false } : x));
       const sub = subs.map((x) => x.text).join('; ');
       const aria = !sig ? t('{label}: {value}', { label: l, value }) : level ? t('{label}: {value}, {sub} ({level})', { label: l, value, sub, level: levelText(level) }) : t('{label}: {value}, {sub}', { label: l, value, sub });
-      return { key, id, label: l, level, value, subs, aria };
+      return { key, id, fold, label: l, level, value, subs, aria };
     };
     if (!sig) {
-      return [mk('resolution', 'mon-resolution', label.res, null, '–', []), mk('latency', 'mon-resolution', label.lat, null, '–', []), mk('nodes', 'mon-nodes', label.nodes, null, '–', []), mk('upstreams', 'mon-upstreams', label.ups, null, '–', []), mk('clients', 'mon-resolution', label.cli, null, '–', [])];
+      return [mk('resolution', 'mon-resolution', label.res, null, '–', []), mk('latency', 'mon-lat', label.lat, null, '–', [], true), mk('nodes', 'mon-nodes', label.nodes, null, '–', []), mk('upstreams', 'mon-upstreams', label.ups, null, '–', []), mk('clients', 'mon-cli', label.cli, null, '–', [], true)];
     }
     const r = sig.resolution;
     const noQueries = r.successPct == null || r.queries === 0;
@@ -96,11 +104,12 @@
     const l = sig.latency;
     const latency = mk(
       'latency',
-      'mon-resolution',
+      'mon-lat',
       label.lat,
       l.level,
       l.p95Ms == null ? '–' : estimate(l.p95Ms),
       l.p95Ms == null ? [t('no recent answers')] : [t('p50 {p50}', { p50: estimate(l.p50Ms) }), ...(l.targetMs != null && l.targetPct != null ? [t('objective: {targetPct}% under {targetMs} ms', { targetPct: num(l.targetPct), targetMs: num(l.targetMs) })] : [])],
+      true,
     );
     const n = sig.nodes;
     const worst = [
@@ -111,11 +120,11 @@
     ].filter(Boolean);
     const nodes = mk('nodes', 'mon-nodes', label.nodes, n.level, t('{n} of {total}', { n: n.answering, total: n.total }), worst.length ? worst.slice(0, 2) : [t('answering')]);
     const u = sig.upstreams;
-    const benchedRows = (full?.upstreams ?? []).filter((x) => x.configured && !x.folded && x.breaker !== 'closed');
+    const benchedRows = (verdictFull?.upstreams ?? []).filter((x) => x.configured && !x.folded && x.breaker !== 'closed');
     const benchedSub =
       u.benched === 0
         ? t('healthy')
-        : full && benchedRows.length === u.benched && benchedRows.length <= 2
+        : verdictFull && benchedRows.length === u.benched && benchedRows.length <= 2
           ? t('{names} benched', { names: benchedRows.map((x) => x.name).join(', ') })
           : t('{n} benched', { n: u.benched });
     const upstreams = mk('upstreams', 'mon-upstreams', label.ups, u.level, u.total === 0 ? '–' : t('{n} of {total}', { n: u.healthy, total: u.total }), u.total === 0 ? [t('none configured')] : [benchedSub]);
@@ -123,16 +132,25 @@
     const active = c.active == null ? '–' : c.saturated ? t('{n} or more', { n: num(c.active) }) : num(c.active);
     const clients = mk(
       'clients',
-      'mon-resolution',
+      'mon-cli',
       label.cli,
       null,
       c.available ? active : '–',
       c.available ? [c.peak == null ? t('now') : t('now · peak {peak}', { peak: num(c.peak) }), ...(c.masked ? [t('addresses, not devices')] : [])] : c.note ? [say(c.note, 'note')] : [],
+      true,
     );
     return [resolution, latency, nodes, upstreams, clients];
   });
-  const jump = (id: string) =>
-    document.getElementById(id)?.scrollIntoView({ behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth', block: 'start' });
+  /** Scrolls to the evidence of a tile; a tile whose chart is folded away opens the fold first. */
+  async function jump(c: Cell) {
+    if (c.fold && !moreOpen) {
+      moreOpen = true;
+      await tick();
+    }
+    // A chart that is not drawn (no answers recorded; the range still loading) leaves the tile going to the section's top.
+    const target = document.getElementById(c.id) ?? document.getElementById('mon-resolution');
+    target?.scrollIntoView({ behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth', block: 'start' });
+  }
 
   // ---- The verdict
   const level = $derived(status?.level ?? 'unknown');
@@ -140,7 +158,13 @@
   const missing = $derived(common?.missingNodes ?? []);
   const asOf = $derived(common ? clock(common.generatedUnixSeconds) : '');
   const announce = $derived(store.announced ? t('Service health: {level}. {headline}', { level: levelText(store.announced.level), headline: say(store.announced.headline, 'status').text }) : '');
-  const failedRead = $derived(store.error instanceof UnreadableAnswer ? new Error(t("The server's answer isn't a Service health overview")) : store.error);
+  const failedRead = $derived(
+    store.error instanceof UnreadableAnswer
+      ? new Error(t("The server's answer isn't a Service health overview"))
+      : store.error instanceof TimedOut
+        ? new Error(t("The server didn't answer within 30 s"))
+        : store.error,
+  );
 
   // ---- The evidence over the range
   const times = $derived(full?.times ?? []);
@@ -202,7 +226,7 @@
 
   // ---- Nodes
   const thisName = $derived(nodeRows.find((n) => n.thisNode)?.name ?? null);
-  const reasonOf = (name: string) => missing.find((m) => m.node === name)?.reason;
+  const reasonOf = (name: string) => (answer?.common.missingNodes ?? []).find((m) => m.node === name)?.reason;
   const histNote = (n: (typeof nodeRows)[number]): Said | null => {
     if (n.history === 'ok' || n.history === 'none') return null;
     if (n.history === 'older_version') return { text: t('Older version: no history'), en: false };
@@ -222,7 +246,6 @@
   const eventKeys = $derived(keyed(events, (e) => `${e.tMs}|${e.kind}|${e.node ?? ''}`));
   const shownEvents = $derived(showAll ? eventKeys : eventKeys.slice(0, 7));
   const checkKeys = $derived(keyed(full?.checks ?? [], (c) => c.key));
-  const safeHref = (h: string | null | undefined) => (typeof h === 'string' && h.startsWith('#/') ? h : null);
 
   // Phones: shorter charts, and the two charts that matter least behind "More charts".
   const phone = window.matchMedia('(max-width: 560px)');
@@ -251,11 +274,12 @@
       {#each shownEvents as k (k.key)}
         {@const e = k.item}
         {@const said = say(e, 'event')}
+        {@const link = appLink(e.href)}
         <li>
           <time class="muted small" datetime={new Date(e.tMs).toISOString()}>{when(e.tMs / 1000)}</time>
           <StatusGlyph level={levelTone(e.level)} size={14} />
           <span class="et">{@render sentence(said)}{#if e.node}<span class="muted small"><span class="sep" aria-hidden="true">·</span><span translate="no">{e.node}</span></span>{/if}</span>
-          {#if safeHref(e.href)}{@render look(e.href as string, said.text)}{/if}
+          {#if link}{@render look(link, said.text)}{/if}
         </li>
       {/each}
     </ol>
@@ -302,6 +326,9 @@
         {/if}
       </h2>
       {#if status}
+        {#if store.stale}
+          <p class="bd" data-testid="mon-stale"><StatusGlyph level="info" size={14} /><span>{t('Not refreshed since {time}', { time: asOf })}</span></p>
+        {/if}
         {#each keyed(status.detail ?? [], (d) => d.code) as d (d.key)}<p class="bd">{@render sentence(say(d.item, 'status'))}</p>{/each}
         {#if status.earlier}
           <p class="bi" data-testid="mon-earlier">
@@ -324,7 +351,7 @@
   <!-- 2. Five signals; each jumps to its evidence. -->
   <div class="signals" data-testid="mon-signals">
     {#each cells as c (c.key)}
-      <button type="button" class="sig" data-testid={`mon-signal-${c.key}`} data-level={c.level ?? undefined} onclick={() => jump(c.id)} aria-label={c.aria}>
+      <button type="button" class="sig" data-testid={`mon-signal-${c.key}`} data-level={c.level ?? undefined} onclick={() => void jump(c)} aria-label={c.aria}>
         <span class="sl">{#if c.level}<StatusGlyph level={levelTone(c.level)} size={14} />{/if}{c.label}</span>
         <span class="sv" class:bad={c.level === 'severe'} class:warn={c.level === 'degraded'}>{c.value}</span>
         {#each c.subs as sub, i (i)}<span class="ss" lang={lang(sub)}>{sub.text}</span>{/each}
@@ -339,8 +366,13 @@
   {/if}
 
   {#if !answer}
-    <!-- Nothing yet (or only a refusal): the charts' room is kept, so nothing moves when the answer arrives. -->
-    <div class="charts" aria-hidden="true"><div class="card chart wait"></div><div class="card chart wait"></div></div>
+    {#if rangeFailed}
+      <!-- The verdict above is the newest answer held: only this range's evidence could not be read. -->
+      <div data-testid="mon-range-error"><ErrorNote error={failedRead} /></div>
+    {:else}
+      <!-- Nothing yet: the charts' room is kept, so nothing moves when the answer arrives. -->
+      <div class="charts" aria-hidden="true"><div class="card chart wait"></div><div class="card chart wait"></div></div>
+    {/if}
   {:else if answer && !full}
     <div class="notice small" data-testid="mon-summary-only">{t("Only a summary was returned: the charts and tables aren't available.")}</div>
     <section class="sec" aria-labelledby="mon-ev-h">
@@ -374,14 +406,14 @@
             <SmoothChart title={t('Failed answers')} times={tt} series={failSeries} mode="line" height={chartH} maxPoints={pts} yMax={failMax} legendValue="last" axes="minimal" sync="mon" {markers} />
           </div>
           <details class="more" bind:open={moreOpen}>
-            <summary>{t('More charts')}</summary>
+            <summary>{t('More charts: Latency, Active clients')}</summary>
             <div class="charts inner">
-              <div class="card chart" data-testid="mon-chart-latency">
-                <h3>{t('Latency')} <span class="muted">{t('estimates')}</span></h3>
+              <div class="card chart" id="mon-lat" data-testid="mon-chart-latency">
+                <h3>{t('Latency')} <span class="muted">{t('estimates, in ms')}</span></h3>
                 <p class="sr-only">{spoken(cut(series?.p95Ms), estimate)}</p>
                 <SmoothChart title={t('Latency percentiles')} times={tt} series={latSeries} mode="line" height={chartH} maxPoints={pts} legendValue="last" format={estimate} axisFormat={short} axes="minimal" sync="mon" />
               </div>
-              <div class="card chart" data-testid="mon-chart-clients">
+              <div class="card chart" class:compact={!clientsOn} id="mon-cli" data-testid="mon-chart-clients">
                 <h3>{t('Active clients')} {#if clientsOn}<span class="muted">{step >= 3600 ? t('distinct devices per hour') : t('distinct devices per 5 min')}</span>{/if}</h3>
                 {#if clientsOn}
                   <p class="sr-only">{spoken(cut(series?.clients), num)}</p>
@@ -425,7 +457,7 @@
               </span>
               <span class="num"><span class="mlabel">{t('Now')} </span>{n.qpsNow == null ? '–' : t('{n}/s', { n: rate(n.qpsNow) })}</span>
               <span class="num"><span class="mlabel">{t('Lag')} </span>{n.role === 'primary' ? '—' : n.lagSeconds == null ? '–' : duration(n.lagSeconds)}</span>
-              <span class="ver muted small" translate="no">{n.version}</span>
+              <span class="ver muted small"><span class="mlabel">{t('Version')} </span><span class="vn" translate="no">{n.version}</span></span>
               <span class="notes muted small">
                 {#if n.versionDiffers}<span>{t('differs from the primary')}</span>{/if}
                 {#if n.observer && n.observer !== thisName}<span>{t('heard by {observer}', { observer: n.observer })}</span>{/if}
@@ -484,7 +516,7 @@
                 {#if u.benchedOn?.length}<span class="note warn-text small">{t('benched on {nodes}', { nodes: u.benchedOn.join(', ') })}</span>{/if}
               </span>
               <span class="num"><span class="mlabel">{t('Share')} </span>{pct(u.sharePct, 0)}</span>
-              <span class="num" class:bad-text={u.successPct != null && u.successPct < 95}><span class="mlabel">{t('Success')} </span>{u.successPct == null ? '–' : pct(u.successPct, u.successPct >= 99.95 || u.successPct === 0 ? 0 : 1)}</span>
+              <span class="num"><span class="mlabel">{t('Success')} </span>{u.successPct == null ? '–' : pct(u.successPct, u.successPct >= 99.95 || u.successPct === 0 ? 0 : 1)}</span>
               <span class="num"><span class="mlabel">{t('p95')} </span>{estimate(u.p95Ms)}</span>
             </li>
           {/each}
@@ -511,11 +543,12 @@
             {#each checkKeys as k (k.key)}
               {@const c = k.item}
               {@const said = say(c.value, 'check')}
+              {@const link = appLink(c.href)}
               <li data-testid={`mon-check-${c.key}`}>
                 <StatusGlyph level={levelTone(c.level)} size={15} />
                 <strong>{checkWord(c.key)}</strong>
                 <span class="cv muted">{@render sentence(said)}</span>
-                {#if safeHref(c.href)}{@render look(c.href, `${checkWord(c.key)}: ${said.text}`)}{/if}
+                {#if link}{@render look(link, `${checkWord(c.key)}: ${said.text}`)}{/if}
               </li>
             {/each}
           </ul>
@@ -567,6 +600,7 @@
     display: grid;
     gap: 3px;
     min-width: 0;
+    overflow-wrap: anywhere;
   }
   .btext p,
   .btext h2 {
@@ -590,6 +624,10 @@
     gap: 6px;
     align-items: center;
     color: var(--muted);
+  }
+  .bd > span,
+  .bi > span {
+    min-width: 0;
   }
   .bi {
     display: flex;
@@ -700,6 +738,12 @@
   .chart.wait {
     min-height: 230px;
   }
+  /* A signal that is not recorded: a heading and one line, not a chart's room. */
+  .chart.compact {
+    min-height: 0;
+    align-self: start;
+    padding-block-end: 10px;
+  }
   .clients-note {
     margin: 8px 0 0;
   }
@@ -712,6 +756,26 @@
     cursor: pointer;
     padding: 6px 0;
     color: var(--link);
+  }
+  .more > summary::before {
+    content: '';
+    display: inline-block;
+    inline-size: 7px;
+    block-size: 7px;
+    margin-inline-end: 10px;
+    border-inline-end: 2px solid currentcolor;
+    border-block-end: 2px solid currentcolor;
+    transform: translateY(-2px) rotate(-45deg);
+    transition: transform 0.15s;
+  }
+  .more[open] > summary::before {
+    transform: translateY(-2px) rotate(45deg);
+  }
+  .more > summary:dir(rtl)::before {
+    transform: translateY(-2px) rotate(45deg);
+  }
+  .more[open] > summary:dir(rtl)::before {
+    transform: translateY(-2px) rotate(-45deg);
   }
   .more .inner {
     margin-top: 0;
@@ -750,6 +814,11 @@
     align-items: center;
     gap: 4px 8px;
     min-width: 0;
+  }
+  .who strong,
+  .notes span {
+    min-width: 0;
+    overflow-wrap: anywhere;
   }
   .st {
     display: inline-flex;
@@ -794,10 +863,8 @@
   .warn-text {
     color: var(--warn-strong);
   }
-  .bad-text {
-    color: var(--bad-strong);
-  }
   .num {
+    position: relative;
     font-variant-numeric: tabular-nums;
     white-space: nowrap;
   }
@@ -807,6 +874,7 @@
     font-size: 12px;
   }
   .ver {
+    position: relative;
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
@@ -853,7 +921,7 @@
   }
   .events time {
     flex: none;
-    width: 76px;
+    min-inline-size: 76px;
     font-variant-numeric: tabular-nums;
   }
   .et,
@@ -864,10 +932,11 @@
   }
   .checks li {
     display: grid;
-    grid-template-columns: auto 104px minmax(0, 1fr) auto;
+    grid-template-columns: auto minmax(104px, 11rem) minmax(0, 1fr) auto;
   }
   .checks strong {
-    width: 104px;
+    min-width: 0;
+    overflow-wrap: anywhere;
     font-weight: 600;
   }
   .look {
@@ -889,10 +958,10 @@
       grid-column: 1 / -1;
     }
     .nodes .row {
-      grid-template-columns: minmax(170px, 1.4fr) minmax(140px, 1.2fr) 84px 64px;
+      grid-template-columns: minmax(170px, 1.4fr) minmax(140px, 1.2fr) minmax(84px, max-content) minmax(64px, max-content);
     }
     .ups .row {
-      grid-template-columns: minmax(200px, 1fr) 56px 64px 80px;
+      grid-template-columns: minmax(200px, 1fr) minmax(56px, max-content) minmax(64px, max-content) minmax(80px, max-content);
     }
     .row.head {
       display: grid;
@@ -907,8 +976,15 @@
     .num {
       text-align: end;
     }
+    /* The column heads say what a figure is, so the words are not drawn here; a screen reader still hears them. */
     .mlabel {
-      display: none;
+      position: absolute;
+      inline-size: 1px;
+      block-size: 1px;
+      margin: 0;
+      overflow: hidden;
+      clip-path: inset(50%);
+      white-space: nowrap;
     }
     .ver {
       display: none;
@@ -929,7 +1005,7 @@
       border-inline-start: 0;
     }
     .nodes .row {
-      grid-template-columns: minmax(200px, 1.4fr) minmax(160px, 1.2fr) 84px 64px 130px;
+      grid-template-columns: minmax(200px, 1.4fr) minmax(160px, 1.2fr) minmax(84px, max-content) minmax(64px, max-content) minmax(130px, 11rem);
     }
     .ver {
       display: block;
@@ -966,7 +1042,7 @@
       display: block;
     }
     .events time {
-      width: 66px;
+      min-inline-size: 66px;
     }
     .checks li {
       grid-template-columns: auto minmax(0, 1fr) auto;
@@ -980,7 +1056,6 @@
     }
     .checks strong {
       grid-area: l;
-      width: auto;
     }
     .checks .cv {
       grid-area: v;
