@@ -968,6 +968,16 @@ pub struct ClientInfo {
     pub identity: Option<DeviceIdentity>,
 }
 
+impl ClientInfo {
+    /// REQ: AGT-004 (ADR-231) — whether `group` is one of the device's `groups` or of its
+    /// `effective_groups`: the test that decides which devices a group-restricted token is shown
+    /// (`GET /clients`), and so which ones it may know exist.
+    #[must_use]
+    pub fn in_group(&self, group: &str) -> bool {
+        self.groups.iter().any(|x| x == group) || self.effective_groups.iter().any(|x| x == group)
+    }
+}
+
 /// REQ: OBS-025 (T13.3, ADR-117) — what a device looks like: a guess from its MAC vendor,
 /// the names it announces, and the domains it talks to, or what it was set to be.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, ToSchema)]

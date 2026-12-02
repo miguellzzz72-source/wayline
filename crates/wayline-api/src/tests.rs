@@ -19,6 +19,10 @@ struct Fake {
     map_taken: std::sync::atomic::AtomicBool,
     /// REQ: OBS-010 (ADR-179) — each managed write's name and whether an admin made it.
     by_admin: Mutex<Vec<(String, bool)>>,
+    /// REQ: AGT-004 (ADR-231) — the configured devices `clients()` lists (one with an `id:` key
+    /// is a device recognized by client ID), and how many times the list was read.
+    devices: Mutex<Vec<ClientInfo>>,
+    client_reads: std::sync::atomic::AtomicUsize,
 }
 
 /// The one finding the fake reports.
@@ -321,7 +325,20 @@ impl Backend for Fake {
         Vec::new()
     }
     fn clients(&self) -> Vec<ClientInfo> {
-        Vec::new()
+        self.client_reads
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.devices.lock().unwrap().clone()
+    }
+    fn client_id_device(&self, client: &str) -> Option<(IpAddr, String)> {
+        self.devices
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|d| {
+                d.name.eq_ignore_ascii_case(client.trim())
+                    && d.matches.iter().any(|m| m.starts_with("id:"))
+            })
+            .map(|d| (IpAddr::V6(std::net::Ipv6Addr::LOCALHOST), d.name.clone()))
     }
     fn upstreams(&self) -> Vec<UpstreamInfo> {
         Vec::new()
@@ -989,6 +1006,100 @@ async fn obs_016_slo_over_http() {
     );
     let (s, _, _) = get(&app, "/api/v1/stats/slo?scope=bogus").await;
     assert_eq!(s, StatusCode::BAD_REQUEST);
+}
+
+/// A configured device recognized by client ID (`id:` key), in `groups` and, when it has none of
+/// its own, in the `effective` ones.
+fn device(name: &str, groups: &[&str], effective: &[&str]) -> ClientInfo {
+    ClientInfo {
+        name: name.to_owned(),
+        matches: vec![format!("id:fake-{name}")],
+        groups: groups.iter().map(|g| (*g).to_owned()).collect(),
+        source: "file".to_owned(),
+        effective_groups: effective.iter().map(|g| (*g).to_owned()).collect(),
+        groups_from: "device".to_owned(),
+        kind: None,
+        identity: None,
+    }
+}
+
+// REQ: AGT-004, API-010 (ADR-231) — what a group-restricted token's `client` costs doesn't say
+// whether it names a device: the device list (a read of every node in a cluster) is read once for a
+// device in its group, a device outside it and a string that is no device alike, and not at all
+// for an address or a client ID (refused first); an unrestricted token never reads it. The status
+// of a device outside the group is the status of a string that is no device, on `/queries` and on
+// `/stats/top`.
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn agt_004_a_restricted_tokens_client_costs_one_device_list_read_whatever_it_names() {
+    let (app, fake) = app();
+    fake.devices.lock().unwrap().extend([
+        device("dev-a", &["adults", "kids"], &["adults", "kids"]),
+        device("dev-b", &["adults"], &["adults"]),
+        device("dev-c", &[], &["kids"]),
+    ]);
+    let (s, _, v) = send(
+        &app,
+        app.signed_in(
+            "POST",
+            "/api/v1/tokens",
+            serde_json::json!({"name": "kids-helper", "kind": "agent",
+                "scopes": ["querylog:read", "analytics:read"], "group": "kids"}),
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    let kids = v["token"].as_str().unwrap().to_owned();
+    let reads = || fake.client_reads.load(std::sync::atomic::Ordering::SeqCst);
+    let ask = |uri: String, bearer: String| {
+        let req = Request::get(uri)
+            .header("authorization", format!("Bearer {bearer}"))
+            .body(Body::empty())
+            .unwrap();
+        send(&app, req)
+    };
+    for route in [
+        "/api/v1/queries?client=",
+        "/api/v1/stats/top?kind=domains&client=",
+    ] {
+        let mut statuses = std::collections::BTreeMap::new();
+        for (name, expect) in [
+            ("dev-a", 1),
+            ("dev-b", 1),
+            ("dev-c", 1),
+            ("no-such-device", 1),
+            ("10.0.0.1", 0),
+            ("id:fake-dev-a", 0),
+        ] {
+            let before = reads();
+            let (s, _, _) = ask(format!("{route}{name}"), kids.clone()).await;
+            assert_eq!(
+                reads() - before,
+                expect,
+                "{route}{name}: reads of the device list"
+            );
+            statuses.insert(name, s);
+        }
+        assert_eq!(
+            statuses["dev-b"], statuses["no-such-device"],
+            "{route}: a device outside the group answers as a string that is no device"
+        );
+        if route.contains("queries") {
+            for visible in ["dev-a", "dev-c"] {
+                assert_eq!(
+                    statuses[visible],
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "{visible}"
+                );
+            }
+            assert_eq!(statuses["dev-b"], StatusCode::OK);
+        }
+        assert_eq!(statuses["id:fake-dev-a"], StatusCode::UNPROCESSABLE_ENTITY);
+        // An unrestricted token (the admin's) never reads the list for this.
+        let before = reads();
+        let (_, _, _) = ask(format!("{route}dev-b"), app.bearer.clone()).await;
+        assert_eq!(reads() - before, 0, "{route}: an unrestricted token");
+    }
 }
 
 // REQ: AGT-004, AGT-005, AGT-009 — an agent token over HTTP: its scopes and nothing else,
