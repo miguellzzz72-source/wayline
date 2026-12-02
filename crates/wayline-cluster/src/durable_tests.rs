@@ -757,3 +757,113 @@ fn clu_005_a_restarted_voter_ignores_the_lease_end_the_file_holds() {
         "its renewal is granted"
     );
 }
+
+// ---- a vote record that can't be read ----
+
+/// The ways `ballot.json` is found damaged.
+const DAMAGES: [&str; 4] = ["a directory", "garbage", "cut off", "empty"];
+
+/// Takes `ballot.json` away (a file, or a directory in its place).
+fn clear_record(c: &Cluster) {
+    let file = c.identity.dir.join("ballot.json");
+    if file.is_dir() {
+        std::fs::remove_dir(&file).unwrap();
+    } else {
+        let _ = std::fs::remove_file(&file);
+    }
+}
+
+/// Puts a damaged vote record where `ballot.json` was.
+fn damage_record(c: &Cluster, how: &str) {
+    clear_record(c);
+    let file = c.identity.dir.join("ballot.json");
+    match how {
+        "a directory" => std::fs::create_dir(&file).unwrap(),
+        "garbage" => std::fs::write(&file, b"\x00\xffnot a vote record").unwrap(),
+        "cut off" => {
+            let whole = serde_json::to_vec(&Ballot {
+                epoch: 2,
+                candidate: "node-c".into(),
+                lease_until_ms: 1_000,
+                clock: 7,
+            })
+            .unwrap();
+            std::fs::write(&file, &whole[..whole.len() - 9]).unwrap();
+        }
+        "empty" => std::fs::write(&file, b"").unwrap(),
+        other => unreachable!("no such damage: {other}"),
+    }
+}
+
+/// REQ: CLU-005 (ADR-056) — a voter whose vote record can't be read doesn't vote: it refuses a
+/// pre-vote and a vote at an epoch it has never seen, and at the epoch it voted in (another
+/// candidate, and the one it voted for), whatever the damage; it takes none of these for the
+/// answer of a node that never voted, and changes nothing on disk.
+#[test]
+fn clu_005_a_voter_whose_vote_record_cannot_be_read_does_not_vote() {
+    for how in DAMAGES {
+        let dir = tempfile::tempdir().unwrap();
+        let c = voter(dir.path());
+        assert!(
+            ask(&c, "node-c", 2).unwrap().granted,
+            "the vote before the damage"
+        );
+        damage_record(&c, how);
+        let file = c.identity.dir.join("ballot.json");
+        let before = std::fs::read(&file).ok();
+        // (candidate, epoch, pre-vote): an epoch it has never seen, as a pre-vote and as a vote;
+        // the epoch it voted in, by another candidate and by the one it voted for.
+        for (who, epoch, pre) in [
+            ("node-d", 5, true),
+            ("node-d", 5, false),
+            ("node-d", 2, false),
+            ("node-c", 2, false),
+            ("node-c", 2, true),
+        ] {
+            let err = ask_with(&c, who, epoch, pre).unwrap_err();
+            assert!(
+                err.contains("can't read its vote record") && err.contains("ballot.json"),
+                "{how}: {who} asks for {epoch} (pre-vote {pre}): {err}"
+            );
+        }
+        assert_eq!(
+            std::fs::read(&file).ok(),
+            before,
+            "{how}: nothing was written"
+        );
+        assert_eq!(file.is_dir(), how == "a directory", "{how}");
+    }
+}
+
+/// REQ: CLU-005 (ADR-056) — a node with no vote record at all (a new one) votes as it always
+/// has, and stores the vote it gives.
+#[test]
+fn clu_005_a_voter_with_no_vote_record_votes_as_a_new_node_does() {
+    let dir = tempfile::tempdir().unwrap();
+    let c = voter(dir.path());
+    clear_record(&c);
+    assert!(ask(&c, "node-c", 2).unwrap().granted);
+    assert_eq!(c.identity.ballot().candidate, "node-c");
+    let other = ask(&c, "node-d", 2).unwrap();
+    assert!(!other.granted, "one vote per epoch");
+}
+
+/// REQ: CLU-005 (ADR-056) — a voter takes its vote record up again by itself: once the file
+/// reads, it answers, and honours the vote the file holds.
+#[test]
+fn clu_005_a_voter_answers_again_once_its_vote_record_reads() {
+    for how in DAMAGES {
+        let dir = tempfile::tempdir().unwrap();
+        let c = voter(dir.path());
+        damage_record(&c, how);
+        assert!(ask(&c, "node-c", 2).is_err(), "{how}");
+        // The record is put right: it holds node-c's vote in epoch 2 (a lease end far ahead on
+        // this process's clock).
+        clear_record(&c);
+        hold(&c, 2, "node-c", u64::MAX / 2, crate::clock::id());
+        let other = ask(&c, "node-d", 2).unwrap();
+        assert!(!other.granted, "{how}: node-c's vote is honoured");
+        assert_eq!(other.epoch, 2);
+        assert!(ask(&c, "node-c", 2).unwrap().granted, "{how}");
+    }
+}
