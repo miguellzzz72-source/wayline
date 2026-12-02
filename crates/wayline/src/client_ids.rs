@@ -241,8 +241,10 @@ pub(crate) fn record_stop(history: &History, data_dir: &Path, at_us: u64) {
 
 /// REQ: OBS-004 (ADR-218, ADR-040; ADR-231) — a reload: the pipeline takes the new policy, then the
 /// device list in force is recorded in the history. The time is taken before the pipeline swaps the
-/// list in, as the analytics take theirs (`Pipeline::reload`), so the history's span starts no later
-/// than the analytics': a row logged between the two is never read through the old list.
+/// list in, so the history's span starts no later than the analytics' (which take theirs inside
+/// `Pipeline::reload`, after its wait for the aggregates). A row identified under the old list in the
+/// interval between the two stamps (the length of that wait) is read through the new span, and the
+/// one-second guard of [`Spans::key_at`] leaves it unnamed where the two lists give different keys.
 pub(crate) fn apply_reload(
     pipeline: &crate::pipeline::Pipeline,
     history: &History,
