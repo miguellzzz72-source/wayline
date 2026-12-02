@@ -7,6 +7,7 @@
 
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use wayline_config::Config;
@@ -130,44 +131,39 @@ pub(crate) fn spawn(
             let d = Arc::clone(&db);
             let purge = t.saturating_sub(purged_at) >= 3600;
             let result = tokio::task::spawn_blocking(move || {
-                d.put_minutes(&rows)?;
-                // REQ: OBS-041 — after the minutes: a slot's set goes to its last stored row.
-                let attached = attach_client_sets(&d, &sets)?;
-                if let Some((h, (tops, lat))) = &backfill
-                    && d.latency(*h)?.is_empty()
-                    && d.top(*h, "domains", 1)?.is_empty()
-                {
-                    let tops: Vec<(&str, Vec<TopRow>)> =
-                        tops.iter().map(|(k, v)| (*k, v.clone())).collect();
-                    d.put_hour_extras(*h, &tops, lat)?;
-                }
-                if let Some((h, (tops, lat))) = &extras {
-                    let tops: Vec<(&str, Vec<TopRow>)> =
-                        tops.iter().map(|(k, v)| (*k, v.clone())).collect();
-                    d.put_hour_extras(*h, &tops, lat)?;
-                }
-                let removed = if purge { d.purge(t)? } else { 0 };
-                Ok::<_, wayline_store::state::StateError>((
-                    extras.map(|(h, _)| h),
-                    removed,
-                    attached,
-                ))
+                flush(
+                    &d,
+                    &rows,
+                    &sets,
+                    backfill.as_ref(),
+                    extras.as_ref(),
+                    purge.then_some(t),
+                )
             })
             .await;
             // REQ: OBS-040 (ADR-225) — a failed flush is counted; three in a row make this node's
             // history unavailable until one works.
             crate::rollup_errors::global().flushed(matches!(result, Ok(Ok(_))));
             match result {
-                Ok(Ok((hour, removed, attached))) => {
+                Ok(Ok(done)) => {
                     flushed_to = done_to;
-                    attached_to = attached.or(attached_to);
-                    if hour.is_some() {
-                        extras_for = hour;
+                    // REQ: OBS-041 — the sets are optional: what became of them is counted and said,
+                    // and never fails the flush.
+                    attached_to = note_sets(
+                        &done.attached,
+                        done.sets_unreadable,
+                        done.sets_not_purged,
+                        crate::rollup_errors::global(),
+                        &SETS_LOGGED,
+                    )
+                    .or(attached_to);
+                    if done.extras_hour.is_some() {
+                        extras_for = done.extras_hour;
                     }
                     if purge {
                         purged_at = t;
-                        if removed > 0 {
-                            info!(rows = removed, "rollups: retention removed old rows");
+                        if done.removed > 0 {
+                            info!(rows = done.removed, "rollups: retention removed old rows");
                         }
                     }
                 }
@@ -178,20 +174,176 @@ pub(crate) fn spawn(
     })
 }
 
+/// What one flush did.
+struct Flushed {
+    /// The hour whose lists were written.
+    extras_hour: Option<u64>,
+    /// Rows the retention removed.
+    removed: u64,
+    /// What came of the closed slots' sets (never an error of the flush itself).
+    attached: Result<Attached, wayline_store::state::StateError>,
+    /// Hours written without their count of distinct clients: the table of sets couldn't be read.
+    sets_unreadable: u64,
+    /// Times the retention couldn't remove old sets (the rest of it was applied).
+    sets_not_purged: u64,
+}
+
+/// One flush on the blocking thread: the minutes (and the hours and days they fall in), the
+/// hour's lists, the retention (`purge_at` is the time to apply it at, when it is due), and the
+/// closed slots' sets. The minutes and lists come first and a failure there fails the flush; the
+/// sets are optional (REQ: OBS-041, AGENTS rule 5), so what goes wrong with them is returned, never
+/// raised, and does not hold back anything else.
+fn flush(
+    d: &Rollups,
+    rows: &[(u64, wayline_telemetry::agg::Counts)],
+    sets: &[wayline_telemetry::client_slots::ClosedSlot],
+    backfill: Option<&(u64, Extras)>,
+    extras: Option<&(u64, Extras)>,
+    purge_at: Option<u64>,
+) -> Result<Flushed, wayline_store::state::StateError> {
+    d.put_minutes(rows)?;
+    // REQ: OBS-041 — right after the minutes: whatever goes wrong with a slot's set is returned
+    // below, and holds nothing else back.
+    let attached = attach_client_sets(d, sets);
+    if let Some((h, (tops, lat))) = backfill
+        && d.latency(*h)?.is_empty()
+        && d.top(*h, "domains", 1)?.is_empty()
+    {
+        let tops: Vec<(&str, Vec<TopRow>)> = tops.iter().map(|(k, v)| (*k, v.clone())).collect();
+        d.put_hour_extras(*h, &tops, lat)?;
+    }
+    if let Some((h, (tops, lat))) = extras {
+        let tops: Vec<(&str, Vec<TopRow>)> = tops.iter().map(|(k, v)| (*k, v.clone())).collect();
+        d.put_hour_extras(*h, &tops, lat)?;
+    }
+    let removed = match purge_at {
+        Some(t) => d.purge(t)?,
+        None => 0,
+    };
+    Ok(Flushed {
+        extras_hour: extras.map(|(h, _)| *h),
+        removed,
+        attached,
+        sets_unreadable: d.take_set_read_errors(),
+        sets_not_purged: d.take_set_purge_errors(),
+    })
+}
+
+/// What came of writing a batch of sets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Attached {
+    /// The newest slot of the batch: every slot of it is done with, a refused one included (it
+    /// would be refused again).
+    pub(crate) newest: Option<u64>,
+    /// How many of the batch the store refused (not one valid set).
+    pub(crate) refused: usize,
+}
+
 /// REQ: OBS-041 (ADR-225 decision 15) — writes the sets of the closed slots `sets` (oldest first)
-/// to the database, each as its slot's row in `client_set`, whatever minutes this flush wrote.
-/// Returns the newest slot written, or the first error (nothing after it is written, and the
-/// caller asks again for the same slots: a set is written in place).
+/// to the database, each as its slot's row in `client_set`, whatever minutes this flush wrote, in
+/// one transaction: all of them or, on an error, none (the caller asks again for the same slots: a
+/// set is written in place).
 pub(crate) fn attach_client_sets(
     db: &Rollups,
     sets: &[wayline_telemetry::client_slots::ClosedSlot],
-) -> Result<Option<u64>, wayline_store::state::StateError> {
-    let mut newest = None;
-    for s in sets {
-        db.put_client_set(s.slot * wayline_telemetry::last_hour::SLOT_S, &s.section)?;
-        newest = Some(s.slot);
+) -> Result<Attached, wayline_store::state::StateError> {
+    let batch: Vec<(u64, &[u8])> = sets
+        .iter()
+        .map(|s| {
+            (
+                s.slot * wayline_telemetry::last_hour::SLOT_S,
+                &s.section[..],
+            )
+        })
+        .collect();
+    let refused = db.put_client_sets(&batch)?;
+    Ok(Attached {
+        newest: sets.last().map(|s| s.slot),
+        refused,
+    })
+}
+
+/// Which causes of a set not being kept were said in the log already: each is said once while it
+/// lasts (the writer runs every minute) and again if it comes back after a flush without it.
+#[derive(Debug)]
+pub(crate) struct SetsLogged {
+    refused: AtomicBool,
+    unreadable: AtomicBool,
+    failed: AtomicBool,
+    not_purged: AtomicBool,
+}
+
+impl SetsLogged {
+    pub(crate) const fn new() -> Self {
+        Self {
+            refused: AtomicBool::new(false),
+            unreadable: AtomicBool::new(false),
+            failed: AtomicBool::new(false),
+            not_purged: AtomicBool::new(false),
+        }
     }
-    Ok(newest)
+}
+
+static SETS_LOGGED: SetsLogged = SetsLogged::new();
+
+/// REQ: OBS-041 — counts, and says once per cause, what became of the sets of a flush: sets the
+/// store refused and sets it could not store count as write errors, hours written without their
+/// count because the table could not be read as read errors (`wayline_rollup_errors_total{op}`),
+/// none of them as a failed flush (the minutes were written). Returns the newest slot the database
+/// is done with, to ask for the ones after it next time.
+fn note_sets(
+    attached: &Result<Attached, wayline_store::state::StateError>,
+    sets_unreadable: u64,
+    sets_not_purged: u64,
+    errors: &crate::rollup_errors::RollupErrors,
+    logged: &SetsLogged,
+) -> Option<u64> {
+    let newest = match attached {
+        Ok(a) => {
+            logged.failed.store(false, Ordering::Relaxed);
+            if a.refused > 0 {
+                errors.sets_not_written(u64::try_from(a.refused).unwrap_or(u64::MAX));
+                if !logged.refused.swap(true, Ordering::Relaxed) {
+                    warn!(
+                        sets = a.refused,
+                        "rollups: the store refused a closed slot's set of clients; it is dropped"
+                    );
+                }
+            }
+            a.newest
+        }
+        Err(e) => {
+            errors.sets_not_written(1);
+            if !logged.failed.swap(true, Ordering::Relaxed) {
+                warn!(
+                    "rollups: the sets of distinct clients couldn't be stored, the minutes were: {e}"
+                );
+            }
+            None
+        }
+    };
+    if sets_unreadable > 0 {
+        errors.sets_not_read(sets_unreadable);
+        if !logged.unreadable.swap(true, Ordering::Relaxed) {
+            warn!(
+                hours = sets_unreadable,
+                "rollups: the sets of distinct clients couldn't be read; the hours are stored without their count"
+            );
+        }
+    } else {
+        logged.unreadable.store(false, Ordering::Relaxed);
+    }
+    if sets_not_purged > 0 {
+        errors.sets_not_written(sets_not_purged);
+        if !logged.not_purged.swap(true, Ordering::Relaxed) {
+            warn!(
+                "rollups: the retention couldn't remove old sets of distinct clients; the rest of it was applied"
+            );
+        }
+    } else {
+        logged.not_purged.store(false, Ordering::Relaxed);
+    }
+    newest
 }
 
 /// REQ: OBS-027 — this process's upstream names by ID (index 0 is "no upstream").
@@ -518,7 +670,13 @@ mod tests {
             let attached = attach_client_sets(&db, &sets).unwrap();
             let held = db.client_sets(at(0, 0), at(1, 0)).unwrap();
             if level == 0 {
-                assert_eq!(attached, Some(S0));
+                assert_eq!(
+                    attached,
+                    Attached {
+                        newest: Some(S0),
+                        refused: 0
+                    }
+                );
                 assert_eq!(
                     held.sets.len(),
                     1,
@@ -542,7 +700,7 @@ mod tests {
                 );
             } else {
                 assert!(
-                    sets.is_empty() && attached.is_none(),
+                    sets.is_empty() && attached.newest.is_none(),
                     "nothing is built at level 2"
                 );
                 assert!(
@@ -557,5 +715,223 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A closed slot of the clients `ids`, as the thread closes it.
+    fn closed(
+        slot: u64,
+        ids: std::ops::Range<u32>,
+    ) -> wayline_telemetry::client_slots::ClosedSlot {
+        use wayline_telemetry::client_key::ClientKey;
+        use wayline_telemetry::clients::{Sketch, encode_section};
+        let key = ClientKey::derive(&[5u8; 32]);
+        let mut sketch = Sketch::new();
+        for i in ids {
+            let mut a = [0u8; 16];
+            a[12..].copy_from_slice(&i.to_be_bytes());
+            sketch.insert_hash(key.hash(&a));
+        }
+        wayline_telemetry::client_slots::ClosedSlot {
+            slot,
+            n: sketch.estimate(),
+            section: encode_section(key.kid(), 0, &sketch).into_boxed_slice(),
+        }
+    }
+
+    /// How many warnings `f` logs.
+    fn warnings_in(f: impl FnOnce()) -> u32 {
+        use tracing_subscriber::layer::SubscriberExt as _;
+        #[derive(Clone, Default)]
+        struct Warnings(Arc<std::sync::Mutex<u32>>);
+        impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Warnings {
+            fn on_event(
+                &self,
+                e: &tracing::Event<'_>,
+                _: tracing_subscriber::layer::Context<'_, S>,
+            ) {
+                if *e.metadata().level() == tracing::Level::WARN
+                    && let Ok(mut n) = self.0.lock()
+                {
+                    *n += 1;
+                }
+            }
+        }
+        let seen = Warnings::default();
+        tracing::subscriber::with_default(tracing_subscriber::registry().with(seen.clone()), f);
+        seen.0.lock().map_or(0, |n| *n)
+    }
+
+    /// REQ: OBS-041 — a set the store refuses (it can only mean a bug in what the thread built) is
+    /// dropped, not retried: it is counted as a write error every time one is met, said once in
+    /// the log, the sets around it are stored, and the writer moves on past it.
+    #[test]
+    fn obs_041_a_refused_set_is_counted_and_said_once() {
+        use crate::rollup_errors::{Op, RollupErrors};
+        let db = Rollups::in_memory().unwrap();
+        let errors = RollupErrors::new();
+        let logged = SetsLogged::new();
+        let bad = wayline_telemetry::client_slots::ClosedSlot {
+            slot: 6_000_001,
+            n: 1,
+            section: vec![1u8, 2, 3].into_boxed_slice(),
+        };
+        let sets = [closed(6_000_000, 0..20), bad, closed(6_000_002, 0..25)];
+        let said = warnings_in(|| {
+            for _ in 0..3 {
+                let attached = attach_client_sets(&db, &sets);
+                assert_eq!(
+                    attached.as_ref().ok().map(|a| a.refused),
+                    Some(1),
+                    "{attached:?}"
+                );
+                assert_eq!(
+                    note_sets(&attached, 0, 0, &errors, &logged),
+                    Some(6_000_002),
+                    "the writer moves past the refused set"
+                );
+            }
+        });
+        assert_eq!(
+            said, 1,
+            "the refusal is said once, however often it happens"
+        );
+        assert_eq!(errors.count(Op::Write), 3, "and counted every time");
+        assert_eq!(errors.count(Op::Read), 0);
+        assert!(
+            errors.unavailable(0).is_none(),
+            "history stays available: the flush worked"
+        );
+        let held = db.client_sets(0, u64::MAX / 2).unwrap();
+        assert_eq!(
+            held.sets.iter().map(|(s, _)| *s).collect::<Vec<_>>(),
+            [6_000_000 * 300, 6_000_002 * 300],
+            "the sets around it are stored"
+        );
+    }
+
+    /// The start of an hour of the tests below (a UTC midnight).
+    const H0: u64 = 1_791_072_000;
+
+    /// A flush of a database whose table of sets is gone: one minute, the previous hour's lists, the
+    /// retention (with a minute older than it to remove) and one closed slot's set.
+    fn flush_without_the_table_of_sets() -> (tempfile::TempDir, Rollups, Flushed) {
+        use wayline_telemetry::agg::Counts;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rollups.db");
+        let db = Rollups::open(&path).unwrap();
+        let minute = |total| Counts {
+            total,
+            ..Counts::default()
+        };
+        db.put_minutes(&[(H0 - 9 * 86_400, minute(2))]).unwrap();
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute_batch("DROP TABLE client_set")
+            .unwrap();
+        let extras = Some((
+            H0,
+            (
+                vec![(
+                    "domains",
+                    vec![TopRow {
+                        key: "a.example".into(),
+                        count: 3,
+                        error: 0,
+                    }],
+                )],
+                Vec::new(),
+            ),
+        ));
+        let done = flush(
+            &db,
+            &[(H0 + 60, minute(4))],
+            &[closed(H0 / 300, 0..20)],
+            None,
+            extras.as_ref(),
+            Some(H0 + 60),
+        )
+        .unwrap();
+        (dir, db, done)
+    }
+
+    /// REQ: OBS-041 (AGENTS rule 5) — the table of sets fails: the flush writes its minutes, the
+    /// hour's lists and the retention all the same, and says what it could not do with the sets.
+    #[test]
+    fn obs_041_a_failing_set_table_holds_nothing_else_back() {
+        use wayline_store::rollup::Level;
+        let (_dir, db, done) = flush_without_the_table_of_sets();
+        let h0 = H0;
+        assert_eq!(done.extras_hour, Some(h0));
+        assert!(done.removed >= 1, "the retention ran: {}", done.removed);
+        assert!(done.attached.is_err(), "the set could not be stored");
+        assert_eq!(
+            done.sets_unreadable, 1,
+            "the hour was written without its count"
+        );
+        assert_eq!(
+            done.sets_not_purged, 1,
+            "the retention couldn't remove sets, and removed the rest"
+        );
+        assert_eq!(db.range(Level::Minute, h0, h0 + 3600).unwrap().len(), 1);
+        assert_eq!(
+            db.top(h0, "domains", 5).unwrap().len(),
+            1,
+            "the hour's lists"
+        );
+    }
+
+    /// REQ: OBS-041 — what became of those sets is counted (a write error for each set that
+    /// couldn't be stored or removed, a read error for each hour that lost its count), said once
+    /// while it lasts and again if it comes back, and never makes history unavailable.
+    #[test]
+    fn obs_041_a_failing_set_table_is_counted_and_said_once() {
+        use crate::rollup_errors::{Op, RollupErrors};
+        let (_dir, _db, done) = flush_without_the_table_of_sets();
+        let errors = RollupErrors::new();
+        let logged = SetsLogged::new();
+        let said = warnings_in(|| {
+            for _ in 0..3 {
+                assert_eq!(
+                    note_sets(
+                        &done.attached,
+                        done.sets_unreadable,
+                        done.sets_not_purged,
+                        &errors,
+                        &logged
+                    ),
+                    None,
+                    "nothing is attached: the writer asks for the slots again"
+                );
+            }
+        });
+        assert_eq!(
+            said, 3,
+            "the set that failed, the hour that lost its count and the retention, once each"
+        );
+        assert_eq!(
+            (errors.count(Op::Write), errors.count(Op::Read)),
+            (6, 3),
+            "a write error for each set that couldn't be stored or removed, a read error for each hour"
+        );
+        assert!(
+            errors.unavailable(1_000).is_none(),
+            "an optional table never makes history unavailable"
+        );
+        // A flush that works clears both, and the next failure is said again.
+        let fine = Ok(Attached {
+            newest: Some(1),
+            refused: 0,
+        });
+        assert_eq!(note_sets(&fine, 0, 0, &errors, &logged), Some(1));
+        let again = warnings_in(|| {
+            note_sets(
+                &done.attached,
+                done.sets_unreadable,
+                done.sets_not_purged,
+                &errors,
+                &logged,
+            );
+        });
+        assert_eq!(again, 3);
     }
 }
