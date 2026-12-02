@@ -733,7 +733,7 @@ fn part_at_the_caps() -> OverviewPart {
             stage: Some(named(k)),
             upstream: Some(named(k)),
             state: Some(named(k)),
-            href: Some(long.clone()),
+            href: Some(named(k)),
             ..Annotation::default()
         })
         .collect();
@@ -1253,8 +1253,8 @@ fn ui_routes() -> (Vec<String>, Vec<String>) {
     (after("path: '"), after("route.path === '"))
 }
 
-/// The link an event shows for a change marker that carries `link`, from a peer's part (the
-/// marker itself always stays).
+/// The link an event shows for a change marker that carries `link` (the marker itself always
+/// stays).
 fn event_link(link: &str) -> Option<String> {
     let mut p = part("b");
     p.markers = vec![Annotation {
@@ -1484,6 +1484,73 @@ fn obs_045_an_over_long_marker_link_is_dropped_not_cut() {
         "65 characters"
     );
     assert_eq!(link_of(format!("#/cluster?tab={}", "a".repeat(400))), None);
+}
+
+// REQ: OBS-040 (ADR-225) — the pages a marker's link may open are the web UI's own: the server's
+// list is the route table of `ui/src/App.svelte` less the dashboard, and the only routes outside
+// that table are the full-screen displays. A page added to the web UI is added to
+// `links::ROUTES` (or named here as one no marker opens).
+#[test]
+fn obs_040_the_marker_link_pages_are_the_web_uis_routes() {
+    // Pages no marker opens: the dashboard is the page the charts are on, so a marker's link to
+    // it would open the page the reader is already on.
+    const NO_MARKER_OPENS: &[&str] = &["/"];
+    // Routes handled before the table: the displays for a wall monitor, without the navigation.
+    const FULL_SCREEN: &[&str] = &["/display", "/wall"];
+    let (table, outside) = ui_routes();
+    let mut ui: Vec<&str> = table
+        .iter()
+        .map(String::as_str)
+        .filter(|p| !NO_MARKER_OPENS.contains(p))
+        .collect();
+    ui.sort_unstable();
+    let mut server = links::ROUTES.to_vec();
+    server.sort_unstable();
+    assert_eq!(
+        server, ui,
+        "links::ROUTES is the web UI's route table (ui/src/App.svelte) without {NO_MARKER_OPENS:?}"
+    );
+    let outside: Vec<&str> = outside.iter().map(String::as_str).collect();
+    assert_eq!(
+        outside, FULL_SCREEN,
+        "a route outside the table is a full-screen display, or belongs in the table"
+    );
+    // Each entry is one lower-case path, once.
+    let mut seen = std::collections::BTreeSet::new();
+    for p in links::ROUTES {
+        assert!(
+            p.len() > 1
+                && p.starts_with('/')
+                && p[1..].bytes().all(|b| b.is_ascii_lowercase() || b == b'-'),
+            "{p}"
+        );
+        assert!(seen.insert(*p), "{p} twice");
+    }
+}
+
+// REQ: OBS-040 (ADR-225) — the links the overview writes itself (its checks') open the same pages a
+// marker's link may.
+#[test]
+fn obs_040_the_overviews_own_links_open_the_apps_own_pages() {
+    let mut p = part("a");
+    p.checks.alerts = Some(parts::AlertsBrief {
+        firing: 1,
+        destinations: 2,
+        failing: 0,
+    });
+    let h = health(vec![reason("degraded", "kubernetes_stale", None)]);
+    let o = assemble(inputs(
+        vec![("a", p)],
+        view(true, vec![node("a", "primary", true)]),
+        h,
+    ));
+    let keys: Vec<&str> = o.checks.iter().map(|c| c.key.as_str()).collect();
+    for key in ["certificates", "alerts", "config", "kubernetes"] {
+        assert!(keys.contains(&key), "{key} in {keys:?}");
+    }
+    for c in &o.checks {
+        assert!(links::is_app_link(&c.href), "{}: {}", c.key, c.href);
+    }
 }
 
 // REQ: OBS-040, OBS-015 (ADR-225) — "Earlier:" comes only from what is stored: a
