@@ -257,6 +257,74 @@ fn obs_005_render_includes_core_families() {
     assert!(text.contains("wayline_local_records 0"));
 }
 
+/// REQ: UPS-006, OBS-011 (ADR-232) — the openings of the upstreams' breakers are one counter by
+/// cause, with no upstream label (the log line of an opening names it): both series are there
+/// from the start, and each is the sum over the upstreams.
+#[test]
+fn obs_011_the_breaker_opens_counter_is_one_series_per_cause() {
+    use wayline_upstream::{Endpoint, Group, Strategy, Upstream};
+
+    let text = render(&sources());
+    assert!(
+        text.contains("# TYPE wayline_upstream_breaker_opens_total counter\n"),
+        "{text}"
+    );
+    for cause in ["consecutive", "rate"] {
+        let series = format!("wayline_upstream_breaker_opens_total{{cause=\"{cause}\"}}");
+        assert_eq!(sample_value(&text, &series), Some(0), "{series}");
+    }
+
+    // TEST-NET-1 (RFC 5737): nothing is sent to it.
+    let member = |id: u16| {
+        let ep = Endpoint::parse("udp://192.0.2.1:53").unwrap();
+        Arc::new(Upstream::new(id, format!("u{id}"), ep, Duration::from_millis(400), 1).unwrap())
+    };
+    let in_a_row = [member(1), member(2)];
+    let by_rate = member(3);
+    let now = Instant::now();
+    let ms = Duration::from_millis(1);
+    // Two open on three failures in a row; the third on the rate, with never three in a row.
+    for up in &in_a_row {
+        for _ in 0..3 {
+            up.health.record(false, ms, now);
+        }
+    }
+    for i in 0..12 {
+        by_rate.health.record(i % 3 == 0, ms, now);
+    }
+    let [first, second] = in_a_row;
+    let router = Router::from_groups(vec![Arc::new(Group::new(
+        "g",
+        vec![first, second, by_rate],
+        Strategy::Failover,
+    ))]);
+    let mut w = PromWriter::new();
+    render_upstreams(&mut w, &router);
+    let text = w.finish();
+    assert_eq!(
+        sample_value(
+            &text,
+            "wayline_upstream_breaker_opens_total{cause=\"consecutive\"}"
+        ),
+        Some(2),
+        "{text}"
+    );
+    assert_eq!(
+        sample_value(
+            &text,
+            "wayline_upstream_breaker_opens_total{cause=\"rate\"}"
+        ),
+        Some(1),
+        "{text}"
+    );
+    assert_eq!(
+        text.matches("wayline_upstream_breaker_opens_total{")
+            .count(),
+        2,
+        "no per-upstream series"
+    );
+}
+
 /// REQ: FLT-004, OBS-005 (ADR-206) — Check now and Refresh now are one counter by op and result,
 /// every series there from the start, on a node with lists or without.
 #[test]
