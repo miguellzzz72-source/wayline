@@ -305,15 +305,15 @@ const DEPTH_OFF: [(&str, usize); 30] = [
 /// together are one step.
 const DEPTH_ON: [(&str, usize); 30] = [
     ("secure-root-cold", 2),
-    ("secure-cold", 6),
+    ("secure-cold", 4),
     ("secure-warm", 1),
     ("secure-zone-warm", 1),
     ("secure-nxdomain", 1),
     ("secure-nxdomain-cached", 0),
-    ("insecure-cold", 6),
+    ("insecure-cold", 5),
     ("insecure-tld-warm", 3),
     ("insecure-zone-warm", 2),
-    ("insecure-proof", 5),
+    ("insecure-proof", 4),
     ("insecure-proven", 0),
     ("insecure-denial-proven", 0),
     ("nx-u-depth-2", 3),
@@ -322,18 +322,18 @@ const DEPTH_ON: [(&str, usize); 30] = [
     ("nx-v.t-depth-2", 3),
     ("nx-v.t-depth-5", 3),
     ("nx-v.t-depth-10", 3),
-    ("cname-secure", 3),
-    ("cname-nodata-links", 7),
-    ("cname-two-links", 9),
-    ("cname-nxdomain-links", 7),
-    ("cname-misjudged-links", 11),
-    ("cname-unsigned-child", 10),
-    ("cname-into-unsigned", 4),
+    ("cname-secure", 2),
+    ("cname-nodata-links", 6),
+    ("cname-two-links", 8),
+    ("cname-nxdomain-links", 6),
+    ("cname-misjudged-links", 9),
+    ("cname-unsigned-child", 9),
+    ("cname-into-unsigned", 3),
     ("cname-order-u", 4),
     ("cname-order-u.t", 5),
     ("cname-three-in-unsigned", 3),
     ("bogus-signature", 4),
-    ("bogus-cname", 15),
+    ("bogus-cname", 12),
 ];
 
 /// The longest chain of each shape at a hop of 15 ms, with the plan on or off.
@@ -1818,4 +1818,218 @@ async fn dns_011_offline_prefetch_packets_on_the_recursive_path_are_bounded() {
         bad.is_empty(),
         "packets or questions out of bounds: {bad:#?}"
     );
+}
+
+// REQ: DNS-011, NFR-001, NFR-004 (ADR-230) — a zone's DS is asked beside its keys: the library asks
+// a zone's DS right after the answer to its DNSKEY question (unless its keys are trust anchors or it
+// is the root), so a plan that leads the DNSKEY question claims the DS question with it.
+
+/// A validator for `z` whose anchors file holds the root's key and a key of `t.`.
+fn validator_with_a_key_of_t(z: &Zone) -> (Validator, Arc<Stats>, tempfile::TempDir) {
+    use hickory_net::proto::dnssec::PublicKey as _;
+    let dir = tempfile::tempdir().unwrap();
+    let anchors = dir.path().join("root.key");
+    let t_key = z.tld.sets[&(n("t."), RecordType::DNSKEY)]
+        .iter()
+        .find_map(|r| match &r.data {
+            RData::DNSSEC(DNSSECRData::DNSKEY(k)) => Some(k.clone()),
+            _ => None,
+        })
+        .unwrap();
+    std::fs::write(
+        &anchors,
+        format!(
+            ". 3600 IN DNSKEY 257 3 15 {}\nt. 3600 IN DNSKEY 257 3 15 {}\n",
+            b64(&z.key[4..]),
+            b64(t_key.public_key().public_bytes())
+        ),
+    )
+    .unwrap();
+    let stats = Arc::new(Stats::default());
+    let v = Validator::new(&[], Arc::clone(&stats))
+        .with_anchors_file(anchors.to_str())
+        .with_prefetch(prefetch_on());
+    (v, stats, dir)
+}
+
+/// REQ: DNS-011, NFR-001 (ADR-230) — `www.s.t. A` on a cold validator asks the same 6 questions with the
+/// plan on, but the chain is 4 deep, not 6: the DS of `s.t.` and of `t.` are asked with their keys.
+#[tokio::test]
+async fn dns_011_offline_prefetch_a_zones_ds_is_asked_beside_its_dnskey() {
+    let z = Arc::new(zone());
+    let bench = Bench::new(Hops::per_zone(Vec::new()), 0.0, 1, false);
+    let addr = serve_apart(Arc::clone(&z), Arc::clone(&bench));
+    let dir = tempfile::tempdir().unwrap();
+    let anchors = dir.path().join("root.key");
+    std::fs::write(
+        &anchors,
+        format!(". 3600 IN DNSKEY 257 3 15 {}\n", b64(&z.key[4..])),
+    )
+    .unwrap();
+    let (v, g, stats) = connect(addr, &anchors, 1);
+    let v = v.with_prefetch(true);
+    bench.hops.uniform.store(15, Ordering::Relaxed);
+    bench.start_sample(true);
+    let r = v
+        .resolve(
+            &g,
+            question("www.s.t", rtype::A),
+            Duration::from_secs(5),
+            true,
+            false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(r.verdict, Verdict::Secure);
+    assert!(v.wait_prefetch_idle(Duration::from_secs(5)).await);
+    assert_eq!(
+        (
+            questions_total(&stats),
+            bench.packets.load(Ordering::Relaxed),
+            bench.depth.load(Ordering::Relaxed)
+        ),
+        (6, 6, 4),
+        "questions, packets, chain"
+    );
+    assert_eq!(
+        prefetch_counts(&stats, PrefetchType::Ds),
+        [2, 2, 0, 0],
+        "asked, used, skipped, late: the DS of s.t. and t."
+    );
+}
+
+/// REQ: DNS-011 (ADR-230) — no DS is asked ahead for the root (it has none, and its keys are the
+/// anchors), nor for a zone that owns a trust anchor of its own (a key of `t.` in the anchors file):
+/// the same questions as with the plan off, and the validation's own `s.t. DNSKEY` question is
+/// never claimed beside either.
+#[tokio::test]
+async fn dns_011_offline_prefetch_asks_no_ds_for_the_root_an_anchor_or_its_own_question() {
+    let z = Arc::new(zone());
+    let (v, stats, _dir) = validator_of(&z);
+    let v = v.with_prefetch(true);
+    let server = serve(Arc::clone(&z), Arc::new(AtomicUsize::new(0))).await;
+    let g = group_at(&[server], Strategy::Failover);
+    let r = v
+        .resolve(
+            &g,
+            question("a", rtype::A),
+            Duration::from_secs(5),
+            true,
+            false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(r.verdict, Verdict::Secure);
+    assert!(v.wait_prefetch_idle(Duration::from_secs(5)).await);
+    assert_eq!(
+        (
+            stats.prefetch_plans.load(Ordering::Relaxed),
+            prefetch_counts(&stats, PrefetchType::Ds)
+        ),
+        (0, [0, 0, 0, 0]),
+        "the root's keys: no plan, no DS"
+    );
+    // A key of t. among the anchors: the DS of s.t. is asked beside its keys, t.'s is not.
+    let mut seen = Vec::new();
+    for on in [false, true] {
+        let (v, stats, _dir) = validator_with_a_key_of_t(&z);
+        let v = v.with_prefetch(on);
+        let r = v
+            .resolve(
+                &g,
+                question("www.s.t", rtype::A),
+                Duration::from_secs(5),
+                true,
+                false,
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.verdict, Verdict::Secure, "prefetch {on}");
+        assert!(v.wait_prefetch_idle(Duration::from_secs(5)).await);
+        seen.push((
+            questions_total(&stats),
+            prefetch_counts(&stats, PrefetchType::Ds),
+        ));
+    }
+    assert_eq!(
+        seen[0].0, seen[1].0,
+        "the same questions with the plan on and off"
+    );
+    assert_eq!(
+        seen[1].1,
+        [1, 1, 0, 0],
+        "asked, used, skipped, late: s.t.'s DS beside its keys, none for t. (an anchor)"
+    );
+    // The validation's own question is a DNSKEY question: asked as it is, with the same total.
+    let mut totals = Vec::new();
+    for on in [false, true] {
+        let (v, stats, _dir) = validator_of(&z);
+        let v = v.with_prefetch(on);
+        let r = v
+            .resolve(
+                &g,
+                question("s.t", rtype::DNSKEY),
+                Duration::from_secs(5),
+                true,
+                false,
+            )
+            .await
+            .unwrap();
+        assert!(v.wait_prefetch_idle(Duration::from_secs(5)).await);
+        totals.push((r.verdict, questions_total(&stats)));
+    }
+    assert_eq!(
+        totals[0], totals[1],
+        "own DNSKEY question: the same with the plan on and off"
+    );
+}
+
+/// What a validation of `qname` `qtype` through two members comes to, the first holding `held` past
+/// the budget (400 ms), with the plan on or off.
+async fn held_row(
+    prefetch: bool,
+    qname: &str,
+    qtype: u16,
+    held: (&'static str, RecordType),
+) -> (Option<Verdict>, Duration) {
+    let z = Arc::new(zone());
+    let server = serve(Arc::clone(&z), Arc::new(AtomicUsize::new(0))).await;
+    let counts = Arc::default();
+    let lag = recording(&counts, vec![(held.0, held.1, 1_500)]);
+    let first = member_lagged(server, as_served(), lag).await;
+    let second = member(server, as_served(), 0).await;
+    let (v, _stats, _dir) = validator_of(&z);
+    let v = v.with_prefetch(prefetch);
+    let g = group_at(&[first.addr, second.addr], Strategy::Failover);
+    let started = std::time::Instant::now();
+    let r = v
+        .resolve(
+            &g,
+            question(qname, qtype),
+            Duration::from_millis(400),
+            true,
+            false,
+        )
+        .await;
+    let took = started.elapsed();
+    let _ = v.wait_prefetch_idle(Duration::from_secs(5)).await;
+    (r.ok().map(|r| r.verdict), took)
+}
+
+/// REQ: DNS-011, NFR-004 (ADR-201, ADR-230) — the failure corner at the DS position: `s.t. DS` held
+/// past the budget at the first member leaves the verdict class of today's walk (the bogus answer is
+/// asked again at the second member) within two budgets.
+#[tokio::test]
+async fn dns_011_offline_prefetch_a_ds_held_past_the_budget_leaves_the_verdict_class() {
+    let held = ("s.t.", RecordType::DS);
+    let off = held_row(false, "www.s.t", rtype::A, held).await;
+    let on = held_row(true, "www.s.t", rtype::A, held).await;
+    eprintln!("DS held past the budget: off {off:?}, on {on:?}");
+    assert_eq!(on.0, off.0, "the same verdict class with the plan on");
+    for (what, took) in [("off", off.1), ("on", on.1)] {
+        assert!(
+            took < Duration::from_millis(400) * 2 + Duration::from_millis(300),
+            "{what}: within two budgets, took {took:?}"
+        );
+    }
 }

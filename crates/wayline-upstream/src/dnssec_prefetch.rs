@@ -79,6 +79,8 @@ pub(crate) struct PlanInputs {
     pub(crate) env: Env,
     /// The validation's own question (never claimed).
     pub(crate) own: (NameBuf, u16),
+    /// The owners of the validator's trust anchors beside the root's.
+    pub(crate) anchors: Arc<[NameBuf]>,
     /// The unsigned-zone proof's slots free when the validation started.
     pub(crate) proof_free: usize,
     /// Test support: the keys the plan claims in place of the walk's.
@@ -567,6 +569,43 @@ async fn coordinate(
     }
     // The questions still out end within their budgets.
     while asking.next().await.is_some() {}
+}
+
+/// REQ: DNS-011, NFR-001 (ADR-230) — the library's ask for the DNSKEY of a zone is led by the running
+/// validation (`dnskey`, through `handle`): its plan claims the zone's DS beside it, which the library
+/// asks right after the keys' answer unless every key is a trust anchor or the zone is the root.
+/// Not for the root, a zone whose own name holds a trust anchor, or before the validation's own
+/// question was answered; the same window, pool and keys as the walk's.
+pub(crate) fn beside(handle: &GroupHandle, dnskey: &Key) {
+    let _ = PLAN.try_with(|slot| {
+        let (inputs, zone) = (&slot.inputs, dnskey.name());
+        if !slot.started.get() || zone.is_root() || inputs.anchors.contains(zone) {
+            return;
+        }
+        let (Some(cand), Ok(runtime)) = (
+            Candidate::of(*zone, rtype::DS),
+            tokio::runtime::Handle::try_current(),
+        ) else {
+            return;
+        };
+        let mut plan = slot.plan.borrow_mut();
+        match claim(&inputs.env, &mut plan, handle, &cand) {
+            Claim::Led(led) => {
+                let Some(p) = plan.as_ref().map(Arc::clone) else {
+                    return;
+                };
+                drop(plan);
+                drop(runtime.spawn(p.fetch(handle.clone(), led)));
+            }
+            Claim::Held => {}
+            Claim::Full | Claim::Stop => {
+                inputs
+                    .env
+                    .stats
+                    .prefetch_count(cand.ty, PrefetchResult::Skipped, 1);
+            }
+        }
+    });
 }
 
 /// The library asked `key` and found a question of the running validation's plan (a kept answer, or
