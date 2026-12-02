@@ -1914,15 +1914,20 @@ negative_trust_anchors = ["corp.example"]   # internal zones that aren't signed
   name and at its parents) and, for each zone, its keys and then its DS. With `[dnssec] prefetch`
   (on by default), the validator works those that don't depend on each other's answers out from the
   question's own answer, as soon as it has arrived, and asks them together; the validation then
-  finds them in flight or answered. Every answer is checked as before, so no verdict changes,
-  only when its questions are asked (ADR-230).
+  finds them in flight or answered. Every answer is checked as before: for upstreams whose answers
+  depend only on the question no verdict changes, only when its questions are asked; timing and
+  transient faults can make two runs differ (ADR-230).
   - **Bounds:** at most 8 questions of one validation are out at once, a validation claims at most
     16 keys, and a node has at most 32 questions of all its validations out at once; with none free
     a validation asks one after another, as before, and nothing starts in the last 100 ms of the
     validation's deadline. The bounds count questions, not packets: with `recursive://` upstreams a
     question for a name several labels below its zone is up to 11 queries (a label at a time, RFC
-    9156), and a group that hedges can send a question twice, so one validation sends up to 16 × 11
-    queries, at most 8 questions at once.
+    9156) and, after a chain of referrals, up to 96 (the recursor's own cap), and a group that hedges
+    can send a question twice, so one validation sends up to 16 × 96 queries, at most 8 questions at
+    once. These questions sit outside `max_inflight`. Where the library would stop early (a failed
+    question at an unsigned owner), the plan has asked the owner's whole chain of parents: up to 16
+    times the questions of one cold query. A plan's questions that time out are counted in the
+    member's failures but don't open its breaker.
   - **What isn't needed:** a question that its validation didn't end up asking ends within its
     budget, detached from the validation, and its answer is kept for its TTL when the validation
     ended with a verdict (secure or insecure) and dropped when it ended bogus, undecided or
