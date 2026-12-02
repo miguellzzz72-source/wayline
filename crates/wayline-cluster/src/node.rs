@@ -197,6 +197,19 @@ pub enum TrustStep {
     Older,
 }
 
+/// REQ: CLU-005 (ADR-056) — what reading the vote record (`ballot.json`) found
+/// ([`Identity::read_ballot`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BallotRead {
+    /// There is no file: a node that never voted (a new one) starts from the empty ballot.
+    Missing,
+    /// The ballot the file holds.
+    Stored(crate::election::Ballot),
+    /// The file is there and can't be used. The text names the file and the error. A voter that
+    /// finds this doesn't vote: it can't tell what it voted before.
+    Unreadable(String),
+}
+
 /// A node's loaded identity.
 #[derive(Debug, Clone)]
 pub struct Identity {
@@ -215,6 +228,102 @@ fn now() -> u64 {
 
 /// Writes `data` to `path` atomically; owner-only when `secret`.
 pub(crate) fn write(path: &Path, data: &[u8], secret: bool) -> std::io::Result<()> {
+    write_with(&RealDisk, path, data, secret, Level::Rename)
+}
+
+/// REQ: CLU-005 (ADR-056) — what a disk write does besides writing the bytes, as three calls the
+/// write makes in this order: sync the temporary file, rename it over the target, sync the
+/// directory; and the read of the vote record. [`RealDisk`] does them; a test passes a double that
+/// records the order, counts the reads, or fails a call (it sets the double with `TEST_DISK`).
+pub(crate) trait Disk {
+    /// Flushes the temporary file's data to the disk.
+    fn sync_file(&self, file: &std::fs::File) -> std::io::Result<()>;
+    /// Renames the temporary file over the target.
+    fn rename(&self, from: &Path, to: &Path) -> std::io::Result<()>;
+    /// Flushes the directory entry the rename made (where the platform lets a directory be
+    /// opened and synced).
+    fn sync_dir(&self, dir: &Path) -> std::io::Result<()>;
+    /// Reads the whole of a file that is a regular file; anything else at that path (a
+    /// directory, a pipe) is an error, and is never opened.
+    fn read_file(&self, path: &Path) -> std::io::Result<Vec<u8>>;
+}
+
+/// The real disk.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct RealDisk;
+
+impl Disk for RealDisk {
+    fn sync_file(&self, file: &std::fs::File) -> std::io::Result<()> {
+        file.sync_all()
+    }
+
+    fn rename(&self, from: &Path, to: &Path) -> std::io::Result<()> {
+        std::fs::rename(from, to)
+    }
+
+    fn sync_dir(&self, dir: &Path) -> std::io::Result<()> {
+        // A directory can be opened and synced on Unix; elsewhere the call is skipped (the write
+        // doesn't fail for it).
+        #[cfg(unix)]
+        {
+            std::fs::File::open(dir)?.sync_all()
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = dir;
+            Ok(())
+        }
+    }
+
+    fn read_file(&self, path: &Path) -> std::io::Result<Vec<u8>> {
+        if !std::fs::metadata(path)?.is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "not a regular file",
+            ));
+        }
+        std::fs::read(path)
+    }
+}
+
+/// How far a write goes to reach the disk before it returns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Level {
+    /// Temporary file, then rename: what every file written by [`write`] gets.
+    Rename,
+    /// The temporary file is synced before the rename.
+    File,
+    /// The temporary file is synced, renamed, and then the directory is synced: when the write
+    /// returns, a power cut can't bring back the file it replaced.
+    Durable,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test seam: the disk this thread's ballot and registry writes go through.
+    static TEST_DISK: std::cell::RefCell<Option<std::rc::Rc<dyn Disk>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Runs `f` with the disk the ballot and the registry are written through: the real one, or in a
+/// test the double set for this thread in `TEST_DISK`.
+fn on_disk<R>(f: impl FnOnce(&dyn Disk) -> R) -> R {
+    #[cfg(test)]
+    if let Some(disk) = TEST_DISK.with(|d| d.borrow().clone()) {
+        return f(&*disk);
+    }
+    f(&RealDisk)
+}
+
+/// [`write`] through `disk`, with the syncs `level` asks for. The temporary file is removed when a
+/// write above [`Level::Rename`] fails.
+pub(crate) fn write_with(
+    disk: &dyn Disk,
+    path: &Path,
+    data: &[u8],
+    secret: bool,
+    level: Level,
+) -> std::io::Result<()> {
     use std::io::Write as _;
     use std::sync::atomic::{AtomicU64, Ordering};
     // A name per write: two streams can store the same thing at once (a key share arrives on
@@ -235,12 +344,60 @@ pub(crate) fn write(path: &Path, data: &[u8], secret: bool) -> std::io::Result<(
     }
     #[cfg(not(unix))]
     let _ = secret;
-    let result = opts.open(&tmp).and_then(|mut f| f.write_all(data));
+    let result = opts.open(&tmp).and_then(|mut f| {
+        f.write_all(data)?;
+        if level != Level::Rename {
+            disk.sync_file(&f).map_err(|e| {
+                failed_step(&e, format_args!("syncing the file for {}", path.display()))
+            })?;
+        }
+        Ok(())
+    });
     if let Err(e) = result {
         let _ = std::fs::remove_file(&tmp);
         return Err(e);
     }
-    std::fs::rename(&tmp, path)
+    if let Err(e) = disk.rename(&tmp, path) {
+        if level == Level::Rename {
+            return Err(e);
+        }
+        let _ = std::fs::remove_file(&tmp);
+        return Err(failed_step(
+            &e,
+            format_args!("renaming the file to {}", path.display()),
+        ));
+    }
+    if level == Level::Durable {
+        // The rename is in the directory, not in the file: until the directory is synced a power
+        // cut can bring back the file the rename replaced.
+        let dir = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        disk.sync_dir(dir).map_err(|e| {
+            failed_step(&e, format_args!("syncing the directory {}", dir.display()))
+        })?;
+    }
+    Ok(())
+}
+
+/// `e` with the step that failed in front of its text (`syncing the directory /data/cluster:
+/// Invalid argument (os error 22)`), so the log line of a store that failed says what to look at.
+/// The error's kind stays. Used for the steps above the rename-only level, which only the vote
+/// record and the member registry take; the other files keep the system's own error.
+fn failed_step(e: &std::io::Error, step: std::fmt::Arguments<'_>) -> std::io::Error {
+    std::io::Error::new(e.kind(), format!("{step}: {e}"))
+}
+
+/// REQ: CLU-005 (ADR-056) — for each cluster directory, the vote (epoch and candidate) this
+/// process last stored durably in `ballot.json`: the file synced, renamed, and the directory
+/// synced. Storing that same vote again with a later lease, as the primary's renewal every 5 s
+/// makes a voter do, skips the directory sync. Any other vote, or the same vote after a write that
+/// failed, takes the whole sequence. It starts empty, so the first write after a start is a full
+/// one. Per directory and not in [`Identity`], for the reason [`key_files_lock`] gives.
+fn durable_votes() -> &'static Mutex<HashMap<PathBuf, (u64, String)>> {
+    static VOTES: OnceLock<Mutex<HashMap<PathBuf, (u64, String)>>> = OnceLock::new();
+    VOTES.get_or_init(Mutex::default)
 }
 
 /// REQ: CLU-001, CLU-005 (ADR-066) — the lock for the CA key files of the cluster directory
@@ -444,10 +601,22 @@ impl Identity {
         }
     }
 
-    /// Writes `nodes.json`; the caller holds [`registry_lock`].
+    /// Writes `nodes.json`; the caller holds [`registry_lock`]. REQ: CLU-005 (ADR-056) — every
+    /// write is durable: the file synced, renamed, and the directory synced (the registry decides
+    /// who may vote, and is written when a member joins or leaves or a manifest changes it, not
+    /// on a timer). A failed write is the caller's error, as it always was.
     fn write_registry(&self, nodes: &[NodeRecord]) -> Result<(), String> {
         let b = serde_json::to_vec_pretty(nodes).map_err(|e| e.to_string())?;
-        write(&self.dir.join("nodes.json"), &b, false).map_err(|e| e.to_string())
+        on_disk(|disk| {
+            write_with(
+                disk,
+                &self.dir.join("nodes.json"),
+                &b,
+                false,
+                Level::Durable,
+            )
+        })
+        .map_err(|e| e.to_string())
     }
 
     /// REQ: CLU-001 (ADR-155, GitHub issue #5) — the IDs of nodes removed from the cluster, oldest
@@ -718,27 +887,73 @@ impl Identity {
         write(&self.dir.join("cluster.json"), b.as_bytes(), false).map_err(|e| e.to_string())
     }
 
-    /// This node's election ballot (ADR-056): what it voted, and the lease it granted.
-    pub fn ballot(&self) -> crate::election::Ballot {
-        std::fs::read(self.dir.join("ballot.json"))
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default()
+    /// REQ: CLU-005 (ADR-056) — this node's election ballot as `ballot.json` holds it (what it
+    /// voted, and the lease it granted), told apart from a vote record that can't be used: a node
+    /// that never voted has no file ([`BallotRead::Missing`]); a file that can't be read (a
+    /// permission, an I/O error), isn't a regular file, or isn't a vote record (damaged, cut off)
+    /// is [`BallotRead::Unreadable`] and must not be taken for the empty ballot of a node that
+    /// never voted: such a node would vote again in an epoch it already voted in.
+    pub fn read_ballot(&self) -> BallotRead {
+        let path = self.dir.join("ballot.json");
+        let unreadable = |what: &dyn std::fmt::Display| {
+            BallotRead::Unreadable(format!("{}: {what}", path.display()))
+        };
+        let bytes = match on_disk(|disk| disk.read_file(&path)) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return BallotRead::Missing,
+            Err(e) => return unreadable(&e),
+        };
+        match serde_json::from_slice(&bytes) {
+            Ok(ballot) => BallotRead::Stored(ballot),
+            Err(e) => unreadable(&format_args!("not a vote record: {e}")),
+        }
     }
 
-    /// Stores the ballot durably before any vote is answered (a vote must survive a crash).
+    /// The stored ballot, or the empty one when there is none or it can't be used: for what only
+    /// looks at it (a display, a test). A voter reads with [`Self::read_ballot`].
+    pub fn ballot(&self) -> crate::election::Ballot {
+        match self.read_ballot() {
+            BallotRead::Stored(ballot) => ballot,
+            BallotRead::Missing | BallotRead::Unreadable(_) => crate::election::Ballot::default(),
+        }
+    }
+
+    /// REQ: CLU-005 (ADR-056) — whether this process has stored the vote in `b` (its epoch and
+    /// candidate) durably. When it hasn't (a new vote, or one whose write failed), the vote is
+    /// stored before it is answered, whether or not the ballot changed since the last write.
+    pub fn vote_is_durable(&self, b: &crate::election::Ballot) -> bool {
+        durable_votes()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&self.dir)
+            .is_some_and(|(epoch, candidate)| *epoch == b.epoch && *candidate == b.candidate)
+    }
+
+    /// Stores the ballot before any vote is answered (a vote must survive a crash). REQ: CLU-005
+    /// (ADR-056) — a vote this process hasn't stored yet is stored durably: the file synced,
+    /// renamed, and the directory synced, so a power cut can't bring back the ballot the rename
+    /// replaced and let this node vote again in an epoch it already voted in. A write of the vote
+    /// already stored, only with a later lease (the primary's renewal every 5 s), syncs the file
+    /// and renames it, as it always did: if a power cut loses that rename, the file holds the same
+    /// vote with an earlier lease end, which nothing reads back (a ballot read by a restarted
+    /// process is given a full lease from the restart, [`crate::election::Ballot::adopt`]). When a
+    /// write fails the vote is not known to be stored, so the next write of it is a full one.
     pub fn save_ballot(&self, b: &crate::election::Ballot) -> Result<(), String> {
         let bytes = serde_json::to_vec(b).map_err(|e| e.to_string())?;
-        let path = self.dir.join("ballot.json");
-        let tmp = path.with_extension("tmp");
-        let e = |e: std::io::Error| e.to_string();
-        {
-            use std::io::Write as _;
-            let mut f = std::fs::File::create(&tmp).map_err(e)?;
-            f.write_all(&bytes).map_err(e)?;
-            f.sync_all().map_err(e)?;
+        let level = if self.vote_is_durable(b) {
+            Level::File
+        } else {
+            Level::Durable
+        };
+        on_disk(|disk| write_with(disk, &self.dir.join("ballot.json"), &bytes, false, level))
+            .map_err(|e| e.to_string())?;
+        if level == Level::Durable {
+            durable_votes()
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(self.dir.clone(), (b.epoch, b.candidate.clone()));
         }
-        std::fs::rename(&tmp, &path).map_err(e)
+        Ok(())
     }
 
     /// Persists a new role and epoch (promotion or fencing).
@@ -1099,6 +1314,10 @@ impl Identity {
 pub(crate) fn same(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
+
+#[cfg(test)]
+#[path = "durable_tests.rs"]
+mod durable_tests;
 
 #[cfg(test)]
 #[allow(clippy::many_single_char_names)]
