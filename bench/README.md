@@ -128,9 +128,16 @@ python3 bench/bench.py sources --sources 8 --rate 1000 --duration 5      # a fun
 ```
 It reads the corpora's own format (`--corpus cache-hot`, or `--queries FILE` with `name TYPE` lines), counts replies per source, and prints one JSON line: queries sent, replies, how many sources sent and how many got a reply, the loss, the achieved rate, and `lag_max_ms`, how far behind its schedule a worker fell (a worker that cannot keep up reports it; add `--workers`). The work is split over `--workers` processes, each with its share of the sources and the rate.
 
+`--strict` makes the exit status say whether the run was a measurement: every source sent and got a reply, nothing errored, the rate reached `--min-rate-pct` (default 99) of `--rate`, no worker fell more than `--max-lag-ms` (50) behind its schedule, and no more than `--max-loss-pct` (0.1) of the queries went unanswered. A worker that dies (out of file descriptors, an address it cannot bind) stops the run within a second or two and the message names it. `miss-heavy` is refused: its names are meant to be sent once and the sender repeats the first 200,000 lines, so most of them would be cache hits; use `cache-hot`, or `--queries FILE`. Each source takes a file descriptor of its own: 8,192 sources over 8 senders is 1,024 each, so raise `ulimit -n` if the hard limit is lower.
+
 `bench.py sources` starts the stub upstream and a server like the other modes, runs the sender, stops the server cleanly, and then reads the server's own query log (`wayline qlog search`): it passes when the log holds exactly as many distinct clients as there are sources and every source got a reply. It is a check that the sources reach the server, at a low rate; it is not a measurement.
 
 A run that is meant to exercise something that happens once in 5 minutes needs more than `make bench-smoke`'s 40 seconds from one address: use at least two of those intervals (11 minutes or more) and as many sources as the table you are testing holds (4,096 for the per-client table of the analytics), against a binary built before the change, one built after it, and a second copy of the first as the control.
+
+Tests of the sender:
+```sh
+python3 bench/test_multisource.py -v    # the sender: --strict, a dead worker, the refused corpus (Linux, about half a minute)
+```
 
 ## Results JSON (schema 1)
 Top level: `mode`, `started`, `git` (rev, dirty), `host` (cpu, cores, arch, kernel), `tools`,
