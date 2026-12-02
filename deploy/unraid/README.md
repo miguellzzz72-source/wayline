@@ -31,7 +31,7 @@
 5. Open the web UI (the container's icon → **WebUI**) and sign in with the setup token in
    `/mnt/user/appdata/wayline/data/setup-token` (the container log names it too), or with the
    bootstrap admin you set in the template. `docker exec Wayline wayline auth setup-token`
-   makes a new one.
+   prints that first-run token again, or says setup is already done.
 6. Point your router's DHCP DNS server setting at the container's IP.
 
 **What the template sets up**
@@ -39,7 +39,7 @@
 | | |
 |---|---|
 | Network | `br0`: the container gets its own LAN address, so every device shows up as itself and port 53 doesn't clash with the Unraid host. Bridge works too (map port 53), but can hide client addresses; host networking needs port 53 free on the server (VMs' `dnsmasq` may hold it). |
-| `/mnt/user/appdata/wayline/config` → `/etc/wayline` (read-only) | `wayline.toml`. Reload after editing: `docker kill -s HUP Wayline`. |
+| `/mnt/user/appdata/wayline/config` → `/etc/wayline` (read-only) | `wayline.toml`. Reload after editing by signalling the process from the Unraid terminal: `kill -HUP "$(docker inspect -f '{{with .State.Pid}}{{.}}{{end}}' Wayline)"`. Not `docker kill -s HUP`: Docker then marks the container as stopped by hand, and with `--restart unless-stopped` it isn't started again after a reboot or a crash (see [Reload in Docker](../../docs/running.md#reload-in-docker)). |
 | `/mnt/user/appdata/wayline/data` → `/var/lib/wayline` | Lists, the query log, users, and router keys pasted in the UI (`secrets/`): the only path written to. Back it up with your appdata. |
 | `/mnt/user/appdata/wayline/secrets` → `/run/secrets` (read-only, advanced) | Files for `*_file` settings, such as `password_file = "/run/secrets/smtp-password"`. |
 | Ports | 53 UDP/TCP (DNS), 8053 (web UI and API), 9153 (Prometheus metrics). |
