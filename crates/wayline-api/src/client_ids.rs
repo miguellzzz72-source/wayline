@@ -84,34 +84,31 @@ pub fn query_log(b: &dyn Backend, client: &str) -> Result<(), Problem> {
 }
 
 /// REQ: AGT-004 (ADR-231) — what a group-restricted principal may know exists: its group, and the way
-/// to read the devices it is shown (`GET /clients`), which is read only when a name is a device.
+/// to read the devices it is shown (`GET /clients`).
 pub type GroupDevices<'a> = (&'a str, &'a dyn Fn() -> Vec<ClientInfo>);
 
-/// REQ: AGT-004 (ADR-231) — whether a principal restricted to a group may know that the device `name`
-/// exists: `/clients` shows it to them (the group is one of the device's `groups` or
-/// `effective_groups`, the test `/clients` makes). Without a restriction, always.
-fn visible(restricted: Option<GroupDevices<'_>>, name: &str) -> bool {
-    let Some((group, devices)) = restricted else {
-        return true;
-    };
-    devices().iter().any(|c| {
-        c.name == name
-            && (c.groups.iter().any(|x| x == group)
-                || c.effective_groups.iter().any(|x| x == group))
-    })
-}
-
 /// REQ: AGT-004, API-010 (ADR-231) — [`analytics`] for a principal that may be restricted to a group: a
-/// device the principal isn't shown is none (the caller then reads `client` as it reads any string
-/// that is no device, so the answer doesn't tell the principal that the device exists). An `id:`
-/// value is refused as ever. Reads the device list (a read of the cluster) only for a restricted
-/// principal and a name that is a device: call it from a blocking thread.
+/// device the principal isn't shown (the test `/clients` makes: [`ClientInfo::in_group`]) is none, and
+/// the caller then reads `client` as it reads any string that is no device, so the answer doesn't tell
+/// the principal that the device exists. An `id:` value is refused as ever. For a restricted principal
+/// the device list (a read of the cluster) is read once for every `client` that isn't an address,
+/// whatever the string is, so that what the call costs doesn't say whether it names a device: call it
+/// from a blocking thread.
 pub fn analytics_for(
     b: &dyn Backend,
     client: &str,
     restricted: Option<GroupDevices<'_>>,
 ) -> Result<Option<(IpAddr, String)>, Problem> {
-    Ok(analytics(b, client)?.filter(|(_, name)| visible(restricted, name)))
+    no_id(client)?;
+    let found = b.client_id_device(client.trim());
+    let Some((group, devices)) = restricted else {
+        return Ok(found);
+    };
+    if client.trim().parse::<IpAddr>().is_ok() {
+        return Ok(found);
+    }
+    let shown = devices();
+    Ok(found.filter(|(_, name)| shown.iter().any(|c| c.name == *name && c.in_group(group))))
 }
 
 /// REQ: API-010, OBS-003, OBS-009, AGT-004 (ADR-218 condition 9; ADR-231) — for `GET /queries`: a
@@ -137,6 +134,40 @@ pub fn queries(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn device(groups: &[&str], effective: &[&str]) -> ClientInfo {
+        ClientInfo {
+            name: "dev".to_owned(),
+            matches: vec!["id:fake-dev".to_owned()],
+            groups: groups.iter().map(|g| (*g).to_owned()).collect(),
+            source: "file".to_owned(),
+            effective_groups: effective.iter().map(|g| (*g).to_owned()).collect(),
+            groups_from: "device".to_owned(),
+            kind: None,
+            identity: None,
+        }
+    }
+
+    // REQ: AGT-004 (ADR-231) — a device is in a group by its own `groups` or by the groups that
+    // apply to it (`effective_groups`), the one test that `/clients` and the restricted reads of the
+    // query log and the top lists share.
+    #[test]
+    fn agt_004_a_device_is_in_a_group_by_its_groups_or_its_effective_groups() {
+        assert!(device(&["kids"], &[]).in_group("kids"), "an explicit group");
+        assert!(
+            device(&[], &["kids"]).in_group("kids"),
+            "an effective group"
+        );
+        assert!(
+            !device(&["adults"], &["adults"]).in_group("kids"),
+            "neither"
+        );
+        assert!(
+            device(&["kids", "adults"], &["kids", "adults"]).in_group("kids"),
+            "both"
+        );
+        assert!(!device(&[], &[]).in_group("kids"), "none at all");
+    }
 
     // REQ: API-010 (ADR-218, condition 2) — an `id:` value, in any case and whatever follows it,
     // gets one refusal with the same words, which never repeat the value.

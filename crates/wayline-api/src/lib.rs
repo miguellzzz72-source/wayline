@@ -2252,9 +2252,7 @@ async fn clients(
         let version = b.config_version();
         let mut items = b.clients();
         if let Some(g) = &group {
-            items.retain(|c| {
-                c.groups.iter().any(|x| x == g) || c.effective_groups.iter().any(|x| x == g)
-            });
+            items.retain(|c| c.in_group(g));
         }
         Ok((version, items))
     })
