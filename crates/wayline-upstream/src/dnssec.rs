@@ -1011,6 +1011,13 @@ impl Validator {
         self.links.hold(leave)
     }
 
+    /// REQ: DNS-011 (ADR-230) — whether a validation that starts now asks the questions that don't
+    /// depend on each other together (tests, the pipeline's reload test).
+    #[doc(hidden)]
+    pub fn prefetching(&self) -> bool {
+        self.prefetch
+    }
+
     /// Test support (`tests/`): takes every free permit of the prefetch's pool but `leave`, until the
     /// permits are dropped (ADR-230).
     #[doc(hidden)]
