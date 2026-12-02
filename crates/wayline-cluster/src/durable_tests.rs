@@ -237,9 +237,50 @@ fn clu_005_a_failed_directory_sync_is_the_writes_error() {
     let target = dir.path().join("f.json");
     let disk = Recorder::failing("sync_dir");
     let err = write_with(&*disk, &target, b"new", false, Level::Durable).unwrap_err();
-    assert_eq!(err.to_string(), "injected failure");
+    assert!(err.to_string().contains("injected failure"), "{err}");
     assert_eq!(disk.take().len(), 3);
     assert_eq!(std::fs::read(&target).unwrap(), b"new");
+}
+
+/// REQ: CLU-005 — the error of a failed step says which step it was and where: the log line of a
+/// ballot that can't be stored is the only thing an operator has, and the system's own text
+/// (`Invalid argument (os error 22)`) names neither. The kind of the error and its text stay.
+#[test]
+fn clu_005_a_failed_sync_names_the_step_and_where() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("f.json");
+    let fails = |step: &'static str, level: Level| {
+        let disk = Recorder::failing(step);
+        write_with(&*disk, &target, b"x", false, level).unwrap_err()
+    };
+    let e = fails("sync_dir", Level::Durable);
+    assert_eq!(
+        e.to_string(),
+        format!(
+            "syncing the directory {}: injected failure",
+            dir.path().display()
+        )
+    );
+    assert_eq!(e.kind(), std::io::ErrorKind::Other);
+    let e = fails("sync_file", Level::File);
+    assert_eq!(
+        e.to_string(),
+        format!(
+            "syncing the file for {}: injected failure",
+            target.display()
+        )
+    );
+    let e = fails("rename", Level::Durable);
+    assert_eq!(
+        e.to_string(),
+        format!(
+            "renaming the file to {}: injected failure",
+            target.display()
+        )
+    );
+    // A plain write (every other file) keeps the system's own error.
+    let e = fails("rename", Level::Rename);
+    assert_eq!(e.to_string(), "injected failure");
 }
 
 // ---- the vote record and the registry, through the failover answer and the identity ----
@@ -381,6 +422,7 @@ fn clu_005_a_vote_that_could_not_be_stored_is_not_answered_and_a_retry_is() {
         with_disk(disk.clone(), || {
             let err = ask(&c, "node-c", 2).unwrap_err();
             assert!(err.contains("injected"), "{err}");
+            assert!(err.starts_with("syncing the directory "), "{err}");
             if election_runs {
                 // The vote stays in memory (the safe direction): it isn't taken back.
                 let el = c.election.lock().unwrap();
@@ -474,10 +516,14 @@ fn clu_005_a_registry_write_that_cannot_sync_is_reported() {
     let disk = Recorder::failing("sync_dir");
     let err = with_disk(disk, || id.save_registry(&nodes)).unwrap_err();
     assert!(err.contains("injected"), "{err}");
+    let named = format!("syncing the directory {}", id.dir.display());
+    assert!(err.starts_with(&named), "{err}");
     let disk = Recorder::failing("sync_file");
     nodes.push(record("node-d"));
     let err = with_disk(disk, || id.save_registry(&nodes)).unwrap_err();
     assert!(err.contains("injected"), "{err}");
+    assert!(err.starts_with("syncing the file for "), "{err}");
+    assert!(err.contains("nodes.json"), "{err}");
     assert_eq!(
         id.registry().len(),
         2,
