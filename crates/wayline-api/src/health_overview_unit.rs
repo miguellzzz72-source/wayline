@@ -1487,14 +1487,15 @@ fn obs_045_an_over_long_marker_link_is_dropped_not_cut() {
 }
 
 // REQ: OBS-040 (ADR-225) — the pages a marker's link may open are the web UI's own: the server's
-// list is the route table of `ui/src/App.svelte` less the dashboard, and the only routes outside
-// that table are the full-screen displays. A page added to the web UI is added to
+// list is the route table of `ui/src/App.svelte` less the dashboard and the Service health page,
+// and the only routes outside that table are the full-screen displays. A page added to the web UI is added to
 // `links::ROUTES` (or named here as one no marker opens).
 #[test]
 fn obs_040_the_marker_link_pages_are_the_web_uis_routes() {
     // Pages no marker opens: the dashboard is the page the charts are on, so a marker's link to
-    // it would open the page the reader is already on.
-    const NO_MARKER_OPENS: &[&str] = &["/"];
+    // it would open the page the reader is already on; the Service health page is the page the
+    // markers are shown on.
+    const NO_MARKER_OPENS: &[&str] = &["/", "/health"];
     // Routes handled before the table: the displays for a wall monitor, without the navigation.
     const FULL_SCREEN: &[&str] = &["/display", "/wall"];
     let (table, outside) = ui_routes();

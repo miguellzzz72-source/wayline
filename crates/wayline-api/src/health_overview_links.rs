@@ -7,7 +7,8 @@ pub const MAX_LINK: usize = 64;
 
 /// The web UI's pages a marker's link may open: the paths of `ui/src/App.svelte`'s route table,
 /// which a test compares this list with. Left out: `/`, the dashboard (the page the charts are on),
-/// and the full-screen displays `/display` and `/wall`, which no marker opens.
+/// `/health`, the Service health page (the page the markers are shown on), and the full-screen
+/// displays `/display` and `/wall`, which no marker opens.
 pub const ROUTES: &[&str] = &[
     "/traffic",
     "/heatmap",
