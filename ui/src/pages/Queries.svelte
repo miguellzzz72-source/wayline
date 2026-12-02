@@ -566,12 +566,12 @@
   <Drawer title={t('Why: {name}', { name: why.name })} onclose={() => (why = null)}>
     <ErrorNote error={whyError} />
     {#if why.byClientId}
-      <!-- REQ: FLT-005, OBS-001 (ADR-231) — no explanation (it would be of the proxy's address): what the row is, and the
-           quick rule form for the device, by its name. -->
+      <!-- REQ: FLT-005, OBS-001 (ADR-231) — no explanation (the address may be a proxy's: the row says the device has a
+           client ID, not how the query was recognized): what the row is, and the quick rule form for the device, by its name. -->
       <p class="muted small" data-testid="why-client-id">
         <T
           ctx="queries"
-          msg={'This query was recognized by the client ID of <strong>{device}</strong>, so it is not explained from an address: it came from <strong>{address}</strong>, which may be a proxy that many devices use.'}
+          msg={'<strong>{device}</strong> has a client ID, and this query is shown as that device. The log has it from <strong>{address}</strong>, which may be a proxy or a tunnel that many devices use, so it is not explained from an address.'}
           params={{ device: why.clientName ?? '', address: why.client }}
           {strong}
         />

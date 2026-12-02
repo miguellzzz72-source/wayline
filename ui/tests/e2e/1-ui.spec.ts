@@ -4637,6 +4637,7 @@ test('flt_005_quick_rule_prefill_unnamed_device_uses_address', async () => {
     await expect(seen).toContainText(
       'A rule for an address stops matching when the address changes: reserve the address in your router, or name the device so you change one place, not every rule.',
     );
+    await expect(seen).toContainText('It applies to every device that connects from that address.');
     // The label makes no claim about where the name comes from, nor that naming the device keeps a rule working.
     await expect(seen).not.toContainText('as your router');
     await expect(seen).not.toContainText('make rules follow');
@@ -5449,16 +5450,20 @@ test('flt_005 the Why drawer of a client ID row has no explanation and a quick r
     const form = page.getByTestId('quick-rule-form');
     await expect(form).toBeVisible();
     // One sentence in place of the explanation: why, and where the query came from.
-    await expect(page.getByTestId('why-client-id')).toContainText('e2e-idphone');
+    await expect(page.getByTestId('why-client-id')).toContainText('e2e-idphone has a client ID');
     await expect(page.getByTestId('why-client-id')).toContainText('10.77.0.1');
+    await expect(page.getByTestId('why-client-id')).not.toContainText('recognized by the client ID');
     await expect(page.getByText('Explains how this query would be handled now')).toHaveCount(0);
     // The rule is for the device, by name, never for the proxy's address.
     await expect(deviceField(form)).toHaveValue('e2e-idphone');
     await expect(form.getByRole('combobox', { name: 'Applies to' })).toHaveValue('device');
     await expect(form.getByTestId('quick-rule-shared-address')).toHaveCount(0);
-    await expect(whySeen(form)).toContainText('recognized by the client ID of e2e-idphone');
+    await expect(whySeen(form)).toContainText('This query is shown as e2e-idphone, which has a client ID');
     await expect(whySeen(form)).toContainText('10.77.0.1');
     await expect(whySeen(form)).not.toContainText('is your device');
+    // A rule for a device recognized by client ID isn't tried on the log's addresses: one line says so, and no card shows "no change".
+    await expect(form.getByTestId('quick-rule-not-simulated')).toBeVisible();
+    await expect(form.getByTestId('simulation')).toHaveCount(0);
     await form.getByRole('button', { name: 'Block' }).click();
     await form.getByRole('button', { name: 'Save rule' }).click();
     await expect(form.getByTestId('quick-rule-saved')).toBeVisible();
@@ -5488,9 +5493,19 @@ test('flt_005 the quick rule form warns when its device is a shared address', as
     await expect(warning).toBeVisible();
     await expect(warning).toContainText('10.77.0.1');
     await expect(warning).toContainText('every query from it');
+    await expect(warning).toContainText('may be where several devices connect from');
+    // For the address, the rule is tried on the log's addresses; for the device's name it isn't.
+    await expect(form.getByTestId('simulation')).toBeVisible();
+    await expect(form.getByTestId('quick-rule-not-simulated')).toHaveCount(0);
+    // The same address written as a host network or as an IPv4-mapped one warns too.
+    for (const same of ['10.77.0.1/32', '::ffff:10.77.0.1']) {
+      await deviceField(form).fill(same);
+      await expect(warning, same).toBeVisible();
+    }
     // The name again: no warning. A group or everyone: none either.
     await deviceField(form).fill('e2e-idphone');
     await expect(warning).toHaveCount(0);
+    await expect(form.getByTestId('quick-rule-not-simulated')).toBeVisible();
     await deviceField(form).fill('10.77.0.1');
     await expect(warning).toBeVisible();
     await form.getByRole('combobox', { name: 'Applies to' }).selectOption('group');
