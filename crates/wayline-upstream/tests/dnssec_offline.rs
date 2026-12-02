@@ -5102,7 +5102,10 @@ fn connect(
     members: usize,
 ) -> (Validator, Arc<Group>, Arc<Stats>) {
     let stats = Arc::new(Stats::default());
-    let v = Validator::new(&[], Arc::clone(&stats)).with_anchors_file(anchors.to_str());
+    // `DNSSEC_BENCH_PREFETCH=0` times the validator with its prefetch off (the control of a run).
+    let v = Validator::new(&[], Arc::clone(&stats))
+        .with_anchors_file(anchors.to_str())
+        .with_prefetch(bench_setting("DNSSEC_BENCH_PREFETCH", "1") != "0");
     if members > 1 {
         return (v, group_at(&vec![addr; members], Strategy::Failover), stats);
     }

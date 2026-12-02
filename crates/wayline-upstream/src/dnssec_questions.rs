@@ -65,6 +65,19 @@ impl Key {
             qclass,
         }
     }
+
+    /// REQ: DNS-011 (ADR-230) — the question's name, type and class.
+    pub(crate) fn name(&self) -> &NameBuf {
+        &self.name
+    }
+
+    pub(crate) fn qtype(&self) -> u16 {
+        self.qtype
+    }
+
+    pub(crate) fn qclass(&self) -> u16 {
+        self.qclass
+    }
 }
 
 /// REQ: DNS-011 (ADR-217) — whether a validator question of type `qtype` and class `qclass` may be
@@ -90,7 +103,7 @@ pub(crate) struct Kept {
 
 impl Kept {
     /// `answer`, passed on to the questions waiting for it without being kept: no entry (id 0).
-    fn passing(answer: &Fetched<'_>) -> Self {
+    pub(crate) fn passing(answer: &Fetched<'_>) -> Self {
         Self {
             bytes: Arc::from(answer.bytes),
             upstream_id: answer.by.0,
