@@ -344,13 +344,13 @@ fn step(cluster: &Cluster, id: &Identity, reply: Option<(String, Reply)>, now: u
         // file again, so it takes the election up by itself once the file reads.
         let ballot = match load_ballot(cluster, now) {
             Ok(b) => b,
-            Err(_) => match guard.as_ref() {
-                Some(running) => running.ballot.clone(),
-                None => {
+            Err(_) => {
+                let Some(running) = guard.as_ref() else {
                     cluster.set_lease_ok(!cluster.is_primary());
                     return Vec::new();
-                }
-            },
+                };
+                running.ballot.clone()
+            }
         };
         let mut el = Elector::new(&id.meta.node_id, voters, can_lead, ballot);
         // A primary that restarts resumes its epoch if its own ballot is for it.
@@ -692,7 +692,7 @@ mod tests {
         assert!(c.is_primary(), "this node holds the cluster key");
         std::fs::write(&file, b"\x00\xffnot a vote record").unwrap();
         let outs = step(&c, &c.identity.reload(), None, crate::clock::now_ms());
-        assert!(outs.is_empty(), "nothing to send: {outs:?}");
+        assert_eq!(outs, Vec::<Out>::new(), "nothing to send");
         assert!(c.election.lock().unwrap().is_none(), "no election is built");
         assert!(
             !c.may_publish(),
