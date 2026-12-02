@@ -67,6 +67,20 @@ class Sets(unittest.TestCase):
         self.assertEqual(f(sets(estimate_max=1), 0, 2, 4096, None), [], "not checked")
         self.assertEqual(f(sets(rows=0), 0, None, 4096, 4096), [], "nothing required, nothing stored")
 
+    def test_obs_041_every_set_that_is_not_partial_must_be_near_the_clients(self):
+        f = bench.sets_failures
+        # The first slot is partial (the server started in it) and may say anything; the others ask all.
+        good = [[1_800_000_000, 1_900, 1], [1_800_000_300, 4090, 0], [1_800_000_600, 4020, 0]]
+        self.assertEqual(f(sets(per_set=good), 0, 2, 4096, 4096), [])
+        bad = [[1_800_000_000, 3950, 1], [1_800_000_300, 4090, 0], [1_800_000_600, 2900, 0]]
+        failures = f(sets(per_set=bad), 0, 2, 4096, 4096)
+        self.assertEqual(len(failures), 1, failures)
+        self.assertIn("the set of the slot at 1800000600 says 2900", failures[0])
+        # A reader that does not list the sets leaves the largest one as the check.
+        self.assertEqual(f(sets(), 0, 2, 4096, 4096), [])
+        # Not checked where the clients are not named.
+        self.assertEqual(f(sets(per_set=bad), 0, 2, 4096, None), [])
+
     def test_obs_041_a_set_of_thousands_of_clients_is_dense(self):
         f = bench.sets_failures
         self.assertEqual(len(f(sets(bytes_max=700), 0, 2, 4096, 4096)), 1)

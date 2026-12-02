@@ -759,6 +759,8 @@ TABLE_CLIENTS = 4096
 # A stored set of this many clients or more is a dense sketch, which takes this many bytes.
 DENSE_CLIENTS = 1000
 DENSE_SET_BYTES = 773
+# The bit of a stored set's flags that says the process started in its slot (flags::PARTIAL).
+PARTIAL_BIT = 1
 # No run may peak above the unit's memory limit.
 RSS_LIMIT_KIB = 256 * 1024
 # What an estimate of a sketch of 1,024 registers may be off by: its standard error is 2.9 % at
@@ -869,6 +871,12 @@ def sets_failures(sets, privacy_level, min_rows, sources, clients):
         if not lo <= sets["estimate_max"] <= hi:
             out.append(f"the largest estimate, {sets['estimate_max']}, is not within {ESTIMATE_TOLERANCE_PCT:g}% "
                        f"of the {clients} clients the sender used")
+        # Every slot that was open for all of its clients asks them all: a set that is not partial and
+        # says another number is wrong, not only the largest one.
+        for start, estimate, flag_bits in sets.get("per_set", []):
+            if not flag_bits & PARTIAL_BIT and not lo <= estimate <= hi:
+                out.append(f"the set of the slot at {start} says {estimate}, which is not within "
+                           f"{ESTIMATE_TOLERANCE_PCT:g}% of the {clients} clients the sender used")
         # A sketch of a thousand clients or more fills most of its 1,024 registers: the dense form,
         # 773 bytes (a section header and 1,024 registers of 6 bits).
         if clients >= DENSE_CLIENTS and sets["bytes_max"] != DENSE_SET_BYTES:
