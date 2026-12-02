@@ -1732,6 +1732,21 @@ its upstream group failing, the group shows as down and the health level as seve
 holds back a [failover drill](#failover-drills). Make such a server a
 [stub zone](#stub-zones-the-zones-own-servers) instead: its check asks the zone's SOA.
 
+**When an upstream is benched.** Its circuit breaker opens, and it sits out for 10 seconds
+(doubling to 5 minutes while it keeps failing), when more than half of its last 50 attempts
+failed, or after three failures in a row that its own answers don't explain. A timeout during
+which the upstream answered something else (a name it can't resolve in time, asked while it
+answers the rest) is that name's doing and doesn't count toward the three, and attempts that ran
+at the same time count once, so an upstream that is up isn't benched by one slow name asked as
+A, AAAA and HTTPS. An upstream that answers nothing at all is benched after three windows one
+after another. Once the 10 seconds (or the doubled time) have run out, the node's own check, the
+question above, decides whether the upstream is used again, within a quarter of a second,
+whether or not queries reach it; a query is the trial only if that check hasn't started within
+3 seconds. Each opening is
+counted by cause in `wayline_upstream_breaker_opens_total{cause}` and written to the log once
+(`upstream benched: its circuit breaker opened`, with the upstream, the cause, and the seconds
+it stays open): see [Monitoring](running/monitoring.md#monitoring).
+
 ### Stub zones (the zone's own servers)
 Forwarding asks a server to look the name up for you (recursion desired). A zone's own
 **authoritative** servers won't: they answer only for their zones, refuse everything else,
