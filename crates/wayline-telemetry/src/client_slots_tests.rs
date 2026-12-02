@@ -691,7 +691,7 @@ fn obs_041_the_slot_a_clock_step_lands_in_is_partial() {
 #[test]
 fn obs_041_the_thread_marks_the_slot_a_clock_step_lands_in() {
     let hub = Hub::new(1 << 16);
-    // The hub's clock runs 10 s ahead of the wall clock: the thread's first tick follows it back.
+    // The hub's clock runs an hour ahead of the wall clock: the thread's first tick follows it back.
     let wall = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| u64::try_from(d.as_micros()).unwrap_or(0));
@@ -796,7 +796,7 @@ fn obs_041_the_thread_closes_a_slot_at_level_0() {
             .aggregates()
             .client_slots()
             .closed()
-            .map(|c| (c.slot, c.n))
+            .map(|c| (c.slot, c.n, parse_section(&c.section).map_or(0, |set| set.flags)))
             .collect();
         if !closed.is_empty() {
             break;
@@ -807,6 +807,10 @@ fn obs_041_the_thread_closes_a_slot_at_level_0() {
     assert_eq!(closed.len(), 1, "one slot closed: {closed:?}");
     assert_eq!(closed[0].0, slot);
     assert_eq!(closed[0].1, 5, "its five clients");
+    // The thread never saw this slot start (it was over before the thread began), so no drop counter
+    // was taken for it and the set says it may be missing clients; the process started before the
+    // slot and the table never filled, so it is neither partial nor capped.
+    assert_eq!(closed[0].2, flags::LOSSY, "the flags of the set");
 }
 
 // ---------------------------------------------------------------------------------------------
