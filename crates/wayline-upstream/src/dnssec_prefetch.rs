@@ -77,8 +77,9 @@ impl Candidate {
     }
 }
 
-/// What a running validation's plan works from, made when the validation starts: plain values, so
-/// that a validation that claims nothing costs no allocation.
+/// What a running validation's plan works from, made when the validation starts: plain values (a
+/// few `Arc` clones and one name), so that the validation costs no task and no plan until a key is
+/// claimed; the planner itself allocates two small vectors for each answer that has records.
 pub(crate) struct PlanInputs {
     /// The validator's pool, its counters, and the validation's deadline.
     pub(crate) env: Env,

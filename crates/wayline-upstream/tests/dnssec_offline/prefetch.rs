@@ -542,8 +542,8 @@ async fn dns_011_offline_prefetch_asks_a_planned_key_once() {
     );
 }
 
-/// REQ: NFR-004 (ADR-230) — a validation that claims nothing makes no plan, no task and no
-/// allocation of its own: with the switch off, with every permit of the pool taken, and with the
+/// REQ: NFR-004 (ADR-230) — a validation that claims nothing makes no plan and no task: with the
+/// switch off, with every permit of the pool taken, and with the
 /// keys all held by the cache, `wayline_dnssec_prefetch_plans_total` stays 0.
 #[tokio::test]
 async fn dns_011_offline_prefetch_starts_nothing_when_nothing_is_claimed() {

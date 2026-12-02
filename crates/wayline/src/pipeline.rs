@@ -2579,8 +2579,8 @@ impl Pipeline {
     /// queries learns the shorter time (the DNSSEC validator keeps the budget of each group's
     /// first lookup for every later one; an attempt's timeout feeds its upstream's latency
     /// average and breaker; a failed unsigned-zone proof is remembered for a minute). A try cut
-    /// short emits no upstream event, and its queries still out are dropped rather than left to
-    /// finish.
+    /// short emits no upstream event; its queries still out are dropped, except those a validation's
+    /// plan asked ahead (ADR-230), which end within their budgets and drop their answers.
     async fn cut_short(
         &self,
         left: Duration,

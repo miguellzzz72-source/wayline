@@ -1398,7 +1398,7 @@ impl Validator {
     }
 
     /// REQ: DNS-011, NFR-001 (ADR-230) — what the plan of `ask`'s validation works from, when the
-    /// switch is on: plain values, so that a validation that claims nothing allocates nothing.
+    /// switch is on: plain values, so that a validation that claims nothing makes no task and no plan.
     fn plan_slot(&self, ask: &Ask<'_>) -> Option<PlanSlot> {
         self.prefetch.then(|| {
             PlanSlot::new(PlanInputs {
