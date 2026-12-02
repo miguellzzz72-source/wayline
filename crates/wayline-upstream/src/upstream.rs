@@ -784,7 +784,12 @@ impl Upstream {
             return;
         }
         let _ = self
-            .attempt(&self.health_question(), self.attempt_timeout(), probe, false)
+            .attempt(
+                &self.health_question(),
+                self.attempt_timeout(),
+                probe,
+                false,
+            )
             .await;
     }
 
