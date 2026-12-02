@@ -845,7 +845,7 @@
       "id": "service-health",
       "title": "Is the service healthy?",
       "term": "Service health",
-      "summary": "One verdict for the whole service, then the five things it rests on: how many questions are answered without an error, how fast, which nodes answer, which upstreams serve, and how many devices ask. Below them, the same over the last hour to week, what each node and upstream is doing, and what changed. It reads one answer from the server every 30 seconds while this page is open, and adds nothing to the work of answering DNS.",
+      "summary": "One verdict for the whole service, then the five things it rests on: how many questions are answered without an error, how fast, which nodes answer, which upstreams serve, and, once the server records it, how many devices ask. Below them, the same over the last hour to week, what each node and upstream is doing, and what changed. It reads one answer from the server every 30 seconds while this page is open, and adds nothing to the work of answering DNS.",
       "when": "Something feels wrong (a page loads slowly, a device can't resolve), or you want to see at a glance that everything is fine.",
       "example": "The verdict says Degraded: upstream quad9 is benched on the Pi. The Upstreams signal reads 1 of 2, the answers chart shows the other upstream carrying the traffic, and \"What changed\" has the moment the breaker opened.",
       "caution": "A node that no other node hears is shown as not heard from: that says nothing about whether it answers DNS",
