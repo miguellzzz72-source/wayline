@@ -76,6 +76,11 @@ pub fn client_key() -> Option<ClientKey> {
     *CLIENT_KEY.read().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// Tests that set the process-wide key take this first: the key is one static for the whole test
+/// binary.
+#[cfg(test)]
+pub(crate) static TEST_KEY_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -130,8 +135,7 @@ mod tests {
     // of one privacy key with the identifier of another, whatever a key change is doing.
     #[test]
     fn obs_041_the_key_and_its_identifier_are_set_and_read_together() {
-        static ONLY: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let _g = ONLY.lock().unwrap_or_else(PoisonError::into_inner);
+        let _g = TEST_KEY_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
         let keys = [[1u8; 32], [2u8; 32]];
         let derived: Vec<ClientKey> = keys.iter().map(ClientKey::derive).collect();
         let stop = std::sync::atomic::AtomicBool::new(false);

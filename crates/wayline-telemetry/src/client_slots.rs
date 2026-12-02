@@ -56,6 +56,9 @@ pub struct ClientSlots {
     marks: VecDeque<(u64, u64)>,
     /// The latest close found no key to hash with.
     no_key: bool,
+    /// Slots [`Self::close_one`] has looked at.
+    #[cfg(test)]
+    examined: u64,
 }
 
 impl ClientSlots {
@@ -69,6 +72,8 @@ impl ClientSlots {
             hidden_through: None,
             marks: VecDeque::new(),
             no_key: false,
+            #[cfg(test)]
+            examined: 0,
         }
     }
 
@@ -101,6 +106,12 @@ impl ClientSlots {
     pub fn forget(&mut self) {
         self.closed.clear();
         self.marks.clear();
+    }
+
+    /// How many slots the closing has looked at since the start (a test counts them).
+    #[cfg(test)]
+    pub(crate) fn examined(&self) -> u64 {
+        self.examined
     }
 
     /// Whether the latest close found no key to hash with (no set is built then).
@@ -160,6 +171,10 @@ impl ClientSlots {
     }
 
     fn close_one(&mut self, last_hour: &LastHour, key: &ClientKey, slot: u64, dropped_now: u64) {
+        #[cfg(test)]
+        {
+            self.examined += 1;
+        }
         if self.hidden_through.is_some_and(|h| slot <= h) {
             return;
         }

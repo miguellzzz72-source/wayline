@@ -420,7 +420,9 @@ fn obs_041_a_slot_at_the_cap_is_marked() {
         flags::CAPPED,
         "S0 + 1: its own refusals"
     );
-    assert!(got[0].1 > 3_800, "{}", got[0].1);
+    // 4,096 clients (the table's cap): the estimate's standard error is 2.9 %, and 3,700 is more
+    // than three of them below it.
+    assert!(got[0].1 > 3_700, "{}", got[0].1);
 
     // 3,950 clients and no refusal: not capped.
     let mut b = agg(t(S0 - 50, 0));
@@ -588,6 +590,46 @@ fn obs_041_a_slot_is_closed_once_and_never_before_the_start() {
     assert_eq!(slots(&a), [S0, S0 + 3_000]);
 }
 
+// REQ: OBS-041 — a clock that jumps by millions of slots (a Pi with no hardware clock: its first
+// step from NTP is decades) closes at most the 13 slots the table can hold and never loops over the
+// empty ones in between; a clock set back by as many looks at no slot, never moves the next slot
+// to close back, and closes nothing twice when it runs forward again.
+#[test]
+fn obs_041_a_clock_step_of_millions_of_slots_closes_at_most_13_slots_and_never_loops() {
+    const ERA_1970: u64 = 3;
+    let mut a = agg(t(ERA_1970, 0));
+    ask(&mut a, 0, ERA_1970, 1, 5);
+    run(&mut a, t(ERA_1970, 0), t(ERA_1970 + 1, 60), 0);
+    assert_eq!(slots(&a), [ERA_1970]);
+    let before = a.client_slots().examined();
+    // The clock is set: six million slots at once.
+    tick(&mut a, t(S0, 100), 0);
+    let looked = a.client_slots().examined() - before;
+    assert!(
+        looked <= 13,
+        "a step of {S0} slots looked at {looked} slots"
+    );
+    assert_eq!(slots(&a), [ERA_1970], "nothing in the gap");
+    // The same distance back: no slot is looked at, none is closed, and the next slot to close
+    // stays where it was.
+    let at = a.client_slots().examined();
+    tick(&mut a, t(ERA_1970 + 5, 100), 0);
+    run(&mut a, t(ERA_1970 + 5, 100), t(ERA_1970 + 9, 60), 0);
+    assert_eq!(
+        a.client_slots().examined(),
+        at,
+        "a clock set back looks at no slot"
+    );
+    assert_eq!(slots(&a), [ERA_1970]);
+    // Forward again: the slots after the step close once each, also when the clock is set back four
+    // slots and runs over them again.
+    ask(&mut a, 0, S0 + 1, 1, 3);
+    ask(&mut a, 0, S0 + 2, 1, 3);
+    run(&mut a, t(S0, 100), t(S0 + 4, 60), 0);
+    run(&mut a, t(S0, 100), t(S0 + 4, 60), 0);
+    assert_eq!(slots(&a), [ERA_1970, S0 + 1, S0 + 2]);
+}
+
 // REQ: OBS-041 — the ring keeps the last 48 hours (576 slots), oldest dropped first.
 #[test]
 fn obs_041_the_ring_keeps_48_hours() {
@@ -638,12 +680,63 @@ fn obs_041_the_thread_hides_the_slot_every_tick_at_level_2() {
     drop(aggregator);
 }
 
+// REQ: OBS-041 — the thread at privacy level 0: a slot that has ended and waited out the grace
+// becomes a stored set, through the call the thread makes (the clock in seconds, the level, the
+// key, the drop counter), not only through the closing logic the other tests drive by hand.
+#[test]
+fn obs_041_the_thread_closes_a_slot_at_level_0() {
+    let _key = crate::client_key::TEST_KEY_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    crate::client_key::set_master_key(&[9u8; 32]);
+    let hub = Hub::new(1 << 16);
+    let now_slot = hub.ts_us(Instant::now()) / 1_000_000 / SLOT_S;
+    // Five clients asked in a slot that ended a slot or two ago; the process started before it.
+    let slot = now_slot - 2;
+    hub.aggregates().set_client_slots_start(t(slot - 3, 0));
+    for i in 0..5u32 {
+        hub.emit_query(&event(t(slot, 20 + u64::from(i)), ip(i)), NAME);
+    }
+    let aggregator = hub
+        .spawn_aggregator(Duration::from_millis(5), None)
+        .unwrap();
+    let mut closed = Vec::new();
+    for _ in 0..400 {
+        closed = hub
+            .aggregates()
+            .client_slots()
+            .closed()
+            .map(|c| (c.slot, c.n))
+            .collect();
+        if !closed.is_empty() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    drop(aggregator);
+    assert_eq!(closed.len(), 1, "one slot closed: {closed:?}");
+    assert_eq!(closed[0].0, slot);
+    assert_eq!(closed[0].1, 5, "its five clients");
+}
+
 // ---------------------------------------------------------------------------------------------
 // Numbers for the benchmark (`#[ignore]`: run with `--ignored --nocapture`, release builds for
 // the figures that count).
 
-/// A hub with `n` clients' queries in the slot `S0`, and the drain's and the close's times.
-fn drain_and_close(n: u32) -> (Duration, Duration, u32) {
+/// Records one tick drains at 100,000 queries a second with the thread's 25 ms period.
+const TICK_RECORDS: u32 = 2_500;
+
+/// What a hub with `n` clients' queries in the slot `S0` takes to drain them and to close the slot,
+/// and what the tick that closes it takes: its own drain of `TICK_RECORDS` more records (repeat
+/// clients, as a busy slot's last tick has) and the close, together under the aggregator's lock.
+struct Times {
+    drain: Duration,
+    close: Duration,
+    tick: Duration,
+    estimate: u32,
+}
+
+fn drain_and_close(n: u32) -> Times {
     let hub = Hub::new(1 << 22);
     let mut drainer = hub.drainer();
     for i in 0..n {
@@ -653,42 +746,65 @@ fn drain_and_close(n: u32) -> (Duration, Duration, u32) {
     let records = hub.drain_once(&mut drainer);
     let drain = t0.elapsed();
     assert_eq!(records, usize::try_from(n).unwrap());
-    let mut agg = hub.aggregates();
-    agg.set_client_slots_start(t(S0 - 50, 0));
-    agg.close_client_slots_with(t(S0, 100), 0, || Some(key()), || 0);
+    {
+        let mut agg = hub.aggregates();
+        agg.set_client_slots_start(t(S0 - 50, 0));
+        agg.close_client_slots_with(t(S0, 100), 0, || Some(key()), || 0);
+    }
+    // The last tick of the slot: more queries from clients already in the table are drained, and
+    // the slot closes, in one pass.
+    for i in 0..TICK_RECORDS {
+        hub.emit_query(
+            &event(t(S0, 290 + u64::from(i % 9)), ip(i % n.max(1))),
+            NAME,
+        );
+    }
     let t1 = Instant::now();
+    let records = hub.drain_once(&mut drainer);
+    assert_eq!(records, usize::try_from(TICK_RECORDS).unwrap());
+    let mut agg = hub.aggregates();
+    let t2 = Instant::now();
     agg.close_client_slots_with(t(S0 + 1, CLOSE_GRACE_S), 0, || Some(key()), || 0);
-    let close = t1.elapsed();
-    (
+    let end = Instant::now();
+    Times {
         drain,
-        close,
-        agg.client_slots().closed().next().map_or(0, |c| c.n),
-    )
+        close: end - t2,
+        tick: end - t1,
+        estimate: agg.client_slots().closed().next().map_or(0, |c| c.n),
+    }
 }
 
 // REQ: OBS-041 — how long the telemetry thread's drain of 4,096 pre-encoded clients and the close
-// of their slot take (the burst the close adds to a tick), and the estimate it ends with.
+// of their slot take, alone and as the tick that does both takes them (the burst the close adds to a
+// tick: the drain of the tick's own records, then the close, one after the other under the lock),
+// and the estimate it ends with.
 #[test]
 #[ignore = "numbers for the benchmark: run with --release --ignored --nocapture"]
 fn obs_041_bench_drain_and_close_time_for_4096_clients() {
     for n in [100u32, 1_000, 4_096] {
         let mut best_close = Duration::MAX;
         let mut worst_close = Duration::ZERO;
+        let mut worst_tick = Duration::ZERO;
+        let mut best_tick = Duration::MAX;
         let mut drain = Duration::ZERO;
         let mut est = 0;
         for _ in 0..20 {
-            let (d, c, e) = drain_and_close(n);
-            best_close = best_close.min(c);
-            worst_close = worst_close.max(c);
-            drain = d;
-            est = e;
+            let times = drain_and_close(n);
+            best_close = best_close.min(times.close);
+            worst_close = worst_close.max(times.close);
+            best_tick = best_tick.min(times.tick);
+            worst_tick = worst_tick.max(times.tick);
+            drain = times.drain;
+            est = times.estimate;
         }
         eprintln!(
-            "obs_041 bench: {n} clients: drain {drain:?} ({:?} a record), close best {best_close:?} worst {worst_close:?}, estimate {est}",
+            "obs_041 bench: {n} clients: drain {drain:?} ({:?} a record), close best {best_close:?} worst {worst_close:?}, estimate {est}; \
+             the closing tick ({TICK_RECORDS} records drained, then the close) best {best_tick:?} worst {worst_tick:?}",
             drain / n
         );
         if !cfg!(debug_assertions) && n == 4_096 {
             assert!(worst_close < Duration::from_millis(10), "{worst_close:?}");
+            assert!(worst_tick < Duration::from_millis(10), "{worst_tick:?}");
         }
     }
 }
