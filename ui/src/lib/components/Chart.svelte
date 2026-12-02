@@ -6,6 +6,7 @@
   import { clock, monthDay, num } from '../format';
   import type { Marker } from '../annotations.svelte';
   import { markerColumns, visibleMarkers, type MarkerColumn } from '../markers';
+  import { appLink } from '../routes';
   import { tr } from '../i18n';
   // REQ: API-012 — a series' label is shown as given (the caller's text), never a key: the table
   // keys its columns by place, so two labels that read alike in a language cannot collide.
@@ -71,8 +72,9 @@
 
   const markLabel = (marks: Marker[]) =>
     marks.map((m) => `${clock(m.time)}: ${m.summary}${m.actor ? ` (${m.actor})` : ''}`).join('; ');
+  // REQ: OBS-040 — marker links come from the server's data and only the app's own pages are links.
   function openMark(marks: Marker[]) {
-    const h = marks.find((m) => m.href)?.href;
+    const h = marks.map((m) => appLink(m.href)).find((x) => x !== null);
     if (h) location.hash = h;
   }
   const inRange = $derived(
