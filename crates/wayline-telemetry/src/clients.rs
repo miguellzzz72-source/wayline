@@ -339,7 +339,10 @@ pub fn split_section(b: &[u8]) -> Option<(Section<'_>, &[u8])> {
 /// What a stored or received section holds.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SetBody {
+    /// A slot's set of clients.
     Sketch(Box<Sketch>),
+    /// A count, as an hour or day row holds it: an hour's is the union of its slots' sets, a day's
+    /// is its busiest hour's, never the clients of the day (distinct clients don't add up).
     Count(u32),
 }
 
