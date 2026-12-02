@@ -8,6 +8,7 @@
 //! so writing the same minute twice (late events, a re-flush) is harmless.
 
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
 
 use rusqlite::types::ValueRef;
@@ -93,6 +94,12 @@ pub struct ClientSets {
 #[derive(Debug)]
 pub struct Rollups {
     conn: Mutex<Connection>,
+    /// REQ: OBS-041 — hour rows written without their count of distinct clients because the table
+    /// of sets could not be read (see [`Rollups::take_set_read_errors`]).
+    set_read_errors: AtomicU64,
+    /// REQ: OBS-041 — retention runs that could not remove old sets (see
+    /// [`Rollups::take_set_purge_errors`]).
+    set_purge_errors: AtomicU64,
 }
 
 /// Version 2 added the transport-column count (DoT and DoH, T4.5); version 1 rows had two.
@@ -629,6 +636,8 @@ impl Rollups {
         )?;
         Ok(Self {
             conn: Mutex::new(conn),
+            set_read_errors: AtomicU64::new(0),
+            set_purge_errors: AtomicU64::new(0),
         })
     }
 
@@ -657,29 +666,72 @@ impl Rollups {
         }
         let mut hours: Vec<u64> = rows.iter().map(|(s, _)| s - s % 3600).collect();
         hours.dedup();
-        roll_up(&tx, &hours)?;
+        let unreadable = roll_up(&tx, &hours)?;
         tx.commit()?;
+        self.set_read_errors
+            .fetch_add(unreadable, Ordering::Relaxed);
         Ok(())
     }
 
     /// REQ: OBS-041 (ADR-225 decision 15) — stores the set of distinct clients of the 5-minute slot
     /// starting at `slot_start_s` (`section`, as [`wayline_telemetry::clients::encode_section`]
     /// makes it) as the slot's row in `client_set`, replacing the one it has, and recomputes the
-    /// count of its hour and day. It reads and rewrites no minute row, so it doesn't matter
-    /// which minutes the writer is flushing or how old the slot's rows are. `false`, and nothing
-    /// stored, when `section` is not one valid sketch of at most [`CLIENT_SET_MAX`] bytes.
+    /// count of its hour and day. It rewrites no minute row (it reads the hour's minute rows to
+    /// recompute the count), so it doesn't matter which minutes the writer is flushing or how old
+    /// the slot's rows are. `false`, and nothing stored, when `section` is not one valid sketch of
+    /// at most [`CLIENT_SET_MAX`] bytes.
     pub fn put_client_set(&self, slot_start_s: u64, section: &[u8]) -> Result<bool> {
-        if client_set_of(section).is_none() {
-            return Ok(false);
+        Ok(self.put_client_sets(&[(slot_start_s, section)])? == 0)
+    }
+
+    /// REQ: OBS-041 — [`Self::put_client_set`] for several slots (a writer that was behind catches up
+    /// with all the slots closed since), in one transaction: all of them are stored or none, and an
+    /// hour or day is recomputed once however many of its slots are in the batch. Returns how many
+    /// of `sets` were refused (not one valid sketch of at most [`CLIENT_SET_MAX`] bytes); those
+    /// are left out and the others stored.
+    pub fn put_client_sets(&self, sets: &[(u64, &[u8])]) -> Result<usize> {
+        let valid: Vec<(u64, &[u8])> = sets
+            .iter()
+            .filter(|(_, section)| client_set_of(section).is_some())
+            .map(|(start, section)| (start - start % SLOT_S, *section))
+            .collect();
+        let refused = sets.len() - valid.len();
+        if valid.is_empty() {
+            return Ok(refused);
         }
-        let slot = slot_start_s - slot_start_s % SLOT_S;
         let mut conn = self.conn();
         let tx = conn.transaction()?;
-        tx.prepare_cached("INSERT OR REPLACE INTO client_set (start, data) VALUES (?1, ?2)")?
-            .execute(params![sql(slot), section])?;
-        roll_up(&tx, &[slot - slot % 3600])?;
+        {
+            let mut put = tx.prepare_cached(
+                "INSERT OR REPLACE INTO client_set (start, data) VALUES (?1, ?2)",
+            )?;
+            for (slot, section) in &valid {
+                put.execute(params![sql(*slot), section])?;
+            }
+        }
+        let mut hours: Vec<u64> = valid.iter().map(|(slot, _)| slot - slot % 3600).collect();
+        hours.sort_unstable();
+        hours.dedup();
+        let unreadable = roll_up(&tx, &hours)?;
         tx.commit()?;
-        Ok(true)
+        self.set_read_errors
+            .fetch_add(unreadable, Ordering::Relaxed);
+        Ok(refused)
+    }
+
+    /// REQ: OBS-041 — how many times since the last call an hour's count of distinct clients was left
+    /// out because the table of sets could not be read, and resets the count. The optional table
+    /// never stops a flush: the minutes and the hour and day rows are written without the count, and
+    /// the caller reports the failures here.
+    pub fn take_set_read_errors(&self) -> u64 {
+        self.set_read_errors.swap(0, Ordering::Relaxed)
+    }
+
+    /// REQ: OBS-041 — how many times since the last call the retention could not remove old sets
+    /// (the table could not be written to), and resets the count. The rest of the retention is
+    /// applied all the same.
+    pub fn take_set_purge_errors(&self) -> u64 {
+        self.set_purge_errors.swap(0, Ordering::Relaxed)
     }
 
     /// REQ: OBS-041 — the sets of distinct clients of the slots that start in `[from_s, to_s)`,
@@ -688,8 +740,12 @@ impl Rollups {
     /// never does.
     pub fn client_sets(&self, from_s: u64, to_s: u64) -> Result<ClientSets> {
         let conn = self.conn();
-        let mut out = ClientSets::default();
-        for (start, set) in slot_sets(&conn, from_s, to_s)? {
+        let found = slot_sets(&conn, from_s, to_s)?;
+        let mut out = ClientSets {
+            damaged: found.unkeyed,
+            ..ClientSets::default()
+        };
+        for (start, set) in found.rows {
             match set {
                 Some(set) => out.sets.push((start, set)),
                 None => out.damaged += 1,
@@ -699,8 +755,10 @@ impl Rollups {
     }
 
     /// REQ: OBS-041 — the count of distinct clients the hour or day rows of `level` that start in
-    /// `[from_s, to_s)` hold, oldest first (a count, never a set: a minute row has none). Rows
-    /// with no count, and ones whose section is damaged, are left out.
+    /// `[from_s, to_s)` hold, oldest first (a count, never a set: a minute row has none). An hour's
+    /// count is the union of its slots' sets; a day's is its busiest hour's, never the clients of
+    /// the day (a count of distinct clients doesn't add up). Rows with no count, and ones whose
+    /// section is damaged, are left out.
     pub fn client_counts(
         &self,
         level: Level,
@@ -994,7 +1052,14 @@ impl Rollups {
         let m = sql(now_s.saturating_sub(MINUTE_RETENTION_S));
         let h = sql(now_s.saturating_sub(HOUR_RETENTION_S));
         let mut n = conn.execute("DELETE FROM rollup_minute WHERE start < ?1", [m])?;
-        n += conn.execute("DELETE FROM client_set WHERE start < ?1", [m])?;
+        // REQ: OBS-041 — the sets are optional: a table that can't be written to leaves the rest of
+        // the retention alone, and is counted.
+        match conn.execute("DELETE FROM client_set WHERE start < ?1", [m]) {
+            Ok(removed) => n += removed,
+            Err(_) => {
+                self.set_purge_errors.fetch_add(1, Ordering::Relaxed);
+            }
+        }
         n += conn.execute("DELETE FROM shipped_minute WHERE start < ?1", [m])?;
         n += conn.execute("DELETE FROM rollup_hour WHERE start < ?1", [h])?;
         n += conn.execute("DELETE FROM hour_top WHERE start < ?1", [h])?;
@@ -1047,24 +1112,33 @@ fn raw_rows(
     Ok(out)
 }
 
-/// REQ: OBS-041 — the rows of `client_set` that start in `[from_s, to_s)`, oldest first: the slot's
-/// start and its set, or `None` for a row that cannot be read (its data is not a blob, or not one
-/// valid sketch of at most [`CLIENT_SET_MAX`] bytes).
-fn slot_sets(conn: &Connection, from_s: u64, to_s: u64) -> Result<Vec<(u64, Option<StoredSet>)>> {
+/// REQ: OBS-041 — what [`slot_sets`] found.
+#[derive(Default)]
+struct SlotRows {
+    /// The slot's start and its set, or `None` for a row that cannot be read (its data is not a
+    /// blob, or not one valid sketch of at most [`CLIENT_SET_MAX`] bytes), oldest first.
+    rows: Vec<(u64, Option<StoredSet>)>,
+    /// Rows whose key is not an integer: they belong to no slot.
+    unkeyed: usize,
+}
+
+/// REQ: OBS-041 — the rows of `client_set` that start in `[from_s, to_s)`.
+fn slot_sets(conn: &Connection, from_s: u64, to_s: u64) -> Result<SlotRows> {
     let mut q = conn.prepare_cached(
         "SELECT start, data FROM client_set WHERE start >= ?1 AND start < ?2 ORDER BY start",
     )?;
     let mut rows = q.query(params![sql(from_s), sql(to_s)])?;
-    let mut out = Vec::new();
+    let mut out = SlotRows::default();
     while let Some(r) = rows.next()? {
         let ValueRef::Integer(start) = r.get_ref(0)? else {
+            out.unkeyed += 1;
             continue;
         };
         let set = match r.get_ref(1)? {
             ValueRef::Blob(b) => client_set_of(b),
             _ => None,
         };
-        out.push((unsql(start), set));
+        out.rows.push((unsql(start), set));
     }
     Ok(out)
 }
@@ -1093,14 +1167,17 @@ fn upsert(
 
 /// Recomputes the hour rows at `hours` (ascending) from their minutes (and the slots' sets), and
 /// the day rows they fall in from their hours. An hour with no minute row is left as it is: an
-/// hour is only ever rolled up from minutes.
-fn roll_up(conn: &Connection, hours: &[u64]) -> Result<()> {
+/// hour is only ever rolled up from minutes. Returns how many hours were written without a count
+/// of distinct clients because the table of sets could not be read (REQ: OBS-041).
+fn roll_up(conn: &Connection, hours: &[u64]) -> Result<u64> {
     let mut days: Vec<u64> = Vec::new();
+    let mut unreadable = 0;
     for h in hours {
-        let Some((sum, count)) = hour_sum(conn, *h)? else {
+        let Some(hour) = hour_sum(conn, *h)? else {
             continue;
         };
-        upsert(conn, Level::Hour, *h, &sum, count.as_deref())?;
+        upsert(conn, Level::Hour, *h, &hour.counts, hour.clients.as_deref())?;
+        unreadable += u64::from(hour.sets_unreadable);
         days.push(h - h % 86_400);
     }
     days.dedup();
@@ -1108,7 +1185,16 @@ fn roll_up(conn: &Connection, hours: &[u64]) -> Result<()> {
         let (sum, count) = day_sum(conn, d)?;
         upsert(conn, Level::Day, d, &sum, count.as_deref())?;
     }
-    Ok(())
+    Ok(unreadable)
+}
+
+/// One hour as [`hour_sum`] makes it.
+struct HourSum {
+    counts: Counts,
+    /// The count of distinct clients, as a count section without its tag, if the hour has one.
+    clients: Option<Vec<u8>>,
+    /// The table of sets could not be read: the hour has no count for that reason.
+    sets_unreadable: bool,
 }
 
 /// What one 5-minute slot of an hour holds, for its count of distinct clients.
@@ -1127,8 +1213,10 @@ struct SlotSets {
 /// start in the hour), per key; no count when none of its slots has a set. It is a lower bound
 /// (the section says so) when a slot with answers has no set, a set says it is one, or the sets
 /// were made under more than one key (the largest count of a key is kept). `None` for an hour
-/// with no minute row.
-fn hour_sum(conn: &Connection, hour: u64) -> Result<Option<(Counts, Option<Vec<u8>>)>> {
+/// with no minute row. The sets are optional: when their table cannot be read (an I/O error, a
+/// missing table) the hour is returned without a count and says so, and the minutes are written
+/// all the same.
+fn hour_sum(conn: &Connection, hour: u64) -> Result<Option<HourSum>> {
     let mut sum = Counts::default();
     let mut minutes = 0usize;
     let mut slots: std::collections::BTreeMap<u64, SlotSets> = std::collections::BTreeMap::new();
@@ -1143,7 +1231,17 @@ fn hour_sum(conn: &Connection, hour: u64) -> Result<Option<(Counts, Option<Vec<u
     if minutes == 0 {
         return Ok(None);
     }
-    for (start, set) in slot_sets(conn, hour, hour + 3600)? {
+    let without_count = |counts, sets_unreadable| {
+        Ok(Some(HourSum {
+            counts,
+            clients: None,
+            sets_unreadable,
+        }))
+    };
+    let Ok(found) = slot_sets(conn, hour, hour + 3600) else {
+        return without_count(sum, true);
+    };
+    for (start, set) in found.rows {
         let slot = slots.entry(start - start % SLOT_S).or_default();
         match set {
             Some(set) => slot.set = Some(set),
@@ -1151,10 +1249,15 @@ fn hour_sum(conn: &Connection, hour: u64) -> Result<Option<(Counts, Option<Vec<u
         }
     }
     if slots.values().all(|s| s.set.is_none()) {
-        return Ok(Some((sum, None)));
+        return without_count(sum, false);
     }
     let mut by_key: std::collections::BTreeMap<u16, Sketch> = std::collections::BTreeMap::new();
-    let mut bits = 0u8;
+    // A row of the table that belongs to no slot is a set that cannot be counted.
+    let mut bits = if found.unkeyed > 0 {
+        flags::OR_MORE
+    } else {
+        0u8
+    };
     for slot in slots.values() {
         if slot.damaged || (slot.answers && slot.set.is_none()) {
             bits |= flags::OR_MORE;
@@ -1175,9 +1278,13 @@ fn hour_sum(conn: &Connection, hour: u64) -> Result<Option<(Counts, Option<Vec<u
         .map(|(kid, sketch)| (sketch.estimate(), std::cmp::Reverse(*kid)))
         .max();
     let Some((n, std::cmp::Reverse(kid))) = best else {
-        return Ok(Some((sum, None)));
+        return without_count(sum, false);
     };
-    Ok(Some((sum, Some(count_row(kid, bits, n)))))
+    Ok(Some(HourSum {
+        counts: sum,
+        clients: Some(count_row(kid, bits, n)),
+        sets_unreadable: false,
+    }))
 }
 
 /// A day's counts (its hours summed) and its count of distinct clients: the busiest hour's
@@ -2321,6 +2428,251 @@ mod tests {
         );
         let got = r.client_sets(H0, H0 + 3600).unwrap();
         assert_eq!((got.sets.len(), got.damaged), (3, 3));
+    }
+
+    // REQ: OBS-041 — a row whose key is not an integer cannot be placed in a slot: it is counted as
+    // damaged by the read and makes the hour a lower bound, like any other row that cannot be read.
+    // (Only a hand-edited file holds one; a real value inside the range is the way to put one there.)
+    #[test]
+    fn obs_041_a_set_row_with_a_key_that_is_not_an_integer_is_counted_damaged() {
+        let r = Rollups::in_memory().unwrap();
+        r.put_minutes(&[
+            (slot_minute(0, 1), counts(3, 0)),
+            (slot_minute(1, 1), counts(3, 0)),
+        ])
+        .unwrap();
+        for s in [0, 1] {
+            assert!(
+                r.put_client_set(slot_minute(s, 0), &section_of(0..40, 0))
+                    .unwrap()
+            );
+        }
+        r.conn()
+            .execute(
+                "INSERT INTO client_set (start, data) VALUES (?1, ?2)",
+                params![1_791_072_700.5_f64, section_of(0..40, 0)],
+            )
+            .unwrap();
+        let got = r.client_sets(H0, H0 + 3600).unwrap();
+        assert_eq!(got.sets.len(), 2, "the two rows with a slot");
+        assert_eq!(got.damaged, 1, "the row with no slot is counted");
+        // The hour is recomputed (a flush): it counts what it can place and says it is a lower bound.
+        assert_eq!(
+            r.client_counts(Level::Hour, H0, H0 + 3600).unwrap()[0]
+                .1
+                .flags
+                & flags::OR_MORE,
+            0,
+            "a set for every slot: not a lower bound until the stray row is met"
+        );
+        r.put_minutes(&[(slot_minute(1, 2), counts(1, 0))]).unwrap();
+        let h = r.client_counts(Level::Hour, H0, H0 + 3600).unwrap();
+        assert_eq!(est_of(&h[0].1), est(0..40));
+        assert_eq!(h[0].1.flags & flags::OR_MORE, flags::OR_MORE);
+    }
+
+    // REQ: OBS-041 (AGENTS rule 5: DNS and its history never depend on an optional feature) — the
+    // table of sets cannot be read (it is gone, or a column is): the minute flush still writes its
+    // minutes and the hour and day rows (without a count of clients), and a write of a set fails
+    // and says so. The minutes are never held back by it.
+    #[test]
+    fn obs_041_a_set_table_that_cannot_be_read_does_not_stop_the_minutes() {
+        for breaking in [
+            "DROP TABLE client_set",
+            "ALTER TABLE client_set RENAME COLUMN data TO other",
+        ] {
+            let r = Rollups::in_memory().unwrap();
+            r.put_minutes(&[(slot_minute(0, 1), counts(3, 0))]).unwrap();
+            assert!(
+                r.put_client_set(slot_minute(0, 0), &section_of(0..40, 0))
+                    .unwrap()
+            );
+            assert_eq!(
+                r.client_counts(Level::Hour, H0, H0 + 3600).unwrap().len(),
+                1
+            );
+            r.conn().execute_batch(breaking).unwrap();
+            // The flush: a minute of the same hour and one of the next.
+            r.put_minutes(&[
+                (slot_minute(0, 2), counts(4, 1)),
+                (H0 + 3600 + 60, counts(5, 0)),
+            ])
+            .unwrap_or_else(|e| panic!("{breaking}: the minutes are held back: {e}"));
+            let totals = |level: Level, to: u64| -> Vec<u32> {
+                r.range(level, H0, to)
+                    .unwrap()
+                    .iter()
+                    .map(|(_, c)| c.total)
+                    .collect()
+            };
+            assert_eq!(totals(Level::Minute, H0 + 7200), [3, 4, 5], "{breaking}");
+            assert_eq!(totals(Level::Hour, H0 + 7200), [7, 5], "{breaking}");
+            assert_eq!(totals(Level::Day, H0 + 86_400), [12], "{breaking}");
+            // No count of clients for an hour whose sets could not be read, and none for the day.
+            assert!(
+                r.client_counts(Level::Hour, H0, H0 + 7200)
+                    .unwrap()
+                    .is_empty(),
+                "{breaking}"
+            );
+            assert!(
+                r.client_counts(Level::Day, H0, H0 + 86_400)
+                    .unwrap()
+                    .is_empty(),
+                "{breaking}"
+            );
+            // A set cannot be written to it: the error is the caller's to count, and nothing else moves.
+            assert!(
+                r.put_client_set(slot_minute(1, 0), &section_of(0..30, 0))
+                    .is_err(),
+                "{breaking}"
+            );
+            assert_eq!(totals(Level::Minute, H0 + 7200), [3, 4, 5], "{breaking}");
+        }
+    }
+
+    // REQ: OBS-041 (AGENTS rule 5) — the retention is the same: with the table of sets gone, the
+    // minutes, shipped minutes, hours and the lists it also removes are removed all the same, and
+    // the sets it could not remove are counted for the caller.
+    #[test]
+    fn obs_041_the_retention_does_not_depend_on_the_table_of_sets() {
+        let r = Rollups::in_memory().unwrap();
+        let old = H0 - 9 * 86_400;
+        r.put_minutes(&[(old, counts(2, 0)), (H0, counts(3, 0))])
+            .unwrap();
+        r.put_shipped("abc123", &[(old, encode(&counts(1, 0)))])
+            .unwrap();
+        r.conn().execute_batch("DROP TABLE client_set").unwrap();
+        let removed = r
+            .purge(H0 + 60)
+            .unwrap_or_else(|e| panic!("the retention stopped at the table of sets: {e}"));
+        assert!(
+            removed >= 2,
+            "the old minute and the old shipped minute: {removed}"
+        );
+        let left: Vec<u32> = r
+            .range(Level::Minute, 0, u64::MAX / 2)
+            .unwrap()
+            .iter()
+            .map(|(_, c)| c.total)
+            .collect();
+        assert_eq!(left, [3], "only the recent minute is left");
+        assert_eq!(
+            r.take_set_purge_errors(),
+            1,
+            "the sets it could not remove are counted"
+        );
+        assert_eq!(r.take_set_purge_errors(), 0, "taken");
+    }
+
+    // REQ: OBS-041 — the failures of that read are counted for the caller (the writer reports them
+    // as read errors), once per hour recomputed, and taking the count resets it; with the table back
+    // the next write puts the counts back.
+    #[test]
+    fn obs_041_an_unreadable_set_table_is_counted_and_the_count_comes_back() {
+        let r = Rollups::in_memory().unwrap();
+        r.put_minutes(&[(slot_minute(0, 1), counts(3, 0))]).unwrap();
+        assert!(
+            r.put_client_set(slot_minute(0, 0), &section_of(0..40, 0))
+                .unwrap()
+        );
+        assert_eq!(r.take_set_read_errors(), 0, "nothing failed so far");
+        r.conn().execute_batch("DROP TABLE client_set").unwrap();
+        r.put_minutes(&[
+            (slot_minute(0, 2), counts(4, 1)),
+            (H0 + 3600 + 60, counts(5, 0)),
+        ])
+        .unwrap();
+        assert_eq!(r.take_set_read_errors(), 2, "two hours were recomputed");
+        assert_eq!(r.take_set_read_errors(), 0, "taken");
+        // The table is back (empty): the sets of the hour are gone with it, the next write works.
+        r.conn()
+            .execute_batch(
+                "CREATE TABLE client_set (start INTEGER PRIMARY KEY, data BLOB NOT NULL) WITHOUT ROWID",
+            )
+            .unwrap();
+        assert!(
+            r.put_client_set(slot_minute(0, 0), &section_of(0..40, 0))
+                .unwrap()
+        );
+        assert_eq!(r.take_set_read_errors(), 0);
+        let h = r.client_counts(Level::Hour, H0, H0 + 7200).unwrap();
+        assert_eq!(h.len(), 1, "the hour with a set has its count again");
+        assert_eq!(est_of(&h[0].1), est(0..40));
+    }
+
+    // REQ: OBS-041 — a catch-up of several sets (the writer was behind) is one transaction, however
+    // many slots and hours it covers: all of them or none, the hours recomputed once, the same
+    // counts as the sets put one by one; what is not a set is refused and counted for the caller,
+    // the others stored.
+    #[test]
+    fn obs_041_the_catch_up_of_several_sets_is_stored_in_one_transaction() {
+        let rows: Vec<(u64, Counts)> = (0..24).map(|s| (slot_minute(s, 1), counts(2, 0))).collect();
+        let sets: Vec<(u64, Vec<u8>)> = (0..24u64)
+            .map(|s| {
+                let first = u32::try_from(s).unwrap() * 11;
+                (slot_minute(s, 0), section_of(first..first + 60, 0))
+            })
+            .collect();
+        let batch: Vec<(u64, &[u8])> = sets.iter().map(|(s, b)| (*s, b.as_slice())).collect();
+        let r = Rollups::in_memory().unwrap();
+        r.put_minutes(&rows).unwrap();
+        // The row of one slot cannot be written: none of the 24 is.
+        r.conn()
+            .execute_batch(&format!(
+                "CREATE TRIGGER no_slot_seven BEFORE INSERT ON client_set WHEN NEW.start = {} \
+                 BEGIN SELECT RAISE(ABORT, 'no'); END",
+                slot_minute(7, 0)
+            ))
+            .unwrap();
+        assert!(r.put_client_sets(&batch).is_err());
+        assert!(
+            r.client_sets(H0, H0 + 7200).unwrap().sets.is_empty(),
+            "an error leaves nothing of the batch behind"
+        );
+        assert!(
+            r.client_counts(Level::Hour, H0, H0 + 7200)
+                .unwrap()
+                .is_empty(),
+            "and no hour count"
+        );
+        r.conn()
+            .execute_batch("DROP TRIGGER no_slot_seven")
+            .unwrap();
+        assert_eq!(r.put_client_sets(&batch).unwrap(), 0, "none refused");
+        assert_eq!(r.client_sets(H0, H0 + 7200).unwrap().sets.len(), 24);
+        // The same rows put one by one give the same hour and day counts.
+        let one_by_one = Rollups::in_memory().unwrap();
+        one_by_one.put_minutes(&rows).unwrap();
+        for (s, b) in &sets {
+            assert!(one_by_one.put_client_set(*s, b).unwrap());
+        }
+        for (level, to) in [(Level::Hour, H0 + 7200), (Level::Day, H0 + 86_400)] {
+            let a = r.client_counts(level, H0, to).unwrap();
+            assert_eq!(a.len(), if level == Level::Hour { 2 } else { 1 });
+            assert_eq!(a, one_by_one.client_counts(level, H0, to).unwrap());
+        }
+        // Not sets: refused and counted, the valid ones around them stored; an empty batch is a no-op.
+        let fresh = Rollups::in_memory().unwrap();
+        fresh.put_minutes(&rows).unwrap();
+        let count = clients::count_section(1, 0, 9);
+        let junk = [1u8, 2, 3];
+        let mixed: Vec<(u64, &[u8])> = vec![
+            (slot_minute(0, 0), sets[0].1.as_slice()),
+            (slot_minute(1, 0), count.as_slice()),
+            (slot_minute(2, 0), junk.as_slice()),
+            (slot_minute(3, 0), sets[3].1.as_slice()),
+        ];
+        assert_eq!(fresh.put_client_sets(&mixed).unwrap(), 2);
+        let starts: Vec<u64> = fresh
+            .client_sets(H0, H0 + 7200)
+            .unwrap()
+            .sets
+            .iter()
+            .map(|(s, _)| *s)
+            .collect();
+        assert_eq!(starts, [slot_minute(0, 0), slot_minute(3, 0)]);
+        assert_eq!(fresh.put_client_sets(&[]).unwrap(), 0);
     }
 
     // REQ: OBS-041, CLU-007 — rows read back as `Counts` and sent to another node carry no set: a
