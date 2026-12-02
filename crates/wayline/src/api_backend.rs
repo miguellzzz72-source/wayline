@@ -1034,10 +1034,11 @@ impl ApiBackend {
                 let Some((_, d)) = one.pop() else {
                     return Ok(QueryPage::default());
                 };
-                self.search_dir(&d, &filter, limit, plain_cursor()?, None)?
+                // Another node's rows: never named by this node's history (ADR-231).
+                self.search_dir(&d, &filter, limit, plain_cursor()?, None, false)?
             }
             _ if shipped.is_empty() => {
-                self.search_dir(&dir, &filter, limit, plain_cursor()?, None)?
+                self.search_dir(&dir, &filter, limit, plain_cursor()?, None, true)?
             }
             _ => self.search_with_shipped(&filter, limit, q.cursor.as_deref(), dir, shipped)?,
         };
@@ -1059,7 +1060,9 @@ impl ApiBackend {
         Ok(page)
     }
 
-    /// One query-log directory, as an API page. `node` labels its rows (shipped logs).
+    /// One query-log directory, as an API page. `node` labels its rows (shipped logs). `own`: it is
+    /// this node's own `qlog/`, whose rows this node's history can name (REQ: OBS-001, API-010;
+    /// ADR-231); `node` isn't the signal, a log shipped here is read unlabelled too.
     fn search_dir(
         &self,
         dir: &Path,
@@ -1067,6 +1070,7 @@ impl ApiBackend {
         limit: usize,
         cursor: Option<qlog::Cursor>,
         node: Option<&str>,
+        own: bool,
     ) -> Result<QueryPage, Problem> {
         let opts = qlog::Options {
             threads: std::thread::available_parallelism().map_or(1, |n| n.get().min(4)),
@@ -1079,18 +1083,37 @@ impl ApiBackend {
         let groups = policy.clients.groups();
         let quick = Arc::clone(&policy.quick);
         let schedules = self.src.pipeline.schedules.load().names.clone();
+        // REQ: OBS-001, OBS-003, API-010 (ADR-231) — a row of this node's own log is named by the device
+        // its `client_ref` was at its time (this node's history), then by that device's current name;
+        // `client` stays the address the query came from. Not for a log shipped here, and not at privacy
+        // level 2 and above.
+        let row_names = if own && !page.rows.is_empty() {
+            crate::client_ids::RowNames::of(
+                &self.src.client_history,
+                &policy.clients,
+                self.src.config.load().telemetry.qlog.privacy_level,
+            )
+        } else {
+            None
+        };
         let items = page
             .rows
             .iter()
             .map(|r| {
                 let (list, rule) = rule_labels(r.rule, &lists, &quick, &schedules);
+                let device = row_names
+                    .as_ref()
+                    .and_then(|n| n.name(r.client_ref, r.ts_us));
                 QueryRow {
                     time: format_us(r.ts_us),
                     ts_unix_micros: r.ts_us,
                     client: wayline_telemetry::agg::client_text(r.client_ip),
                     // REQ: API-010 — names are resolved now, from the address, so naming or
                     // renaming a device relabels its history without rewriting the log.
-                    client_name: device_name_at(&self.src, r.client_ip, r.ts_us / 1_000_000),
+                    client_name: device
+                        .map(str::to_owned)
+                        .or_else(|| device_name_at(&self.src, r.client_ip, r.ts_us / 1_000_000)),
+                    by_client_id: device.is_some(),
                     node: node.map(str::to_owned),
                     group: groups.get(usize::from(r.group)).map(|g| g.name.to_string()),
                     name: r.name.clone(),
@@ -1149,7 +1172,8 @@ impl ApiBackend {
             };
             let mut f = filter.clone();
             f.to_us = to;
-            let page = self.search_dir(&dir, &f, limit, None, label.as_deref())?;
+            // The first source is this node's own log; the others were shipped here (ADR-231).
+            let page = self.search_dir(&dir, &f, limit, None, label.as_deref(), key == "self")?;
             pages.push(NodePage {
                 node: key,
                 label: self.own_site(),
@@ -1959,6 +1983,7 @@ impl Backend for ApiBackend {
                     ts_unix_micros: e.ts_us,
                     client: wayline_telemetry::agg::client_text(e.client_ip),
                     client_name: device_name(&src, e.client_ip),
+                    by_client_id: false,
                     group: groups.get(usize::from(e.group)).cloned(),
                     name: wayline_telemetry::event::dotted(&t.name),
                     qtype: qtype_name(e.qtype),
@@ -4244,15 +4269,21 @@ fn device_lookup_addresses(src: &Sources, c: &wayline_config::ClientConfig) -> V
     DeviceLookup::new(src, [c]).addresses(c)
 }
 
-/// REQ: AGT-004, OBS-003 (ADR-229) — whether `c` is in `group` as the device list narrows a
-/// restricted token's view: the group is one of its own, or one that applies to it.
+/// REQ: AGT-004, OBS-003 (ADR-229, ADR-231) — whether `c` is in `group` as the device list narrows a
+/// restricted token's view: the group is one of its own, one that applies to it, or (for a device
+/// whose group depends on the site) one every site gives it. It is [`ClientInfo::in_group`], the one
+/// test the Clients page and the restricted reads of the query log and the top lists use, applied to
+/// the device as the Clients page lists it.
 fn device_in_group(
     clients: &wayline_policy::ClientTable,
     c: &wayline_config::ClientConfig,
     group: &str,
 ) -> bool {
-    c.groups.iter().any(|g| g.as_str() == group)
-        || effective_groups(clients, c).0.iter().any(|g| g == group)
+    let mut info = client_info(c, &[]);
+    let (effective, _, by_site) = effective_groups(clients, c);
+    info.effective_groups = effective;
+    info.groups_by_site = by_site;
+    info.in_group(group)
 }
 
 /// The groups that apply to a configured device and where they come from (ADR-050): its
@@ -8214,3 +8245,9 @@ mod site_notice_tests;
 #[cfg(test)]
 #[path = "api_backend_site_write_tests.rs"]
 mod site_write_tests;
+
+// REQ: OBS-001, OBS-003, OBS-004, API-010, AGT-004 (ADR-231) — the query log's rows name a device
+// recognized by client ID, from this node's own history, at read time.
+#[cfg(test)]
+#[path = "api_backend_client_rows_tests.rs"]
+mod client_rows_tests;

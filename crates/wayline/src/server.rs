@@ -1586,8 +1586,11 @@ pub(crate) async fn serve(files: Vec<PathBuf>, cfg: Config) -> io::Result<()> {
         .telemetry
         .spawn_aggregator(Duration::from_millis(25), sink)?;
     // REQ: OBS-004 (ADR-218) — this process's device list joins the node's client-ID history
-    // before the replay reads it (a small file; nothing is written while no device has an ID).
+    // before the replay reads it (a small file; nothing is written while no device has an ID). The
+    // handle holds the same history for naming this node's own query-log rows when they are read.
+    let client_history = Arc::new(crate::client_ids::History::default());
     crate::client_ids::record_change(
+        &client_history,
         Path::new(cfg.node.data_dir.as_str()),
         crate::client_ids::now_us(),
         crate::client_ids::refs(&pipeline.current().policy.clients),
@@ -1730,6 +1733,7 @@ pub(crate) async fn serve(files: Vec<PathBuf>, cfg: Config) -> io::Result<()> {
         probes: Arc::default(),
         shadow,
         traces,
+        client_history: Arc::clone(&client_history),
     });
     // REQ: FLT-005, CLU-002 (ADR-220) — the groups follow the site this node announces, read from its
     // identity file whenever a policy is built (at start and on every reload). A node that created or
@@ -1971,6 +1975,7 @@ pub(crate) async fn serve(files: Vec<PathBuf>, cfg: Config) -> io::Result<()> {
     // REQ: OBS-004 (ADR-218) — no query is answered after this: the client-ID history's span in
     // force ends here, so a row logged later is never read through it.
     crate::client_ids::record_stop(
+        &client_history,
         Path::new(current.node.data_dir.as_str()),
         crate::client_ids::now_us(),
     );
@@ -2166,16 +2171,17 @@ async fn reload(
         health.abort();
         *health = spawn_health_checks(&router);
     }
-    pipeline.reload(router, policy);
-    note_sites(&new, sources, false);
     // REQ: OBS-004 (ADR-218) — the device list in force from now on, in the client-ID history (a
     // span is added only when the list of devices with an ID changed).
-    crate::client_ids::record_change(
+    crate::client_ids::apply_reload(
+        pipeline,
+        &sources.client_history,
         Path::new(new.node.data_dir.as_str()),
-        crate::client_ids::now_us(),
-        crate::client_ids::refs(&pipeline.current().policy.clients),
         new.telemetry.qlog.retention_days,
+        router,
+        policy,
     );
+    note_sites(&new, sources, false);
     pipeline.set_dnssec(&new);
     pipeline.set_upstream_check(&new);
     let stats = listeners.stats();

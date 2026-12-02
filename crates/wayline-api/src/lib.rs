@@ -1821,7 +1821,7 @@ async fn stats_timeseries(
         (status = 200, description = "`text/event-stream` of `query` (QueryRow) and `dropped` (TailDropped) events.",
             content_type = "text/event-stream", body = String),
         (status = 400, body = Problem, description = "Invalid request: problem+json says which parameter and how to fix it."),
-        (status = 422, body = Problem, description = "`client_id_device_unsupported`: `client` names a device recognized by client ID (the stream shows the addresses its queries came from); `client_id_given`: a client ID was given."),
+        (status = 422, body = Problem, description = "`client_id_device_unsupported`: `client` names a device recognized by client ID (the stream shows the addresses its queries came from, not the device's name); `client_id_given`: a client ID was given."),
         (status = 503, body = Problem, description = "Not available on this node right now.")))]
 async fn queries_stream(
     State(b): State<Shared>,
@@ -1890,22 +1890,40 @@ async fn queries_stream(
         (status = 422, body = Problem, description = "`client_id_given`: a client ID was given as `client` (a device recognized by client ID is given by its name).")))]
 async fn stats_top(
     State(b): State<Shared>,
+    ext: axum::http::Extensions,
     Query(p): Query<TopParams>,
 ) -> Result<Json<Items<TopItem>>, Problem> {
+    let devices = Arc::clone(&b);
     let b = pick(&b, p.scope.as_deref())?;
     let limit = p.limit.unwrap_or(10).clamp(1, 100);
-    // REQ: API-010 (ADR-218) — an address, or a device recognized by client ID by its name (its
-    // key: the analytics keep its domains under it); an ID never.
+    // REQ: API-010, AGT-004 (ADR-218; ADR-231) — an address, or a device recognized by client ID by its
+    // name (its key: the analytics keep its domains under it); an ID never. A group-restricted
+    // principal is given a device only if `/clients` shows it to them: any other name answers as a
+    // string that is no device does (the list is read only for that principal).
     let client = match &p.client {
         None => None,
-        Some(c) => Some(match client_ids::analytics(b.as_ref(), c)? {
-            Some((key, _)) => key,
-            None => c.parse::<IpAddr>().map_err(|_| {
-                Problem::invalid(format!("`client`: `{c}` is not an IP address")).hint(
-                    "Give an address, or the name of a device recognized by client ID (Clients page).",
-                )
-            })?,
-        }),
+        Some(c) => {
+            let found = match restricted_group(&ext) {
+                None => client_ids::analytics(b.as_ref(), c)?,
+                Some(g) => {
+                    let (bk, c) = (Arc::clone(&b), c.clone());
+                    blocking(move || {
+                        let list = || devices.clients();
+                        let shown: &dyn Fn() -> Vec<model::ClientInfo> = &list;
+                        client_ids::analytics_for(bk.as_ref(), &c, Some((g.as_str(), shown)))
+                    })
+                    .await?
+                }
+            };
+            Some(match found {
+                Some((key, _)) => key,
+                None => c.parse::<IpAddr>().map_err(|_| {
+                    Problem::invalid(format!("`client`: `{c}` is not an IP address")).hint(
+                        "Give an address, or the name of a device recognized by client ID (Clients page).",
+                    )
+                })?,
+            })
+        }
     };
     if client.is_some() && p.kind != TopKind::Domains {
         return Err(Problem::invalid("`client` only applies to kind=domains"));
@@ -2021,19 +2039,26 @@ pub const MAX_QUERY_PAGE: usize = 1_000;
 /// filter does NOT match, add `nameNot`, `clientNot`, `statusNot`, `qtypeNot`, or `rcodeNot`
 /// (`=true`): `?name=doubleclick&nameNot=true&from=-1h` is every query in the last hour whose
 /// name does not contain `doubleclick`. A negated search reads every block the time range and
-/// the other filters leave, so give a time range or another filter on a long log.
+/// the other filters leave, so give a time range or another filter on a long log. A row of a
+/// device recognized by client ID shows the device's name as `clientName`, with `byClientId`
+/// true, and the address the query came from as `client`: only for a row this node wrote (not
+/// one another node shipped here), and not at query-log privacy level 2 and above; searching
+/// by such a device's name isn't available yet.
 #[utoipa::path(get, path = "/api/v1/queries", tag = "queries", params(QueryParams),
     responses((status = 200, body = QueryPage, description = "The result."), (status = 400, body = Problem, description = "Invalid request: problem+json says which parameter and how to fix it."),
         (status = 404, body = Problem, description = "`client` names a device that no node has an address to search at (named by a network alone, or by a MAC recognized nowhere now)."),
-        (status = 422, body = Problem, description = "`client_id_device_unsupported`: `client` names a device recognized by client ID (the query log keeps the addresses its queries came from); `client_id_given`: a client ID was given; `privacy_level`: `client` names a device and the query log's privacy level (2 and above) hides clients."),
+        (status = 422, body = Problem, description = "`client_id_device_unsupported`: `client` names a device recognized by client ID (the query log can't be read by such a name yet: its rows show the device's name, and the address each query came from); `client_id_given`: a client ID was given; `privacy_level`: `client` names a device and the query log's privacy level (2 and above) hides clients, where no row is named."),
         (status = 503, body = Problem, description = "The query log is off.")))]
 async fn queries(
     State(b): State<Shared>,
+    ext: axum::http::Extensions,
     Query(p): Query<QueryParams>,
 ) -> Result<Json<QueryPage>, Problem> {
+    let group = restricted_group(&ext);
     // REQ: OBS-028, CLU-007 (ADR-219) — a node's scope is read by the whole backend, which finds the
     // node's rows wherever they are kept (the parts a node in ship mode delivered are on another node).
     let whole = Arc::clone(&b);
+    let devices = Arc::clone(&b);
     let node_scope = p.scope.clone().filter(|s| s.starts_with("node:"));
     let b = pick(&b, p.scope.as_deref())?;
     let now = b.now_unix_seconds();
@@ -2055,23 +2080,26 @@ async fn queries(
         ("qtypeNot", p.qtype_not, "qtype", listed(p.qtype.as_ref())),
         ("rcodeNot", p.rcode_not, "rcode", listed(p.rcode.as_ref())),
     ])?;
-    // REQ: API-010, OBS-003 (ADR-218, condition 9) — the query log keeps the address each query
-    // came from, so it can't be searched by a device recognized by client ID yet: refused with
-    // the reason. An ID names nothing.
-    // REQ: OBS-003 (ADR-229) — at privacy level 2 and above, which hide clients, such a device's
-    // name is refused for that reason first (as a device's day is).
-    if let Some(c) = &p.client
-        && let Some((_, name)) = client_ids::analytics(b.as_ref(), c)?
-    {
-        let privacy = b.qlog_privacy_level();
-        if privacy >= 2 {
-            return Err(Problem::new(
-                crate::problem::Code::PrivacyLevel,
-                format!("the query log's privacy level ({privacy}) hides devices"),
-            )
-            .hint("The network's heatmap and flow work at every level."));
+    // REQ: API-010, OBS-003, AGT-004 (ADR-218, condition 9; ADR-229, ADR-231) — the query log can't be
+    // searched by a device recognized by client ID's name yet (its rows show the name): refused with
+    // the reason, or `privacy_level` at level 2 and above. An ID names nothing. This check comes
+    // before the backend, which finds any other device by its name (ADR-229: all of its address keys).
+    // A group-restricted principal is told this only of a device `/clients` shows it: any other name
+    // answers as a string that is no device does, so the answer doesn't say that the device exists
+    // (the list is read only in that case).
+    if let Some(c) = &p.client {
+        match group {
+            None => client_ids::queries(b.as_ref(), c, None)?,
+            Some(g) => {
+                let (bk, c) = (Arc::clone(&b), c.clone());
+                blocking(move || {
+                    let list = || devices.clients();
+                    let shown: &dyn Fn() -> Vec<model::ClientInfo> = &list;
+                    client_ids::queries(bk.as_ref(), &c, Some((g.as_str(), shown)))
+                })
+                .await?;
+            }
         }
-        return Err(client_ids::query_log_refused(&name));
     }
     let named = p.client.clone();
     // REQ: OBS-017 (ADR-110) — a trace ID names the microsecond its query started; of the rows
@@ -2231,6 +2259,13 @@ async fn groups(State(b): State<Shared>) -> Json<Items<GroupInfo>> {
     })
 }
 
+/// REQ: AGT-004 — the group a group-restricted agent is limited to (`None`: no such limit).
+fn restricted_group(ext: &axum::http::Extensions) -> Option<String> {
+    ext.get::<auth::Principal>()
+        .and_then(|p| p.agent.as_ref())
+        .and_then(|a| a.group.clone())
+}
+
 /// Configured clients (devices) and how they're recognized.
 ///
 /// Each device's name, the IPs, CIDRs, MACs, or client IDs that identify it, and its groups in
@@ -2242,10 +2277,7 @@ async fn clients(
     ext: axum::http::Extensions,
 ) -> Result<impl IntoResponse, Problem> {
     // REQ: AGT-004 — a group-restricted agent sees its group's devices only.
-    let group = ext
-        .get::<auth::Principal>()
-        .and_then(|p| p.agent.as_ref())
-        .and_then(|a| a.group.clone());
+    let group = restricted_group(&ext);
     // REQ: CLU-004 (ADR-174) — both reads can wait for the cluster (a replica asks the primary
     // for the version, and every node for the identities): off the runtime's worker, in one
     // closure so they hold one pool thread.
@@ -2254,16 +2286,7 @@ async fn clients(
         let version = b.config_version();
         let mut items = b.clients();
         if let Some(g) = &group {
-            items.retain(|c| {
-                c.groups.iter().any(|x| x == g)
-                    || c.effective_groups.iter().any(|x| x == g)
-                    // REQ: AGT-004, FLT-005 (ADR-220) — a device whose group depends on the site of the
-                    // node that answers is the token's only when every site gives it that group.
-                    || (!c.groups_by_site.is_empty()
-                        && c.groups_by_site
-                            .iter()
-                            .all(|s| s.groups.iter().any(|x| x == g)))
-            });
+            items.retain(|c| c.in_group(g));
         }
         Ok((version, items))
     })
@@ -2384,7 +2407,7 @@ async fn new_domains(
 #[utoipa::path(get, path = "/api/v1/analytics/vqlog", tag = "queries",
     params(VqlogParams),
     responses((status = 200, body = VqlogResult, description = "The result."), (status = 400, body = Problem, description = "Invalid request: problem+json says what's wrong in the query and how to fix it."),
-        (status = 422, body = Problem, description = "`client_id_device_unsupported`: a `client` condition names a device recognized by client ID (the query log keeps the addresses its queries came from); `client_id_given`: a client ID was given."),
+        (status = 422, body = Problem, description = "`client_id_device_unsupported`: a `client` condition names a device recognized by client ID (the query log can't be read by such a name yet); `client_id_given`: a client ID was given."),
         (status = 503, body = Problem, description = "The query log is off.")))]
 async fn vqlog_query(
     State(b): State<Shared>,
