@@ -6,15 +6,21 @@
 use super::*;
 use crate::election::{Ask, Ballot, Elector, Reply};
 use crate::net::Cluster;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 /// A disk that does what the real one does, writes down each call in order, and can fail the next
-/// call of one kind (the call is written down, and nothing is done for it).
+/// call of one kind (the call is written down, and nothing is done for it). It also checks what
+/// the call names can't show: that a file is synced once all its bytes are written, and that the
+/// temporary file is renamed within its target's directory.
 #[derive(Default)]
 struct Recorder {
     calls: RefCell<Vec<String>>,
     fail_next: RefCell<Vec<&'static str>>,
+    /// The length of each file when it was synced, in order.
+    synced: RefCell<Vec<u64>>,
+    /// The length of the file synced last, until it is renamed.
+    pending: Cell<Option<u64>>,
 }
 
 /// A temporary file's name without its process and write numbers (`ballot.tmp.12.3` → `ballot.tmp`).
@@ -45,6 +51,11 @@ impl Recorder {
         std::mem::take(&mut *self.calls.borrow_mut())
     }
 
+    /// The length of each file when it was synced, and forgets them.
+    fn take_synced(&self) -> Vec<u64> {
+        std::mem::take(&mut *self.synced.borrow_mut())
+    }
+
     /// Writes the call down; whether it is to fail.
     fn call(&self, kind: &'static str, what: String) -> bool {
         self.calls.borrow_mut().push(what);
@@ -68,12 +79,29 @@ impl Disk for Recorder {
         if self.call("sync_file", "sync_file".into()) {
             return Err(injected());
         }
+        // A sync keeps what the file holds when it is made: one made before the bytes are written
+        // keeps none of them.
+        let len = file.metadata()?.len();
+        self.synced.borrow_mut().push(len);
+        self.pending.set(Some(len));
         RealDisk.sync_file(file)
     }
 
     fn rename(&self, from: &Path, to: &Path) -> std::io::Result<()> {
         if self.call("rename", format!("rename {} {}", plain(from), plain(to))) {
             return Err(injected());
+        }
+        assert_eq!(
+            from.parent(),
+            to.parent(),
+            "the temporary file must be in its target's directory"
+        );
+        if let Some(synced) = self.pending.take() {
+            assert_eq!(
+                std::fs::metadata(from)?.len(),
+                synced,
+                "the file was synced before all its bytes were written"
+            );
         }
         RealDisk.rename(from, to)
     }
@@ -115,6 +143,48 @@ fn clu_005_a_durable_write_syncs_the_file_renames_it_and_syncs_the_directory() {
     );
     assert_eq!(std::fs::read(&target).unwrap(), b"one");
     assert_eq!(names(dir.path()), ["f.json"]);
+}
+
+/// REQ: CLU-005 — the file is synced once all its bytes are written (a sync made before them keeps
+/// none), and its temporary file is renamed within its target's directory (the double fails the
+/// write when either isn't so).
+#[test]
+fn clu_005_the_synced_file_holds_all_its_bytes_and_is_renamed_in_its_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let disk = Recorder::new();
+    let data = vec![b'x'; 1500];
+    write_with(
+        &*disk,
+        &dir.path().join("f.json"),
+        &data,
+        false,
+        Level::Durable,
+    )
+    .unwrap();
+    assert_eq!(disk.take_synced(), [1500]);
+    write_with(
+        &*disk,
+        &dir.path().join("g.json"),
+        b"{}",
+        false,
+        Level::File,
+    )
+    .unwrap();
+    assert_eq!(disk.take_synced(), [2]);
+    // The ballot and the registry go through the same write.
+    let id = Identity::init(dir.path(), "home", vec![], "k8s").unwrap();
+    let vote = Ballot {
+        epoch: 2,
+        candidate: "node-c".into(),
+        lease_until_ms: 1_000,
+        clock: 7,
+    };
+    with_disk(disk.clone(), || id.save_ballot(&vote).unwrap());
+    let stored = std::fs::metadata(id.dir.join("ballot.json")).unwrap().len();
+    assert_eq!(disk.take_synced(), [stored]);
+    with_disk(disk.clone(), || id.save_registry(&id.registry()).unwrap());
+    let stored = std::fs::metadata(id.dir.join("nodes.json")).unwrap().len();
+    assert_eq!(disk.take_synced(), [stored]);
 }
 
 /// REQ: CLU-005 — a write at file level syncs the file before the rename and never the directory
@@ -235,15 +305,34 @@ fn start_election(voter: &Cluster) {
 
 /// `who` asks `voter` for its vote in `epoch`.
 fn ask(voter: &Cluster, who: &str, epoch: u64) -> Result<Reply, String> {
+    ask_with(voter, who, epoch, false)
+}
+
+/// `who` asks `voter` for its vote in `epoch`, or (`pre`) whether it would give it.
+fn ask_with(voter: &Cluster, who: &str, epoch: u64, pre: bool) -> Result<Reply, String> {
     let body = serde_json::to_vec(&Ask {
         epoch,
         candidate: who.into(),
         round: epoch,
-        pre: false,
+        pre,
         applied: (0, 0),
     })
     .unwrap();
     crate::failover::answer(voter, who, &body).map(|b| serde_json::from_slice(&b).unwrap())
+}
+
+/// Puts `ballot.json` on `voter`'s disk as it is after a restart of the process that stored it
+/// (written directly, so this process hasn't stored it): `who`'s vote in `epoch`, its lease end on
+/// the clock `clock`.
+fn hold(voter: &Cluster, epoch: u64, who: &str, lease_until_ms: u64, clock: u64) {
+    let held = Ballot {
+        epoch,
+        candidate: who.into(),
+        lease_until_ms,
+        clock,
+    };
+    let file = voter.identity.dir.join("ballot.json");
+    std::fs::write(file, serde_json::to_vec(&held).unwrap()).unwrap();
 }
 
 /// REQ: CLU-005 (ADR-056) — a node stores the vote it gives (the file synced, renamed, the
@@ -521,6 +610,77 @@ fn clu_005_a_vote_this_process_has_not_stored_is_stored_before_it_is_answered() 
             );
         });
         assert_eq!(c.identity.ballot(), held);
+    }
+}
+
+/// REQ: CLU-005 (ADR-056) — a pre-vote binds nothing, so answering one stores nothing, also from a
+/// voter whose vote this process hasn't stored (election running or not): the vote's holder asking
+/// again, and a newer candidate asking once the lease is over.
+#[test]
+fn clu_005_a_pre_vote_stores_nothing() {
+    // (lease end, candidate, epoch asked for): both are granted, and neither changes the ballot.
+    for (lease, who, epoch) in [(u64::MAX / 2, "node-c", 2), (0, "node-d", 3)] {
+        for election_runs in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let c = voter(dir.path());
+            hold(&c, 2, "node-c", lease, crate::clock::id());
+            if election_runs {
+                start_election(&c);
+            }
+            let disk = Recorder::new();
+            let reply = with_disk(disk.clone(), || ask_with(&c, who, epoch, true)).unwrap();
+            assert!(
+                reply.granted,
+                "{who} asks for {epoch}, election running: {election_runs}"
+            );
+            assert_eq!(
+                disk.take(),
+                Vec::<String>::new(),
+                "a pre-vote from {who} for {epoch}, election running: {election_runs}"
+            );
+            assert_eq!(c.identity.ballot().epoch, 2, "the ballot didn't move");
+        }
+    }
+}
+
+/// REQ: CLU-005 (ADR-056) — after a restart (the ballot file holds a vote on another process's
+/// clock, and this process has stored nothing) the first write is one full sequence, the adopt
+/// write, and the next ask makes none: it renews a vote already stored.
+#[test]
+fn clu_005_the_first_write_after_a_restart_is_one_full_sequence_and_the_next_none() {
+    let full = |calls: &[String]| calls.iter().filter(|c| c.starts_with("sync_dir")).count();
+    for election_runs in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let c = voter(dir.path());
+        hold(&c, 2, "node-c", 1, crate::clock::id().wrapping_add(2));
+        let disk = Recorder::new();
+        with_disk(disk.clone(), || {
+            if election_runs {
+                // As `step` builds the election on a restarted node: from the adopted ballot.
+                let me = c.identity.meta.node_id.clone();
+                let voters = vec![me.clone(), "node-c".to_owned(), "node-d".to_owned()];
+                let ballot = crate::failover::load_ballot(&c, crate::clock::now_ms());
+                *c.election.lock().unwrap() = Some(Elector::new(&me, voters, true, ballot));
+            }
+            assert!(ask(&c, "node-c", 2).unwrap().granted);
+            let first = disk.take();
+            assert_eq!(
+                full(&first),
+                1,
+                "the first ask, election running: {election_runs}: {first:?}"
+            );
+            if !election_runs {
+                assert_eq!(first, durable("ballot.tmp", "ballot.json"));
+            }
+            assert!(ask(&c, "node-c", 2).unwrap().granted);
+            let second = disk.take();
+            assert_eq!(
+                full(&second),
+                0,
+                "the second ask, election running: {election_runs}: {second:?}"
+            );
+        });
+        assert_eq!(c.identity.ballot().clock, crate::clock::id());
     }
 }
 

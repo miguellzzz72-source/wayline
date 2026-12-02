@@ -108,7 +108,7 @@ fn log_ballot_failure(e: &str) {
 
 /// This node's ballot on this process's election clock ([`Ballot::adopt`]). A ballot moved
 /// from another clock is stored at once, so later reads don't extend its lease again.
-fn load_ballot(cluster: &Cluster, now: u64) -> Ballot {
+pub(crate) fn load_ballot(cluster: &Cluster, now: u64) -> Ballot {
     let mut b = cluster.identity.ballot();
     if b.adopt(crate::clock::id(), now)
         && let Err(e) = cluster.identity.save_ballot(&b)
