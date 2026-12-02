@@ -767,7 +767,7 @@ mod tests {
             page: p,
             asked: 10,
         };
-        let merged = |pages: Vec<NodePage>| merge_queries(pages, 10, &Bounds::new());
+        let merged = |pages: Vec<NodePage>| merge_queries(pages, 10, &Bounds::new(), 0);
         let all_unresolved = merged(vec![
             from("a", page(vec![], true)),
             from("b", page(vec![], true)),
@@ -874,6 +874,7 @@ mod tests {
                     scanned: ScanStats::default(),
                     missing_nodes: Vec::new(),
                     client_truncated: false,
+                    client_unresolved: false,
                 },
                 asked,
             }
