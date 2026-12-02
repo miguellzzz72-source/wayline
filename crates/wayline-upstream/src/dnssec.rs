@@ -55,7 +55,8 @@ use parking_lot::Mutex;
 use wayline_proto::{NameBuf, read_name_uncompressed};
 
 use crate::dnssec_questions::{
-    Fetched, GROUP_BYTES, GROUP_ENTRIES, Key, Lookup, QuestionCache, RETRY_SHARE, keeps, shared,
+    Fetched, GROUP_BYTES, GROUP_ENTRIES, Key, Leader, Lookup, QuestionCache, RETRY_SHARE, keeps,
+    shared,
 };
 use crate::group::{Answer, Group, ResolveError};
 use crate::upstream::Question;
@@ -471,7 +472,54 @@ impl DnsHandle for GroupHandle {
     }
 }
 
+/// REQ: DNS-011, NFR-004 (ADR-217) — what claiming a question's slot in the question cache came to.
+#[allow(clippy::large_enum_variant)] // a value returned once per claim and taken apart at once
+enum Claimed {
+    /// A kept answer, or the outcome of the same question another validation was asking.
+    Found(crate::dnssec_questions::Kept),
+    /// Nothing: ask, and tell the validations waiting for the question its outcome through the
+    /// leader.
+    Lead(Leader),
+    /// Ask without sharing the question: there was no room to note it, or the question another
+    /// validation was asking gave nothing within the wait (it failed, or took longer).
+    Ask,
+}
+
 impl GroupHandle {
+    /// REQ: DNS-011, NFR-004 (ADR-217) — the question cache's part of asking `key`: a kept answer,
+    /// or the outcome of the same question in flight (waited for within the handle's budget), or the
+    /// lead of asking it.
+    async fn claim(&self, key: &Key) -> Claimed {
+        match self.cache.lookup(key, std::time::Instant::now()) {
+            Lookup::Hit(kept) => Claimed::Found(kept),
+            // REQ: NFR-004 (ADR-217) — a question whose wait gave nothing (the one it waited
+            // for failed) asks with its whole budget: the validation's own deadlines bound it.
+            Lookup::Wait(outcome) => match shared(outcome, self.budget).await {
+                Some(kept) => Claimed::Found(kept),
+                None => Claimed::Ask,
+            },
+            Lookup::Lead(l) => Claimed::Lead(l),
+            Lookup::Ask => Claimed::Ask,
+        }
+    }
+
+    /// REQ: OBS-001 (ADR-216) — `question` through the group, within `budget`, counted as `kind`
+    /// with the time it waits: the group's answer, or why there is none.
+    async fn fetch(
+        &self,
+        question: &Question,
+        kind: QuestionKind,
+        budget: Duration,
+    ) -> Result<Answer, NetError> {
+        let asking = Asking::start(&self.stats, kind);
+        let a = self
+            .group
+            .resolve_without(*question, budget, self.without)
+            .await;
+        drop(asking);
+        a.map_err(upstream_failure)
+    }
+
     /// `question` through the group, within the handle's budget.
     ///
     /// REQ: OBS-001 (ADR-216) — counted by what it is for, with the time it waits.
@@ -497,19 +545,15 @@ impl GroupHandle {
             .unwrap_or_else(|| (QuestionKind::of_type(question.qtype), false));
         let key = (!own && keeps(question.qtype, question.qclass))
             .then(|| Key::new(question.name, question.qtype, question.qclass));
-        let budget = self.budget;
         let mut leader = None;
         if let Some(key) = key {
-            let found = match self.cache.lookup(&key, std::time::Instant::now()) {
-                Lookup::Hit(kept) => Some(kept),
-                // REQ: NFR-004 (ADR-217) — a question whose wait gave nothing (the one it waited
-                // for failed) asks with its whole budget: the validation's own deadlines bound it.
-                Lookup::Wait(outcome) => shared(outcome, budget).await,
-                Lookup::Lead(l) => {
+            let found = match self.claim(&key).await {
+                Claimed::Found(kept) => Some(kept),
+                Claimed::Lead(l) => {
                     leader = Some(l);
                     None
                 }
-                Lookup::Ask => None,
+                Claimed::Ask => None,
             };
             let i = kind.index();
             if let Some(kept) = found {
@@ -529,13 +573,7 @@ impl GroupHandle {
             }
             self.stats.question_cache_misses[i].fetch_add(1, Ordering::Relaxed);
         }
-        let asking = Asking::start(&self.stats, kind);
-        let a = self
-            .group
-            .resolve_without(*question, budget, self.without)
-            .await;
-        drop(asking);
-        let a = a.map_err(upstream_failure)?;
+        let a = self.fetch(question, kind, self.budget).await?;
         if let Some(leader) = leader
             && let Some(key) = key
             && let Some(kept) = leader.finish(&Fetched {
