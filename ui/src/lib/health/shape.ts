@@ -5,6 +5,7 @@
 // health model of its own: every level, tone and verdict comes from a field the server sent.
 import type { S } from '../api';
 import { clock, monthDay } from '../format';
+import { appLink } from '../routes';
 
 export const RANGES = ['1h', '6h', '24h', '7d'] as const;
 export type Range = (typeof RANGES)[number];
@@ -31,17 +32,12 @@ export interface Ev {
 }
 
 /** The fields a summary and the full overview share; the rest of an overview is read only when `kind` is `full`. */
-export interface Common {
-  range: string;
-  generatedUnixSeconds: number;
-  fromUnixSeconds: number;
-  toUnixSeconds: number;
-  stepSeconds: number;
-  status: S['OverviewStatus'];
-  signals: S['OverviewSignals'];
-  missingNodes: S['MissingNode'][];
-  collectingSinceUnixSeconds?: number | null;
-}
+type Shared = 'range' | 'generatedUnixSeconds' | 'fromUnixSeconds' | 'toUnixSeconds' | 'stepSeconds' | 'status' | 'signals' | 'missingNodes';
+export type Common = Pick<S['HealthOverview'], Shared | 'collectingSinceUnixSeconds'>;
+
+// Both shapes carry the shared fields with the same types: a change to either in the contract stops the build here.
+type Same<A, B> = [A] extends [B] ? ([B] extends [A] ? true : never) : never;
+export const SHARED_FIELDS_AGREE: Same<Pick<S['HealthSummary'], Shared>, Pick<S['HealthOverview'], Shared>> = true;
 
 /** What the page holds for a range. */
 export type Answer =
@@ -65,7 +61,7 @@ export function normaliseEvents(raw: unknown): Ev[] {
   for (const e of raw) {
     if (!isObj(e)) continue;
     const text = isObj(e.text) ? e.text : {};
-    const href = typeof e.href === 'string' && e.href.startsWith('#/') ? e.href : null;
+    const href = appLink(typeof e.href === 'string' ? e.href : null);
     out.push({
       tMs: num(e.tUnixMs),
       kind: typeof e.kind === 'string' ? e.kind : '',
@@ -80,12 +76,24 @@ export function normaliseEvents(raw: unknown): Ev[] {
   return out;
 }
 
+/** The characters that reorder text: the marks, the embeddings and overrides, and the isolates. */
+const BIDI = /[\u200e\u200f\u061c\u202a-\u202e\u2066-\u2069]/g;
+
+/** A copy of an answer with the characters that reorder text taken out of every string: a name shown on this page reads in order. */
+export function scrub<T>(v: T): T {
+  if (typeof v === 'string') return v.replace(BIDI, '') as T;
+  if (Array.isArray(v)) return v.map(scrub) as T;
+  if (isObj(v)) return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, scrub(x)])) as T;
+  return v;
+}
+
 /**
  * The answer as the page reads it, or `null` when it is not an overview at all (no verdict or no signals). A full overview
  * has `detail: 'full'` with its times, series and node rows; one that lacks them, or says it is a summary, is read as a summary:
  * the verdict, the signals, the partial notice and the changes, and nothing else.
  */
-export function readAnswer(raw: unknown): Answer | null {
+export function readAnswer(given: unknown): Answer | null {
+  const raw = scrub(given);
   if (!isObj(raw) || !isObj(raw.status) || !isObj(raw.signals)) return null;
   const common = raw as unknown as Common;
   if (!isObj(raw.status.headline) || !Array.isArray(raw.missingNodes ?? [])) return null;

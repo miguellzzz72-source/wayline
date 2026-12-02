@@ -303,8 +303,34 @@ function files(dir: string): string[] {
   return readdirSync(dir, { withFileTypes: true }).flatMap((e) => (e.isDirectory() ? files(join(dir, e.name)) : [join(dir, e.name)]));
 }
 
-test('obs_040 api_012 the page and its files never write markup: no {@html anywhere', () => {
-  const list = [join(UI, 'src/pages/ServiceHealth.svelte'), ...files(join(UI, 'src/lib/health'))];
-  expect(list.length).toBeGreaterThanOrEqual(8);
-  for (const f of list) expect(readFileSync(f, 'utf8'), f).not.toContain('{@html');
+/** The page, its files, and the chart that draws the names. */
+const SHOWN = [join(UI, 'src/pages/ServiceHealth.svelte'), join(UI, 'src/lib/dash/SmoothChart.svelte'), join(UI, 'src/lib/dash/smooth.ts'), ...files(join(UI, 'src/lib/health'))];
+
+/** What writes markup, runs text, sets a style, or builds an address from data. */
+const SINKS: [string, RegExp][] = [
+  ['{@html', /\{@html/],
+  ['innerHTML, outerHTML, insertAdjacentHTML, createContextualFragment or srcdoc', /\binnerHTML\b|\bouterHTML\b|\binsertAdjacentHTML\b|\bcreateContextualFragment\b|\bsrcdoc\b/],
+  ['document.write', /document\.write\b/],
+  ['eval or new Function', /\beval\s*\(|new Function\b/],
+  ['a style attribute or setAttribute("style")', /\sstyle=|setAttribute\(\s*['"]style/],
+  ['an href or src given by an expression (the page passes links through appLink, as {href})', /\b(?:href|src)=\{/],
+  ['an address built from a template literal', /[`'"]#\/\$\{/],
+];
+
+test('obs_040 api_012 the page, its files and the chart write no markup, run no text and build no address from data', () => {
+  expect(SHOWN.length).toBeGreaterThanOrEqual(10);
+  for (const f of SHOWN) {
+    const text = readFileSync(f, 'utf8');
+    for (const [what, re] of SINKS) expect(re.test(text), `${f} has ${what}`).toBe(false);
+  }
+});
+
+test('obs_040 api_012 the chart follows a marker link only through the one rule for links', () => {
+  const chart = readFileSync(join(UI, 'src/lib/dash/SmoothChart.svelte'), 'utf8');
+  expect(chart).toContain('appLink(');
+  for (const m of chart.matchAll(/location\.(?:hash|href)\s*=|window\.open\(/g)) {
+    // Every place the chart moves the address is in the function that asked appLink first.
+    const before = chart.slice(Math.max(0, (m.index ?? 0) - 200), m.index);
+    expect(before, 'a marker link is checked before it is followed').toContain('appLink(');
+  }
 });

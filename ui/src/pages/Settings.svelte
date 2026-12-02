@@ -5,6 +5,7 @@
   import { can, session, refreshSession } from '../lib/session.svelte';
   import { ago, dateTime, duration, num } from '../lib/format';
   import { poll } from '../lib/poll';
+  import { appLink } from '../lib/routes';
   import ErrorNote from '../lib/components/ErrorNote.svelte';
   import HelpButton from '../lib/components/HelpButton.svelte';
   import ConfigEditor, { type Field } from '../lib/components/ConfigEditor.svelte';
@@ -905,10 +906,11 @@
             <thead><tr><th>{t('When')}</th>{#if shownChanges.some((a) => a.node)}<th>{t('Node')}</th>{/if}<th>{t('What')}</th><th>{t('Who')}</th></tr></thead>
             <tbody>
               {#each shownChanges as a, i (i)}
+                {@const link = appLink(a.href)}
                 <tr>
                   <td class="nowrap">{dateTime(a.tUnixMs / 1000)}</td>
                   {#if shownChanges.some((x) => x.node)}<td translate="no">{a.node ?? ''}</td>{/if}
-                  <td translate="no">{#if a.href}<a href={a.href}>{a.summary}</a>{:else}{a.summary}{/if}</td>
+                  <td translate="no">{#if link}<a href={link}>{a.summary}</a>{:else}{a.summary}{/if}</td>
                   <td class="small" translate="no">{a.actor ?? a.source ?? ''}</td>
                 </tr>
               {/each}

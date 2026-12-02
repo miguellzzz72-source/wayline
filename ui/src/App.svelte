@@ -5,6 +5,7 @@
   import { session, refreshSession, signOut } from './lib/session.svelte';
   import { route, href } from './lib/router.svelte';
   import { poll } from './lib/poll';
+  import { registerRoutes } from './lib/routes';
   import Logo from './lib/components/Logo.svelte';
   import Wall from './pages/Wall.svelte';
   import Display from './pages/Display.svelte';
@@ -71,6 +72,7 @@
     { path: '/cache', label: t('Cache'), page: Cache, icon: 'cache', section: 'system' },
     { path: '/settings', label: t('Settings'), page: Settings, icon: 'settings', section: 'system' },
   ];
+  registerRoutes(pages.map((p) => p.path));
   const sections = [...new Set(pages.map((p) => p.section))];
   const listsTip = t('lists failing to download');
   const anomaliesTip = t('new anomalies in the last 24 hours (not acknowledged)');

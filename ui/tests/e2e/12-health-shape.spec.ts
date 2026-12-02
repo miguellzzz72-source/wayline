@@ -3,7 +3,8 @@
 // shapes the page draws from an overview. Like 5-markers.spec.ts, it needs no server.
 import { expect, test } from '@playwright/test';
 import { rebucket, type RawSeries } from '../../src/lib/dash/smooth';
-import { RANGES, estimateParts, firstBucket, levelTone, nowAndPeak, normaliseEvents, padNull, parseRange, planSeries, readAnswer, shareSeries, stateTone, sumSeries, upstreamKey } from '../../src/lib/health/shape';
+import { RANGES, estimateParts, firstBucket, levelTone, nowAndPeak, normaliseEvents, padNull, parseRange, planSeries, readAnswer, scrub, shareSeries, stateTone, sumSeries, upstreamKey } from '../../src/lib/health/shape';
+import { registerRoutes } from '../../src/lib/routes';
 import { coded, event, node, overview, summary, upstream } from './health-fixtures';
 
 /** `n` buckets of one minute from a fixed start. */
@@ -123,6 +124,7 @@ test('obs_040 an answer is a full overview, or a summary of its verdict; anythin
 });
 
 test('obs_040 the changes of a full answer and of a summary come out in one shape, and only a link into the web UI is kept', () => {
+  registerRoutes(['/', '/settings']);
   const at = 1_790_000_100;
   const full = normaliseEvents([
     event({ kind: 'config.applied', at, text: coded('config.applied', 'x', { seq: 4, source: 'ui' }), node: 'alpha', href: '#/settings?tab=system', level: 'info' }),
@@ -274,4 +276,24 @@ test('obs_040 the estimate keeps no more digits than a latency bucket edge has',
     '5 over',
     '5 over',
   ]);
+});
+
+test('obs_040 the strings of an answer lose the characters that reorder text, and nothing else', () => {
+  const raw = { a: 'x\u202ey', n: ['p\u2066q\u2069', { z: 'k\u200fl\u200em\u061cn\u202a\u202b\u202c\u202d\u2067\u2068' }], num: 3, nul: null, yes: true, ok: 'café 你好 العربية' };
+  const out = scrub(raw);
+  expect(out).toEqual({ a: 'xy', n: ['pq', { z: 'klmn' }], num: 3, nul: null, yes: true, ok: raw.ok });
+  // The input is left as it was.
+  expect(raw.a).toBe('x\u202ey');
+  // An answer read for the page is scrubbed in every place a name or a sentence can be: a row, a change, a reason's parameter.
+  const o = overview({
+    events: [event({ kind: 'a.kind', at: 1_790_000_100, text: coded('a.kind', 'v\u202ew', { upstream: 'q\u202ex' }), node: 'n\u2067m' })],
+    headline: coded('upstream_down', 'h\u202ei', { upstream: 'u\u202ev', state: 'open' }),
+  });
+  (o.nodes ?? [])[0].name = 'a\u202eb';
+  const a = readAnswer(o);
+  expect(a?.kind).toBe('full');
+  if (a?.kind === 'full') expect(a.o.nodes?.[0].name).toBe('ab');
+  expect(a?.events[0]).toMatchObject({ text: 'vw', node: 'nm', params: { upstream: 'qx' } });
+  expect(a?.common.status.headline.params).toMatchObject({ upstream: 'uv' });
+  expect(a?.common.status.headline.text).toBe('hi');
 });

@@ -9,6 +9,7 @@
   import { clock, monthDay, num, short } from '../format';
   import type { Marker } from '../annotations.svelte';
   import { markerColumns, visibleMarkers, type MarkerColumn } from '../markers';
+  import { appLink } from '../routes';
   import { bucketLabel, bucketStart, rebucket, type RawSeries, type Shown } from './smooth';
   import { tr } from '../i18n';
   const { t: tx } = tr('smoothChart');
@@ -83,8 +84,9 @@
     placed = markerColumns(shownMarks, (m) => Math.min(u.valToPos(Math.min(m.time, max), 'x'), o.width - 1));
   }
   const markLabel = (marks: Marker[]) => marks.map((m) => `${clock(m.time)}: ${m.summary}${m.actor ? ` (${m.actor})` : ''}`).join('; ');
+  // REQ: OBS-040 — marker links come from the server's data and only the app's own pages are links.
   function openMark(marks: Marker[]) {
-    const h = marks.find((m) => m.href)?.href;
+    const h = marks.map((m) => appLink(m.href)).find((x) => x !== null);
     if (h) location.hash = h;
   }
   const inRange = $derived(times.length ? markers.filter((m) => m.time >= times[0] && m.time <= times[times.length - 1] + 3600) : []);
@@ -266,8 +268,11 @@
   const tipLeft = $derived(
     hover ? Math.max(0, hover.x + 14 + tipW > width ? hover.x - tipW - 14 : hover.x + 14) : 0,
   );
+  // A bucket where every row has no data has no total: a total of nothing is not a 0.
   const hoverTotal = $derived(
-    hover && mode === 'stack' && view.series.length > 1 && !allRatio ? view.series.reduce((a, s) => a + (s.shown[hover!.i] ?? 0), 0) : null,
+    hover && mode === 'stack' && view.series.length > 1 && !allRatio && view.series.some((s) => s.shown[hover!.i] != null)
+      ? view.series.reduce((a, s) => a + (s.shown[hover!.i] ?? 0), 0)
+      : null,
   );
 </script>
 
@@ -420,6 +425,16 @@
     display: flex;
     align-items: center;
     gap: 6px;
+    min-width: 0;
+  }
+  /* A name is as long as the server says: it wraps inside its row. */
+  .legend li span,
+  .line span {
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+  .legend li {
+    max-width: 100%;
   }
   .legend i,
   .line i {
@@ -571,6 +586,7 @@
     border: 1px solid var(--border);
     box-shadow: var(--shadow);
     font-size: 12px;
+    overflow-wrap: anywhere;
     pointer-events: none;
   }
   .sc :global(.u-cursor-x) {
