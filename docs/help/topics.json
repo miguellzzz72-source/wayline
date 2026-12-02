@@ -840,6 +840,26 @@
       "example": "A pod looking up api.github.com first tries api.github.com.argocd.svc.cluster.local and two more cluster names (its search list); those failures land under Internal, not in Top domains or the NXDOMAIN list.",
       "caution": "Nothing is hidden: internal names stay in the query log, the live view, a device's own top domains, and the blocked list. Add your own (e.g. lan) with [telemetry] internal_names on each node.",
       "docs": "monitoring#internal-names"
+    },
+    {
+      "id": "service-health",
+      "title": "Is the service healthy?",
+      "term": "Service health",
+      "summary": "One verdict for the whole service, then the five things it rests on: how many questions are answered without an error, how fast, which nodes answer, which upstreams serve, and, once the server records it, how many devices ask. Below them, the same over the last hour to week, what each node and upstream is doing, and what changed. It reads one answer from the server every 30 seconds while this page is open, and adds nothing to the work of answering DNS.",
+      "when": "Something feels wrong (a page loads slowly, a device can't resolve), or you want to see at a glance that everything is fine.",
+      "example": "The verdict says Degraded: upstream quad9 is benched on the Pi. The Upstreams signal reads 1 of 2, the answers chart shows the other upstream carrying the traffic, and \"What changed\" has the moment the breaker opened.",
+      "caution": "A node that no other node hears is shown as not heard from: that says nothing about whether it answers DNS",
+      "docs": "monitoring#service-health-page"
+    },
+    {
+      "id": "health-nodes",
+      "title": "What a node's state says",
+      "term": "Node state",
+      "summary": "Answering: the node was heard from, says it is ready, and its own listener checks pass. Not answering: it says it can't (not ready, or a listener check fails). Not heard from: no node that could be asked hears it, so nothing says whether it answers DNS. Link problem: it is linked to the node you ask and not heard there, but another node hears it. A latency marked ≈ is an estimate: the upper edge of the band the answer fell in, so the true value is at or below it.",
+      "when": "A node shows something other than Answering, or a latency looks rounder than you expect.",
+      "example": "A Pi that lost its Wi-Fi shows as not heard from by the node in the cluster; the same Pi plugged back in shows Answering again within a minute.",
+      "caution": "Not heard from is not down: the node may be answering DNS for your devices right now.",
+      "docs": "monitoring#service-health-page"
     }
   ]
 }
