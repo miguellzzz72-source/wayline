@@ -1806,8 +1806,10 @@ fn seeded_lag(seed: u64) -> impl Fn(&str, u16) -> u64 + Send + Sync + Copy + 'st
 /// validation (of `a.b.c.nope.nx.v.t. A` or of `www.s.t. A`, with one member or with a second one
 /// without faults, by the seed's remainder of 4) with the plan off are recorded, a few of them (by
 /// identity: the same questions fail in both runs) get a fault, and every answer is held back 0 to 4 ms
-/// (also by identity); the verdict class with the plan on is the plan off's. 40 seeds run (1,000 in the
-/// ignored run); the seed is in the failure.
+/// (also by identity); the verdict class with the plan on is the plan off's, except for the compound
+/// case ADR-230 lists (two or more questions that get no answer at the first member of two, and a run
+/// that ends with less with the plan on), which is printed. 40 seeds run (1,000 in the ignored run);
+/// the seed is in the failure.
 async fn generated(seeds: u64) {
     // Four kinds of run, in turn: the fixture (a denial in an unsigned zone, or a secure answer
     // from a cold validator) with one member or with a second one without faults.
@@ -1817,7 +1819,7 @@ async fn generated(seeds: u64) {
         ("nx-v.t-depth-5", true),
         ("secure-cold", true),
     ];
-    let mut worse = Vec::new();
+    let (mut worse, mut listed) = (Vec::new(), Vec::new());
     for seed in 1..=seeds {
         let (label, second_member) = kinds[usize::try_from(seed % 4).unwrap()];
         let s = shapes().find(|s| s.label == label).unwrap();
@@ -1839,15 +1841,39 @@ async fn generated(seeds: u64) {
         let off = faulted_with(s, faults.clone(), lag, run(false)).await;
         let on = faulted_with(s, faults.clone(), lag, run(true)).await;
         if off != on {
-            worse.push(format!(
+            let line = format!(
                 "seed {seed} ({label}, second member {second_member}): faults {faults:?}: off {off:?}, on {on:?}"
-            ));
+            );
+            if compound_timeouts(&faults, second_member) && stricter(off, on) {
+                listed.push(line);
+            } else {
+                worse.push(line);
+            }
         }
     }
+    eprintln!("runs that differ as ADR-230 lists them: {listed:#?}");
     assert!(
         worse.is_empty(),
         "plan on differs from plan off: {worse:#?}"
     );
+}
+
+/// Two or more of a run's faults are questions that get no answer (held, dropped) at the first member,
+/// with a second member that is up: the compound case ADR-230 lists (what differs, 5).
+fn compound_timeouts(faults: &[((String, u16), Fault)], second_member: bool) -> bool {
+    second_member
+        && faults
+            .iter()
+            .filter(|(_, f)| matches!(f, Fault::Held | Fault::Dropped))
+            .count()
+            >= 2
+}
+
+/// `on` ends with less than `off` did: a verdict (secure or insecure) with the plan off and none, or a
+/// bogus one, with it on.
+fn stricter(off: Option<Verdict>, on: Option<Verdict>) -> bool {
+    let has_verdict = |v: Option<Verdict>| matches!(v, Some(Verdict::Secure | Verdict::Insecure));
+    has_verdict(off) && !has_verdict(on)
 }
 
 /// REQ: DNS-011, NFR-004 (ADR-230) — 40 seeds of the generator above.
