@@ -310,7 +310,9 @@ pub(crate) fn write_with(
     let result = opts.open(&tmp).and_then(|mut f| {
         f.write_all(data)?;
         if level != Level::Rename {
-            disk.sync_file(&f)?;
+            disk.sync_file(&f).map_err(|e| {
+                failed_step(&e, format_args!("syncing the file for {}", path.display()))
+            })?;
         }
         Ok(())
     });
@@ -319,10 +321,14 @@ pub(crate) fn write_with(
         return Err(e);
     }
     if let Err(e) = disk.rename(&tmp, path) {
-        if level != Level::Rename {
-            let _ = std::fs::remove_file(&tmp);
+        if level == Level::Rename {
+            return Err(e);
         }
-        return Err(e);
+        let _ = std::fs::remove_file(&tmp);
+        return Err(failed_step(
+            &e,
+            format_args!("renaming the file to {}", path.display()),
+        ));
     }
     if level == Level::Durable {
         // The rename is in the directory, not in the file: until the directory is synced a power
@@ -331,9 +337,19 @@ pub(crate) fn write_with(
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or(Path::new("."));
-        disk.sync_dir(dir)?;
+        disk.sync_dir(dir).map_err(|e| {
+            failed_step(&e, format_args!("syncing the directory {}", dir.display()))
+        })?;
     }
     Ok(())
+}
+
+/// `e` with the step that failed in front of its text (`syncing the directory /data/cluster:
+/// Invalid argument (os error 22)`), so the log line of a store that failed says what to look at.
+/// The error's kind stays. Used for the steps above the rename-only level, which only the vote
+/// record and the member registry take; the other files keep the system's own error.
+fn failed_step(e: &std::io::Error, step: std::fmt::Arguments<'_>) -> std::io::Error {
+    std::io::Error::new(e.kind(), format!("{step}: {e}"))
 }
 
 /// REQ: CLU-005 (ADR-056) — for each cluster directory, the vote (epoch and candidate) this
