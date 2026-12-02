@@ -419,15 +419,13 @@ fn step(cluster: &Cluster, id: &Identity, reply: Option<(String, Reply)>, now: u
         // running (a restart) this node can't tell what it voted before, so it doesn't stand or
         // vote: no election is built, and a primary doesn't publish. The next turn reads the
         // file again, so it takes the election up by itself once the file reads.
-        let ballot = match load_ballot(cluster, now) {
-            Ok(b) => b,
-            Err(_) => {
-                let Some(running) = guard.as_ref() else {
-                    cluster.set_lease_ok(!cluster.is_primary());
-                    return Vec::new();
-                };
-                running.ballot.clone()
-            }
+        let ballot = if let Ok(b) = load_ballot(cluster, now) {
+            b
+        } else if let Some(running) = guard.as_ref() {
+            running.ballot.clone()
+        } else {
+            cluster.set_lease_ok(!cluster.is_primary());
+            return Vec::new();
         };
         let mut el = Elector::new(&id.meta.node_id, voters, can_lead, ballot);
         // A primary that restarts resumes its epoch if its own ballot is for it.
