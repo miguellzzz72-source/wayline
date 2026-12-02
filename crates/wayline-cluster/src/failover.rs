@@ -106,6 +106,18 @@ fn log_ballot_failure(e: &str) {
     }
 }
 
+/// When the failure to store the member list of a manifest was last logged.
+static REGISTRY_FAILURE_LOG: OncePerMinute = OncePerMinute::new();
+
+/// REQ: CLU-001 (ADR-056) — logs that the member list of a manifest couldn't be stored, once a
+/// minute at most. The manifest is applied either way and the member list stays as it was; its
+/// store now ends with a directory sync, which can fail where the rename never did.
+pub fn log_registry_failure(e: &str) {
+    if REGISTRY_FAILURE_LOG.due(Instant::now()) {
+        warn!("cluster: can't store the member list from the primary's manifest: {e}");
+    }
+}
+
 /// This node's ballot on this process's election clock ([`Ballot::adopt`]). A ballot moved
 /// from another clock is stored at once, so later reads don't extend its lease again.
 pub(crate) fn load_ballot(cluster: &Cluster, now: u64) -> Ballot {
@@ -352,7 +364,8 @@ fn step(cluster: &Cluster, id: &Identity, reply: Option<(String, Reply)>, now: u
         ballot_epoch: el.ballot.epoch,
         ballot_for: el.ballot.candidate.clone(),
     });
-    // Durable before any request for votes leaves this node.
+    // Stored before the requests in `outs` go out. When the store fails this only logs, and the
+    // requests still go out, so this node's own new vote isn't known stored at that point.
     if outs.contains(&Out::Persist)
         && let Err(e) = cluster.identity.save_ballot(&el.ballot)
     {

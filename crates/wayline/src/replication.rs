@@ -509,8 +509,10 @@ async fn apply(
         warn!("cluster: can't record orphaned versions: {e}");
     }
     // The registry and the cluster's authority travel in the manifest.
-    if !m.nodes.is_empty() {
-        let _ = cluster.identity.save_registry(&m.nodes);
+    if !m.nodes.is_empty()
+        && let Err(e) = cluster.identity.save_registry(&m.nodes)
+    {
+        wayline_cluster::failover::log_registry_failure(&e);
     }
     // REQ: CLU-001 (ADR-155, GitHub issue #5) — and the nodes removed from the cluster.
     cluster.adopt_removed(&m.removed);
