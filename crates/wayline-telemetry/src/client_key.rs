@@ -5,7 +5,7 @@
 //! of a client's address under it is unrelated to the hash of a name under the privacy key. No
 //! new secret and no new file: it is derived in [`set_master_key`], called from
 //! [`crate::event::set_privacy_key`], and never leaves the process. Only a two-byte identifier
-//! of it ([`ClientKey::kid`]) is stored and sent with a set, so a reader can tell sets made
+//! of it ([`ClientKey::kid`]) is stored with a set, so a reader can tell sets made
 //! under another key (a replica that has not yet adopted the primary's) and not merge them.
 //!
 //! The hash key and its identifier are one value: they are written together under one lock and

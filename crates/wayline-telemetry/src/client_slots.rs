@@ -62,6 +62,7 @@ pub struct ClientSlots {
     /// resumed in after a gap of more than a slot between two ticks (events its rings dropped
     /// before the first tick there can't be told apart), and the one the clock was in when the hub
     /// followed a step of it (events stamped before the step are in other slots). Until they close.
+    /// A pause shorter than a slot is not flagged, even across a slot boundary.
     partial: VecDeque<u64>,
     /// Slots [`Self::close_one`] has looked at.
     #[cfg(test)]
