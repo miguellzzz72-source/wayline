@@ -1271,6 +1271,50 @@ fn render_dnssec(w: &mut PromWriter, s: &wayline_upstream::dnssec::Stats) {
         f.sample(name, &[("type", k.label())], s.question_seconds_of(k));
     }
     render_question_cache(w, s);
+    render_prefetch(w, s);
+}
+
+/// REQ: OBS-001, NFR-001 (ADR-230) — the questions the DNSSEC validator's plan claimed ahead of the
+/// validation library, by type and by what became of them, the validations that made a plan, and the
+/// questions of the plans in flight now.
+fn render_prefetch(w: &mut PromWriter, s: &wayline_upstream::dnssec::Stats) {
+    use std::sync::atomic::Ordering::Relaxed;
+    use wayline_upstream::dnssec::{PrefetchResult, PrefetchType};
+    let name = "wayline_dnssec_prefetch_total";
+    let f = w.family(
+        name,
+        "counter",
+        "The questions the DNSSEC validator asked ahead of its validation library, by type and result: asked (sent to the upstream group), used (taken by the validation that planned them), skipped (planned, not asked: already held by the question cache, or no room in the window, the plan's keys, the pool or the deadline), late (answered after their validation ended). Questions, not packets: a question to a recursive upstream is several.",
+    );
+    for t in PrefetchType::ALL {
+        for r in PrefetchResult::ALL {
+            f.sample(
+                name,
+                &[("type", t.label()), ("result", r.label())],
+                s.prefetch_of(t, r),
+            );
+        }
+    }
+    w.family(
+        "wayline_dnssec_prefetch_plans_total",
+        "counter",
+        "Validations that started a prefetch plan: claimed at least one question ahead of the validation library.",
+    )
+    .sample(
+        "wayline_dnssec_prefetch_plans_total",
+        &[],
+        s.prefetch_plans.load(Relaxed),
+    );
+    w.family(
+        "wayline_dnssec_prefetch_in_flight",
+        "gauge",
+        "Questions of the DNSSEC validators' prefetch plans in flight now (a validator that a reload replaced still holds its own).",
+    )
+    .sample(
+        "wayline_dnssec_prefetch_in_flight",
+        &[],
+        s.prefetch_in_flight.load(Relaxed),
+    );
 }
 
 /// REQ: DNS-011, NFR-001 (ADR-217) — the DNSSEC validator's question cache: its answers and misses

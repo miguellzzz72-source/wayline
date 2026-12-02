@@ -302,6 +302,18 @@ ts("DNSSEC validator question cache", 16, 8, 7,
    "reqps", "The validator's own NS, DS, DNSKEY and SOA questions per second: answered from its question "
    "cache (a kept answer, or the same question in flight) or asked of the upstream group.", fill=10)
 advance(7)
+# REQ: DNS-011, NFR-001, OBS-001 (ADR-230) — the questions the validator asks ahead of its library.
+ts("DNSSEC validator prefetch", 0, 8, 7,
+   [(f'sum by (result) (rate(wayline_dnssec_prefetch_total{{{SEL}}}[$__rate_interval])) > 0', "{{result}}")],
+   "reqps", "Questions the DNSSEC validator asked ahead of its validation library per second, by what became "
+   "of them: asked (sent upstream), used (taken by the validation that planned them), skipped (planned, not "
+   "asked), late (answered after their validation ended). Asked minus used is the waste. Questions, not "
+   "packets: a question to a recursive upstream is several.", fill=10)
+ts("DNSSEC validator prefetch in flight", 8, 8, 7,
+   [(f'sum(wayline_dnssec_prefetch_in_flight{{{SEL}}})', "in flight")],
+   "short", "Questions of the validators' prefetch plans in flight now, against the pool of 32 a node holds.",
+   fill=10)
+advance(7)
 
 # ---- Filtering
 row("Filtering")
