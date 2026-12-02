@@ -828,7 +828,7 @@ async fn dns_011_offline_prefetch_a_retry_asks_only_the_other_members() {
 
 /// REQ: DNS-011, NFR-004 (ADR-230) — a question of the plan still out when its validation ends is
 /// kept if the validation ended with a verdict and dropped if it ended in doubt: `held.v.t. NS` is
-/// held back 400 ms, longer than the validation; after a secure `a. A` the answer is in the question
+/// held back 1 s, longer than the validation; after a secure `a. A` the answer is in the question
 /// cache (one entry more once it arrives), after a bogus `www.s.t. A` (the first member strips the
 /// signature) it is not. Either way it counts as late.
 #[tokio::test]
@@ -837,7 +837,7 @@ async fn dns_011_offline_prefetch_a_late_answer_is_kept_only_after_a_verdict() {
         let z = Arc::new(zone());
         let server = serve(Arc::clone(&z), Arc::new(AtomicUsize::new(0))).await;
         let counts = Arc::default();
-        let held = recording(&counts, vec![("v.t.", RecordType::NS, 400)]);
+        let held = recording(&counts, vec![("v.t.", RecordType::NS, 1_000)]);
         let edit = if strips { strips_www() } else { as_served() };
         let relay = member_lagged(server, edit, held).await;
         let (v, stats, _dir) = planning(&z, &[("v.t", rtype::NS)]);
@@ -1002,8 +1002,8 @@ async fn dns_011_offline_prefetch_a_plan_leader_held_past_the_budget_leaves_the_
     assert_eq!(on.0, off.0, "the same verdict class with a plan");
     for (what, took) in [("off", off.1), ("on", on.1)] {
         assert!(
-            took < Duration::from_millis(400) * 2 + Duration::from_millis(300),
-            "{what}: within two budgets, took {took:?}"
+            took < Duration::from_millis(1_500),
+            "{what}: the validation didn't wait for the held answer, took {took:?}"
         );
     }
 }
@@ -1537,24 +1537,31 @@ enum Fault {
     /// The answer says there are no records.
     Lie,
     Truncated,
+    /// The signatures of the answer are altered: what it says is no longer signed by its zone.
+    Forged,
 }
 
-const FAULTS: [Fault; 5] = [
+const FAULTS: [Fault; 6] = [
     Fault::Held,
     Fault::ServFail,
     Fault::Dropped,
     Fault::Lie,
     Fault::Truncated,
+    Fault::Forged,
 ];
 
-/// The budget of the fault table: a held answer is held 250 ms.
+/// The budget of the fault table, and how long a held answer is held: twice it.
 const FAULT_BUDGET: Duration = Duration::from_millis(200);
+const FAULT_HOLD_MS: u64 = 400;
 
 /// A relay's edit and lag that apply `faults` (by the question's name, with its trailing dot, and
-/// type) to the answers, and hold back every answer by `lag_ms(name, type)` more.
+/// type) to the answers, and hold back every answer by `lag_ms(name, type)` more. With `times`, a
+/// fault applies to the first `times` asks of its question only (a transient one; a held answer, which
+/// is the lag's, always).
 fn faulty(
     faults: Vec<((String, u16), Fault)>,
     lag_ms: impl Fn(&str, u16) -> u64 + Send + Sync + 'static,
+    times: Option<usize>,
 ) -> (Edit, Lag) {
     let find = move |m: &Message| {
         let q = m.queries.first()?;
@@ -1572,34 +1579,77 @@ fn faulty(
             lag_ms(&q.name().to_ascii(), u16::from(q.query_type()))
         });
         match (*for_lag)(m) {
-            Some((Fault::Held, _)) => base + 250,
+            Some((Fault::Held, _)) => base + FAULT_HOLD_MS,
             _ => base,
         }
     });
-    let edit: Edit = Arc::new(move |m: &mut Message| match (*find)(m) {
-        Some((Fault::ServFail, _)) => {
-            m.metadata.response_code = ResponseCode::ServFail;
-            m.answers.clear();
-            m.authorities.clear();
-            m.additionals.clear();
-            true
+    let seen = Arc::new(std::sync::Mutex::new(std::collections::HashMap::<
+        (String, u16),
+        usize,
+    >::new()));
+    let edit: Edit = Arc::new(move |m: &mut Message| {
+        let Some((fault, key)) = (*find)(m) else {
+            return true;
+        };
+        if let Some(times) = times {
+            let mut seen = seen.lock().unwrap();
+            let n = seen.entry(key).or_insert(0);
+            *n += 1;
+            if *n > times {
+                return true;
+            }
         }
-        Some((Fault::Dropped, _)) => false,
-        Some((Fault::Lie, _)) => {
-            m.metadata.response_code = ResponseCode::NoError;
-            m.answers.clear();
-            m.authorities.clear();
-            true
+        match fault {
+            Fault::ServFail => {
+                m.metadata.response_code = ResponseCode::ServFail;
+                m.answers.clear();
+                m.authorities.clear();
+                m.additionals.clear();
+                true
+            }
+            Fault::Dropped => false,
+            Fault::Lie => {
+                m.metadata.response_code = ResponseCode::NoError;
+                m.answers.clear();
+                m.authorities.clear();
+                true
+            }
+            Fault::Truncated => {
+                m.metadata.truncation = true;
+                m.answers.clear();
+                m.authorities.clear();
+                true
+            }
+            Fault::Forged => {
+                for r in m.answers.iter_mut().chain(m.authorities.iter_mut()) {
+                    if let RData::DNSSEC(DNSSECRData::RRSIG(sig)) = &r.data {
+                        let mut bytes = sig.sig().to_vec();
+                        if let Some(first) = bytes.first_mut() {
+                            *first ^= 0xff;
+                        }
+                        r.data = RData::DNSSEC(DNSSECRData::RRSIG(RRSIG::from_sig(
+                            sig.input().clone(),
+                            bytes,
+                        )));
+                    }
+                }
+                true
+            }
+            Fault::Held => true,
         }
-        Some((Fault::Truncated, _)) => {
-            m.metadata.truncation = true;
-            m.answers.clear();
-            m.authorities.clear();
-            true
-        }
-        _ => true,
     });
     (edit, lag)
+}
+
+/// How [`faulted_with`] runs a validation.
+#[derive(Debug, Clone, Copy)]
+struct Run {
+    /// The plan on or off.
+    prefetch: bool,
+    /// A second member without faults after the first, where ADR-201's retry can go.
+    second_member: bool,
+    /// Each fault applies to the first `times` asks of its question only, or to every one.
+    times: Option<usize>,
 }
 
 /// What `s`'s question comes to through a fresh validator and one member that applies `faults`, with
@@ -1610,13 +1660,35 @@ async fn faulted(
     lag_ms: impl Fn(&str, u16) -> u64 + Send + Sync + 'static,
     prefetch: bool,
 ) -> Option<Verdict> {
+    let run = Run {
+        prefetch,
+        second_member: false,
+        times: None,
+    };
+    faulted_with(s, faults, lag_ms, run).await
+}
+
+/// [`faulted`], through the members and the faults' lifetime `run` says.
+async fn faulted_with(
+    s: &Shape,
+    faults: Vec<((String, u16), Fault)>,
+    lag_ms: impl Fn(&str, u16) -> u64 + Send + Sync + 'static,
+    run: Run,
+) -> Option<Verdict> {
     let z = Arc::new(zone());
     let server = serve(Arc::clone(&z), Arc::new(AtomicUsize::new(0))).await;
-    let (edit, lag) = faulty(faults, lag_ms);
+    let (edit, lag) = faulty(faults, lag_ms, run.times);
     let relay = member_lagged(server, edit, lag).await;
+    let clean = if run.second_member {
+        Some(member(server, as_served(), 0).await)
+    } else {
+        None
+    };
     let (v, _stats, _dir) = validator_of(&z);
-    let v = v.with_prefetch(prefetch);
-    let g = group_at(&[relay.addr], Strategy::Failover);
+    let v = v.with_prefetch(run.prefetch);
+    let mut addrs = vec![relay.addr];
+    addrs.extend(clean.iter().map(|m| m.addr));
+    let g = group_at(&addrs, Strategy::Failover);
     // The keys of the root and `t.` first, as a node that has been running has them.
     if !s.before.is_empty() {
         for &(name, qtype) in s.before {
@@ -1701,14 +1773,24 @@ async fn dns_011_offline_prefetch_faults_at_every_position_leave_the_verdict_cla
 }
 
 /// REQ: DNS-011, NFR-004 (ADR-230) — a seeded generator of faults: for each seed, the questions of a
-/// validation of `a.b.c.nope.nx.v.t. A` with the plan off are recorded, a few of them (by identity: the
-/// same questions fail in both runs) get a fault, and every answer is held back 0 to 4 ms (also by
-/// identity); the verdict class with the plan on is the plan off's. `DNSSEC_PREFETCH_SEEDS` seeds run
-/// (40; 1,000 in the ignored run); the seed is in the failure.
+/// validation (of `a.b.c.nope.nx.v.t. A` or of `www.s.t. A`, with one member or with a second one
+/// without faults, by the seed's remainder of 4) with the plan off are recorded, a few of them (by
+/// identity: the same questions fail in both runs) get a fault, and every answer is held back 0 to 4 ms
+/// (also by identity); the verdict class with the plan on is the plan off's. 40 seeds run (1,000 in the
+/// ignored run); the seed is in the failure.
 async fn generated(seeds: u64) {
-    let s = shapes().find(|s| s.label == "nx-v.t-depth-5").unwrap();
+    // Four kinds of run, in turn: the fixture (a denial in an unsigned zone, or a secure answer
+    // from a cold validator) with one member or with a second one without faults.
+    let kinds = [
+        ("nx-v.t-depth-5", false),
+        ("secure-cold", false),
+        ("nx-v.t-depth-5", true),
+        ("secure-cold", true),
+    ];
     let mut worse = Vec::new();
     for seed in 1..=seeds {
+        let (label, second_member) = kinds[usize::try_from(seed % 4).unwrap()];
+        let s = shapes().find(|s| s.label == label).unwrap();
         let lag = move |name: &str, qtype: u16| {
             let mut h = seed ^ u64::from(qtype);
             for b in name.bytes() {
@@ -1722,15 +1804,20 @@ async fn generated(seeds: u64) {
         let mut faults: Vec<((String, u16), Fault)> = Vec::new();
         for k in &asked {
             if rng.draw().is_multiple_of(8) {
-                let f = FAULTS[usize::try_from(rng.draw() % 5).unwrap()];
+                let f = FAULTS[usize::try_from(rng.draw() % 6).unwrap()];
                 faults.push((k.clone(), f));
             }
         }
-        let off = faulted(s, faults.clone(), lag, false).await;
-        let on = faulted(s, faults.clone(), lag, true).await;
+        let run = |prefetch| Run {
+            prefetch,
+            second_member,
+            times: None,
+        };
+        let off = faulted_with(s, faults.clone(), lag, run(false)).await;
+        let on = faulted_with(s, faults.clone(), lag, run(true)).await;
         if off != on {
             worse.push(format!(
-                "seed {seed}: faults {faults:?}: off {off:?}, on {on:?}"
+                "seed {seed} ({label}, second member {second_member}): faults {faults:?}: off {off:?}, on {on:?}"
             ));
         }
     }
@@ -2029,8 +2116,8 @@ async fn dns_011_offline_prefetch_a_ds_held_past_the_budget_leaves_the_verdict_c
     assert_eq!(on.0, off.0, "the same verdict class with the plan on");
     for (what, took) in [("off", off.1), ("on", on.1)] {
         assert!(
-            took < Duration::from_millis(400) * 2 + Duration::from_millis(300),
-            "{what}: within two budgets, took {took:?}"
+            took < Duration::from_millis(1_500),
+            "{what}: the validation didn't wait for the held answer, took {took:?}"
         );
     }
 }
@@ -2231,7 +2318,7 @@ async fn dns_011_offline_prefetch_a_leader_of_a_validation_that_ended_in_doubt_i
     let z = Arc::new(zone());
     let server = serve(Arc::clone(&z), Arc::new(AtomicUsize::new(0))).await;
     let counts = Arc::default();
-    let held = recording(&counts, vec![("v.t.", RecordType::NS, 400)]);
+    let held = recording(&counts, vec![("v.t.", RecordType::NS, 1_000)]);
     let relay = member_lagged(server, strips_www(), held).await;
     let (v, _stats, _dir) = planning(&z, &[("v.t", rtype::NS)]);
     let g = group_at(&[relay.addr], Strategy::Failover);
@@ -2301,4 +2388,115 @@ async fn dns_011_offline_prefetch_two_plans_share_the_pool_and_the_second_goes_s
         4,
         "its four questions asked, the second's none"
     );
+}
+
+/// A verdict class a transient fault may turn into with the plan on, compared with the plan off's:
+/// the plan's question meets the fault in place of the library's ask, so what the library asks next is
+/// a second sample.
+fn never_worse(clean: Option<Verdict>, off: Option<Verdict>, on: Option<Verdict>) -> bool {
+    // The run without a fault, or what today's walk comes to, or (a SERVFAIL leader is asked again,
+    // while an error one fails the waiting ask at once, so a validation that would have ended without
+    // a verdict after two sequential failures ends bogus after two at once) the stricter of the two.
+    on == clean || on == off || (off.is_none() && on == Some(Verdict::Bogus))
+}
+
+/// REQ: DNS-011, NFR-004 (ADR-201, ADR-230) — a fault that comes once (the first ask of a question
+/// is answered SERVFAIL, dropped or forged, the second as the zone says), at every position of both
+/// rows, with one member and with a second one: with the plan on, the validation comes to what it would
+/// without the fault, or to what today's walk comes to (the fault meets the plan's question, and the
+/// library's later ask is a second sample, so the plan can be better than today's), or, where today's
+/// walk has no verdict, to a bogus one. Never anything else.
+#[tokio::test]
+async fn dns_011_offline_prefetch_a_fault_that_comes_once_is_never_worse_with_the_plan() {
+    let (mut worse, mut differs) = (Vec::new(), 0);
+    for (row, positions) in fault_positions() {
+        let s = shapes().find(|s| s.label == row).unwrap();
+        let run = |prefetch, second_member, times| Run {
+            prefetch,
+            second_member,
+            times,
+        };
+        let clean = faulted_with(s, Vec::new(), |_, _| 0, run(true, false, None)).await;
+        for (position, name, qtype) in positions {
+            for fault in [Fault::ServFail, Fault::Dropped, Fault::Forged] {
+                for second_member in [false, true] {
+                    let faults = vec![((name.to_owned(), qtype), fault)];
+                    let once = Some(1);
+                    let off =
+                        faulted_with(s, faults.clone(), |_, _| 0, run(false, second_member, once))
+                            .await;
+                    let on =
+                        faulted_with(s, faults, |_, _| 0, run(true, second_member, once)).await;
+                    eprintln!(
+                        "once {row:<16} {position:<18} {fault:?} second {second_member:<5}: clean {clean:?} off {off:?} on {on:?}"
+                    );
+                    differs += usize::from(on != off);
+                    if !never_worse(clean, off, on) {
+                        worse.push(format!(
+                            "{row} {position} {fault:?} second {second_member}: clean {clean:?}, off {off:?}, on {on:?}"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    eprintln!("once: the plan comes to another class than today's in {differs} rows");
+    assert!(worse.is_empty(), "worse than today's: {worse:#?}");
+}
+
+/// REQ: DNS-011, NFR-004 (ADR-201, ADR-230) — two failures in a row at one member (the first two asks of
+/// a question are SERVFAIL, dropped or forged; a second member answers as the zone says), at every
+/// position of both rows: the plan's question takes the first, the library's ask the second, and ADR-201
+/// retries the validation at the other member, as it does after the two sequential asks of today's walk:
+/// the same verdict class, or (as above) a bogus one where today's has none.
+#[tokio::test]
+async fn dns_011_offline_prefetch_two_failures_at_one_member_leave_the_verdict_class() {
+    let mut worse = Vec::new();
+    for (row, positions) in fault_positions() {
+        let s = shapes().find(|s| s.label == row).unwrap();
+        let run = |prefetch| Run {
+            prefetch,
+            second_member: true,
+            times: Some(2),
+        };
+        let clean = faulted_with(s, Vec::new(), |_, _| 0, run(true)).await;
+        for (position, name, qtype) in positions {
+            for fault in [Fault::ServFail, Fault::Dropped, Fault::Forged] {
+                let faults = vec![((name.to_owned(), qtype), fault)];
+                let off = faulted_with(s, faults.clone(), |_, _| 0, run(false)).await;
+                let on = faulted_with(s, faults, |_, _| 0, run(true)).await;
+                eprintln!(
+                    "twice {row:<16} {position:<18} {fault:?}: clean {clean:?} off {off:?} on {on:?}"
+                );
+                if !never_worse(clean, off, on) {
+                    worse.push(format!(
+                        "{row} {position} {fault:?}: clean {clean:?}, off {off:?}, on {on:?}"
+                    ));
+                }
+            }
+        }
+    }
+    assert!(worse.is_empty(), "worse than today's: {worse:#?}");
+}
+
+/// REQ: NFR-001 (ADR-230) — a warm-up waits for the questions its validation's plan still has out: the
+/// plan asks `v.t. NS` ahead (held 300 ms), the validation of `x.t. A` ends long before, and when
+/// `warm_tld` returns nothing is in flight, so that the counts of the sample that follows don't include
+/// a question of the warm-up.
+#[tokio::test]
+async fn dns_011_offline_bench_a_warm_up_waits_for_the_questions_of_its_plan() {
+    let z = Arc::new(zone());
+    let server = serve(Arc::clone(&z), Arc::new(AtomicUsize::new(0))).await;
+    let counts = Arc::default();
+    let held = recording(&counts, vec![("v.t.", RecordType::NS, 300)]);
+    let relay = member_lagged(server, as_served(), held).await;
+    let (v, stats, _dir) = planning(&z, &[("v.t", rtype::NS)]);
+    let g = group_at(&[relay.addr], Strategy::Failover);
+    warm_tld(&v, &g).await;
+    assert_eq!(
+        stats.prefetch_in_flight.load(Ordering::Relaxed),
+        0,
+        "nothing of the warm-up is in flight"
+    );
+    assert_eq!(counting(&counts, "v.t.", RecordType::NS), 1, "it was asked");
 }

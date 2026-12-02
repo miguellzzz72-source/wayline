@@ -5050,8 +5050,10 @@ groups = ["kids"]
     }
 
     /// REQ: NFR-002, NFR-001 (ADR-230) — with DNSSEC validation on and the prefetch on (the default), the
-    /// hot paths still allocate nothing: a cache hit never reaches the validator, so it makes no plan
-    /// and moves none of the prefetch's counters.
+    /// hot paths still allocate nothing: a cache hit never reaches the validator, so it asks no question,
+    /// makes no plan and moves none of the prefetch's counters. (The allocation counter sees the
+    /// allocations of one thread: that the hit path does nothing else is what the counts of questions and
+    /// plans below say.)
     #[test]
     fn nfr_002_pipeline_hot_paths_do_not_allocate_with_dnssec_validation_and_prefetch_on() {
         use std::sync::atomic::Ordering::Relaxed;
@@ -5103,6 +5105,11 @@ groups = ["kids"]
         });
         assert_eq!(info.count_total, 0, "hot paths allocated: {info:?}");
         let s = &p.dnssec_stats;
+        let questions: u64 = wayline_upstream::dnssec::QuestionKind::ALL
+            .iter()
+            .map(|k| s.questions_of(*k))
+            .sum();
+        assert_eq!(questions, 0, "a hit never entered the validator");
         assert_eq!(
             (
                 s.prefetch_plans.load(Relaxed),
