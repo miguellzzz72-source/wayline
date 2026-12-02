@@ -1063,7 +1063,7 @@ impl Federated {
                 Err(_) => missing.push(self.own_label()),
             }
         }
-        let mut page = federation::merge_queries(pages, limit, &prev);
+        let mut page = federation::merge_queries(pages, limit, &prev, to_us);
         name_rows(&mut page.items, |ip| self.local.client_name(ip));
         missing.sort();
         missing.dedup();
@@ -2000,9 +2000,9 @@ impl Backend for Federated {
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
                     .push(self.own_label());
-                federation::merge_queries(pages, limit, &prev)
+                federation::merge_queries(pages, limit, &prev, to_us)
             }
-            None => federation::merge_queries(pages, limit, &prev),
+            None => federation::merge_queries(pages, limit, &prev, to_us),
         };
         name_rows(&mut page.items, |ip| self.local.client_name(ip));
         Ok(page)
@@ -5221,9 +5221,16 @@ mod bridge_tests {
     }
 
     fn ship_pair(older: bool) -> ShipPair {
+        ship_pair_with(older, [(5, 0), (6, 1), (7, 2)])
+    }
+
+    /// As [`ship_pair`], with `logs` giving the rows of the buffer, of the primary's own log and of
+    /// what this node shipped: how many, and the second (after midnight two days ago) the first is
+    /// written at (see [`write_log`]).
+    fn ship_pair_with(older: bool, logs: [(u64, u64); 3]) -> ShipPair {
         let (mine, theirs) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-        write_log(&mine.path().join("qlog"), "buffer", 5, 0);
-        write_log(&theirs.path().join("qlog"), "primary", 6, 1);
+        write_log(&mine.path().join("qlog"), "buffer", logs[0].0, logs[0].1);
+        write_log(&theirs.path().join("qlog"), "primary", logs[1].0, logs[1].1);
         let b = Arc::new(backend_in(theirs.path()));
         let handler: RpcHandler = Arc::new(move |_peer, _kind, body| {
             let b = Arc::clone(&b);
@@ -5256,7 +5263,12 @@ mod bridge_tests {
         });
         let n = two_nodes_answering(handler);
         let me = n.fed.cluster.identity.meta.node_id.clone();
-        write_log(&theirs.path().join("qlog-nodes").join(&me), "shipped", 7, 2);
+        write_log(
+            &theirs.path().join("qlog-nodes").join(&me),
+            "shipped",
+            logs[2].0,
+            logs[2].1,
+        );
         let fed = Arc::new(Federated::new(
             Arc::new(backend_in(mine.path())),
             Arc::clone(&n.fed.cluster),
@@ -5266,6 +5278,136 @@ mod bridge_tests {
             fed,
             me,
             _dirs: (mine, theirs),
+        }
+    }
+
+    /// How the rows of three logs (rows, first second: see [`ship_pair_with`]) lie in time: a log's
+    /// rows are 3 s apart and each log starts at its own residue mod 3, so no two rows share a
+    /// time; a log written `FAR` later is wholly newer than the others. The newest rows come from
+    /// every log in turn, or all from one, whichever it is.
+    fn arrangements() -> [(&'static str, [(u64, u64); 3]); 5] {
+        const FAR: u64 = 7_200;
+        [
+            ("interleaved", [(5, 0), (6, 1), (7, 2)]),
+            ("the first log is newest", [(5, FAR), (6, 1), (7, 2)]),
+            ("the second log is newest", [(5, 0), (6, FAR + 1), (7, 2)]),
+            ("the third log is newest", [(5, 0), (6, 1), (7, FAR + 2)]),
+            (
+                "the first log is oldest",
+                [(5, 0), (6, FAR + 1), (7, FAR + 2)],
+            ),
+        ]
+    }
+
+    /// The time of every row of a read, `limit` rows a page, each page after the cursor the one
+    /// before gave: a page is at most `limit` rows and the walk ends.
+    fn walk_times(limit: usize, mut read: impl FnMut(Option<String>) -> QueryPage) -> Vec<u64> {
+        let (mut seen, mut cursor) = (Vec::new(), None::<String>);
+        for _ in 0..100 {
+            let page = read(cursor.take());
+            assert!(page.items.len() <= limit, "{} rows", page.items.len());
+            seen.extend(page.items.iter().map(|r| r.ts_unix_micros));
+            match page.next_cursor {
+                Some(c) => cursor = Some(c),
+                None => return seen,
+            }
+        }
+        panic!("the walk doesn't end: {seen:?}");
+    }
+
+    /// The time of every row of `page` (one page of everything), newest first and all different.
+    fn all_times(page: &QueryPage, rows: usize, what: &str) -> Vec<u64> {
+        let t: Vec<u64> = page.items.iter().map(|r| r.ts_unix_micros).collect();
+        assert_eq!(t.len(), rows, "{what}: every row in one page");
+        assert!(page.next_cursor.is_none(), "{what}: nothing after it");
+        assert!(t.windows(2).all(|w| w[0] > w[1]), "{what}: newest first");
+        t
+    }
+
+    // REQ: CLU-007, CLU-002 (ADR-055) — a node that keeps the logs other nodes shipped to it pages
+    // them with its own log by one cursor, and lists every row once, newest first, whichever log has
+    // the newest rows and however few rows a page holds. Before: a log with no row in the first page
+    // was taken as finished, and its rows were never listed.
+    #[test]
+    fn clu_007_paging_a_nodes_own_and_shipped_logs_lists_every_row_once() {
+        for (what, logs) in arrangements() {
+            let dir = tempfile::tempdir().unwrap();
+            let node = |id: &str| dir.path().join("qlog-nodes").join(id);
+            write_log(&dir.path().join("qlog"), "own", logs[0].0, logs[0].1);
+            write_log(&node("aa11"), "first", logs[1].0, logs[1].1);
+            write_log(&node("bb22"), "second", logs[2].0, logs[2].1);
+            let b = backend_in(dir.path());
+            let read = |limit: usize, cursor: Option<String>| {
+                let q = QueryParams {
+                    cursor,
+                    ..QueryParams::default()
+                };
+                b.queries(&q, 0, 0, limit).unwrap()
+            };
+            let every = all_times(&read(1000, None), 18, what);
+            for limit in [1, 2, 3, 5, 17, 18] {
+                assert_eq!(
+                    walk_times(limit, |c| read(limit, c)),
+                    every,
+                    "{what}: {limit} rows a page"
+                );
+            }
+        }
+    }
+
+    // REQ: CLU-007, CLU-002 — the log of a cluster, paged by one cursor from a node that keeps its
+    // own log, and the primary, which keeps its own and what the first shipped to it: every row
+    // once, newest first, whichever node has the newest rows and however few rows a page holds.
+    #[test]
+    fn clu_007_paging_the_clusters_log_lists_every_row_once() {
+        for (what, logs) in arrangements() {
+            let p = ship_pair_with(false, logs);
+            let _in = p.n.rt.enter();
+            let read = |limit: usize, cursor: Option<String>| {
+                let q = QueryParams {
+                    cursor,
+                    ..QueryParams::default()
+                };
+                p.fed.queries(&q, 0, 0, limit).unwrap()
+            };
+            let every = all_times(&read(1000, None), 18, what);
+            for limit in [1, 2, 4, 18] {
+                assert_eq!(
+                    walk_times(limit, |c| read(limit, c)),
+                    every,
+                    "{what}: {limit} rows a page"
+                );
+            }
+        }
+    }
+
+    // REQ: OBS-028, CLU-007, CLU-002 (ADR-219) — the rows of one node (`node:local`), its buffer and
+    // what it shipped to the primary, paged by one cursor: every row once, newest first, whichever
+    // of the two has the newest rows and however few rows a page holds.
+    #[test]
+    fn clu_007_paging_one_nodes_rows_lists_every_row_once() {
+        for (what, logs) in arrangements() {
+            let p = ship_pair_with(false, logs);
+            let _in = p.n.rt.enter();
+            let read = |limit: usize, cursor: Option<String>| {
+                let q = QueryParams {
+                    scope: Some("node:local".to_owned()),
+                    cursor,
+                    ..QueryParams::default()
+                };
+                p.fed
+                    .node_queries("node:local", &q, 0, 0, limit)
+                    .expect("a cluster reads a node's scope itself")
+                    .unwrap()
+            };
+            let every = all_times(&read(1000, None), 12, what);
+            for limit in [1, 2, 3, 12] {
+                assert_eq!(
+                    walk_times(limit, |c| read(limit, c)),
+                    every,
+                    "{what}: {limit} rows a page"
+                );
+            }
         }
     }
 
