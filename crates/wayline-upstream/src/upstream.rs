@@ -906,7 +906,7 @@ impl Upstream {
 
     /// REQ: UPS-006, DNS-011 (ADR-230) — [`Self::exchange`] for a question asked ahead of the one
     /// that needs it (`speculative`): its failures are counted but don't count against the member
-    /// ([`Health::record_speculative`]).
+    /// ([`Health::record_speculative_attempt`]).
     pub(crate) async fn exchange_as(
         &self,
         q: &Question,
@@ -949,19 +949,21 @@ impl Upstream {
         } else {
             start.elapsed().max(timeout)
         };
-        if speculative {
-            self.health
-                .record_speculative(outcome, latency, Instant::now());
+        // REQ: UPS-006, DNS-011 (ADR-230, ADR-232) — one record of what the attempt came to, with
+        // when it ran; a question asked ahead tells it to the health tracker as such.
+        let finished = Finished {
+            outcome,
+            started: start,
+            ended: Instant::now(),
+            latency,
+            probe,
+        };
+        let opened = if speculative {
+            self.health.record_speculative_attempt(finished)
         } else {
-            let opened = self.health.record_attempt(Finished {
-                outcome,
-                started: start,
-                ended: Instant::now(),
-                latency,
-                probe,
-            });
-            self.note_opening(opened);
-        }
+            self.health.record_attempt(finished)
+        };
+        self.note_opening(opened);
         result
     }
 
