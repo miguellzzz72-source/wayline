@@ -870,6 +870,18 @@ impl Upstream {
         q: &Question,
         timeout: Duration,
     ) -> Result<Vec<u8>, ExchangeError> {
+        self.exchange_as(q, timeout, false).await
+    }
+
+    /// REQ: UPS-006, DNS-011 (ADR-230) — [`Self::exchange`] for a question asked ahead of the one
+    /// that needs it (`speculative`): its failures are counted but don't count against the member
+    /// ([`Health::record_speculative`]).
+    pub(crate) async fn exchange_as(
+        &self,
+        q: &Question,
+        timeout: Duration,
+        speculative: bool,
+    ) -> Result<Vec<u8>, ExchangeError> {
         let start = Instant::now();
         let result = self.exchange_inner(q, timeout).await;
         // REQ: UPS-006, OBS-011 — what went wrong, not only that something did.
@@ -892,7 +904,12 @@ impl Upstream {
         } else {
             start.elapsed().max(timeout)
         };
-        self.health.record_outcome(outcome, latency, Instant::now());
+        if speculative {
+            self.health
+                .record_speculative(outcome, latency, Instant::now());
+        } else {
+            self.health.record_outcome(outcome, latency, Instant::now());
+        }
         result
     }
 

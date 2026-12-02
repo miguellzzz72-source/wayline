@@ -636,16 +636,20 @@ impl GroupHandle {
 
     /// REQ: OBS-001 (ADR-216) — `question` through the group, within `budget`, counted as `kind`
     /// with the time it waits: the group's answer, or why there is none.
+    ///
+    /// REQ: UPS-006, DNS-011 (ADR-230) — `speculative`: the question is a plan's, asked ahead of the
+    /// one that needs it: its failures don't count against the member's health.
     pub(crate) async fn fetch(
         &self,
         question: &Question,
         kind: QuestionKind,
         budget: Duration,
+        speculative: bool,
     ) -> Result<Answer, NetError> {
         let asking = Asking::start(&self.stats, kind);
         let a = self
             .group
-            .resolve_without(*question, budget, self.without)
+            .resolve_without(*question, budget, self.without, speculative)
             .await;
         drop(asking);
         a.map_err(upstream_failure)
@@ -726,7 +730,7 @@ impl GroupHandle {
             }
             self.stats.question_cache_misses[i].fetch_add(1, Ordering::Relaxed);
         }
-        let a = self.fetch(question, kind, self.budget).await?;
+        let a = self.fetch(question, kind, self.budget, false).await?;
         if let Some(leader) = leader
             && let Some(key) = key
             && let Some(kept) = leader.finish(&Fetched {

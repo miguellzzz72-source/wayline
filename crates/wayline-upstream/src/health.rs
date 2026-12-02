@@ -193,6 +193,30 @@ impl Health {
     pub fn record(&self, ok: bool, latency: Duration, now: Instant) {
         self.0.lock().observe(ok, !ok, latency, now);
     }
+
+    /// REQ: UPS-006, DNS-011 (ADR-230) — records an attempt made for a question asked ahead of the
+    /// one that needs it (a validation's plan), by what it came to: an answer counts as any
+    /// other. A failure is counted (`requests`, `failures` and its kind, so that the metrics
+    /// show it) but doesn't enter the rolling window, the consecutive failures or the EWMA: a
+    /// breaker opens on the member's failures of the questions clients asked, not on how many
+    /// questions one client's query makes a plan ask at once. It frees a half-open probe the
+    /// attempt held (the next query takes it).
+    pub fn record_speculative(&self, outcome: Outcome, latency: Duration, now: Instant) {
+        if outcome == Outcome::Ok {
+            self.record_outcome(outcome, latency, now);
+            return;
+        }
+        let mut h = self.0.lock();
+        h.requests += 1;
+        h.failures += 1;
+        h.last_used = Some(now);
+        if let Some(i) = outcome.index() {
+            h.by_kind[i] += 1;
+        }
+        if h.breaker == Breaker::HalfOpen {
+            h.probe_in_flight = false;
+        }
+    }
 }
 
 impl Inner {
@@ -485,5 +509,64 @@ mod tests {
         h.record(true, 20 * MS, t);
         let e = h.ewma().unwrap().as_secs_f64() * 1000.0;
         assert!((e - 12.0).abs() < 0.01, "{e}");
+    }
+
+    /// REQ: UPS-006, DNS-011 (ADR-230) — the failures of questions asked ahead are counted (the
+    /// requests, the failures and their kinds) but never open a breaker: not as consecutive failures
+    /// (eight at once in one query would), not through the rolling window, and they don't move the
+    /// EWMA. The member's failures of real questions count as they always did.
+    #[test]
+    fn ups_006_failures_of_questions_asked_ahead_do_not_open_the_breaker() {
+        let h = Health::default();
+        let t = Instant::now();
+        h.record(true, 10 * MS, t);
+        for _ in 0..40 {
+            h.record_speculative(Outcome::Timeout, 400 * MS, t);
+            h.record_speculative(Outcome::ServFail, MS, t);
+        }
+        let s = h.snapshot();
+        assert_eq!(s.breaker, Breaker::Closed);
+        assert_eq!(h.consecutive_failures(), 0);
+        assert!(s.error_rate < f64::EPSILON, "{}", s.error_rate);
+        assert_eq!(h.ewma(), Some(10 * MS));
+        assert_eq!((s.requests, s.failures), (81, 80));
+        let kind = |o: Outcome| Outcome::FAILURES.iter().position(|k| *k == o).unwrap();
+        assert_eq!(s.failures_by_kind[kind(Outcome::Timeout)], 40);
+        assert_eq!(s.failures_by_kind[kind(Outcome::ServFail)], 40);
+        // A real question's three timeouts in a row open it, as before.
+        for _ in 0..3 {
+            h.record_outcome(Outcome::Timeout, 400 * MS, t);
+        }
+        assert_eq!(h.snapshot().breaker, Breaker::Open);
+    }
+
+    /// REQ: UPS-006, DNS-011 (ADR-230) — an answer to a question asked ahead is an answer like any
+    /// other: it ends a streak of failures, and a half-open probe that failed speculatively is
+    /// freed for the next query, with the breaker neither closed nor opened again by it.
+    #[test]
+    fn ups_006_a_question_asked_ahead_answered_counts_and_its_failure_frees_the_probe() {
+        let h = Health::default();
+        let t = Instant::now();
+        h.record(false, MS, t);
+        h.record(false, MS, t);
+        assert_eq!(h.consecutive_failures(), 2);
+        h.record_speculative(Outcome::Ok, MS, t);
+        assert_eq!(h.consecutive_failures(), 0);
+        for _ in 0..3 {
+            h.record(false, MS, t);
+        }
+        assert_eq!(h.snapshot().breaker, Breaker::Open);
+        let later = t + Duration::from_secs(11);
+        assert_eq!(h.admit(later), Admission::Probe);
+        assert_eq!(h.admit(later), Admission::No, "one probe at a time");
+        h.record_speculative(Outcome::Timeout, 400 * MS, later);
+        assert_eq!(h.snapshot().breaker, Breaker::HalfOpen);
+        assert_eq!(
+            h.admit(later),
+            Admission::Probe,
+            "the speculative failure freed the probe"
+        );
+        h.record(true, MS, later);
+        assert_eq!(h.snapshot().breaker, Breaker::Closed);
     }
 }
