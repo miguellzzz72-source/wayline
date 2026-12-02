@@ -16,7 +16,8 @@ enum Kind {
     Eligible,
     /// A witness (a join token that brings one, then `mark_witness`, as the CLI does).
     Witness,
-    /// A resolver pod: the bootstrap secret, so an ephemeral member that never votes.
+    /// A resolver pod: the bootstrap secret, with `ephemeral` set: neither eligible nor a witness in
+    /// its own settings.
     Pod,
     /// A plain member: a join token that brings nothing.
     Plain,
@@ -162,8 +163,8 @@ fn clu_005_a_node_that_has_applied_no_version_grants_the_node_it_joined_through(
 // REQ: CLU-005 (ADR-228; issue #144) — and it still refuses anyone else: another eligible node, a
 // pod, a plain member, a witness, a request whose candidate isn't the stream's peer. A node that
 // joined through another node, or with an older build (no `joined_via`), refuses the primary. A
-// node that doesn't vote (a pod, a plain member) refuses even the node it joined through. A
-// refused request moves no ballot.
+// node whose own settings make it neither eligible nor a witness (an ephemeral pod, a plain
+// member) refuses even the node it joined through. A refused request moves no ballot.
 #[test]
 fn clu_005_that_node_still_refuses_anyone_else() {
     let (pd, vd) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
@@ -475,9 +476,10 @@ fn clu_005_voters_that_joined_with_an_older_build_still_wait_for_a_version() {
 }
 
 // REQ: CLU-005 (ADR-228) — the rule for who may ask for votes, on plain facts: the nodes the member
-// list names as eligible, and, only for a node that votes and holds no member list, the one node it
-// joined through. A witness or a plain member on the list is no one who may ask, and a node that
-// doesn't vote never takes the second case.
+// list names as eligible, and, only for a node whose own settings make it a voter and that holds no
+// member list, the one node it joined through. A witness or a plain member on the list is no one
+// who may ask, and a node whose own settings make it neither eligible nor a witness never takes
+// the second case.
 #[test]
 fn clu_005_the_rule_names_one_node_and_only_for_a_node_that_votes() {
     let listed = [

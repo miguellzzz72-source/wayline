@@ -2418,8 +2418,9 @@ wayline cluster set-failover auto
   and start before the first version is published. **Add voters one at a time**, and wait
   until the Cluster page shows the new node synced before adding the next: a voter that has just
   joined counts toward the primary's majority before the older members' lists have it. A node
-  that joined with an older build, or through a node other than the primary, needs one version
-  first.
+  that joined with an older build needs one version first. **Join voters through the
+  primary**: a replica that answers a join lists the new voter in its own list while the
+  primary doesn't list it as a voter, so the two disagree on who votes.
 - **If the primary never holds a lease.** When the primary shows no lease and changes answer
   503 although the voters are connected, run `wayline cluster set-failover manual` on the
   primary, wait until the voters have applied a version, then set `auto` again. A node that
