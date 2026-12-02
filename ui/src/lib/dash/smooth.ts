@@ -10,17 +10,21 @@ export interface RawSeries {
    * `label` is display text only. */
   key: string;
   label: string;
+  /** REQ: OBS-040 — the label is a name a person gave (a node, an upstream): data, shown with `translate="no"`. */
+  named?: boolean;
   /** A CSS variable name (`--s-blocked`) or a color. */
   color: string;
-  values: number[];
+  /** One value per source bucket. REQ: OBS-040 — `null` is a bucket nobody has data for: it is never
+   * drawn or listed as 0 (a bucket past the end of a short array is still counted as 0, as before). */
+  values: (number | null)[];
   /** A ratio series: `values` are numerators and `den` the denominators; shown as a percentage. */
-  den?: number[];
+  den?: (number | null)[];
 }
 
 export interface Shown extends RawSeries {
-  /** What the chart draws and the tooltip says, per bucket. */
-  shown: number[];
-  /** The whole range: a sum, or a percentage for a ratio. */
+  /** What the chart draws and the tooltip says, per bucket; `null`: no data for it. */
+  shown: (number | null)[];
+  /** The whole range: a sum, or a percentage for a ratio (a bucket with no data is left out). */
   total: number;
 }
 
@@ -29,6 +33,20 @@ export interface Binned {
   /** Seconds each bucket covers. */
   span: number;
   series: Shown[];
+}
+
+/** The sum of the source buckets `i` to `i + f - 1` of `v`, or `null` when none of them has data. A bucket past
+ * the end of the array counts as 0, as it always did for the plain arrays a chart is given. */
+function groupSum(v: (number | null)[] | undefined, i: number, f: number): number | null {
+  let sum = 0;
+  let any = false;
+  for (let j = i; j < i + f; j++) {
+    const x = v?.[j];
+    if (x === null) continue;
+    sum += x ?? 0;
+    any = true;
+  }
+  return any ? sum : null;
 }
 
 export function rebucket(times: number[], series: RawSeries[], maxPts: number): Binned {
@@ -41,21 +59,23 @@ export function rebucket(times: number[], series: RawSeries[], maxPts: number): 
   const out: Binned = { times: [], span: f * step, series: [] };
   for (let i = first; i < end; i += f) out.times.push(times[i]);
   for (const s of series) {
-    const values: number[] = [];
-    const den: number[] | undefined = s.den ? [] : undefined;
+    // REQ: OBS-040 — a bucket is no data (`null`) only when every source bucket in it is: a sum counts the others.
+    const values: (number | null)[] = [];
+    const den: (number | null)[] | undefined = s.den ? [] : undefined;
     for (let i = first; i < end; i += f) {
-      let v = 0;
-      let d = 0;
-      for (let j = i; j < i + f; j++) {
-        v += s.values[j] ?? 0;
-        d += s.den?.[j] ?? 0;
-      }
-      values.push(v);
-      den?.push(d);
+      values.push(groupSum(s.values, i, f));
+      den?.push(groupSum(s.den, i, f));
     }
-    const shown = den ? values.map((v, k) => (den[k] > 0 ? (v / den[k]) * 100 : 0)) : values;
-    const sum = values.reduce((a, v) => a + v, 0);
-    const dsum = den ? den.reduce((a, v) => a + v, 0) : 0;
+    const share = (v: number | null, d: number | null | undefined) => (v == null || d == null ? null : d > 0 ? (v / d) * 100 : 0);
+    const shown = den ? values.map((v, k) => share(v, den[k])) : values;
+    // The range's total: the buckets that have data (for a share, both its parts), never a 0 made of nothing.
+    let sum = 0;
+    let dsum = 0;
+    values.forEach((v, k) => {
+      if (v == null || (den && den[k] == null)) return;
+      sum += v;
+      dsum += den?.[k] ?? 0;
+    });
     out.series.push({ ...s, values, den, shown, total: den ? (dsum > 0 ? (sum / dsum) * 100 : 0) : sum });
   }
   return out;

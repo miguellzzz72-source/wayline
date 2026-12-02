@@ -9,6 +9,7 @@
   import { clock, monthDay, num, short } from '../format';
   import type { Marker } from '../annotations.svelte';
   import { markerColumns, visibleMarkers, type MarkerColumn } from '../markers';
+  import { appLink } from '../routes';
   import { bucketLabel, bucketStart, rebucket, type RawSeries, type Shown } from './smooth';
   import { tr } from '../i18n';
   const { t: tx } = tr('smoothChart');
@@ -27,6 +28,8 @@
     yMax = 0,
     axes = 'full',
     markers = [],
+    legendValue = 'total',
+    axisFormat,
   }: {
     title: string;
     /** Unix seconds, one per source bucket. */
@@ -47,6 +50,12 @@
     axes?: 'full' | 'minimal';
     /** REQ: OBS-033 — change markers: a thin line each, hover for what and who. */
     markers?: Marker[];
+    /** REQ: OBS-040 — what the legend says beside each series: `total` the range's sum (or share), right for counts and
+     * ratios; `last` the newest shown bucket, for rates, latencies and distinct counts, where a sum means nothing; `none`
+     * the key only. */
+    legendValue?: 'total' | 'last' | 'none';
+    /** REQ: OBS-040 — the value axis's own words, when `format` is too wide for it (a latency estimate: "≈ 100 ms"). */
+    axisFormat?: (n: number) => string;
   } = $props();
 
   // REQ: OBS-033 — markers sit over the plot as small buttons (keyboard and screen readers reach
@@ -75,8 +84,9 @@
     placed = markerColumns(shownMarks, (m) => Math.min(u.valToPos(Math.min(m.time, max), 'x'), o.width - 1));
   }
   const markLabel = (marks: Marker[]) => marks.map((m) => `${clock(m.time)}: ${m.summary}${m.actor ? ` (${m.actor})` : ''}`).join('; ');
+  // REQ: OBS-040 — marker links come from the server's data and only the app's own pages are links.
   function openMark(marks: Marker[]) {
-    const h = marks.find((m) => m.href)?.href;
+    const h = marks.map((m) => appLink(m.href)).find((x) => x !== null);
     if (h) location.hash = h;
   }
   const inRange = $derived(times.length ? markers.filter((m) => m.time >= times[0] && m.time <= times[times.length - 1] + 3600) : []);
@@ -110,17 +120,22 @@
   const compact = $derived(h <= 170);
 
   const pctText = (v: number) => `${v.toFixed(v < 10 ? 1 : 0)}%`;
-  const fmt = (s: Shown, v: number) => (s.den ? pctText(v) : format(v));
+  /** REQ: OBS-040 — a bucket with no data (`null`) is said so, in the legend, a tooltip and the table: never shown as a 0. */
+  const fmt = (s: Shown, v: number | null) => (v == null ? tx('no data') : s.den ? pctText(v) : format(v));
+  const legendText = (s: Shown) => (legendValue === 'last' ? fmt(s, s.shown[s.shown.length - 1] ?? null) : fmt(s, s.total));
+  /** A series with a gap is drawn with the straight path, which breaks at a bucket with no data. */
+  const gapped = (s: Shown) => s.shown.some((v) => v == null);
   const allRatio = $derived(view.series.length > 0 && view.series.every((s) => s.den));
   // The value axis is narrow: compact numbers there (10K), exact ones in the tooltip and the table.
-  const axisFmt = (v: number) => (allRatio ? `${v}%` : format === num ? short(v) : format(v));
+  const axisFmt = (v: number) => (axisFormat ? axisFormat(v) : allRatio ? `${v}%` : format === num ? short(v) : format(v));
 
   function layout() {
     let ys = view.series.map((s) => s.shown);
     let order = view.series.map((_, i) => i);
     if (mode === 'stack') {
+      // A bucket with no data adds nothing to the stack: no band for it (its legend and tooltip say so).
       const acc = new Array(view.times.length).fill(0);
-      ys = view.series.map((s) => s.shown.map((v, i) => (acc[i] += v)));
+      ys = view.series.map((s) => s.shown.map((v, i) => (acc[i] += v ?? 0)));
       // Draw the top band first, so lower bands paint over it.
       order = order.reverse();
     }
@@ -212,7 +227,7 @@
             stroke: c,
             width: 2,
             fill: mode === 'line' ? undefined : fade(c),
-            paths: uPlot.paths.spline?.(),
+            paths: (mode !== 'stack' && gapped(view.series[i]) ? uPlot.paths.linear : uPlot.paths.spline)?.(),
             points: { show: sparse },
           } satisfies uPlot.Series;
         }),
@@ -226,7 +241,7 @@
     // so a tooltip being read isn't wiped.
     void [view, width, h, themeTick, showTable, mode, axes, yMax];
     untrack(() => {
-      const sig = [width, h, themeTick, showTable, mode, axes, yMax, view.span, view.times.length, view.series.map((s) => s.key + s.color).join(',')].join('|');
+      const sig = [width, h, themeTick, showTable, mode, axes, yMax, view.span, view.times.length, view.series.map((s) => s.key + s.color + (gapped(s) ? '~' : '')).join(',')].join('|');
       if (plot && sig === lastSig) {
         const { ys, order } = layout();
         plot.setData([view.times, ...order.map((i) => ys[i])]);
@@ -253,8 +268,11 @@
   const tipLeft = $derived(
     hover ? Math.max(0, hover.x + 14 + tipW > width ? hover.x - tipW - 14 : hover.x + 14) : 0,
   );
+  // A bucket where every row has no data has no total: a total of nothing is not a 0.
   const hoverTotal = $derived(
-    hover && mode === 'stack' && view.series.length > 1 && !allRatio ? view.series.reduce((a, s) => a + (s.shown[hover!.i] ?? 0), 0) : null,
+    hover && mode === 'stack' && view.series.length > 1 && !allRatio && view.series.some((s) => s.shown[hover!.i] != null)
+      ? view.series.reduce((a, s) => a + (s.shown[hover!.i] ?? 0), 0)
+      : null,
   );
 </script>
 
@@ -264,7 +282,7 @@
       {#if legend && view.series.length}
         <ul class="legend">
           {#each view.series as s (s.key)}
-            <li><i style:background={css(s.color)}></i><span>{s.label}</span><b>{fmt(s, s.total)}</b></li>
+            <li><i style:background={css(s.color)}></i><span translate={s.named ? 'no' : undefined}>{s.label}</span>{#if legendValue !== 'none'}<b>{legendText(s)}</b>{/if}</li>
           {/each}
         </ul>
       {/if}
@@ -283,14 +301,14 @@
         <thead>
           <tr>
             <th>{tx('Time')}</th>
-            {#each view.series as s (s.key)}<th class="num">{s.label}</th>{/each}
+            {#each view.series as s (s.key)}<th class="num" translate={s.named ? 'no' : undefined}>{s.label}</th>{/each}
           </tr>
         </thead>
         <tbody>
           {#each view.times as t, i (t)}
             <tr>
               <td>{bucketLabel(t, view.span, multiDay)}</td>
-              {#each view.series as s (s.key)}<td class="num">{fmt(s, s.shown[i] ?? 0)}</td>{/each}
+              {#each view.series as s (s.key)}<td class="num">{fmt(s, s.shown[i] ?? null)}</td>{/each}
             </tr>
           {/each}
         </tbody>
@@ -356,7 +374,7 @@
       <div class="tip" class:compact role="tooltip" bind:clientWidth={tipW} style:left={`${tipLeft}px`} style:top={`${hover.y}px`}>
         <div class="when">{compact ? bucketStart(view.times[hover.i], view.span, multiDay) : bucketLabel(view.times[hover.i], view.span, multiDay)}</div>
         {#each view.series as s (s.key)}
-          <div class="line"><i style:background={css(s.color)}></i><span>{s.label}</span><b>{fmt(s, s.shown[hover.i] ?? 0)}</b></div>
+          <div class="line"><i style:background={css(s.color)}></i><span translate={s.named ? 'no' : undefined}>{s.label}</span><b>{fmt(s, s.shown[hover.i] ?? null)}</b></div>
         {/each}
         {#if hoverTotal != null}
           <div class="line sum"><span>{tx('Total')}</span><b>{format(hoverTotal)}</b></div>
@@ -407,6 +425,16 @@
     display: flex;
     align-items: center;
     gap: 6px;
+    min-width: 0;
+  }
+  /* A name is as long as the server says: it wraps inside its row. */
+  .legend li span,
+  .line span {
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+  .legend li {
+    max-width: 100%;
   }
   .legend i,
   .line i {
@@ -558,6 +586,7 @@
     border: 1px solid var(--border);
     box-shadow: var(--shadow);
     font-size: 12px;
+    overflow-wrap: anywhere;
     pointer-events: none;
   }
   .sc :global(.u-cursor-x) {
