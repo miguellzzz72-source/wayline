@@ -686,6 +686,10 @@ impl GroupHandle {
                     Claimed::Found(kept) => Some(kept),
                     Claimed::Lead(l) => {
                         leader = Some(l);
+                        // REQ: DNS-011, NFR-001 (ADR-230) — the zone's DS is asked beside its keys.
+                        if key.qtype() == wayline_proto::rtype::DNSKEY {
+                            crate::dnssec_prefetch::beside(self, &key);
+                        }
                         None
                     }
                     Claimed::Ask { waited, timed_out } => {
@@ -775,6 +779,15 @@ fn root_keys(anchors: &TrustAnchors) -> Vec<AnchorKey> {
             algorithm: u8::from(k.algorithm()),
             key: k.public_bytes().to_vec(),
         })
+        .collect()
+}
+
+/// REQ: DNS-011 (ADR-230) — the owners of `keys` that aren't the root (a trust anchors file may hold
+/// the keys of other names): a zone whose keys are trust anchors has no DS question to ask ahead.
+fn anchor_owners(keys: &[AnchorKey]) -> Arc<[NameBuf]> {
+    keys.iter()
+        .filter(|k| k.owner != ".")
+        .filter_map(|k| NameBuf::from_presentation(&k.owner).ok())
         .collect()
 }
 
@@ -869,6 +882,7 @@ pub struct Validator {
     /// once for this validator, in the pool.
     prefetch: bool,
     prefetch_pool: Arc<tokio::sync::Semaphore>,
+    anchor_owners: Arc<[NameBuf]>,
     /// Test support: the keys a plan claims in place of the validation's own.
     prefetch_keys: Arc<[Candidate]>,
     pub stats: Arc<Stats>,
@@ -914,6 +928,7 @@ impl Validator {
             cache_entries: VALIDATION_CACHE_ENTRIES,
             prefetch: true,
             prefetch_pool: Arc::new(tokio::sync::Semaphore::new(PREFETCH_POOL)),
+            anchor_owners: Arc::from(Vec::new()),
             prefetch_keys: Arc::from(Vec::new()),
             stats,
         }
@@ -955,6 +970,7 @@ impl Validator {
                 tracing::info!(path, keys = a.len(), "DNSSEC: trust anchors from file");
                 self.anchors = Arc::new(a);
                 self.anchor_keys = file_keys(&text);
+                self.anchor_owners = anchor_owners(&self.anchor_keys);
             }
             Ok(_) => {
                 tracing::warn!(
@@ -1364,6 +1380,7 @@ impl Validator {
                     deadline: ask.deadline,
                 },
                 own: (ask.q.name, ask.q.qtype),
+                anchors: Arc::clone(&self.anchor_owners),
                 proof_free: self.proofs.slots.available_permits(),
                 test_keys: Arc::clone(&self.prefetch_keys),
             })
