@@ -27,7 +27,9 @@ use hickory_net::proto::op::{Message, OpCode, ResponseCode};
 use hickory_net::proto::rr::rdata::{A, CNAME, NS, NULL, SOA};
 use hickory_net::proto::rr::{DNSClass, Name, RData, Record, RecordSet, RecordType};
 use wayline_proto::{NameBuf, rtype};
-use wayline_upstream::dnssec::{QuestionKind, Stats, Validator, Verdict};
+use wayline_upstream::dnssec::{
+    PrefetchResult, PrefetchType, QuestionKind, Stats, Validator, Verdict,
+};
 use wayline_upstream::{
     Endpoint, Group, Question, Strategy, TlsOptions, Upstream, UpstreamOptions,
 };
@@ -5166,6 +5168,16 @@ fn questions_total(stats: &Stats) -> usize {
     usize::try_from(question_counts(stats).iter().sum::<u64>()).unwrap()
 }
 
+/// The prefetch's asked, used, skipped and late questions, over its types.
+fn prefetch_totals(stats: &Stats) -> [u64; 4] {
+    PrefetchResult::ALL.map(|r| {
+        PrefetchType::ALL
+            .iter()
+            .map(|t| stats.prefetch_of(*t, r))
+            .sum::<u64>()
+    })
+}
+
 /// The process's resident set, in KiB (`/proc/self/status`; 0 where there is none).
 fn rss_kib() -> u64 {
     std::fs::read_to_string("/proc/self/status")
@@ -5314,6 +5326,8 @@ async fn dns_011_offline_validated_miss_timing() {
         for &s in &chosen {
             let (mut took, mut questions, mut packets) = (Vec::new(), Vec::new(), Vec::new());
             let (mut peak, mut depth, mut model) = (Vec::new(), Vec::new(), Vec::new());
+            // The last sample's asked, used, skipped and late of the plan, over its types.
+            let mut prefetch = [0u64; 4];
             let mut other = 0;
             // The first sample isn't timed: a one-time cost in the process (lazy setup, cold
             // caches) is not one of the samples. Its verdict and count are checked like the rest.
@@ -5334,6 +5348,7 @@ async fn dns_011_offline_validated_miss_timing() {
                 // Questions of the plan still out are counted once they end (never in the time).
                 let _ = v.wait_prefetch_idle(Duration::from_secs(2)).await;
                 questions.push(questions_total(&stats) - counted);
+                prefetch = prefetch_totals(&stats);
                 packets.push(bench.packets.load(Ordering::Relaxed));
                 peak.push(bench.peak.load(Ordering::Relaxed));
                 depth.push(bench.depth.load(Ordering::Relaxed));
@@ -5379,7 +5394,7 @@ async fn dns_011_offline_validated_miss_timing() {
             };
             println!(
                 "{:<24} {}: {:>4} samples  {:>5} questions  {counted:>5} packets  peak {}  depth {}  \
-                 failed {other} of {}  prefetch -{modelled}  p50 {:.1} µs  p90 {:.1} µs  p99 {:.1} µs{note}",
+                 failed {other} of {}  prefetch {}/{}/{}/{}{modelled}  p50 {:.1} µs  p90 {:.1} µs  p99 {:.1} µs{note}",
                 s.label,
                 env.run_label(ms),
                 took.len(),
@@ -5387,6 +5402,10 @@ async fn dns_011_offline_validated_miss_timing() {
                 spread(&mut peak),
                 spread(&mut depth),
                 samples + 1,
+                prefetch[0],
+                prefetch[1],
+                prefetch[2],
+                prefetch[3],
                 percentile_us(&took, 50),
                 percentile_us(&took, 90),
                 percentile_us(&took, 99),
@@ -5461,12 +5480,14 @@ async fn dns_011_offline_validated_burst_timing() {
         took.sort();
         println!(
             "burst {burst:>5} {}: wall {:.1} ms  p50 {:.1} ms  p99 {:.1} ms  failed {failed}  \
-             questions {}  plans -  skipped -  packets {}  peak {}  RSS {} -> {} KiB",
+             questions {}  plans {}  skipped {}  packets {}  peak {}  RSS {} -> {} KiB",
             env.run_label(ms),
             wall.as_secs_f64() * 1e3,
             percentile_us(&took, 50) / 1e3,
             percentile_us(&took, 99) / 1e3,
             questions_total(&stats) - counted,
+            stats.prefetch_plans.load(Ordering::Relaxed),
+            prefetch_totals(&stats)[2],
             bench.packets.load(Ordering::Relaxed),
             bench.peak.load(Ordering::Relaxed),
             rss_before,
