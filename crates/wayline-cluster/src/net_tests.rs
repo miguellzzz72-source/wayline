@@ -3679,9 +3679,10 @@ async fn clu_001_a_plain_replica_moves_to_the_primary_once_after_a_failback() {
     let (stop_tx, stop) = watch::channel(false);
     // Only `b` listens while the replica sets up its link to it, and `a` comes up once the link is
     // there and the member table flags `b` as the primary. The replica's first look for the
-    // primary comes 50 to 100 ms after it starts to dial in a test, sooner than a busy machine
-    // sets the link up: if `a` answered by then, the replica would move there, and what is
-    // counted below would no longer be one move.
+    // primary comes 50 to 100 ms after the link has said Hello in a test (1 to 2 s in production),
+    // and `b` says in that Hello that it is the primary, so the looks have nothing to do until the
+    // role moves. Starting `a` after the link keeps what is counted below one move whatever the
+    // order of events: `a` can't answer a look before the member table flags `b`.
     tokio::spawn(serve(Arc::clone(&b), b_addr, stop.clone()));
     wait_until("`b` listens", || {
         std::net::TcpStream::connect_timeout(&b_addr, Duration::from_millis(200)).is_ok()
