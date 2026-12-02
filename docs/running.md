@@ -2065,7 +2065,8 @@ up or not.
 **Finding the primary.** A node dials the addresses it joined with and the ones the primary
 advertises; if none answers, it attaches to another eligible node, so it still gets the
 cluster's state. While it is attached to a node that isn't the primary, it looks for the
-primary again every 2 to 30 seconds (jittered, backing off) and moves back as soon as it
+primary again every 2 to 30 seconds (jittered, backing off; the first look comes 1 to 2
+seconds after the link has said Hello, or after 10 seconds if it hasn't) and moves back as soon as it
 answers, with `cluster: the primary answers again` in the log (`leaving=` is the link it leaves,
 `next=` the address that answered, which it tries first). It never moves to an address
 of a node it knows is not the primary. Only the node's own link counts: the primary also opens
