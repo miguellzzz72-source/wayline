@@ -1454,8 +1454,14 @@ async fn walked_by_the_library(s: &Shape) -> (Vec<(String, u16)>, Vec<(String, u
     walked(s, false).await
 }
 
-/// [`walked_by_the_library`] with the plan on or off.
+/// [`walked_by_the_library`] with the plan on or off, on a runtime of its own ([`apart`]).
 async fn walked(s: &Shape, prefetch: bool) -> (Vec<(String, u16)>, Vec<(String, u16)>, Vec<u8>) {
+    let s = *s;
+    apart(move || walked_run(s, prefetch)).await
+}
+
+async fn walked_run(s: Shape, prefetch: bool) -> (Vec<(String, u16)>, Vec<(String, u16)>, Vec<u8>) {
+    let s = &s;
     let budget = Duration::from_secs(5);
     let z = Arc::new(zone());
     let server = serve(Arc::clone(&z), Arc::new(AtomicUsize::new(0))).await;
@@ -1668,13 +1674,25 @@ async fn faulted(
     faulted_with(s, faults, lag_ms, run).await
 }
 
-/// [`faulted`], through the members and the faults' lifetime `run` says.
+/// [`faulted`], through the members and the faults' lifetime `run` says, on a runtime of its own
+/// ([`apart`]: a run of the 1,000 seeds would otherwise keep thousands of sockets open).
 async fn faulted_with(
     s: &Shape,
     faults: Vec<((String, u16), Fault)>,
     lag_ms: impl Fn(&str, u16) -> u64 + Send + Sync + 'static,
     run: Run,
 ) -> Option<Verdict> {
+    let s = *s;
+    apart(move || faulted_run(s, faults, lag_ms, run)).await
+}
+
+async fn faulted_run(
+    s: Shape,
+    faults: Vec<((String, u16), Fault)>,
+    lag_ms: impl Fn(&str, u16) -> u64 + Send + Sync + 'static,
+    run: Run,
+) -> Option<Verdict> {
+    let s = &s;
     let z = Arc::new(zone());
     let server = serve(Arc::clone(&z), Arc::new(AtomicUsize::new(0))).await;
     let (edit, lag) = faulty(faults, lag_ms, run.times);

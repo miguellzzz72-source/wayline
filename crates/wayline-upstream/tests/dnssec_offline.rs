@@ -3982,6 +3982,7 @@ const V_DENIED: &[(&str, u16)] = &[("x.t", rtype::A), ("nope.nx.v.t", rtype::A)]
 /// One shape of validated miss: a question asked of a fresh validator and upstream group, after
 /// the questions `before` (asked first on the same validator, and not counted), with its verdict
 /// and the upstream questions its own `Validator::resolve` asks.
+#[derive(Clone, Copy)]
 struct Shape {
     /// Its name in the tables.
     label: &'static str,
@@ -5067,6 +5068,26 @@ impl Bench {
         }
         SplitMix64(h).draw() % 10_000 >= self.drop_bp
     }
+}
+
+/// Runs the future `make` builds on a runtime of its own, on a thread of its own, and waits for what
+/// it comes to: what it spawns (a fake server, relays) ends with it and its sockets are closed, so a
+/// test that runs thousands of validations (the generated faults) doesn't run out of file descriptors.
+async fn apart<T, F, Fut>(make: F) -> T
+where
+    T: Send + 'static,
+    F: FnOnce() -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = T>,
+{
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _ = tx.send(rt.block_on(make()));
+    });
+    rx.await.unwrap()
 }
 
 /// NFR-001 — the fake root server behind a [`Bench`] relay, both on a thread and runtime of their
