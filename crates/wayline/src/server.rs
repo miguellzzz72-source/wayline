@@ -2339,6 +2339,13 @@ mod tests {
             of("[dnssec]\nmode = \"validate\"\naggressive_nsec = false\n"),
             "another DNSSEC key"
         );
+        // REQ: DNS-011 (ADR-230) — the prefetch changes when questions are asked, never an answer:
+        // switching it doesn't change what the cache was built under (no flush).
+        assert_eq!(
+            of(validate),
+            of("[dnssec]\nmode = \"validate\"\nprefetch = false\n"),
+            "prefetch is another DNSSEC key"
+        );
     }
 
     // REQ: OBS-037 — `cluster.local` is internal only with Kubernetes on; `[telemetry]

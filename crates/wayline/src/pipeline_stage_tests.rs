@@ -646,6 +646,38 @@ async fn dns_011_reload_starts_the_validator_with_an_empty_question_cache() {
     }
 }
 
+/// REQ: DNS-011, NFR-001 (ADR-230) — `[dnssec] prefetch` is read at start and on every reload, with no
+/// restart: the validator a reload builds has it as the file says, and a validation that began
+/// before the reload (it holds the old validator) finishes as it was. It isn't a reason to empty the
+/// answer cache: the same answers are cached, only when their questions are asked changes.
+#[tokio::test]
+async fn dns_011_a_reload_sets_the_prefetch_of_the_new_validator() {
+    let (up, _) = recording_upstream().await;
+    let p = validating_pipeline(up, Duration::from_secs(2));
+    let first = p.dnssec.load_full().unwrap();
+    assert!(first.validator.prefetching(), "on by default");
+    let epoch = p.dnssec_epoch.load(std::sync::atomic::Ordering::Acquire);
+    p.set_dnssec(&config(up, Some("permissive"), "prefetch = false\n"));
+    assert!(
+        !p.dnssec.load_full().unwrap().validator.prefetching(),
+        "off"
+    );
+    assert!(
+        first.validator.prefetching(),
+        "a validation that began before the reload finishes as it was"
+    );
+    assert_eq!(
+        p.dnssec_epoch.load(std::sync::atomic::Ordering::Acquire),
+        epoch,
+        "no flush of the cache"
+    );
+    p.set_dnssec(&config(up, Some("permissive"), ""));
+    assert!(
+        p.dnssec.load_full().unwrap().validator.prefetching(),
+        "on again"
+    );
+}
+
 /// REQ: DNS-011 — a negative trust anchor covers its own name and the names below it, label by
 /// label: under the anchor `corp.example.com`, the anchor and `www.corp.example.com` aren't
 /// validated, while the name whose first label is `x.corp`, under `example.com`, is.

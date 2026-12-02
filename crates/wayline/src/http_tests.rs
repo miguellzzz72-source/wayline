@@ -724,6 +724,42 @@ fn obs_001_metrics_show_dnssec_question_families() {
     }
 }
 
+/// REQ: OBS-001, NFR-001 (ADR-230) — `/metrics` shows the DNSSEC validator's prefetch: 12 series of
+/// `wayline_dnssec_prefetch_total` (3 types, 4 results), the plans, and the questions in flight.
+#[test]
+fn obs_001_metrics_show_dnssec_prefetch_families() {
+    use std::sync::atomic::Ordering::Relaxed;
+    use wayline_upstream::dnssec::{PrefetchResult, PrefetchType};
+    let src = sources();
+    let s = &src.pipeline.dnssec_stats;
+    s.prefetch[PrefetchType::Ns.index()][PrefetchResult::Asked.index()].fetch_add(5, Relaxed);
+    s.prefetch[PrefetchType::Ns.index()][PrefetchResult::Used.index()].fetch_add(4, Relaxed);
+    s.prefetch[PrefetchType::Soa.index()][PrefetchResult::Late.index()].fetch_add(1, Relaxed);
+    s.prefetch_plans.fetch_add(2, Relaxed);
+    s.prefetch_in_flight.fetch_add(3, Relaxed);
+    let text = render(&src);
+    assert!(
+        text.contains("# TYPE wayline_dnssec_prefetch_total counter"),
+        "{text}"
+    );
+    let series = text
+        .lines()
+        .filter(|l| l.starts_with("wayline_dnssec_prefetch_total{"))
+        .count();
+    assert_eq!(series, 12, "three types and four results, always");
+    for line in [
+        "wayline_dnssec_prefetch_total{type=\"ns\",result=\"asked\"} 5",
+        "wayline_dnssec_prefetch_total{type=\"ns\",result=\"used\"} 4",
+        "wayline_dnssec_prefetch_total{type=\"ds\",result=\"skipped\"} 0",
+        "wayline_dnssec_prefetch_total{type=\"soa\",result=\"late\"} 1",
+        "wayline_dnssec_prefetch_plans_total 2",
+        "wayline_dnssec_prefetch_in_flight 3",
+    ] {
+        assert!(text.lines().any(|l| l == line), "{line}: {text}");
+    }
+    assert!(text.contains("# TYPE wayline_dnssec_prefetch_in_flight gauge"));
+}
+
 /// REQ: DNS-011, NFR-001, OBS-005 (ADR-217) — `/metrics` shows the DNSSEC validator's question
 /// cache: its answers (`hit`) and the questions it could have answered that went upstream (`miss`),
 /// for NS, DS, DNSKEY and SOA, and the answers it keeps and their bytes.

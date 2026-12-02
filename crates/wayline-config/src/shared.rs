@@ -434,6 +434,58 @@ name = \"pi\"
         assert!(e.contains("unknown field"), "{e}");
     }
 
+    // REQ: DNS-011, CLU-010 (ADR-230) — `[dnssec] prefetch` is shared and, like `resolver_arpa`, not
+    // written while it is on: a replica one version behind refuses a `[dnssec]` key it doesn't
+    // know ("unknown field"), so a primary that uses DNSSEC, with this one at its default, sends
+    // exactly the three keys that replica knows. Off, it is sent and a replica takes it; back on, the
+    // replica reads it as on again.
+    #[test]
+    fn clu_010_dnssec_prefetch_left_out_of_the_shared_part_at_its_default() {
+        let keys = |shared: &Value| -> Vec<String> {
+            let mut k: Vec<String> = shared["dnssec"]
+                .as_object()
+                .unwrap()
+                .keys()
+                .cloned()
+                .collect();
+            k.sort_unstable();
+            k
+        };
+        let primary = load("[dnssec]\nmode = \"validate\"\n");
+        let shared = shared_part(&primary);
+        assert_eq!(
+            keys(&shared),
+            ["aggressive_nsec", "mode", "negative_trust_anchors"],
+            "a primary at the default sends no key an older replica doesn't know"
+        );
+        let off = load("[dnssec]\nmode = \"validate\"\nprefetch = false\n");
+        let shared_off = shared_part(&off);
+        assert_eq!(shared_off["dnssec"]["prefetch"], false);
+        let merged = with_shared(&load("[node]\nname = \"pi\"\n"), &shared_off).unwrap();
+        assert!(!merged.dnssec.prefetch);
+        assert_eq!(merged.dnssec.mode, crate::DnssecMode::Validate);
+        let back = with_shared(&merged, &shared).unwrap();
+        assert!(back.dnssec.prefetch, "back at the default: on");
+        let own_off = load("[dnssec]\nprefetch = false\n");
+        assert!(
+            with_shared(&own_off, &shared).unwrap().dnssec.prefetch,
+            "a replica's own `false` gives way to the primary's default"
+        );
+        assert!(
+            ignored_on_replica(&own_off).contains(&"dnssec".to_owned()),
+            "and the node says its own setting is ignored"
+        );
+        let mut newer = shared.clone();
+        newer["dnssec"]["from_a_newer_version"] = Value::Bool(false);
+        let e = with_shared(&load(""), &newer)
+            .unwrap_err()
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("; ");
+        assert!(e.contains("unknown field"), "{e}");
+    }
+
     // REQ: UPS-009, CLU-010 (ADR-192) — an upstream's `loop_tag` is not written while it is on
     // (unset or `true`): a replica one version behind refuses an `[[upstream]]` key it doesn't
     // know, so a primary whose upstreams leave the switch on sends exactly the entries that
