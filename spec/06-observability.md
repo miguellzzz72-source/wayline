@@ -93,6 +93,7 @@ A custom, append-only columnar segment format optimized for "filter by time, cli
 | `wayline_upstream_requests_total` | counter | `node, upstream, outcome` |
 | `wayline_upstream_duration_seconds` | histogram | `node, upstream, protocol` |
 | `wayline_upstream_breaker_state` | gauge | `node, upstream` |
+| `wayline_upstream_breaker_opens_total` (UPS-006, ADR-232) | counter | `cause` (`consecutive`, `rate`), summed over the upstreams |
 | `wayline_cache_entries`, `wayline_cache_bytes`, `wayline_cache_hits_total`, `wayline_cache_misses_total`, `wayline_cache_stale_served_total`, `wayline_cache_prefetch_total`, `wayline_cache_evictions_total` | | `node` |
 | `wayline_filter_rules`, `wayline_filter_snapshot_version`, `wayline_filter_compile_seconds`, `wayline_list_entries{list}` | | |
 | `wayline_blocked_total` | counter | `node, group, list` (cardinality bounded by #lists) |
