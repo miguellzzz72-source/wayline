@@ -1556,9 +1556,50 @@ const FAULTS: [Fault; 6] = [
     Fault::Forged,
 ];
 
+/// The faults of a member that fails to answer (or answers with an error or a truncated answer), as
+/// against one that answers wrongly ([`Fault::Lie`], [`Fault::Forged`]): with a second member that is up,
+/// the verdict of a run that has a wrong answer depends on which member answers which question, and the
+/// plan asks the first member alone (before it has failed) where the sequential walk, after the first
+/// failure, asks both and takes the first answer (ADR-230, what differs).
+const TRANSPORT_FAULTS: [Fault; 4] = [
+    Fault::Held,
+    Fault::ServFail,
+    Fault::Dropped,
+    Fault::Truncated,
+];
+
 /// The budget of the fault table, and how long a held answer is held: twice it.
 const FAULT_BUDGET: Duration = Duration::from_millis(200);
 const FAULT_HOLD_MS: u64 = 400;
+
+/// The time constants of a faulted run: the validation's query budget, the members' attempt timeout, and
+/// how long a held answer is held. The tests' own are short, and a budget shorter than an attempt
+/// timeout (200 ms against 400 ms) is a regime no deployment has: a question that gets no answer from
+/// the first member ends the whole budget there, with no hand-over to the second. A deployment's default
+/// budget is 2 s and its attempt timeout 400 ms ([`REALISTIC_TIMING`] has their ratio).
+#[derive(Debug, Clone, Copy)]
+struct Timing {
+    budget: Duration,
+    attempt: Duration,
+    hold_ms: u64,
+}
+
+/// The fault table's and the generator's: a budget of 200 ms, attempts of 400 ms, holds of 400 ms.
+const TEST_TIMING: Timing = Timing {
+    budget: FAULT_BUDGET,
+    attempt: Duration::from_millis(400),
+    hold_ms: FAULT_HOLD_MS,
+};
+
+/// The ratios of a deployment's at half of the cost: a query budget five times the attempt timeout (1 s
+/// and 200 ms; a deployment's are 2 s and 400 ms), so that a question that gets no answer from the first
+/// member is handed over to the second inside its budget, and a held answer held for twice the attempt
+/// timeout (400 ms).
+const REALISTIC_TIMING: Timing = Timing {
+    budget: Duration::from_secs(1),
+    attempt: Duration::from_millis(200),
+    hold_ms: 400,
+};
 
 /// A relay's edit and lag that apply `faults` (by the question's name, with its trailing dot, and
 /// type) to the answers, and hold back every answer by `lag_ms(name, type)` more. With `times`, a
@@ -1568,6 +1609,7 @@ fn faulty(
     faults: Vec<((String, u16), Fault)>,
     lag_ms: impl Fn(&str, u16) -> u64 + Send + Sync + 'static,
     times: Option<usize>,
+    hold_ms: u64,
 ) -> (Edit, Lag) {
     let find = move |m: &Message| {
         let q = m.queries.first()?;
@@ -1585,7 +1627,7 @@ fn faulty(
             lag_ms(&q.name().to_ascii(), u16::from(q.query_type()))
         });
         match (*for_lag)(m) {
-            Some((Fault::Held, _)) => base + FAULT_HOLD_MS,
+            Some((Fault::Held, _)) => base + hold_ms,
             _ => base,
         }
     });
@@ -1656,6 +1698,8 @@ struct Run {
     second_member: bool,
     /// Each fault applies to the first `times` asks of its question only, or to every one.
     times: Option<usize>,
+    /// The budget, the attempt timeout and the hold of the run.
+    timing: Timing,
 }
 
 /// What `s`'s question comes to through a fresh validator and one member that applies `faults`, with
@@ -1670,6 +1714,7 @@ async fn faulted(
         prefetch,
         second_member: false,
         times: None,
+        timing: TEST_TIMING,
     };
     faulted_with(s, faults, lag_ms, run).await
 }
@@ -1695,7 +1740,7 @@ async fn faulted_run(
     let s = &s;
     let z = Arc::new(zone());
     let server = serve(Arc::clone(&z), Arc::new(AtomicUsize::new(0))).await;
-    let (edit, lag) = faulty(faults, lag_ms, run.times);
+    let (edit, lag) = faulty(faults, lag_ms, run.times, run.timing.hold_ms);
     let relay = member_lagged(server, edit, lag).await;
     let clean = if run.second_member {
         Some(member(server, as_served(), 0).await)
@@ -1706,7 +1751,19 @@ async fn faulted_run(
     let v = v.with_prefetch(run.prefetch);
     let mut addrs = vec![relay.addr];
     addrs.extend(clean.iter().map(|m| m.addr));
-    let g = group_at(&addrs, Strategy::Failover);
+    let options = UpstreamOptions {
+        timeout: run.timing.attempt,
+        ..UpstreamOptions::default()
+    };
+    let g = Arc::new(Group::new(
+        "default",
+        addrs
+            .iter()
+            .zip(1u16..)
+            .map(|(addr, id)| slow_to_hedge_with(id, *addr, &options))
+            .collect(),
+        Strategy::Failover,
+    ));
     // The keys of the root and `t.` first, as a node that has been running has them.
     if !s.before.is_empty() {
         for &(name, qtype) in s.before {
@@ -1722,7 +1779,13 @@ async fn faulted_run(
         }
     }
     let r = v
-        .resolve(&g, question(s.name, s.qtype), FAULT_BUDGET, true, false)
+        .resolve(
+            &g,
+            question(s.name, s.qtype),
+            run.timing.budget,
+            true,
+            false,
+        )
         .await;
     let _ = v.wait_prefetch_idle(Duration::from_secs(5)).await;
     r.ok().map(|r| r.verdict)
@@ -1806,10 +1869,9 @@ fn seeded_lag(seed: u64) -> impl Fn(&str, u16) -> u64 + Send + Sync + Copy + 'st
 /// validation (of `a.b.c.nope.nx.v.t. A` or of `www.s.t. A`, with one member or with a second one
 /// without faults, by the seed's remainder of 4) with the plan off are recorded, a few of them (by
 /// identity: the same questions fail in both runs) get a fault, and every answer is held back 0 to 4 ms
-/// (also by identity); the verdict class with the plan on is the plan off's, except for the compound
-/// case ADR-230 lists (two or more questions that get no answer at the first member of two, and a run
-/// that ends with less with the plan on), which is printed. 40 seeds run (1,000 in the ignored run);
-/// the seed is in the failure.
+/// (also by identity); the verdict class with the plan on is the plan off's. With a second member the
+/// faults are the transport ones ([`TRANSPORT_FAULTS`]), and the run's constants a deployment's ratios
+/// ([`REALISTIC_TIMING`]). 40 seeds run (1,000 in the ignored run); the seed is in the failure.
 async fn generated(seeds: u64) {
     // Four kinds of run, in turn: the fixture (a denial in an unsigned zone, or a secure answer
     // from a cold validator) with one member or with a second one without faults.
@@ -1819,7 +1881,7 @@ async fn generated(seeds: u64) {
         ("nx-v.t-depth-5", true),
         ("secure-cold", true),
     ];
-    let (mut worse, mut listed) = (Vec::new(), Vec::new());
+    let mut worse = Vec::new();
     for seed in 1..=seeds {
         let (label, second_member) = kinds[usize::try_from(seed % 4).unwrap()];
         let s = shapes().find(|s| s.label == label).unwrap();
@@ -1829,51 +1891,42 @@ async fn generated(seeds: u64) {
         let mut faults: Vec<((String, u16), Fault)> = Vec::new();
         for k in &asked {
             if rng.draw().is_multiple_of(8) {
-                let f = FAULTS[usize::try_from(rng.draw() % 6).unwrap()];
+                let pool: &[Fault] = if second_member {
+                    &TRANSPORT_FAULTS
+                } else {
+                    &FAULTS
+                };
+                let f =
+                    pool[usize::try_from(rng.draw() % u64::try_from(pool.len()).unwrap()).unwrap()];
                 faults.push((k.clone(), f));
             }
         }
+        // With a second member the questions that get no answer are handed over inside the budget, as a
+        // deployment's are: the tests' own constants (a budget of 200 ms against attempts of 400 ms) leave
+        // no time for that, and a run there differs for reasons of its own (ADR-230, what differs).
+        let timing = if second_member {
+            REALISTIC_TIMING
+        } else {
+            TEST_TIMING
+        };
         let run = |prefetch| Run {
             prefetch,
             second_member,
             times: None,
+            timing,
         };
         let off = faulted_with(s, faults.clone(), lag, run(false)).await;
         let on = faulted_with(s, faults.clone(), lag, run(true)).await;
         if off != on {
-            let line = format!(
+            worse.push(format!(
                 "seed {seed} ({label}, second member {second_member}): faults {faults:?}: off {off:?}, on {on:?}"
-            );
-            if compound_timeouts(&faults, second_member) && stricter(off, on) {
-                listed.push(line);
-            } else {
-                worse.push(line);
-            }
+            ));
         }
     }
-    eprintln!("runs that differ as ADR-230 lists them: {listed:#?}");
     assert!(
         worse.is_empty(),
         "plan on differs from plan off: {worse:#?}"
     );
-}
-
-/// Two or more of a run's faults are questions that get no answer (held, dropped) at the first member,
-/// with a second member that is up: the compound case ADR-230 lists (what differs, 5).
-fn compound_timeouts(faults: &[((String, u16), Fault)], second_member: bool) -> bool {
-    second_member
-        && faults
-            .iter()
-            .filter(|(_, f)| matches!(f, Fault::Held | Fault::Dropped))
-            .count()
-            >= 2
-}
-
-/// `on` ends with less than `off` did: a verdict (secure or insecure) with the plan off and none, or a
-/// bogus one, with it on.
-fn stricter(off: Option<Verdict>, on: Option<Verdict>) -> bool {
-    let has_verdict = |v: Option<Verdict>| matches!(v, Some(Verdict::Secure | Verdict::Insecure));
-    has_verdict(off) && !has_verdict(on)
 }
 
 /// REQ: DNS-011, NFR-004 (ADR-230) — 40 seeds of the generator above.
@@ -2464,6 +2517,7 @@ async fn dns_011_offline_prefetch_a_fault_that_comes_once_is_never_worse_with_th
             prefetch,
             second_member,
             times,
+            timing: TEST_TIMING,
         };
         let clean = faulted_with(s, Vec::new(), |_, _| 0, run(true, false, None)).await;
         for (position, name, qtype) in positions {
@@ -2507,6 +2561,7 @@ async fn dns_011_offline_prefetch_two_failures_at_one_member_leave_the_verdict_c
             prefetch,
             second_member: true,
             times: Some(2),
+            timing: TEST_TIMING,
         };
         let clean = faulted_with(s, Vec::new(), |_, _| 0, run(true)).await;
         for (position, name, qtype) in positions {
@@ -2563,11 +2618,57 @@ async fn dns_011_offline_prefetch_a_member_that_times_out_is_handed_over_from_as
         prefetch,
         second_member: true,
         times: None,
+        timing: TEST_TIMING,
     };
     for (seed, fault) in [(223, Fault::Held), (399, Fault::Dropped)] {
         let faults = vec![(("s.t.".to_owned(), rtype::DS), fault)];
         let off = faulted_with(s, faults.clone(), seeded_lag(seed), run(false)).await;
         let on = faulted_with(s, faults, seeded_lag(seed), run(true)).await;
         assert_eq!(on, off, "seed {seed}: {fault:?} at the DS of s.t.: on, off");
+    }
+}
+
+/// REQ: DNS-011, NFR-004 (ADR-230) — the two runs of the 1,000 seeds that differed at the tests' constants
+/// (seed 143: the DS of `s.t.` and of `t.` dropped; seed 986: two NS questions held and one truncated, at
+/// the first of two members) come to the same verdict with the plan on as off when the budget is five times
+/// the attempt timeout, as a deployment's is: the question that gets no answer from the first member is
+/// handed over to the second inside the budget, by the plan's question and by the library's alike.
+#[tokio::test]
+async fn dns_011_offline_prefetch_the_runs_that_differed_at_the_tests_budgets_agree_at_a_deployments()
+ {
+    let runs = [
+        (
+            "secure-cold",
+            143,
+            vec![
+                (("s.t.".to_owned(), rtype::DS), Fault::Dropped),
+                (("t.".to_owned(), rtype::DS), Fault::Dropped),
+            ],
+        ),
+        (
+            "nx-v.t-depth-5",
+            986,
+            vec![
+                (
+                    ("a.b.c.nope.nx.v.t.".to_owned(), rtype::NS),
+                    Fault::Truncated,
+                ),
+                (("b.c.nope.nx.v.t.".to_owned(), rtype::NS), Fault::Held),
+                (("v.t.".to_owned(), rtype::SOA), Fault::Held),
+            ],
+        ),
+    ];
+    for (label, seed, faults) in runs {
+        let s = shapes().find(|s| s.label == label).unwrap();
+        let run = |prefetch| Run {
+            prefetch,
+            second_member: true,
+            times: None,
+            timing: REALISTIC_TIMING,
+        };
+        let off = faulted_with(s, faults.clone(), seeded_lag(seed), run(false)).await;
+        let on = faulted_with(s, faults, seeded_lag(seed), run(true)).await;
+        assert!(on.is_some(), "seed {seed}: a verdict with the plan on");
+        assert_eq!(on, off, "seed {seed} ({label}): on, off");
     }
 }
