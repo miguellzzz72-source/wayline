@@ -110,11 +110,27 @@ class Judge(unittest.TestCase):
         self.assertEqual(bench.judge_multi(r), ["a worker fell behind", "no sets"])
 
 
+def binary_run(level, label, cpu, rss, round_=1):
+    """A `run` of the binary the label stands for: A and its copy C are one file, B another and the one
+    with the sets (a table, and two slots closed at level 0)."""
+    r = run(level, label, cpu, rss)
+    r["params"] = {"round": round_}
+    r["bin_sha256"] = {"A": "a" * 64, "C": "a" * 64, "B": "b" * 64}[label]
+    if label == "B":
+        r["client_sets"] = sets(rows=0 if level >= 2 else 3, hours_with_count=0 if level >= 2 else 1)
+    else:
+        r["client_sets"] = {"available": False, "reason": "the database has no client_set table"}
+    return r
+
+
 class Report(unittest.TestCase):
-    def rotation(self, **b):
+    def rotation(self, rounds=3, **b):
+        """Three rounds of A, C and B at levels 0 and 2, the files of A and C equal, B's own."""
         rs = []
-        for level in (0, 2):
-            rs += [run(level, "A", 300.0, 60_000), run(level, "C", 301.0, 60_100), run(level, "B", 300.5, 60_200)]
+        for round_ in range(1, rounds + 1):
+            for level in (0, 2):
+                rs += [binary_run(level, "A", 300.0, 60_000, round_), binary_run(level, "C", 301.0, 60_100, round_),
+                       binary_run(level, "B", 300.5, 60_200, round_)]
         for r in rs:
             if r["label"] == "B":
                 for k, v in b.items():
@@ -149,6 +165,81 @@ class Report(unittest.TestCase):
         self.assertTrue(any("dropped" in f for f in failures))
         _, failures = bench.report_multi([r for r in self.rotation() if r["label"] != "C"])
         self.assertTrue(any("needs runs labelled A, B and C" in f for f in failures))
+
+    def labelled(self, rs, label):
+        return [r for r in rs if r["label"] == label]
+
+    def test_obs_041_a_b_that_is_really_a_fails(self):
+        # A wrong copy: the file of B is the file of A. Nothing in the numbers says so, the hash does.
+        rs = self.rotation()
+        for r in self.labelled(rs, "B"):
+            r["bin_sha256"] = "a" * 64
+        _, failures = bench.report_multi(rs)
+        self.assertTrue(any("B is the same binary as A" in f for f in failures), failures)
+
+    def test_obs_041_a_c_that_is_not_a_copy_of_a_fails(self):
+        rs = self.rotation()
+        for r in self.labelled(rs, "C"):
+            r["bin_sha256"] = "c" * 64
+        _, failures = bench.report_multi(rs)
+        self.assertTrue(any("C is not a copy of A" in f for f in failures), failures)
+
+    def test_obs_041_runs_of_one_label_with_two_binaries_fail(self):
+        rs = self.rotation()
+        self.labelled(rs, "A")[0]["bin_sha256"] = "9" * 64
+        _, failures = bench.report_multi(rs)
+        self.assertTrue(any("A runs used 2 different binaries" in f for f in failures), failures)
+
+    def test_obs_041_a_run_without_its_hash_fails(self):
+        rs = self.rotation()
+        del self.labelled(rs, "B")[0]["bin_sha256"]
+        _, failures = bench.report_multi(rs)
+        self.assertTrue(any("has no bin_sha256" in f for f in failures), failures)
+
+    def test_obs_041_b_must_have_the_table_and_two_sets_at_level_0(self):
+        rs = self.rotation()
+        b0 = [r for r in self.labelled(rs, "B") if r["privacy_level"] == 0]
+        b0[0]["client_sets"] = {"available": False, "reason": "the database has no client_set table"}
+        _, failures = bench.report_multi(rs)
+        self.assertTrue(any("B has no client_set table" in f for f in failures), failures)
+        rs = self.rotation()
+        b0 = [r for r in self.labelled(rs, "B") if r["privacy_level"] == 0]
+        b0[1]["client_sets"] = sets(rows=1)
+        _, failures = bench.report_multi(rs)
+        self.assertTrue(any("1 stored sets" in f and "2 are needed" in f for f in failures), failures)
+        # A short run holds none: `min_sets` says how many to ask for.
+        _, failures = bench.report_multi(rs, min_sets=1)
+        self.assertEqual(failures, [])
+        # At level 2 B has the table and no set: nothing is asked of its rows.
+        b2 = [r for r in self.labelled(self.rotation(), "B") if r["privacy_level"] == 2]
+        self.assertTrue(all(r["client_sets"]["available"] and r["client_sets"]["rows"] == 0 for r in b2))
+        rs = self.rotation()
+        for r in self.labelled(rs, "B"):
+            if r["privacy_level"] == 2:
+                r["client_sets"] = {"available": False, "reason": "no table"}
+        _, failures = bench.report_multi(rs)
+        self.assertTrue(any("level 2" in f and "no client_set table" in f for f in failures), failures)
+
+    def test_obs_041_a_and_c_must_not_have_the_table(self):
+        rs = self.rotation()
+        self.labelled(rs, "C")[0]["client_sets"] = sets(rows=0)
+        _, failures = bench.report_multi(rs)
+        self.assertTrue(any("C has a client_set table" in f for f in failures), failures)
+        rs = self.rotation()
+        self.labelled(rs, "A")[0]["client_sets"] = sets(rows=0)
+        _, failures = bench.report_multi(rs)
+        self.assertTrue(any("A has a client_set table" in f for f in failures), failures)
+
+    def test_obs_041_one_round_is_not_a_comparison(self):
+        _, failures = bench.report_multi(self.rotation(rounds=1))
+        self.assertEqual(len([f for f in failures if "1 runs, 3 are needed" in f]), 6, "each label at each level")
+        _, failures = bench.report_multi(self.rotation(rounds=2))
+        self.assertEqual(len([f for f in failures if "2 runs, 3 are needed" in f]), 6)
+        # The knob says how many rounds the set of runs was meant to have (above the cap: two or three).
+        _, failures = bench.report_multi(self.rotation(rounds=2), rounds=2)
+        self.assertEqual(failures, [])
+        _, failures = bench.report_multi(self.rotation(rounds=3), rounds=3)
+        self.assertEqual(failures, [])
 
 
 class Reading(unittest.TestCase):
