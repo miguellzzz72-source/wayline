@@ -2401,6 +2401,14 @@ wayline cluster set-failover auto
   While that lasts it answers no new vote, and after a restart no renewal either: with two such
   voters of three the primary loses its lease and stops taking changes, while DNS keeps
   answering.
+- **A voter whose vote record can't be read doesn't vote.** If `ballot.json` in the cluster
+  directory can't be read (a permission, an I/O error, a directory in its place) or isn't a vote
+  record (damaged, cut off, empty), the voter can't tell what it voted before, so it answers no
+  vote request (a pre-vote either), and doesn't stand itself after a restart. The log says
+  `can't read this node's vote record`, with the file and the error, at most once a minute. It
+  votes again by itself once the file reads. Fix the storage; or, only when no election is under
+  way, remove the damaged file so the voter starts without a vote on record. DNS, and following
+  the primary, are not affected.
 - **Clock changes don't matter.** Leases are timed on a clock that never jumps, so a Pi (no
   battery-backed clock) setting its time from NTP after boot, or a machine resuming from sleep,
   can't cut a lease short. A voter that restarts keeps any lease it granted for a full 15 s.
