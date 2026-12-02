@@ -114,5 +114,12 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "client_sketch"
+path = "fuzz_targets/client_sketch.rs"
+test = false
+doc = false
+bench = false
+
 [profile.release]
 debug = 1

@@ -278,6 +278,22 @@ const ALLOWED: &[Allowed] = &[
         why: "not a backend: `agg.latency(..)` is the aggregator's",
     },
     Allowed {
+        file: "wayline/src/rollups.rs",
+        in_fn: "flush",
+        method: "latency",
+        count: 1,
+        why: "not a backend: `d.latency(..)` is the rollup store's own, read by the writer's \
+              flush, which runs inside `spawn_blocking`",
+    },
+    Allowed {
+        file: "wayline/src/rollups.rs",
+        in_fn: "flush",
+        method: "top",
+        count: 1,
+        why: "not a backend: `d.top(..)` is the rollup store's own, read by the writer's flush, \
+              which runs inside `spawn_blocking`",
+    },
+    Allowed {
         file: "wayline/src/routers.rs",
         in_fn: "poll_unifi",
         method: "clients",
