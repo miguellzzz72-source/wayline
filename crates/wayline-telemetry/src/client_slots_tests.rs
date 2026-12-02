@@ -796,7 +796,10 @@ fn obs_041_the_thread_closes_a_slot_at_level_0() {
             .aggregates()
             .client_slots()
             .closed()
-            .map(|c| (c.slot, c.n, parse_section(&c.section).map_or(0, |set| set.flags)))
+            .map(|c| {
+                let bits = parse_section(&c.section).map_or(0, |set| set.flags);
+                (c.slot, c.n, bits)
+            })
             .collect();
         if !closed.is_empty() {
             break;
