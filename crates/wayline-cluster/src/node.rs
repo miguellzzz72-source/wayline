@@ -204,6 +204,89 @@ fn now() -> u64 {
 
 /// Writes `data` to `path` atomically; owner-only when `secret`.
 pub(crate) fn write(path: &Path, data: &[u8], secret: bool) -> std::io::Result<()> {
+    write_with(&RealDisk, path, data, secret, Level::Rename)
+}
+
+/// REQ: CLU-005 (ADR-056) — what a disk write does besides writing the bytes, as three calls the
+/// write makes in this order: sync the temporary file, rename it over the target, sync the
+/// directory. [`RealDisk`] does them; a test passes a double that records the order or fails one
+/// call (it sets the double with `TEST_DISK`).
+pub(crate) trait Disk {
+    /// Flushes the temporary file's data to the disk.
+    fn sync_file(&self, file: &std::fs::File) -> std::io::Result<()>;
+    /// Renames the temporary file over the target.
+    fn rename(&self, from: &Path, to: &Path) -> std::io::Result<()>;
+    /// Flushes the directory entry the rename made (where the platform lets a directory be
+    /// opened and synced).
+    fn sync_dir(&self, dir: &Path) -> std::io::Result<()>;
+}
+
+/// The real disk.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct RealDisk;
+
+impl Disk for RealDisk {
+    fn sync_file(&self, file: &std::fs::File) -> std::io::Result<()> {
+        file.sync_all()
+    }
+
+    fn rename(&self, from: &Path, to: &Path) -> std::io::Result<()> {
+        std::fs::rename(from, to)
+    }
+
+    fn sync_dir(&self, dir: &Path) -> std::io::Result<()> {
+        // A directory can be opened and synced on Unix; elsewhere the call is skipped (the write
+        // doesn't fail for it).
+        #[cfg(unix)]
+        {
+            std::fs::File::open(dir)?.sync_all()
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = dir;
+            Ok(())
+        }
+    }
+}
+
+/// How far a write goes to reach the disk before it returns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Level {
+    /// Temporary file, then rename: what every file written by [`write`] gets.
+    Rename,
+    /// The temporary file is synced before the rename.
+    File,
+    /// The temporary file is synced, renamed, and then the directory is synced: when the write
+    /// returns, a power cut can't bring back the file it replaced.
+    Durable,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test seam: the disk this thread's ballot and registry writes go through.
+    static TEST_DISK: std::cell::RefCell<Option<std::rc::Rc<dyn Disk>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Runs `f` with the disk the ballot and the registry are written through: the real one, or in a
+/// test the double set for this thread in `TEST_DISK`.
+fn on_disk<R>(f: impl FnOnce(&dyn Disk) -> R) -> R {
+    #[cfg(test)]
+    if let Some(disk) = TEST_DISK.with(|d| d.borrow().clone()) {
+        return f(&*disk);
+    }
+    f(&RealDisk)
+}
+
+/// [`write`] through `disk`, with the syncs `level` asks for. The temporary file is removed when a
+/// write above [`Level::Rename`] fails.
+pub(crate) fn write_with(
+    disk: &dyn Disk,
+    path: &Path,
+    data: &[u8],
+    secret: bool,
+    level: Level,
+) -> std::io::Result<()> {
     use std::io::Write as _;
     use std::sync::atomic::{AtomicU64, Ordering};
     // A name per write: two streams can store the same thing at once (a key share arrives on
@@ -224,12 +307,33 @@ pub(crate) fn write(path: &Path, data: &[u8], secret: bool) -> std::io::Result<(
     }
     #[cfg(not(unix))]
     let _ = secret;
-    let result = opts.open(&tmp).and_then(|mut f| f.write_all(data));
+    let result = opts.open(&tmp).and_then(|mut f| {
+        f.write_all(data)?;
+        if level != Level::Rename {
+            disk.sync_file(&f)?;
+        }
+        Ok(())
+    });
     if let Err(e) = result {
         let _ = std::fs::remove_file(&tmp);
         return Err(e);
     }
-    std::fs::rename(&tmp, path)
+    if let Err(e) = disk.rename(&tmp, path) {
+        if level != Level::Rename {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        return Err(e);
+    }
+    if level == Level::Durable {
+        // The rename is in the directory, not in the file: until the directory is synced a power
+        // cut can bring back the file the rename replaced.
+        let dir = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        disk.sync_dir(dir)?;
+    }
+    Ok(())
 }
 
 /// REQ: CLU-001, CLU-005 (ADR-066) — the lock for the CA key files of the cluster directory
@@ -408,7 +512,8 @@ impl Identity {
     /// Writes `nodes.json`; the caller holds [`registry_lock`].
     fn write_registry(&self, nodes: &[NodeRecord]) -> Result<(), String> {
         let b = serde_json::to_vec_pretty(nodes).map_err(|e| e.to_string())?;
-        write(&self.dir.join("nodes.json"), &b, false).map_err(|e| e.to_string())
+        on_disk(|disk| write_with(disk, &self.dir.join("nodes.json"), &b, false, Level::Rename))
+            .map_err(|e| e.to_string())
     }
 
     /// REQ: CLU-001 (ADR-155, GitHub issue #5) — the IDs of nodes removed from the cluster, oldest
@@ -690,16 +795,16 @@ impl Identity {
     /// Stores the ballot durably before any vote is answered (a vote must survive a crash).
     pub fn save_ballot(&self, b: &crate::election::Ballot) -> Result<(), String> {
         let bytes = serde_json::to_vec(b).map_err(|e| e.to_string())?;
-        let path = self.dir.join("ballot.json");
-        let tmp = path.with_extension("tmp");
-        let e = |e: std::io::Error| e.to_string();
-        {
-            use std::io::Write as _;
-            let mut f = std::fs::File::create(&tmp).map_err(e)?;
-            f.write_all(&bytes).map_err(e)?;
-            f.sync_all().map_err(e)?;
-        }
-        std::fs::rename(&tmp, &path).map_err(e)
+        on_disk(|disk| {
+            write_with(
+                disk,
+                &self.dir.join("ballot.json"),
+                &bytes,
+                false,
+                Level::File,
+            )
+        })
+        .map_err(|e| e.to_string())
     }
 
     /// Persists a new role and epoch (promotion or fencing).
@@ -1056,6 +1161,10 @@ impl Identity {
 pub(crate) fn same(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
+
+#[cfg(test)]
+#[path = "durable_tests.rs"]
+mod durable_tests;
 
 #[cfg(test)]
 #[allow(clippy::many_single_char_names)]
