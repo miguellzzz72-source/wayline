@@ -248,8 +248,9 @@ fn sentence(s: &str) -> String {
 
 impl OverviewPart {
     /// REQ: CLU-004, CLU-002 (ADR-225) — the part with every list cut to its cap, every series to
-    /// `buckets`, every text to its length in characters, and the change markers to the fields
-    /// the overview uses; then at most [`PART_BYTES`] as JSON. What this node sends, and what it
+    /// `buckets`, every text to its length in characters (a marker's link longer than
+    /// [`super::links::MAX_LINK`] is left out, not cut), and the change markers to the fields the
+    /// overview uses; then at most [`PART_BYTES`] as JSON. What this node sends, and what it
     /// keeps from a peer (never trusted to be small).
     #[must_use]
     pub fn bounded(mut self, buckets: usize) -> Self {
@@ -327,7 +328,10 @@ impl OverviewPart {
                 stage: a.stage.as_deref().map(name),
                 upstream: a.upstream.as_deref().map(name),
                 state: a.state.as_deref().map(name),
-                href: a.href.as_deref().map(name),
+                // A link is kept whole or not at all: a cut one would open another page.
+                href: a
+                    .href
+                    .filter(|h| h.chars().count() <= super::links::MAX_LINK),
                 ..Annotation::default()
             })
             .collect();

@@ -28,6 +28,8 @@ use crate::{Shared, blocking, pick};
 
 #[path = "health_overview_assemble.rs"]
 mod assemble;
+#[path = "health_overview_links.rs"]
+pub mod links;
 #[path = "health_overview_parts.rs"]
 pub mod parts;
 pub use assemble::{Inputs, LabelledPart, Thresholds, assemble, bound_ms, fit_summary};
