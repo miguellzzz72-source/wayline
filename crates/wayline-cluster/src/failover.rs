@@ -132,10 +132,11 @@ fn log_due(slot: &Mutex<LogEvery>, key: &str, now: u64) -> bool {
 /// REQ: CLU-005 (ADR-228, ADR-143) — whether `peer`, the node a vote request came from, may ask
 /// this node for votes. True for a node the member list (`registry`) names as an eligible node and
 /// not a witness. True also for the node this node joined through (`joined_via`), while this node
-/// holds no member list (`has_registry` false: it has applied no version) and votes itself
-/// (`is_voter`: an eligible node or a witness): a node's list comes in the first version it applies,
+/// holds no member list (`has_registry` false: `nodes.json` isn't there) and its own settings make
+/// it a voter (`is_voter`: eligible, or a witness): a node's list comes in the first version it applies,
 /// and the primary can publish that version only once its voters grant it a lease. Once a member
-/// list exists the list decides alone, and a node that doesn't vote never takes the second case.
+/// list exists the list decides alone, and a node whose own settings make it neither eligible nor a
+/// witness never takes the second case.
 fn may_ask_for_votes(
     registry: &[NodeRecord],
     has_registry: bool,
