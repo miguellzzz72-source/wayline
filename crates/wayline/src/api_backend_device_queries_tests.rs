@@ -892,3 +892,274 @@ groups = ["default"]
     assert_eq!(p["device"]["name"], "10.0.0.50", "{p}");
     assert_eq!(clients(&p["recentQueries"]), ["10.0.0.51"], "{p}");
 }
+
+/// One device of every kind a name can be, in two groups: `laptop` (two address keys) and `camera`
+/// (one) by address; `tablet` by a MAC alone; `segment` by a network alone; `wide-id` by a network and
+/// an ID (an ID with a wider network has no key of its own: it is named by address); `phone-a` and
+/// `kid-phone` by an ID alone; `tv` and `tv-out` by an address and an ID. The ones in `kids`: `laptop`,
+/// `tablet`, `kid-phone`, `tv`. The others are in `default`.
+const TABLE: &str = r#"
+[[group]]
+name = "default"
+lists = []
+
+[[group]]
+name = "kids"
+lists = []
+
+[[client]]
+name = "laptop"
+match = ["10.0.0.11", "10.0.0.12/32"]
+groups = ["kids"]
+
+[[client]]
+name = "camera"
+match = ["10.0.0.30"]
+groups = ["default"]
+
+[[client]]
+name = "tablet"
+match = ["00:11:22:33:44:55"]
+groups = ["kids"]
+
+[[client]]
+name = "segment"
+match = ["10.9.0.0/24"]
+groups = ["default"]
+
+[[client]]
+name = "wide-id"
+match = ["10.8.0.0/24", "id:fake-wide-1"]
+groups = ["default"]
+
+[[client]]
+name = "phone-a"
+match = ["id:fake-alpha-1"]
+groups = ["default"]
+
+[[client]]
+name = "kid-phone"
+match = ["id:fake-kid-1"]
+groups = ["kids"]
+
+[[client]]
+name = "tv"
+match = ["10.0.0.40", "id:fake-tv-1"]
+groups = ["kids"]
+
+[[client]]
+name = "tv-out"
+match = ["10.0.0.41", "id:fake-tvout-1"]
+groups = ["default"]
+"#;
+
+/// Every name of [`TABLE`], and the ones a token restricted to `kids` is shown.
+const TABLE_NAMES: [&str; 9] = [
+    "laptop",
+    "camera",
+    "tablet",
+    "segment",
+    "wide-id",
+    "phone-a",
+    "kid-phone",
+    "tv",
+    "tv-out",
+];
+const TABLE_KIDS: [&str; 4] = ["laptop", "tablet", "kid-phone", "tv"];
+
+/// A node over [`TABLE`] at query-log privacy `level`, with a query from each address a name can be
+/// searched at.
+fn table_node(level: u8) -> Node {
+    let n = node(&format!(
+        "[telemetry.qlog]\nprivacy_level = {level}\n{TABLE}"
+    ));
+    log(
+        &n,
+        &[
+            ("10.0.0.11", "kids", 100),
+            ("10.0.0.12", "kids", 100),
+            ("10.0.0.30", "default", 100),
+            ("10.0.0.40", "kids", 100),
+            ("10.0.0.41", "default", 100),
+            ("10.0.0.77", "kids", 100),
+        ],
+    );
+    n
+}
+
+// REQ: OBS-003, API-010, FLT-006, AGT-004 (ADR-229, ADR-231) — what `GET /api/v1/queries?client=<name>`
+// answers for a caller who may see the device, at privacy levels 0 and 1, by how the device is named:
+// by addresses, the rows of all of them; by an ID (alone, or with one address, or more), the refusal
+// that the query log can't be read by such a name yet, and the address is not searched; by a MAC, the
+// rows where the MAC is recognized now, else a 404; by a network alone, or by a network and an ID (an
+// ID with a wider network has no key), the same 404. The search is the same for an unrestricted token
+// and for one restricted to the device's group.
+#[tokio::test]
+async fn obs_003_a_device_name_answers_by_how_the_device_is_keyed() {
+    for level in 0..=1u8 {
+        let n = table_node(level);
+        let kids = kids_agent(&n);
+        let unsupported = |v: &serde_json::Value| v["code"] == "client_id_device_unsupported";
+        for (who, creds) in [("admin", &n.admin), ("kids", &kids)] {
+            let at = format!("level {level}, {who}");
+            // (a) Address keys only: all of them, in the rows of the device.
+            let (s, v) = get(&n, creds, "/api/v1/queries?client=laptop").await;
+            assert_eq!(s, StatusCode::OK, "{at}: {v}");
+            assert_eq!(clients(&v), ["10.0.0.11", "10.0.0.12"], "{at}: {v}");
+            assert!(v.get("clientTruncated").is_none(), "{at}: {v}");
+            // (b) A keyed device, alone by its ID: the refusal, whatever else the log holds.
+            for name in ["kid-phone", "tv"] {
+                let (s, v) = get(&n, creds, &format!("/api/v1/queries?client={name}")).await;
+                assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{at}, {name}: {v}");
+                assert!(unsupported(&v), "{at}, {name}: {v}");
+            }
+            // (d) By a MAC nothing recognizes: a 404 that shows no address.
+            let (s, v) = get(&n, creds, "/api/v1/queries?client=tablet").await;
+            assert_eq!(s, StatusCode::NOT_FOUND, "{at}: {v}");
+            assert_eq!(
+                v["hint"], "Search by one of the device's IP addresses.",
+                "{at}: {v}"
+            );
+        }
+        // What only the unrestricted token may see: the other group's devices.
+        let (s, v) = get(&n, &n.admin, "/api/v1/queries?client=camera").await;
+        assert_eq!(s, StatusCode::OK, "level {level}: {v}");
+        assert_eq!(clients(&v), ["10.0.0.30"], "level {level}: {v}");
+        for name in ["phone-a", "tv-out"] {
+            let (s, v) = get(&n, &n.admin, &format!("/api/v1/queries?client={name}")).await;
+            assert_eq!(
+                s,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "level {level}, {name}: {v}"
+            );
+            assert!(unsupported(&v), "level {level}, {name}: {v}");
+        }
+        // (c) The address of a device that has an ID too is not what its name searches at: the
+        // refusal comes first, and the address, given as an address, is searched as ever.
+        let (s, v) = get(&n, &n.admin, "/api/v1/queries?client=10.0.0.40").await;
+        assert_eq!(
+            (s, clients(&v)),
+            (StatusCode::OK, vec!["10.0.0.40".to_owned()]),
+            "{v}"
+        );
+        // (e) By a network alone, or by a network and an ID: the same 404, whatever the device is
+        // named by.
+        let (s_net, by_network) = get(&n, &n.admin, "/api/v1/queries?client=segment").await;
+        let (s_wide, by_wide) = get(&n, &n.admin, "/api/v1/queries?client=wide-id").await;
+        assert_eq!(
+            (s_net, s_wide),
+            (StatusCode::NOT_FOUND, StatusCode::NOT_FOUND),
+            "level {level}: {by_network} / {by_wide}"
+        );
+        assert_eq!(by_network["hint"], by_wide["hint"], "level {level}");
+        assert_eq!(
+            by_network["detail"]
+                .as_str()
+                .unwrap()
+                .replace("segment", "NAME"),
+            by_wide["detail"]
+                .as_str()
+                .unwrap()
+                .replace("wide-id", "NAME"),
+            "level {level}"
+        );
+        // (d) By a MAC that is recognized now: the rows at its address.
+        n.src
+            .pipeline
+            .neighbors
+            .replace([(Ipv4Addr::new(10, 0, 0, 77).into(), TABLET)]);
+        for creds in [&n.admin, &kids] {
+            let (s, v) = get(&n, creds, "/api/v1/queries?client=tablet").await;
+            assert_eq!(s, StatusCode::OK, "level {level}: {v}");
+            assert_eq!(clients(&v), ["10.0.0.77"], "level {level}: {v}");
+        }
+    }
+}
+
+// REQ: OBS-003, API-010, AGT-004 (ADR-229, ADR-231) — at query-log privacy level 2 and above, which
+// hide clients, the name of every device is a 422 `privacy_level`, whatever the device is named by
+// (an address, a MAC, a network, an ID, an address and an ID, a network and an ID), for every caller
+// who may see the device: an unrestricted token for all of them, one restricted to `kids` for the
+// devices it is shown. An address is searched at every level.
+#[tokio::test]
+async fn obs_003_from_level_two_every_device_name_is_a_privacy_level_422() {
+    for level in [2u8, 3] {
+        let n = table_node(level);
+        let kids = kids_agent(&n);
+        for (who, creds, names) in [
+            ("admin", &n.admin, TABLE_NAMES.as_slice()),
+            ("kids", &kids, TABLE_KIDS.as_slice()),
+        ] {
+            for name in names {
+                let (s, v) = get(&n, creds, &format!("/api/v1/queries?client={name}")).await;
+                assert_eq!(
+                    s,
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "level {level}, {who}, {name}: {v}"
+                );
+                assert_eq!(
+                    v["code"], "privacy_level",
+                    "level {level}, {who}, {name}: {v}"
+                );
+            }
+        }
+        let (s, v) = get(&n, &n.admin, "/api/v1/queries?client=10.0.0.11").await;
+        assert_eq!(s, StatusCode::OK, "level {level}, an address: {v}");
+    }
+}
+
+// REQ: AGT-004, OBS-003, API-010 (ADR-229, ADR-231) — a token restricted to `kids` is told no more of
+// a device it is not shown than of a string that is no device, whatever the device is named by
+// (address keys, a network, a network and an ID, an ID alone, an address and an ID), at every
+// privacy level: the same status, headers and text but the value it wrote, on the query log and the
+// top lists, and through the MCP tool.
+#[tokio::test]
+async fn agt_004_a_device_the_token_is_not_shown_answers_like_an_unknown_string_whatever_its_keys()
+{
+    for level in [0u8, 2] {
+        let n = table_node(level);
+        let kids = kids_agent(&n);
+        for route in [
+            "/api/v1/queries?client=",
+            "/api/v1/stats/top?kind=domains&client=",
+        ] {
+            let unknown = refusal(
+                n.send_full("GET", &format!("{route}nosuch"), &kids, None)
+                    .await,
+                "nosuch",
+            );
+            assert_eq!(unknown.0, StatusCode::BAD_REQUEST, "level {level}, {route}");
+            for name in ["camera", "segment", "wide-id", "phone-a", "tv-out"] {
+                let outside = refusal(
+                    n.send_full("GET", &format!("{route}{name}"), &kids, None)
+                        .await,
+                    name,
+                );
+                assert_eq!(outside, unknown, "level {level}, {route}{name}");
+            }
+        }
+        let (unknown_error, unknown) = tool(
+            &n,
+            &kids,
+            "search_queries",
+            serde_json::json!({"client": "nosuch"}),
+        )
+        .await;
+        assert!(unknown_error, "{unknown}");
+        for name in ["camera", "segment", "wide-id", "phone-a", "tv-out"] {
+            let (error, outside) = tool(
+                &n,
+                &kids,
+                "search_queries",
+                serde_json::json!({"client": name}),
+            )
+            .await;
+            assert!(error, "level {level}, {name}: {outside}");
+            assert_eq!(
+                outside.to_string().replace(name, "NAME"),
+                unknown.to_string().replace("nosuch", "NAME"),
+                "level {level}, {name}"
+            );
+        }
+    }
+}
