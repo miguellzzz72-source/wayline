@@ -62,7 +62,7 @@ them):
 ```sh
 cd ~/wayline-review
 CARGO_BUILD_JOBS=2 cargo build -p wayline                      # debug binary: target/debug/wayline
-CARGO_BUILD_JOBS=2 cargo test --workspace -- --skip flt_004_a_slow_list
+CARGO_BUILD_JOBS=2 cargo test --workspace
 CARGO_BUILD_JOBS=2 cargo clippy --workspace --all-targets -- -D warnings
 make bench-smoke                                                # cache-hit and miss throughput, ~1 minute
 python3 bench/gate.py                                           # the v1.0 gate measurements (docs/v1-gate.md)
