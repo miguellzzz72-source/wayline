@@ -48,6 +48,13 @@ jobs:
         run: |
           set -o pipefail
           cargo test --workspace 2>&1 | tee "$RUNNER_TEMP/test.log"
+      # REQ: DNS-011 (ADR-230) — the offline DNSSEC binary again with the validator's prefetch off: the
+      # same verdicts and the same question budget (the run above has it on, the default).
+      - name: DNSSEC offline tests without the prefetch
+        shell: bash
+        run: |
+          set -o pipefail
+          WAYLINE_TEST_DNSSEC_PREFETCH=0 cargo test -p wayline-upstream --test dnssec_offline 2>&1 | tee -a "$RUNNER_TEMP/test.log"
       # REQ: CLU-005 — T5.4b AC: the election simulator's 10,000 partition schedules.
       - name: wayline-sim (10k schedules, release)
         shell: bash

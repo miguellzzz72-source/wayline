@@ -30,12 +30,14 @@ use std::time::{Duration, Instant};
 use futures_util::StreamExt as _;
 use futures_util::stream::FuturesUnordered;
 use parking_lot::Mutex;
-use wayline_proto::NameBuf;
+use wayline_proto::{
+    NameBuf, Section, rcode, read_name, read_name_uncompressed, records, rtype, summarize,
+};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::dnssec::{
-    GroupHandle, PrefetchResult, PrefetchType, QuestionKind, Stats, left, unix_now_u32,
-    upstream_failure, validator_question,
+    DENIAL_PROOF_LEAVES, GroupHandle, PrefetchResult, PrefetchType, QuestionKind, Stats, left,
+    unix_now_u32, upstream_failure, validator_question,
 };
 use crate::dnssec_questions::{Fetched, Kept, Key, Leader, Lookup, assess};
 
@@ -49,6 +51,9 @@ pub(crate) const PREFETCH_POOL: usize = 32;
 /// Nothing starts with less than this of the validation's deadline left (the least time for a retry,
 /// ADR-201).
 pub(crate) const PREFETCH_MIN_LEFT: Duration = crate::dnssec::MIN_RETRY;
+/// The ancestors of an owner whose NS the walk asks for have at least this many labels (the owner
+/// itself whatever it has): a top-level domain is left to the library.
+pub(crate) const PREFETCH_NS_MIN_LABELS: usize = 2;
 
 /// A key to claim, and what it is for (the metrics' type).
 #[derive(Debug, Clone, Copy)]
@@ -74,6 +79,8 @@ pub(crate) struct PlanInputs {
     pub(crate) env: Env,
     /// The validation's own question (never claimed).
     pub(crate) own: (NameBuf, u16),
+    /// The unsigned-zone proof's slots free when the validation started.
+    pub(crate) proof_free: usize,
     /// Test support: the keys the plan claims in place of the walk's.
     pub(crate) test_keys: Arc<[Candidate]>,
 }
@@ -468,8 +475,11 @@ pub(crate) fn start(handle: &GroupHandle, answer: &[u8]) {
             return;
         };
         let inputs = &slot.inputs;
-        let _ = answer;
-        let mut candidates = inputs.test_keys.to_vec();
+        let mut candidates = if inputs.test_keys.is_empty() {
+            plan_keys(answer, &inputs.own, inputs.proof_free)
+        } else {
+            inputs.test_keys.to_vec()
+        };
         // The validation's own question is never claimed: it always goes upstream (ADR-217).
         candidates.retain(|c| !(c.key.qtype() == inputs.own.1 && *c.key.name() == inputs.own.0));
         if candidates.len() > PREFETCH_PLAN_KEYS {
@@ -603,6 +613,194 @@ pub(crate) fn gave_up(key: &Key, timed_out: bool) -> bool {
 /// own question would give.
 pub(crate) fn failed_ahead() -> hickory_net::NetError {
     upstream_failure("a question asked ahead failed")
+}
+
+/// An answer with more record sets or signatures than this is left to the library: the planner reads
+/// no more than a small, bounded part of any answer.
+const MAX_SETS: usize = 64;
+
+/// A record set of an answer, as the validation library sees it (`verify_rrsets`): by section,
+/// owner and type, and whether its own section holds a signature of it.
+struct Set {
+    section: Section,
+    name: NameBuf,
+    rtype: u16,
+    signed: bool,
+}
+
+/// `name` without its first label: its parent (the root's is the root).
+fn parent(name: &NameBuf) -> NameBuf {
+    let wire = name.as_wire();
+    let mut out = NameBuf::default();
+    let skip = 1 + usize::from(wire[0]);
+    if let Some(rest) = wire.get(skip..)
+        && !rest.is_empty()
+    {
+        let _ = read_name_uncompressed(rest, 0, &mut out);
+    }
+    out
+}
+
+/// The keys a plan collects, without those it must not claim.
+struct Keys<'a> {
+    own: &'a (NameBuf, u16),
+    out: Vec<Candidate>,
+}
+
+impl Keys<'_> {
+    /// Keys beyond twice a plan's are not collected: they would be skipped anyway.
+    fn full(&self) -> bool {
+        self.out.len() >= 2 * PREFETCH_PLAN_KEYS
+    }
+
+    /// `name` `qtype`, unless it is the validation's own question, already collected, or out of
+    /// room.
+    fn push(&mut self, name: NameBuf, qtype: u16) {
+        if self.full() || (qtype == self.own.1 && name == self.own.0) {
+            return;
+        }
+        if self
+            .out
+            .iter()
+            .any(|c| c.key.qtype() == qtype && *c.key.name() == name)
+        {
+            return;
+        }
+        if let Some(c) = Candidate::of(name, qtype) {
+            self.out.push(c);
+        }
+    }
+
+    /// REQ: DNS-011 (ADR-230) — the NS questions of the library's search for the zone cut at `start`
+    /// (`find_ds_records`): at `start` itself, then at each ancestor, until one has NS records of its
+    /// own. Asked for each ancestor with at least [`PREFETCH_NS_MIN_LABELS`] labels (the place the
+    /// search stops is data; a top-level domain's NS is left to the library).
+    fn walk(&mut self, start: &NameBuf) {
+        let mut at = *start;
+        let mut first = true;
+        while !at.is_root() && !self.full() {
+            if first || at.label_count() >= PREFETCH_NS_MIN_LABELS {
+                self.push(at, rtype::NS);
+            }
+            first = false;
+            at = parent(&at);
+        }
+    }
+}
+
+/// REQ: DNS-011, NFR-001 (ADR-230) — the questions the validation library asks next when it validates
+/// `answer` to the validation's own question `own` (name and type), in the order it asks them, as far
+/// as the answer says (`proof_free`: the unsigned-zone proof's free slots). Nothing for an answer
+/// that is truncated, isn't NOERROR or NXDOMAIN, or doesn't parse. At most twice a plan's keys.
+///
+/// - Each record set of the answer, authority and additional sections in that order and by first
+///   appearance (the library's `verify_rrsets`), that has no signature in its own section and isn't
+///   a DS or DNSKEY set (the library looks for its zone cut): the NS walk from its owner (an NSEC3
+///   set's parent; for a DS question, from the question's parent when the set is at or below it).
+/// - A denial whose authority sets are all unsigned and none a DS: the same walk from the question's
+///   name (from its parent for a DS question), which the library does when every authority set is
+///   judged insecure.
+/// - Last, an answer with no answer records whose closest SOA at or above the question's name, of
+///   at least two labels, is unsigned: that SOA's top two labels' SOA question, where the unsigned-zone
+///   proof starts when the library judges the denial insecure, and only while that proof has free
+///   slots to spare ([`DENIAL_PROOF_LEAVES`]).
+pub(crate) fn plan_keys(answer: &[u8], own: &(NameBuf, u16), proof_free: usize) -> Vec<Candidate> {
+    let Ok(s) = summarize(answer) else {
+        return Vec::new();
+    };
+    if s.header.flags.tc() || (s.rcode != rcode::NOERROR && s.rcode != rcode::NXDOMAIN) {
+        return Vec::new();
+    }
+    let Ok(all) = records(answer) else {
+        return Vec::new();
+    };
+    let mut sets: Vec<Set> = Vec::new();
+    let mut sigs: Vec<(Section, NameBuf, u16)> = Vec::new();
+    for r in all {
+        let Ok(r) = r else {
+            return Vec::new();
+        };
+        if r.is_opt() || r.rclass != 1 {
+            continue;
+        }
+        let mut name = NameBuf::default();
+        if read_name(answer, r.name_off, &mut name).is_err() {
+            return Vec::new();
+        }
+        if r.rtype == rtype::RRSIG {
+            let d = r.rdata(answer);
+            if d.len() < 2 || sigs.len() >= MAX_SETS {
+                return Vec::new();
+            }
+            sigs.push((r.section, name, u16::from_be_bytes([d[0], d[1]])));
+        } else if !sets
+            .iter()
+            .any(|x| x.section == r.section && x.rtype == r.rtype && x.name == name)
+        {
+            if sets.len() >= MAX_SETS {
+                return Vec::new();
+            }
+            sets.push(Set {
+                section: r.section,
+                name,
+                rtype: r.rtype,
+                signed: false,
+            });
+        }
+    }
+    for set in &mut sets {
+        set.signed = sigs
+            .iter()
+            .any(|(sec, n, t)| *sec == set.section && *t == set.rtype && *n == set.name);
+    }
+    let (qname, qtype) = *own;
+    let mut keys = Keys {
+        own,
+        out: Vec::new(),
+    };
+    for section in [Section::Answer, Section::Authority, Section::Additional] {
+        for set in sets.iter().filter(|x| {
+            x.section == section && !x.signed && x.rtype != rtype::DS && x.rtype != rtype::DNSKEY
+        }) {
+            let mut search = if set.rtype == rtype::NSEC3 {
+                parent(&set.name)
+            } else {
+                set.name
+            };
+            if qtype == rtype::DS && search.is_subdomain_of(&qname) {
+                search = parent(&qname);
+            }
+            keys.walk(&search);
+        }
+    }
+    let authority: Vec<&Set> = sets
+        .iter()
+        .filter(|x| x.section == Section::Authority)
+        .collect();
+    if !authority.is_empty() && authority.iter().all(|x| !x.signed && x.rtype != rtype::DS) {
+        let start = if qtype == rtype::DS {
+            parent(&qname)
+        } else {
+            qname
+        };
+        keys.walk(&start);
+    }
+    if s.answers == 0
+        && proof_free > DENIAL_PROOF_LEAVES
+        && let Some(hint) = authority
+            .iter()
+            .filter(|x| x.rtype == rtype::SOA && qname.is_subdomain_of(&x.name))
+            .max_by_key(|x| x.name.label_count())
+        && hint.name.label_count() >= 2
+        && !hint.signed
+    {
+        let mut apex = hint.name;
+        while apex.label_count() > 2 {
+            apex = parent(&apex);
+        }
+        keys.push(apex, rtype::SOA);
+    }
+    keys.out
 }
 
 #[cfg(test)]

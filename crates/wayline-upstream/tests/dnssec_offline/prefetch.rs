@@ -301,11 +301,43 @@ const DEPTH_OFF: [(&str, usize); 30] = [
     ("bogus-cname", 15),
 ];
 
-/// REQ: NFR-001, DNS-011 — the depth column of the timing bench for every shape of the question
-/// budget at a hop of 15 ms: today every question waits for the one before, so the chain is as long
-/// as the questions asked (the budget); the table is what the relay counts.
-#[tokio::test]
-async fn dns_011_offline_bench_depth_of_each_shape() {
+/// The same with the plan on: questions the library asks one after another that the plan asked
+/// together are one step.
+const DEPTH_ON: [(&str, usize); 30] = [
+    ("secure-root-cold", 2),
+    ("secure-cold", 6),
+    ("secure-warm", 1),
+    ("secure-zone-warm", 1),
+    ("secure-nxdomain", 1),
+    ("secure-nxdomain-cached", 0),
+    ("insecure-cold", 6),
+    ("insecure-tld-warm", 3),
+    ("insecure-zone-warm", 2),
+    ("insecure-proof", 5),
+    ("insecure-proven", 0),
+    ("insecure-denial-proven", 0),
+    ("nx-u-depth-2", 3),
+    ("nx-u-depth-5", 3),
+    ("nx-u-depth-10", 3),
+    ("nx-v.t-depth-2", 3),
+    ("nx-v.t-depth-5", 3),
+    ("nx-v.t-depth-10", 3),
+    ("cname-secure", 3),
+    ("cname-nodata-links", 7),
+    ("cname-two-links", 9),
+    ("cname-nxdomain-links", 7),
+    ("cname-misjudged-links", 11),
+    ("cname-unsigned-child", 10),
+    ("cname-into-unsigned", 4),
+    ("cname-order-u", 4),
+    ("cname-order-u.t", 5),
+    ("cname-three-in-unsigned", 3),
+    ("bogus-signature", 4),
+    ("bogus-cname", 15),
+];
+
+/// The longest chain of each shape at a hop of 15 ms, with the plan on or off.
+async fn depths(prefetch: bool) -> Vec<(&'static str, usize)> {
     let budget = Duration::from_secs(5);
     let z = Arc::new(zone());
     let bench = Bench::new(Hops::per_zone(Vec::new()), 0.0, 1, false);
@@ -317,32 +349,46 @@ async fn dns_011_offline_bench_depth_of_each_shape() {
         format!(". 3600 IN DNSKEY 257 3 15 {}\n", b64(&z.key[4..])),
     )
     .unwrap();
-    let (mut got, mut want) = (Vec::new(), Vec::new());
+    let mut got = Vec::new();
     for s in shapes() {
         let (v, g, _stats) = connect(addr, &anchors, members_of(s));
+        let v = v.with_prefetch(prefetch);
         bench.start_sample(false);
         warm_up(&v, &g, s, budget).await;
+        assert!(v.wait_prefetch_idle(Duration::from_secs(5)).await);
         bench.hops.uniform.store(15, Ordering::Relaxed);
         bench.start_sample(true);
         let r = v
             .resolve(&g, question(s.name, s.qtype), budget, true, false)
             .await;
+        assert!(v.wait_prefetch_idle(Duration::from_secs(5)).await);
         assert_eq!(r.ok().map(|r| r.verdict), Some(s.verdict), "{}", s.label);
         let (packets, depth) = (
             bench.packets.load(Ordering::Relaxed),
             bench.depth.load(Ordering::Relaxed),
         );
-        eprintln!("{:<26} {packets:>3} packets  chain {depth:>3}", s.label);
-        got.push((s.label, depth));
-        want.push(
-            DEPTH_OFF
-                .iter()
-                .copied()
-                .find(|(l, _)| *l == s.label)
-                .unwrap(),
+        eprintln!(
+            "{:<26} {} {packets:>3} packets  chain {depth:>3}",
+            s.label,
+            if prefetch { "on " } else { "off" }
         );
+        got.push((s.label, depth));
     }
-    assert_eq!(got, want);
+    got
+}
+
+/// REQ: NFR-001, DNS-011 — the depth column of the timing bench for every shape of the question
+/// budget at a hop of 15 ms: with the plan off every question waits for the one before, so the chain
+/// is as long as the questions asked (the budget); the tables are what the relay counts.
+#[tokio::test]
+async fn dns_011_offline_bench_depth_of_each_shape() {
+    assert_eq!(depths(false).await, DEPTH_OFF);
+}
+
+/// REQ: NFR-001, DNS-011 (ADR-230) — the same with the plan on: the chains the plan shortens.
+#[tokio::test]
+async fn dns_011_offline_prefetch_depth_of_each_shape() {
+    assert_eq!(depths(true).await, DEPTH_ON);
 }
 
 // REQ: DNS-011, NFR-001, NFR-004 (ADR-230) — a validation's plan claims questions before the library
@@ -959,4 +1005,817 @@ async fn dns_011_offline_prefetch_a_plan_leader_held_past_the_budget_leaves_the_
             "{what}: within two budgets, took {took:?}"
         );
     }
+}
+
+// REQ: DNS-011, NFR-001, NFR-004 (ADR-230) — what the plan claims from an answer: the questions the
+// validation library asks next for the unsigned owners of the answer (its walk to each zone cut), the
+// cut's proof, and nothing that would change a verdict: the same shapes with the plan on and off.
+
+/// A name in wire form, uncompressed.
+fn wire_name(name: &str) -> Vec<u8> {
+    let mut out = Vec::new();
+    for label in name.split('.').filter(|l| !l.is_empty()) {
+        out.push(u8::try_from(label.len()).unwrap());
+        out.extend(label.bytes());
+    }
+    out.push(0);
+    out
+}
+
+/// A record of a hand-made answer: its owner, type and RDATA.
+type Raw<'a> = (&'a str, u16, Vec<u8>);
+
+/// An unsigned record at `name` of type `qtype`.
+fn raw(name: &str, qtype: u16) -> Raw<'_> {
+    (name, qtype, vec![0, 0, 0, 0])
+}
+
+/// A signature over the `covered` records of `name`.
+fn sig(name: &str, covered: u16) -> Raw<'_> {
+    let mut rd = covered.to_be_bytes().to_vec();
+    rd.extend([0u8; 16]);
+    rd.extend(wire_name("t."));
+    rd.extend([0u8; 8]);
+    (name, rtype::RRSIG, rd)
+}
+
+/// A response to `qname` `qtype` with response code `rc` and these records of its answer, authority and
+/// additional sections, written by hand (names uncompressed): what the planner reads of an answer.
+fn raw_answer(rc: u8, qname: &str, qtype: u16, sections: [&[Raw<'_>]; 3]) -> Vec<u8> {
+    let mut m = vec![0x12, 0x34, 0x81, 0x80 | rc, 0, 1];
+    for s in sections {
+        m.extend(u16::try_from(s.len()).unwrap().to_be_bytes());
+    }
+    m.extend(wire_name(qname));
+    m.extend(qtype.to_be_bytes());
+    m.extend([0, 1]);
+    for (name, t, rd) in sections.iter().flat_map(|s| s.iter()) {
+        m.extend(wire_name(name));
+        m.extend(t.to_be_bytes());
+        m.extend([0, 1, 0, 0, 1, 0x2C]);
+        m.extend(u16::try_from(rd.len()).unwrap().to_be_bytes());
+        m.extend(rd);
+    }
+    m
+}
+
+/// The keys the plan claims for `answer` to `qname` `qtype`, as `name type` (the proof gate free).
+fn plan_of(answer: &[u8], qname: &str, qtype: u16) -> Vec<(String, u16)> {
+    plan_gated(answer, qname, qtype, 8)
+}
+
+/// [`plan_of`] with `free` slots of the unsigned-zone proof free.
+fn plan_gated(answer: &[u8], qname: &str, qtype: u16, free: usize) -> Vec<(String, u16)> {
+    wayline_upstream::dnssec::prefetch_keys_gated_for_tests(answer, qname, qtype, free)
+        .into_iter()
+        .map(|(name, t)| (name.display().to_string(), t))
+        .collect()
+}
+
+fn keys(list: &[(&str, u16)]) -> Vec<(String, u16)> {
+    list.iter().map(|(n_, t)| ((*n_).to_owned(), *t)).collect()
+}
+
+/// REQ: DNS-011 (ADR-230) — an unsigned record set is looked for a zone cut at its owner and at each
+/// ancestor with at least two labels (the library stops at the first with NS of its own, which the
+/// answer doesn't say): `x.l.v.t. A` unsigned is NS at `x.l.v.t`, `l.v.t`, `v.t`, and not at `t`
+/// (a top-level domain is left to the library); a signed set, and the DS and DNSKEY sets, are no
+/// walk.
+#[test]
+fn dns_011_offline_prefetch_plan_walks_an_unsigned_owner() {
+    let a = raw_answer(
+        0,
+        "x.l.v.t",
+        rtype::A,
+        [&[raw("x.l.v.t", rtype::A)], &[], &[]],
+    );
+    assert_eq!(
+        plan_of(&a, "x.l.v.t", rtype::A),
+        keys(&[
+            ("x.l.v.t", rtype::NS),
+            ("l.v.t", rtype::NS),
+            ("v.t", rtype::NS)
+        ])
+    );
+    let signed_set = raw_answer(
+        0,
+        "x.l.v.t",
+        rtype::A,
+        [
+            &[raw("x.l.v.t", rtype::A), sig("x.l.v.t", rtype::A)],
+            &[],
+            &[],
+        ],
+    );
+    assert!(
+        plan_of(&signed_set, "x.l.v.t", rtype::A).is_empty(),
+        "a signed set is no walk"
+    );
+    // A signature over another type isn't this set's.
+    let other = raw_answer(
+        0,
+        "x.l.v.t",
+        rtype::A,
+        [
+            &[raw("x.l.v.t", rtype::A), sig("x.l.v.t", rtype::AAAA)],
+            &[],
+            &[],
+        ],
+    );
+    assert_eq!(plan_of(&other, "x.l.v.t", rtype::A).len(), 3);
+    let keys_sets = raw_answer(
+        0,
+        "x.l.v.t",
+        rtype::A,
+        [
+            &[],
+            &[raw("v.t", rtype::DS), raw("v.t", rtype::DNSKEY)],
+            &[],
+        ],
+    );
+    assert!(
+        plan_of(&keys_sets, "x.l.v.t", rtype::A).is_empty(),
+        "DS and DNSKEY sets are no walk"
+    );
+}
+
+/// REQ: DNS-011 (ADR-230) — the sets of the answer are walked in the library's order, sections one after
+/// another and each by first appearance, without a question twice: answer, authority, additional.
+#[test]
+fn dns_011_offline_prefetch_plan_follows_the_librarys_order() {
+    let a = raw_answer(
+        0,
+        "x.v.t",
+        rtype::A,
+        [
+            &[
+                raw("x.v.t", rtype::A),
+                raw("y.u.t", rtype::A),
+                raw("x.v.t", rtype::A),
+            ],
+            &[raw("v.t", rtype::NS)],
+            &[raw("ns.u.t", rtype::A)],
+        ],
+    );
+    assert_eq!(
+        plan_of(&a, "x.v.t", rtype::A),
+        keys(&[
+            ("x.v.t", rtype::NS),
+            ("v.t", rtype::NS),
+            ("y.u.t", rtype::NS),
+            ("u.t", rtype::NS),
+            ("ns.u.t", rtype::NS),
+        ])
+    );
+}
+
+/// REQ: DNS-011 (ADR-230) — an NSEC3 set at an owner name looks for the cut at its parent; a name of
+/// one label is asked itself and its (1-label) ancestor is left to the library.
+#[test]
+fn dns_011_offline_prefetch_plan_nsec3_uses_its_parent_and_one_label_names_stand_alone() {
+    let a = raw_answer(
+        3,
+        "x.v.t",
+        rtype::A,
+        [&[], &[raw("abcd.v.t", rtype::NSEC3)], &[]],
+    );
+    assert_eq!(
+        plan_of(&a, "x.v.t", rtype::A)[0],
+        ("v.t".to_owned(), rtype::NS),
+        "the walk starts at the NSEC3 owner's parent"
+    );
+    let one = raw_answer(3, "nx.u", rtype::A, [&[], &[raw("u", rtype::SOA)], &[]]);
+    let plan = plan_of(&one, "nx.u", rtype::A);
+    assert_eq!(
+        plan[0],
+        ("u".to_owned(), rtype::NS),
+        "a one-label owner: its own NS"
+    );
+    assert!(
+        !plan[1..].iter().any(|(n_, _)| n_ == "t" || n_.is_empty()),
+        "no NS question at a one-label ancestor: {plan:?}"
+    );
+    let two = raw_answer(0, "a.u", rtype::A, [&[raw("a.u", rtype::A)], &[], &[]]);
+    assert_eq!(
+        plan_of(&two, "a.u", rtype::A),
+        keys(&[("a.u", rtype::NS)]),
+        "a.u. asks its own NS; u. is left to the library"
+    );
+}
+
+/// REQ: DNS-011 (ADR-230) — for a DS question, an unsigned record at or below the question's name
+/// looks for the cut from the question's parent (the library's special case for servers that answer
+/// a DS question from the child zone): `v.t. DS` answered with the child's unsigned SOA walks from
+/// `t`.
+#[test]
+fn dns_011_offline_prefetch_plan_a_ds_question_starts_at_the_parent() {
+    let a = raw_answer(0, "v.t", rtype::DS, [&[], &[raw("v.t", rtype::SOA)], &[]]);
+    let plan = plan_of(&a, "v.t", rtype::DS);
+    assert_eq!(
+        plan[0],
+        ("t".to_owned(), rtype::NS),
+        "from the parent: {plan:?}"
+    );
+    assert!(
+        !plan.contains(&("v.t".to_owned(), rtype::NS)),
+        "not from the question's own name: {plan:?}"
+    );
+}
+
+/// REQ: DNS-011 (ADR-230) — a denial whose authority sets are all unsigned (and none a DS) is also
+/// walked from the question's name, as the library does when every authority set is insecure:
+/// `a.b.nx.v.t. A` NXDOMAIN with an unsigned SOA at `v.t` is NS at `v.t` first, then at the name and
+/// each ancestor down to `v.t`; with a signed authority set it is not.
+#[test]
+fn dns_011_offline_prefetch_plan_an_insecure_denial_walks_from_the_question() {
+    let a = raw_answer(
+        3,
+        "a.b.nx.v.t",
+        rtype::A,
+        [&[], &[raw("v.t", rtype::SOA)], &[]],
+    );
+    assert_eq!(
+        plan_of(&a, "a.b.nx.v.t", rtype::A),
+        keys(&[
+            ("v.t", rtype::NS),
+            ("a.b.nx.v.t", rtype::NS),
+            ("b.nx.v.t", rtype::NS),
+            ("nx.v.t", rtype::NS),
+            ("v.t", rtype::SOA),
+        ])
+    );
+    let signed = raw_answer(
+        3,
+        "a.b.nx.v.t",
+        rtype::A,
+        [&[], &[raw("v.t", rtype::SOA), sig("v.t", rtype::SOA)], &[]],
+    );
+    assert_eq!(plan_of(&signed, "a.b.nx.v.t", rtype::A), []);
+}
+
+/// REQ: DNS-011 (ADR-230) — the SOA the unsigned-zone proof starts with is asked only for an unsigned
+/// SOA in the authority section of an answer with no answer records, with the proof's slots to spare
+/// (more than half free): a signed denial's SOA is no hint (one more question for every signed
+/// denial), and neither is a gate with 4 free.
+#[test]
+fn dns_011_offline_prefetch_plan_asks_the_proofs_soa_for_an_unsigned_hint_only() {
+    let unsigned = raw_answer(
+        3,
+        "a.nx.v.t",
+        rtype::A,
+        [&[], &[raw("v.t", rtype::SOA)], &[]],
+    );
+    let last = |plan: Vec<(String, u16)>| plan.last().cloned();
+    assert_eq!(
+        last(plan_of(&unsigned, "a.nx.v.t", rtype::A)),
+        Some(("v.t".to_owned(), rtype::SOA))
+    );
+    assert_eq!(
+        last(plan_gated(&unsigned, "a.nx.v.t", rtype::A, 4)),
+        Some(("nx.v.t".to_owned(), rtype::NS)),
+        "no SOA with the proof's slots half taken"
+    );
+    let deep = raw_answer(
+        3,
+        "a.nx.v.t",
+        rtype::A,
+        [&[], &[raw("nx.v.t", rtype::SOA)], &[]],
+    );
+    assert_eq!(
+        last(plan_of(&deep, "a.nx.v.t", rtype::A)),
+        Some(("v.t".to_owned(), rtype::SOA)),
+        "the proof's first level: the hint's top two labels"
+    );
+    let signed = raw_answer(
+        3,
+        "a.nx.v.t",
+        rtype::A,
+        [&[], &[raw("v.t", rtype::SOA), sig("v.t", rtype::SOA)], &[]],
+    );
+    assert_eq!(plan_of(&signed, "a.nx.v.t", rtype::A), []);
+    let with_answer = raw_answer(
+        0,
+        "a.nx.v.t",
+        rtype::A,
+        [&[raw("a.nx.v.t", rtype::A)], &[raw("v.t", rtype::SOA)], &[]],
+    );
+    assert!(
+        !plan_of(&with_answer, "a.nx.v.t", rtype::A).contains(&("v.t".to_owned(), rtype::SOA)),
+        "an answer with records starts no proof"
+    );
+}
+
+/// REQ: DNS-011 (ADR-230) — the walk is for the answer to the validation's own question only, never
+/// its own question again, and a truncated answer, a response code other than NOERROR and NXDOMAIN, and one
+/// that doesn't parse plan nothing.
+#[test]
+fn dns_011_offline_prefetch_plan_leaves_the_own_question_and_bad_answers_alone() {
+    let a = raw_answer(0, "v.t", rtype::NS, [&[raw("v.t", rtype::NS)], &[], &[]]);
+    assert!(
+        plan_of(&a, "v.t", rtype::NS).is_empty(),
+        "v.t. NS is the validation's own question"
+    );
+    let servfail = raw_answer(2, "x.v.t", rtype::A, [&[raw("x.v.t", rtype::A)], &[], &[]]);
+    assert_eq!(plan_of(&servfail, "x.v.t", rtype::A), []);
+    let mut truncated = raw_answer(0, "x.v.t", rtype::A, [&[raw("x.v.t", rtype::A)], &[], &[]]);
+    truncated[2] |= 0x02;
+    assert_eq!(plan_of(&truncated, "x.v.t", rtype::A), []);
+    assert_eq!(plan_of(&[1, 2, 3], "x.v.t", rtype::A), []);
+}
+
+/// What a validation came to, as the plan on and off are compared: its verdict (none: no answer),
+/// the reason code, the response code, the member named, the member a retry came from, the AD bit and
+/// the record sets of the answer (TTLs left out).
+#[derive(Debug, PartialEq)]
+struct Outcome {
+    verdict: Option<Verdict>,
+    ede: u16,
+    rcode: Option<u16>,
+    upstream: u16,
+    retried_from: u16,
+    authentic: bool,
+    sets: Vec<String>,
+}
+
+fn outcome(
+    r: &Result<wayline_upstream::dnssec::Validated, wayline_upstream::ResolveError>,
+) -> Outcome {
+    let Ok(v) = r else {
+        return Outcome {
+            verdict: None,
+            ede: 0,
+            rcode: None,
+            upstream: 0,
+            retried_from: 0,
+            authentic: false,
+            sets: Vec::new(),
+        };
+    };
+    let m = Message::from_vec(&v.bytes).ok();
+    let mut sets: Vec<String> = m
+        .iter()
+        .flat_map(|m| {
+            [
+                ("answer", &m.answers),
+                ("authority", &m.authorities),
+                ("additional", &m.additionals),
+            ]
+            .into_iter()
+            .flat_map(|(section, records)| {
+                records.iter().map(move |r| {
+                    format!("{section} {} {:?} {:?}", r.name, r.record_type(), r.data)
+                })
+            })
+            .collect::<Vec<_>>()
+        })
+        .collect();
+    sets.sort();
+    Outcome {
+        verdict: Some(v.verdict),
+        ede: v.ede,
+        rcode: m.as_ref().map(|m| u16::from(m.metadata.response_code)),
+        upstream: v.upstream_id,
+        retried_from: v.retried_from,
+        authentic: m.as_ref().is_some_and(|m| m.metadata.authentic_data),
+        sets,
+    }
+}
+
+/// `s` asked of a fresh validator with the plan on or off: what it came to, and the upstream questions
+/// of its own question (leftover ones of the plan waited for).
+async fn shape_outcome(s: &Shape, z: &Arc<Zone>, prefetch: bool) -> (Outcome, usize) {
+    let budget = Duration::from_secs(5);
+    let (v, g, asked, _stats, _dir) = setup_members(Arc::clone(z), members_of(s)).await;
+    let v = v.with_prefetch(prefetch);
+    warm_up(&v, &g, s, budget).await;
+    assert!(v.wait_prefetch_idle(Duration::from_secs(5)).await);
+    let before = asked.load(Ordering::Relaxed);
+    let r = v
+        .resolve(&g, question(s.name, s.qtype), budget, true, false)
+        .await;
+    assert!(v.wait_prefetch_idle(Duration::from_secs(5)).await);
+    (outcome(&r), asked.load(Ordering::Relaxed) - before)
+}
+
+/// REQ: DNS-011, NFR-001, NFR-004 (ADR-230) — the plan changes when questions are asked, never what a
+/// validation comes to: every one of the 30 shapes of the question budget with the plan on and off
+/// gives the same verdict, reason code, response code, member, AD bit and record sets (TTLs left
+/// out), and the plan asks the budget's questions, no more (a row that goes up means a rule of the
+/// plan is wrong for it).
+#[tokio::test]
+async fn dns_011_offline_prefetch_matches_the_sequential_walk_on_every_shape() {
+    let (mut different, mut counts) = (Vec::new(), Vec::new());
+    // One zone for both: its signatures are part of the record sets compared.
+    let z = Arc::new(zone());
+    for s in shapes() {
+        let (off, off_questions) = shape_outcome(s, &z, false).await;
+        let (on, on_questions) = shape_outcome(s, &z, true).await;
+        eprintln!(
+            "{:<26} off {off_questions:>3}  on {on_questions:>3}  {:?}",
+            s.label, on.verdict
+        );
+        if off != on {
+            different.push(format!("{}: off {off:?}, on {on:?}", s.label));
+        }
+        if (off_questions, on_questions) != (s.questions, s.questions) {
+            counts.push((s.label, s.questions, off_questions, on_questions));
+            // What the plan asked that the library alone doesn't (a multiset difference).
+            let (off_list, _, _) = walked(s, false).await;
+            let (on_list, _, _) = walked(s, true).await;
+            let mut rest = off_list.clone();
+            let extra: Vec<&(String, u16)> = on_list
+                .iter()
+                .filter(|k| match rest.iter().position(|o| o == *k) {
+                    Some(i) => {
+                        rest.remove(i);
+                        false
+                    }
+                    None => true,
+                })
+                .collect();
+            eprintln!(
+                "{}: asked with the plan beyond the library's own: {extra:?}\n  off {off_list:?}\n  on {on_list:?}",
+                s.label
+            );
+        }
+    }
+    assert!(different.is_empty(), "shapes that differ: {different:#?}");
+    assert!(
+        counts.is_empty(),
+        "(label, budget, off, on) questions that differ from the budget: {counts:?}"
+    );
+}
+
+/// The questions the validation library asked for `s`'s question with the plan off, in order (what a
+/// relay in front of the fake upstream saw after the shape's warm-up), the questions the warm-up asked,
+/// and the answer to the shape's own question.
+async fn walked_by_the_library(s: &Shape) -> (Vec<(String, u16)>, Vec<(String, u16)>, Vec<u8>) {
+    walked(s, false).await
+}
+
+/// [`walked_by_the_library`] with the plan on or off.
+async fn walked(s: &Shape, prefetch: bool) -> (Vec<(String, u16)>, Vec<(String, u16)>, Vec<u8>) {
+    let budget = Duration::from_secs(5);
+    let z = Arc::new(zone());
+    let server = serve(Arc::clone(&z), Arc::new(AtomicUsize::new(0))).await;
+    let seen: Arc<std::sync::Mutex<Vec<(String, u16)>>> = Arc::default();
+    let own: Arc<std::sync::Mutex<Option<Vec<u8>>>> = Arc::default();
+    let (name, qtype) = (n(&format!("{}.", s.name)), RecordType::from(s.qtype));
+    let (log, answers) = (Arc::clone(&seen), Arc::clone(&own));
+    let relay = member_lagged(
+        server,
+        Arc::new(move |m: &mut Message| {
+            if let Some(q) = m.queries.first() {
+                log.lock()
+                    .unwrap()
+                    .push((q.name().to_ascii(), u16::from(q.query_type())));
+                if *q.name() == name && q.query_type() == qtype {
+                    answers
+                        .lock()
+                        .unwrap()
+                        .get_or_insert_with(|| m.to_vec().unwrap());
+                }
+            }
+            true
+        }),
+        Arc::new(|_: &Message| 0),
+    )
+    .await;
+    let (v, _stats, _dir) = validator_of(&z);
+    let v = v.with_prefetch(prefetch);
+    let g = group_at(&vec![relay.addr; members_of(s)], Strategy::Failover);
+    warm_up(&v, &g, s, budget).await;
+    let mark = seen.lock().unwrap().len();
+    // The answer to the shape's own question is the one after the warm-up.
+    own.lock().unwrap().take();
+    let _ = v
+        .resolve(&g, question(s.name, s.qtype), budget, true, false)
+        .await;
+    let all = seen.lock().unwrap().clone();
+    let answer = own.lock().unwrap().clone().unwrap_or_default();
+    (all[mark..].to_vec(), all[..mark].to_vec(), answer)
+}
+
+/// Whether `plan` is a subsequence of `asked`.
+fn in_order(plan: &[(String, u16)], asked: &[(String, u16)]) -> bool {
+    let mut rest = asked.iter();
+    plan.iter().all(|k| rest.any(|a| a == k))
+}
+
+/// REQ: DNS-011, NFR-001 (ADR-230) — the plan predicts the library's walk: on every shape of the
+/// question budget the keys the plan works out from the answer (those the warm-up didn't keep) are,
+/// in order, questions the library really asked with the plan off: no waste on the corpus. A change of
+/// the validation library (a bump) that changes its walk shows here.
+#[tokio::test]
+async fn dns_011_offline_prefetch_predicts_the_librarys_walk() {
+    let mut waste = Vec::new();
+    for s in shapes() {
+        let (asked, warm, answer) = walked_by_the_library(s).await;
+        let plan: Vec<(String, u16)> =
+            wayline_upstream::dnssec::prefetch_keys_for_tests(&answer, s.name, s.qtype)
+                .into_iter()
+                .map(|(name, t)| (format!("{}.", name.display()), t))
+                .filter(|k| !warm.contains(k))
+                .collect();
+        eprintln!("{:<26} plan {plan:?}", s.label);
+        if !in_order(&plan, &asked) {
+            waste.push(format!("{}: plan {plan:?} asked {asked:?}", s.label));
+        }
+    }
+    assert!(waste.is_empty(), "keys the library didn't ask: {waste:#?}");
+}
+
+/// What the faults of the fault table do to the answer to a question.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Fault {
+    /// The answer is held back past the query budget.
+    Held,
+    ServFail,
+    /// No answer comes.
+    Dropped,
+    /// The answer says there are no records.
+    Lie,
+    Truncated,
+}
+
+const FAULTS: [Fault; 5] = [
+    Fault::Held,
+    Fault::ServFail,
+    Fault::Dropped,
+    Fault::Lie,
+    Fault::Truncated,
+];
+
+/// The budget of the fault table: a held answer is held 250 ms.
+const FAULT_BUDGET: Duration = Duration::from_millis(200);
+
+/// A relay's edit and lag that apply `faults` (by the question's name, with its trailing dot, and
+/// type) to the answers, and hold back every answer by `lag_ms(name, type)` more.
+fn faulty(
+    faults: Vec<((String, u16), Fault)>,
+    lag_ms: impl Fn(&str, u16) -> u64 + Send + Sync + 'static,
+) -> (Edit, Lag) {
+    let find = move |m: &Message| {
+        let q = m.queries.first()?;
+        let key = (q.name().to_ascii(), u16::from(q.query_type()));
+        faults
+            .iter()
+            .find(|(k, _)| *k == key)
+            .map(|(_, f)| (*f, key))
+    };
+    let find = Arc::new(find);
+    let for_lag = Arc::clone(&find);
+    let lag: Lag = Arc::new(move |m: &Message| {
+        let q = m.queries.first();
+        let base = q.map_or(0, |q| {
+            lag_ms(&q.name().to_ascii(), u16::from(q.query_type()))
+        });
+        match (*for_lag)(m) {
+            Some((Fault::Held, _)) => base + 250,
+            _ => base,
+        }
+    });
+    let edit: Edit = Arc::new(move |m: &mut Message| match (*find)(m) {
+        Some((Fault::ServFail, _)) => {
+            m.metadata.response_code = ResponseCode::ServFail;
+            m.answers.clear();
+            m.authorities.clear();
+            m.additionals.clear();
+            true
+        }
+        Some((Fault::Dropped, _)) => false,
+        Some((Fault::Lie, _)) => {
+            m.metadata.response_code = ResponseCode::NoError;
+            m.answers.clear();
+            m.authorities.clear();
+            true
+        }
+        Some((Fault::Truncated, _)) => {
+            m.metadata.truncation = true;
+            m.answers.clear();
+            m.authorities.clear();
+            true
+        }
+        _ => true,
+    });
+    (edit, lag)
+}
+
+/// What `s`'s question comes to through a fresh validator and one member that applies `faults`, with
+/// the plan on or off: the verdict, or none.
+async fn faulted(
+    s: &Shape,
+    faults: Vec<((String, u16), Fault)>,
+    lag_ms: impl Fn(&str, u16) -> u64 + Send + Sync + 'static,
+    prefetch: bool,
+) -> Option<Verdict> {
+    let z = Arc::new(zone());
+    let server = serve(Arc::clone(&z), Arc::new(AtomicUsize::new(0))).await;
+    let (edit, lag) = faulty(faults, lag_ms);
+    let relay = member_lagged(server, edit, lag).await;
+    let (v, _stats, _dir) = validator_of(&z);
+    let v = v.with_prefetch(prefetch);
+    let g = group_at(&[relay.addr], Strategy::Failover);
+    // The keys of the root and `t.` first, as a node that has been running has them.
+    if !s.before.is_empty() {
+        for &(name, qtype) in s.before {
+            let _ = v
+                .resolve(
+                    &g,
+                    question(name, qtype),
+                    Duration::from_secs(5),
+                    true,
+                    false,
+                )
+                .await;
+        }
+    }
+    let r = v
+        .resolve(&g, question(s.name, s.qtype), FAULT_BUDGET, true, false)
+        .await;
+    let _ = v.wait_prefetch_idle(Duration::from_secs(5)).await;
+    r.ok().map(|r| r.verdict)
+}
+
+/// A question of a shape a fault can hit: what it is called in the table, its name and its type.
+type Position = (&'static str, &'static str, u16);
+
+/// A shape of the fault table and its positions.
+type FaultRow = (&'static str, Vec<Position>);
+
+/// The positions of the fault table, by row: the questions each shape asks that a fault can hit.
+fn fault_positions() -> Vec<FaultRow> {
+    vec![
+        (
+            "nx-v.t-depth-5",
+            vec![
+                ("the question", "a.b.c.nope.nx.v.t.", rtype::A),
+                ("first NS", "a.b.c.nope.nx.v.t.", rtype::NS),
+                ("last NS", "nx.v.t.", rtype::NS),
+                ("apex NS", "v.t.", rtype::NS),
+                ("DS of the cut", "v.t.", rtype::DS),
+                ("SOA hint", "v.t.", rtype::SOA),
+            ],
+        ),
+        (
+            "secure-cold",
+            vec![
+                ("the question", "www.s.t.", rtype::A),
+                ("a DNSKEY", "s.t.", rtype::DNSKEY),
+                ("a chain DS", "s.t.", rtype::DS),
+                ("the TLD's DNSKEY", "t.", rtype::DNSKEY),
+                ("the TLD's DS", "t.", rtype::DS),
+            ],
+        ),
+    ]
+}
+
+/// REQ: DNS-011, NFR-004 (ADR-230) — every fault at every position of a walk comes to the same verdict
+/// class with the plan on as off: a question of the walk held past the budget, answered SERVFAIL,
+/// dropped, answered with a lie (no records) or truncated, each of the two rows' positions; a plan
+/// that is better than today's would be listed in `BETTER` with why (none is).
+#[tokio::test]
+async fn dns_011_offline_prefetch_faults_at_every_position_leave_the_verdict_class() {
+    let mut worse = Vec::new();
+    for (row, positions) in fault_positions() {
+        let s = shapes().find(|s| s.label == row).unwrap();
+        for (position, name, qtype) in positions {
+            for fault in FAULTS {
+                let faults = vec![((name.to_owned(), qtype), fault)];
+                let off = faulted(s, faults.clone(), |_, _| 0, false).await;
+                let on = faulted(s, faults, |_, _| 0, true).await;
+                eprintln!("{row:<16} {position:<18} {fault:?}: off {off:?} on {on:?}");
+                if off != on {
+                    worse.push(format!(
+                        "{row} {position} {fault:?}: off {off:?}, on {on:?}"
+                    ));
+                }
+            }
+        }
+    }
+    assert!(
+        worse.is_empty(),
+        "plan on differs from plan off: {worse:#?}"
+    );
+}
+
+/// REQ: DNS-011, NFR-004 (ADR-230) — a seeded generator of faults: for each seed, the questions of a
+/// validation of `a.b.c.nope.nx.v.t. A` with the plan off are recorded, a few of them (by identity: the
+/// same questions fail in both runs) get a fault, and every answer is held back 0 to 4 ms (also by
+/// identity); the verdict class with the plan on is the plan off's. `DNSSEC_PREFETCH_SEEDS` seeds run
+/// (40; 1,000 in the ignored run); the seed is in the failure.
+async fn generated(seeds: u64) {
+    let s = shapes().find(|s| s.label == "nx-v.t-depth-5").unwrap();
+    let mut worse = Vec::new();
+    for seed in 1..=seeds {
+        let lag = move |name: &str, qtype: u16| {
+            let mut h = seed ^ u64::from(qtype);
+            for b in name.bytes() {
+                h = h.rotate_left(5) ^ u64::from(b);
+                h = h.wrapping_mul(0x0100_0000_01B3);
+            }
+            SplitMix64(h).draw() % 5
+        };
+        let (asked, _, _) = walked_by_the_library(s).await;
+        let mut rng = SplitMix64(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        let mut faults: Vec<((String, u16), Fault)> = Vec::new();
+        for k in &asked {
+            if rng.draw().is_multiple_of(8) {
+                let f = FAULTS[usize::try_from(rng.draw() % 5).unwrap()];
+                faults.push((k.clone(), f));
+            }
+        }
+        let off = faulted(s, faults.clone(), lag, false).await;
+        let on = faulted(s, faults.clone(), lag, true).await;
+        if off != on {
+            worse.push(format!(
+                "seed {seed}: faults {faults:?}: off {off:?}, on {on:?}"
+            ));
+        }
+    }
+    assert!(
+        worse.is_empty(),
+        "plan on differs from plan off: {worse:#?}"
+    );
+}
+
+/// REQ: DNS-011, NFR-004 (ADR-230) — 40 seeds of the generator above.
+#[tokio::test]
+async fn dns_011_offline_prefetch_generated_faults_leave_the_verdict_class() {
+    generated(40).await;
+}
+
+/// REQ: DNS-011, NFR-004 (ADR-230) — 1,000 seeds of the generator above (`--ignored`).
+#[tokio::test]
+#[ignore = "1,000 seeds: run with --ignored"]
+async fn dns_011_offline_prefetch_generated_faults_leave_the_verdict_class_1000_seeds() {
+    generated(1000).await;
+}
+
+/// REQ: NFR-001, NFR-004 (ADR-230) — what a plan sends to a recursive upstream is bounded: the plan's
+/// questions are at most a window at once beside the library's own (at most 9 at the relay), and
+/// the packets a recursive upstream would send for them (1 + the labels below the zone's apex for
+/// an NS question) are, beyond today's, at most 11 for each question asked and not used. Over every
+/// shape, and `nx-v.t-depth-10`'s ten-deep walk in particular.
+#[tokio::test]
+async fn dns_011_offline_prefetch_packets_on_the_recursive_path_are_bounded() {
+    let z = Arc::new(zone());
+    let bench = Bench::new(Hops::per_zone(Vec::new()), 0.0, 1, true);
+    let addr = serve_apart(Arc::clone(&z), Arc::clone(&bench));
+    let dir = tempfile::tempdir().unwrap();
+    let anchors = dir.path().join("root.key");
+    std::fs::write(
+        &anchors,
+        format!(". 3600 IN DNSKEY 257 3 15 {}\n", b64(&z.key[4..])),
+    )
+    .unwrap();
+    let budget = Duration::from_secs(5);
+    let mut bad = Vec::new();
+    for s in shapes() {
+        let mut modelled = [0usize; 2];
+        let (mut asked_used, mut peak) = ((0u64, 0u64), 0);
+        for (i, on) in [false, true].into_iter().enumerate() {
+            let (v, g, stats) = connect(addr, &anchors, members_of(s));
+            let v = v.with_prefetch(on);
+            bench.start_sample(false);
+            warm_up(&v, &g, s, budget).await;
+            assert!(v.wait_prefetch_idle(Duration::from_secs(5)).await);
+            bench.hops.uniform.store(15, Ordering::Relaxed);
+            bench.start_sample(true);
+            let _ = v
+                .resolve(&g, question(s.name, s.qtype), budget, true, false)
+                .await;
+            assert!(v.wait_prefetch_idle(Duration::from_secs(5)).await);
+            modelled[i] = bench.modelled.load(Ordering::Relaxed);
+            if on {
+                peak = bench.peak.load(Ordering::Relaxed);
+                let mut asked = 0;
+                let mut used = 0;
+                for ty in PrefetchType::ALL {
+                    asked += stats.prefetch_of(ty, PrefetchResult::Asked);
+                    used += stats.prefetch_of(ty, PrefetchResult::Used);
+                }
+                asked_used = (asked, used);
+            }
+        }
+        let (asked, used) = asked_used;
+        let extra = modelled[1].saturating_sub(modelled[0]);
+        eprintln!(
+            "{:<26} modelled off {} on {}  asked {asked} used {used}  peak {peak}",
+            s.label, modelled[0], modelled[1]
+        );
+        if modelled[1] > 16 * 11
+            || u64::try_from(extra).unwrap() > 11 * asked.saturating_sub(used)
+            || peak > 9
+        {
+            bad.push(format!(
+                "{}: modelled {modelled:?}, asked {asked}, used {used}, peak {peak}",
+                s.label
+            ));
+        }
+    }
+    assert!(
+        bad.is_empty(),
+        "packets or questions out of bounds: {bad:#?}"
+    );
 }

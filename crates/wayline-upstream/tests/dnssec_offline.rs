@@ -1582,7 +1582,7 @@ async fn setup_zone(
     )
     .unwrap();
     let stats = Arc::new(Stats::default());
-    let mut v = Validator::new(&[], Arc::clone(&stats));
+    let mut v = Validator::new(&[], Arc::clone(&stats)).with_prefetch(prefetch_on());
     if anchor {
         v = v.with_anchors_file(Some(anchors.to_str().unwrap()));
     }
@@ -1624,6 +1624,7 @@ async fn warm_tld(v: &Validator, g: &Arc<Group>) {
         .await
         .unwrap();
     assert_eq!(r.verdict, Verdict::Secure, "x.t. A, signed");
+    assert!(v.wait_prefetch_idle(Duration::from_secs(5)).await);
 }
 
 /// REQ: DNS-011 — secure answers (AD for DO clients), signed NODATA and NXDOMAIN, a forged
@@ -4154,6 +4155,9 @@ async fn warm_up(v: &Validator, g: &Arc<Group>, s: &Shape, budget: Duration) {
             .await;
         assert!(r.is_ok(), "{}: {name} {qtype} first: {r:?}", s.label);
     }
+    // A question of a plan still out ends before the count that follows starts (nothing the
+    // warm-up asked is in the sample).
+    assert!(v.wait_prefetch_idle(Duration::from_secs(5)).await);
 }
 
 /// The question budget of `shapes`, each on a fresh validator and fake upstream (through the
@@ -4170,6 +4174,8 @@ async fn check_question_budget(shapes: &[Shape]) {
         let r = v
             .resolve(&g, question(s.name, s.qtype), budget, true, false)
             .await;
+        // A question of the plan the library didn't ask ends on its own: wait for it before counting.
+        assert!(v.wait_prefetch_idle(Duration::from_secs(5)).await);
         let questions = asked.load(Ordering::Relaxed) - before;
         let verdict = r.ok().map(|r| r.verdict);
         eprintln!(
@@ -4242,6 +4248,8 @@ async fn obs_001_offline_validation_counts_its_questions_by_type() {
         let _ = v
             .resolve(&g, question(s.name, s.qtype), budget, true, false)
             .await;
+        // A question of the plan the library didn't ask ends on its own: wait for it before counting.
+        assert!(v.wait_prefetch_idle(Duration::from_secs(5)).await);
         let questions = asked.load(Ordering::Relaxed) - before;
         let now = question_counts(&stats);
         let by_kind: Vec<u64> = now.iter().zip(counted).map(|(n, c)| n - c).collect();
@@ -5105,7 +5113,7 @@ fn connect(
     // `DNSSEC_BENCH_PREFETCH=0` times the validator with its prefetch off (the control of a run).
     let v = Validator::new(&[], Arc::clone(&stats))
         .with_anchors_file(anchors.to_str())
-        .with_prefetch(bench_setting("DNSSEC_BENCH_PREFETCH", "1") != "0");
+        .with_prefetch(prefetch_on() && bench_setting("DNSSEC_BENCH_PREFETCH", "1") != "0");
     if members > 1 {
         return (v, group_at(&vec![addr; members], Strategy::Failover), stats);
     }
@@ -5120,6 +5128,15 @@ fn connect(
     .unwrap();
     let group = Group::new("default", vec![Arc::new(up)], Strategy::Failover);
     (v, Arc::new(group), stats)
+}
+
+/// REQ: DNS-011 (ADR-230) — whether the validators of these tests prefetch: yes, unless
+/// `WAYLINE_TEST_DNSSEC_PREFETCH=0` (CI runs the whole binary both ways: the verdicts and the
+/// question budget are the same).
+fn prefetch_on() -> bool {
+    std::env::var("WAYLINE_TEST_DNSSEC_PREFETCH")
+        .ok()
+        .is_none_or(|v| v != "0")
 }
 
 /// A setting of the timing bench, from the environment, or `default`.
@@ -5314,6 +5331,8 @@ async fn dns_011_offline_validated_miss_timing() {
                 if i > 0 {
                     took.push(t0.elapsed());
                 }
+                // Questions of the plan still out are counted once they end (never in the time).
+                let _ = v.wait_prefetch_idle(Duration::from_secs(2)).await;
                 questions.push(questions_total(&stats) - counted);
                 packets.push(bench.packets.load(Ordering::Relaxed));
                 peak.push(bench.peak.load(Ordering::Relaxed));
@@ -5425,6 +5444,7 @@ async fn dns_011_offline_validated_burst_timing() {
         }))
         .await;
         let wall = t0.elapsed();
+        let _ = v.wait_prefetch_idle(Duration::from_secs(5)).await;
         bench.armed.store(false, Ordering::Relaxed);
         let failed = done
             .iter()
@@ -5717,7 +5737,9 @@ fn validator_of(z: &Zone) -> (Validator, Arc<Stats>, tempfile::TempDir) {
     )
     .unwrap();
     let stats = Arc::new(Stats::default());
-    let v = Validator::new(&[], Arc::clone(&stats)).with_anchors_file(anchors.to_str());
+    let v = Validator::new(&[], Arc::clone(&stats))
+        .with_anchors_file(anchors.to_str())
+        .with_prefetch(prefetch_on());
     (v, stats, dir)
 }
 

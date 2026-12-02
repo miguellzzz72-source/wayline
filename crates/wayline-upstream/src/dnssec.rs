@@ -1364,6 +1364,7 @@ impl Validator {
                     deadline: ask.deadline,
                 },
                 own: (ask.q.name, ask.q.qtype),
+                proof_free: self.proofs.slots.available_permits(),
                 test_keys: Arc::clone(&self.prefetch_keys),
             })
         })
@@ -1661,7 +1662,31 @@ const MAX_PROOFS: usize = 8;
 /// REQ: DNS-011, NFR-004 (ADR-203) — the unsigned-zone proof slots a denial's proof
 /// leaves free once it has its own: half of them, for the proofs that rescue an answer. So it
 /// starts only while more than half are free.
-const DENIAL_PROOF_LEAVES: usize = MAX_PROOFS / 2;
+pub(crate) const DENIAL_PROOF_LEAVES: usize = MAX_PROOFS / 2;
+/// Test support (`tests/`): the keys a validation's plan claims for `answer`, an answer to `qname`
+/// `qtype`, in order (ADR-230), with every slot of the unsigned-zone proof free.
+#[doc(hidden)]
+pub fn prefetch_keys_for_tests(answer: &[u8], qname: &str, qtype: u16) -> Vec<(NameBuf, u16)> {
+    prefetch_keys_gated_for_tests(answer, qname, qtype, MAX_PROOFS)
+}
+
+/// [`prefetch_keys_for_tests`] with `free` slots of the unsigned-zone proof free.
+#[doc(hidden)]
+pub fn prefetch_keys_gated_for_tests(
+    answer: &[u8],
+    qname: &str,
+    qtype: u16,
+    free: usize,
+) -> Vec<(NameBuf, u16)> {
+    let Ok(name) = NameBuf::from_presentation(qname) else {
+        return Vec::new();
+    };
+    crate::dnssec_prefetch::plan_keys(answer, &(name, qtype), free)
+        .into_iter()
+        .map(|c| (*c.key.name(), c.key.qtype()))
+        .collect()
+}
+
 /// REQ: DNS-011, NFR-004 (ADR-188) — link-by-link validations running at once, on slots of their
 /// own: the unsigned-zone proofs their links need take one of `MAX_PROOFS`. One that finds no slot
 /// is "not proven".
