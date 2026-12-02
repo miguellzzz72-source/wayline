@@ -159,8 +159,9 @@ pub struct JoinResponse {
     pub ca_pem: String,
     pub primary_urls: Vec<String>,
     /// The node ID in the certificate of the node that answered, set by the joining side
-    /// ([`crate::net::join`]); not part of the wire format.
-    #[serde(default, skip_serializing)]
+    /// ([`crate::net::join`]). It is never sent and never read: an `issuer` in an answer is
+    /// ignored.
+    #[serde(skip)]
     pub issuer: String,
 }
 

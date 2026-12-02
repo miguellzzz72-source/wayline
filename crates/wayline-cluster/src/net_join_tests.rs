@@ -699,8 +699,9 @@ fn clu_001_a_join_request_cannot_choose_the_node_id_in_its_certificate() {
 }
 
 /// REQ: CLU-001 (ADR-228) — what the joining side puts in `issuer` is the certificate's node ID and
-/// nothing the answer says: an answer that carries an `issuer` of its own loses it, and a certificate
-/// that names no node leaves the field empty.
+/// nothing the answer says: an `issuer` in an answer is not read at all (the field is skipped in both
+/// directions), the joining side sets it from the certificate, and a certificate that names no node
+/// leaves it empty.
 #[test]
 fn clu_001_the_issuer_comes_from_the_certificate_and_not_from_the_answer() {
     let dir = tempfile::tempdir().unwrap();
@@ -714,7 +715,12 @@ fn clu_001_the_issuer_comes_from_the_certificate_and_not_from_the_answer() {
     let resp = id.accept_join(&join_request(SECRET), Some(SECRET)).unwrap();
     let mut wire: serde_json::Value = serde_json::to_value(&resp).unwrap();
     wire["issuer"] = "someone-elses-id".into();
-    let answer: crate::node::JoinResponse = serde_json::from_value(wire).unwrap();
+    // The bytes a hostile answer would send, parsed as `join_one` parses them.
+    let bytes = serde_json::to_vec(&wire).unwrap();
+    assert!(String::from_utf8_lossy(&bytes).contains("someone-elses-id"));
+    let answer: crate::node::JoinResponse = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(answer.issuer, "", "an issuer in an answer is not read");
+    assert_eq!(answer.node_id, resp.node_id, "the rest of the answer is");
     assert_eq!(
         with_issuer(answer.clone(), Some("0123456789abcdef".into())).issuer,
         "0123456789abcdef"
