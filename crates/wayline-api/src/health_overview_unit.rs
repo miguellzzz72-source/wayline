@@ -1232,6 +1232,11 @@ fn obs_040_events_from_parts_are_checked() {
     assert!(o.events.iter().all(|e| e.node.as_deref() == Some("b")));
 }
 
+/// Pages of the web UI's route table that no marker opens: the dashboard is the page the charts
+/// are on, so a marker's link to it would open the page the reader is already on; the Service
+/// health page is the page the markers are shown on.
+const NO_MARKER_OPENS: &[&str] = &["/", "/health"];
+
 /// The web UI's pages as `ui/src/App.svelte` lists them: the `path: '/…'` entries of its route
 /// table, and the routes its page switch handles before the table (full-screen displays).
 fn ui_routes() -> (Vec<String>, Vec<String>) {
@@ -1290,7 +1295,10 @@ const PRODUCED_LINKS: &[&str] = &[
 #[allow(clippy::too_many_lines)] // one list of links, grouped by what is wrong with them
 fn obs_040_marker_links_open_only_the_apps_own_pages() {
     let (table, full_screen) = ui_routes();
-    let pages: Vec<&String> = table.iter().filter(|p| p.as_str() != "/").collect();
+    let pages: Vec<&String> = table
+        .iter()
+        .filter(|p| !NO_MARKER_OPENS.contains(&p.as_str()))
+        .collect();
     assert!(pages.len() >= 15, "the route table was read: {table:?}");
     for p in pages {
         for link in [format!("#{p}"), format!("#{p}?tab=system")] {
@@ -1316,6 +1324,7 @@ fn obs_040_marker_links_open_only_the_apps_own_pages() {
         "",
         "#",
         "#/",
+        "#/health",
         "#?",
         "#/cluster?",
         "#/cluster?#",
@@ -1492,10 +1501,6 @@ fn obs_045_an_over_long_marker_link_is_dropped_not_cut() {
 // `links::ROUTES` (or named here as one no marker opens).
 #[test]
 fn obs_040_the_marker_link_pages_are_the_web_uis_routes() {
-    // Pages no marker opens: the dashboard is the page the charts are on, so a marker's link to
-    // it would open the page the reader is already on; the Service health page is the page the
-    // markers are shown on.
-    const NO_MARKER_OPENS: &[&str] = &["/", "/health"];
     // Routes handled before the table: the displays for a wall monitor, without the navigation.
     const FULL_SCREEN: &[&str] = &["/display", "/wall"];
     let (table, outside) = ui_routes();
