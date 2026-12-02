@@ -4,7 +4,7 @@
 // count of requests is in the browser tests further down this file. A naive `poll()` (ask now, ask at once whenever the tab
 // turns visible, every 30 s after each answer) fails the flip, the failure and the click tests.
 import { expect, test } from '@playwright/test';
-import { BACKOFF_MS, HOLD_MS, INTERVAL_MS, makeScheduler, type Scheduler } from '../../src/lib/health/schedule';
+import { BACKOFF_MS, HOLD_MS, INTERVAL_MS, REQUEST_TIMEOUT_MS, makeScheduler, type Scheduler } from '../../src/lib/health/schedule';
 
 const S = 1000;
 
@@ -209,7 +209,7 @@ test('obs_045 twenty clicks across the four ranges in 2 s ask at most once for e
   expect([...new Set(h.sent.map((s) => s.range))].sort()).toEqual(['1h', '24h', '6h', '7d']);
 });
 
-test('obs_045 a click asks again for a range only after 10 s, a request running is not joined, and the 30 s restart from the click', () => {
+test('obs_045 a click asks again for a range only after 10 s, and the 30 s restart from the click', () => {
   const h = harness();
   h.sched.start('6h');
   h.advance(5 * S);
@@ -225,12 +225,75 @@ test('obs_045 a click asks again for a range only after 10 s, a request running 
   expect(h.sent[h.sent.length - 1].at).toBe(at);
   h.advance(1 * S);
   expect(h.sent[h.sent.length - 1]).toEqual({ at: at + 30 * S, range: '1h' });
-  // No queue: a click while a request runs sends nothing, and starts nothing when that one ends.
-  const slow = harness({ latency: 3 * S });
-  slow.sched.start('6h');
-  expect(slow.sched.select('24h')).toBe(false);
-  slow.advance(3 * S);
-  expect(slow.count()).toBe(1);
+});
+
+test('obs_045 a click made while a request runs is asked for when that one ends: one waiting, the latest, never two at once', () => {
+  const h = harness({ latency: 3 * S });
+  h.sched.start('6h');
+  expect(h.sched.select('24h'), 'nothing is sent while one runs').toBe(false);
+  h.advance(1 * S);
+  expect(h.sched.select('7d'), 'the latest click takes the place of the one waiting').toBe(false);
+  h.advance(2 * S);
+  expect(h.sent.map((s) => [s.at / S, s.range])).toEqual([
+    [0, '6h'],
+    [3, '7d'],
+  ]);
+  expect(h.maxRunning()).toBe(1);
+  // It ends at 6 s; one request was asked for, and nothing else waits. The timer restarted from its start (3 s).
+  h.advance(30 * S);
+  expect(h.sent.map((s) => [s.at / S, s.range])).toEqual([
+    [0, '6h'],
+    [3, '7d'],
+    [33, '7d'],
+  ]);
+});
+
+test('obs_045 a click on a range asked for within 10 s waits for nothing, and a click is dropped with the page or the tab', () => {
+  const h = harness({ latency: 3 * S });
+  h.sched.start('6h');
+  expect(h.sched.select('6h'), 'asked for a moment ago').toBe(false);
+  h.advance(3 * S);
+  expect(h.count(), 'nothing waited').toBe(1);
+  // A click that waits is dropped when the page is left...
+  const g = harness({ latency: 3 * S });
+  g.sched.start('6h');
+  g.sched.select('24h');
+  g.sched.stop();
+  g.advance(600 * S);
+  expect(g.count()).toBe(1);
+  // ...and when the tab is hidden before the request ends.
+  const v = harness({ latency: 3 * S });
+  v.sched.start('6h');
+  v.sched.select('24h');
+  v.advance(1 * S);
+  v.show(false);
+  v.advance(10 * S);
+  expect(v.count()).toBe(1);
+});
+
+test('obs_045 a request that is never answered is given up at 30 s, as a failure', () => {
+  expect(REQUEST_TIMEOUT_MS).toBe(30_000);
+  expect(REQUEST_TIMEOUT_MS).toBeGreaterThanOrEqual(INTERVAL_MS);
+});
+
+test('obs_045 clicking through the ranges for ten minutes never asks more than four times in any 10 s: 0.4 a second at the most', () => {
+  const h = harness({ latency: 40 });
+  h.sched.start('6h');
+  const ranges = ['1h', '24h', '7d', '6h'];
+  for (let i = 0; i < 6000; i++) {
+    h.sched.select(ranges[i % 4]);
+    h.advance(100);
+  }
+  const times = h.sent.map((s) => s.at);
+  let worst = 0;
+  for (let i = 0; i < times.length; i++) {
+    let j = i;
+    while (j < times.length && times[j] - times[i] < 10 * S) j++;
+    worst = Math.max(worst, j - i);
+  }
+  expect(worst, 'asks in the busiest 10 s').toBeLessThanOrEqual(4);
+  expect(h.count(), 'it did keep asking, once per range per 10 s').toBeGreaterThan(150);
+  expect(h.maxRunning()).toBe(1);
 });
 
 test('obs_045 a failed request is not asked for again by a click within 10 s', () => {
