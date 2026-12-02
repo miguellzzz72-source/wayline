@@ -60,8 +60,10 @@ Run it on a machine with spare cores (the homelab, not the Pi). Quiet-window p99
 **The timing bench** (`bench/run.sh dnssec`, or `make bench-dnssec`) runs the same shapes with each upstream answer held back by 0, 5 and 20 ms in turn. A relay in front of the fake upstream delays every answer on its own, like a network round trip, so lookups sent at once are answered at once. Only the shape's own question is timed and delayed: its warm-up runs without delay. The fake upstream and the relay run on a thread of their own. The bench prints a header with the binary's path and build (optimized, or with debug assertions), then p50, p90 and p99 per shape and delay, with the questions counted. A row looks like this (times left out):
 
 ```
-secure-cold              hop  5 ms:   50 samples      6 questions  p50 … µs  p90 … µs  p99 … µs
+secure-cold              hop  5 ms:   50 samples      6 questions      6 packets  peak 1  depth 6  failed 0 of 51  prefetch -  p50 … µs  p90 … µs  p99 … µs
 ```
+
+`questions` are the validator's own count (`wayline_dnssec_questions_total`); `packets` are what the relay in front of the fake upstream got, which is more when the group asks a question again (a hedged or retried attempt); `peak` is the most questions in flight at the relay at once; `depth` is the longest chain of dependent questions (a question's depth is 1 plus the largest depth among the answers already sent back when it arrived: exact when each question waits for the one before and the answers take long against the validator's own work, so read it from a run with a hop of about 15 ms; at 0 ms the validator's own work decides); `failed` counts the samples that didn't end with the verdict the budget says; `prefetch` stays `-` until the validator counts its prefetch.
 
 It is the ignored test `dns_011_offline_validated_miss_timing`, built with the `bench-fast` profile. It never fails on time. It fails, after printing every row, when a shape ends with another verdict or another question count than the budget's: such a row is marked `(budget N)` or with the verdicts that differed, since a count that changes with a delay is a finding. It also fails when no shape matches `DNSSEC_BENCH_ONLY`, and `bench/run.sh` refuses a binary that doesn't hold the test. Settings, all optional:
 
@@ -69,19 +71,33 @@ It is the ignored test `dns_011_offline_validated_miss_timing`, built with the `
 |---|---|---|
 | `DNSSEC_BENCH_HOPS_MS` | `0,5,20` | the delays per upstream question, in turn |
 | `DNSSEC_BENCH_SAMPLES` | `50` | timed questions per shape and delay, each on a fresh validator, after one untimed one |
-| `DNSSEC_BENCH_ONLY` | | only the shapes whose label contains this text |
+| `DNSSEC_BENCH_HOP_ZONES` | | delays by zone in place of `DNSSEC_BENCH_HOPS_MS`, as `v.t=300,t=12,.=12`: a question takes the entry of the longest zone its name lies in, a DS question the entry of its parent's zone, a name in no listed zone no delay; one run |
+| `DNSSEC_BENCH_DROP_PCT` | `0` | drop this share of the answers, seeded by `DNSSEC_BENCH_SEED` (`1`): whether an answer is dropped depends on the seed, the number of the sample, the question and how many times it was asked, not on the order the answers come in. Every sample of a run has drops of its own, and the same seed drops the same answers in every binary (a comparison of two binaries is paired). A run with loss prints `failed n of m` and checks neither verdicts nor question counts |
+| `DNSSEC_BENCH_RECURSOR_MODEL` | `0` | `1` prints `model`: the packets a recursive upstream would send, 1 for each question and, for an NS question, 1 plus the labels of its name below its zone's apex, at most 10 |
+| `DNSSEC_BENCH_BURST` | | for the burst row (below): how many names are asked at once (the row runs instead of the shapes; `100` when the test is run by name) |
+| `DNSSEC_BENCH_ONLY` | | only the shapes whose label contains this text: a substring match (`secure-cold` also matches `insecure-cold`), one text per run |
 | `DNSSEC_BENCH_BIN` | | an absolute path to a test binary built before (below), instead of building one |
 
 With the defaults a run takes about 7 minutes on the build machine, three quarters of it at 20 ms.
 
-To compare commits, build each variant once and run the binaries in rotation, with a second copy of the baseline as the control (see `site/dev-budgets.html`):
+**The burst row** (`DNSSEC_BENCH_BURST=500 bench/run.sh dnssec`, the ignored test `dns_011_offline_validated_burst_timing`) asks that many distinct names, `nNNN.nx.v.t. A`, at once of one cold validator whose `t.` keys are cached, at each delay. It prints the wall time, the p50 and p99 of one validation, the validator's questions, the packets and the most in flight at the relay, and the process's resident memory before and after. It checks only that every name ends insecure.
+
+To compare commits, build each variant once and run the binaries in rotation, with a second copy of the baseline as the control (see `site/dev-budgets.html`). The baseline is the commit that brought this harness (a change under test then has the same harness): the test binary of an older commit carries the older harness, without some of the settings and columns above, and `bench/run.sh` refuses it.
 
 ```sh
-git checkout <base>   && cp "$(bench/run.sh dnssec --build-only)" /tmp/dnssec-A
+git checkout <harness commit> && cp "$(bench/run.sh dnssec --build-only)" /tmp/dnssec-A
 git checkout <change> && cp "$(bench/run.sh dnssec --build-only)" /tmp/dnssec-B
 cp /tmp/dnssec-A /tmp/dnssec-C                       # the control: the same binary as A
 for round in 1 2 3 4 5; do for v in A B C; do
   DNSSEC_BENCH_BIN=/tmp/dnssec-$v bench/run.sh dnssec > /tmp/dnssec-$v-$round.txt
+done; done
+```
+
+With loss, one run is one pattern of drops per sample: for a distribution, run one sample per seed and put the seeds together afterwards (a dropped answer costs a query budget, so allow the time):
+
+```sh
+for seed in $(seq 1 200); do for row in secure-cold nx-u-depth-5 nx-v.t-depth-10 cname-secure cname-three; do
+  DNSSEC_BENCH_DROP_PCT=5 DNSSEC_BENCH_SEED=$seed DNSSEC_BENCH_SAMPLES=1 DNSSEC_BENCH_HOPS_MS=20     DNSSEC_BENCH_ONLY=$row DNSSEC_BENCH_BIN=/tmp/dnssec-$v bench/run.sh dnssec
 done; done
 ```
 
