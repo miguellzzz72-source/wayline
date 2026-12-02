@@ -1,6 +1,8 @@
 # Wayline on Unraid
 
-`wayline.xml` is a Docker template for Unraid's Docker page (and Community Applications).
+`wayline.xml` is a Docker template for Unraid's Docker page. It is **community-supported**: it
+was contributed and tested on Unraid by a user, not by the Wayline maintainers, and it isn't
+listed in Unraid's Community Applications. If a release breaks it, open an issue.
 `wayline.png` is its icon.
 
 **Install** (Unraid 6.10 or later):
