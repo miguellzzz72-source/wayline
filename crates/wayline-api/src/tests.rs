@@ -1018,7 +1018,7 @@ async fn obs_016_slo_over_http() {
 
 /// A configured device recognized by client ID (`id:` key), in `groups` and, when it has none of
 /// its own, in the `effective` ones.
-fn device(name: &str, groups: &[&str], effective: &[&str]) -> ClientInfo {
+fn id_device(name: &str, groups: &[&str], effective: &[&str]) -> ClientInfo {
     ClientInfo {
         name: name.to_owned(),
         matches: vec![format!("id:fake-{name}")],
@@ -1026,6 +1026,7 @@ fn device(name: &str, groups: &[&str], effective: &[&str]) -> ClientInfo {
         source: "file".to_owned(),
         effective_groups: effective.iter().map(|g| (*g).to_owned()).collect(),
         groups_from: "device".to_owned(),
+        groups_by_site: Vec::new(),
         kind: None,
         identity: None,
     }
@@ -1042,9 +1043,9 @@ fn device(name: &str, groups: &[&str], effective: &[&str]) -> ClientInfo {
 async fn agt_004_a_restricted_tokens_client_costs_one_device_list_read_whatever_it_names() {
     let (app, fake) = app();
     fake.devices.lock().unwrap().extend([
-        device("dev-a", &["adults", "kids"], &["adults", "kids"]),
-        device("dev-b", &["adults"], &["adults"]),
-        device("dev-c", &[], &["kids"]),
+        id_device("dev-a", &["adults", "kids"], &["adults", "kids"]),
+        id_device("dev-b", &["adults"], &["adults"]),
+        id_device("dev-c", &[], &["kids"]),
     ]);
     let (s, _, v) = send(
         &app,
