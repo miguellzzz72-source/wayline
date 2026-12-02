@@ -20,7 +20,7 @@ use crate::doh::Doh;
 use crate::doh3::Doh3;
 use crate::doq::Doq;
 use crate::endpoint::{Endpoint, Host, Protocol};
-use crate::health::{Health, Outcome};
+use crate::health::{Finished, Health, Opened, Outcome};
 use crate::tls::{TlsOptions, client_config, server_name};
 
 /// The question being forwarded, detached from the client's packet so it can move into
@@ -757,23 +757,49 @@ impl Upstream {
     /// nobody's query reached, such as a node with no clients, stayed benched after it had
     /// recovered, however many checks it answered. Before the backoff has run out, and while
     /// a query's probe is out, the check's outcome counts as it always has.
+    ///
+    /// REQ: UPS-006 (ADR-232) — a check that took the probe settles it alone: the outcomes of
+    /// queries that end meanwhile (a last resort's attempt, a slow name's) count in the
+    /// statistics and settle nothing.
     pub async fn health_check(&self) {
-        // The check runs whatever the admission is: what counts is the transition `admit`
-        // makes, to half-open with this check as the probe once the backoff has run out.
-        let _ = self.health.admit(Instant::now());
+        // The check runs whatever the admission is: what counts is the transition
+        // `begin_check` makes, to half-open with this check as the probe once the backoff has
+        // run out.
         let t0 = Instant::now();
+        let probe = self.health.begin_check(t0);
         if let Some(up) = self.stub_liveness().await {
             let (outcome, latency) = if up {
                 (Outcome::Ok, t0.elapsed())
             } else {
                 (Outcome::Timeout, t0.elapsed().max(self.attempt_timeout()))
             };
-            self.health.record_outcome(outcome, latency, Instant::now());
+            let opened = self.health.record_attempt(Finished {
+                outcome,
+                started: t0,
+                ended: Instant::now(),
+                latency,
+                probe,
+            });
+            self.note_opening(opened);
             return;
         }
         let _ = self
-            .exchange(&self.health_question(), self.attempt_timeout())
+            .attempt(&self.health_question(), self.attempt_timeout(), probe)
             .await;
+    }
+
+    /// REQ: OBS-011 (ADR-232) — one line when this upstream's breaker opens: which upstream,
+    /// why, and for how long it stays open. A breaker that is already open, and one a failed
+    /// probe opens again, add none: a line is an opening from closed.
+    fn note_opening(&self, opened: Option<Opened>) {
+        if let Some(o) = opened {
+            tracing::info!(
+                upstream = %self.name,
+                cause = o.cause.label(),
+                backoff_secs = o.backoff.as_secs(),
+                "upstream benched: its circuit breaker opened"
+            );
+        }
     }
 
     /// REQ: UPS-006, DNS-022 — a stub upstream's liveness: one of its servers answers the zone's
@@ -870,6 +896,18 @@ impl Upstream {
         q: &Question,
         timeout: Duration,
     ) -> Result<Vec<u8>, ExchangeError> {
+        self.attempt(q, timeout, false).await
+    }
+
+    /// [`Self::exchange`], for an active check that took the half-open probe (`probe`) or any
+    /// other attempt: when it started goes to the health record with its outcome, so that
+    /// attempts that ran together are counted once (ADR-232).
+    async fn attempt(
+        &self,
+        q: &Question,
+        timeout: Duration,
+        probe: bool,
+    ) -> Result<Vec<u8>, ExchangeError> {
         let start = Instant::now();
         let result = self.exchange_inner(q, timeout).await;
         // REQ: UPS-006, OBS-011 — what went wrong, not only that something did.
@@ -892,7 +930,14 @@ impl Upstream {
         } else {
             start.elapsed().max(timeout)
         };
-        self.health.record_outcome(outcome, latency, Instant::now());
+        let opened = self.health.record_attempt(Finished {
+            outcome,
+            started: start,
+            ended: Instant::now(),
+            latency,
+            probe,
+        });
+        self.note_opening(opened);
         result
     }
 

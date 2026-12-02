@@ -107,7 +107,7 @@ grafanaDashboard:
   <div class="callout">
     <p><b>From a latency spike to the query behind it.</b> Each bucket of <code>wayline_query_duration_seconds</code> carries an exemplar. Start Prometheus with <code>--enable-feature=exemplar-storage</code>, and the bundled dashboard shows them as dots. In Grafana's Prometheus data source, under <i>Exemplars</i>, add a link with label name <code>trace_id</code> and URL <code>https://&lt;your Wayline&gt;/#/queries?trace=${__value.raw}</code>. <a href="https://github.com/miguellzzz72-source/wayline/blob/main/docs/running/monitoring.md#exemplars-and-traces">Exemplars and traces</a>.</p>
   </div>
-  <p class="muted">The main metric names are in the <a href="https://github.com/miguellzzz72-source/wayline/blob/main/docs/running/monitoring.md#monitoring">Monitoring docs</a>.</p>
+  <p class="muted">The main metric names are in the <a href="https://github.com/miguellzzz72-source/wayline/blob/main/docs/running/monitoring.md#monitoring">Monitoring docs</a>. To see how often an upstream is benched and why, read <code>wayline_upstream_breaker_opens_total{cause}</code> (<code>consecutive</code> or <code>rate</code>); each opening is also one INFO log line naming the upstream, the cause, and the seconds it stays open.</p>
 </section>
 
 <section id="slo">
@@ -192,7 +192,7 @@ to = ["phone"]</code></pre>
   <p><b>Rules worth starting with:</b> <code>upstream_down</code>, <code>servfail_rate</code>, <code>list_failing</code>, <code>disk_full</code>, <code>slo_burn</code>, <code>probe_failing</code>, and <code>cert_expiring</code> if you serve encrypted DNS. In a cluster add <code>node_down</code>, and <code>sync_lag</code> with <code>for_secs</code> around 300 so a normal sync stays quiet. Every condition, and what each sends one alert per, is in the <a href="https://github.com/miguellzzz72-source/wayline/blob/main/docs/running/monitoring.md#alerts">Alerts docs</a>.</p>
   <ul>
     <li>A condition must hold for <code>for_secs</code> (60 by default) before it alerts, and a "Resolved" message follows when it clears. Anomalies, updates, new devices, pending plans, and failed rollouts go out once each.</li>
-    <li><code>upstream_down</code> follows the open state only: while a benched upstream is probed again (by a query, or on a node without queries by a health check) it shows as half-open for that one attempt, so a check of the rules that lands then resolves the alert, and it fires again <code>for_secs</code> later if the upstream is still down.</li>
+    <li><code>upstream_down</code> follows the open state only: while a benched upstream is probed again (by its health check, which starts within a quarter of a second of the backoff running out, or by a query if the check hasn't started within 3 seconds or was answered with a refusal) it shows as half-open for that one attempt, so a check of the rules that lands then resolves the alert, and it fires again <code>for_secs</code> later if the upstream is still down.</li>
     <li>In a cluster the primary checks the rules for the whole cluster, so you get one message, not one per node. Nodes in maintenance are left out of per-node rules.</li>
   </ul>
   <h3>Email</h3>
