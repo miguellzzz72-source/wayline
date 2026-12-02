@@ -40,25 +40,31 @@ const WAIT_BUDGET: Duration = Duration::from_secs(30);
 
 async fn wait_for(mut f: impl FnMut() -> bool) {
     let started = std::time::Instant::now();
-    while started.elapsed() <= WAIT_BUDGET {
+    loop {
         if f() {
             return;
         }
+        if started.elapsed() > WAIT_BUDGET {
+            break;
+        }
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
-    panic!("condition not met in time");
+    panic!("condition not met within {WAIT_BUDGET:?}");
 }
 
 /// [`wait_for`] for a test with several waits: the panic says which one timed out.
 async fn wait_until(what: &str, mut f: impl FnMut() -> bool) {
     let started = std::time::Instant::now();
-    while started.elapsed() <= WAIT_BUDGET {
+    loop {
         if f() {
             return;
         }
+        if started.elapsed() > WAIT_BUDGET {
+            break;
+        }
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
-    panic!("not met in time: {what}");
+    panic!("not met within {WAIT_BUDGET:?}: {what}");
 }
 
 /// [`wait_until`] for what takes up to a heartbeat (and some slack): a stream's writer finds out
@@ -3717,7 +3723,18 @@ async fn clu_001_a_plain_replica_moves_to_the_primary_once_after_a_failback() {
         Some(&a_id),
         "a's listener"
     );
+    // `a` answers now, and the replica is linked to a `b` that the member table flags as the
+    // primary: it stays there. In a test it looks for the primary every 50 to 400 ms, so a second
+    // is several looks at an answering `a`. The pause can only miss a wandering replica on a busy
+    // machine; it never fails the test without one.
+    tokio::time::sleep(Duration::from_secs(1)).await;
     assert!(member(&a_id).is_none(), "no stream to `a` yet");
+    assert_eq!(
+        r.connected_primary(),
+        Some(b_url.clone()),
+        "still linked to `b`"
+    );
+    assert_eq!(streams_to_b(), 1, "{:?}", r.events());
 
     // The role moves back to `a` while the replica's link to `b` stays open.
     a.set_role(Role::Primary, 3).unwrap();
@@ -3728,6 +3745,16 @@ async fn clu_001_a_plain_replica_moves_to_the_primary_once_after_a_failback() {
     })
     .await;
     // Linked to the primary: it looks no further, so it stays. One move: one stream to `b`.
+    assert!(r.main_link_to_primary());
+    assert_eq!(streams_to_b(), 1, "{:?}", r.events());
+    // And a second later still: a move back to `b` (it answers, too) would show by now.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(
+        r.connected_primary(),
+        Some(a_url.clone()),
+        "{:?}",
+        r.events()
+    );
     assert!(r.main_link_to_primary());
     assert_eq!(streams_to_b(), 1, "{:?}", r.events());
     stop_tx.send(true).unwrap();
