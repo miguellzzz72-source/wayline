@@ -391,8 +391,10 @@ fn assert_elected(p: &Arc<Cluster>, run: &Run, voters: [&Arc<Cluster>; 2]) {
 
 // REQ: CLU-005 (ADR-228; issue #144) — voters that joined before the first version, set up in one
 // go: the primary, in automatic failover, is elected (its pre-vote, its vote) and may publish; both
-// voters' ballots name it. A second candidate gets nothing from them, inside the first one's lease
-// or after it, and their ballots stay where they were.
+// voters' ballots name it. A second eligible node that the voters never heard of is refused by
+// them at any time, because they answer only the node they joined through: that is the asker rule,
+// and such a request never reaches the lease or the vote of an epoch (see
+// `clu_005_a_vote_answer_follows_the_clock_it_is_given`). Their ballots stay as they were.
 #[test]
 fn clu_005_voters_that_joined_before_the_first_version_elect_the_primary() {
     let (dirs, primary, eligible, witness) = trio(true);
@@ -532,4 +534,49 @@ fn clu_005_a_refusal_is_logged_once_a_minute_per_asker() {
         "a minute on, the old ones make room"
     );
     assert_eq!(full.0.len(), 1);
+}
+
+// REQ: CLU-005 (ADR-228) — a vote answer takes the time it is given (`answer_at`), not the clock of
+// the process. A voter whose member list names two eligible nodes grants the first at 1 s; refuses
+// the second at 2 s, because the first's lease runs (a reply that isn't granted, with the voter's
+// epoch: the second is on the list, so it isn't refused as an asker); and grants it once that lease
+// has run out. A voter that read the real clock would have both later asks at about the same
+// moment, inside the lease, and refuse the last.
+#[test]
+fn clu_005_a_vote_answer_follows_the_clock_it_is_given() {
+    let (pd, qd, vd) = (
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+    );
+    let founder = first_node(pd.path());
+    let first = founder.meta.node_id.clone();
+    let second = joined(&founder, qd.path(), Kind::Eligible, Some(&first))
+        .meta
+        .node_id;
+    let voter = joined(&founder, vd.path(), Kind::Eligible, Some(&first));
+    voter
+        .save_registry(&[
+            record(&first, true, false),
+            record(&second, true, false),
+            record(&voter.meta.node_id, true, false),
+        ])
+        .unwrap();
+    let voter = Cluster::new(voter, "0.1.0");
+
+    let reply = asks(&voter, &first, &first, 2, false, 1_000).unwrap();
+    assert!(reply.granted, "the first node's vote: {reply:?}");
+    assert_eq!(voted_for(&voter), (2, first.clone()));
+
+    let reply = asks(&voter, &second, &second, 3, false, 2_000)
+        .expect("the second node is on the list, so its request is answered");
+    assert!(
+        !reply.granted && reply.epoch == 2,
+        "inside the first node's lease: {reply:?}"
+    );
+    assert_eq!(voted_for(&voter), (2, first.clone()), "nothing moved");
+
+    let reply = asks(&voter, &second, &second, 3, false, 1_000 + LEASE_MS + 1).unwrap();
+    assert!(reply.granted, "the lease has run out: {reply:?}");
+    assert_eq!(voted_for(&voter), (3, second));
 }
