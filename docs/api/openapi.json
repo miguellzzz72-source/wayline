@@ -856,7 +856,7 @@
             }
           },
           "422": {
-            "description": "`client_id_device_unsupported`: a `client` condition names a device recognized by client ID (the query log keeps the addresses its queries came from); `client_id_given`: a client ID was given.",
+            "description": "`client_id_device_unsupported`: a `client` condition names a device recognized by client ID (the query log can't be read by such a name yet); `client_id_given`: a client ID was given.",
             "content": {
               "application/json": {
                 "schema": {
@@ -2516,7 +2516,7 @@
             }
           },
           "422": {
-            "description": "`privacy_level`: the query log's privacy level hides devices; `client_id_device_unsupported`: a device recognized by client ID (the query log keeps the addresses its queries came from); `client_id_given`: a client ID was given (a device is given by its name).",
+            "description": "`privacy_level`: the query log's privacy level hides devices; `client_id_device_unsupported`: a device recognized by client ID (the query log can't be read by such a name yet); `client_id_given`: a client ID was given (a device is given by its name).",
             "content": {
               "application/json": {
                 "schema": {
@@ -5964,7 +5964,7 @@
           "queries"
         ],
         "summary": "Search the query log.",
-        "description": "Newest first. Filters combine with AND: name (substring by default; `match=exact|suffix|\nglob|regex`), client, status, query type, response code, upstream, minimum latency, and\ntime range. Pass `nextCursor` back as `cursor` for older rows. Example:\n`GET /api/v1/queries?name=doubleclick&status=blocked&from=-1h&limit=50`. `client` is an address,\nor the name of a configured device (the query log is searched at every address the device has,\nup to 64: `?client=living-room-tv`), or a Kubernetes workload. To keep what a\nfilter does NOT match, add `nameNot`, `clientNot`, `statusNot`, `qtypeNot`, or `rcodeNot`\n(`=true`): `?name=doubleclick&nameNot=true&from=-1h` is every query in the last hour whose\nname does not contain `doubleclick`. A negated search reads every block the time range and\nthe other filters leave, so give a time range or another filter on a long log.",
+        "description": "Newest first. Filters combine with AND: name (substring by default; `match=exact|suffix|\nglob|regex`), client, status, query type, response code, upstream, minimum latency, and\ntime range. Pass `nextCursor` back as `cursor` for older rows. Example:\n`GET /api/v1/queries?name=doubleclick&status=blocked&from=-1h&limit=50`. `client` is an address,\nor the name of a configured device (the query log is searched at every address the device has,\nup to 64: `?client=living-room-tv`), or a Kubernetes workload. To keep what a\nfilter does NOT match, add `nameNot`, `clientNot`, `statusNot`, `qtypeNot`, or `rcodeNot`\n(`=true`): `?name=doubleclick&nameNot=true&from=-1h` is every query in the last hour whose\nname does not contain `doubleclick`. A negated search reads every block the time range and\nthe other filters leave, so give a time range or another filter on a long log. A row of a\ndevice recognized by client ID shows the device's name as `clientName`, with `byClientId`\ntrue, and the address the query came from as `client`: only for a row this node wrote (not\none another node shipped here), and not at query-log privacy level 2 and above; searching\nby such a device's name isn't available yet.",
         "operationId": "queries",
         "parameters": [
           {
@@ -5997,7 +5997,7 @@
           {
             "name": "client",
             "in": "query",
-            "description": "Client IP address, the name of a configured device (every address it is looked up at, up\nto 64: all of its single-address keys, else, for a device named only by its MAC, where that\nMAC is recognized now), or a Kubernetes workload (`namespace/kind/name`). With `group`, only\na device in that group is found by its name. A device that no node has an address to search\nat (a network alone, or a MAC recognized nowhere now) is a 404; at query-log privacy level 2\nand above every device's name is a 422 (`privacy_level`). A device recognized by client ID\n(keyed: an `id:` key and no wide network), given by its name, is refused with the reason\n(`client_id_device_unsupported`: the query log keeps the addresses its queries came from); a\nclient ID itself too (`client_id_given`).",
+            "description": "Client IP address, the name of a configured device (every address it is looked up at, up\nto 64: all of its single-address keys, else, for a device named only by its MAC, where that\nMAC is recognized now), or a Kubernetes workload (`namespace/kind/name`). With `group`, only\na device in that group is found by its name. A device that no node has an address to search\nat (a network alone, or a MAC recognized nowhere now) is a 404; at query-log privacy level 2\nand above every device's name is a 422 (`privacy_level`). A device recognized by client ID\n(keyed: an `id:` key and no wide network) can't be given by its name yet: that is refused\nwith the reason (`client_id_device_unsupported`; `privacy_level` at privacy level 2 and\nabove), and its rows show its name in `clientName` (`byClientId`) and the address the query\ncame from in `client`. A client ID itself is refused too (`client_id_given`).",
             "required": false,
             "schema": {
               "type": "string"
@@ -6185,7 +6185,7 @@
             }
           },
           "422": {
-            "description": "`client_id_device_unsupported`: `client` names a device recognized by client ID (the query log keeps the addresses its queries came from); `client_id_given`: a client ID was given; `privacy_level`: `client` names a device and the query log's privacy level (2 and above) hides clients.",
+            "description": "`client_id_device_unsupported`: `client` names a device recognized by client ID (the query log can't be read by such a name yet: its rows show the device's name, and the address each query came from); `client_id_given`: a client ID was given; `privacy_level`: `client` names a device and the query log's privacy level (2 and above) hides clients, where no row is named.",
             "content": {
               "application/json": {
                 "schema": {
@@ -6371,7 +6371,7 @@
             }
           },
           "422": {
-            "description": "`client_id_device_unsupported`: `client` names a device recognized by client ID (the stream shows the addresses its queries came from); `client_id_given`: a client ID was given.",
+            "description": "`client_id_device_unsupported`: `client` names a device recognized by client ID (the stream shows the addresses its queries came from, not the device's name); `client_id_given`: a client ID was given.",
             "content": {
               "application/json": {
                 "schema": {
@@ -7782,7 +7782,7 @@
             }
           },
           "422": {
-            "description": "`privacy_level`: the privacy level hides devices; `client_id_device_unsupported`: a device recognized by client ID (its flow is read from the query log, which keeps the addresses its queries came from); `client_id_given`: a client ID was given.",
+            "description": "`privacy_level`: the privacy level hides devices; `client_id_device_unsupported`: a device recognized by client ID (its flow is read from the query log, which can't be read by such a name yet); `client_id_given`: a client ID was given.",
             "content": {
               "application/json": {
                 "schema": {
@@ -17574,7 +17574,7 @@
               "properties": {
                 "byClientId": {
                   "type": "boolean",
-                  "description": "For clients (REQ: OBS-001, API-010; ADR-218): a device recognized by client ID, counted\nunder its name whatever address its queries came from. `key` is then the device's name\n(give it as `client`); the query log, which keeps those addresses, can't be searched by it\nyet."
+                  "description": "For clients (REQ: OBS-001, API-010; ADR-218): a device recognized by client ID, counted\nunder its name whatever address its queries came from. `key` is then the device's name\n(give it as `client`); the query log can't be searched by that name yet (its rows show it)."
                 },
                 "byStatus": {
                   "oneOf": [
@@ -20815,16 +20815,20 @@
             "format": "int32",
             "minimum": 0
           },
+          "byClientId": {
+            "type": "boolean",
+            "description": "REQ: OBS-001, API-010 (ADR-231) — `clientName` is a configured device that has a client ID,\nfound from this node's history of which device each number was: only for a row read from this\nnode's own query log (not a row another node shipped here), and not at query-log privacy\nlevel 2 and above. A row older than the history, or from before the device had an ID, is not\nnamed this way (it shows the address's name, if any). Absent when false."
+          },
           "client": {
             "type": "string",
-            "description": "Client address."
+            "description": "The address the query came from (for a device recognized by client ID behind a proxy or a\ntunnel, the proxy's or the tunnel's)."
           },
           "clientName": {
             "type": [
               "string",
               "null"
             ],
-            "description": "The name shown for the client: a configured device's name, else what the router or mDNS\nreports for the address (or a Kubernetes workload's `namespace/kind/name`). Only a\nconfigured device's name works in a quick rule's `devices`; use the address for the others."
+            "description": "The name shown for the client: a configured device's name, else what the router or mDNS\nreports for the address (or a Kubernetes workload's `namespace/kind/name`). Only a\nconfigured device's name works in a quick rule's `devices`; use the address for the others.\nWith `byClientId`, the device recognized by client ID that the query was recognized as, found\nfrom this node's history of which device each number was; `client` stays the address."
           },
           "group": {
             "type": [
@@ -22925,7 +22929,7 @@
         "properties": {
           "byClientId": {
             "type": "boolean",
-            "description": "For clients (REQ: OBS-001, API-010; ADR-218): a device recognized by client ID, counted\nunder its name whatever address its queries came from. `key` is then the device's name\n(give it as `client`); the query log, which keeps those addresses, can't be searched by it\nyet."
+            "description": "For clients (REQ: OBS-001, API-010; ADR-218): a device recognized by client ID, counted\nunder its name whatever address its queries came from. `key` is then the device's name\n(give it as `client`); the query log can't be searched by that name yet (its rows show it)."
           },
           "byStatus": {
             "oneOf": [
