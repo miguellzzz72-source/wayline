@@ -74,9 +74,10 @@
     /** False: no chip and no menu, only the dialogs, opened with `nameDevice()` (the quick rule form's MAC hint). */
     chip?: boolean;
     /**
-     * REQ: OBS-001, API-010 (ADR-218) — a device recognized by client ID: `ip` is its name (a top list's
-     * `key` for it). It is named in the configuration already and has no address to name or to search
-     * the query log by, so the chip has no menu: the name and a "client ID" tag.
+     * REQ: OBS-001, API-010 (ADR-218, ADR-231) — a device that has a client ID, shown by its name: in a top
+     * list `ip` is the name (the `key`); in the query log it is the address the query came from (the
+     * page shows it beside the chip). The device is named in the configuration already, so the chip has no
+     * menu: the name and a "client ID" tag.
      */
     byClientId?: boolean;
   } = $props();
@@ -365,7 +366,7 @@
 <span
   class="chip"
   data-testid="client-id-chip"
-  title={t('{name} is recognized by its client ID (DoT or DoH), whatever address its queries come from.', { name: name ?? ip })}
+  title={t('{name} has a client ID (DoT or DoH): its queries are recognized as it, whatever address they come from.', { name: name ?? ip })}
   ><span translate="no">{display ?? name ?? ip}</span> <span class="id-tag">{t('client ID')}</span></span
 >
 {:else if chip}

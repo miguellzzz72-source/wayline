@@ -115,8 +115,8 @@ pub enum Code {
     /// client ID is given by its name. The same answer whether or not a device has that ID.
     ClientIdGiven,
     /// REQ: API-010, OBS-034 (ADR-218) — a read from the query log for a device recognized by
-    /// client ID: the query log keeps the address each query came from, so it can't follow such a
-    /// device yet.
+    /// client ID: the query log can't be read by such a device's name yet (its rows show the name, and
+    /// the address each query came from).
     ClientIdDeviceUnsupported,
 }
 

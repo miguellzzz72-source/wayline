@@ -85,6 +85,12 @@ impl Node {
         Self::with_qlog(file, false)
     }
 
+    /// [`Node::new`] with the query log on (the stats the writer would count): `/queries` reads
+    /// the segments in `<data>/qlog`, which a test writes with a `Builder`.
+    pub(super) fn new_logging(file: wayline_config::Config) -> Self {
+        Self::with_qlog(file, true)
+    }
+
     /// [`Node::new`], with the query log on when `qlog` (its directory is `qlog` in the data
     /// directory: a test writes the rows it searches for there).
     pub(super) fn with_qlog(mut file: wayline_config::Config, qlog: bool) -> Self {
