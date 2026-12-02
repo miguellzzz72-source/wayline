@@ -1061,6 +1061,12 @@ impl Aggregates {
         &self.clients
     }
 
+    /// REQ: OBS-041 — the hub followed a step of the wall clock and the clock is at `now_s`: the
+    /// slot it is in may be missing the clients stamped before the step, so it closes `partial`.
+    pub fn client_slots_clock_step(&mut self, now_s: u64) {
+        self.clients.mark_partial(now_s / crate::last_hour::SLOT_S);
+    }
+
     /// REQ: OBS-041 — for a test, or a process that learns its clock was set after it started:
     /// the time this process started, which decides the slot closed `partial`.
     pub fn set_client_slots_start(&mut self, started_s: u64) {
