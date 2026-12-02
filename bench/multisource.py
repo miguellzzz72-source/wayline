@@ -15,12 +15,21 @@ counted per source, so "sources answered" is how many distinct sources the serve
 It prints one JSON line (stdout) and a summary (stderr). The work is split over `--workers`
 processes (each owns a share of the sources and of the rate): size them to the cores the load
 generator may use, and check `lag_max_ms`, which says how far behind its schedule a worker fell.
+A worker that dies (out of file descriptors, an address it cannot bind) stops the run within a
+second or two with a message that names it.
+
+`--strict` makes the exit status say whether the run was a good measurement: every source got a
+reply, nothing errored, the rate reached `--min-rate-pct` of what was asked, no worker fell behind
+its schedule by more than `--max-lag-ms`, and no more than `--max-loss-pct` of the queries went
+unanswered. The corpora whose names are meant to be sent once (`miss-heavy`) are refused: the sender
+repeats names.
 Standard library only; Linux (epoll).
 """
 
 import argparse
 import json
 import multiprocessing
+from multiprocessing import connection
 import os
 import pathlib
 import resource
@@ -39,6 +48,15 @@ QTYPES = {"A": 1, "NS": 2, "CNAME": 5, "SOA": 6, "PTR": 12, "MX": 15, "TXT": 16,
 HEADER_TAIL = struct.pack("!HHHHH", 0x0100, 1, 0, 0, 0)
 # Largest distinct source count: 254 x 254 x 254 addresses (no .0 and no .255 in any octet).
 MAX_SOURCES = 254 * 254 * 254
+# Corpora whose names must each be sent once to mean what they say: this sender repeats the first
+# QUERY_LINES lines (every worker walks them from its own offset), so their names would be cache hits.
+UNIQUE_NAME_CORPORA = {"miss-heavy"}
+# The most corpus lines the sender loads.
+QUERY_LINES = 200_000
+# What `--strict` demands (see strict_failures): a run that misses any of them is not a measurement.
+STRICT_MIN_RATE_PCT = 99.0
+STRICT_MAX_LAG_MS = 50.0
+STRICT_MAX_LOSS_PCT = 0.1
 
 
 def source_ip(i):
@@ -58,8 +76,14 @@ def encode_query(line):
     return HEADER_TAIL + name + struct.pack("!HH", QTYPES[parts[1].upper()], 1)
 
 
-def load_queries(corpus_name=None, path=None, limit=200_000):
-    """The query bodies of a corpus the harness generates, or of a file in its format."""
+def load_queries(corpus_name=None, path=None, limit=QUERY_LINES):
+    """The query bodies of a corpus the harness generates, or of a file in its format. Raises
+    ValueError for a corpus of names that are meant to be sent once (the sender repeats them)."""
+    if path is None and corpus_name in UNIQUE_NAME_CORPORA:
+        raise ValueError(
+            f"the {corpus_name} corpus is not valid with this sender: its names are meant to be sent "
+            f"once, and the sender repeats the first {limit:,} lines (each worker from its own "
+            f"offset), so most of them would be cache hits; use cache-hot, or --queries FILE")
     if path is None:
         import corpus  # the harness's generator; the same seed gives the same file
         path, _ = corpus.generate(corpus_name, HERE / "corpora", HERE / "lists")
@@ -95,6 +119,20 @@ def _drain(ep, by_fd, socks, received, timeout):
 
 
 def _worker(wid, ids, queries, target, rate, duration, wait, conn):
+    """One sender process: reports its counts through `conn`, or, if it cannot run at all (out of
+    file descriptors, an address it cannot bind), says why and exits, so that the parent stops the
+    run at once instead of waiting for a report that will not come."""
+    try:
+        report = _work(wid, ids, queries, target, rate, duration, wait)
+    except Exception as e:  # noqa: BLE001 - whatever it was, the parent names it
+        conn.send({"worker": wid, "error": f"{type(e).__name__}: {e}"})
+        conn.close()
+        sys.exit(1)
+    conn.send(report)
+    conn.close()
+
+
+def _work(wid, ids, queries, target, rate, duration, wait):
     soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
     try:
         resource.setrlimit(resource.RLIMIT_NOFILE, (hard, hard))
@@ -153,7 +191,7 @@ def _worker(wid, ids, queries, target, rate, duration, wait, conn):
     stop = time.monotonic() + wait
     while time.monotonic() < stop:
         errors += _drain(ep, by_fd, socks, received, 0.05)
-    conn.send({
+    return {
         "worker": wid,
         "sources": n_socks,
         "sent": sum(sent),
@@ -165,13 +203,53 @@ def _worker(wid, ids, queries, target, rate, duration, wait, conn):
         "errors": errors,
         "lag_max_ms": round(lag_max * 1000, 1),
         "send_s": round(send_s, 3),
-    })
-    conn.close()
+    }
+
+
+def _stop_all(procs):
+    """Ends every worker that is still running."""
+    for p, parent in procs:
+        if p.is_alive():
+            p.terminate()
+    for p, parent in procs:
+        p.join(5)
+        parent.close()
+
+
+def _collect(procs, patience):
+    """Every worker's report. A worker that dies, or says it cannot run, stops the others and raises
+    at once (the pipes are polled once a second), instead of the run waiting out its duration."""
+    by_conn = {parent: (w, p) for w, (p, parent) in enumerate(procs)}
+    pending = set(by_conn)
+    parts = []
+    deadline = time.monotonic() + patience
+    while pending:
+        if time.monotonic() > deadline:
+            _stop_all(procs)
+            raise RuntimeError(f"{len(pending)} of {len(procs)} workers did not report within {patience:.0f} s")
+        for conn in connection.wait(list(pending), timeout=1.0):
+            w, p = by_conn[conn]
+            try:
+                part = conn.recv()
+            except EOFError:
+                p.join(2)
+                _stop_all(procs)
+                raise RuntimeError(f"sender worker {w} died without a report (exit status {p.exitcode})") from None
+            if "error" in part:
+                _stop_all(procs)
+                raise RuntimeError(f"sender worker {w} could not run: {part['error']}")
+            parts.append(part)
+            pending.discard(conn)
+    for p, parent in procs:
+        p.join(5)
+        parent.close()
+    return parts
 
 
 def run(target, queries, sources, rate, duration, workers=4, wait=1.0):
     """Sends `queries` from `sources` addresses at `rate` qps for `duration` seconds; returns the
-    summary dict (counts add up over the workers: their sources are disjoint)."""
+    summary dict (counts add up over the workers: their sources are disjoint). Raises RuntimeError
+    when a worker dies or cannot run."""
     if not 1 <= sources <= MAX_SOURCES:
         raise ValueError(f"--sources must be 1..{MAX_SOURCES}")
     workers = max(1, min(workers, sources))
@@ -184,14 +262,8 @@ def run(target, queries, sources, rate, duration, workers=4, wait=1.0):
         p.start()
         child.close()
         procs.append((p, parent))
-    parts = []
-    for p, parent in procs:
-        # Duration, the wait for stragglers, and the time to bind a few thousand sockets.
-        if parent.poll(duration + wait + 60):
-            parts.append(parent.recv())
-        p.join(5)
-    if len(parts) != workers:
-        raise RuntimeError(f"only {len(parts)} of {workers} workers reported")
+    # Duration, the wait for stragglers, and the time to bind a few thousand sockets.
+    parts = _collect(procs, duration + wait + 60)
     total = {k: sum(p[k] for p in parts) for k in ("sources", "sent", "received", "sources_sent",
                                                   "sources_answered", "errors")}
     sending = max(p["send_s"] for p in parts)  # the time spent sending, not waiting for stragglers
@@ -210,6 +282,29 @@ def run(target, queries, sources, rate, duration, workers=4, wait=1.0):
     }
 
 
+def strict_failures(result, min_rate_pct=STRICT_MIN_RATE_PCT, max_lag_ms=STRICT_MAX_LAG_MS,
+                    max_loss_pct=STRICT_MAX_LOSS_PCT):
+    """What kept a run from being a measurement, as sentences (none: it was one): a source that sent
+    nothing or got no reply, an error, a rate short of what was asked, a worker that fell behind its
+    schedule, queries that went unanswered."""
+    out = []
+    asked = result["sources_requested"]
+    if result["sources_sent"] != asked:
+        out.append(f"only {result['sources_sent']} of {asked} sources sent a query")
+    if result["sources_answered"] != asked:
+        out.append(f"only {result['sources_answered']} of {asked} sources got a reply")
+    if result["errors"]:
+        out.append(f"{result['errors']} send or receive errors")
+    if result["rate"] and result["sent_qps"] < result["rate"] * min_rate_pct / 100.0:
+        out.append(f"sent {result['sent_qps']:.0f} qps, under {min_rate_pct:g}% of the "
+                   f"{result['rate']:g} asked for")
+    if result["lag_max_ms"] > max_lag_ms:
+        out.append(f"a worker fell {result['lag_max_ms']} ms behind its schedule (limit {max_lag_ms:g} ms)")
+    if result["loss_pct"] > max_loss_pct:
+        out.append(f"{result['loss_pct']}% of the queries got no reply (limit {max_loss_pct:g}%)")
+    return out
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0],
                                  formatter_class=argparse.RawDescriptionHelpFormatter, epilog=__doc__)
@@ -222,19 +317,30 @@ def main():
     ap.add_argument("--queries", help="a file of `name TYPE` lines instead of --corpus")
     ap.add_argument("--wait", type=float, default=1.0, help="seconds to wait for replies after the last send")
     ap.add_argument("--strict", action="store_true",
-                    help="exit 1 unless every source got a reply and nothing errored")
+                    help="exit 1 unless the run was a measurement: every source sent and got a reply, no "
+                         "errors, and the three limits below held")
+    ap.add_argument("--min-rate-pct", type=float, default=STRICT_MIN_RATE_PCT,
+                    help="--strict: the least share of --rate the sender must reach (default %(default)s)")
+    ap.add_argument("--max-lag-ms", type=float, default=STRICT_MAX_LAG_MS,
+                    help="--strict: the most a worker may fall behind its schedule (default %(default)s)")
+    ap.add_argument("--max-loss-pct", type=float, default=STRICT_MAX_LOSS_PCT,
+                    help="--strict: the most queries that may go unanswered, in percent (default %(default)s)")
     args = ap.parse_args()
     host, _, port = args.target.rpartition(":")
-    queries = load_queries(args.corpus, args.queries)
-    result = run((host, int(port)), queries, args.sources, args.rate, args.duration, args.workers, args.wait)
+    try:
+        queries = load_queries(args.corpus, args.queries)
+        result = run((host, int(port)), queries, args.sources, args.rate, args.duration, args.workers, args.wait)
+    except (ValueError, RuntimeError) as e:
+        sys.exit(f"multisource: {e}")
     print(json.dumps(result))
     print(f"multisource: {result['sent']} queries from {result['sources_sent']} sources "
           f"({result['sent_qps']:.0f} qps, {result['workers']} workers, worst lag {result['lag_max_ms']} ms); "
           f"{result['received']} replies from {result['sources_answered']} sources, loss {result['loss_pct']}%, "
           f"{result['errors']} errors", file=sys.stderr)
-    ok = result["received"] > 0 and (not args.strict or (
-        result["sources_answered"] == args.sources and result["errors"] == 0))
-    return 0 if ok else 1
+    failures = strict_failures(result, args.min_rate_pct, args.max_lag_ms, args.max_loss_pct) if args.strict else []
+    for f in failures:
+        print(f"multisource: FAIL {f}", file=sys.stderr)
+    return 0 if result["received"] > 0 and not failures else 1
 
 
 if __name__ == "__main__":
