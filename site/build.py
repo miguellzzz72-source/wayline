@@ -9,11 +9,14 @@ No dependencies beyond the Python standard library (3.6+). It:
   5. renders the "For nerds" page from site/data/architecture.json and fails if it disagrees
      with the repo (crates, Cargo dependencies, public types, ADR/requirement IDs, paths),
   6. checks the links into docs/ (headings and anchors, from the docs themselves, the site, the README,
-     the UI and the chart notes, and the help topics) and the size of each docs page (DOC-006, DOC-005).
+     the UI and the chart notes, and the help topics) and the size of each docs page (DOC-006, DOC-005),
+  7. fails if the four copies of the brand mark (the site's logo file, the inline logo in the site header,
+     the web UI's Logo component and its favicon) don't draw the same shapes.
 
 Usage: python3 site/build.py [--check] [--selftest]
   --check     builds into a temp dir and only validates
-  --selftest  runs the tests of the docs checks (site/test_docs_links.py, site/test_docs_index.py)
+  --selftest  runs the tests of the docs checks (site/test_docs_links.py, site/test_docs_index.py,
+              site/test_brand_mark.py)
 """
 import datetime
 import difflib
@@ -1350,12 +1353,98 @@ def docs_link_errors(root=ROOT, warnings=None):
     return ["{}:{}: {}".format(f, n, msg) if n else msg for f, n, msg in found]
 
 
+# The brand mark is drawn in four places: the site's logo file (the reference, the file the site's
+# pages use as their icon), the inline logo in the site header, the web UI's Logo component and the
+# web UI's favicon. The check below compares what they draw.
+BRAND_REFERENCE = "site/assets/logo.svg"
+BRAND_COPIES = ["site/partials/header.html", "ui/src/lib/components/Logo.svelte", "ui/public/favicon.svg"]
+BRAND_SKIPPED_TAGS = ("title", "desc", "metadata")
+
+
+def _brand_words(value):
+    """An attribute value with its white space collapsed; a colour in lower case."""
+    value = " ".join(value.split())
+    return value.lower() if value.startswith("#") else value
+
+
+def brand_shapes(text):
+    """The first <svg> of a file as (viewBox, [(tag, {attribute: value})]): every element inside it in
+    document order, with `class` left out and white space and comments ignored. The other attributes of
+    the outer <svg> (xmlns, role, label, class, size) don't change what is drawn and are ignored too.
+    Raises ValueError when the file has no readable <svg>."""
+    import xml.etree.ElementTree as ET
+    m = re.search(r"<svg\b.*?</svg>", text, re.S)
+    if not m:
+        raise ValueError("has no <svg> picture")
+    try:
+        root = ET.fromstring(m.group(0))
+    except ET.ParseError as e:
+        raise ValueError("has a picture that is not plain SVG ({})".format(e))
+    shapes = []
+    for el in root.iter():
+        tag = el.tag.rsplit("}", 1)[-1] if isinstance(el.tag, str) else ""
+        if el is root or tag in BRAND_SKIPPED_TAGS or not tag:
+            continue
+        shapes.append((tag, {k: _brand_words(v) for k, v in el.attrib.items() if k != "class"}))
+    return _brand_words(root.get("viewBox", "")), shapes
+
+
+def _brand_difference(want, got):
+    """One sentence on the first way two pictures differ, or "" when they draw the same."""
+    (want_box, want_shapes), (got_box, got_shapes) = want, got
+    if want_box != got_box:
+        return "viewBox is {!r}, expected {!r}".format(got_box, want_box)
+    for n, ((wtag, wattrs), (gtag, gattrs)) in enumerate(zip(want_shapes, got_shapes), 1):
+        if wtag != gtag:
+            return "shape {} is <{}>, expected <{}>".format(n, gtag, wtag)
+        for key in sorted(set(wattrs) | set(gattrs)):
+            if wattrs.get(key) != gattrs.get(key):
+                return "shape {} (<{}>): {} is {!r}, expected {!r}".format(
+                    n, wtag, key, gattrs.get(key, "(missing)"), wattrs.get(key, "(missing)"))
+    if len(want_shapes) != len(got_shapes):
+        return "has {} shapes, expected {}".format(len(got_shapes), len(want_shapes))
+    return ""
+
+
+def brand_errors(root=ROOT):
+    """The four copies of the brand mark must draw the same shapes: BRAND_REFERENCE and each of
+    BRAND_COPIES, compared element by element (tag, geometry, fill and stroke attributes, in order)
+    and by viewBox. Returns the errors as strings, one per copy that differs."""
+    def load(rel):
+        try:
+            with open(os.path.join(root, *rel.split("/")), encoding="utf-8") as f:
+                return brand_shapes(f.read())
+        except OSError as e:
+            raise ValueError("cannot be read ({})".format(e.strerror or e))
+
+    try:
+        want = load(BRAND_REFERENCE)
+    except ValueError as e:
+        return ["{}: the brand mark {}".format(BRAND_REFERENCE, e)]
+    if not want[1]:
+        return ["{}: the brand mark has no shapes".format(BRAND_REFERENCE)]
+    errors = []
+    for rel in BRAND_COPIES:
+        try:
+            got = load(rel)
+        except ValueError as e:
+            errors.append("{}: the brand mark {}".format(rel, e))
+            continue
+        why = _brand_difference(want, got)
+        if why:
+            errors.append("{}: the brand mark differs from {}: {}. The same shapes are drawn in {}; "
+                          "copy them from {}".format(rel, BRAND_REFERENCE, why,
+                                                     ", ".join([BRAND_REFERENCE] + BRAND_COPIES), BRAND_REFERENCE))
+    return errors
+
+
 def selftest():
-    """Runs the tests of the docs checks: site/test_docs_links.py (links, anchors, size) and
-    site/test_docs_index.py (docs/index.py: the start page's contents list and stubs)."""
+    """Runs the tests of the docs checks: site/test_docs_links.py (links, anchors, size),
+    site/test_docs_index.py (docs/index.py: the start page's contents list and stubs) and
+    site/test_brand_mark.py (the four copies of the brand mark)."""
     import unittest
     sys.path.insert(0, SITE)
-    suite = unittest.defaultTestLoader.loadTestsFromNames(["test_docs_links", "test_docs_index"])
+    suite = unittest.defaultTestLoader.loadTestsFromNames(["test_docs_links", "test_docs_index", "test_brand_mark"])
     result = unittest.TextTestRunner(verbosity=2).run(suite)
     sys.exit(0 if result.wasSuccessful() else 1)
 
@@ -1413,7 +1502,7 @@ def main():
         f.write("")
     doc_warnings = []
     errors = (coverage_errors(data) + nerds_errors(arch, adrs, reqs) + helm_values_errors(values_rows)
-              + link_errors(out, written) + docs_link_errors(ROOT, doc_warnings))
+              + link_errors(out, written) + docs_link_errors(ROOT, doc_warnings) + brand_errors(ROOT))
     for w in doc_warnings:
         print("warning: " + w, file=sys.stderr)
     for e in errors:

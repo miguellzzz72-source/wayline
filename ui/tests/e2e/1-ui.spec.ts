@@ -4637,6 +4637,7 @@ test('flt_005_quick_rule_prefill_unnamed_device_uses_address', async () => {
     await expect(seen).toContainText(
       'A rule for an address stops matching when the address changes: reserve the address in your router, or name the device so you change one place, not every rule.',
     );
+    await expect(seen).toContainText('It applies to every device that connects from that address.');
     // The label makes no claim about where the name comes from, nor that naming the device keeps a rule working.
     await expect(seen).not.toContainText('as your router');
     await expect(seen).not.toContainText('make rules follow');
@@ -5362,5 +5363,175 @@ test('obs_001 a device recognized by client ID on Clients, last hour', async () 
     await page.keyboard.press('Escape');
   } finally {
     await page.unroute('**/api/v1/stats/top?**');
+  }
+});
+
+// ---- REQ: OBS-001, API-010, FLT-005 (ADR-231, GitHub issue #133) — the query log's rows name a device
+// recognized by client ID (`byClientId`: its name, the tag and the address it came from beside it),
+// and the Why? drawer of such a row has no explanation (it would be of the proxy's address) but a
+// quick rule form that names the device and warns about a shared address.
+
+/** A row of a device recognized by client ID behind a proxy at 10.77.0.1, as the API sends it. */
+const ID_ROW = {
+  time: '2026-12-01T12:00:00.000Z',
+  tsUnixMicros: 1_796_000_000_000_000,
+  client: '10.77.0.1',
+  clientName: 'e2e-idphone',
+  byClientId: true,
+  group: 'lab',
+  name: 'by-id.e2e.test',
+  qtype: 'A',
+  status: 'forwarded',
+  rcode: 'NOERROR',
+  proto: 'doh',
+  totalMs: 2,
+  upstreamMs: 1,
+  responseBytes: 40,
+  answers: 1,
+};
+const idPage = (items: object[]) => ({ items, scanned: { segments: 1, blocksRead: 1, blocksTotal: 1, rowsScanned: 3 }, missingNodes: [] });
+
+test('obs_001 a device recognized by client ID on the query log', async () => {
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await page.route('**/api/v1/queries?**', (route) =>
+    route.fulfill({
+      json: idPage([
+        ID_ROW,
+        { ...ID_ROW, tsUnixMicros: ID_ROW.tsUnixMicros - 1, client: '10.77.0.2', clientName: 'router-named', byClientId: undefined, name: 'named.e2e.test' },
+        { ...ID_ROW, tsUnixMicros: ID_ROW.tsUnixMicros - 2, client: '10.77.0.3', clientName: undefined, byClientId: undefined, name: 'plain.e2e.test' },
+      ]),
+    }),
+  );
+  try {
+    await page.goto('/#/');
+    await page.goto('/#/queries');
+    const chip = page.getByTestId('client-id-chip');
+    await expect(chip).toHaveCount(1);
+    await expect(chip).toContainText('e2e-idphone');
+    await expect(chip).toContainText('client ID');
+    const row = page.getByRole('row').filter({ has: chip });
+    // The address it came from is on the page, as text, not only in a tooltip.
+    await expect(row.getByTestId('client-address')).toHaveText('10.77.0.1');
+    await expect(row.getByRole('button', { name: 'e2e-idphone' })).toHaveCount(0);
+    await expect(row.getByRole('menuitem')).toHaveCount(0);
+    // The other rows keep their menu, and show no second address.
+    const named = page.getByRole('row').filter({ hasText: 'named.e2e.test' });
+    await expect(named.getByRole('button', { name: 'router-named' })).toBeVisible();
+    await expect(named.getByTestId('client-address')).toHaveCount(0);
+    const plain = page.getByRole('row').filter({ hasText: 'plain.e2e.test' });
+    await expect(plain.getByRole('button', { name: '10.77.0.3' })).toBeVisible();
+  } finally {
+    await page.unroute('**/api/v1/queries?**');
+  }
+});
+
+/** The Why? drawer of the client ID row is open on `p`; the explanation and identity reads are counted. */
+async function idDrawer(p: Page) {
+  const asked: string[] = [];
+  p.on('request', (r) => {
+    const path = new URL(r.url()).pathname;
+    if (path === '/api/v1/explain' || path.endsWith('/identity')) asked.push(path);
+  });
+  await p.route('**/api/v1/queries?**', (route) => route.fulfill({ json: idPage([ID_ROW]) }));
+  await p.goto('http://127.0.0.1:18054/#/queries');
+  await p.getByRole('button', { name: 'Why?' }).first().click();
+  return asked;
+}
+
+test('flt_005 the Why drawer of a client ID row has no explanation and a quick rule for the device', async () => {
+  const csrf = await csrfToken();
+  await removeRules();
+  const put = await page.request.put('/api/v1/clients/e2e-idphone', { headers: { 'x-csrf-token': csrf }, data: { match: ['id:e2e-idphone-1'], groups: ['lab'] } });
+  expect(put.status()).toBe(200);
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await page.goto('/#/');
+  try {
+    const asked = await idDrawer(page);
+    const form = page.getByTestId('quick-rule-form');
+    await expect(form).toBeVisible();
+    // One sentence in place of the explanation: why, and where the query came from.
+    await expect(page.getByTestId('why-client-id')).toContainText('e2e-idphone has a client ID');
+    await expect(page.getByTestId('why-client-id')).toContainText('10.77.0.1');
+    await expect(page.getByTestId('why-client-id')).not.toContainText('recognized by the client ID');
+    await expect(page.getByText('Explains how this query would be handled now')).toHaveCount(0);
+    // The rule is for the device, by name, never for the proxy's address.
+    await expect(deviceField(form)).toHaveValue('e2e-idphone');
+    await expect(form.getByRole('combobox', { name: 'Applies to' })).toHaveValue('device');
+    await expect(form.getByTestId('quick-rule-shared-address')).toHaveCount(0);
+    await expect(whySeen(form)).toContainText('This query is shown as e2e-idphone, which has a client ID');
+    await expect(whySeen(form)).toContainText('10.77.0.1');
+    await expect(whySeen(form)).not.toContainText('is your device');
+    // A rule for a device recognized by client ID isn't tried on the log's addresses: one line says so, and no card shows "no change".
+    await expect(form.getByTestId('quick-rule-not-simulated')).toBeVisible();
+    await expect(form.getByTestId('simulation')).toHaveCount(0);
+    await form.getByRole('button', { name: 'Block' }).click();
+    await form.getByRole('button', { name: 'Save rule' }).click();
+    await expect(form.getByTestId('quick-rule-saved')).toBeVisible();
+    const devices = (await rulesNow()).map((r) => r.devices);
+    expect(devices).toEqual([['e2e-idphone']]);
+    expect(JSON.stringify(devices)).not.toContain('10.77.0.1');
+    await page.waitForTimeout(500); // a read the drawer would still make has been made by now
+    expect(asked, 'neither the explanation nor the identity of the proxy address was asked for').toEqual([]);
+  } finally {
+    await page.unroute('**/api/v1/queries?**');
+    await removeRules();
+    await page.request.delete('/api/v1/clients/e2e-idphone', { headers: { 'x-csrf-token': csrf } });
+  }
+});
+
+test('flt_005 the quick rule form warns when its device is a shared address', async () => {
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await page.goto('/#/');
+  try {
+    await idDrawer(page);
+    const form = page.getByTestId('quick-rule-form');
+    const warning = form.getByTestId('quick-rule-shared-address');
+    await expect(form).toBeVisible();
+    await expect(warning).toHaveCount(0);
+    // The proxy's address as the device: every device behind it is meant.
+    await deviceField(form).fill('10.77.0.1');
+    await expect(warning).toBeVisible();
+    await expect(warning).toContainText('10.77.0.1');
+    await expect(warning).toContainText('every query from it');
+    await expect(warning).toContainText('may be where several devices connect from');
+    // For the address, the rule is tried on the log's addresses; for the device's name it isn't.
+    await expect(form.getByTestId('simulation')).toBeVisible();
+    await expect(form.getByTestId('quick-rule-not-simulated')).toHaveCount(0);
+    // The same address written as a host network or as an IPv4-mapped one warns too.
+    for (const same of ['10.77.0.1/32', '::ffff:10.77.0.1']) {
+      await deviceField(form).fill(same);
+      await expect(warning, same).toBeVisible();
+    }
+    // The name again: no warning. A group or everyone: none either.
+    await deviceField(form).fill('e2e-idphone');
+    await expect(warning).toHaveCount(0);
+    await expect(form.getByTestId('quick-rule-not-simulated')).toBeVisible();
+    await deviceField(form).fill('10.77.0.1');
+    await expect(warning).toBeVisible();
+    await form.getByRole('combobox', { name: 'Applies to' }).selectOption('group');
+    await expect(warning).toHaveCount(0);
+    await form.getByRole('combobox', { name: 'Applies to' }).selectOption('everyone');
+    await expect(warning).toHaveCount(0);
+  } finally {
+    await page.unroute('**/api/v1/queries?**');
+  }
+});
+
+test('flt_005 a viewer sees no quick rule form on the Why drawer of a client ID row', async ({ browser }) => {
+  const ctx = await browser.newContext();
+  const vp = await ctx.newPage();
+  try {
+    await vp.goto('http://127.0.0.1:18054/');
+    await vp.getByLabel('Username', { exact: true }).fill(VIEWER.user);
+    await vp.getByLabel('Password', { exact: true }).fill(VIEWER.pass);
+    await vp.getByRole('button', { name: 'Sign in' }).click();
+    await expect(vp.getByRole('heading', { name: 'Dashboard' })).toBeVisible({ timeout: 30_000 });
+    const asked = await idDrawer(vp);
+    await expect(vp.getByTestId('why-client-id')).toBeVisible();
+    await expect(vp.getByTestId('quick-rule-form')).toHaveCount(0);
+    await vp.waitForTimeout(500);
+    expect(asked, 'a viewer is asked for neither').toEqual([]);
+  } finally {
+    await ctx.close();
   }
 });

@@ -262,8 +262,8 @@ pub fn merge_latency(parts: Vec<Vec<LatencyRow>>) -> Vec<LatencyRow> {
 /// Prefix of a federated query-log cursor.
 pub const CURSOR_PREFIX: &str = "fed:";
 
-/// Where each node's next page starts: before this time (exclusive, Unix µs), or `None` once
-/// the node has nothing more.
+/// Where each node's next page starts: before this time (exclusive, Unix µs; 0 = no end), or
+/// `None` once the node has nothing more.
 pub type Bounds = BTreeMap<String, Option<u64>>;
 
 /// Reads a federated cursor (`None` for no cursor or a node-local one).
@@ -300,13 +300,17 @@ pub struct NodePage {
     pub asked: usize,
 }
 
-/// Merges nodes' pages newest first and builds the cursor for the next page. Rows sharing the
-/// exact microsecond with the last row taken from a node may be skipped on the next page.
-pub fn merge_queries(pages: Vec<NodePage>, limit: usize, prev: &Bounds) -> QueryPage {
+/// REQ: CLU-007, CLU-002 — merges nodes' pages newest first and builds the cursor for the next
+/// page. `to_us` is the end the read was given (0 = none), which the pages were asked for as far
+/// as the cursor didn't say otherwise. Rows sharing the exact microsecond with the last row taken
+/// from a node may be skipped on the next page.
+pub fn merge_queries(pages: Vec<NodePage>, limit: usize, prev: &Bounds, to_us: u64) -> QueryPage {
     let mut rows: Vec<(String, QueryRow)> = Vec::new();
     let mut scanned = ScanStats::default();
     let mut returned: BTreeMap<String, (usize, usize)> = BTreeMap::new();
     let client_truncated = pages.iter().any(|p| p.page.client_truncated);
+    // REQ: OBS-003, CLU-002 (ADR-229) — a device no node had an address for: every node says so.
+    let client_unresolved = !pages.is_empty() && pages.iter().all(|p| p.page.client_unresolved);
     for p in pages {
         scanned.segments += p.page.scanned.segments;
         scanned.blocks_read += p.page.scanned.blocks_read;
@@ -335,12 +339,14 @@ pub fn merge_queries(pages: Vec<NodePage>, limit: usize, prev: &Bounds) -> Query
         let bound = if exhausted {
             None
         } else {
-            more = true;
-            taken.last().map_or_else(
-                || prev.get(node).copied().flatten(),
-                |r| Some(r.ts_unix_micros),
-            )
+            // Where its next page ends: before its oldest row in this page. A node with no row in
+            // this page still has the rows it answered (all older than the page's), and maybe
+            // more: its next page ends where this one's did, not before.
+            taken
+                .last()
+                .map_or_else(|| until(prev, node, to_us), |r| Some(r.ts_unix_micros))
         };
+        more |= bound.is_some();
         bounds.insert(node.clone(), bound);
     }
     QueryPage {
@@ -349,6 +355,7 @@ pub fn merge_queries(pages: Vec<NodePage>, limit: usize, prev: &Bounds) -> Query
         scanned,
         missing_nodes: Vec::new(),
         client_truncated,
+        client_unresolved,
     }
 }
 
@@ -591,6 +598,7 @@ mod tests {
             ts_unix_micros: ts,
             client: "192.168.1.2".into(),
             client_name: None,
+            by_client_id: false,
             group: None,
             name: name.into(),
             qtype: "A".into(),
@@ -741,6 +749,40 @@ mod tests {
         assert!((m[0].max_ms - 9.0).abs() < 1e-9);
     }
 
+    // REQ: OBS-003, CLU-002 (ADR-229) — a name search that no node had an address for is flagged
+    // (`client_unresolved`) only if EVERY node that answered says so: one node that did have an
+    // address makes the merged page that node's rows, unflagged; and no page at all is not flagged.
+    #[test]
+    fn obs_003_the_unresolved_flag_merges_with_and() {
+        let page = |rows: Vec<QueryRow>, unresolved: bool| QueryPage {
+            items: rows,
+            next_cursor: None,
+            scanned: ScanStats::default(),
+            missing_nodes: Vec::new(),
+            client_truncated: false,
+            client_unresolved: unresolved,
+        };
+        let from = |name: &str, p: QueryPage| NodePage {
+            node: name.into(),
+            label: name.into(),
+            page: p,
+            asked: 10,
+        };
+        let merged = |pages: Vec<NodePage>| merge_queries(pages, 10, &Bounds::new(), 0);
+        let all_unresolved = merged(vec![
+            from("a", page(vec![], true)),
+            from("b", page(vec![], true)),
+        ]);
+        assert!(all_unresolved.client_unresolved && all_unresolved.items.is_empty());
+        let one_resolved = merged(vec![
+            from("a", page(vec![row(100, "a1")], false)),
+            from("b", page(vec![], true)),
+        ]);
+        assert!(!one_resolved.client_unresolved);
+        assert_eq!(one_resolved.items.len(), 1);
+        assert!(!merged(vec![]).client_unresolved);
+    }
+
     // REQ: CLU-002 — query pages merge newest first, and the cursor resumes each node where
     // its rows stopped; a node that ran out stays out.
     #[test]
@@ -751,6 +793,7 @@ mod tests {
             scanned: ScanStats::default(),
             missing_nodes: Vec::new(),
             client_truncated: false,
+            client_unresolved: false,
         };
         let first = merge_queries(
             vec![
@@ -769,6 +812,7 @@ mod tests {
             ],
             3,
             &Bounds::new(),
+            0,
         );
         let names: Vec<_> = first.items.iter().map(|r| r.name.as_str()).collect();
         assert_eq!(names, ["a1", "b1", "a2"]);
@@ -790,9 +834,256 @@ mod tests {
             }],
             3,
             &bounds,
+            0,
         );
         assert!(last.next_cursor.is_none());
         assert_eq!(base64url(b"hello?"), "aGVsbG8_");
         assert_eq!(data_encoding_base64url("aGVsbG8_").unwrap(), b"hello?");
+    }
+
+    /// A source for the paging tests: the times of its rows, newest first. It answers as a node
+    /// does: at most `asked` of its rows older than `until` (0 = no end), so fewer than `asked`
+    /// only when it has no more.
+    struct Source {
+        key: String,
+        times: Vec<u64>,
+    }
+
+    impl Source {
+        fn new(key: &str, times: &[u64]) -> Self {
+            Self {
+                key: key.to_owned(),
+                times: times.to_vec(),
+            }
+        }
+
+        fn answer(&self, until: u64, asked: usize) -> NodePage {
+            let items = self
+                .times
+                .iter()
+                .copied()
+                .filter(|t| until == 0 || *t < until)
+                .take(asked)
+                .map(|t| row(t, &self.key))
+                .collect();
+            NodePage {
+                node: self.key.clone(),
+                label: self.key.clone(),
+                page: QueryPage {
+                    items,
+                    next_cursor: None,
+                    scanned: ScanStats::default(),
+                    missing_nodes: Vec::new(),
+                    client_truncated: false,
+                    client_unresolved: false,
+                },
+                asked,
+            }
+        }
+    }
+
+    /// One page of a read over `sources`, as the callers build it: each source the cursor hasn't
+    /// finished is asked for `limit` rows ending where the cursor says (or at `to_us`, the end of
+    /// the read), and the answers are merged.
+    fn read_page(sources: &[Source], limit: usize, cursor: Option<&str>, to_us: u64) -> QueryPage {
+        let prev = decode_cursor(cursor).unwrap_or_default();
+        let pages = sources
+            .iter()
+            .filter_map(|s| until(&prev, &s.key, to_us).map(|to| s.answer(to, limit)))
+            .collect();
+        merge_queries(pages, limit, &prev, to_us)
+    }
+
+    fn times(page: &QueryPage) -> Vec<u64> {
+        page.items.iter().map(|r| r.ts_unix_micros).collect()
+    }
+
+    /// The times of every row of a read, `limit` rows a page, each page after the cursor the one
+    /// before gave. Every page is at most `limit` rows, newest first, and the walk ends.
+    fn walk(sources: &[Source], limit: usize, to_us: u64) -> Vec<u64> {
+        let (mut seen, mut cursor) = (Vec::new(), None::<String>);
+        let rows: usize = sources.iter().map(|s| s.times.len()).sum();
+        for _ in 0..rows + 2 * sources.len() + 2 {
+            let page = read_page(sources, limit, cursor.as_deref(), to_us);
+            let t = times(&page);
+            assert!(
+                t.len() <= limit,
+                "a page of {} rows, limit {limit}",
+                t.len()
+            );
+            assert!(t.windows(2).all(|w| w[0] > w[1]), "newest first: {t:?}");
+            seen.extend(t);
+            match page.next_cursor {
+                Some(c) => cursor = Some(c),
+                None => return seen,
+            }
+        }
+        panic!("the walk doesn't end after {} rows: {seen:?}", seen.len());
+    }
+
+    /// What a walk must return: every row older than the end of the read, newest first.
+    fn expected(sources: &[Source], to_us: u64) -> Vec<u64> {
+        let mut all: Vec<u64> = sources
+            .iter()
+            .flat_map(|s| s.times.iter().copied())
+            .filter(|t| to_us == 0 || *t < to_us)
+            .collect();
+        all.sort_unstable_by(|a, b| b.cmp(a));
+        all
+    }
+
+    // REQ: CLU-007, CLU-002 — a source that answered a full page and has no row in the merged page
+    // is not finished: the cursor keeps the end its page was read to (the end of the read, or
+    // its earlier place) and its older rows come on the next pages. Before: it was marked as
+    // having run out, and the rows it still held were never listed.
+    #[test]
+    fn clu_007_a_source_with_no_row_in_the_page_keeps_its_place() {
+        // `a` holds the newest rows; `b`'s are all older than the first page.
+        let sources = [
+            Source::new("a", &[100, 90, 80]),
+            Source::new("b", &[50, 40]),
+        ];
+        for to_us in [0, 1_000] {
+            let first = read_page(&sources, 1, None, to_us);
+            assert_eq!(times(&first), [100], "to {to_us}");
+            let bounds = decode_cursor(first.next_cursor.as_deref()).unwrap();
+            assert_eq!(bounds["a"], Some(100), "to {to_us}");
+            assert_eq!(
+                bounds["b"],
+                Some(to_us),
+                "to {to_us}: b answered a full page and gave no row, so it goes on from the end of the read"
+            );
+            let second = read_page(&sources, 1, first.next_cursor.as_deref(), to_us);
+            assert_eq!(times(&second), [90], "to {to_us}");
+            let bounds = decode_cursor(second.next_cursor.as_deref()).unwrap();
+            assert_eq!(bounds["b"], Some(to_us), "to {to_us}: still its place");
+            assert_eq!(
+                walk(&sources, 1, to_us),
+                [100, 90, 80, 50, 40],
+                "to {to_us}"
+            );
+        }
+        // A source that answered fewer rows than asked and had none of them taken is not finished
+        // either: its rows are older than every row of the page.
+        let sources = [
+            Source::new("a", &[100, 90, 80, 70, 60]),
+            Source::new("b", &[10]),
+        ];
+        let first = read_page(&sources, 3, None, 0);
+        assert_eq!(times(&first), [100, 90, 80]);
+        let bounds = decode_cursor(first.next_cursor.as_deref()).unwrap();
+        assert_eq!(bounds["a"], Some(80));
+        assert_eq!(bounds["b"], Some(0), "b's one row is still to come");
+        assert_eq!(walk(&sources, 3, 0), [100, 90, 80, 70, 60, 10]);
+    }
+
+    // REQ: CLU-007, CLU-002 — a source is finished when it answered fewer rows than asked and every
+    // one of them is in the page (or it answered none): no cursor once every source is.
+    #[test]
+    fn clu_007_a_source_that_ran_out_stays_out() {
+        let sources = [
+            Source::new("a", &[100, 90]),
+            Source::new("b", &[95]),
+            Source::new("c", &[]),
+        ];
+        let page = read_page(&sources, 5, None, 0);
+        assert_eq!(times(&page), [100, 95, 90]);
+        assert!(page.next_cursor.is_none(), "everything was read");
+        // Two rows a page: `c` has nothing and `b` its one row in the first page; `a` has more.
+        let first = read_page(&sources, 2, None, 0);
+        assert_eq!(times(&first), [100, 95]);
+        let bounds = decode_cursor(first.next_cursor.as_deref()).unwrap();
+        assert_eq!(bounds["a"], Some(100));
+        assert_eq!(bounds["b"], None, "b gave its only row");
+        assert_eq!(bounds["c"], None, "c has none");
+        let second = read_page(&sources, 2, first.next_cursor.as_deref(), 0);
+        assert_eq!(times(&second), [90]);
+        assert!(second.next_cursor.is_none());
+        // A source that gave exactly the rows asked is asked again: it may have more.
+        let first = read_page(&sources[..1], 2, None, 0);
+        assert_eq!(times(&first), [100, 90]);
+        let last = read_page(&sources[..1], 2, first.next_cursor.as_deref(), 0);
+        assert!(last.items.is_empty() && last.next_cursor.is_none());
+    }
+
+    // REQ: CLU-007, CLU-002 — the end of a read holds for a source that gave no row to a page too:
+    // rows newer than `to` are never listed, from a source that is read on a later page.
+    #[test]
+    fn clu_007_the_end_of_the_read_holds_for_every_source() {
+        let sources = [
+            Source::new("a", &[100, 90, 80]),
+            Source::new("b", &[200, 180, 50, 40]),
+        ];
+        for limit in 1..=5 {
+            assert_eq!(
+                walk(&sources, limit, 150),
+                [100, 90, 80, 50, 40],
+                "limit {limit}"
+            );
+        }
+    }
+
+    /// A small deterministic generator (xorshift64*): the same cases on every run.
+    struct Prng(u64);
+
+    impl Prng {
+        fn next_u64(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x >> 12;
+            x ^= x << 25;
+            x ^= x >> 27;
+            self.0 = x;
+            x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        }
+
+        /// A number below `n` (which is above 0).
+        fn below(&mut self, n: usize) -> usize {
+            let n = u64::try_from(n).unwrap();
+            usize::try_from((self.next_u64() >> 11) % n).unwrap()
+        }
+    }
+
+    // REQ: CLU-007, CLU-002 — whatever the rows' interleaving (one source after another, rows
+    // one by one, or in runs), the number of sources, the page size and the end of the read, a
+    // walk through the pages lists every row once, newest first.
+    #[test]
+    fn clu_007_paging_any_interleaving_lists_every_row_once() {
+        const CASES: u32 = 4_000;
+        let mut rng = Prng(0x9E37_79B9_7F4A_7C15);
+        for case in 0..CASES {
+            let count = 1 + rng.below(4);
+            let rows = rng.below(26);
+            let in_runs = rng.below(2) == 0;
+            let mut held = vec![Vec::new(); count];
+            let mut owner = rng.below(count);
+            for k in 0..rows {
+                if !in_runs || rng.below(4) == 0 {
+                    owner = rng.below(count);
+                }
+                held[owner].push(1_000 + 7 * u64::try_from(k).unwrap());
+            }
+            let sources: Vec<Source> = held
+                .into_iter()
+                .enumerate()
+                .map(|(i, mut oldest_first)| {
+                    oldest_first.reverse();
+                    Source::new(&format!("s{i}"), &oldest_first)
+                })
+                .collect();
+            let limit = 1 + rng.below(6);
+            let to_us = match rng.below(2) {
+                0 => 0,
+                _ => 1_000 + 7 * u64::try_from(rng.below(rows + 2)).unwrap(),
+            };
+            let what = format!(
+                "case {case}: {:?}, limit {limit}, to {to_us}",
+                sources.iter().map(|s| &s.times).collect::<Vec<_>>()
+            );
+            assert_eq!(
+                walk(&sources, limit, to_us),
+                expected(&sources, to_us),
+                "{what}"
+            );
+        }
     }
 }

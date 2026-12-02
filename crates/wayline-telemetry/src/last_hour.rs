@@ -20,7 +20,7 @@ pub const WINDOW_S: u64 = SLOT_S * SLOTS_U64;
 /// Most clients counted at once.
 pub const MAX_CLIENTS: usize = 4_096;
 
-const SLOTS_U64: u64 = SLOTS as u64;
+pub(crate) const SLOTS_U64: u64 = SLOTS as u64;
 
 #[derive(Debug, Clone)]
 struct Entry {
@@ -52,6 +52,10 @@ pub struct LastHour {
     clients: HashMap<[u8; 16], Entry>,
     /// The newest slot any live query landed in.
     newest: u64,
+    /// REQ: OBS-041 — per slot (`slot % SLOTS`), `slot + 1` when a new client was refused
+    /// because the table was full during it (0: none). One store on the refusal, which a table at
+    /// its cap meets on every new client, so it is a fixed array and never allocates.
+    refused: [u64; SLOTS],
 }
 
 impl LastHour {
@@ -62,6 +66,7 @@ impl LastHour {
         let slot = ts_s / SLOT_S;
         if slot + SLOTS_U64 <= self.newest {
             self.clients.clear();
+            self.refused = [0; SLOTS];
             self.newest = slot;
         }
         self.count(client, slot);
@@ -89,7 +94,14 @@ impl LastHour {
         let full = self.clients.len() >= MAX_CLIENTS;
         let e = match self.clients.get_mut(&client) {
             Some(e) => e,
-            None if full => return,
+            None if full => {
+                // REQ: OBS-041 — remember that this slot lost a client (a slot inside the
+                // window only: an older one shares its index with a newer slot's mark).
+                if slot + SLOTS_U64 > self.newest {
+                    self.refused[slot_index(slot)] = slot + 1;
+                }
+                return;
+            }
             None => self.clients.entry(client).or_insert(Entry {
                 last: slot,
                 counts: [0; SLOTS],
@@ -118,6 +130,26 @@ impl LastHour {
             .map(|(k, e)| (*k, e.total(now)))
             .filter(|(_, c)| *c > 0)
             .collect()
+    }
+
+    /// REQ: OBS-041 — calls `f` with every client that asked in `slot` (any order, once each):
+    /// the entries whose newest slot is `slot` or later, still inside the window, with a count
+    /// for it. The set of a slot that has ended is built from this, once.
+    pub(crate) fn for_each_in_slot(&self, slot: u64, mut f: impl FnMut(&[u8; 16])) {
+        let idx = slot_index(slot);
+        for (client, e) in &self.clients {
+            if e.last >= slot
+                && e.last < slot + SLOTS_U64
+                && e.counts.get(idx).is_some_and(|c| *c > 0)
+            {
+                f(client);
+            }
+        }
+    }
+
+    /// REQ: OBS-041 — whether a new client was refused during `slot` (the table was full).
+    pub(crate) fn was_refused(&self, slot: u64) -> bool {
+        self.refused[slot_index(slot)] == slot + 1
     }
 
     #[cfg(test)]

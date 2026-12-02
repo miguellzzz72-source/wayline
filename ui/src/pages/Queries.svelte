@@ -14,6 +14,7 @@
   import CacheCard from '../lib/components/CacheCard.svelte';
   import { can } from '../lib/session.svelte';
   import { mayBeAt } from '../lib/deviceKeys';
+  import { relabelRows } from '../lib/queryRows';
   import DomainIcon from '../lib/icons/DomainIcon.svelte';
   import { tr } from '../lib/i18n';
   import T from '../lib/i18n/T.svelte';
@@ -281,7 +282,7 @@
 
   // API-010 — a rename shows at once: live rows are relabelled in place, a search re-runs.
   function renamed(ip: string, name: string) {
-    if (live) rows = rows.map((x) => (x.client === ip ? { ...x, clientName: name } : x));
+    if (live) rows = relabelRows(rows, ip, name);
     else void load();
   }
 
@@ -292,6 +293,21 @@
     configured = null;
     recognition = null;
     whyError = null;
+    // REQ: FLT-005, OBS-001 (ADR-231) — the row of a device recognized by client ID: the address in it may be a
+    // proxy's, so there is nothing to explain from it and no identity to read for it. Only the quick rule form
+    // (for the device, by its name) needs the configured devices, and only someone who makes rules sees it.
+    if (r.byClientId) {
+      if (can('operator')) {
+        void api
+          .clients()
+          .then((c) => c.items)
+          .catch(() => [] as S['ClientInfo'][])
+          .then((items) => {
+            if (mine === whySeq) configured = items;
+          });
+      }
+      return;
+    }
     // The configured devices are for the quick rule form, which only someone who makes rules sees:
     // asked beside the explanation (a read from every node that must not hold it up), and not at all
     // for anyone else. So is the address's identity, for its recognition: in a cluster that read asks
@@ -504,7 +520,9 @@
                   {#if r.node}<div class="muted small" title={nodeTip}><span translate="no">{r.node}</span></div>{/if}
                 </td>
                 <td class="nowrap">
-                  <ClientChip ip={r.client} name={r.clientName} onchanged={(n) => renamed(r.client, n)} />
+                  <ClientChip ip={r.client} name={r.clientName} byClientId={r.byClientId ?? false} onchanged={(n) => renamed(r.client, n)} />
+                  <!-- REQ: OBS-001 (ADR-231) — a device recognized by client ID: the address its query came from, as text. -->
+                  {#if r.byClientId}<div class="muted small" translate="no" data-testid="client-address">{r.client}</div>{/if}
                   {#if r.group}<div class="group-chip small" style:--gc={groupColor(r.group)} translate="no">{r.group}</div>{/if}
                 </td>
                 <td class="name mono"><span class="nmi"><DomainIcon name={r.name} quiet={r.status === 'blocked'} /><span>{r.name}</span></span></td>
@@ -547,7 +565,29 @@
 {#if why}
   <Drawer title={t('Why: {name}', { name: why.name })} onclose={() => (why = null)}>
     <ErrorNote error={whyError} />
-    {#if explained}
+    {#if why.byClientId}
+      <!-- REQ: FLT-005, OBS-001 (ADR-231) — no explanation (the address may be a proxy's: the row says the device has a
+           client ID, not how the query was recognized): what the row is, and the quick rule form for the device, by its name. -->
+      <p class="muted small" data-testid="why-client-id">
+        <T
+          ctx="queries"
+          msg={'<strong>{device}</strong> has a client ID, and this query is shown as that device. The log has it from <strong>{address}</strong>, which may be a proxy or a tunnel that many devices use, so it is not explained from an address.'}
+          params={{ device: why.clientName ?? '', address: why.client }}
+          {strong}
+        />
+      </p>
+      {#if can('operator')}
+        <section class="card quick-card">
+          <h2>{t('Make a quick rule')}<HelpButton id="quick-rules" /></h2>
+          {#if configured}
+            <QuickRuleForm domain={why.name} device={why.clientName ?? ''} address={why.client} group={why.group ?? ''} sharedAddress known={configured} />
+          {:else}
+            <p class="muted small" role="status">{t('Loading devices…')}</p>
+          {/if}
+        </section>
+      {/if}
+      <div class="quick-card"><CacheCard name={why.name} compact /></div>
+    {:else if explained}
       <p class="muted small">
         {#if why.list}
           <T ctx="queries" msg={'Explains how this query would be handled now; lists or settings may have changed since {time}. Logged as <strong>{status}</strong> by {list}.'} params={{ time: logTime(why.time), status: why.status, list: why.list }} {strong} />

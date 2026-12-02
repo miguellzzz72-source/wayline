@@ -16,6 +16,7 @@ import * as lib from '../../scripts/i18n-lib.mjs';
 import { DATA, PSEUDO, jsonStrings, makeCollides, makeRule, readPage } from './i18n-pseudo-rule';
 import { pseudo } from '../../src/lib/i18n/pseudo';
 import { UI } from './i18n-fixture';
+import { coded as healthCoded, event as healthEvent, overview as healthOverview, problem as healthProblem, reasonAnswers, rich, summary as healthSummary } from './health-fixtures';
 import { failOnPageErrors } from './page-errors';
 
 // REQ: API-005 — a page error fails the test, as in 1-ui.spec.ts.
@@ -874,6 +875,8 @@ const QROWS = [
   QROW(1, { name: 'plain.example', status: 'forwarded', list: null, rule: null, group: null, node: null, totalMs: 38.5, upstreamMs: 35, clientName: null, client: '192.168.1.33' }),
   QROW(2, { name: 'refused.example', status: 'refused', rcode: 'REFUSED', list: null, rule: null, qtype: 'AAAA', totalMs: 0.1 }),
   QROW(3, { name: 'servfail.example', status: 'servfail', rcode: 'SERVFAIL', list: 'shadow', rule: 'rule-9', qtype: 'MX', totalMs: 1200, upstreamMs: 1190 }),
+  // REQ: OBS-001, FLT-005 (ADR-231) — a device recognized by client ID: its name, the tag and the address it came from.
+  QROW(4, { name: 'idrow.example', status: 'forwarded', list: null, rule: null, totalMs: 12.5, upstreamMs: 11, clientName: 'work-phone', byClientId: true, client: '10.0.0.1' }),
 ];
 
 test('api_012 pseudo locale leaves no literal text: the query log, filtered, live, empty and failing', async ({ page }) => {
@@ -897,6 +900,17 @@ test('api_012 pseudo locale leaves no literal text: the query log, filtered, liv
   await expect(page.locator('.drawer').first()).toBeVisible();
   await expect(page.getByTestId('explain-flow')).toBeVisible();
   expect(await leftovers(page), 'the why drawer of a logged query').toEqual([]);
+  await page.keyboard.press('Escape');
+  // The row of a device recognized by client ID is on the page above; its drawer has no explanation.
+  await page.locator('table.log tbody tr').filter({ hasText: 'idrow.example' }).locator('td:last-child button').click();
+  await expect(page.getByTestId('why-client-id')).toBeVisible();
+  await expect(page.getByTestId('quick-rule-form')).toBeVisible();
+  await expect(page.getByTestId('quick-rule-not-simulated')).toBeVisible();
+  expect(await leftovers(page), 'the why drawer of a client ID row, with its quick rule form').toEqual([]);
+  // The proxy's address as the device: the warning, and the rule is tried on the log's addresses again.
+  await page.getByTestId('quick-rule-form').locator('input[list]').fill('10.0.0.1');
+  await expect(page.getByTestId('quick-rule-shared-address')).toBeVisible();
+  expect(await leftovers(page), 'the quick rule form of a client ID row, warning that its address is shared').toEqual([]);
   await page.keyboard.press('Escape');
   await open(page, `/queries?${filters}`, 'table.log tbody tr');
   await page.locator('.live-toggle input').check();
@@ -2248,4 +2262,39 @@ test('api_012 pseudo locale reads the help panel and the drawer it stands in as 
   expect(read.text.sort()).toEqual(['?', 'A drawer with no help', 'Device', 'Groups']);
   expect(read.other.sort()).toEqual(['Device title']);
   expect(read.help.sort()).toEqual(['A panel in no drawer', 'Close help', 'Drawer button', 'Glossary words', 'Help', 'How it works', 'Own drawer', 'Topic title']);
+});
+
+// REQ: OBS-040 (ADR-225) — the Service health page: every state, every sentence. The answers are mocked (their words are data of the
+// test: the server's English that is never the English of a message), and the page, reloaded under the pseudo-locale for each,
+// writes the rest itself.
+test('api_012 pseudo locale leaves no literal text: service health', async ({ page }) => {
+  const sent = await watch(page);
+  type Reply = { status?: number; json: unknown };
+  let reply: Reply = { json: rich() };
+  await page.route('**/api/v1/health/overview**', (r) =>
+    reply.status ? r.fulfill({ status: reply.status, contentType: 'application/problem+json', body: JSON.stringify(reply.json) }) : r.fulfill({ json: reply.json }),
+  );
+  await signIn(page);
+  const show = async (what: string, r: Reply) => {
+    reply = r;
+    await open(page, '/health', '[data-testid="mon-status"]');
+    await expect(page.getByTestId('mon-asof').or(page.getByTestId('mon-error'))).toBeVisible();
+    expect(await leftovers(page), what).toEqual([]);
+  };
+  await show('every state and sentence of the page at once', { json: rich() });
+  // The tables of the charts, the rest of the changes, and the notes of a node.
+  await page.locator('figure.sc .bar button.link').first().click();
+  await expect(page.locator('figure.sc .table-view').first()).toBeVisible();
+  await page.locator('button.more-events').click();
+  expect(await leftovers(page), 'a chart as a table, every change shown').toEqual([]);
+  // Every health reason, three to an answer (the headline and its two detail lines).
+  for (const [i, o] of reasonAnswers().entries()) await show(`reasons, set ${i + 1}`, { json: o });
+  await show('clients recorded, and at their cap', {
+    json: healthOverview({ signals: { clients: { available: true, masked: true, saturated: true, active: 4096, peak: 4096, note: null } }, series: { clients: Array.from({ length: 72 }, (_, i) => 20 + (i % 7)) } }),
+  });
+  await show('a cold start', { json: healthOverview({ nullLeading: 20 }) });
+  await show('no answers recorded, and none for a reason', { json: healthOverview({ noAnswers: true }) });
+  await show('a summary', { json: healthSummary({ level: 'degraded', events: [healthEvent({ kind: 'note', at: 1_790_000_000, text: healthCoded('note', 'a note in the words of a user') })] }) });
+  await show('a refusal', { status: 503, json: healthProblem(503, 'The overview took too long to work out') });
+  await clean(page, sent);
 });

@@ -5,6 +5,7 @@
   import { session, refreshSession, signOut } from './lib/session.svelte';
   import { route, href } from './lib/router.svelte';
   import { poll } from './lib/poll';
+  import { registerRoutes } from './lib/routes';
   import Logo from './lib/components/Logo.svelte';
   import Wall from './pages/Wall.svelte';
   import Display from './pages/Display.svelte';
@@ -21,6 +22,7 @@
   import Login from './pages/Login.svelte';
   import Setup from './pages/Setup.svelte';
   import Dashboard from './pages/Dashboard.svelte';
+  import ServiceHealth from './pages/ServiceHealth.svelte';
   import Traffic from './pages/Traffic.svelte';
   import Heatmap from './pages/Heatmap.svelte';
   import Flow from './pages/Flow.svelte';
@@ -49,6 +51,8 @@
   const sectionName: Record<string, string> = { monitor: t('Monitor'), devices: t('Devices'), filtering: t('Filtering & DNS'), system: t('System') };
   const pages: { path: string; label: string; page: Component; icon: string; section: string }[] = [
     { path: '/', label: t('Dashboard'), page: Dashboard, icon: 'dashboard', section: 'monitor' },
+    // REQ: OBS-040 — the Service health page: one verdict from one overview read.
+    { path: '/health', label: t('Health'), page: ServiceHealth, icon: 'pulse', section: 'monitor' },
     { path: '/traffic', label: t('Traffic map'), page: Traffic, icon: 'traffic', section: 'monitor' },
     { path: '/heatmap', label: t('Heatmap'), page: Heatmap, icon: 'heatmap', section: 'monitor' },
     { path: '/flow', label: t('Flow'), page: Flow, icon: 'flow', section: 'monitor' },
@@ -68,6 +72,7 @@
     { path: '/cache', label: t('Cache'), page: Cache, icon: 'cache', section: 'system' },
     { path: '/settings', label: t('Settings'), page: Settings, icon: 'settings', section: 'system' },
   ];
+  registerRoutes(pages.map((p) => p.path));
   const sections = [...new Set(pages.map((p) => p.section))];
   const listsTip = t('lists failing to download');
   const anomaliesTip = t('new anomalies in the last 24 hours (not acknowledged)');

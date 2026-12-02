@@ -5,7 +5,7 @@
 #
 # Fields:
 #   id, name, homepage   identity
-#   sources              which incumbent offers it as a preset ("pihole", "technitium")
+#   sources              which incumbent offers it as a preset ("pihole", "technitium"; empty if neither)
 #   filtering            none | malware | family | ads
 #   dnssec, ecs          whether the service validates DNSSEC / forwards EDNS Client Subnet
 #   params               placeholders used in URLs as {name} (e.g. a NextDNS profile ID)
@@ -295,4 +295,45 @@ endpoint = [
   { url = "tls://{profile}.dns.nextdns.io" },
   { url = "https://dns.nextdns.io/{profile}" },
   { url = "quic://{profile}.dns.nextdns.io" },
+]
+
+# ----------------------------------------- Public recursive services of Alibaba and Tencent
+#
+# Free services with no filtering documented (the FILTERS column of `wayline presets list` reads
+# none). Each provider limits its free tier (a request rate per source or per domain) and gives no
+# availability commitment, so use them next to another provider.
+# Only endpoints and flags the provider's own documentation states are listed: `dnssec` and `ecs`
+# are false where it says nothing. `alidns` has plain DNS only: its documentation defines the free
+# service as UDP and TCP on the listed addresses, so nothing sent to it is encrypted.
+# `sources` is empty: neither Pi-hole nor Technitium offers them.
+
+[[preset]]
+id = "alidns"
+name = "AliDNS (Alibaba Cloud)"
+homepage = "https://www.alibabacloud.com/help/en/dns/free-service-disclaimer"
+sources = []
+filtering = "none"
+dnssec = false
+ecs = false
+endpoint = [
+  { url = "udp://223.5.5.5" },
+  { url = "udp://223.6.6.6" },
+  { url = "udp://[2400:3200::1]" },
+  { url = "udp://[2400:3200:baba::1]" },
+]
+
+[[preset]]
+id = "dnspod"
+name = "DNSPod (Tencent, mainland China)"
+homepage = "https://docs.dnspod.com/public-dns/public-dns-introduction/"
+sources = []
+filtering = "none"
+dnssec = false
+ecs = true
+endpoint = [
+  { url = "udp://119.29.29.29" },
+  { url = "udp://[2402:4e00::]" },
+  { url = "udp://[2402:4e00:1::]" },
+  { url = "tls://dot.pub" },
+  { url = "https://doh.pub/dns-query" },
 ]

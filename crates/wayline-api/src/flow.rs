@@ -228,7 +228,7 @@ pub fn from_rows(table: &VqlogResult) -> (BTreeMap<String, u64>, u64) {
     responses(
         (status = 200, body = QueryFlow, description = "Nodes and links."),
         (status = 400, body = Problem, description = "Invalid request: problem+json says which parameter and how to fix it."),
-        (status = 422, body = Problem, description = "`privacy_level`: the privacy level hides devices; `client_id_device_unsupported`: a device recognized by client ID (its flow is read from the query log, which keeps the addresses its queries came from); `client_id_given`: a client ID was given."),
+        (status = 422, body = Problem, description = "`privacy_level`: the privacy level hides devices; `client_id_device_unsupported`: a device recognized by client ID (its flow is read from the query log, which can't be read by such a name yet); `client_id_given`: a client ID was given."),
         (status = 503, body = Problem, description = "A device's flow needs the query log, which is off.")))]
 pub(crate) async fn stats_flow(
     State(b): State<Shared>,

@@ -6,6 +6,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use super::links;
 use super::parts::{LAT_BUCKETS, OverviewPart};
 use super::{
     CauseSeries, ClientsSignal, Coded, Detail, HealthOverview, HealthSummary, LatencySignal,
@@ -812,9 +813,10 @@ fn upstream_rows(
     (rows, signal)
 }
 
-/// REQ: OBS-033 (ADR-225) — every node's markers, checked like this node's own: known kinds
-/// only, a summary no longer than a note may be, and a link only when it stays in the web UI
-/// (`#/…`); labelled with their node, newest first.
+/// REQ: OBS-033 (ADR-225) — every node's markers (this node's part among them), checked the
+/// same way: known kinds only, a summary no longer than a note may be, and a link only when it
+/// opens one of the web UI's own pages ([`links::is_app_link`]; any other link is dropped and
+/// the marker stays); labelled with their node, newest first.
 fn checked_markers(parts: &[&LabelledPart]) -> Vec<Annotation> {
     let mut out: Vec<Annotation> = parts
         .iter()
@@ -825,7 +827,7 @@ fn checked_markers(parts: &[&LabelledPart]) -> Vec<Annotation> {
                 }
                 let mut a = a.clone();
                 a.summary = a.summary.chars().take(MAX_TEXT).collect();
-                a.href = a.href.filter(|h| h.starts_with("#/"));
+                a.href = a.href.filter(|h| links::is_app_link(h));
                 a.node = Some(p.label.clone());
                 Some(a)
             })

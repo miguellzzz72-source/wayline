@@ -733,7 +733,7 @@ fn part_at_the_caps() -> OverviewPart {
             stage: Some(named(k)),
             upstream: Some(named(k)),
             state: Some(named(k)),
-            href: Some(long.clone()),
+            href: Some(named(k)),
             ..Annotation::default()
         })
         .collect();
@@ -1230,6 +1230,333 @@ fn obs_040_events_from_parts_are_checked() {
     assert_eq!(o.events[1].level, "degraded");
     assert_eq!(o.events[2].href, None);
     assert!(o.events.iter().all(|e| e.node.as_deref() == Some("b")));
+}
+
+/// Pages of the web UI's route table that no marker opens: the dashboard is the page the charts
+/// are on, so a marker's link to it would open the page the reader is already on; the Service
+/// health page is the page the markers are shown on.
+const NO_MARKER_OPENS: &[&str] = &["/", "/health"];
+
+/// The web UI's pages as `ui/src/App.svelte` lists them: the `path: '/…'` entries of its route
+/// table, and the routes its page switch handles before the table (full-screen displays).
+fn ui_routes() -> (Vec<String>, Vec<String>) {
+    let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../ui/src/App.svelte");
+    let text = std::fs::read_to_string(&file).unwrap_or_else(|e| panic!("{}: {e}", file.display()));
+    let after = |marker: &str| -> Vec<String> {
+        let mut found: Vec<String> = text
+            .match_indices(marker)
+            .filter_map(|(at, _)| {
+                let rest = &text[at + marker.len()..];
+                let path = &rest[..rest.find('\'')?];
+                path.starts_with('/').then(|| path.to_owned())
+            })
+            .collect();
+        found.sort();
+        found.dedup();
+        found
+    };
+    (after("path: '"), after("route.path === '"))
+}
+
+/// The link an event shows for a change marker that carries `link` (the marker itself always
+/// stays).
+fn event_link(link: &str) -> Option<String> {
+    let mut p = part("b");
+    p.markers = vec![Annotation {
+        t_unix_ms: 1,
+        kind: "config.applied".into(),
+        summary: "configuration 7 applied".into(),
+        href: Some(link.into()),
+        ..Annotation::default()
+    }];
+    let o = assemble(inputs(vec![("b", p)], view(false, vec![]), health(vec![])));
+    assert_eq!(o.events.len(), 1, "{link:?}: the marker stays");
+    o.events[0].href.clone()
+}
+
+/// What the nodes write as a marker's link: the page, and the forms with a query (a Settings tab,
+/// the Cluster page's rollouts, one failover drill's report).
+const PRODUCED_LINKS: &[&str] = &[
+    "#/settings?tab=system",
+    "#/upstreams",
+    "#/lists",
+    "#/cluster",
+    "#/cluster?tab=rollouts",
+    "#/cluster?drill=d1764700000000-0123abcd",
+];
+
+// REQ: OBS-040, OBS-033 (ADR-225) — a marker's link comes from the server's data, and only the
+// app's own pages are links: `#/` and one of the pages in the web UI's route table, then
+// optionally a short query of plain characters. A link to each page is kept; anything else (an
+// unknown or doubled path, a `..` step, an absolute URL, a script, a second `#`, a query
+// character outside the plain set, a link over 64 characters, another case, percent-encoding,
+// white space or control characters) is dropped, and the marker stays without a link.
+#[test]
+#[allow(clippy::too_many_lines)] // one list of links, grouped by what is wrong with them
+fn obs_040_marker_links_open_only_the_apps_own_pages() {
+    let (table, full_screen) = ui_routes();
+    let pages: Vec<&String> = table
+        .iter()
+        .filter(|p| !NO_MARKER_OPENS.contains(&p.as_str()))
+        .collect();
+    assert!(pages.len() >= 15, "the route table was read: {table:?}");
+    for p in pages {
+        for link in [format!("#{p}"), format!("#{p}?tab=system")] {
+            assert_eq!(event_link(&link).as_deref(), Some(link.as_str()), "{link}");
+        }
+    }
+    for link in PRODUCED_LINKS
+        .iter()
+        .copied()
+        .chain(["#/clients?tab=workloads"])
+    {
+        assert_eq!(event_link(link).as_deref(), Some(link), "{link}");
+    }
+    // Exactly at the length limit.
+    let longest = format!("#/cluster?tab={}", "a".repeat(50));
+    assert_eq!(longest.len(), 64);
+    assert_eq!(event_link(&longest), Some(longest.clone()));
+
+    let over = format!("#/cluster?tab={}", "a".repeat(51));
+    let screens: Vec<String> = full_screen.iter().map(|p| format!("#{p}")).collect();
+    let dropped: Vec<&str> = [
+        // Nothing, or no page.
+        "",
+        "#",
+        "#/",
+        "#/health",
+        "#?",
+        "#/cluster?",
+        "#/cluster?#",
+        // A path that is not one of the pages.
+        "#/nowhere",
+        "#/clusters",
+        "#/cluster2",
+        "#/cluster/",
+        "#/cluster//",
+        "#/cluster/extra",
+        "#/settings/system",
+        "#/ cluster",
+        "#/api/v1/config",
+        "#/login",
+        "#//cluster",
+        // Steps up and down.
+        "#/..",
+        "#/../cluster",
+        "#/cluster/..",
+        "#/cluster/../lists",
+        "#/./cluster",
+        "#/cluster/.",
+        "#/settings/../../x",
+        "#/cluster?tab=../x",
+        // Another place.
+        "https://example.invalid/",
+        "http://example.invalid/#/cluster",
+        "//example.invalid/cluster",
+        "/cluster",
+        "cluster",
+        "#https://example.invalid/",
+        "#//example.invalid/",
+        "#/cluster@example.invalid",
+        // Scripts and data.
+        "javascript:alert(1)",
+        "JavaScript:alert(1)",
+        "#javascript:alert(1)",
+        "#/javascript:alert(1)",
+        "data:text/html,x",
+        // A second `#`.
+        "##/cluster",
+        "#/cluster#section",
+        "#/cluster?tab=system#x",
+        "#/cluster?tab=a#b",
+        // A query character outside the plain set.
+        "#/cluster?tab=<script>",
+        "#/cluster?tab=a b",
+        "#/cluster?tab=a;b",
+        "#/cluster?tab=\"x\"",
+        "#/cluster?tab='x'",
+        "#/cluster?tab=a?b",
+        "#/cluster?tab=a/b",
+        "#/cluster?tab=a\\b",
+        "#/cluster?tab=a+b",
+        "#/cluster?tab=a(b)",
+        "#/cluster?tab=a|b",
+        "#/cluster?tab=a@b",
+        "#/cluster?tab=a$b",
+        "#/cluster?tab=a`b",
+        "#/cluster?tab={x}",
+        "#/cluster?tab=\u{e9}",
+        "#/cluster?tab=a\u{ff0f}b",
+        // Too long.
+        over.as_str(),
+        // Another case.
+        "#/Cluster",
+        "#/CLUSTER",
+        "#/cLuSteR",
+        "#/Settings?tab=system",
+        // Percent-encoding, slashes among it.
+        "#/%2e%2e/cluster",
+        "#/cluster%2Fextra",
+        "#%2Fcluster",
+        "#/%63luster",
+        "#/cluster?next=%2F%2Fevil.example",
+        "#/cluster?tab=%2e%2e%2f",
+        "#/cluster?tab=a%20b",
+        // White space and control characters.
+        " #/cluster",
+        "#/cluster ",
+        "#/clu ster",
+        "#/cluster\n",
+        "#/cluster\t?tab=a",
+        "#/cluster\r\n?tab=a",
+        "#/cluster?tab=a\u{0}",
+        "#/cluster?tab=a\u{7f}",
+        "#/cluster?tab=a\u{a0}b",
+        "\u{feff}#/cluster",
+    ]
+    .into_iter()
+    .chain(screens.iter().map(String::as_str))
+    .collect();
+    for link in dropped {
+        assert_eq!(event_link(link), None, "{link:?}");
+    }
+}
+
+// REQ: OBS-040, OBS-033 (ADR-225) — this node's own part is checked like every peer's: the links
+// the nodes write (`PRODUCED_LINKS`) are kept for both, and a link of either that leaves the
+// app's pages is dropped, the marker staying.
+#[test]
+fn obs_040_this_nodes_markers_are_checked_like_a_peers() {
+    let marker = |ms: u64, link: &str| Annotation {
+        t_unix_ms: ms,
+        kind: "config.applied".into(),
+        summary: format!("a change {ms}"),
+        href: Some(link.into()),
+        ..Annotation::default()
+    };
+    let mut links: Vec<&str> = PRODUCED_LINKS.to_vec();
+    links.push("https://example.invalid/");
+    links.push("#/nowhere");
+    let (mut own, mut peer) = (part("a"), part("b"));
+    own.markers = links
+        .iter()
+        .zip(1u64..)
+        .map(|(l, ms)| marker(ms, l))
+        .collect();
+    peer.markers = links
+        .iter()
+        .zip(1u64..)
+        .map(|(l, ms)| marker(ms + 100, l))
+        .collect();
+    let o = assemble(inputs(
+        vec![("a", own), ("b", peer)],
+        view(false, vec![]),
+        health(vec![]),
+    ));
+    assert_eq!(o.events.len(), 2 * links.len(), "every marker stays");
+    for node in ["a", "b"] {
+        let mut shown: Vec<(String, Option<String>)> = o
+            .events
+            .iter()
+            .filter(|e| e.node.as_deref() == Some(node))
+            .map(|e| (e.text.text.clone(), e.href.clone()))
+            .collect();
+        shown.sort();
+        assert_eq!(shown.len(), links.len(), "{node}");
+        for (kept, link) in shown.iter().zip(&links) {
+            let want = PRODUCED_LINKS.contains(link).then(|| (*link).to_owned());
+            assert_eq!(kept.1, want, "{node}: {link}");
+        }
+    }
+}
+
+// REQ: OBS-045, CLU-004 (ADR-225) — a part carries a marker's link whole or not at all: one of
+// 64 characters stays, a longer one is dropped rather than cut to a shorter link.
+#[test]
+fn obs_045_an_over_long_marker_link_is_dropped_not_cut() {
+    let link_of = |link: String| {
+        let mut p = part("a");
+        p.markers = vec![Annotation {
+            t_unix_ms: 1,
+            kind: "config.applied".into(),
+            summary: "configuration 7 applied".into(),
+            href: Some(link),
+            ..Annotation::default()
+        }];
+        p.bounded(MAX_BUCKETS).markers.remove(0).href
+    };
+    let fits = format!("#/cluster?tab={}", "a".repeat(50));
+    assert_eq!(link_of(fits.clone()), Some(fits));
+    assert_eq!(
+        link_of(format!("#/cluster?tab={}", "a".repeat(51))),
+        None,
+        "65 characters"
+    );
+    assert_eq!(link_of(format!("#/cluster?tab={}", "a".repeat(400))), None);
+}
+
+// REQ: OBS-040 (ADR-225) — the pages a marker's link may open are the web UI's own: the server's
+// list is the route table of `ui/src/App.svelte` less the dashboard and the Service health page,
+// and the only routes outside that table are the full-screen displays. A page added to the web UI is added to
+// `links::ROUTES` (or named here as one no marker opens).
+#[test]
+fn obs_040_the_marker_link_pages_are_the_web_uis_routes() {
+    // Routes handled before the table: the displays for a wall monitor, without the navigation.
+    const FULL_SCREEN: &[&str] = &["/display", "/wall"];
+    let (table, outside) = ui_routes();
+    let mut ui: Vec<&str> = table
+        .iter()
+        .map(String::as_str)
+        .filter(|p| !NO_MARKER_OPENS.contains(p))
+        .collect();
+    ui.sort_unstable();
+    let mut server = links::ROUTES.to_vec();
+    server.sort_unstable();
+    assert_eq!(
+        server, ui,
+        "links::ROUTES is the web UI's route table (ui/src/App.svelte) without {NO_MARKER_OPENS:?}"
+    );
+    let outside: Vec<&str> = outside.iter().map(String::as_str).collect();
+    assert_eq!(
+        outside, FULL_SCREEN,
+        "a route outside the table is a full-screen display, or belongs in the table"
+    );
+    // Each entry is one lower-case path, once.
+    let mut seen = std::collections::BTreeSet::new();
+    for p in links::ROUTES {
+        assert!(
+            p.len() > 1
+                && p.starts_with('/')
+                && p[1..].bytes().all(|b| b.is_ascii_lowercase() || b == b'-'),
+            "{p}"
+        );
+        assert!(seen.insert(*p), "{p} twice");
+    }
+}
+
+// REQ: OBS-040 (ADR-225) — the links the overview writes itself (its checks') open the same pages a
+// marker's link may.
+#[test]
+fn obs_040_the_overviews_own_links_open_the_apps_own_pages() {
+    let mut p = part("a");
+    p.checks.alerts = Some(parts::AlertsBrief {
+        firing: 1,
+        destinations: 2,
+        failing: 0,
+    });
+    let h = health(vec![reason("degraded", "kubernetes_stale", None)]);
+    let o = assemble(inputs(
+        vec![("a", p)],
+        view(true, vec![node("a", "primary", true)]),
+        h,
+    ));
+    let keys: Vec<&str> = o.checks.iter().map(|c| c.key.as_str()).collect();
+    for key in ["certificates", "alerts", "config", "kubernetes"] {
+        assert!(keys.contains(&key), "{key} in {keys:?}");
+    }
+    for c in &o.checks {
+        assert!(links::is_app_link(&c.href), "{}: {}", c.key, c.href);
+    }
 }
 
 // REQ: OBS-040, OBS-015 (ADR-225) — "Earlier:" comes only from what is stored: a
