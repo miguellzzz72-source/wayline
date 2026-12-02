@@ -226,6 +226,13 @@ impl Health {
         }
     }
 
+    /// REQ: UPS-006, DNS-011 (ADR-230) — notes at once that a question asked ahead ran out of its budget
+    /// with an attempt of this member still out: the hint of [`Self::hedges_now`], without waiting for the
+    /// attempt's own timeout to fire (it records its failure, counted as always, a moment before or after).
+    pub fn note_speculative_failure(&self, now: Instant) {
+        self.0.lock().speculative_failure = Some(now);
+    }
+
     /// REQ: UPS-006, DNS-011 (ADR-230) — whether an attempt on this member hands over to the next member
     /// at once, without waiting for its hedge delay: its last attempt failed (the consecutive failures),
     /// or a question asked ahead failed within [`SPECULATIVE_HEDGE_FOR`] of `now` and no answer has come

@@ -349,6 +349,16 @@ impl Group {
                 Ok(a)
             }
             None if tokio::time::Instant::now() >= deadline => {
+                // REQ: UPS-006, DNS-011 (ADR-230) — a question asked ahead that ran out of its budget
+                // with attempts still out marks the members it asked as it returns, not when their
+                // timeouts fire (the question's waiter goes on at once, and its next question orders
+                // its attempts by the marks).
+                if speculative {
+                    let now = Instant::now();
+                    for a in order.iter().take(next) {
+                        a.up.health.note_speculative_failure(now);
+                    }
+                }
                 Err(ResolveError::Budget { attempts })
             }
             None => Err(ResolveError::AllFailed {
@@ -406,6 +416,31 @@ mod tests {
             .iter()
             .map(|a| (a.up.id, a.patient))
             .collect()
+    }
+
+    /// REQ: UPS-006, DNS-011 (ADR-230) — a question asked ahead that runs out of its budget with its
+    /// attempt still out marks its member as it returns: the next attempt on the member hands over at
+    /// once, before the attempt's own timeout has fired.
+    #[tokio::test]
+    async fn ups_006_a_question_asked_ahead_that_runs_out_of_budget_marks_its_member_as_it_returns()
+    {
+        let silent = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let ep = Endpoint::parse(&format!("udp://{}", silent.local_addr().unwrap())).unwrap();
+        let up = Arc::new(Upstream::new(1, "u1".to_owned(), ep, 400 * MS, 1).unwrap());
+        let g = Group::new("g", vec![Arc::clone(&up)], Strategy::Failover);
+        let q = Question {
+            name: wayline_proto::NameBuf::from_presentation("x.example").unwrap(),
+            qtype: 1,
+            qclass: 1,
+            dnssec_ok: true,
+            checking_disabled: false,
+            client_subnet: 0,
+        };
+        let r = g.resolve_without(q, 60 * MS, None, true).await;
+        assert!(matches!(r, Err(ResolveError::Budget { .. })), "{r:?}");
+        assert!(up.health.hedges_now(Instant::now()));
+        assert_eq!(up.health.consecutive_failures(), 0);
+        drop(silent);
     }
 
     /// REQ: UPS-005, UPS-006 (ADR-165) — `parallel` starts its first `parallel_fanout` members
