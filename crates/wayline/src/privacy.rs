@@ -116,4 +116,32 @@ mod tests {
         adopt(dir.path(), "not hex");
         assert_eq!(current_hex(dir.path()), Some(primary), "nonsense ignored");
     }
+
+    /// REQ: OBS-041 — the key the distinct-clients sets are hashed under follows the privacy key:
+    /// derived when this node loads or makes its key, and again when it adopts the primary's, so a
+    /// replica's sets hash like the primary's; a key that isn't 32 bytes of hex changes nothing.
+    #[test]
+    fn obs_041_the_clients_key_follows_the_privacy_key() {
+        use wayline_telemetry::client_key::{ClientKey, client_key};
+        let _key = TEST_KEY_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let dir = tempfile::tempdir().unwrap();
+        init(dir.path());
+        let mine = parse(&current_hex(dir.path()).unwrap()).unwrap();
+        let probe = [7u8; 16];
+        let seen = || client_key().map(|k| (k.kid(), k.hash(&probe)));
+        let derived = |k: &[u8; 32]| {
+            let d = ClientKey::derive(k);
+            Some((d.kid(), d.hash(&probe)))
+        };
+        assert_eq!(seen(), derived(&mine), "this node's own key");
+        let primary = "ab".repeat(32);
+        adopt(dir.path(), &primary);
+        let theirs = parse(&primary).unwrap();
+        assert_eq!(seen(), derived(&theirs), "the primary's, once adopted");
+        assert_ne!(derived(&mine), derived(&theirs));
+        adopt(dir.path(), "not hex");
+        assert_eq!(seen(), derived(&theirs), "nonsense ignored");
+    }
 }

@@ -119,6 +119,45 @@ python3 bench/bench.py sustain --rate 100000 --duration 60
 ```
 The load generator needs spare cores beyond the server's workers; run it on the homelab, not the Pi.
 
+## Many source addresses (OBS-041)
+dnsperf sends every query from one address (127.0.0.1), so anything the server keeps per client sees one client. `multisource.py` sends the same corpus from many sources at once: each source is a socket bound to its own address in 127.0.0.0/8 (Linux accepts any of them on the loopback interface; no setup, no root), and queries go round-robin over the sources at a fixed total rate.
+
+```sh
+python3 bench/multisource.py --target 127.0.0.1:5300 --sources 4096 --rate 100000 --duration 660 --workers 8
+python3 bench/bench.py sources --sources 8 --rate 1000 --duration 5      # a functional check against the stack
+```
+It reads the corpora's own format (`--corpus cache-hot`, or `--queries FILE` with `name TYPE` lines), counts replies per source, and prints one JSON line: queries sent, replies, how many sources sent and how many got a reply, the loss, the achieved rate, and `lag_max_ms`, how far behind its schedule a worker fell (a worker that cannot keep up reports it; add `--workers`). The work is split over `--workers` processes, each with its share of the sources and the rate.
+
+`--strict` makes the exit status say whether the run was a measurement: every source sent and got a reply, nothing errored, the rate reached `--min-rate-pct` (default 99) of `--rate`, no worker fell more than `--max-lag-ms` (50) behind its schedule, and no more than `--max-loss-pct` (0.1) of the queries went unanswered. A worker that dies (out of file descriptors, an address it cannot bind) stops the run within a second or two and the message names it. `miss-heavy` is refused: its names are meant to be sent once and the sender repeats the first 200,000 lines, so most of them would be cache hits; use `cache-hot`, or `--queries FILE`. Each source takes a file descriptor of its own: 8,192 sources over 8 senders is 1,024 each, so raise `ulimit -n` if the hard limit is lower.
+
+`bench.py sources` starts the stub upstream and a server like the other modes, runs the sender, stops the server cleanly, and then reads the server's own query log (`wayline qlog search`): it passes when the log holds exactly as many distinct clients as there are sources and every source got a reply. It is a check that the sources reach the server, at a low rate; it is not a measurement.
+
+A run that is meant to exercise something that happens once in 5 minutes needs more than `make bench-smoke`'s 40 seconds from one address: use at least two of those intervals (11 minutes or more) and as many sources as the table you are testing holds (4,096 for the per-client table of the analytics), against a binary built before the change, one built after it, and a second copy of the first as the control. `bench.py multi` does that run and measures the server:
+
+### The multi-source run with the server measured (OBS-041)
+```sh
+python3 bench/bench.py multi --bin ~/bench/tt-B --label B --round 1 --privacy-level 0 \
+    --sources 4096 --senders 8 --rate 100000 --duration 660 --keep-data ~/bench/data/B-L0-1 --out ~/bench/res
+python3 bench/bench.py multi-report ~/bench/res          # the runs of a comparison (labels A, B, C; levels 0 and 2) against the rules
+```
+`multi` starts the stub upstream and the server (`--bin`, or `$WAYLINE_BIN`; `--server-cpus` and `--sender-cpus` pin them), warms the cache with the same load for `--warmup` seconds, and sends from `--sources` addresses at `--rate` for `--duration` seconds (defaults: 8,192 sources, 100,000 qps, 660 s, so that at least two 5-minute slots close; with more than 4,096 sources the per-client table refuses clients, and the stored sets say so). It reads the server's counters before and after (`wayline_queries_total`, `wayline_telemetry_events_total`, `wayline_telemetry_dropped_total`, `wayline_rollup_errors_total`), the server's CPU as a share of one core, and its peak RSS, keeps the server running `--settle` seconds (65) so the writer's next minute flush stores the last slot that closed, stops it cleanly, and reads the distinct-clients sets it stored in `rollups.db` through the store's own readers (the `client_sets` example of `wayline-store`, built with `cargo` unless `--sets-reader` or `$WAYLINE_SETS_READER` names one): how many slots closed, the sizes of the sets, their estimates, how many say `partial`, `capped` or `lossy`, and whether any hour or day row holds a count. `--keep-data DIR` keeps the run's directory (data, config, server log) in `DIR`; the check reads a copy, and once it has read it the query log (`data/qlog`) is removed from the kept directory, which is a few MiB (`rollups.db` and its files, the other state files, the config and the log) and is printed. The query log is on by default and capped at 2 GiB a data directory, and a run of 660 s at 100,000 qps fills it: each run needs up to 2 GiB of free disk while it runs (the temporary directory of a run without `--keep-data` is removed whole when it ends), and the 21 kept runs of a comparison about 100 MiB in all.
+
+`--privacy-level` sets `[telemetry.qlog] privacy_level` (0 and 2 are the two that matter: at 2 and above no set is built and no row may hold a count of clients); `--ring-slots 1024` shrinks the event rings to their least size (about 40 ms of cover each), to see whether drops start sooner. Each run writes `<out>/<UTC>-multi-<label>-L<level>.json` (sender result, server numbers, the stored sets, the failures) and prints it, and exits 0 only if it passed:
+
+- the sender: `--min-rate-pct` (99), `--max-lag-ms` (50), `--max-loss-pct` (0.01 here), every source sent and got a reply, no errors; a sender that dies fails the run with its message;
+- the server: no drops, `events` at least `queries`, no rise in `wayline_rollup_errors_total`, still running, peak RSS under 256 MiB;
+- the sets, at level 0 and 1 (`--expect-sets auto|none|N`): one stored set for every slot that had queries and closed (the slot's end, the 10 s grace and a flush of up to a minute) before the end of the run; none unreadable; the largest estimate within 10 % of `--expect-clients` (the sketch's standard error is 2.9 % at 4,096 clients and every run draws a new key, so 6 % would fail one correct run in twenty; auto: the sources, at most 4,096), and the largest stored set the dense 773 bytes when that is 1,000 clients or more; with more sources than the table holds, a set that says `capped`. At level 2 and above: no set and no hour or day row with a count. A binary without the table (the base commit) has nothing to check and is not failed for it.
+
+One server runs at a time (fixed ports 5300, 5301, 9153). `multi-report DIR` groups the runs by level and label and applies the comparison's rules: A, B and C are the binaries they are meant to be (the `bin_sha256` of A and C is one file and B's another, B has a `client_sets` table and at least `--min-sets` (2) stored sets in each run at level 0, A and C have no table), with `--rounds` (3) runs of each label at each level, so that a B that is really A, a C that is not a copy of A and a single round fail instead of passing silently; every run passed; B's CPU within the spread of A and its copy C, plus 1 %; B's peak RSS at most 512 KiB over A's at level 0, and within the A-C spread (and a quarter of a MiB) at level 2. The runs above the cap (`--sources 8192`) are judged by the same rule: run them in 2 or 3 rounds and give `--rounds 2` or `--rounds 3`; one run of each label is only noise. Runs too short to close two slots (a functional check) need `--min-sets 0`.
+
+The close time is not measured by `multi`: it is the ignored test `obs_041_bench_drain_and_close_time_for_4096_clients` (`cargo test --release -p wayline-telemetry obs_041_bench -- --ignored --nocapture --test-threads 1`, on x86 and on the Pi). It prints the close alone and the closing tick, which is the drain of 2,500 records that the server does every tick, plus the close. Judge the close first (it is what the feature adds, at most 10 ms): the tick figure on a Pi can pass 10 ms because of the drain while the close alone is far under it.
+
+### Tests of the sender and of `multi`
+```sh
+python3 bench/test_multisource.py -v    # the sender: --strict, a dead worker, the refused corpus (Linux, about half a minute)
+python3 bench/test_multi.py -v          # how a run is judged, how the sets are read back, the report
+```
+
 ## Results JSON (schema 1)
 Top level: `mode`, `started`, `git` (rev, dirty), `host` (cpu, cores, arch, kernel), `tools`,
 `params`, `server` (version, workers, `ready_ms`, `idle_rss_kib`, `peak_rss_kib`), `runs[]`, and
