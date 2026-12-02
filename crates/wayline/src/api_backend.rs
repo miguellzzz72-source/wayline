@@ -1010,7 +1010,7 @@ impl ApiBackend {
                 asked: limit,
             });
         }
-        Ok(federation::merge_queries(pages, limit, &prev))
+        Ok(federation::merge_queries(pages, limit, &prev, filter.to_us))
     }
 
     /// A cluster node's site (else its ID), for labelling shipped rows.
