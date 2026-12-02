@@ -288,6 +288,28 @@ class Reading(unittest.TestCase):
             self.assertEqual((got["rows"], got["bytes_min"], got["hours_with_count"]), (0, None, 0))
 
 
+class Keeping(unittest.TestCase):
+    def test_obs_041_the_kept_directory_has_no_query_log(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = pathlib.Path(d)
+            (root / "data" / "qlog" / "seg").mkdir(parents=True)
+            (root / "data" / "qlog" / "seg" / "a.seg").write_bytes(b"x" * 5000)
+            (root / "data" / "qlog" / "index").write_bytes(b"y" * 100)
+            (root / "data" / "rollups.db").write_bytes(b"r" * 300)
+            (root / "data" / "rollups.db-wal").write_bytes(b"w" * 50)
+            (root / "wayline.toml").write_text("c" * 10)
+            (root / "server.log").write_text("l" * 20)
+            got = bench.keep_what_is_needed(root)
+            self.assertEqual(got["query_log_removed_bytes"], 5100)
+            self.assertEqual(got["kept_bytes"], 380)
+            self.assertFalse((root / "data" / "qlog").exists())
+            for kept in ("data/rollups.db", "data/rollups.db-wal", "wayline.toml", "server.log"):
+                self.assertTrue((root / kept).is_file(), kept)
+            # A run without a query log has nothing to remove.
+            again = bench.keep_what_is_needed(root)
+            self.assertEqual((again["query_log_removed_bytes"], again["kept_bytes"]), (0, 380))
+
+
 class Config(unittest.TestCase):
     def test_obs_041_the_privacy_level_reaches_the_servers_config(self):
         plain = bench.server_config(2, "/d", "udp://127.0.0.1:5301")
