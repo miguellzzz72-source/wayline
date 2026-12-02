@@ -17,7 +17,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use tokio::sync::{mpsc, watch};
 use tracing::{info, warn};
@@ -74,65 +74,6 @@ fn now_ms() -> u64 {
     crate::clock::now_ms()
 }
 
-/// REQ: CLU-005 (ADR-056) — a line that is logged once a minute at most. The vote record is
-/// stored every few seconds (each lease renewal), so a disk that fails would otherwise log every
-/// time.
-struct OncePerMinute(Mutex<Option<Instant>>);
-
-impl OncePerMinute {
-    const PERIOD: Duration = Duration::from_secs(60);
-
-    const fn new() -> Self {
-        Self(Mutex::new(None))
-    }
-
-    /// Whether a line may be logged at `now`: the first, and then one a minute after the last.
-    fn due(&self, now: Instant) -> bool {
-        let mut last = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        if last.is_some_and(|t| now.saturating_duration_since(t) < Self::PERIOD) {
-            return false;
-        }
-        *last = Some(now);
-        true
-    }
-}
-
-/// When the failure to store this node's ballot was last logged.
-static BALLOT_FAILURE_LOG: OncePerMinute = OncePerMinute::new();
-
-/// Logs that the ballot couldn't be stored, once a minute at most.
-fn log_ballot_failure(e: &str) {
-    if BALLOT_FAILURE_LOG.due(Instant::now()) {
-        warn!("cluster: can't store this node's ballot: {e}");
-    }
-}
-
-/// When the failure to store the member list of a manifest was last logged.
-static REGISTRY_FAILURE_LOG: OncePerMinute = OncePerMinute::new();
-
-/// REQ: CLU-001 (ADR-056) — logs that the member list of a manifest couldn't be stored, once a
-/// minute at most. The manifest is applied either way and the member list stays as it was; its
-/// store now ends with a directory sync, which can fail where the rename never did.
-pub fn log_registry_failure(e: &str) {
-    if REGISTRY_FAILURE_LOG.due(Instant::now()) {
-        warn!("cluster: can't store the member list from the primary's manifest: {e}");
-    }
-}
-
-/// When the failure to read this node's vote record was last logged.
-static BALLOT_UNREADABLE_LOG: OncePerMinute = OncePerMinute::new();
-
-/// REQ: CLU-005 (ADR-056) — logs that the vote record can't be read (`e` names the file and the
-/// error), once a minute at most by `gate`; whether it logged. `gate` and `now` are parameters so
-/// a test can use its own.
-fn log_ballot_unreadable(gate: &OncePerMinute, now: Instant, e: &str) -> bool {
-    let due = gate.due(now);
-    if due {
-        warn!("cluster: can't read this node's vote record, so it doesn't vote: {e}");
-    }
-    due
-}
-
 /// This node's ballot on this process's election clock ([`Ballot::adopt`]). A ballot moved
 /// from another clock is stored at once, so later reads don't extend its lease again.
 ///
@@ -145,7 +86,7 @@ pub(crate) fn load_ballot(cluster: &Cluster, now: u64) -> Result<Ballot, String>
         BallotRead::Missing => Ballot::default(),
         BallotRead::Stored(b) => b,
         BallotRead::Unreadable(e) => {
-            log_ballot_unreadable(&BALLOT_UNREADABLE_LOG, Instant::now(), &e);
+            log_ballot_unreadable(&BALLOT_UNREADABLE_LOG, now_ms(), &e);
             return Err(e);
         }
     };
@@ -200,6 +141,44 @@ fn log_due(slot: &Mutex<LogEvery>, key: &str, now: u64) -> bool {
     slot.lock()
         .unwrap_or_else(PoisonError::into_inner)
         .due(key, now)
+}
+
+/// REQ: CLU-005 (ADR-056) — the lines about the vote record are logged once a minute at most each:
+/// the record is stored every few seconds (each lease renewal), so a disk that fails would
+/// otherwise log every time. One key for the process, as for [`NOT_GRANTED_LOGGED`].
+///
+/// When the failure to store this node's ballot was last logged.
+static BALLOT_FAILURE_LOG: Mutex<LogEvery> = Mutex::new(LogEvery(BTreeMap::new()));
+/// When the failure to store the member list of a manifest was last logged.
+static REGISTRY_FAILURE_LOG: Mutex<LogEvery> = Mutex::new(LogEvery(BTreeMap::new()));
+/// When the failure to read this node's vote record was last logged.
+static BALLOT_UNREADABLE_LOG: Mutex<LogEvery> = Mutex::new(LogEvery(BTreeMap::new()));
+
+/// Logs that the ballot couldn't be stored, once a minute at most.
+fn log_ballot_failure(e: &str) {
+    if log_due(&BALLOT_FAILURE_LOG, "", now_ms()) {
+        warn!("cluster: can't store this node's ballot: {e}");
+    }
+}
+
+/// REQ: CLU-001 (ADR-056) — logs that the member list of a manifest couldn't be stored, once a
+/// minute at most. The manifest is applied either way and the member list stays as it was; its
+/// store now ends with a directory sync, which can fail where the rename never did.
+pub fn log_registry_failure(e: &str) {
+    if log_due(&REGISTRY_FAILURE_LOG, "", now_ms()) {
+        warn!("cluster: can't store the member list from the primary's manifest: {e}");
+    }
+}
+
+/// REQ: CLU-005 (ADR-056) — logs that the vote record can't be read (`e` names the file and the
+/// error), once a minute at most by `gate`; whether it logged. `gate` and `now` (ms on the election
+/// clock) are parameters so a test can use its own.
+fn log_ballot_unreadable(gate: &Mutex<LogEvery>, now: u64, e: &str) -> bool {
+    let due = log_due(gate, "", now);
+    if due {
+        warn!("cluster: can't read this node's vote record, so it doesn't vote: {e}");
+    }
+    due
 }
 
 /// REQ: CLU-005 (ADR-228, ADR-143) — whether `peer`, the node a vote request came from, may ask
@@ -708,47 +687,29 @@ mod tests {
     /// each lease renewal (every 5 s) that fails to store it.
     #[test]
     fn clu_005_a_ballot_that_cannot_be_stored_is_logged_once_a_minute() {
-        let gate = OncePerMinute::new();
-        let t0 = Instant::now();
-        assert!(gate.due(t0), "the first failure is logged");
+        let mut gate = LogEvery::default();
+        let t0 = 1_000;
+        assert!(gate.due("", t0), "the first failure is logged");
         for secs in [0, 1, 5, 59] {
-            assert!(
-                !gate.due(t0 + Duration::from_secs(secs)),
-                "{secs} s later: not again"
-            );
+            assert!(!gate.due("", t0 + secs * 1000), "{secs} s later: not again");
         }
-        assert!(gate.due(t0 + Duration::from_secs(60)), "a minute later");
-        assert!(!gate.due(t0 + Duration::from_secs(61)));
-        assert!(!gate.due(t0 + Duration::from_secs(119)));
-        assert!(gate.due(t0 + Duration::from_secs(120)));
+        assert!(gate.due("", t0 + 60_000), "a minute later");
+        assert!(!gate.due("", t0 + 61_000));
+        assert!(!gate.due("", t0 + 119_000));
+        assert!(gate.due("", t0 + 120_000));
     }
 
     /// REQ: CLU-005 (ADR-056) — a vote record that can't be read is logged once a minute (it is
     /// read at every ask, and at every turn of the election while no election runs).
     #[test]
     fn clu_005_an_unreadable_vote_record_is_logged_once_a_minute() {
-        let gate = OncePerMinute::new();
-        let t0 = Instant::now();
+        let gate = Mutex::new(LogEvery::default());
+        let t0 = 1_000;
         let e = "/data/cluster/ballot.json: Input/output error (os error 5)";
-        assert!(
-            log_ballot_unreadable(&gate, t0, e),
-            "the first one is logged"
-        );
-        assert!(!log_ballot_unreadable(
-            &gate,
-            t0 + Duration::from_secs(5),
-            e
-        ));
-        assert!(!log_ballot_unreadable(
-            &gate,
-            t0 + Duration::from_secs(59),
-            e
-        ));
-        assert!(log_ballot_unreadable(
-            &gate,
-            t0 + Duration::from_secs(60),
-            e
-        ));
+        assert!(log_ballot_unreadable(&gate, t0, e), "the first one is logged");
+        assert!(!log_ballot_unreadable(&gate, t0 + 5_000, e));
+        assert!(!log_ballot_unreadable(&gate, t0 + 59_000, e));
+        assert!(log_ballot_unreadable(&gate, t0 + 60_000, e));
     }
 
     /// A node in automatic failover (itself and two eligible nodes are the voters, it holds the
