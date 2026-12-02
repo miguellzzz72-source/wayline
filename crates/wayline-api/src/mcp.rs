@@ -174,7 +174,7 @@ pub fn tools() -> Vec<Tool> {
         },
         Tool {
             name: "search_queries",
-            description: "Read-only. Search the query log, newest first: who asked for what, the answer, and timings. Filter by client, group, name (substring), status (blocked, cached, forwarded, local, ...), qtype, rcode, minimum latency, and time, or find the one query a trace ID names (from an exemplar or an exported trace). Each of name, client, status, qtype, and rcode can be turned around with its Not flag (name with nameNot: every query whose name does not contain the text; on a long log give a time range too). Pages with `cursor` (from the previous result's nextCursor). Needs the querylog:read scope; subject to the privacy level. A row of a device recognized by client ID (DoT/DoH) shows the device's name in clientName, with byClientId true, and the address the query came from in client (rows this node wrote only: a row another node shipped here, and every row at privacy level 2 and above, show the address). Searching by such a device's name isn't available yet: it is refused with the reason (client_id_device_unsupported); search by the address its queries came from instead.",
+            description: "Read-only. Search the query log, newest first: who asked for what, the answer, and timings. Filter by client, group, name (substring), status (blocked, cached, forwarded, local, ...), qtype, rcode, minimum latency, and time, or find the one query a trace ID names (from an exemplar or an exported trace). Each of name, client, status, qtype, and rcode can be turned around with its Not flag (name with nameNot: every query whose name does not contain the text; on a long log give a time range too). Pages with `cursor` (from the previous result's nextCursor). Needs the querylog:read scope; subject to the privacy level. A row of a device recognized by client ID (DoT/DoH) shows the device's name in clientName, with byClientId true, and the address the query came from in client (rows this node wrote only, and not at privacy level 2 and above: a row another node shipped here, and a row read at level 2, show the address, and a row written at level 2 holds none). Searching by such a device's name isn't available yet: it is refused with the reason (client_id_device_unsupported); search by the address its queries came from instead.",
             input_schema: || {
                 json!({"type": "object", "properties": {
                 "name": {"type": "string", "description": "Part of the queried name."},
@@ -3173,6 +3173,13 @@ mod tests {
         }
         assert!(
             !tool.description.contains("until it names"),
+            "{}",
+            tool.description
+        );
+        // A row written at privacy level 2 holds no address: only a row read there shows one.
+        assert!(
+            tool.description
+                .contains("a row written at level 2 holds none"),
             "{}",
             tool.description
         );
