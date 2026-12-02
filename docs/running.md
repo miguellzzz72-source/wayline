@@ -2391,8 +2391,10 @@ wayline cluster set-failover auto
   used to be but still possible. A split costs one more lease.
 - **Never two primaries writing:** a voter votes once per epoch and won't vote for anyone else
   while the lease it granted runs. A primary that loses its majority (for example, cut off by a
-  network split) stops taking changes before anyone else can be elected. Proven by a simulator
-  that runs 10,000 random partition, crash, and clock-drift schedules on every CI run.
+  network split) stops taking changes before anyone else can be elected. A voter writes its vote
+  to disk, and syncs the directory the file is in, before it answers, so a power cut doesn't make
+  it forget a vote it gave. Proven by a simulator that runs 10,000 random partition, crash, and
+  clock-drift schedules on every CI run.
 - **Clock changes don't matter.** Leases are timed on a clock that never jumps, so a Pi (no
   battery-backed clock) setting its time from NTP after boot, or a machine resuming from sleep,
   can't cut a lease short. A voter that restarts keeps any lease it granted for a full 15 s.
