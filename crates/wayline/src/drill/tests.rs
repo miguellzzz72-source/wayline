@@ -617,3 +617,16 @@ fn clu_014_client_id_key_is_never_a_drill_target() {
         assert!(!e.detail.contains("fake") && !e.detail.contains("not-configured"));
     }
 }
+
+// REQ: OBS-033, OBS-040 — the link on the marker that says a drill's report is ready opens the
+// web UI's own Cluster page, with the drill's ID (the only links the Service health overview
+// keeps).
+#[test]
+fn obs_033_a_drills_report_link_opens_the_apps_own_page() {
+    let link = report_link(&new_id(1_764_700_000_000));
+    assert!(link.starts_with("#/cluster?drill=d"), "{link}");
+    assert!(
+        wayline_api::health_overview::links::is_app_link(&link),
+        "{link}"
+    );
+}

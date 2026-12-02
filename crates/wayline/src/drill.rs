@@ -686,6 +686,12 @@ fn new_id(now: u64) -> String {
     format!("d{now}-{r:08x}")
 }
 
+/// REQ: OBS-033 — where the web UI shows a drill's report: the link on the marker that says the
+/// report is ready.
+fn report_link(id: &str) -> String {
+    format!("#/cluster?drill={id}")
+}
+
 /// REQ: CLU-014 — a drill to start (or dry-run) on this node, as the API checked it.
 #[derive(Debug, Clone)]
 pub(crate) struct Request {
@@ -1887,7 +1893,7 @@ async fn collect(src: &Arc<Sources>, mut s: Stored) {
     // REQ: OBS-033 — the marker, with the summary.
     crate::annotations::record(wayline_api::model::Annotation {
         reason: Some(sum.reason.clone()),
-        href: Some(format!("#/cluster?drill={id}")),
+        href: Some(report_link(&id)),
         ..crate::annotations::marker(
             "drill.ended",
             s.ended_ms.unwrap_or(now),
