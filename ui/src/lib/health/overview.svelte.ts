@@ -1,14 +1,18 @@
 // REQ: OBS-040, OBS-045 (ADR-225) — the Service health page's one reader of `GET /api/v1/health/overview`. It holds the newest
 // answer for each range (a click on a range shows the one it holds at once), says when the last one arrived and how many
 // requests in a row failed, and starts a request only when `schedule.ts` allows it: one when the page opens, one 30 s after
-// the last START, none while the tab is hidden, never two at once, a failure not retried sooner, and a range click at most
-// once per range in 10 s. Nothing here is shared: leaving the page clears every timer and listener.
+// the last START, none while the tab is hidden, never two at once, a failure not retried sooner, a range click at most
+// once per range in 10 s (one click made while a request runs waits for it), and a request not answered in 30 s given up as a
+// failure. Nothing here is shared: leaving the page clears every timer and listener, and ends a request that is running.
 import { api, type S } from '../api';
-import { makeScheduler, type Scheduler } from './schedule';
+import { REQUEST_TIMEOUT_MS, makeScheduler, type Scheduler } from './schedule';
 import { readAnswer, type Answer, type Range } from './shape';
 
-/** What one request gives: the answer as the server sent it. */
-export type Fetch = (range: string) => Promise<unknown>;
+/** What one request gives: the answer as the server sent it. `signal` ends the request (a timeout, or the page left). */
+export type Fetch = (range: string, signal?: AbortSignal) => Promise<unknown>;
+
+/** A request that was given up after `REQUEST_TIMEOUT_MS`. */
+export class TimedOut extends Error {}
 
 /** A request that worked but whose answer is not an overview (no verdict, no signals). */
 export class UnreadableAnswer extends Error {}
@@ -33,7 +37,9 @@ export class OverviewStore {
   private fetchOne: Fetch;
   private clock: () => number;
 
-  constructor(range: Range, fetchOne: Fetch = (r) => api.healthOverview(r), clock: () => number = () => performance.now()) {
+  private ending: AbortController | null = null;
+
+  constructor(range: Range, fetchOne: Fetch = (r, signal) => api.healthOverview(r, signal), clock: () => number = () => performance.now()) {
     this.range = range;
     this.fetchOne = fetchOne;
     this.clock = clock;
@@ -42,6 +48,16 @@ export class OverviewStore {
   /** Two requests in a row failed: the answer on screen is not being refreshed. */
   get stale(): boolean {
     return this.failures >= 2;
+  }
+
+  /**
+   * The newest answer held, of any range: the verdict and the five signals are read from it, so a range that is not held yet
+   * leaves them on screen (they are the same for every range; the range changes only the evidence under them).
+   */
+  get newest(): { at: number; answer: Answer } | null {
+    let best: { at: number; answer: Answer } | null = null;
+    for (const h of Object.values(this.held)) if (h && (best === null || h.at > best.at)) best = h;
+    return best;
   }
 
   /** Opens the page's reader: the first request now, then the schedule. Returns what leaves the page clean (every timer and listener). */
@@ -63,6 +79,8 @@ export class OverviewStore {
       document.removeEventListener('visibilitychange', onVisibility);
       sched.stop();
       this.sched = null;
+      this.ending?.abort();
+      this.ending = null;
     };
   }
 
@@ -76,11 +94,23 @@ export class OverviewStore {
     this.loading = true;
     let answer: Answer | null = null;
     let failure: unknown = null;
+    // Not answered in time: the request is ended and counts as a failure, so one that never ends cannot stop the page asking.
+    const ctl = new AbortController();
+    this.ending = ctl;
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      ctl.abort();
+    }, REQUEST_TIMEOUT_MS);
+    const over = new Promise<never>((_, reject) => ctl.signal.addEventListener('abort', () => reject(timedOut ? new TimedOut() : new Error('ended')), { once: true }));
     try {
-      answer = readAnswer(await this.fetchOne(range));
+      answer = readAnswer(await Promise.race([this.fetchOne(range, ctl.signal), over]));
       if (!answer) failure = new UnreadableAnswer();
     } catch (e) {
       failure = e;
+    } finally {
+      clearTimeout(timer);
+      if (this.ending === ctl) this.ending = null;
     }
     // The page was left while this ran: nothing of it is kept.
     if (!this.live) return;

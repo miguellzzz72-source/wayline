@@ -51,7 +51,7 @@ function qs(q?: Query): string {
 async function call<T>(
   method: string,
   path: string,
-  opts: { query?: Query; body?: unknown; headers?: Record<string, string> } = {},
+  opts: { query?: Query; body?: unknown; headers?: Record<string, string>; signal?: AbortSignal } = {},
 ): Promise<T> {
   const headers: Record<string, string> = { accept: 'application/json', ...opts.headers };
   if (opts.body !== undefined) headers['content-type'] = 'application/json';
@@ -63,6 +63,7 @@ async function call<T>(
       headers,
       credentials: 'same-origin',
       body: opts.body === undefined ? undefined : JSON.stringify(opts.body),
+      signal: opts.signal,
     });
   } catch {
     throw new ApiError({ status: 0, code: 'unavailable', detail: t('cannot reach the server') });
@@ -143,7 +144,7 @@ async function callFile(method: string, path: string, body: unknown): Promise<Re
   return res;
 }
 
-const get = <T>(path: string, query?: Query) => call<T>('GET', path, { query });
+const get = <T>(path: string, query?: Query, signal?: AbortSignal) => call<T>('GET', path, { query, signal });
 const post = <T>(path: string, body?: unknown) => call<T>('POST', path, { body: body ?? {} });
 
 export const api = {
@@ -241,7 +242,7 @@ export const api = {
   // REQ: OBS-040, OBS-045 (ADR-225) — the Service health overview: the request is the range and nothing else (the browser then
   // keeps the answer for the server's `Cache-Control: private, max-age=10`). The answer is a `HealthOverview`, or less (a summary):
   // `lib/health/shape.ts` checks which before the page reads it.
-  healthOverview: (range: string) => get<S['HealthOverview']>('/health/overview', { range }),
+  healthOverview: (range: string, signal?: AbortSignal) => get<S['HealthOverview']>('/health/overview', { range }, signal),
   // REQ: OBS-033 — change markers (every node's, newest first), and notes.
   annotations: (q: { from?: string; to?: string; kinds?: string; scope?: string; limit?: number; before?: string }) =>
     get<S['AnnotationPage']>('/annotations', q),
