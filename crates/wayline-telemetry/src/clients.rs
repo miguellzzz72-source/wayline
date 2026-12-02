@@ -11,9 +11,10 @@
 //! asked two nodes is not counted twice. The count is an estimate: its standard error is about
 //! 2.5 % past a few dozen clients, and it is exact up to about ten.
 //!
-//! A set is stored, and shipped between nodes that share the key, as a *section* (see
-//! [`encode_section`]): `ver | kind | kid | flags | body`. This module never trusts a section:
-//! every length, count, index and rank is checked, and the estimator's loops are bounded.
+//! A set is stored in the node's own rollups as a *section* (see [`encode_section`]):
+//! `ver | kind | kid | flags | body`. No set is sent to another node today; the key identifier is what
+//! lets a reader tell sets made under another key apart if they ever are. This module never trusts
+//! a section: every length, count, index and rank is checked, and the estimator's loops are bounded.
 
 use std::fmt;
 
@@ -45,7 +46,9 @@ pub const KIND_COUNT: u8 = 2;
 
 /// What a set says beside its clients. Bits this build doesn't know are dropped on reading.
 pub mod flags {
-    /// The set may be missing clients that asked before this process started in the slot.
+    /// The set may be missing clients: this process started in the slot, or the telemetry thread
+    /// resumed in it after a pause of more than a slot between two of its ticks, or the clock was
+    /// stepped while it was open. A pause shorter than a slot is not flagged.
     pub const PARTIAL: u8 = 1;
     /// The analytics' table refused a new client during the slot (it was full).
     pub const CAPPED: u8 = 2;
