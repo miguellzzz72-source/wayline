@@ -21,10 +21,30 @@
 #      lease for 30 s, and the witness stays linked to it, never to the node that came back.
 # A plain replica, c, joins through r after step 2 (r is the primary then); in 5b it follows the
 # handover and applies the same version, moving its link at most once.
+# REQ: CLU-005, CLU-001 (ADR-228, GitHub issue #144) — step 1 in each order the cluster can be
+# brought up in (E2E_ORDER): a node that has joined and applied no version grants votes to the node
+# it joined through, so the primary gets its first lease whenever the others join and start:
+#   nowait        (default) the primary starts in automatic failover and the eligible node and the
+#                 witness join and start at once, before it has published a version;
+#   wait          the same, but they join after the primary has published its first version;
+#   joined-first  they join the primary while it runs in manual mode and don't start; the primary
+#                 is switched to automatic failover and restarted; then they start. None of them
+#                 has applied a version when the primary asks for its lease, in every run.
+# E2E_STOP_AFTER=1 ends the run after step 1 (the run is then PASS (stopped after step 1)).
+# E2E_PRIMARY_BIN and E2E_JOINER_BIN name another binary for p, and for r, w and c (default: the
+# one given), to run a build with another.
 # Usage: deploy/cluster/failover-e2e.sh [path/to/wayline]   (default: target/debug/wayline)
 set -euo pipefail
 B=${1:-target/debug/wayline}
-B=$(cd "$(dirname "$B")" && pwd)/$(basename "$B")
+abs() { echo "$(cd "$(dirname "$1")" && pwd)/$(basename "$1")"; }
+B=$(abs "$B")
+BP=$(abs "${E2E_PRIMARY_BIN:-$B}")
+BJ=$(abs "${E2E_JOINER_BIN:-$B}")
+ORDER=${E2E_ORDER:-nowait}
+case "$ORDER" in
+  nowait|wait|joined-first) ;;
+  *) echo "E2E_ORDER must be nowait, wait or joined-first (got $ORDER)"; exit 2 ;;
+esac
 E=$(mktemp -d)
 P_PID= R_PID= W_PID= C_PID= LOAD=
 cleanup() {
@@ -36,7 +56,7 @@ fail() {
   echo "FAIL: $*"
   # Annotations are readable without a token (job logs aren't).
   [ -n "${GITHUB_ACTIONS:-}" ] && echo "::error title=$(basename "$0")::FAIL: $*"
-  for n in p r w c p2 r2 r3; do [ -f "$E/$n.log" ] && { echo "--- $n log"; tail -25 "$E/$n.log"; }; done
+  for n in p0 p r w c p2 r2 r3; do [ -f "$E/$n.log" ] && { echo "--- $n log"; tail -25 "$E/$n.log"; }; done
   [ "${KEEP:-}" = 1 ] && echo "logs kept in $E"
   exit 1
 }
@@ -112,35 +132,65 @@ wait_metric() { # port name value seconds
   return 1
 }
 
-"$B" cluster init --name fo --advertise https://127.0.0.1:28541 -c "$E/p.toml" >/dev/null
-"$B" cluster set-failover auto -c "$E/p.toml" >/dev/null
-T=$("$B" cluster token create --ttl 10m --eligible --witness -c "$E/p.toml" 2>/dev/null)
-"$B" run -c "$E/p.toml" > "$E/p.log" 2>&1 & P_PID=$!
-for _ in $(seq 50); do [ "$(q 25401 a.fo.test)" = 10.0.0.1 ] && break; sleep 0.1; done
-# The others join once the primary has published its first version. They take the registry from
-# a version, and a node answers vote requests only from a node its registry lists: when both had
-# joined before the primary's election loop first ran, that loop found three voters, the
-# primary waited for a lease before it published anything, and nobody could grant it one.
-for _ in $(seq 80); do [ "$(metric 29101 wayline_cluster_config_seq)" -ge 1 ] 2>/dev/null && break; sleep 0.25; done
-[ "$(metric 29101 wayline_cluster_config_seq)" -ge 1 ] 2>/dev/null || fail "the primary published no version within 20 s"
+stop_p() { # ends the primary (TERM, then KILL) and waits for it
+  kill -TERM "$P_PID" 2>/dev/null || true
+  for _ in $(seq 100); do kill -0 "$P_PID" 2>/dev/null || break; sleep 0.2; done
+  kill -9 "$P_PID" 2>/dev/null || true
+  wait "$P_PID" 2>/dev/null || true
+  P_PID=
+}
 join() { # retries until the primary's cluster port is up
-  for _ in $(seq 40); do "$B" cluster join "$T" "$@" >/dev/null 2>&1 && return 0; sleep 0.25; done
+  for _ in $(seq 40); do "$BJ" cluster join "$T" "$@" >/dev/null 2>&1 && return 0; sleep 0.25; done
   fail "couldn't join: $*"
 }
+
+"$BP" cluster init --name fo --advertise https://127.0.0.1:28541 -c "$E/p.toml" >/dev/null
+# The mode is automatic failover from the first start, except where the others join before it.
+[ "$ORDER" = joined-first ] || "$BP" cluster set-failover auto -c "$E/p.toml" >/dev/null
+T=$("$BP" cluster token create --ttl 10m --eligible --witness -c "$E/p.toml" 2>/dev/null)
+P_LOG=p; [ "$ORDER" = joined-first ] && P_LOG=p0
+"$BP" run -c "$E/p.toml" > "$E/$P_LOG.log" 2>&1 & P_PID=$!
+for _ in $(seq 50); do [ "$(q 25401 a.fo.test)" = 10.0.0.1 ] && break; sleep 0.1; done
+case "$ORDER" in
+  wait)
+    # They join once the primary has published its first version (the order this script had
+    # before the others could join earlier): a node takes its member list from a version.
+    for _ in $(seq 80); do [ "$(metric 29101 wayline_cluster_config_seq)" -ge 1 ] 2>/dev/null && break; sleep 0.25; done
+    [ "$(metric 29101 wayline_cluster_config_seq)" -ge 1 ] 2>/dev/null || fail "the primary published no version within 20 s"
+    ;;
+esac
 join --site r --eligible --advertise https://127.0.0.1:28542 -c "$E/r.toml"
 join --site w --witness --advertise https://127.0.0.1:28543 -c "$E/w.toml"
-"$B" run -c "$E/r.toml" > "$E/r.log" 2>&1 & R_PID=$!
-"$B" cluster witness -c "$E/w.toml" > "$E/w.log" 2>&1 & W_PID=$!
+if [ "$ORDER" = joined-first ]; then
+  # Both have joined and neither runs: when the primary asks for its first lease, nobody has a
+  # version. The primary was running in manual mode; it restarts into automatic failover.
+  "$BP" cluster set-failover auto -c "$E/p.toml" >/dev/null
+  stop_p
+fi
+T0=$(date +%s%N)
+if [ "$ORDER" = joined-first ]; then
+  "$BP" run -c "$E/p.toml" > "$E/p.log" 2>&1 & P_PID=$!
+fi
+"$BJ" run -c "$E/r.toml" > "$E/r.log" 2>&1 & R_PID=$!
+"$BJ" cluster witness -c "$E/w.toml" > "$E/w.log" 2>&1 & W_PID=$!
 
 echo "== 1. the primary holds a majority lease"
+# From the primary's start, the first pre-vote can come before the others have connected, and its
+# retry is 5 to 12.5 s later: joined-first gets 40 s.
+LEASE_WAIT=30; [ "$ORDER" = joined-first ] && LEASE_WAIT=40
 wait_metric 29101 wayline_cluster_failover_auto 1 30 || fail "automatic failover never turned on at the primary"
+wait_metric 29101 wayline_cluster_lease_held 1 "$LEASE_WAIT" || fail "the primary never held a lease (order $ORDER)"
+leased_ms=$(( ($(date +%s%N) - T0) / 1000000 ))
 wait_metric 29102 wayline_cluster_failover_auto 1 30 || fail "automatic failover never turned on at the replica"
-wait_metric 29101 wayline_cluster_lease_held 1 30 || fail "the primary never held a lease"
 [ "$(metric 29102 wayline_cluster_primary)" = 0 ] || fail "the replica thinks it's primary"
 # The replica must hold the cluster key to be able to win.
 for _ in $(seq 40); do [ -f "$E/r/cluster/ca.key" ] && break; sleep 0.25; done
 [ -f "$E/r/cluster/ca.key" ] || fail "the eligible replica never received the cluster key"
-echo "ok (epoch $(metric 29101 wayline_cluster_epoch))"
+echo "ok (epoch $(metric 29101 wayline_cluster_epoch); order $ORDER; the lease was held ${leased_ms} ms after the nodes were started)"
+if [ "${E2E_STOP_AFTER:-}" = 1 ]; then
+  echo "PASS (stopped after step 1)"
+  exit 0
+fi
 
 # An admin, made on the primary; users reach every node (T9.1), for the maintenance steps.
 field() { python3 -c "import sys,json; d=json.load(sys.stdin); print($1)"; }
@@ -165,7 +215,7 @@ record() { # api-port jar csrf name address -> HTTP status; the body in rec.json
     "http://127.0.0.1:$1/api/v1/records/$4"
 }
 # A node's ID (requests name a node by its ID, site, or pod).
-node_id() { "$B" cluster status -c "$E/$1.toml" | awk '$1 == "node" {print $2; exit}'; }
+node_id() { "$BP" cluster status -c "$E/$1.toml" | awk '$1 == "node" {print $2; exit}'; }
 
 echo "== 2. kill the primary: the replica is elected, DNS never stops"
 python3 "$E/q.py" load 25402 a.fo.test 40 50 > "$E/load.txt" & LOAD=$!
@@ -185,14 +235,14 @@ echo "ok (elected after ${took} s, epoch $epoch; $ok of $sent queries answered)"
 
 echo "== 2b. a plain replica joins through r, the primary now"
 # Its joining URLs are r's, then the ones r joined with (p's).
-TC=$("$B" cluster token create --ttl 10m -c "$E/r.toml" 2>/dev/null) || fail "couldn't make a token on r"
+TC=$("$BJ" cluster token create --ttl 10m -c "$E/r.toml" 2>/dev/null) || fail "couldn't make a token on r"
 joined=
 for _ in $(seq 40); do
-  "$B" cluster join "$TC" --site c --advertise https://127.0.0.1:28544 -c "$E/c.toml" >/dev/null 2>&1 && { joined=1; break; }
+  "$BJ" cluster join "$TC" --site c --advertise https://127.0.0.1:28544 -c "$E/c.toml" >/dev/null 2>&1 && { joined=1; break; }
   sleep 0.25
 done
 [ -n "$joined" ] || fail "c couldn't join through r"
-"$B" run -c "$E/c.toml" > "$E/c.log" 2>&1 & C_PID=$!
+"$BJ" run -c "$E/c.toml" > "$E/c.log" 2>&1 & C_PID=$!
 synced= end=$(( $(date +%s) + 30 ))
 while [ "$(date +%s)" -lt "$end" ]; do
   rseq=$(metric 29102 wayline_cluster_config_seq || true); cseq=$(metric 29104 wayline_cluster_config_seq || true)
@@ -204,7 +254,7 @@ done
 echo "ok (c at version $cseq)"
 
 echo "== 3. the old primary returns and follows"
-"$B" run -c "$E/p.toml" > "$E/p2.log" 2>&1 & P_PID=$!
+"$BP" run -c "$E/p.toml" > "$E/p2.log" 2>&1 & P_PID=$!
 wait_metric 29101 wayline_cluster_primary 0 30 || fail "the old primary didn't step down"
 wait_metric 29101 wayline_cluster_epoch "$epoch" 30 || fail "the old primary didn't adopt epoch $epoch"
 [ "$(metric 29102 wayline_cluster_lease_held)" = 1 ] || fail "the new primary lost its lease when the old one returned"
@@ -233,7 +283,7 @@ wait_metric 29101 wayline_cluster_lease_held 1 40 || fail "p wasn't elected afte
 echo "ok (nobody elected for 40 s; p elected $(( $(date +%s) - t0 )) s after its maintenance ended)"
 
 echo "== 5. maintenance on the primary hands over (OPS-010)"
-"$B" run -c "$E/r.toml" > "$E/r2.log" 2>&1 & R_PID=$!
+"$BJ" run -c "$E/r.toml" > "$E/r2.log" 2>&1 & R_PID=$!
 wait_metric 29102 wayline_cluster_primary 0 30 || fail "r didn't follow after restarting"
 for _ in $(seq 60); do [ "$(metric 29102 wayline_cluster_failover_auto)" = 1 ] && break; sleep 0.5; done
 for _ in $(seq 60); do [ "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:29102/readyz)" = 200 ] && break; sleep 0.5; done
@@ -308,7 +358,7 @@ kill -9 "$R_PID"; wait "$R_PID" 2>/dev/null || true; R_PID=
 wait_metric 29101 wayline_cluster_lease_held 1 40 || fail "p wasn't elected after r stopped"
 pepoch=$(metric 29101 wayline_cluster_epoch || true)
 wmark=$(wc -l < "$E/w.log")   # from here on the witness must never link to r
-"$B" run -c "$E/r.toml" > "$E/r3.log" 2>&1 & R_PID=$!
+"$BJ" run -c "$E/r.toml" > "$E/r3.log" 2>&1 & R_PID=$!
 wait_metric 29102 wayline_cluster_epoch "$pepoch" 30 || fail "r didn't adopt p's epoch $pepoch after it came back"
 wait_metric 29102 wayline_cluster_primary 0 30 || fail "r didn't step down after it came back"
 for i in $(seq 30); do
