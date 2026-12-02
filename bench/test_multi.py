@@ -1,0 +1,216 @@
+#!/usr/bin/env python3
+"""REQ: OBS-041 (T33.2) — tests of the parts of `bench.py multi` that need no server: how a run is
+judged, how the stored sets are read back, and how the runs of a rotation are compared.
+
+  python3 bench/test_multi.py -v
+"""
+
+import json
+import os
+import pathlib
+import sqlite3
+import stat
+import sys
+import tempfile
+import unittest
+
+HERE = pathlib.Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+
+import bench  # noqa: E402
+
+
+def sets(**over):
+    """What `read_client_sets` returns for a database whose server built its sets."""
+    s = {"available": True, "rows": 2, "bytes_min": 773, "bytes_max": 773, "slots": 2, "damaged": 0,
+         "estimate_min": 3950, "estimate_max": 4090, "estimate_last": 4090, "partial": 1, "capped": 0,
+         "lossy": 0, "or_more": 0, "kids": 1, "hours": 1, "hours_with_count": 1, "hour_count_max": 4090,
+         "days": 1, "days_with_count": 1, "day_count_max": 4090}
+    s.update(over)
+    return s
+
+
+def run(level=0, label="B", cpu=300.0, rss=60_000, **over):
+    """A `multi` result of a run that passed, with `over` changed in its server section."""
+    r = {"label": label, "privacy_level": level, "params": {"round": 1}, "pass": True, "failures": [],
+         "sender_failures": [], "sets_failures": [],
+         "server": {"alive": True, "queries": 1_000_000.0, "events": 1_000_100.0, "dropped": 0.0,
+                    "rollup_errors": 0.0, "cpu_pct": cpu, "peak_rss_kib": rss}}
+    r["server"].update(over)
+    return r
+
+
+class Sets(unittest.TestCase):
+    def test_obs_041_the_slots_that_must_have_a_set(self):
+        # A run that sends from 10:02 to 10:13 on a 5-minute grid: slots 10:00 and 10:05 and 10:10
+        # had queries. A slot is stored once it has ended, waited out the 10 s grace, and a flush (at
+        # most a minute) has run.
+        t0 = 6_000_000 * 300  # a slot boundary
+        sent_from, sent_to = t0 + 120, t0 + 13 * 60
+        e = bench.expected_slots
+        self.assertEqual(e(sent_from, sent_to, t0 + 300 + 69), 0, "not yet flushed")
+        self.assertEqual(e(sent_from, sent_to, t0 + 300 + 70), 1)
+        self.assertEqual(e(sent_from, sent_to, t0 + 600 + 70), 2)
+        self.assertEqual(e(sent_from, sent_to, t0 + 900 + 70), 3)
+        self.assertEqual(e(sent_from, sent_to, t0 + 100_000), 3, "no more than the slots with queries")
+        self.assertEqual(e(sent_from, sent_from + 5, t0 + 100_000), 1, "a short run in one slot")
+
+    def test_obs_041_level_0_must_have_its_sets_and_the_right_clients(self):
+        f = bench.sets_failures
+        self.assertEqual(f(sets(), 0, 2, 4096, 4096), [])
+        self.assertEqual(len(f(sets(rows=1), 0, 2, 4096, 4096)), 1, "fewer sets than slots that closed")
+        self.assertEqual(len(f(sets(damaged=1), 0, 2, 4096, 4096)), 1)
+        self.assertEqual(len(f(sets(estimate_max=3600), 0, 2, 4096, 4096)), 1, "more than 10 % off")
+        self.assertEqual(len(f(sets(estimate_max=4600), 0, 2, 4096, 4096)), 1, "more than 10 % over")
+        self.assertEqual(f(sets(estimate_max=3700), 0, 2, 4096, 4096), [], "within 10 %")
+        self.assertEqual(f(sets(estimate_max=3980), 0, 2, 4096, 4096), [], "a draw a real run gave")
+        self.assertEqual(f(sets(estimate_max=1), 0, 2, 4096, None), [], "not checked")
+        self.assertEqual(f(sets(rows=0), 0, None, 4096, 4096), [], "nothing required, nothing stored")
+
+    def test_obs_041_a_set_of_thousands_of_clients_is_dense(self):
+        f = bench.sets_failures
+        self.assertEqual(len(f(sets(bytes_max=700), 0, 2, 4096, 4096)), 1)
+        self.assertEqual(f(sets(bytes_max=773), 0, 2, 4096, 4096), [])
+        # Fewer clients: the sparse form is the right one, and no size is demanded.
+        self.assertEqual(f(sets(bytes_max=120, estimate_max=50), 0, 2, 50, 50), [])
+
+    def test_obs_041_above_the_table_a_set_must_say_capped(self):
+        f = bench.sets_failures
+        self.assertEqual(len(f(sets(capped=0), 0, 2, 8192, 4096)), 1)
+        self.assertEqual(f(sets(capped=2), 0, 2, 8192, 4096), [])
+        self.assertEqual(f(sets(capped=0), 0, 2, 4096, 4096), [], "4,096 sources fill the table and refuse none")
+
+    def test_obs_041_level_2_must_store_no_set_and_no_count(self):
+        f = bench.sets_failures
+        none = sets(rows=0, estimate_min=0, estimate_max=0, estimate_last=0, partial=0, hours_with_count=0,
+                    days_with_count=0, hour_count_max=0, day_count_max=0)
+        self.assertEqual(f(none, 2, None, 4096, 4096), [])
+        self.assertEqual(len(f(sets(), 2, None, 4096, 4096)), 2, "sets and counts")
+        self.assertEqual(len(f(sets(rows=0), 3, None, 4096, 4096)), 1, "a count of clients in an hour row")
+        self.assertEqual(f({"available": False, "reason": "no table"}, 2, None, 4096, 4096), [])
+
+    def test_obs_041_a_build_without_the_table_is_not_blamed_unless_sets_were_demanded(self):
+        no_table = {"available": False, "reason": "the database has no client_set table"}
+        self.assertEqual(bench.sets_failures(no_table, 0, None, 4096, 4096), [])
+        self.assertEqual(len(bench.sets_failures(no_table, 0, 2, 4096, 4096)), 1)
+
+
+class Judge(unittest.TestCase):
+    def test_obs_041_a_run_passes_only_if_the_server_lost_nothing(self):
+        self.assertEqual(bench.judge_multi(run()), [])
+        self.assertEqual(len(bench.judge_multi(run(dropped=3.0))), 1)
+        self.assertEqual(len(bench.judge_multi(run(events=999_999.0))), 1, "events must cover the queries")
+        self.assertEqual(len(bench.judge_multi(run(rollup_errors=1.0))), 1)
+        self.assertEqual(len(bench.judge_multi(run(alive=False))), 1)
+        self.assertEqual(len(bench.judge_multi(run(queries=0.0, events=0.0))), 1)
+        self.assertEqual(len(bench.judge_multi(run(rss=300 * 1024))), 1, "over the unit's 256 MiB")
+        r = run()
+        r["sender_failures"] = ["a worker fell behind"]
+        r["sets_failures"] = ["no sets"]
+        self.assertEqual(bench.judge_multi(r), ["a worker fell behind", "no sets"])
+
+
+class Report(unittest.TestCase):
+    def rotation(self, **b):
+        rs = []
+        for level in (0, 2):
+            rs += [run(level, "A", 300.0, 60_000), run(level, "C", 301.0, 60_100), run(level, "B", 300.5, 60_200)]
+        for r in rs:
+            if r["label"] == "B":
+                for k, v in b.items():
+                    r["server"][k] = v
+        return rs
+
+    def test_obs_041_b_within_the_spread_of_a_and_c_passes(self):
+        lines, failures = bench.report_multi(self.rotation())
+        self.assertEqual(failures, [])
+        self.assertTrue(any("CPU B" in line for line in lines))
+
+    def test_obs_041_b_using_more_cpu_than_the_noise_allows_fails(self):
+        # A and C differ by 1.0; A's 1 % is 3.0: B may be 4.0 over A and no more.
+        _, failures = bench.report_multi(self.rotation(cpu_pct=304.1))
+        self.assertEqual(len(failures), 2, "both levels")
+        _, failures = bench.report_multi(self.rotation(cpu_pct=303.9))
+        self.assertEqual(failures, [])
+
+    def test_obs_041_b_peak_rss_may_be_512_kib_over_a_at_level_0(self):
+        _, failures = bench.report_multi(self.rotation(peak_rss_kib=60_000 + 512))
+        self.assertEqual([f for f in failures if "level 0" in f], [])
+        _, failures = bench.report_multi(self.rotation(peak_rss_kib=60_000 + 513))
+        self.assertEqual(len([f for f in failures if "level 0" in f]), 1)
+        # At level 2 it is the spread of A and C (100 KiB) and the noise floor (256).
+        self.assertEqual(len([f for f in failures if "level 2" in f]), 1)
+
+    def test_obs_041_a_failed_run_and_a_missing_label_fail_the_report(self):
+        rs = self.rotation()
+        rs[0]["pass"] = False
+        rs[0]["failures"] = ["wayline_telemetry_dropped_total rose by 3"]
+        _, failures = bench.report_multi(rs)
+        self.assertTrue(any("dropped" in f for f in failures))
+        _, failures = bench.report_multi([r for r in self.rotation() if r["label"] != "C"])
+        self.assertTrue(any("needs runs labelled A, B and C" in f for f in failures))
+
+
+class Reading(unittest.TestCase):
+    def make_db(self, d, table=True, rows=((1_800_000_000, b"x" * 10), (1_800_000_300, b"y" * 773))):
+        db = pathlib.Path(d) / "rollups.db"
+        con = sqlite3.connect(db)
+        con.execute("PRAGMA journal_mode = WAL")
+        con.execute("CREATE TABLE rollup_minute (start INTEGER PRIMARY KEY, data BLOB NOT NULL) WITHOUT ROWID")
+        if table:
+            con.execute("CREATE TABLE client_set (start INTEGER PRIMARY KEY, data BLOB NOT NULL) WITHOUT ROWID")
+            con.executemany("INSERT INTO client_set VALUES (?, ?)", rows)
+        con.commit()
+        con.close()
+        return db
+
+    def fake_reader(self, d, line):
+        script = pathlib.Path(d) / "reader.sh"
+        script.write_text(f"#!/bin/sh\necho '{line}'\n")
+        script.chmod(script.stat().st_mode | stat.S_IXUSR)
+        return str(script)
+
+    def test_obs_041_the_sets_of_a_database_are_read_from_a_copy(self):
+        with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as tools:
+            self.make_db(d)
+            before = sorted((p.name, p.stat().st_size) for p in pathlib.Path(d).iterdir())
+            line = json.dumps({"slots": 2, "damaged": 0, "estimate_min": 5, "estimate_max": 7})
+            got = bench.read_client_sets(d, lambda: self.fake_reader(tools, line))
+            self.assertEqual((got["available"], got["rows"], got["bytes_min"], got["bytes_max"]), (True, 2, 10, 773))
+            self.assertEqual((got["estimate_min"], got["estimate_max"]), (5, 7), "what the reader says is added")
+            self.assertEqual(before, sorted((p.name, p.stat().st_size) for p in pathlib.Path(d).iterdir()),
+                             "the data directory is as it was")
+
+    def test_obs_041_a_database_without_the_table_is_said_to_have_none(self):
+        with tempfile.TemporaryDirectory() as d:
+            self.make_db(d, table=False)
+            got = bench.read_client_sets(d, lambda: self.fail("no reader is needed without the table"))
+            self.assertFalse(got["available"])
+            self.assertIn("client_set", got["reason"])
+            self.assertFalse(bench.read_client_sets(os.path.join(d, "nowhere"), lambda: "x")["available"])
+
+    def test_obs_041_an_empty_table_is_zero_rows_and_the_reader_still_says_about_the_counts(self):
+        with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as tools:
+            self.make_db(d, rows=())
+            line = json.dumps({"slots": 0, "hours_with_count": 0, "days_with_count": 0})
+            got = bench.read_client_sets(d, lambda: self.fake_reader(tools, line))
+            self.assertEqual((got["rows"], got["bytes_min"], got["hours_with_count"]), (0, None, 0))
+
+
+class Config(unittest.TestCase):
+    def test_obs_041_the_privacy_level_reaches_the_servers_config(self):
+        plain = bench.server_config(2, "/d", "udp://127.0.0.1:5301")
+        self.assertNotIn("qlog", plain, "the other modes' config is as it was")
+        for level in (0, 2):
+            text = bench.server_config(2, "/d", "udp://127.0.0.1:5301", privacy_level=level)
+            self.assertIn(f"[telemetry.qlog]\nprivacy_level = {level}\n", text)
+        self.assertEqual(bench.parse_cpus("0-3,6"), {0, 1, 2, 3, 6})
+
+    def test_obs_041_the_event_ring_size_reaches_the_servers_config(self):
+        text = bench.server_config(2, "/d", "udp://127.0.0.1:5301", privacy_level=0, ring_slots=1024)
+        self.assertIn("[telemetry]\nring_slots = 1024\n", text)
+        self.assertNotIn("ring_slots", bench.server_config(2, "/d", "udp://127.0.0.1:5301", privacy_level=0))
+
+
+if __name__ == "__main__":
+    unittest.main()
