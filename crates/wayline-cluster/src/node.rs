@@ -336,6 +336,17 @@ pub(crate) fn write_with(
     Ok(())
 }
 
+/// REQ: CLU-005 (ADR-056) — for each cluster directory, the vote (epoch and candidate) this
+/// process last stored durably in `ballot.json`: the file synced, renamed, and the directory
+/// synced. Storing that same vote again with a later lease, as the primary's renewal every 5 s
+/// makes a voter do, skips the directory sync. Any other vote, or the same vote after a write that
+/// failed, takes the whole sequence. It starts empty, so the first write after a start is a full
+/// one. Per directory and not in [`Identity`], for the reason [`key_files_lock`] gives.
+fn durable_votes() -> &'static Mutex<HashMap<PathBuf, (u64, String)>> {
+    static VOTES: OnceLock<Mutex<HashMap<PathBuf, (u64, String)>>> = OnceLock::new();
+    VOTES.get_or_init(Mutex::default)
+}
+
 /// REQ: CLU-001, CLU-005 (ADR-066) — the lock for the CA key files of the cluster directory
 /// `dir` (`ca.key`, `ca-next.key`, `ca-pending.key`, `ca-old.key`). A replica changes them from
 /// two tasks, the key-share handler ([`Identity::store_ca_key`]) and the manifest trust path
@@ -509,11 +520,22 @@ impl Identity {
         }
     }
 
-    /// Writes `nodes.json`; the caller holds [`registry_lock`].
+    /// Writes `nodes.json`; the caller holds [`registry_lock`]. REQ: CLU-005 (ADR-056) — every
+    /// write is durable: the file synced, renamed, and the directory synced (the registry decides
+    /// who may vote, and is written when a member joins or leaves or a manifest changes it, not
+    /// on a timer). A failed write is the caller's error, as it always was.
     fn write_registry(&self, nodes: &[NodeRecord]) -> Result<(), String> {
         let b = serde_json::to_vec_pretty(nodes).map_err(|e| e.to_string())?;
-        on_disk(|disk| write_with(disk, &self.dir.join("nodes.json"), &b, false, Level::Rename))
-            .map_err(|e| e.to_string())
+        on_disk(|disk| {
+            write_with(
+                disk,
+                &self.dir.join("nodes.json"),
+                &b,
+                false,
+                Level::Durable,
+            )
+        })
+        .map_err(|e| e.to_string())
     }
 
     /// REQ: CLU-001 (ADR-155, GitHub issue #5) — the IDs of nodes removed from the cluster, oldest
@@ -792,19 +814,42 @@ impl Identity {
             .unwrap_or_default()
     }
 
-    /// Stores the ballot durably before any vote is answered (a vote must survive a crash).
+    /// REQ: CLU-005 (ADR-056) — whether this process has stored the vote in `b` (its epoch and
+    /// candidate) durably. When it hasn't (a new vote, or one whose write failed), the vote is
+    /// stored before it is answered, whether or not the ballot changed since the last write.
+    pub fn vote_is_durable(&self, b: &crate::election::Ballot) -> bool {
+        durable_votes()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&self.dir)
+            .is_some_and(|(epoch, candidate)| *epoch == b.epoch && *candidate == b.candidate)
+    }
+
+    /// Stores the ballot before any vote is answered (a vote must survive a crash). REQ: CLU-005
+    /// (ADR-056) — a vote this process hasn't stored yet is stored durably: the file synced,
+    /// renamed, and the directory synced, so a power cut can't bring back the ballot the rename
+    /// replaced and let this node vote again in an epoch it already voted in. A write of the vote
+    /// already stored, only with a later lease (the primary's renewal every 5 s), syncs the file
+    /// and renames it, as it always did: if a power cut loses that rename, the file holds the same
+    /// vote with an earlier lease end, which nothing reads back (a ballot read by a restarted
+    /// process is given a full lease from the restart, [`crate::election::Ballot::adopt`]). When a
+    /// write fails the vote is not known to be stored, so the next write of it is a full one.
     pub fn save_ballot(&self, b: &crate::election::Ballot) -> Result<(), String> {
         let bytes = serde_json::to_vec(b).map_err(|e| e.to_string())?;
-        on_disk(|disk| {
-            write_with(
-                disk,
-                &self.dir.join("ballot.json"),
-                &bytes,
-                false,
-                Level::File,
-            )
-        })
-        .map_err(|e| e.to_string())
+        let level = if self.vote_is_durable(b) {
+            Level::File
+        } else {
+            Level::Durable
+        };
+        on_disk(|disk| write_with(disk, &self.dir.join("ballot.json"), &bytes, false, level))
+            .map_err(|e| e.to_string())?;
+        if level == Level::Durable {
+            durable_votes()
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(self.dir.clone(), (b.epoch, b.candidate.clone()));
+        }
+        Ok(())
     }
 
     /// Persists a new role and epoch (promotion or fencing).

@@ -8,13 +8,15 @@
 //!
 //! - Votes travel as RPCs (`elect.ask`) on the streams. A candidate can only ask for itself:
 //!   the peer ID comes from the stream's certificate.
-//! - The ballot is written to disk (fsync) before a vote is answered.
+//! - The ballot is made durable before a vote is answered: the file synced, renamed, and the
+//!   directory synced ([`Identity::save_ballot`]). A vote that couldn't be stored isn't
+//!   answered.
 //! - The primary publishes only while its lease is valid ([`Cluster::may_publish`]). A primary
 //!   that can't renew stops publishing before anyone else can be elected. DNS keeps answering
 //!   throughout (CLU-004): none of this is on the query path.
 
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use tokio::sync::{mpsc, watch};
 use tracing::{info, warn};
@@ -71,6 +73,39 @@ fn now_ms() -> u64 {
     crate::clock::now_ms()
 }
 
+/// REQ: CLU-005 (ADR-056) — a line that is logged once a minute at most. The vote record is
+/// stored every few seconds (each lease renewal), so a disk that fails would otherwise log every
+/// time.
+struct OncePerMinute(Mutex<Option<Instant>>);
+
+impl OncePerMinute {
+    const PERIOD: Duration = Duration::from_secs(60);
+
+    const fn new() -> Self {
+        Self(Mutex::new(None))
+    }
+
+    /// Whether a line may be logged at `now`: the first, and then one a minute after the last.
+    fn due(&self, now: Instant) -> bool {
+        let mut last = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if last.is_some_and(|t| now.saturating_duration_since(t) < Self::PERIOD) {
+            return false;
+        }
+        *last = Some(now);
+        true
+    }
+}
+
+/// When the failure to store this node's ballot was last logged.
+static BALLOT_FAILURE_LOG: OncePerMinute = OncePerMinute::new();
+
+/// Logs that the ballot couldn't be stored, once a minute at most.
+fn log_ballot_failure(e: &str) {
+    if BALLOT_FAILURE_LOG.due(Instant::now()) {
+        warn!("cluster: can't store this node's ballot: {e}");
+    }
+}
+
 /// This node's ballot on this process's election clock ([`Ballot::adopt`]). A ballot moved
 /// from another clock is stored at once, so later reads don't extend its lease again.
 fn load_ballot(cluster: &Cluster, now: u64) -> Ballot {
@@ -78,7 +113,7 @@ fn load_ballot(cluster: &Cluster, now: u64) -> Ballot {
     if b.adopt(crate::clock::id(), now)
         && let Err(e) = cluster.identity.save_ballot(&b)
     {
-        warn!("cluster: can't store this node's ballot: {e}");
+        log_ballot_failure(&e);
     }
     b
 }
@@ -109,10 +144,18 @@ pub fn answer(cluster: &Cluster, peer: &str, body: &[u8]) -> Result<Vec<u8>, Str
     // REQ: CLU-005 (ADR-205) — whether this node's vote changed (a new epoch or candidate): a
     // renewal only extends the lease the vote granted, and isn't another vote.
     let vote_of = |b: &Ballot| (b.epoch, b.candidate.clone());
+    // REQ: CLU-005 (ADR-056) — whether a vote granted just now still has to be stored: this
+    // process hasn't stored it durably yet. That is the case for a new vote, and for the vote
+    // whose first write failed: the ballot in memory (or, with no election running, on disk)
+    // already holds it, so the ballot didn't change, but it must not be answered before it is
+    // stored.
+    let unstored = |reply: &Reply, b: &Ballot| {
+        reply.granted && !ask.pre && !cluster.identity.vote_is_durable(b)
+    };
     let (reply, ballot, voted) = if let Some(el) = guard.as_mut() {
         let before = vote_of(&el.ballot);
         let (reply, outs) = el.on_ask(&ask, now);
-        let changed = outs.contains(&Out::Persist);
+        let changed = outs.contains(&Out::Persist) || unstored(&reply, &el.ballot);
         let voted = vote_of(&el.ballot) != before;
         (reply, changed.then(|| el.ballot.clone()), voted)
     } else {
@@ -120,11 +163,19 @@ pub fn answer(cluster: &Cluster, peer: &str, body: &[u8]) -> Result<Vec<u8>, Str
         let before = b.clone();
         let reply = b.decide(&ask, now, (0, 0));
         let voted = vote_of(&b) != vote_of(&before);
-        (reply, (b != before).then_some(b), voted)
+        let changed = b != before || unstored(&reply, &b);
+        (reply, changed.then_some(b), voted)
     };
     if let Some(b) = ballot {
-        // Durable before the vote leaves this node.
-        cluster.identity.save_ballot(&b)?;
+        // Durable before the vote leaves this node. If it can't be stored the vote is not
+        // answered (the asker gets the error and asks again). With an election running the vote
+        // stays in this node's memory, the safe direction: another candidate in that epoch is
+        // still refused, and the same candidate's next ask is answered once the write works,
+        // after the vote has been stored again (it isn't known durable until a write succeeds).
+        if let Err(e) = cluster.identity.save_ballot(&b) {
+            log_ballot_failure(&e);
+            return Err(e);
+        }
     }
     drop(guard);
     if reply.granted && !ask.pre && voted {
@@ -305,7 +356,7 @@ fn step(cluster: &Cluster, id: &Identity, reply: Option<(String, Reply)>, now: u
     if outs.contains(&Out::Persist)
         && let Err(e) = cluster.identity.save_ballot(&el.ballot)
     {
-        warn!("cluster: can't store this node's ballot: {e}");
+        log_ballot_failure(&e);
     }
     outs
 }
@@ -479,5 +530,24 @@ mod tests {
         // A new epoch is a new vote.
         ask(3);
         assert_eq!(recorded(), 2);
+    }
+
+    /// REQ: CLU-005 (ADR-056) — a ballot that can't be stored is logged once a minute, not at
+    /// each lease renewal (every 5 s) that fails to store it.
+    #[test]
+    fn clu_005_a_ballot_that_cannot_be_stored_is_logged_once_a_minute() {
+        let gate = OncePerMinute::new();
+        let t0 = Instant::now();
+        assert!(gate.due(t0), "the first failure is logged");
+        for secs in [0, 1, 5, 59] {
+            assert!(
+                !gate.due(t0 + Duration::from_secs(secs)),
+                "{secs} s later: not again"
+            );
+        }
+        assert!(gate.due(t0 + Duration::from_secs(60)), "a minute later");
+        assert!(!gate.due(t0 + Duration::from_secs(61)));
+        assert!(!gate.due(t0 + Duration::from_secs(119)));
+        assert!(gate.due(t0 + Duration::from_secs(120)));
     }
 }
