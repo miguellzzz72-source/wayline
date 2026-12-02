@@ -574,19 +574,21 @@ test('obs_040 on a phone and in the dark nothing scrolls sideways, and the lesse
   await mockOverview(page, answer(rich()));
   await openHealth(page);
   const over = () => page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
-  expect(await over()).toBeLessThanOrEqual(0);
+  // A resize is measured once the charts have drawn themselves again at the new width: an overflow that stays fails.
+  const noOverflow = () => expect.poll(over, { timeout: 5000 }).toBeLessThanOrEqual(0);
+  await noOverflow();
   const more = page.locator('details.more');
   await expect(more).not.toHaveAttribute('open', /.*/);
   await expect(more.locator('summary')).toHaveText('More charts');
   await expect(page.getByTestId('mon-chart-latency')).toBeHidden();
   await more.locator('summary').click();
   await expect(page.getByTestId('mon-chart-latency')).toBeVisible();
-  expect(await over()).toBeLessThanOrEqual(0);
+  await noOverflow();
   // The same with the theme chosen in the web UI.
   await page.evaluate(() => (document.documentElement.dataset.theme = 'dark'));
-  expect(await over()).toBeLessThanOrEqual(0);
+  await noOverflow();
   await page.setViewportSize({ width: 360, height: 740 });
-  expect(await over()).toBeLessThanOrEqual(0);
+  await noOverflow();
   // Wider than a phone the two charts are always there, with no summary to open.
   await page.setViewportSize({ width: 1440, height: 1000 });
   await expect(more).toHaveAttribute('open', /.*/);
