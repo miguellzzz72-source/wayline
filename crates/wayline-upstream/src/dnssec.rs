@@ -574,15 +574,23 @@ enum Claimed {
     /// leader.
     Lead(Leader),
     /// Ask without sharing the question: there was no room to note it, or the question another
-    /// validation was asking gave nothing within the wait (`waited`: it failed, or took longer;
-    /// `timed_out`: the wait ran out the handle's budget).
-    Ask { waited: bool, timed_out: bool },
+    /// validation was asking gave nothing within the wait (`waited`: the id of the leader it
+    /// waited for, which failed or took longer; `timed_out`: the wait ran out the handle's budget).
+    Ask {
+        waited: Option<u64>,
+        timed_out: bool,
+    },
 }
 
 impl GroupHandle {
     /// The handle's query budget.
     pub(crate) fn budget(&self) -> Duration {
         self.budget
+    }
+
+    /// REQ: DNS-011 (ADR-230) — the handle's question cache.
+    pub(crate) fn cache(&self) -> &Arc<QuestionCache> {
+        &self.cache
     }
 
     /// REQ: DNS-011 (ADR-230) — a handle over `group` and `cache` (budget 2 s, no member left out),
@@ -616,19 +624,19 @@ impl GroupHandle {
             Lookup::Hit(kept) => Claimed::Found(kept),
             // REQ: NFR-004 (ADR-217) — a question whose wait gave nothing (the one it waited
             // for failed) asks with its whole budget: the validation's own deadlines bound it.
-            Lookup::Wait(outcome) => {
+            Lookup::Wait(outcome, leader) => {
                 let began = std::time::Instant::now();
                 match shared(outcome, self.budget).await {
                     Some(kept) => Claimed::Found(kept),
                     None => Claimed::Ask {
-                        waited: true,
+                        waited: Some(leader),
                         timed_out: began.elapsed() >= self.budget,
                     },
                 }
             }
             Lookup::Lead(l) => Claimed::Lead(l),
             Lookup::Ask => Claimed::Ask {
-                waited: false,
+                waited: None,
                 timed_out: false,
             },
         }
@@ -698,12 +706,15 @@ impl GroupHandle {
                     }
                     Claimed::Ask { waited, timed_out } => {
                         // REQ: DNS-011, NFR-004 (ADR-230) — the question this one waited for was its
-                        // own plan's, asked ahead, and it failed (a leader of any other validation
-                        // keeps ADR-217's rule: the waiter asks for itself): it fails at once, as its
-                        // own question would have, one budget after it began. Asking again with a whole
-                        // budget would outlast the lookup's share of the validation's deadline, and a
-                        // bogus verdict that another member could have corrected would be lost.
-                        if waited && crate::dnssec_prefetch::gave_up(&key, timed_out) {
+                        // own plan's, asked ahead, and it failed (a leader of any other validation,
+                        // or another leader of the same key, keeps ADR-217's rule: the waiter asks
+                        // for itself): it fails at once, as its own question would have, one budget
+                        // after it began. Asking again with a whole budget would outlast the lookup's
+                        // share of the validation's deadline, and a bogus verdict that another member
+                        // could have corrected would be lost.
+                        if let Some(leader) = waited
+                            && crate::dnssec_prefetch::gave_up(&key, leader, timed_out)
+                        {
                             return Err(crate::dnssec_prefetch::failed_ahead());
                         }
                         None
@@ -1037,6 +1048,12 @@ impl Validator {
             })
             .into_iter()
             .collect()
+    }
+
+    /// Test support (`tests/`): the permits of the prefetch's pool that are free now (ADR-230).
+    #[doc(hidden)]
+    pub fn prefetch_slots_free(&self) -> usize {
+        self.prefetch_pool.available_permits()
     }
 
     /// Test support (`tests/`): waits until none of the prefetch's questions is in flight, at most

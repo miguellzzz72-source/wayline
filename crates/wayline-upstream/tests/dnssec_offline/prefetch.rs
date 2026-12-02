@@ -2117,3 +2117,188 @@ async fn dns_011_offline_real_questions_that_time_out_still_open_the_breaker() {
         "and three in a row open it"
     );
 }
+
+/// REQ: DNS-011, NFR-004 (ADR-230) — a validation dropped before it ended (its future cancelled, as a
+/// client that gives up does) ends in doubt, as one that ended bogus does: what its plan kept is
+/// dropped from the question cache. `v.t. NS` is asked ahead and kept at once while the validation
+/// waits for the root's keys, which are held for longer than the test runs.
+#[tokio::test]
+async fn dns_011_offline_prefetch_a_cancelled_validation_drops_what_its_plan_kept() {
+    let z = Arc::new(zone());
+    let server = serve(Arc::clone(&z), Arc::new(AtomicUsize::new(0))).await;
+    let counts = Arc::default();
+    let held = recording(&counts, vec![(".", RecordType::DNSKEY, 3_000)]);
+    let relay = member_lagged(server, as_served(), held).await;
+    let (v, stats, _dir) = planning(&z, &[("v.t", rtype::NS)]);
+    let g = group_at(&[relay.addr], Strategy::Failover);
+    {
+        let resolving = v.resolve(
+            &g,
+            question("a", rtype::A),
+            Duration::from_secs(5),
+            true,
+            false,
+        );
+        tokio::pin!(resolving);
+        tokio::select! {
+            _ = &mut resolving => panic!("the validation waits for the root's keys"),
+            () = tokio::time::sleep(Duration::from_millis(300)) => {}
+        }
+        assert_eq!(
+            v.question_cache_entries(),
+            1,
+            "the plan's answer is kept while the validation waits"
+        );
+        // `resolving` is dropped here: the validation is cancelled.
+    }
+    assert_eq!(
+        v.question_cache_entries(),
+        0,
+        "and it is dropped with the validation"
+    );
+    assert_eq!(prefetch_counts(&stats, PrefetchType::Ns)[..2], [1, 0]);
+}
+
+/// Eight more NS names at `v.t.`, which a plan claims after the first eight.
+const LATER_EIGHT: [&str; 8] = [
+    "h9.v.t.", "h10.v.t.", "h11.v.t.", "h12.v.t.", "h13.v.t.", "h14.v.t.", "h15.v.t.", "h16.v.t.",
+];
+
+/// REQ: DNS-011, NFR-004 (ADR-230) — a validation cancelled while its plan has questions out leaves
+/// nothing behind: the questions out end, their answers dropped, the count in flight and the pool come
+/// back, and the plan starts none afterwards: the eight keys it had left are never asked.
+#[tokio::test]
+async fn dns_011_offline_prefetch_a_cancelled_validation_leaves_nothing_in_flight() {
+    let z = Arc::new(zone());
+    let server = serve(Arc::clone(&z), Arc::new(AtomicUsize::new(0))).await;
+    let counts = Arc::default();
+    let mut hold: Vec<(&'static str, RecordType, u64)> = HELD_EIGHT
+        .iter()
+        .map(|name| (*name, RecordType::NS, 600))
+        .collect();
+    hold.push((".", RecordType::DNSKEY, 3_000));
+    let relay = member_lagged(server, as_served(), recording(&counts, hold)).await;
+    let keys: Vec<(&str, u16)> = HELD_EIGHT
+        .iter()
+        .chain(&LATER_EIGHT)
+        .map(|name| (name.trim_end_matches('.'), rtype::NS))
+        .collect();
+    let (v, stats, _dir) = planning(&z, &keys);
+    let g = group_at(&[relay.addr], Strategy::Failover);
+    {
+        let resolving = v.resolve(
+            &g,
+            question("a", rtype::A),
+            Duration::from_secs(5),
+            true,
+            false,
+        );
+        tokio::pin!(resolving);
+        tokio::select! {
+            _ = &mut resolving => panic!("the validation waits for the root's keys"),
+            () = tokio::time::sleep(Duration::from_millis(250)) => {}
+        }
+        assert_eq!(
+            stats.prefetch_in_flight.load(Ordering::Relaxed),
+            8,
+            "a window of the plan's questions is out"
+        );
+    }
+    assert!(
+        v.wait_prefetch_idle(Duration::from_secs(5)).await,
+        "the questions out end at their budgets"
+    );
+    assert_eq!(v.prefetch_slots_free(), 32, "the pool is whole again");
+    for name in HELD_EIGHT {
+        assert_eq!(counting(&counts, name, RecordType::NS), 1, "{name}");
+    }
+    for name in LATER_EIGHT {
+        assert_eq!(counting(&counts, name, RecordType::NS), 0, "{name}");
+    }
+    assert_eq!(
+        prefetch_counts(&stats, PrefetchType::Ns),
+        [8, 0, 8, 8],
+        "asked, used, skipped, late: the eight answers came late, the other eight were skipped"
+    );
+}
+
+/// REQ: DNS-011, NFR-004 (ADR-217, ADR-230) — two validations meet at a planned key: the first one's
+/// plan leads `v.t. NS` (held 400 ms) and its validation ends bogus; the second one's library waits
+/// for that question, and when the answer comes after a doubtful end it is dropped, not shared: the
+/// second validation asks for itself and has its own verdict.
+#[tokio::test]
+async fn dns_011_offline_prefetch_a_leader_of_a_validation_that_ended_in_doubt_is_asked_again() {
+    let z = Arc::new(zone());
+    let server = serve(Arc::clone(&z), Arc::new(AtomicUsize::new(0))).await;
+    let counts = Arc::default();
+    let held = recording(&counts, vec![("v.t.", RecordType::NS, 400)]);
+    let relay = member_lagged(server, strips_www(), held).await;
+    let (v, _stats, _dir) = planning(&z, &[("v.t", rtype::NS)]);
+    let g = group_at(&[relay.addr], Strategy::Failover);
+    let budget = Duration::from_secs(5);
+    let first = async {
+        v.resolve(&g, question("www.s.t", rtype::A), budget, true, false)
+            .await
+    };
+    let second = async {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        v.resolve(&g, question("x.l.v.t", rtype::A), budget, true, false)
+            .await
+    };
+    let (first, second) = tokio::join!(first, second);
+    assert_eq!(first.unwrap().verdict, Verdict::Bogus, "the first");
+    assert_eq!(second.unwrap().verdict, Verdict::Insecure, "the second");
+    assert!(v.wait_prefetch_idle(Duration::from_secs(5)).await);
+    assert_eq!(
+        counting(&counts, "v.t.", RecordType::NS),
+        2,
+        "the plan's question, and the second validation's own"
+    );
+}
+
+/// REQ: DNS-011, NFR-004 (ADR-230) — two validations whose plans share a pool of four free permits: the
+/// first one's plan takes all four, the second one's finds none and goes the sequential way, with the
+/// verdict of one without a plan and no plan of its own.
+#[tokio::test]
+async fn dns_011_offline_prefetch_two_plans_share_the_pool_and_the_second_goes_sequentially() {
+    let z = Arc::new(zone());
+    let server = serve(Arc::clone(&z), Arc::new(AtomicUsize::new(0))).await;
+    let counts = Arc::default();
+    let hold = HELD_EIGHT[..4]
+        .iter()
+        .map(|name| (*name, RecordType::NS, 1_500))
+        .collect();
+    let relay = member_lagged(server, as_served(), recording(&counts, hold)).await;
+    let keys: Vec<(&str, u16)> = HELD_EIGHT[..4]
+        .iter()
+        .map(|name| (name.trim_end_matches('.'), rtype::NS))
+        .collect();
+    let (v, stats, _dir) = planning(&z, &keys);
+    let g = group_at(&[relay.addr], Strategy::Failover);
+    let permits = v.hold_prefetch_slots(4);
+    let budget = Duration::from_millis(600);
+    let first = async {
+        v.resolve(&g, question("a", rtype::A), budget, true, false)
+            .await
+    };
+    let second = async {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        v.resolve(&g, question("x.l.v.t", rtype::A), budget, true, false)
+            .await
+    };
+    let (first, second) = tokio::join!(first, second);
+    drop(permits);
+    assert_eq!(first.unwrap().verdict, Verdict::Secure);
+    assert_eq!(second.unwrap().verdict, Verdict::Insecure);
+    assert!(v.wait_prefetch_idle(Duration::from_secs(5)).await);
+    assert_eq!(
+        stats.prefetch_plans.load(Ordering::Relaxed),
+        1,
+        "only the first validation has a plan"
+    );
+    assert_eq!(
+        prefetch_counts(&stats, PrefetchType::Ns)[0],
+        4,
+        "its four questions asked, the second's none"
+    );
+}
