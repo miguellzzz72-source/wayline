@@ -899,6 +899,21 @@ def judge_multi(r):
     return out + list(r["sets_failures"])
 
 
+def directory_bytes(path):
+    """The bytes of the files under `path` (0 when it is not there)."""
+    return sum(f.stat().st_size for f in pathlib.Path(path).rglob("*") if f.is_file())
+
+
+def keep_what_is_needed(root):
+    """What `--keep-data` keeps: the query log is on by default, capped at 2 GiB a data directory, and
+    a run of minutes at tens of thousands of queries a second fills it; it is removed once the sets
+    have been read (they live in `rollups.db`). Returns the bytes removed and the bytes left."""
+    qlog = pathlib.Path(root) / "data" / "qlog"
+    removed = directory_bytes(qlog)
+    shutil.rmtree(qlog, ignore_errors=True)
+    return {"query_log_removed_bytes": removed, "kept_bytes": directory_bytes(root)}
+
+
 def scrape(url):
     """The counters the run is judged by, summed over their series."""
     return {name: metric_sum(url, f"wayline_{name}") or 0
@@ -1003,6 +1018,7 @@ def cmd_multi(args):
     finally:
         if tmp:
             tmp.cleanup()
+    kept = keep_what_is_needed(root) if args.keep_data else None
     result = {
         "schema": SCHEMA, "mode": "multi", "label": args.label or binary.name,
         "started": started.isoformat(timespec="seconds"),
@@ -1016,7 +1032,7 @@ def cmd_multi(args):
                    "server_cpus": args.server_cpus, "sender_cpus": args.sender_cpus, "round": args.round},
         "privacy_level": args.privacy_level, "sender": sender, "warmup": warmup, "sender_failures": sender_failures,
         "server": server_out, "client_sets": sets, "sets_failures": set_failures,
-        "kept_data": str(root) if args.keep_data else None,
+        "kept_data": str(root) if args.keep_data else None, "kept": kept,
     }
     result["failures"] = judge_multi(result)
     result["pass"] = not result["failures"]
@@ -1028,6 +1044,9 @@ def cmd_multi(args):
     file.write_text(json.dumps(result, indent=2) + "\n")
     print(json.dumps(result), file=sys.stdout)
     print(multi_summary(result), file=sys.stderr)
+    if kept:
+        print(f"kept {kept['kept_bytes'] / 1048576:.1f} MiB in {root} (the query log, "
+              f"{kept['query_log_removed_bytes'] / 1048576:.0f} MiB, is removed)", file=sys.stderr)
     for f in result["failures"]:
         print(f"FAIL {f}", file=sys.stderr)
     print(f"results: {file}", file=sys.stderr)
@@ -1368,7 +1387,7 @@ def main():
     u.add_argument("--settle", type=float, default=65,
                    help="seconds to keep the server running after the sender, so the writer's next flush stores "
                         "the last slot that closed (default %(default)s)")
-    u.add_argument("--keep-data", metavar="DIR", help="keep the run's directory (data, config, log) in DIR, which must be empty or new")
+    u.add_argument("--keep-data", metavar="DIR", help="keep the run's directory (data, config, log; the query log is removed once the sets are read) in DIR, which must be empty or new")
     u.add_argument("--out", default=str(HERE / "results"), help="where the JSON of the run goes")
     u.add_argument("--min-rate-pct", type=float, default=99.0,
                    help="the least share of --rate the sender must reach (default %(default)s)")
