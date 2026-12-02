@@ -6,6 +6,7 @@
 // Driven through the real routes, sign-in and backend (the harness of `local_access_tests`) over a
 // query log written here; no host is contacted, and every address and MAC is made up.
 
+use std::fmt::Write as _;
 use std::net::{IpAddr, Ipv4Addr};
 use std::time::Duration;
 
@@ -376,6 +377,218 @@ async fn flt_006_a_device_named_only_by_its_mac_is_searched_where_its_mac_is_see
     assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
     assert_eq!(v["code"], "privacy_level", "{v}");
     assert!(!v.to_string().contains("10.0.0.77"), "{v}");
+}
+
+/// Sources over `toml` with its policy in force, no sign-in and no query log: for the reads the
+/// tests call on the backend itself.
+fn bare(toml: &str) -> (tempfile::TempDir, std::sync::Arc<crate::http::Sources>) {
+    let cfg: wayline_config::Config = wayline_config::Loader::new()
+        .toml_str("t.toml", toml)
+        .env(Vec::<(String, String)>::new())
+        .load()
+        .unwrap()
+        .config;
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = crate::http::tests::sources_in(dir.path());
+    s.file_config = arc_swap::ArcSwap::from_pointee(cfg.clone());
+    s.config = arc_swap::ArcSwap::from_pointee(cfg.clone());
+    let src = std::sync::Arc::new(s);
+    src.pipeline.reload(
+        std::sync::Arc::new(wayline_upstream::Router::default()),
+        crate::pipeline::Policy {
+            allowed: crate::pipeline::Policy::open().allowed,
+            ..crate::pipeline::Policy::from_config(&cfg, wayline_policy::LocalData::default())
+        },
+    );
+    (dir, src)
+}
+
+/// `count` devices named only by a MAC (`d00` ... at `00:aa:bb:cc:00:00` ...), and `guest`, named
+/// by an address.
+fn mac_only(count: u8) -> String {
+    let mut toml = String::from("[[group]]\nname = \"default\"\nlists = []\n");
+    for i in 0..count {
+        let _ = write!(
+            toml,
+            "\n[[client]]\nname = \"d{i:02}\"\nmatch = [\"00:aa:bb:cc:00:{i:02x}\"]\ngroups = [\"default\"]\n"
+        );
+    }
+    toml + "\n[[client]]\nname = \"guest\"\nmatch = [\"10.0.0.9\"]\ngroups = [\"default\"]\n"
+}
+
+/// The kernel's entries for `mac_only(count)`'s devices: each at an IPv4 and an IPv6 address of its
+/// own.
+fn seen_at_two_addresses(src: &crate::http::Sources, count: u8) {
+    let mut entries: Vec<(IpAddr, [u8; 6])> = Vec::new();
+    for i in 0..count {
+        let mac = [0x00, 0xaa, 0xbb, 0xcc, 0x00, i];
+        entries.push((Ipv4Addr::new(10, 2, 0, i + 1).into(), mac));
+        entries.push((
+            std::net::Ipv6Addr::new(0xfd00, 2, 0, 0, 0, 0, 0, u16::from(i) + 1).into(),
+            mac,
+        ));
+    }
+    src.pipeline.neighbors.replace(entries);
+}
+
+fn passes() -> usize {
+    super::MAC_TABLE_PASSES.with(std::cell::Cell::get)
+}
+
+fn reset_passes() {
+    super::MAC_TABLE_PASSES.with(|n| n.set(0));
+}
+
+// REQ: FLT-006, OBS-025 (ADR-211, ADR-229) — ONE pass over the MAC table serves every device of a
+// read: the devices list of 40 devices named only by their MAC makes one pass, not one for each of
+// them (and each of their MACs); with none named by a MAC alone it makes none; and each device's
+// row and lookup are what a read of that device alone gives. A device seen asking at one of its
+// addresses has its identity there and is not left for the cluster's page to look up again.
+#[test]
+fn flt_006_a_devices_read_makes_one_pass_over_the_mac_table() {
+    let (_dir, src) = bare(&mac_only(40));
+    seen_at_two_addresses(&src, 40);
+    let by_client = [(
+        "10.2.0.6".to_owned(),
+        wayline_api::model::DeviceIdentity {
+            client: "10.2.0.6".into(),
+            available: true,
+            product: Some("Roku player".into()),
+            ..wayline_api::model::DeviceIdentity::default()
+        },
+    )]
+    .into_iter()
+    .collect();
+    src.identify.set_snapshot(crate::identify::Snapshot {
+        reason: None,
+        by_client,
+        at: None,
+    });
+    let b = super::ApiBackend {
+        src: std::sync::Arc::clone(&src),
+    };
+    reset_passes();
+    let (rows, looked_up) = wayline_api::Backend::clients_and_lookups(&b);
+    assert_eq!(passes(), 1, "one pass for the 40 devices named by a MAC");
+    let looked_up = looked_up.expect("this backend says where it looked each device up");
+    assert_eq!(rows.len(), 41);
+    let cfg = src.config.load();
+    for c in cfg.client.iter().filter(|c| c.name.as_str() != "guest") {
+        let row = rows.iter().find(|r| r.name == c.name.as_str()).unwrap();
+        let alone = super::device_lookup_addresses(&src, c);
+        assert!(!alone.is_empty(), "{} is recognized", c.name);
+        if c.name.as_str() == "d05" {
+            // Seen asking at its address: its identity there, and nothing left to look up.
+            assert_eq!(row.identity.as_ref().unwrap().client, "10.2.0.6");
+            assert!(!looked_up.contains_key("d05"), "{looked_up:?}");
+        } else {
+            assert!(row.identity.is_none(), "{}", c.name);
+            assert_eq!(looked_up[c.name.as_str()], alone, "{}", c.name);
+        }
+    }
+    assert_eq!(
+        looked_up.len(),
+        39,
+        "the one seen and `guest` are not in it"
+    );
+
+    // None named by a MAC alone: the table is not read at all.
+    let (_dir, src) = bare(&bulk(3));
+    let b = super::ApiBackend { src };
+    reset_passes();
+    let rows = wayline_api::Backend::clients(&b);
+    assert_eq!((passes(), rows.len()), (0, 1));
+}
+
+// REQ: FLT-006, CLU-002 (ADR-211, ADR-229) — the cluster's Clients page, over 40 devices named only
+// by their MAC that this node has not seen asking, makes ONE pass over the MAC table: the devices
+// are looked up once, by the read of the devices, and the page does not look each of them up again
+// by name.
+#[test]
+fn clu_002_the_cluster_clients_page_looks_each_mac_only_device_up_once() {
+    let (dir, src) = bare(&mac_only(40));
+    seen_at_two_addresses(&src, 40);
+    let id = wayline_cluster::node::Identity::init(
+        dir.path(),
+        "home",
+        vec!["https://127.0.0.1:1".into()],
+        "k8s",
+    )
+    .unwrap();
+    let local = std::sync::Arc::new(super::ApiBackend {
+        src: std::sync::Arc::clone(&src),
+    });
+    let fed =
+        crate::federated::Federated::new(local, wayline_cluster::net::Cluster::new(id, "0.1.0"));
+    reset_passes();
+    let rows = wayline_api::Backend::clients(&fed);
+    assert_eq!(rows.len(), 41);
+    assert_eq!(passes(), 1, "the devices are looked up once");
+}
+
+/// The production sources of this crate (not the files of tests), as (label, text without its
+/// comment lines and whitespace).
+fn production_sources() -> Vec<(String, String)> {
+    fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        let Ok(read) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in read.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                walk(&p, out);
+            } else if p.extension().is_some_and(|e| e == "rs") {
+                out.push(p);
+            }
+        }
+    }
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut paths = Vec::new();
+    walk(&root, &mut paths);
+    paths
+        .into_iter()
+        .filter(|p| {
+            let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            !name.ends_with("tests.rs") && !p.components().any(|c| c.as_os_str() == "tests")
+        })
+        .filter_map(|p| {
+            let text = std::fs::read_to_string(&p).ok()?;
+            let code: String = text
+                .lines()
+                .filter(|l| !l.trim_start().starts_with("//"))
+                .flat_map(|l| l.split_whitespace())
+                .collect();
+            Some((p.strip_prefix(&root).ok()?.display().to_string(), code))
+        })
+        .collect()
+}
+
+// REQ: FLT-006, OBS-025 (ADR-229) — the one-pass tests count the passes `DeviceLookup` makes, so the
+// code that reads the MAC table is pinned by its text: no production code of this crate asks the
+// table for the addresses of ONE MAC (`MacTable::addresses_of`, a pass of its own; the workloads'
+// `addresses_of` is another call) and the batch call is made in one place, `DeviceLookup::new`.
+#[test]
+fn flt_006_the_mac_table_is_read_in_one_place_and_in_one_pass() {
+    let sources = production_sources();
+    assert!(
+        sources.iter().any(|(f, _)| f == "api_backend.rs"),
+        "the scan reads nothing: {:?}",
+        sources.iter().map(|(f, _)| f).collect::<Vec<_>>()
+    );
+    for (file, code) in &sources {
+        for (at, _) in code.match_indices(".addresses_of(") {
+            assert!(
+                code[..at].ends_with("workloads.load()"),
+                "{file}: `.addresses_of(` outside the workloads': {}",
+                &code[at.saturating_sub(60)..at + 20]
+            );
+        }
+    }
+    let batch: usize = sources
+        .iter()
+        .map(|(_, code)| code.matches(".addresses_of_macs(").count())
+        .sum();
+    assert_eq!(batch, 1, "the batch call is made in one place");
 }
 
 /// What an agent restricted to `kids` may use to read a device and its queries.
