@@ -504,9 +504,15 @@ pub struct QueryParams {
     /// does not contain, is not, is not under, doesn't match the wildcard or the regex. Needs
     /// `name`. Default: false.
     pub name_not: Option<bool>,
-    /// Client IP address. A device recognized by client ID, given by its name, is refused with
-    /// the reason (`client_id_device_unsupported`: the query log keeps the addresses its queries
-    /// came from); a client ID itself too (`client_id_given`).
+    /// Client IP address, the name of a configured device (every address it is looked up at, up
+    /// to 64: all of its single-address keys, else, for a device named only by its MAC, where that
+    /// MAC is recognized now), or a Kubernetes workload (`namespace/kind/name`). With `group`, only
+    /// a device in that group is found by its name. A device that no node has an address to search
+    /// at (a network alone, or a MAC recognized nowhere now) is a 404; at query-log privacy level 2
+    /// and above every device's name is a 422 (`privacy_level`). A device recognized by client ID
+    /// (keyed: an `id:` key and no wide network), given by its name, is refused with the reason
+    /// (`client_id_device_unsupported`: the query log keeps the addresses its queries came from); a
+    /// client ID itself too (`client_id_given`).
     pub client: Option<String>,
     /// Keep the rows from every client except `client`. Needs `client`. Default: false.
     pub client_not: Option<bool>,
@@ -616,10 +622,17 @@ pub struct QueryPage {
     /// Cluster nodes that couldn't be read (CLU-002: partial results, never a hang).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub missing_nodes: Vec<String>,
-    /// REQ: FLT-017 — `client` named a Kubernetes workload that held more than 64 pod
-    /// addresses in the window: only the newest 64 were searched.
+    /// REQ: FLT-017, OBS-003 — `client` named a Kubernetes workload that held more than 64 pod
+    /// addresses in the window (only the newest 64 were searched), or a device looked up at more
+    /// than 64 addresses (only the first 64 were).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub client_truncated: bool,
+    /// REQ: OBS-003, CLU-002 (ADR-229) — `client` named a device that no node that answered has an
+    /// address to search at. The route answers 404 for it (the nodes' flags are merged with AND, so
+    /// one node with an address makes the page its rows); the flag is on a page only when nodes
+    /// are missing too, and the page is then empty.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub client_unresolved: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, ToSchema, Deserialize)]

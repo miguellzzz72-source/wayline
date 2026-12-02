@@ -338,6 +338,20 @@ pub trait Backend: Send + Sync + 'static {
     }
     fn groups(&self) -> Vec<GroupInfo>;
     fn clients(&self) -> Vec<ClientInfo>;
+    /// REQ: OBS-025, FLT-006, CLU-002 (ADR-211, ADR-229) — [`Backend::clients`] with, for each device
+    /// named only by its MAC that has no identity at the addresses this node looks it up at by name,
+    /// those addresses (as the query log shows them, in the order [`Backend::identity`] takes them):
+    /// what the cluster's page asks the other nodes about, so it does not look every such device up
+    /// again. `None` when the backend does not say (the page then looks a device up with
+    /// `identity`).
+    fn clients_and_lookups(
+        &self,
+    ) -> (
+        Vec<ClientInfo>,
+        Option<std::collections::HashMap<String, Vec<String>>>,
+    ) {
+        (self.clients(), None)
+    }
     fn upstreams(&self) -> Vec<UpstreamInfo>;
     /// The configuration version (bumped by every change made through the API; ADR-040).
     /// Device anomaly findings whose window started at or after `since_s`, newest first.
@@ -2001,14 +2015,17 @@ pub const MAX_QUERY_PAGE: usize = 1_000;
 /// Newest first. Filters combine with AND: name (substring by default; `match=exact|suffix|
 /// glob|regex`), client, status, query type, response code, upstream, minimum latency, and
 /// time range. Pass `nextCursor` back as `cursor` for older rows. Example:
-/// `GET /api/v1/queries?name=doubleclick&status=blocked&from=-1h&limit=50`. To keep what a
+/// `GET /api/v1/queries?name=doubleclick&status=blocked&from=-1h&limit=50`. `client` is an address,
+/// or the name of a configured device (the query log is searched at every address the device has,
+/// up to 64: `?client=living-room-tv`), or a Kubernetes workload. To keep what a
 /// filter does NOT match, add `nameNot`, `clientNot`, `statusNot`, `qtypeNot`, or `rcodeNot`
 /// (`=true`): `?name=doubleclick&nameNot=true&from=-1h` is every query in the last hour whose
 /// name does not contain `doubleclick`. A negated search reads every block the time range and
 /// the other filters leave, so give a time range or another filter on a long log.
 #[utoipa::path(get, path = "/api/v1/queries", tag = "queries", params(QueryParams),
     responses((status = 200, body = QueryPage, description = "The result."), (status = 400, body = Problem, description = "Invalid request: problem+json says which parameter and how to fix it."),
-        (status = 422, body = Problem, description = "`client_id_device_unsupported`: `client` names a device recognized by client ID (the query log keeps the addresses its queries came from); `client_id_given`: a client ID was given."),
+        (status = 404, body = Problem, description = "`client` names a device that no node has an address to search at (named by a network alone, or by a MAC recognized nowhere now)."),
+        (status = 422, body = Problem, description = "`client_id_device_unsupported`: `client` names a device recognized by client ID (the query log keeps the addresses its queries came from); `client_id_given`: a client ID was given; `privacy_level`: `client` names a device and the query log's privacy level (2 and above) hides clients."),
         (status = 503, body = Problem, description = "The query log is off.")))]
 async fn queries(
     State(b): State<Shared>,
@@ -2041,9 +2058,22 @@ async fn queries(
     // REQ: API-010, OBS-003 (ADR-218, condition 9) — the query log keeps the address each query
     // came from, so it can't be searched by a device recognized by client ID yet: refused with
     // the reason. An ID names nothing.
-    if let Some(c) = &p.client {
-        client_ids::query_log(b.as_ref(), c)?;
+    // REQ: OBS-003 (ADR-229) — at privacy level 2 and above, which hide clients, such a device's
+    // name is refused for that reason first (as a device's day is).
+    if let Some(c) = &p.client
+        && let Some((_, name)) = client_ids::analytics(b.as_ref(), c)?
+    {
+        let privacy = b.qlog_privacy_level();
+        if privacy >= 2 {
+            return Err(Problem::new(
+                crate::problem::Code::PrivacyLevel,
+                format!("the query log's privacy level ({privacy}) hides devices"),
+            )
+            .hint("The network's heatmap and flow work at every level."));
+        }
+        return Err(client_ids::query_log_refused(&name));
     }
+    let named = p.client.clone();
     // REQ: OBS-017 (ADR-110) — a trace ID names the microsecond its query started; of the rows
     // logged then, the one whose fields give the same ID. Checked here, after every node
     // answered, so nodes that don't know `trace` still help.
@@ -2081,6 +2111,18 @@ async fn queries(
     // A node's read names the nodes it missed itself.
     if !by_node {
         page.missing_nodes = b.missing_nodes();
+    }
+    // REQ: OBS-003, CLU-002 (ADR-229) — a device no node that answered has an address for: the one
+    // 404 of a name search, raised here from what every node said (a node that does not see a MAC
+    // is not a node that failed). With nodes missing the page is the empty page, with the flag.
+    if page.client_unresolved
+        && page.missing_nodes.is_empty()
+        && let Some(name) = named
+    {
+        return Err(Problem::not_found(format!(
+            "`{name}` has no address to search the query log at"
+        ))
+        .hint("Search by one of the device's IP addresses."));
     }
     Ok(Json(page))
 }

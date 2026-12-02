@@ -395,14 +395,27 @@ impl MacTable {
     /// each family in address order, so one table gives one order. One pass over the table: for an
     /// API read (a device named only by its MAC, looked up by name), never the query path.
     pub fn addresses_of(&self, mac: [u8; 6]) -> Vec<IpAddr> {
-        let mut out: Vec<IpAddr> = self
-            .map
-            .iter()
-            .filter(|(_, e)| e.mac == mac)
-            .map(|(ip, _)| *ip)
-            .collect();
-        // `IpAddr` orders every IPv4 address before every IPv6 one; the keys are distinct.
-        out.sort_unstable();
+        self.addresses_of_macs(&[mac])
+            .remove(&mac)
+            .unwrap_or_default()
+    }
+
+    /// REQ: FLT-006, OBS-025, OBS-031 (ADR-211, ADR-229) — [`Self::addresses_of`] for several MACs
+    /// in ONE pass over the table: an index from each MAC asked for (each has an entry, empty when
+    /// the table doesn't hold it) to its addresses, in the order `addresses_of` gives. For an API
+    /// read that looks up many devices by their MAC, never the query path.
+    pub fn addresses_of_macs(&self, macs: &[[u8; 6]]) -> HashMap<[u8; 6], Vec<IpAddr>> {
+        let mut out: HashMap<[u8; 6], Vec<IpAddr>> =
+            macs.iter().map(|m| (*m, Vec::new())).collect();
+        for (ip, e) in &self.map {
+            if let Some(addrs) = out.get_mut(&e.mac) {
+                addrs.push(*ip);
+            }
+        }
+        for addrs in out.values_mut() {
+            // `IpAddr` orders every IPv4 address before every IPv6 one; the keys are distinct.
+            addrs.sort_unstable();
+        }
         out
     }
 
@@ -1612,6 +1625,32 @@ match = [\"192.168.1.30\"]
         );
         assert_eq!(table.addresses_of(PHONE), vec![addr("10.0.0.2")]);
         assert_eq!(table.addresses_of(STRANGER), Vec::<IpAddr>::new());
+    }
+
+    // REQ: FLT-006, OBS-025, OBS-031 (ADR-211, ADR-229) — one pass gives every MAC asked for its
+    // addresses, as `addresses_of` gives them one MAC at a time; a MAC the table doesn't hold has an
+    // entry with none, and a MAC not asked for has no entry.
+    #[test]
+    fn flt_006_addresses_of_macs_agrees_with_addresses_of() {
+        let table = MacTable::from_sources(
+            [
+                (addr("2001:db8::9"), TABLET),
+                (addr("10.0.0.9"), TABLET),
+                (addr("10.0.0.2"), PHONE),
+            ],
+            [(addr("10.0.0.7"), TABLET), (addr("10.0.0.2"), TABLET)],
+            [(addr("::ffff:10.0.0.3"), TABLET)],
+            0,
+        );
+        let both = table.addresses_of_macs(&[TABLET, PHONE, STRANGER]);
+        assert_eq!(both.len(), 3, "an entry for each MAC asked for: {both:?}");
+        for mac in [TABLET, PHONE, STRANGER] {
+            assert_eq!(both[&mac], table.addresses_of(mac), "{mac:?}");
+        }
+        assert_eq!(both[&STRANGER], Vec::<IpAddr>::new());
+        let only = table.addresses_of_macs(&[PHONE]);
+        assert_eq!(only.keys().copied().collect::<Vec<_>>(), vec![PHONE]);
+        assert_eq!(table.addresses_of_macs(&[]), HashMap::new());
     }
 
     // REQ: FLT-006, OBS-005 (ADR-183) — what each source put in the table is counted (the

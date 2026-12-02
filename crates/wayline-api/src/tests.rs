@@ -228,6 +228,8 @@ impl Backend for Fake {
             scanned: ScanStats::default(),
             missing_nodes: Vec::new(),
             client_truncated: false,
+            // REQ: OBS-003 (ADR-229) — a device no node has an address for.
+            client_unresolved: q.client.as_deref() == Some("ghost"),
         })
     }
     fn tail(
@@ -1657,6 +1659,45 @@ async fn obs_017_queries_by_trace_id() {
             "{bad}"
         );
     }
+}
+
+// REQ: OBS-003, CLU-002 (ADR-229) — a search by the name of a device that no node answering had an
+// address for is a 404 raised here, by the route, from the flag the nodes' pages merge to; the words
+// are the same for every way a device is named (no key type is given away). A page whose nodes did
+// have one is the page, without the flag.
+#[tokio::test]
+async fn obs_003_a_name_search_no_node_could_resolve_is_a_404() {
+    let (app, _) = app();
+    let (status, _, v) = get(&app, "/api/v1/queries?client=ghost").await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{v}");
+    assert_eq!(v["code"], "not_found", "{v}");
+    assert!(v["detail"].as_str().unwrap().contains("`ghost`"), "{v}");
+    assert!(
+        !v.to_string().to_lowercase().contains("mac"),
+        "nothing about how the device is named: {v}"
+    );
+    let (status, _, v) = get(&app, "/api/v1/queries?client=192.168.1.20").await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert!(v.get("clientUnresolved").is_none(), "{v}");
+}
+
+// REQ: OBS-003, API-001 (ADR-229) — the route's documentation lists the 404 that its `client` text
+// says, and the page says (`clientUnresolved`) what the 404 is made from.
+#[tokio::test]
+async fn obs_003_the_queries_route_documents_its_404() {
+    let (app, _) = app();
+    let (_, _, v) = get(&app, "/api/v1/openapi.json").await;
+    let responses = &v["paths"]["/api/v1/queries"]["get"]["responses"];
+    for code in ["200", "400", "404", "422", "503"] {
+        assert!(responses.get(code).is_some(), "{code} in {responses}");
+    }
+    assert!(
+        v["components"]["schemas"]["QueryPage"]["properties"]
+            .get("clientUnresolved")
+            .is_some(),
+        "{}",
+        v["components"]["schemas"]["QueryPage"]
+    );
 }
 
 // REQ: CLU-008 — a standalone node says so (the binary fills in a cluster's view).

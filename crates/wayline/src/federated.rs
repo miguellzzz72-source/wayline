@@ -2027,9 +2027,21 @@ impl Backend for Federated {
     fn groups(&self) -> Vec<GroupInfo> {
         self.local.groups()
     }
+    // REQ: OBS-025, CLU-002, CLU-004 (ADR-229) — the cluster's devices say no more than `clients`
+    // does: this node's own backend gives the lookups, and `clients` takes them. Implemented here
+    // so the trait's default is never what answers a cluster read, and so the guard over federating
+    // calls (derived from what this type implements) sees a call of it that is not in `blocking`.
+    fn clients_and_lookups(
+        &self,
+    ) -> (
+        Vec<ClientInfo>,
+        Option<std::collections::HashMap<String, Vec<String>>>,
+    ) {
+        (self.clients(), None)
+    }
     // REQ: OBS-025 — each named device with the cluster's most confident identity.
     fn clients(&self) -> Vec<ClientInfo> {
-        let mut rows = self.local.clients();
+        let (mut rows, looked_up) = self.local.clients_and_lookups();
         let merged: std::collections::HashMap<String, wayline_api::model::DeviceIdentity> = self
             .identities()
             .into_iter()
@@ -2037,10 +2049,15 @@ impl Backend for Federated {
             .collect();
         for r in &mut rows {
             let better = merged_identity(r, &merged, || {
-                // REQ: FLT-006, OBS-025, CLU-002 (ADR-211) — where this node looks the device up by
-                // name (for a device named only by its MAC: where the MAC table recognizes it now).
-                // `self.local`: this node's own backend, never the federating `identity` (CLU-004).
-                self.local.identity(&r.name).ok().map(|i| i.client)
+                // REQ: FLT-006, OBS-025, CLU-002 (ADR-211, ADR-229) — where this node looks the device
+                // up by name (for a device named only by its MAC: where the MAC table recognizes it
+                // now), as the one read of the devices gave it, which has no identity there: its
+                // first address. A backend that does not say is asked (`self.local`: this node's own
+                // backend, never the federating `identity`, CLU-004).
+                match &looked_up {
+                    Some(at) => at.get(&r.name).and_then(|a| a.first().cloned()),
+                    None => self.local.identity(&r.name).ok().map(|i| i.client),
+                }
             });
             if better.is_some() {
                 r.identity = better;
@@ -3381,6 +3398,10 @@ mod mac_only_clients_tests {
         rows: Vec<ClientInfo>,
         ids: Vec<DeviceIdentity>,
         by_name: HashMap<String, String>,
+        /// Whether it says where it looked each device up (`clients_and_lookups`), as the node's own
+        /// backend does; and how many times `identity` was asked.
+        says: bool,
+        asked: std::sync::atomic::AtomicUsize,
     }
 
     impl Backend for Local {
@@ -3414,7 +3435,18 @@ mod mac_only_clients_tests {
         fn identities(&self) -> Vec<DeviceIdentity> {
             self.ids.clone()
         }
+        fn clients_and_lookups(&self) -> (Vec<ClientInfo>, Option<HashMap<String, Vec<String>>>) {
+            let lookups = self.says.then(|| {
+                self.by_name
+                    .iter()
+                    .map(|(name, at)| (name.clone(), vec![at.clone()]))
+                    .collect()
+            });
+            (self.rows.clone(), lookups)
+        }
         fn identity(&self, client: &str) -> Result<DeviceIdentity, Problem> {
+            self.asked
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let at = self.by_name.get(client).map_or(client, String::as_str);
             Ok(crate::identify::unavailable(at, "not_seen"))
         }
@@ -3427,32 +3459,43 @@ mod mac_only_clients_tests {
     }
 
     // Through the cluster's own read: a device named only by its MAC that this node hasn't seen
-    // asking gets the identity worked out at the address this node recognizes it at by name.
+    // asking gets the identity worked out at the address this node recognizes it at by name. A
+    // backend that says where it looked each device up (the node's own does, with the read of the
+    // devices) is never asked again, device by device; one that doesn't is asked, as before.
     #[test]
     fn clu_002_the_federated_clients_page_looks_a_mac_only_device_up_by_name() {
-        let dir = tempfile::tempdir().unwrap();
-        let id = wayline_cluster::node::Identity::init(
-            dir.path(),
-            "home",
-            vec!["https://127.0.0.1:1".into()],
-            "k8s",
-        )
-        .unwrap();
-        let local = Local {
-            rows: vec![row("laptop", &[MAC], None), row("printer", &[MAC], None)],
-            ids: vec![guess("10.0.0.9", "Laptop", 0.8)],
-            by_name: HashMap::from([("laptop".to_owned(), "10.0.0.9".to_owned())]),
-        };
-        let fed = Federated::new(Arc::new(local), Cluster::new(id, "0.1.0"));
-        let rows = fed.clients();
-        let of = |name: &str| {
-            rows.iter()
-                .find(|r| r.name == name)
-                .and_then(|r| r.identity.as_ref())
-                .and_then(|i| i.product.clone())
-        };
-        assert_eq!(of("laptop"), Some("Laptop".into()));
-        assert_eq!(of("printer"), None, "recognized nowhere now");
+        for says in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let id = wayline_cluster::node::Identity::init(
+                dir.path(),
+                "home",
+                vec!["https://127.0.0.1:1".into()],
+                "k8s",
+            )
+            .unwrap();
+            let local = Arc::new(Local {
+                rows: vec![row("laptop", &[MAC], None), row("printer", &[MAC], None)],
+                ids: vec![guess("10.0.0.9", "Laptop", 0.8)],
+                by_name: HashMap::from([("laptop".to_owned(), "10.0.0.9".to_owned())]),
+                says,
+                asked: std::sync::atomic::AtomicUsize::new(0),
+            });
+            let fed = Federated::new(Arc::clone(&local) as Shared, Cluster::new(id, "0.1.0"));
+            let rows = fed.clients();
+            let of = |name: &str| {
+                rows.iter()
+                    .find(|r| r.name == name)
+                    .and_then(|r| r.identity.as_ref())
+                    .and_then(|i| i.product.clone())
+            };
+            assert_eq!(of("laptop"), Some("Laptop".into()), "says {says}");
+            assert_eq!(of("printer"), None, "recognized nowhere now (says {says})");
+            assert_eq!(
+                local.asked.load(std::sync::atomic::Ordering::Relaxed),
+                if says { 0 } else { 2 },
+                "says {says}"
+            );
+        }
     }
 }
 
@@ -4929,6 +4972,7 @@ mod bridge_tests {
                 scanned: wayline_api::model::ScanStats::default(),
                 missing_nodes: Vec::new(),
                 client_truncated: false,
+                client_unresolved: false,
             })
         }
         fn explain(&self, _: &ExplainParams) -> Result<Explanation, Problem> {
@@ -5100,6 +5144,92 @@ mod bridge_tests {
         let mut src = crate::http::tests::sources_in(dir);
         src.qlog = Some(Arc::new(wayline_store::qlog::Stats::default()));
         crate::api_backend::ApiBackend { src: Arc::new(src) }
+    }
+
+    /// A node's own backend over `dir` with the query log on, a device `tablet` named only by its
+    /// MAC, and the MAC table holding the device at `entry` (a kernel entry), if any.
+    fn tablet_backend(
+        dir: &std::path::Path,
+        entry: Option<IpAddr>,
+    ) -> crate::api_backend::ApiBackend {
+        let mut cfg: wayline_config::Config = wayline_config::Loader::new()
+            .toml_str(
+                "t.toml",
+                "[[group]]\nname = \"default\"\nlists = []\n\n[[client]]\nname = \"tablet\"\n\
+                 match = [\"00:11:22:33:44:55\"]\ngroups = [\"default\"]\n",
+            )
+            .env(Vec::<(String, String)>::new())
+            .load()
+            .unwrap()
+            .config;
+        cfg.node.data_dir = wayline_config::SafeString::new(dir.to_str().unwrap()).unwrap();
+        let mut src = crate::http::tests::sources_in(dir);
+        src.qlog = Some(Arc::new(wayline_store::qlog::Stats::default()));
+        src.file_config = arc_swap::ArcSwap::from_pointee(cfg.clone());
+        src.config = arc_swap::ArcSwap::from_pointee(cfg.clone());
+        let src = Arc::new(src);
+        src.pipeline.reload(
+            Arc::new(wayline_upstream::Router::default()),
+            crate::pipeline::Policy {
+                allowed: crate::pipeline::Policy::open().allowed,
+                ..crate::pipeline::Policy::from_config(&cfg, wayline_policy::LocalData::default())
+            },
+        );
+        if let Some(ip) = entry {
+            src.pipeline
+                .neighbors
+                .replace([(ip, [0x00, 0x11, 0x22, 0x33, 0x44, 0x55])]);
+        }
+        crate::api_backend::ApiBackend { src }
+    }
+
+    // REQ: OBS-003, CLU-002 (ADR-229) — a search by the name of a device named only by its MAC, in a
+    // cluster. The kernel's MAC entries are per network segment, so a node that does not see the MAC
+    // has not failed: its answer is an empty page that says it had no address, and no node is listed
+    // as missing. The page is the rows of the nodes that did have one; only where no node that
+    // answered had an address does the page say so (`clientUnresolved`: the route's 404).
+    #[test]
+    fn obs_003_a_node_that_does_not_see_the_mac_is_not_missing_from_a_name_search() {
+        let unresolved = |p: &QueryPage| {
+            serde_json::to_value(p).unwrap()["clientUnresolved"]
+                .as_bool()
+                .unwrap_or(false)
+        };
+        let ten7: IpAddr = "10.0.0.7".parse().unwrap();
+        let params = QueryParams {
+            client: Some("tablet".into()),
+            ..QueryParams::default()
+        };
+        for (mine_sees, peer_sees) in [(true, false), (false, true), (false, false)] {
+            let (mine, theirs) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+            write_log(&mine.path().join("qlog"), "mine", 5, 0);
+            write_log(&theirs.path().join("qlog"), "theirs", 7, 1);
+            let peer = Arc::new(tablet_backend(theirs.path(), peer_sees.then_some(ten7)));
+            let handler: RpcHandler = Arc::new(move |_peer, _kind, body| {
+                let b = Arc::clone(&peer);
+                Box::pin(async move {
+                    let r = serde_json::from_slice::<Read>(&body).map_err(|e| e.to_string())?;
+                    tokio::task::spawn_blocking(move || answer(b.as_ref(), r))
+                        .await
+                        .map_err(|e| e.to_string())?
+                })
+            });
+            let n = two_nodes_answering(handler);
+            let _in = n.rt.enter();
+            let local = Arc::new(tablet_backend(mine.path(), mine_sees.then_some(ten7)));
+            let fed = Federated::new(local, Arc::clone(&n.fed.cluster));
+            let page = fed.queries(&params, 0, 0, 100).unwrap();
+            let what = format!("this node sees it: {mine_sees}, the peer: {peer_sees}");
+            let prefix = |p: &str| page.items.iter().filter(|r| r.name.starts_with(p)).count();
+            assert_eq!(
+                (prefix("mine"), prefix("theirs")),
+                (if mine_sees { 5 } else { 0 }, if peer_sees { 7 } else { 0 }),
+                "{what}"
+            );
+            assert!(fed.missing_nodes().is_empty(), "{what}");
+            assert!(page.missing_nodes.is_empty(), "{what}");
+            assert_eq!(unresolved(&page), !(mine_sees || peer_sees), "{what}");
+        }
     }
 
     // REQ: OBS-028, CLU-007 (ADR-219, GitHub issue #131) — a Compare finding opens the query log
