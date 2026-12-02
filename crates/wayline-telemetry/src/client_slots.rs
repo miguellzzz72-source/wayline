@@ -29,6 +29,8 @@ pub const CLOSE_GRACE_S: u64 = 10;
 pub const MAX_CLOSED: usize = 576;
 /// Slot starts whose drop counter is kept.
 const MARKS: usize = 16;
+/// Slots marked `partial` that are kept until they close.
+const PARTIAL_MARKS: usize = 16;
 
 /// One closed slot: its number (Unix seconds / 300), the estimate it was closed with, and its
 /// set as a section after its tag ([`crate::clients::encode_section`]).
@@ -56,6 +58,11 @@ pub struct ClientSlots {
     marks: VecDeque<(u64, u64)>,
     /// The latest close found no key to hash with.
     no_key: bool,
+    /// Slots that close `partial` besides the one the process started in: the one the thread
+    /// resumed in after a gap of more than a slot between two ticks (events its rings dropped
+    /// before the first tick there can't be told apart), and the one the clock was in when the hub
+    /// followed a step of it (events stamped before the step are in other slots). Until they close.
+    partial: VecDeque<u64>,
     /// Slots [`Self::close_one`] has looked at.
     #[cfg(test)]
     examined: u64,
@@ -72,6 +79,7 @@ impl ClientSlots {
             hidden_through: None,
             marks: VecDeque::new(),
             no_key: false,
+            partial: VecDeque::new(),
             #[cfg(test)]
             examined: 0,
         }
@@ -101,11 +109,30 @@ impl ClientSlots {
         self.hidden_through
     }
 
-    /// Forgets what was closed: the level is 2 or above, and a history of a level the operator
-    /// has since hidden isn't kept.
+    /// Forgets what was closed in memory: the level is 2 or above, and this ring keeps no history
+    /// of a level the operator has since hidden. It is the ring only: the sets the writer already
+    /// stored stay in the database until its retention removes them (7 days), and whether they may
+    /// be read at that level is for the reads of those rows to decide.
     pub fn forget(&mut self) {
         self.closed.clear();
         self.marks.clear();
+        self.partial.clear();
+    }
+
+    /// REQ: OBS-041 — the slot `slot` closes as a lower bound (`partial`): it may be missing
+    /// clients for a reason the drop counter can't say.
+    pub fn mark_partial(&mut self, slot: u64) {
+        if !self.partial.contains(&slot) {
+            self.partial.push_back(slot);
+            if self.partial.len() > PARTIAL_MARKS {
+                self.partial.pop_front();
+            }
+        }
+    }
+
+    /// The slots marked `partial` that haven't closed yet (besides the one the process started in).
+    pub fn partial_slots(&self) -> impl Iterator<Item = u64> + '_ {
+        self.partial.iter().copied()
     }
 
     /// How many slots the closing has looked at since the start (a test counts them).
@@ -144,7 +171,13 @@ impl ClientSlots {
         mut dropped: impl FnMut() -> u64,
     ) {
         let now_slot = now_s / SLOT_S;
-        if self.marks.back().is_none_or(|m| m.0 < now_slot) {
+        let newest_tick = self.marks.back().map(|m| m.0);
+        if newest_tick.is_none_or(|m| m < now_slot) {
+            // A whole slot or more went by with no tick (the thread stalled, or the clock stepped
+            // forward): events dropped in this slot before this first tick are in no mark.
+            if newest_tick.is_some_and(|m| now_slot > m.saturating_add(1)) {
+                self.mark_partial(now_slot);
+            }
             let d = dropped();
             self.marks.push_back((now_slot, d));
             if self.marks.len() > MARKS {
@@ -168,6 +201,7 @@ impl ClientSlots {
             }
         }
         self.next = below;
+        self.partial.retain(|p| *p >= below);
     }
 
     fn close_one(&mut self, last_hour: &LastHour, key: &ClientKey, slot: u64, dropped_now: u64) {
@@ -189,7 +223,7 @@ impl ClientSlots {
             return;
         }
         let mut f = 0;
-        if slot == self.start_slot {
+        if slot == self.start_slot || self.partial.contains(&slot) {
             f |= flags::PARTIAL;
         }
         if last_hour.was_refused(slot) {

@@ -630,6 +630,96 @@ fn obs_041_a_clock_step_of_millions_of_slots_closes_at_most_13_slots_and_never_l
     assert_eq!(slots(&a), [ERA_1970, S0 + 1, S0 + 2]);
 }
 
+// REQ: OBS-041 — the slot a thread resumes in after a stall of more than a slot (its rings may have
+// dropped events before its first tick there, which no counter read can attribute) is a lower bound,
+// and so are the slots on either side of it that closed whole.
+#[test]
+fn obs_041_the_slot_a_stalled_thread_resumes_in_is_partial() {
+    let mut a = agg(t(S0 - 50, 0));
+    ask(&mut a, 0, S0, 1, 3);
+    run(&mut a, t(S0, 0), t(S0, 200), 0);
+    // Three slots with no tick; the thread is back in S0 + 4.
+    ask(&mut a, 0, S0 + 4, 1, 3);
+    ask(&mut a, 0, S0 + 5, 1, 3);
+    run(&mut a, t(S0 + 4, 20), t(S0 + 6, 60), 0);
+    let got: Vec<(u64, u8)> = built(&a)
+        .into_iter()
+        .map(|(slot, _, f)| (slot, f & flags::PARTIAL))
+        .collect();
+    assert_eq!(
+        got,
+        [(S0, 0), (S0 + 4, flags::PARTIAL), (S0 + 5, 0)],
+        "the slot the thread resumed in is partial, the ones before and after are whole"
+    );
+    // A gap of exactly one slot between two ticks (the next slot's first tick) is the ordinary case.
+    let mut b = agg(t(S0 - 50, 0));
+    ask(&mut b, 0, S0 + 1, 1, 3);
+    tick(&mut b, t(S0, 290), 0);
+    run(&mut b, t(S0 + 1, 5), t(S0 + 2, 60), 0);
+    assert_eq!(
+        built(&b)
+            .iter()
+            .map(|x| x.2 & flags::PARTIAL)
+            .collect::<Vec<_>>(),
+        [0]
+    );
+}
+
+// REQ: OBS-041 — the hub follows a step of the wall clock (a Pi that sets it from NTP once DNS
+// answers): the slot the clock is in afterwards may be missing the clients stamped before the step,
+// so it closes as a lower bound; the next one is whole.
+#[test]
+fn obs_041_the_slot_a_clock_step_lands_in_is_partial() {
+    let mut a = agg(t(S0 - 50, 0));
+    run(&mut a, t(S0, 0), t(S0, 100), 0);
+    ask(&mut a, 0, S0 + 1, 1, 3);
+    ask(&mut a, 0, S0 + 2, 1, 3);
+    tick(&mut a, t(S0 + 1, 100), 0);
+    a.client_slots_clock_step(t(S0 + 1, 100));
+    run(&mut a, t(S0 + 1, 100), t(S0 + 3, 60), 0);
+    assert_eq!(
+        built(&a)
+            .into_iter()
+            .map(|(slot, _, f)| (slot, f & flags::PARTIAL))
+            .collect::<Vec<_>>(),
+        [(S0 + 1, flags::PARTIAL), (S0 + 2, 0)]
+    );
+}
+
+// REQ: OBS-041 — the thread does that itself: when its hub follows a step of the clock, the slot the
+// clock is in is marked (the wiring of `resync_clock` to the slots, not only the marking).
+#[test]
+fn obs_041_the_thread_marks_the_slot_a_clock_step_lands_in() {
+    let hub = Hub::new(1 << 16);
+    // The hub's clock runs 10 s ahead of the wall clock: the thread's first tick follows it back.
+    let wall = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_micros()).unwrap_or(0));
+    assert!(
+        hub.resync_to(wall + 3_600_000_000, Instant::now())
+            .is_some()
+    );
+    let aggregator = hub
+        .spawn_aggregator(Duration::from_millis(5), None)
+        .unwrap();
+    let now_slot = |hub: &Arc<Hub>| hub.ts_us(Instant::now()) / 1_000_000 / SLOT_S;
+    let mut marked = Vec::new();
+    for _ in 0..400 {
+        marked = hub.aggregates().client_slots().partial_slots().collect();
+        if !marked.is_empty() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(marked.len(), 1, "the slot of the clock after the step");
+    assert!(
+        marked[0].abs_diff(now_slot(&hub)) <= 1,
+        "{marked:?} {}",
+        now_slot(&hub)
+    );
+    drop(aggregator);
+}
+
 // REQ: OBS-041 — the ring keeps the last 48 hours (576 slots), oldest dropped first.
 #[test]
 fn obs_041_the_ring_keeps_48_hours() {

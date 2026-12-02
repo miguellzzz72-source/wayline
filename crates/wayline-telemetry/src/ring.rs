@@ -356,7 +356,7 @@ impl Hub {
                 loop {
                     let done = flag.load(Ordering::Acquire);
                     let t = Instant::now();
-                    hub.resync_clock();
+                    let clock_stepped = hub.resync_clock().is_some();
                     {
                         let level = hub.privacy.load(Ordering::Relaxed);
                         let excluded = hub.exclusions();
@@ -394,11 +394,11 @@ impl Hub {
                         // REQ: OBS-041 — the slots that ended become client sets (two integer
                         // compares on a tick that closes none); at privacy level 2 and above
                         // none, and the slot the clock is in is hidden.
-                        agg.close_client_slots(
-                            hub.ts_us(Instant::now()) / 1_000_000,
-                            level,
-                            || hub.dropped_total(),
-                        );
+                        let now_s = hub.ts_us(Instant::now()) / 1_000_000;
+                        if clock_stepped {
+                            agg.client_slots_clock_step(now_s);
+                        }
+                        agg.close_client_slots(now_s, level, || hub.dropped_total());
                     }
                     if let Some(s) = sink.as_mut() {
                         s.tick(Instant::now());
