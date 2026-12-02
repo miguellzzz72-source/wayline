@@ -1916,7 +1916,8 @@ negative_trust_anchors = ["corp.example"]   # internal zones that aren't signed
   question's own answer, as soon as it has arrived, and asks them together; the validation then
   finds them in flight or answered. Every answer is checked as before: for upstreams whose answers
   depend only on the question no verdict changes, only when its questions are asked; timing and
-  transient faults can make two runs differ (ADR-230).
+  transient faults can make two runs differ, and so can a member that answers wrongly while another is
+  up, or an attempt timeout as long as the query budget (ADR-230).
   - **Bounds:** at most 8 questions of one validation are out at once, a validation claims at most
     16 keys, and a node has at most 32 questions of all its validations out at once; with none free
     a validation asks one after another, as before, and nothing starts in the last 100 ms of the
