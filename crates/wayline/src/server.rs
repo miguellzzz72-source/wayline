@@ -2847,9 +2847,12 @@ mod tests {
     #[tokio::test]
     async fn ops_004_busy_port_on_another_address_still_hints() {
         let (_udp, udp_port) = udp_on_127_0_0_2();
-        let (_tcp, tcp_port) = tcp_on_127_0_0_2();
-        let cases = [(ListenProto::Udp, udp_port), (ListenProto::Tcp, tcp_port)];
-        for (proto, port) in cases {
+        for proto in [ListenProto::Udp, ListenProto::Tcp] {
+            // The TCP socket is taken just before its own case: the number found free on
+            // 127.0.0.1 is not held there, so the time between the check and the server's bind
+            // should not include the whole UDP case.
+            let tcp = (proto == ListenProto::Tcp).then(tcp_on_127_0_0_2);
+            let port = tcp.as_ref().map_or(udp_port, |(_, port)| *port);
             let mine = SocketAddr::from(([127, 0, 0, 1], port));
             let theirs = SocketAddr::from(([127, 0, 0, 2], port));
             let os = if proto == ListenProto::Udp {
