@@ -2880,18 +2880,45 @@ mod tests {
         }
     }
 
+    /// A UDP socket on 127.0.0.2 and its port, which is free on 127.0.0.1 as well. The same port
+    /// number on two loopback addresses does not conflict, so the system may give 127.0.0.2 a port
+    /// that another test of this binary holds on 127.0.0.1; the server's own bind of 127.0.0.1
+    /// would then fail first, with another message than the one the test is about.
+    fn udp_on_127_0_0_2() -> (std::net::UdpSocket, u16) {
+        for _ in 0..100 {
+            let s = std::net::UdpSocket::bind("127.0.0.2:0").unwrap();
+            let port = s.local_addr().unwrap().port();
+            if std::net::UdpSocket::bind(("127.0.0.1", port)).is_ok() {
+                return (s, port);
+            }
+        }
+        panic!("no UDP port that is free on 127.0.0.1 and takes a socket on 127.0.0.2");
+    }
+
+    /// [`udp_on_127_0_0_2`] for TCP.
+    fn tcp_on_127_0_0_2() -> (std::net::TcpListener, u16) {
+        for _ in 0..100 {
+            let l = std::net::TcpListener::bind("127.0.0.2:0").unwrap();
+            let port = l.local_addr().unwrap().port();
+            if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
+                return (l, port);
+            }
+        }
+        panic!("no TCP port that is free on 127.0.0.1 and takes a listener on 127.0.0.2");
+    }
+
     // REQ: OPS-004 — with `[[listen]]` on two addresses, this server holding the port on the
     // first says nothing about the second: another program that holds the second still gets
     // the hint. Every address in 127.0.0.0/8 is local on Linux, so 127.0.0.2 always exists.
     #[tokio::test]
     async fn ops_004_busy_port_on_another_address_still_hints() {
-        let udp = std::net::UdpSocket::bind("127.0.0.2:0").unwrap();
-        let tcp = std::net::TcpListener::bind("127.0.0.2:0").unwrap();
-        let cases = [
-            (ListenProto::Udp, udp.local_addr().unwrap().port()),
-            (ListenProto::Tcp, tcp.local_addr().unwrap().port()),
-        ];
-        for (proto, port) in cases {
+        let (_udp, udp_port) = udp_on_127_0_0_2();
+        for proto in [ListenProto::Udp, ListenProto::Tcp] {
+            // The TCP socket is taken just before its own case: the number found free on
+            // 127.0.0.1 is not held there, so the time between the check and the server's bind
+            // should not include the whole UDP case.
+            let tcp = (proto == ListenProto::Tcp).then(tcp_on_127_0_0_2);
+            let port = tcp.as_ref().map_or(udp_port, |(_, port)| *port);
             let mine = SocketAddr::from(([127, 0, 0, 1], port));
             let theirs = SocketAddr::from(([127, 0, 0, 2], port));
             let os = if proto == ListenProto::Udp {
