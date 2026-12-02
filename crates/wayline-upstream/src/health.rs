@@ -374,29 +374,50 @@ impl Health {
         });
     }
 
-    /// REQ: UPS-006, DNS-011 (ADR-230) — records an attempt made for a question asked ahead of the
-    /// one that needs it (a validation's plan), by what it came to: an answer counts as any
-    /// other. A failure is counted (`requests`, `failures` and its kind, so that the metrics
-    /// show it) but doesn't enter the rolling window, the consecutive failures or the EWMA: a
-    /// breaker opens on the member's failures of the questions clients asked, not on how many
-    /// questions one client's query makes a plan ask at once. It frees a half-open probe the
-    /// attempt held (the next query takes it).
+    /// REQ: UPS-006, DNS-011 (ADR-230) — [`Self::record_speculative_attempt`] for an attempt taken
+    /// as instantaneous (it started when it ended), as [`Self::record_outcome`] is for
+    /// [`Self::record_attempt`].
     pub fn record_speculative(&self, outcome: Outcome, latency: Duration, now: Instant) {
-        if outcome == Outcome::Ok {
-            self.record_outcome(outcome, latency, now);
-            return;
+        let _ = self.record_speculative_attempt(Finished {
+            outcome,
+            started: now,
+            ended: now,
+            latency,
+            probe: false,
+        });
+    }
+
+    /// REQ: UPS-006, DNS-011 (ADR-230, ADR-232) — records an attempt made for a question asked
+    /// ahead of the one that needs it (a validation's plan), by what it came to: an answer counts
+    /// as any other ([`Self::record_attempt`]). A failure is counted (`requests`, `failures` and
+    /// its kind, so that the metrics show it) but doesn't enter the rolling window, the
+    /// consecutive failures or the EWMA: a breaker opens on the member's failures of the
+    /// questions clients asked, not on how many questions one client's query makes a plan ask at
+    /// once, so it never opens one. Two things of the evidence rules still hold for it: a
+    /// SERVFAIL or REFUSED is an answer (the upstream is up, so it explains a timeout of a
+    /// question that was out meanwhile), and a failure frees a half-open probe that a query held
+    /// (the next query takes it) but never one an active check holds (that check's outcome alone
+    /// settles it). `Some` when it opened the breaker: only an answer can, as for any attempt.
+    pub fn record_speculative_attempt(&self, a: Finished) -> Option<Opened> {
+        if a.outcome == Outcome::Ok {
+            return self.record_attempt(a);
         }
+        let now = a.ended;
         let mut h = self.0.lock();
         h.requests += 1;
         h.failures += 1;
         h.last_used = Some(now);
         h.speculative_failure = Some(now);
-        if let Some(i) = outcome.index() {
+        if let Some(i) = a.outcome.index() {
             h.by_kind[i] += 1;
         }
-        if h.breaker == Breaker::HalfOpen {
+        if a.outcome.is_answer() {
+            h.note_answer(now);
+        }
+        if h.breaker == Breaker::HalfOpen && !h.check_holds(now) {
             h.probe_in_flight = false;
         }
+        None
     }
 
     /// REQ: UPS-006, DNS-011 (ADR-230) — notes at once that a question asked ahead ran out of its budget
@@ -420,6 +441,19 @@ impl Health {
 }
 
 impl Inner {
+    /// REQ: UPS-006 (ADR-232) — an answer from this upstream arrived at `now` (whatever it said).
+    /// The latest answer stays the latest when one that ended earlier is recorded later (records
+    /// arrive in about end order).
+    fn note_answer(&mut self, now: Instant) {
+        self.last_answer = Some(self.last_answer.map_or(now, |t| t.max(now)));
+    }
+
+    /// REQ: UPS-006 (ADR-232) — an active check holds the half-open probe at `now`: its outcome
+    /// alone settles it, until [`CHECK_HOLD`] has run out.
+    fn check_holds(&self, now: Instant) -> bool {
+        self.check_until.is_some_and(|t| now < t)
+    }
+
     /// Whether an active check would take the half-open probe now.
     fn probe_due(&self, now: Instant) -> bool {
         match self.breaker {
@@ -505,10 +539,10 @@ impl Inner {
         // Whatever it said, an upstream that answered is up. The latest answer stays the latest
         // when one that ended earlier is recorded later (records arrive in about end order).
         if ok || a.outcome.is_answer() {
-            self.last_answer = Some(self.last_answer.map_or(now, |t| t.max(now)));
+            self.note_answer(now);
         }
         // A query's outcome doesn't settle a half-open breaker whose probe is an active check's.
-        let held = !a.probe && self.check_until.is_some_and(|t| now < t);
+        let held = !a.probe && self.check_holds(now);
         if a.probe {
             self.check_until = None;
         }
@@ -1346,5 +1380,119 @@ mod tests {
         );
         h.record(true, MS, later);
         assert_eq!(h.snapshot().breaker, Breaker::Closed);
+    }
+
+    /// REQ: UPS-006, DNS-011 (ADR-230, ADR-232) — a SERVFAIL or REFUSED that comes back for a
+    /// question asked ahead is an answer like any other: the upstream is up, so it explains a
+    /// timeout of a question that was out meanwhile. A timeout of a question asked ahead is no
+    /// answer.
+    #[test]
+    fn ups_006_an_answer_to_a_question_asked_ahead_explains_a_timeout_that_ran_meanwhile() {
+        for answer in [Outcome::ServFail, Outcome::Refused] {
+            let t = Instant::now();
+            let h = Health::default();
+            h.record_speculative(answer, MS, t + 150 * MS);
+            ran(&h, Outcome::Timeout, t, 0, 2000);
+            assert_eq!(h.consecutive_failures(), 0, "{answer:?} explains it");
+        }
+        let t = Instant::now();
+        let h = Health::default();
+        h.record_speculative(Outcome::Timeout, 400 * MS, t + 150 * MS);
+        ran(&h, Outcome::Timeout, t, 0, 2000);
+        assert_eq!(h.consecutive_failures(), 1, "a timeout is no answer");
+    }
+
+    /// REQ: UPS-006, DNS-011 (ADR-230, ADR-232) — a failure of a question asked ahead frees a
+    /// half-open probe that a query held, but not one an active check holds: the check's outcome
+    /// alone settles it. A check that was lost (its hold ran out) holds nothing.
+    #[test]
+    fn ups_006_a_failed_question_asked_ahead_does_not_free_the_probe_a_check_holds() {
+        let t = Instant::now();
+        let h = Health::default();
+        open_at(&h, t);
+        let p = t + Duration::from_secs(11);
+        assert!(h.begin_check(p));
+        h.record_speculative(Outcome::Timeout, 400 * MS, p + 100 * MS);
+        assert_eq!(h.snapshot().breaker, Breaker::HalfOpen);
+        assert!(
+            !h.check_due(p + 100 * MS),
+            "the check still holds the probe"
+        );
+        assert!(!h.begin_check(p + 100 * MS));
+        assert_eq!(
+            h.admit(p + 100 * MS),
+            Admission::No,
+            "a query isn't the probe"
+        );
+        check_ends(&h, p, Outcome::Ok);
+        assert_eq!(h.snapshot().breaker, Breaker::Closed);
+
+        // A check that never ended holds the probe for CHECK_HOLD only.
+        let h = Health::default();
+        open_at(&h, t);
+        assert!(h.begin_check(p));
+        h.record_speculative(Outcome::Timeout, 400 * MS, p + CHECK_HOLD);
+        assert_eq!(
+            h.admit(p + CHECK_HOLD),
+            Admission::Probe,
+            "the hold ran out"
+        );
+    }
+
+    /// REQ: UPS-006, DNS-011 (ADR-230, ADR-232) — an attempt recorded with its start and end
+    /// ([`Health::record_attempt`]: what every attempt of a query comes to) that is answered ends
+    /// the mark of a failed question asked ahead, as the instantaneous record does.
+    #[test]
+    fn ups_006_an_attempt_recorded_with_its_times_ends_the_mark_of_a_failed_question_asked_ahead() {
+        let t = Instant::now();
+        let h = Health::default();
+        h.record_speculative(Outcome::Timeout, 400 * MS, t);
+        assert!(h.hedges_now(t + Duration::from_secs(1)));
+        assert_eq!(ran(&h, Outcome::Ok, t, 10, 30), None);
+        assert!(
+            !h.hedges_now(t + Duration::from_secs(1)),
+            "an answer ends it"
+        );
+    }
+
+    /// REQ: UPS-006, DNS-011 (ADR-230, ADR-232) — a query that makes a plan ask eight questions
+    /// ahead that all time out, and three attempts of real questions that fail together, are no
+    /// evidence that the upstream is down: the breaker stays closed. Failures of real questions
+    /// one after the other still open it exactly as without any question asked ahead, and the
+    /// questions asked ahead that fail between them neither count nor end the streak.
+    #[test]
+    fn ups_006_eight_questions_asked_ahead_and_three_concurrent_failures_leave_the_breaker_closed()
+    {
+        let t = Instant::now();
+        let h = Health::default();
+        for _ in 0..8 {
+            h.record_speculative(Outcome::Timeout, 400 * MS, t + 400 * MS);
+        }
+        for i in 0..3 {
+            assert_eq!(ran(&h, Outcome::Timeout, t, i, 400 + i), None);
+        }
+        assert_eq!(h.snapshot().breaker, Breaker::Closed);
+        assert_eq!(
+            h.consecutive_failures(),
+            1,
+            "the three that ran together count once"
+        );
+        assert_eq!(h.snapshot().opens, [0, 0]);
+
+        h.record_speculative(Outcome::Timeout, 400 * MS, t + 900 * MS);
+        assert_eq!(ran(&h, Outcome::Timeout, t, 500, 900), None);
+        assert_eq!(h.consecutive_failures(), 2);
+        h.record_speculative(Outcome::Timeout, 400 * MS, t + 1400 * MS);
+        assert_eq!(
+            ran(&h, Outcome::Timeout, t, 1000, 1400),
+            Some(Opened {
+                cause: OpenCause::Consecutive,
+                backoff: BASE_BACKOFF,
+            })
+        );
+        let s = h.snapshot();
+        assert_eq!(s.breaker, Breaker::Open);
+        assert_eq!(s.opens, [1, 0]);
+        assert_eq!((s.requests, s.failures), (15, 15), "all of them counted");
     }
 }
