@@ -12,7 +12,8 @@
 //! `estimate_min`, `estimate_max` and `estimate_last` (the sets' estimates, the last by slot),
 //! `partial`, `capped`, `lossy` and `or_more` (sets that carry the flag), `kids` (how many keys
 //! the sets were made under), and for the hour and day rows `hours`, `hours_with_count`,
-//! `hour_count_max`, `days`, `days_with_count`, `day_count_max`.
+//! `hour_count_max`, `days`, `days_with_count`, `day_count_max`, and `per_set`: each set's slot start,
+//! estimate and flag bits, `[start, estimate, flags]`, oldest first.
 
 // A diagnostic tool, not a runtime path: printing and a message on a bad argument are fine.
 #![allow(clippy::print_stdout, clippy::print_stderr)]
@@ -58,11 +59,17 @@ fn report(path: &Path) -> Result<String, Box<dyn std::error::Error>> {
     };
     let (hours, hours_with_count, hour_count_max) = count_of(Level::Hour)?;
     let (days, days_with_count, day_count_max) = count_of(Level::Day)?;
+    let per_set: Vec<String> = held
+        .sets
+        .iter()
+        .map(|(start, s)| format!("[{start},{},{}]", s.estimate(), s.flags))
+        .collect();
+    let per_set = per_set.join(",");
     Ok(format!(
         "{{\"slots\":{},\"damaged\":{},\"estimate_min\":{},\"estimate_max\":{},\"estimate_last\":{},\
          \"partial\":{},\"capped\":{},\"lossy\":{},\"or_more\":{},\"kids\":{},\
          \"hours\":{hours},\"hours_with_count\":{hours_with_count},\"hour_count_max\":{hour_count_max},\
-         \"days\":{days},\"days_with_count\":{days_with_count},\"day_count_max\":{day_count_max}}}",
+         \"days\":{days},\"days_with_count\":{days_with_count},\"day_count_max\":{day_count_max},\"per_set\":[{per_set}]}}",
         held.sets.len(),
         held.damaged,
         estimates.iter().min().copied().unwrap_or(0),
