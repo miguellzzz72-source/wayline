@@ -105,7 +105,7 @@ The container uses the host network, a read-only root filesystem, and only `NET_
 Then point your router's DHCP DNS server setting at the Pi's address so every device uses it.
 
 ## Unraid
-`deploy/unraid/wayline.xml` is a community-supported Docker template for Unraid 6.10 and later (contributed and tested by a user; not listed in Community Applications). From the Unraid terminal:
+`deploy/unraid/wayline.xml` is a Docker template for Unraid 6.10 and later, contributed and tested on Unraid by a user. From the Unraid terminal:
 ```sh
 curl -fsSL -o /boot/config/plugins/dockerMan/templates-user/my-Wayline.xml \
   https://raw.githubusercontent.com/miguellzzz72-source/wayline/main/deploy/unraid/wayline.xml
