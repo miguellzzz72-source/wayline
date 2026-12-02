@@ -809,7 +809,12 @@ test('api_012 pseudo locale leaves no literal text: the query log, filtered, liv
   await page.locator('table.log tbody tr').filter({ hasText: 'idrow.example' }).locator('td:last-child button').click();
   await expect(page.getByTestId('why-client-id')).toBeVisible();
   await expect(page.getByTestId('quick-rule-form')).toBeVisible();
+  await expect(page.getByTestId('quick-rule-not-simulated')).toBeVisible();
   expect(await leftovers(page), 'the why drawer of a client ID row, with its quick rule form').toEqual([]);
+  // The proxy's address as the device: the warning, and the rule is tried on the log's addresses again.
+  await page.getByTestId('quick-rule-form').locator('input[list]').fill('10.0.0.1');
+  await expect(page.getByTestId('quick-rule-shared-address')).toBeVisible();
+  expect(await leftovers(page), 'the quick rule form of a client ID row, warning that its address is shared').toEqual([]);
   await page.keyboard.press('Escape');
   await open(page, `/queries?${filters}`, 'table.log tbody tr');
   await page.locator('.live-toggle input').check();
