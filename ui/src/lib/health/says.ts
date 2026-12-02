@@ -107,6 +107,11 @@ const REASONS: Table = {
     if (p.op === 'read') return t("The history store couldn't be read");
     return undefined;
   },
+  // REQ: FLT-005, OBS-040 (ADR-220, ADR-225) — a node whose groups follow the site it announced, not the one `[cluster] site` says now.
+  site_differs: (p) =>
+    has(p, 'announced', 'configured')
+      ? t('Its groups follow site {announced}, the one it announced when it joined; [cluster] site now says {configured}', { announced: s(p.announced), configured: s(p.configured) })
+      : undefined,
 };
 
 /** The sentence of one health reason from its parameters, or `undefined` (a code or a parameter it doesn't have). */
