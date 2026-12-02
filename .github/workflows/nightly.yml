@@ -62,7 +62,7 @@ jobs:
       - uses: taiki-e/install-action@cargo-llvm-cov
       - name: Run the tests under coverage
         # A failing or flaky test shouldn't cost the report: tests are CI's job.
-        run: cargo llvm-cov --workspace --no-report --no-fail-fast -- --skip flt_004_a_slow_list || true
+        run: cargo llvm-cov --workspace --no-report --no-fail-fast || true
       - name: Report
         run: |
           cargo llvm-cov report --html --output-dir target/cov
