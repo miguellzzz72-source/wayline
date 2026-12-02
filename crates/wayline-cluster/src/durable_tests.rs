@@ -369,7 +369,7 @@ fn clu_005_the_registry_is_stored_durably() {
         .unwrap();
         assert_eq!(disk.take(), durable("nodes.tmp", "nodes.json"));
         id.update_registry(|_| false).unwrap();
-        assert!(disk.take().is_empty());
+        assert_eq!(disk.take(), Vec::<String>::new(), "nothing changed");
     });
     assert_eq!(id.registry().len(), 3);
 }
@@ -480,6 +480,47 @@ fn clu_005_a_renewal_answered_by_a_voter_adds_no_directory_sync() {
                 );
             }
         });
+    }
+}
+
+/// REQ: CLU-005 (ADR-056) — a vote this process hasn't stored itself (the file already holds it,
+/// as after a restart, or after a write that failed) is stored before it is answered, even when
+/// answering it changes nothing in the ballot; once it is stored, a renewal that changes nothing
+/// writes nothing.
+#[test]
+fn clu_005_a_vote_this_process_has_not_stored_is_stored_before_it_is_answered() {
+    for election_runs in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let c = voter(dir.path());
+        // The file holds node-c's vote with a lease end far ahead on this process's clock, so
+        // renewing it changes nothing in the ballot.
+        let held = Ballot {
+            epoch: 2,
+            candidate: "node-c".into(),
+            lease_until_ms: u64::MAX / 2,
+            clock: crate::clock::id(),
+        };
+        let file = c.identity.dir.join("ballot.json");
+        std::fs::write(file, serde_json::to_vec(&held).unwrap()).unwrap();
+        if election_runs {
+            start_election(&c);
+        }
+        let disk = Recorder::new();
+        with_disk(disk.clone(), || {
+            assert!(ask(&c, "node-c", 2).unwrap().granted);
+            assert_eq!(
+                disk.take(),
+                durable("ballot.tmp", "ballot.json"),
+                "not stored by this process yet, election running: {election_runs}"
+            );
+            assert!(ask(&c, "node-c", 2).unwrap().granted);
+            assert_eq!(
+                disk.take(),
+                Vec::<String>::new(),
+                "stored, and nothing changed, election running: {election_runs}"
+            );
+        });
+        assert_eq!(c.identity.ballot(), held);
     }
 }
 
