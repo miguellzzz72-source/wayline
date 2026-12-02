@@ -4928,6 +4928,7 @@ mod bridge_tests {
                 scanned: wayline_api::model::ScanStats::default(),
                 missing_nodes: Vec::new(),
                 client_truncated: false,
+                client_unresolved: false,
             })
         }
         fn explain(&self, _: &ExplainParams) -> Result<Explanation, Problem> {

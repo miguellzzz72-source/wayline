@@ -2203,7 +2203,9 @@ export interface paths {
          * @description Newest first. Filters combine with AND: name (substring by default; `match=exact|suffix|
          *     glob|regex`), client, status, query type, response code, upstream, minimum latency, and
          *     time range. Pass `nextCursor` back as `cursor` for older rows. Example:
-         *     `GET /api/v1/queries?name=doubleclick&status=blocked&from=-1h&limit=50`. To keep what a
+         *     `GET /api/v1/queries?name=doubleclick&status=blocked&from=-1h&limit=50`. `client` is an address,
+         *     or the name of a configured device (the query log is searched at every address the device has,
+         *     up to 64: `?client=living-room-tv`), or a Kubernetes workload. To keep what a
          *     filter does NOT match, add `nameNot`, `clientNot`, `statusNot`, `qtypeNot`, or `rcodeNot`
          *     (`=true`): `?name=doubleclick&nameNot=true&from=-1h` is every query in the last hour whose
          *     name does not contain `doubleclick`. A negated search reads every block the time range and
@@ -8030,10 +8032,18 @@ export interface components {
         /** @description A page of query-log rows, newest first. */
         QueryPage: {
             /**
-             * @description REQ: FLT-017 — `client` named a Kubernetes workload that held more than 64 pod
-             *     addresses in the window: only the newest 64 were searched.
+             * @description REQ: FLT-017, OBS-003 — `client` named a Kubernetes workload that held more than 64 pod
+             *     addresses in the window (only the newest 64 were searched), or a device looked up at more
+             *     than 64 addresses (only the first 64 were).
              */
             clientTruncated?: boolean;
+            /**
+             * @description REQ: OBS-003, CLU-002 (ADR-229) — `client` named a device that no node that answered has an
+             *     address to search at. The route answers 404 for it (the nodes' flags are merged with AND, so
+             *     one node with an address makes the page its rows); the flag is on a page only when nodes
+             *     are missing too, and the page is then empty.
+             */
+            clientUnresolved?: boolean;
             items: components["schemas"]["QueryRow"][];
             /** @description Cluster nodes that couldn't be read (CLU-002: partial results, never a hang). */
             missingNodes?: string[];
@@ -13898,9 +13908,15 @@ export interface operations {
                  */
                 nameNot?: boolean;
                 /**
-                 * @description Client IP address. A device recognized by client ID, given by its name, is refused with
-                 *     the reason (`client_id_device_unsupported`: the query log keeps the addresses its queries
-                 *     came from); a client ID itself too (`client_id_given`).
+                 * @description Client IP address, the name of a configured device (every address it is looked up at, up
+                 *     to 64: all of its single-address keys, else, for a device named only by its MAC, where that
+                 *     MAC is recognized now), or a Kubernetes workload (`namespace/kind/name`). With `group`, only
+                 *     a device in that group is found by its name. A device that no node has an address to search
+                 *     at (a network alone, or a MAC recognized nowhere now) is a 404; at query-log privacy level 2
+                 *     and above every device's name is a 422 (`privacy_level`). A device recognized by client ID
+                 *     (keyed: an `id:` key and no wide network), given by its name, is refused with the reason
+                 *     (`client_id_device_unsupported`: the query log keeps the addresses its queries came from); a
+                 *     client ID itself too (`client_id_given`).
                  */
                 client?: string;
                 /** @description Keep the rows from every client except `client`. Needs `client`. Default: false. */
@@ -13977,7 +13993,16 @@ export interface operations {
                     "application/json": components["schemas"]["Problem"];
                 };
             };
-            /** @description `client_id_device_unsupported`: `client` names a device recognized by client ID (the query log keeps the addresses its queries came from); `client_id_given`: a client ID was given. */
+            /** @description `client` names a device that no node has an address to search at (named by a network alone, or by a MAC recognized nowhere now). */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description `client_id_device_unsupported`: `client` names a device recognized by client ID (the query log keeps the addresses its queries came from); `client_id_given`: a client ID was given; `privacy_level`: `client` names a device and the query log's privacy level (2 and above) hides clients. */
             422: {
                 headers: {
                     [name: string]: unknown;

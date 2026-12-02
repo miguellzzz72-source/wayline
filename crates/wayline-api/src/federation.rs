@@ -307,6 +307,8 @@ pub fn merge_queries(pages: Vec<NodePage>, limit: usize, prev: &Bounds) -> Query
     let mut scanned = ScanStats::default();
     let mut returned: BTreeMap<String, (usize, usize)> = BTreeMap::new();
     let client_truncated = pages.iter().any(|p| p.page.client_truncated);
+    // REQ: OBS-003, CLU-002 (ADR-229) — a device no node had an address for: every node says so.
+    let client_unresolved = !pages.is_empty() && pages.iter().all(|p| p.page.client_unresolved);
     for p in pages {
         scanned.segments += p.page.scanned.segments;
         scanned.blocks_read += p.page.scanned.blocks_read;
@@ -349,6 +351,7 @@ pub fn merge_queries(pages: Vec<NodePage>, limit: usize, prev: &Bounds) -> Query
         scanned,
         missing_nodes: Vec::new(),
         client_truncated,
+        client_unresolved,
     }
 }
 
@@ -741,6 +744,40 @@ mod tests {
         assert!((m[0].max_ms - 9.0).abs() < 1e-9);
     }
 
+    // REQ: OBS-003, CLU-002 (ADR-229) — a name search that no node had an address for is flagged
+    // (`client_unresolved`) only if EVERY node that answered says so: one node that did have an
+    // address makes the merged page that node's rows, unflagged; and no page at all is not flagged.
+    #[test]
+    fn obs_003_the_unresolved_flag_merges_with_and() {
+        let page = |rows: Vec<QueryRow>, unresolved: bool| QueryPage {
+            items: rows,
+            next_cursor: None,
+            scanned: ScanStats::default(),
+            missing_nodes: Vec::new(),
+            client_truncated: false,
+            client_unresolved: unresolved,
+        };
+        let from = |name: &str, p: QueryPage| NodePage {
+            node: name.into(),
+            label: name.into(),
+            page: p,
+            asked: 10,
+        };
+        let merged = |pages: Vec<NodePage>| merge_queries(pages, 10, &Bounds::new());
+        let all_unresolved = merged(vec![
+            from("a", page(vec![], true)),
+            from("b", page(vec![], true)),
+        ]);
+        assert!(all_unresolved.client_unresolved && all_unresolved.items.is_empty());
+        let one_resolved = merged(vec![
+            from("a", page(vec![row(100, "a1")], false)),
+            from("b", page(vec![], true)),
+        ]);
+        assert!(!one_resolved.client_unresolved);
+        assert_eq!(one_resolved.items.len(), 1);
+        assert!(!merged(vec![]).client_unresolved);
+    }
+
     // REQ: CLU-002 — query pages merge newest first, and the cursor resumes each node where
     // its rows stopped; a node that ran out stays out.
     #[test]
@@ -751,6 +788,7 @@ mod tests {
             scanned: ScanStats::default(),
             missing_nodes: Vec::new(),
             client_truncated: false,
+            client_unresolved: false,
         };
         let first = merge_queries(
             vec![
