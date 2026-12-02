@@ -1927,7 +1927,8 @@ negative_trust_anchors = ["corp.example"]   # internal zones that aren't signed
     once. These questions sit outside `max_inflight`. Where the library would stop early (a failed
     question at an unsigned owner), the plan has asked the owner's whole chain of parents: up to 16
     times the questions of one cold query. A plan's questions that time out are counted in the
-    member's failures but don't open its breaker.
+    member's failures but don't open its breaker (the member's next attempt hands over to the next
+    member at once for 10 s, as it does after a failed question).
   - **What isn't needed:** a question that its validation didn't end up asking ends within its
     budget, detached from the validation, and its answer is kept for its TTL when the validation
     ended with a verdict (secure or insecure) and dropped when it ended bogus, undecided or

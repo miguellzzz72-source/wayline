@@ -1790,6 +1790,18 @@ async fn dns_011_offline_prefetch_faults_at_every_position_leave_the_verdict_cla
     );
 }
 
+/// The generator's hold-back of every answer for `seed`: 0 to 4 ms, by the question.
+fn seeded_lag(seed: u64) -> impl Fn(&str, u16) -> u64 + Send + Sync + Copy + 'static {
+    move |name: &str, qtype: u16| {
+        let mut h = seed ^ u64::from(qtype);
+        for b in name.bytes() {
+            h = h.rotate_left(5) ^ u64::from(b);
+            h = h.wrapping_mul(0x0100_0000_01B3);
+        }
+        SplitMix64(h).draw() % 5
+    }
+}
+
 /// REQ: DNS-011, NFR-004 (ADR-230) — a seeded generator of faults: for each seed, the questions of a
 /// validation (of `a.b.c.nope.nx.v.t. A` or of `www.s.t. A`, with one member or with a second one
 /// without faults, by the seed's remainder of 4) with the plan off are recorded, a few of them (by
@@ -1809,14 +1821,7 @@ async fn generated(seeds: u64) {
     for seed in 1..=seeds {
         let (label, second_member) = kinds[usize::try_from(seed % 4).unwrap()];
         let s = shapes().find(|s| s.label == label).unwrap();
-        let lag = move |name: &str, qtype: u16| {
-            let mut h = seed ^ u64::from(qtype);
-            for b in name.bytes() {
-                h = h.rotate_left(5) ^ u64::from(b);
-                h = h.wrapping_mul(0x0100_0000_01B3);
-            }
-            SplitMix64(h).draw() % 5
-        };
+        let lag = seeded_lag(seed);
         let (asked, _, _) = walked_by_the_library(s).await;
         let mut rng = SplitMix64(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
         let mut faults: Vec<((String, u16), Fault)> = Vec::new();
@@ -2517,4 +2522,26 @@ async fn dns_011_offline_bench_a_warm_up_waits_for_the_questions_of_its_plan() {
         "nothing of the warm-up is in flight"
     );
     assert_eq!(counting(&counts, "v.t.", RecordType::NS), 1, "it was asked");
+}
+
+/// REQ: DNS-011, UPS-006 (ADR-230) — a member that doesn't answer a question is handed over from with the
+/// plan on as it is with the plan off: the DS of `s.t.` held, or dropped, at the first of two members (the
+/// plan asks it beside the DNSKEY, and its failure doesn't count against the member). With the failure
+/// of a question asked ahead counting for nothing at all (no hint to hand the member's next attempt over
+/// at once), the runs of these two seeds of the generator, which end secure with the plan off, ended
+/// bogus with it on.
+#[tokio::test]
+async fn dns_011_offline_prefetch_a_member_that_times_out_is_handed_over_from_as_before() {
+    let s = shapes().find(|s| s.label == "secure-cold").unwrap();
+    let run = |prefetch| Run {
+        prefetch,
+        second_member: true,
+        times: None,
+    };
+    for (seed, fault) in [(223, Fault::Held), (399, Fault::Dropped)] {
+        let faults = vec![(("s.t.".to_owned(), rtype::DS), fault)];
+        let off = faulted_with(s, faults.clone(), seeded_lag(seed), run(false)).await;
+        let on = faulted_with(s, faults, seeded_lag(seed), run(true)).await;
+        assert_eq!(on, off, "seed {seed}: {fault:?} at the DS of s.t.: on, off");
+    }
 }

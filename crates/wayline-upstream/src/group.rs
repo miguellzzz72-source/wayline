@@ -129,7 +129,7 @@ impl Group {
                 // Hedge right away behind a member whose last attempt failed.
                 Admission::Yes => {
                     closed.push(i);
-                    ready.push((i, m.health.consecutive_failures() > 0));
+                    ready.push((i, m.health.hedges_now(now)));
                 }
                 Admission::Probe => ready.push((i, true)),
                 Admission::No => rest.push(i),

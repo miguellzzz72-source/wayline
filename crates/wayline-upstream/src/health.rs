@@ -15,6 +15,10 @@ const MIN_SAMPLES: u32 = 10;
 const CONSECUTIVE_TO_OPEN: u32 = 3;
 const BASE_BACKOFF: Duration = Duration::from_secs(10);
 const MAX_BACKOFF: Duration = Duration::from_secs(300);
+/// REQ: UPS-006, DNS-011 (ADR-230) — how long a failure of a question asked ahead makes the next attempt
+/// on the member hand over to the next member at once ([`Health::hedges_now`]), unless an answer of the
+/// member clears it first.
+const SPECULATIVE_HEDGE_FOR: Duration = Duration::from_secs(10);
 /// EWMA smoothing factor α (`spec/04` §4).
 const ALPHA: f64 = 0.2;
 
@@ -115,6 +119,8 @@ struct Inner {
     backoff: Duration,
     probe_in_flight: bool,
     ewma_us: Option<f64>,
+    /// When a question asked ahead last failed here (it counts for nothing else).
+    speculative_failure: Option<Instant>,
     last_failure: Option<Instant>,
     last_used: Option<Instant>,
     requests: u64,
@@ -139,6 +145,7 @@ impl Default for Health {
             backoff: BASE_BACKOFF,
             probe_in_flight: false,
             ewma_us: None,
+            speculative_failure: None,
             last_failure: None,
             last_used: None,
             requests: 0,
@@ -210,12 +217,25 @@ impl Health {
         h.requests += 1;
         h.failures += 1;
         h.last_used = Some(now);
+        h.speculative_failure = Some(now);
         if let Some(i) = outcome.index() {
             h.by_kind[i] += 1;
         }
         if h.breaker == Breaker::HalfOpen {
             h.probe_in_flight = false;
         }
+    }
+
+    /// REQ: UPS-006, DNS-011 (ADR-230) — whether an attempt on this member hands over to the next member
+    /// at once, without waiting for its hedge delay: its last attempt failed (the consecutive failures),
+    /// or a question asked ahead failed within [`SPECULATIVE_HEDGE_FOR`] of `now` and no answer has come
+    /// since. The latter is only a hint for the order of attempts: it opens no breaker and enters
+    /// neither the rolling window nor the latency average.
+    pub fn hedges_now(&self, now: Instant) -> bool {
+        let h = self.0.lock();
+        h.consecutive_failures > 0
+            || h.speculative_failure
+                .is_some_and(|t| now.saturating_duration_since(t) < SPECULATIVE_HEDGE_FOR)
     }
 }
 
@@ -226,6 +246,9 @@ impl Inner {
     fn observe(&mut self, ok: bool, down: bool, latency: Duration, now: Instant) {
         self.requests += 1;
         self.last_used = Some(now);
+        if ok {
+            self.speculative_failure = None;
+        }
         let us = latency.as_secs_f64() * 1e6;
         self.ewma_us = Some(self.ewma_us.map_or(us, |e| ALPHA * us + (1.0 - ALPHA) * e));
 
@@ -538,6 +561,29 @@ mod tests {
             h.record_outcome(Outcome::Timeout, 400 * MS, t);
         }
         assert_eq!(h.snapshot().breaker, Breaker::Open);
+    }
+
+    /// REQ: UPS-006, DNS-011 (ADR-230) — a failure of a question asked ahead hands the next attempt on
+    /// the member over to the next member at once for a while, as a failure of a real question does, and
+    /// an answer of the member ends that; it opens no breaker.
+    #[test]
+    fn ups_006_a_failure_of_a_question_asked_ahead_hands_the_next_attempt_over_at_once() {
+        let h = Health::default();
+        let t = Instant::now();
+        assert!(!h.hedges_now(t));
+        h.record_speculative(Outcome::Timeout, 400 * MS, t);
+        assert!(h.hedges_now(t + Duration::from_secs(9)), "for 10 s");
+        assert!(!h.hedges_now(t + Duration::from_secs(11)), "and no longer");
+        assert_eq!(h.consecutive_failures(), 0);
+        assert_eq!(h.snapshot().breaker, Breaker::Closed);
+        h.record_speculative(Outcome::Timeout, 400 * MS, t);
+        h.record(true, MS, t);
+        assert!(!h.hedges_now(t), "an answer of the member ends it");
+        h.record(false, MS, t);
+        assert!(
+            h.hedges_now(t + Duration::from_secs(60)),
+            "a real failure stays until an answer"
+        );
     }
 
     /// REQ: UPS-006, DNS-011 (ADR-230) — an answer to a question asked ahead is an answer like any
