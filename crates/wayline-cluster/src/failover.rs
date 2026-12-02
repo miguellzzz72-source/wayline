@@ -13,7 +13,8 @@
 //!   that can't renew stops publishing before anyone else can be elected. DNS keeps answering
 //!   throughout (CLU-004): none of this is on the query path.
 
-use std::sync::Arc;
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use tokio::sync::{mpsc, watch};
@@ -21,7 +22,7 @@ use tracing::{info, warn};
 
 use crate::election::{Ask, Ballot, Elector, LEASE_MS, Out, Reply};
 use crate::net::Cluster;
-use crate::node::{Identity, Role};
+use crate::node::{Identity, NodeRecord, Role};
 
 /// The vote RPC.
 pub const KIND: &str = "elect.ask";
@@ -83,25 +84,122 @@ fn load_ballot(cluster: &Cluster, now: u64) -> Ballot {
     b
 }
 
+/// REQ: CLU-005 (T10.7) — what a voter answers a node it won't give a vote to (the candidate side
+/// recognises it by this text).
+pub const NOT_ELIGIBLE: &str = "only an eligible node can ask for votes";
+
+/// REQ: CLU-005 (ADR-228) — the keys a refusal was logged for, and when (ms on the election clock):
+/// one line per key per minute, and no more than [`LogEvery::KEYS`] keys kept.
+#[derive(Default)]
+struct LogEvery(BTreeMap<String, u64>);
+
+impl LogEvery {
+    const EVERY_MS: u64 = 60_000;
+    const KEYS: usize = 64;
+
+    /// Whether a line for `key` is due at `now`; when it is, it is taken as written.
+    fn due(&mut self, key: &str, now: u64) -> bool {
+        if let Some(last) = self.0.get_mut(key) {
+            if now.saturating_sub(*last) < Self::EVERY_MS {
+                return false;
+            }
+            *last = now;
+            return true;
+        }
+        if self.0.len() >= Self::KEYS {
+            self.0
+                .retain(|_, last| now.saturating_sub(*last) < Self::EVERY_MS);
+            if self.0.len() >= Self::KEYS {
+                return false;
+            }
+        }
+        self.0.insert(key.to_owned(), now);
+        true
+    }
+}
+
+/// The askers this node has logged a refused vote request for.
+static REFUSALS_LOGGED: Mutex<LogEvery> = Mutex::new(LogEvery(BTreeMap::new()));
+/// The line a candidate logs when a voter refuses its vote request (one key for the process).
+static NOT_GRANTED_LOGGED: Mutex<LogEvery> = Mutex::new(LogEvery(BTreeMap::new()));
+
+fn log_due(slot: &Mutex<LogEvery>, key: &str, now: u64) -> bool {
+    slot.lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .due(key, now)
+}
+
+/// REQ: CLU-005 (ADR-228, ADR-143) — whether `peer`, the node a vote request came from, may ask
+/// this node for votes. True for a node the member list (`registry`) names as an eligible node and
+/// not a witness. True also for the node this node joined through (`joined_via`), while this node
+/// holds no member list (`has_registry` false: `nodes.json` isn't there) and its own settings make
+/// it a voter (`is_voter`: eligible, or a witness): a node's list comes in the first version it applies,
+/// and the primary can publish that version only once its voters grant it a lease. Once a member
+/// list exists the list decides alone, and a node whose own settings make it neither eligible nor a
+/// witness never takes the second case.
+fn may_ask_for_votes(
+    registry: &[NodeRecord],
+    has_registry: bool,
+    is_voter: bool,
+    joined_via: Option<&str>,
+    peer: &str,
+) -> bool {
+    registry
+        .iter()
+        .any(|n| n.node_id == peer && n.eligible && !n.witness)
+        || (!has_registry && is_voter && joined_via == Some(peer))
+}
+
 /// Answers `peer`'s vote request. Without a running election (a witness, or a node in manual
 /// mode) the stored ballot answers, with nothing applied.
 pub fn answer(cluster: &Cluster, peer: &str, body: &[u8]) -> Result<Vec<u8>, String> {
+    answer_at(cluster, peer, body, now_ms())
+}
+
+/// [`answer`] with the time on the election clock given, so a test drives both sides of an
+/// election on one clock.
+fn answer_at(cluster: &Cluster, peer: &str, body: &[u8], now: u64) -> Result<Vec<u8>, String> {
     let ask: Ask = serde_json::from_slice(body).map_err(|e| format!("bad vote request: {e}"))?;
     if ask.candidate != peer {
         return Err("a node can only ask for votes for itself".into());
     }
-    // REQ: CLU-005 (T10.7) — only a node the registry lists as eligible may stand: a resolver
+    // REQ: CLU-005 (T10.7, ADR-228) — only a node the registry lists as eligible may stand (or,
+    // for a node that votes and has applied no version, the node it joined through): a resolver
     // pod or a witness asking is refused before the ballot moves (a granted vote would bind
-    // this node to it for the epoch, and a high epoch would fence the primary).
-    if !cluster
-        .identity
-        .registry()
-        .iter()
-        .any(|n| n.node_id == peer && n.eligible && !n.witness)
-    {
-        return Err("only an eligible node can ask for votes".into());
+    // this node to it for the epoch, and a high epoch would fence the primary). The registry is
+    // read first and its file's presence after, so a version applied in between refuses.
+    let id = &cluster.identity;
+    let registry = id.registry();
+    let has_registry = id.has_registry();
+    let is_voter = id.meta.eligible || id.meta.witness;
+    if !may_ask_for_votes(
+        &registry,
+        has_registry,
+        is_voter,
+        id.meta.joined_via.as_deref(),
+        peer,
+    ) {
+        // REQ: CLU-005 (ADR-228) — a refusal leaves a line, once a minute per asker.
+        if log_due(&REFUSALS_LOGGED, peer, now) {
+            let why = if has_registry {
+                "this node's member list doesn't name it as an eligible node".to_owned()
+            } else if !is_voter {
+                "this node doesn't vote".to_owned()
+            } else if let Some(via) = &id.meta.joined_via {
+                format!(
+                    "this node has applied no version yet and grants votes only to the node it joined through ({via})"
+                )
+            } else {
+                "this node has applied no version yet and didn't record the node it joined through"
+                    .to_owned()
+            };
+            warn!(
+                asker = peer,
+                "cluster: refused a vote request from {peer}: {why}"
+            );
+        }
+        return Err(NOT_ELIGIBLE.into());
     }
-    let now = now_ms();
     let mut guard = cluster
         .election
         .lock()
@@ -323,10 +421,23 @@ fn dispatch(
                 let (c, tx) = (Arc::clone(cluster), tx.clone());
                 tokio::spawn(async move {
                     let body = serde_json::to_vec(&ask).unwrap_or_default();
-                    if let Ok(b) = c.call(&to, KIND, body, ASK_DEADLINE).await
-                        && let Ok(r) = serde_json::from_slice::<Reply>(&b)
-                    {
-                        let _ = tx.send((to, r)).await;
+                    match c.call(&to, KIND, body, ASK_DEADLINE).await {
+                        Ok(b) => {
+                            if let Ok(r) = serde_json::from_slice::<Reply>(&b) {
+                                let _ = tx.send((to, r)).await;
+                            }
+                        }
+                        // REQ: CLU-005 (ADR-228) — a refusal is logged, once a minute. Other errors
+                        // (no stream yet, no answer in time) are normal while peers connect.
+                        Err(e)
+                            if e == NOT_ELIGIBLE && log_due(&NOT_GRANTED_LOGGED, "", now_ms()) =>
+                        {
+                            warn!(
+                                voter = %to,
+                                "cluster: {to} refused a vote request from this node: it doesn't name this node as an eligible node (a voter that has applied no version grants votes only to the node it joined through)"
+                            );
+                        }
+                        Err(_) => {}
                     }
                 });
             }
@@ -481,3 +592,7 @@ mod tests {
         assert_eq!(recorded(), 2);
     }
 }
+
+#[cfg(test)]
+#[path = "failover_tests.rs"]
+mod vote_tests;
