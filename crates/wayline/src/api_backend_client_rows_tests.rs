@@ -724,6 +724,25 @@ async fn agt_004_a_device_outside_the_tokens_group_answers_like_an_unknown_strin
         "{outside} against {unknown}"
     );
     assert!(text(&ask("dev-a").await, "dev-a").contains("client_id_device_unsupported"));
+    // At privacy level 2 the shapes stay: the device outside the group is still the unknown
+    // string's 400, and the device the token is shown is `privacy_level`.
+    set_level(&n, 2);
+    let route = "/api/v1/queries?client=";
+    let unknown = like_unknown(
+        route,
+        raw(&n, &format!("{route}no-such-device"), &kids).await,
+        "no-such-device",
+    );
+    let outside = like_unknown(
+        route,
+        raw(&n, &format!("{route}dev-b"), &kids).await,
+        "dev-b",
+    );
+    assert_eq!(unknown.1, StatusCode::BAD_REQUEST, "{}", unknown.3);
+    assert_eq!(outside, unknown, "at level 2, a device outside the group");
+    let (status, _, body) = raw(&n, &format!("{route}dev-a"), &kids).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert!(body.contains("privacy_level"), "{body}");
 }
 
 // REQ: AGT-004 (ADR-231) — a group-restricted token sees the rows it saw before: the forced group
