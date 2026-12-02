@@ -24,7 +24,7 @@ use wayline_net::{DohStats, TcpStats, WorkerStats};
 use wayline_telemetry::Metrics;
 use wayline_telemetry::prom::{CONTENT_TYPE, PromWriter};
 use wayline_upstream::Router;
-use wayline_upstream::health::{Breaker, Outcome};
+use wayline_upstream::health::{Breaker, OpenCause, Outcome};
 
 /// Everything `/metrics` reads.
 #[derive(Debug)]
@@ -1714,6 +1714,21 @@ fn render_upstreams(w: &mut PromWriter, router: &Router) {
             Breaker::Open => 2,
         };
         w.sample("wayline_upstream_breaker_state", &[("upstream", name)], v);
+    }
+    // REQ: UPS-006, OBS-011 (ADR-232) — how often a breaker opened, by cause, over every
+    // upstream (the log line of an opening names the upstream). Both series are always there.
+    w.family(
+        "wayline_upstream_breaker_opens_total",
+        "counter",
+        "Times an upstream's circuit breaker opened, by cause: consecutive (failures in a row that its answers don't explain) or rate (more than half of its recent attempts failed).",
+    );
+    for (i, cause) in OpenCause::ALL.iter().enumerate() {
+        let n: u64 = snaps.iter().map(|(_, s)| s.opens[i]).sum();
+        w.sample(
+            "wayline_upstream_breaker_opens_total",
+            &[("cause", cause.label())],
+            n,
+        );
     }
     w.family(
         "wayline_upstream_latency_ewma_seconds",
