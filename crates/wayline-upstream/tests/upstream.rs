@@ -43,6 +43,9 @@ enum Fake {
         base: Duration,
         slow: Duration,
     },
+    /// Never answers names that start with `dead` (a zone whose servers drop every query) and
+    /// answers the others, the root's NS included, at once: an upstream that is up.
+    DeadNames,
 }
 
 fn answer(req: &[u8], rc: u16, tag: u8, tc: bool) -> Option<Vec<u8>> {
@@ -125,6 +128,13 @@ async fn fake(kind: Fake) -> SocketAddr {
                         let slow_name = req.get(12..17) == Some(b"\x04slow".as_slice());
                         tokio::time::sleep(if slow_name { slow } else { base }).await;
                         answer(&req, rcode::NOERROR, tag, false)
+                    }
+                    Fake::DeadNames => {
+                        if req.get(13..17) == Some(b"dead".as_slice()) {
+                            None
+                        } else {
+                            answer(&req, rcode::NOERROR, 1, false)
+                        }
                     }
                 };
                 if let Some(r) = resp {
@@ -925,6 +935,296 @@ async fn ups_006_a_check_leaves_a_closed_breaker_alone() {
     }
     assert_eq!(timeouts_of(&dead), 3);
     assert_eq!(dead.health.snapshot().breaker, Breaker::Open);
+}
+
+/// `name` as the given type.
+fn question_of(name: &str, qtype: u16) -> Question {
+    Question {
+        qtype,
+        ..question(name)
+    }
+}
+
+/// REQ: UPS-006 (ADR-232) — an upstream that is up isn't benched for names it can't resolve:
+/// three queries for names whose servers drop everything wait on it together, and it answers a
+/// fourth meanwhile. The three timeouts end together: they are no outage. Before, three
+/// timeouts ending at the same time were three failures in a row, and benched it.
+#[tokio::test]
+async fn ups_006_dead_names_asked_together_with_a_live_one_do_not_bench_the_upstream() {
+    let up = upstream(1, fake(Fake::DeadNames).await, 1);
+    let wait = Duration::from_millis(300);
+    let dead = [
+        question("dead1.example"),
+        question("dead2.example"),
+        question("dead3.example"),
+    ];
+    let alive = question("alive.example");
+    let (a, b, c, live) = tokio::join!(
+        up.exchange(&dead[0], wait),
+        up.exchange(&dead[1], wait),
+        up.exchange(&dead[2], wait),
+        async {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            up.exchange(&alive, wait).await
+        },
+    );
+    assert!(a.is_err() && b.is_err() && c.is_err());
+    assert!(live.is_ok());
+    assert_eq!(timeouts_of(&up), 3, "the timeouts are still counted");
+    assert_eq!(up.health.snapshot().breaker, Breaker::Closed);
+    assert_eq!(up.health.consecutive_failures(), 0);
+    assert_eq!(up.health.snapshot().opens, [0, 0]);
+}
+
+/// REQ: UPS-006 (ADR-232) — one name that the upstream can't resolve, asked as A, AAAA and HTTPS
+/// at once (what a stub resolver does), is one window, not three failures in a row, so it
+/// doesn't bench the upstream. The remaining case: the same name asked again, window after
+/// window, with no answer from the upstream in any of them (a client retrying a lookup that
+/// failed, on an upstream nothing else uses) is three windows in a row, and benches it, because
+/// that looks like an upstream that is down. On a node with other traffic, the answers to
+/// the other queries explain the windows.
+#[tokio::test]
+async fn ups_006_one_dead_name_in_three_types_is_one_window_and_three_windows_still_bench() {
+    let up = upstream(1, fake(Fake::DeadNames).await, 1);
+    let wait = Duration::from_millis(150);
+    let types = [
+        question_of("dead.example", rtype::A),
+        question_of("dead.example", 28),
+        question_of("dead.example", 65),
+    ];
+    let (a, aaaa, https) = tokio::join!(
+        up.exchange(&types[0], wait),
+        up.exchange(&types[1], wait),
+        up.exchange(&types[2], wait),
+    );
+    assert!(a.is_err() && aaaa.is_err() && https.is_err());
+    assert_eq!(timeouts_of(&up), 3);
+    assert_eq!(up.health.consecutive_failures(), 1, "one window");
+    assert_eq!(up.health.snapshot().breaker, Breaker::Closed);
+
+    // The client asks again after each failure: three windows in a row, nothing answered.
+    for _ in 0..2 {
+        let _ = up.exchange(&question("dead.example"), wait).await;
+    }
+    assert_eq!(timeouts_of(&up), 5);
+    assert_eq!(up.health.snapshot().breaker, Breaker::Open);
+    assert_eq!(up.health.snapshot().opens, [1, 0]);
+}
+
+/// REQ: UPS-006 (ADR-232) — a healthy upstream that answers other queries between the dead
+/// names isn't benched however many of them a client sends one after another: every window
+/// has an answer inside it.
+#[tokio::test]
+async fn ups_006_dead_names_one_after_another_between_answers_never_bench_the_upstream() {
+    let up = upstream(1, fake(Fake::DeadNames).await, 1);
+    let wait = Duration::from_millis(80);
+    let alive = question("alive.example");
+    for i in 0..6 {
+        let dead_name = question(&format!("dead{i}.example"));
+        let (dead, live, live_too) = tokio::join!(
+            up.exchange(&dead_name, wait),
+            async {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                up.exchange(&alive, wait).await
+            },
+            async {
+                tokio::time::sleep(Duration::from_millis(40)).await;
+                up.exchange(&alive, wait).await
+            },
+        );
+        assert!(dead.is_err() && live.is_ok() && live_too.is_ok());
+    }
+    assert_eq!(timeouts_of(&up), 6);
+    assert_eq!(up.health.consecutive_failures(), 0);
+    assert_eq!(up.health.snapshot().breaker, Breaker::Closed);
+}
+
+/// REQ: UPS-006 (ADR-198, ADR-232) — the check loop closes a benched upstream that queries
+/// keep reaching, as it closes an idle one: its check is the probe at the end of the backoff,
+/// and a query for a name the upstream can't resolve is not. Before, the loop looked only at
+/// upstreams nothing had used for 30 s, and the first query after the backoff was the probe: a
+/// dead name failed it, the backoff doubled, and a stream of such names held the upstream
+/// benched while it was up.
+#[tokio::test]
+async fn ups_006_the_check_loop_closes_a_benched_upstream_while_queries_keep_arriving() {
+    let up = upstream(1, fake(Fake::DeadNames).await, 1);
+    // Benched 9 s ago: the backoff runs out in a second.
+    bench(&up, Duration::from_secs(9));
+    let checks = tokio::spawn(wayline_upstream::active_health_checks(
+        vec![Arc::clone(&up)],
+        wayline_upstream::HEALTH_CHECK_INTERVAL,
+    ));
+    // The loop looks after the upstream before the queries begin, as it does from the start.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let g = Arc::new(Group::new("one", vec![Arc::clone(&up)], Strategy::Failover));
+    let queries = tokio::spawn({
+        let g = Arc::clone(&g);
+        async move {
+            // One query every 40 ms for as long as the test lasts (it aborts this task): 20 s.
+            for i in 0..500 {
+                let g = Arc::clone(&g);
+                tokio::spawn(async move {
+                    let _ = g
+                        .resolve(
+                            question(&format!("dead{i}.example")),
+                            Duration::from_millis(300),
+                        )
+                        .await;
+                });
+                tokio::time::sleep(Duration::from_millis(40)).await;
+            }
+        }
+    });
+    wait_until("the loop's check closes the breaker", 3, || {
+        up.health.snapshot().breaker == Breaker::Closed
+    })
+    .await;
+    queries.abort();
+    checks.abort();
+    assert_eq!(
+        up.health.snapshot().opens,
+        [1, 0],
+        "benched once, not again"
+    );
+}
+
+/// REQ: UPS-006 (ADR-198, ADR-232) — an upstream with no check loop (a draft upstream, no
+/// active checks) is probed by its first query once the backoff has run out, as before: a name
+/// it can't resolve fails the probe and doubles the backoff.
+#[tokio::test]
+async fn ups_006_without_a_check_loop_the_first_query_is_the_probe() {
+    let up = upstream(1, fake(Fake::DeadNames).await, 1);
+    bench(&up, Duration::from_secs(11));
+    let g = Group::new("one", vec![Arc::clone(&up)], Strategy::Failover);
+    let _ = g
+        .resolve(question("dead.example"), Duration::from_millis(300))
+        .await;
+    wait_until("the probe's failure is recorded", 2, || {
+        up.health.snapshot().breaker == Breaker::Open
+    })
+    .await;
+    let now = Instant::now();
+    assert_eq!(
+        up.health.admit(now + Duration::from_secs(15)),
+        Admission::No
+    );
+    assert_eq!(
+        up.health.admit(now + Duration::from_secs(21)),
+        Admission::Probe,
+        "the backoff is now 20 s"
+    );
+}
+
+/// Every `wayline_upstream` log line this thread writes, as text: the message, then the fields.
+#[derive(Clone, Default)]
+struct Lines(Arc<std::sync::Mutex<Vec<String>>>);
+
+impl tracing::Subscriber for Lines {
+    fn enabled(&self, meta: &tracing::Metadata<'_>) -> bool {
+        meta.target().starts_with("wayline_upstream")
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, event: &tracing::Event<'_>) {
+        struct Text(String);
+        impl tracing::field::Visit for Text {
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                use std::fmt::Write as _;
+                let _ = if field.name() == "message" {
+                    write!(self.0, "{value:?}")
+                } else {
+                    write!(self.0, " {}={value:?}", field.name())
+                };
+            }
+        }
+        let mut text = Text(String::new());
+        event.record(&mut text);
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(text.0);
+    }
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+/// Runs `f` on a runtime of its own with `lines` collecting the log, and returns what it wrote
+/// at the end.
+fn logged<F: std::future::Future<Output = ()>>(f: F) -> Vec<String> {
+    let lines = Lines::default();
+    tracing::subscriber::with_default(lines.clone(), || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(f);
+    });
+    lines
+        .0
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+}
+
+/// REQ: UPS-006, OBS-011 (ADR-232) — a breaker's opening is counted by cause and logged once:
+/// the upstream, the cause and the backoff. Failures that arrive while it is open, and the
+/// failed probe that opens it again, add no line and no count.
+#[test]
+fn obs_011_an_opening_is_counted_by_cause_and_logged_once() {
+    let lines = logged(async {
+        // Three timeouts one after another: three failures in a row.
+        let dead = upstream(7, fake(Fake::Blackhole).await, 1);
+        for _ in 0..3 {
+            let _ = dead
+                .exchange(&question("x.example"), Duration::from_millis(40))
+                .await;
+        }
+        assert_eq!(dead.health.snapshot().breaker, Breaker::Open);
+        assert_eq!(dead.health.snapshot().opens, [1, 0]);
+        // Attempts that were running meanwhile end: nothing more is reported.
+        for _ in 0..2 {
+            let _ = dead
+                .exchange(&question("x.example"), Duration::from_millis(40))
+                .await;
+        }
+        assert_eq!(dead.health.snapshot().opens, [1, 0]);
+
+        // Two of every three fail, never three in a row: the rate.
+        let half = upstream(8, fake(Fake::DeadNames).await, 1);
+        for i in 0..12 {
+            let name = if i % 3 == 0 { "alive" } else { "dead" };
+            let _ = half
+                .exchange(
+                    &question(&format!("{name}{i}.example")),
+                    Duration::from_millis(30),
+                )
+                .await;
+        }
+        assert_eq!(half.health.snapshot().breaker, Breaker::Open);
+        assert_eq!(half.health.snapshot().opens, [0, 1]);
+    });
+    let opened: Vec<&String> = lines
+        .iter()
+        .filter(|l| l.contains("circuit breaker opened"))
+        .collect();
+    assert_eq!(opened.len(), 2, "one line per opening: {lines:?}");
+    assert!(
+        opened[0].contains("upstream=u7")
+            && opened[0].contains("cause=\"consecutive\"")
+            && opened[0].contains("backoff_secs=10"),
+        "{}",
+        opened[0]
+    );
+    assert!(
+        opened[1].contains("upstream=u8")
+            && opened[1].contains("cause=\"rate\"")
+            && opened[1].contains("backoff_secs=10"),
+        "{}",
+        opened[1]
+    );
 }
 
 /// REQ: UPS-006 (ADR-165) — the client gets its answer at the query's deadline and doesn't wait
