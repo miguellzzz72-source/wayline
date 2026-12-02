@@ -1056,20 +1056,63 @@ def multi_summary(r):
 # base), with C (a copy of A) as the noise.
 CPU_SLACK_PCT = 1.0
 RSS_SLACK_KIB = 512
+# Rounds of each label at each level that a comparison needs, and the sets B must have stored at
+# privacy level 0 or 1 (a run that holds two slot closes holds two sets).
+RUNS_PER_LABEL = 3
+MIN_SETS_OF_B = 2
 # At privacy level 2 B's RSS must equal A's within the spread between A and its copy C: the spread
 # of a few runs can be nothing, so a quarter of a MiB (allocator and page granularity) is allowed on top.
 RSS_NOISE_KIB = 256
 
 
-def report_multi(results):
-    """The rules of the comparison over the runs of `multi` (each a dict as `cmd_multi` writes), grouped by
-    privacy level and label: every run passed; B's CPU is within the spread of A and C plus 1 %;
-    B's peak RSS is at most A's plus 512 KiB (level 0) and within the spread of A and C (level 2).
-    Returns (lines, failures)."""
+def binary_failures(results, rounds, min_sets):
+    """What shows that A, B and C are not the three binaries they are meant to be: the files (A and C the
+    same one, B another), the table of sets (B has it, at level 0 and 1 with `min_sets` sets or more; A
+    and C do not), and rounds enough of each label at each level. A B that is really A (a wrong copy),
+    or a single round, passes every number of the comparison and would pass it silently."""
+    out = []
     by = {}
     for r in results:
         by.setdefault((r["privacy_level"], r["label"]), []).append(r)
-    lines, failures = [], []
+    for (level, label), runs in sorted(by.items()):
+        if label in "ABC" and len(runs) < rounds:
+            out.append(f"level {level} {label}: {len(runs)} runs, {rounds} are needed (--rounds)")
+    hashes = {}
+    for label in "ABC":
+        mine = [r for r in results if r["label"] == label]
+        missing = [r for r in mine if not r.get("bin_sha256")]
+        for r in missing:
+            out.append(f"level {r['privacy_level']} {label} (round {r['params'].get('round')}): the result has no bin_sha256")
+        got = {r["bin_sha256"] for r in mine if r.get("bin_sha256")}
+        if len(got) > 1:
+            out.append(f"the {label} runs used {len(got)} different binaries")
+        hashes[label] = got
+    if len(hashes["A"]) == 1 and len(hashes["C"]) == 1 and hashes["A"] != hashes["C"]:
+        out.append("C is not a copy of A: their files differ")
+    if len(hashes["A"]) == 1 and hashes["A"] == hashes["B"]:
+        out.append("B is the same binary as A: the change is not under test")
+    for r in results:
+        where = f"level {r['privacy_level']} {r['label']} (round {r['params'].get('round')})"
+        held = r.get("client_sets") or {}
+        if r["label"] == "B":
+            if not held.get("available"):
+                out.append(f"{where}: B has no client_set table: it is not the build under test")
+            elif r["privacy_level"] < 2 and held.get("rows", 0) < min_sets:
+                out.append(f"{where}: {held.get('rows', 0)} stored sets, {min_sets} are needed at level {r['privacy_level']}")
+        elif r["label"] in ("A", "C") and held.get("available"):
+            out.append(f"{where}: {r['label']} has a client_set table: it is not the base build")
+    return out
+
+
+def report_multi(results, rounds=RUNS_PER_LABEL, min_sets=MIN_SETS_OF_B):
+    """The rules of the comparison over the runs of `multi` (each a dict as `cmd_multi` writes), grouped by
+    privacy level and label: A, B and C are the right binaries in `rounds` rounds each ([binary_failures]);
+    every run passed; B's CPU is within the spread of A and C plus 1 %; B's peak RSS is at most A's plus
+    512 KiB (level 0) and within the spread of A and C (level 2). Returns (lines, failures)."""
+    by = {}
+    for r in results:
+        by.setdefault((r["privacy_level"], r["label"]), []).append(r)
+    lines, failures = [], binary_failures(results, rounds, min_sets)
     for (level, label), runs in sorted(by.items()):
         bad = [r for r in runs if not r["pass"]]
         lines.append(f"level {level} {label}: {len(runs)} runs, {len(runs) - len(bad)} passed; CPU "
@@ -1101,7 +1144,7 @@ def cmd_multi_report(args):
     files = sorted(pathlib.Path(args.dir).glob("*-multi-*.json"))
     if not files:
         sys.exit(f"bench: no multi results in {args.dir}")
-    lines, failures = report_multi([json.loads(f.read_text()) for f in files])
+    lines, failures = report_multi([json.loads(f.read_text()) for f in files], args.rounds, args.min_sets)
     for line in lines:
         print(line, file=sys.stderr)
     for f in failures:
@@ -1349,6 +1392,12 @@ def main():
 
     ur = sub.add_parser("multi-report", help="OBS-041: the runs of `multi` in a directory (labels A, B, C) against the rules")
     ur.add_argument("dir", help="the --out of the runs")
+    ur.add_argument("--rounds", type=int, default=RUNS_PER_LABEL,
+                    help="runs of each label at each level that the directory must hold (default %(default)s; "
+                         "above the cap two or three)")
+    ur.add_argument("--min-sets", type=int, default=MIN_SETS_OF_B,
+                    help="sets B must have stored in each run at privacy level 0 and 1 (default %(default)s: a run "
+                         "that holds two slot closes; 0 for runs too short to close one)")
     ur.set_defaults(func=cmd_multi_report)
 
     c = sub.add_parser("compare", help="compare two results files")
