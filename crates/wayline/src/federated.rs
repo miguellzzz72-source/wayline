@@ -4393,11 +4393,12 @@ mod name_tests {
     }
 
     // REQ: OBS-003, OBS-001 (ADR-231, ADR-040) — the entry node names a peer's rows by their address
-    // alone: a row of the API carries no `client_ref`, and the entry node's history is of its own
-    // device list, so a device it has at `client_ref` 3 never names a peer's row. The proxy's row from
-    // a peer stays unnamed and untagged.
+    // alone. This test can't fail for the history: a row of the API carries no `client_ref`, and the
+    // entry node's history is read in `search_dir`, for its own directory only, so the property is by
+    // construction. What it pins is that `name_rows` takes an address, and nothing else, to name a
+    // row with: the proxy's row from a peer stays unnamed and untagged.
     #[test]
-    fn obs_003_a_peers_rows_are_not_named_by_the_entry_nodes_history() {
+    fn obs_003_a_peers_rows_reach_the_entry_node_named_by_address_alone() {
         let mut rows = vec![row("10.0.0.1", None)];
         name_rows(&mut rows, |ip| {
             (ip == IpAddr::from([10, 0, 0, 20])).then(|| "tv".to_owned())
