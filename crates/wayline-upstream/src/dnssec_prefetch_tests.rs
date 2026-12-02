@@ -252,3 +252,246 @@ fn dns_011_a_wait_for_another_leader_of_a_planned_key_is_not_given_up() {
         "a key the plan didn't claim"
     );
 }
+
+// REQ: NFR-004 (ADR-230) — the planner reads an upstream's answer before the validation library does,
+// and the release build aborts on a panic: whatever the bytes, it returns, plans at most twice a plan's
+// keys, and plans nothing from an answer that doesn't parse.
+
+/// A wire name, uncompressed.
+fn wname(name: &str) -> Vec<u8> {
+    let mut out = Vec::new();
+    for label in name.split('.').filter(|l| !l.is_empty()) {
+        out.push(u8::try_from(label.len()).unwrap());
+        out.extend(label.as_bytes());
+    }
+    out.push(0);
+    out
+}
+
+/// A record of class IN and TTL 300 at `owner` (wire form).
+fn rec(owner: &[u8], rtype: u16, rdata: &[u8]) -> Vec<u8> {
+    let mut out = owner.to_vec();
+    out.extend(rtype.to_be_bytes());
+    out.extend([0, 1, 0, 0, 1, 0x2c]);
+    out.extend(u16::try_from(rdata.len()).unwrap().to_be_bytes());
+    out.extend(rdata);
+    out
+}
+
+/// A NOERROR answer to `x.l.v.t. A` with `counts` (answers, authority, additional) in its header and
+/// `body` after the question.
+fn message(counts: [u16; 3], body: &[Vec<u8>]) -> Vec<u8> {
+    let mut m = vec![0x12, 0x34, 0x81, 0x80, 0, 1];
+    for c in counts {
+        m.extend(c.to_be_bytes());
+    }
+    m.extend(wname("x.l.v.t"));
+    m.extend([0, 1, 0, 1]);
+    for r in body {
+        m.extend(r);
+    }
+    m
+}
+
+/// The offset of the first record of [`message`].
+fn first_record() -> usize {
+    12 + wname("x.l.v.t").len() + 4
+}
+
+/// What the planner makes of `answer` to `x.l.v.t. A`, with its keys' count checked.
+fn planned_keys(answer: &[u8]) -> Vec<(NameBuf, u16)> {
+    let own = (
+        NameBuf::from_presentation("x.l.v.t").unwrap(),
+        wayline_proto::rtype::A,
+    );
+    let keys: Vec<(NameBuf, u16)> = plan_keys(answer, &own, 8)
+        .iter()
+        .map(|c| (*c.key.name(), c.key.qtype()))
+        .collect();
+    assert!(keys.len() <= 2 * PREFETCH_PLAN_KEYS, "{} keys", keys.len());
+    keys
+}
+
+/// [`planned_keys`]' count.
+fn planned(answer: &[u8]) -> usize {
+    planned_keys(answer).len()
+}
+
+/// The unsigned NS record set of the plain referral: `l.v.t.`.
+fn ns_at(owner: &[u8]) -> Vec<u8> {
+    rec(owner, 2, &wname("ns.l.v.t"))
+}
+
+/// REQ: NFR-004 (ADR-230) — names the wire format forbids plan nothing: a pointer to itself, to a later
+/// byte, to one that points forward in turn, past the message; label types 0x40 and 0x80; a name of 257
+/// bytes. The plain referral plans its three keys.
+#[test]
+fn nfr_004_the_planner_plans_nothing_from_names_the_wire_forbids() {
+    let plain = message([0, 1, 0], &[ns_at(&wname("l.v.t"))]);
+    assert_eq!(planned(&plain), 3, "the plain referral");
+    let q = first_record();
+    let to = |at: usize| -> Vec<u8> {
+        let [h, l] = u16::try_from(at).unwrap().to_be_bytes();
+        vec![0xC0 | h, l]
+    };
+    for owner in [
+        to(q),
+        to(q + 40),
+        to(0x3FFF),
+        vec![0x40, b'a', 0],
+        vec![0x80, b'a', 0],
+    ] {
+        let m = message([0, 1, 0], &[ns_at(&owner)]);
+        assert_eq!(planned(&m), 0, "owner {owner:02x?}");
+    }
+    // Two records whose owners point at each other.
+    let size = ns_at(&to(0)).len();
+    let looping = message([0, 2, 0], &[ns_at(&to(q + size)), ns_at(&to(q))]);
+    assert_eq!(planned(&looping), 0, "pointers in a loop");
+    // 128 labels of one byte: 257 bytes, one more than a name has.
+    let long = wname(&["a"; 128].join("."));
+    assert_eq!(long.len(), 257);
+    assert_eq!(
+        planned(&message([0, 1, 0], &[ns_at(&long)])),
+        0,
+        "257 bytes"
+    );
+}
+
+/// REQ: NFR-004 (ADR-230) — lengths that don't hold: a record whose data runs past the message, a
+/// length of 65,535, counts above the records there are, the message cut at every length, and a
+/// signature too short to name the type it covers (0 and 1 byte) plan nothing; counts below the records
+/// there are, and bytes after the last record, plan what the records say.
+#[test]
+fn nfr_004_the_planner_plans_nothing_from_lengths_that_do_not_hold() {
+    let owner = wname("l.v.t");
+    let good = message([0, 1, 0], &[ns_at(&owner)]);
+    let mut over = good.clone();
+    over.truncate(good.len() - 3);
+    assert_eq!(planned(&over), 0, "data past the end");
+    let mut huge = good.clone();
+    let at = good.len() - wname("ns.l.v.t").len() - 2;
+    huge[at..at + 2].copy_from_slice(&[0xFF, 0xFF]);
+    assert_eq!(planned(&huge), 0, "a length of 65,535");
+    assert_eq!(
+        planned(&message([0, 5, 0], &[ns_at(&owner)])),
+        0,
+        "five records counted, one there"
+    );
+    assert_eq!(
+        planned(&message([9, 1, 0], &[ns_at(&owner)])),
+        0,
+        "nine answers counted"
+    );
+    for n in 0..good.len() {
+        let _ = planned(&good[..n]);
+    }
+    for short in [0usize, 1] {
+        let m = message(
+            [0, 2, 0],
+            &[ns_at(&owner), rec(&owner, 46, &vec![0; short])],
+        );
+        assert_eq!(planned(&m), 0, "a signature of {short} bytes");
+    }
+    let mut after = good.clone();
+    after.extend([0xDE, 0xAD, 0xBE, 0xEF]);
+    assert_eq!(planned(&after), 3, "bytes after the last record");
+    assert_eq!(
+        planned(&message([0, 0, 0], &[ns_at(&owner)])),
+        planned(&message([0, 0, 0], &[])),
+        "counts below the records there are"
+    );
+}
+
+/// REQ: NFR-004 (ADR-230) — an answer with more record sets or signatures than the planner reads (64)
+/// plans nothing, 64 of them are read and plan at most twice a plan's keys; an owner of 127 labels
+/// (255 bytes, a name's longest) plans at most that many keys too.
+#[test]
+fn nfr_004_the_planner_reads_at_most_64_sets_and_64_signatures() {
+    let sets = |n: usize| -> Vec<Vec<u8>> {
+        (0..n)
+            .map(|i| ns_at(&wname(&format!("n{i}.v.t"))))
+            .collect()
+    };
+    let count = |n: usize| u16::try_from(n).unwrap();
+    assert_eq!(
+        planned(&message([0, count(65), 0], &sets(65))),
+        0,
+        "65 sets"
+    );
+    assert_eq!(
+        planned(&message([0, count(64), 0], &sets(64))),
+        2 * PREFETCH_PLAN_KEYS,
+        "64 sets: the keys are capped"
+    );
+    let owner = wname("l.v.t");
+    let sigs =
+        |n: usize| -> Vec<Vec<u8>> { (0..n).map(|_| rec(&owner, 46, &[0, 2, 0, 0])).collect() };
+    assert_eq!(
+        planned(&message([0, count(65), 0], &sigs(65))),
+        0,
+        "65 signatures"
+    );
+    let _ = planned(&message([0, count(64), 0], &sigs(64)));
+    let deep = wname(&["a"; 127].join("."));
+    assert_eq!(deep.len(), 255);
+    assert_eq!(
+        planned(&message([0, 1, 0], &[ns_at(&deep)])),
+        2 * PREFETCH_PLAN_KEYS,
+        "127 labels: the walk up is capped"
+    );
+}
+
+/// REQ: NFR-004 (ADR-230) — an OPT record in the answer section is no reason to fail; an owner in
+/// capitals names the same set as its signature's in lower case (the plan is the lower case one's:
+/// nothing, the set being signed).
+#[test]
+fn nfr_004_the_planner_skips_a_misplaced_opt_and_reads_names_in_any_case() {
+    let owner = wname("l.v.t");
+    let opt = rec(&[0], 41, &[]);
+    let _ = planned(&message([1, 1, 0], &[opt, ns_at(&owner)]));
+    let caps = wname("L.V.T");
+    let signed = |set: &[u8]| message([0, 2, 0], &[ns_at(set), rec(&owner, 46, &[0, 2, 0, 0])]);
+    assert_eq!(
+        planned_keys(&signed(&caps)),
+        planned_keys(&signed(&owner)),
+        "a name in capitals is the same name"
+    );
+}
+
+/// REQ: NFR-004 (ADR-230) — every byte of an answer set to each value that changes the meaning of one
+/// (a zero length, label types, pointers, 0xFF) plans no more than twice a plan's keys and doesn't panic.
+#[test]
+fn nfr_004_the_planner_survives_every_byte_changed() {
+    let owner = wname("l.v.t");
+    let base = message(
+        [1, 2, 1],
+        &[
+            rec(&wname("x.l.v.t"), 1, &[192, 0, 2, 1]),
+            ns_at(&owner),
+            rec(&owner, 46, &[0, 2, 8, 2, 0, 0, 1, 44, 0, 0, 0, 0]),
+            rec(&[0], 41, &[]),
+        ],
+    );
+    let _ = planned(&base);
+    for i in 0..base.len() {
+        for b in [0x00, 0x01, 0x3F, 0x40, 0x80, 0xBF, 0xC0, 0xFF] {
+            let mut m = base.clone();
+            m[i] = b;
+            let _ = planned(&m);
+        }
+    }
+}
+
+/// REQ: NFR-004 — the fuzz target's seed (`fuzz/seeds/prefetch_plan/`) is a real input: its first byte
+/// picks `x.l.v.t. A` and 8 free slots of the proof, and the answer is the plain referral, which
+/// plans `l.v.t. NS`.
+#[test]
+fn nfr_004_the_prefetch_plan_seed_is_a_real_answer() {
+    let seed = include_bytes!("../../../fuzz/seeds/prefetch_plan/unsigned-ns-referral");
+    let (&pick, answer) = seed.split_first().unwrap();
+    assert_eq!(pick, 0x80);
+    let keys = planned_keys(answer);
+    let l = NameBuf::from_presentation("l.v.t").unwrap();
+    assert!(keys.contains(&(l, wayline_proto::rtype::NS)), "{keys:?}");
+}
