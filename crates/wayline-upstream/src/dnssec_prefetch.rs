@@ -39,7 +39,9 @@ use crate::dnssec::{
     DENIAL_PROOF_LEAVES, GroupHandle, PrefetchResult, PrefetchType, QuestionKind, Stats, left,
     unix_now_u32, upstream_failure, validator_question,
 };
-use crate::dnssec_questions::{Fetched, Kept, Key, Leader, Lookup, assess};
+use crate::dnssec_questions::{
+    Fetched, Kept, Key, Leader, Lookup, MAX_ANSWER, QuestionCache, assess,
+};
 
 /// Questions one validation has in flight at once (and so permits of the pool it holds at most).
 pub(crate) const PREFETCH_WINDOW: usize = 8;
@@ -54,6 +56,9 @@ pub(crate) const PREFETCH_MIN_LEFT: Duration = crate::dnssec::MIN_RETRY;
 /// The ancestors of an owner whose NS the walk asks for have at least this many labels (the owner
 /// itself whatever it has): a top-level domain is left to the library.
 pub(crate) const PREFETCH_NS_MIN_LABELS: usize = 2;
+/// The bytes of answers a plan holds that the cache doesn't keep, for its validation's own ask of
+/// the key (each at most [`MAX_ANSWER`]): an answer beyond is dropped, and the library asks for itself.
+pub(crate) const PREFETCH_STASH_BYTES: usize = 16 * 1024;
 
 /// A key to claim, and what it is for (the metrics' type).
 #[derive(Debug, Clone, Copy)]
@@ -127,11 +132,14 @@ impl PlanSlot {
 }
 
 impl Drop for PlanSlot {
-    /// A validation dropped before it ended (its future was cancelled) ends its plan in doubt: what
-    /// is still out isn't kept.
+    /// A validation dropped before it ended (its future was cancelled) ends its plan in doubt, as a
+    /// validation that ended bogus does: what is still out isn't kept, and what the plan kept is
+    /// dropped from the question cache (a synchronous call under the cache's lock, which no code
+    /// that could drop a validation holds).
     fn drop(&mut self) {
         if let Some(plan) = self.plan.get_mut().take() {
-            let _ = plan.end(true);
+            let ended = plan.end(true);
+            plan.cache.forget(&ended.kept);
         }
     }
 }
@@ -152,6 +160,8 @@ enum Phase {
 struct Claimed {
     key: Key,
     ty: PrefetchType,
+    /// The id of the cache's leader of the plan's question ([`Leader::id`]).
+    lead: u64,
     /// The library asked it, and found the plan's question (kept or in flight).
     used: bool,
 }
@@ -164,11 +174,15 @@ struct PlanState {
     claimed: Vec<Claimed>,
     /// What the plan's questions kept, by key and entry (a validation that ends in doubt drops it).
     kept: Vec<(Key, u64)>,
-    /// Keys whose question failed: a library ask that waited for one fails at once.
-    failed: Vec<Key>,
+    /// The leaders (their ids) of the plan's questions that failed: a library ask that waited for
+    /// one fails at once.
+    failed: Vec<u64>,
     /// Answers of the plan's questions that the cache doesn't keep (an empty NOERROR, a TTL of 0,
-    /// one too large), for the validation's own first ask of the key.
-    passed: Vec<(Key, Kept)>,
+    /// an expired signature), for the validation's own first ask of the key, with their sizes. At
+    /// most [`MAX_ANSWER`] each and [`PREFETCH_STASH_BYTES`] in all.
+    passed: Vec<(Key, Kept, usize)>,
+    /// The bytes of `passed`.
+    passed_bytes: usize,
     /// This plan's asked, used, skipped and late (the debug line), by [`PrefetchResult::index`].
     counts: [u32; 4],
 }
@@ -178,6 +192,8 @@ struct PlanState {
 pub(crate) struct Plan {
     state: Mutex<PlanState>,
     env: Env,
+    /// The question cache the plan's questions keep their answers in.
+    cache: Arc<QuestionCache>,
     /// Questions of this plan in flight (at most [`PREFETCH_WINDOW`]).
     window: AtomicUsize,
 }
@@ -203,7 +219,7 @@ impl Ended {
 }
 
 impl Plan {
-    fn new(env: &Env) -> Arc<Self> {
+    fn new(env: &Env, cache: &Arc<QuestionCache>) -> Arc<Self> {
         env.stats.prefetch_plans.fetch_add(1, Ordering::Relaxed);
         Arc::new(Self {
             state: Mutex::new(PlanState {
@@ -213,9 +229,11 @@ impl Plan {
                 kept: Vec::new(),
                 failed: Vec::new(),
                 passed: Vec::new(),
+                passed_bytes: 0,
                 counts: [0; 4],
             }),
             env: env.clone(),
+            cache: Arc::clone(cache),
             window: AtomicUsize::new(0),
         })
     }
@@ -258,19 +276,24 @@ impl Plan {
         self.env.stats.prefetch_count(ty, PrefetchResult::Used, 1);
     }
 
-    /// Whether a library ask that waited for the plan's question for `key` is to fail: that question
-    /// failed, or the wait ran out (`timed_out`) for a question the plan asked: it has been out as
-    /// long as the wait, which is the budget it was given, so it ends by now.
-    fn gave_up(&self, key: &Key, timed_out: bool) -> bool {
+    /// Whether a library ask that waited for the leader `lead` of `key` is to fail: `lead` is the
+    /// plan's own question for `key`, and it failed, or the wait ran out (`timed_out`): the question
+    /// has been out as long as the wait, which is the budget it was given, so it ends by now. A
+    /// question of another validation, or another asking of the key, is ADR-217's: the waiter asks
+    /// for itself.
+    fn gave_up(&self, key: &Key, lead: u64, timed_out: bool) -> bool {
         let st = self.state.lock();
-        st.failed.contains(key) || (timed_out && st.claimed.iter().any(|c| c.key == *key))
+        st.claimed.iter().any(|c| c.key == *key && c.lead == lead)
+            && (timed_out || st.failed.contains(&lead))
     }
 
     /// The answer of the plan's question for `key` that the cache didn't keep, once.
     fn take_passed(&self, key: &Key) -> Option<Kept> {
         let mut st = self.state.lock();
-        let i = st.passed.iter().position(|(k, _)| k == key)?;
-        Some(st.passed.swap_remove(i).1)
+        let i = st.passed.iter().position(|(k, ..)| k == key)?;
+        let (_, kept, len) = st.passed.swap_remove(i);
+        st.passed_bytes = st.passed_bytes.saturating_sub(len);
+        Some(kept)
     }
 
     /// Asks `led`'s question, and keeps or drops its answer ([`Self::settle`]).
@@ -293,7 +316,7 @@ impl Plan {
             .await
         {
             Err(_) => {
-                self.state.lock().failed.push(key);
+                self.state.lock().failed.push(leader.id());
                 // The leader goes: the entry with it, and whoever waits asks for itself.
                 drop(leader);
             }
@@ -323,8 +346,16 @@ impl Plan {
                 // REQ: NFR-001 (ADR-230) — an answer the cache doesn't keep is held for the
                 // validation's own first ask of the key: the library asks it later than the plan's
                 // question is answered, and would ask it again.
-                None if assess(fetched.bytes, fetched.unix).answered => {
-                    st.passed.push((*key, Kept::passing(fetched)));
+                // REQ: NFR-004 (ADR-230) — its bytes are bounded: an answer over `MAX_ANSWER`, or one
+                // that doesn't fit in the plan's `PREFETCH_STASH_BYTES`, is dropped, and the library
+                // asks it for itself.
+                None if assess(fetched.bytes, fetched.unix).answered
+                    && fetched.bytes.len() <= MAX_ANSWER
+                    && st.passed_bytes + fetched.bytes.len() <= PREFETCH_STASH_BYTES =>
+                {
+                    st.passed_bytes += fetched.bytes.len();
+                    st.passed
+                        .push((*key, Kept::passing(fetched), fetched.bytes.len()));
                 }
                 None => {}
             },
@@ -430,7 +461,7 @@ fn claim(env: &Env, plan: &mut Option<Arc<Plan>>, handle: &GroupHandle, cand: &C
     };
     let leader = match handle.lookup(&cand.key) {
         Lookup::Lead(leader) => leader,
-        Lookup::Hit(_) | Lookup::Wait(_) | Lookup::Ask => {
+        Lookup::Hit(_) | Lookup::Wait(..) | Lookup::Ask => {
             if let Some(p) = plan.as_ref() {
                 p.count(cand.ty, PrefetchResult::Skipped);
             } else {
@@ -440,7 +471,8 @@ fn claim(env: &Env, plan: &mut Option<Arc<Plan>>, handle: &GroupHandle, cand: &C
             return Claim::Held;
         }
     };
-    let p = plan.get_or_insert_with(|| Plan::new(env));
+    let p = plan.get_or_insert_with(|| Plan::new(env, handle.cache()));
+    let lead = leader.id();
     let window = window.or_else(|| WindowSlot::take(p));
     let mut st = p.state.lock();
     let Some(window) = window.filter(|_| st.phase == Phase::Running && st.claims_left > 0) else {
@@ -453,6 +485,7 @@ fn claim(env: &Env, plan: &mut Option<Arc<Plan>>, handle: &GroupHandle, cand: &C
     st.claimed.push(Claimed {
         key: cand.key,
         ty: cand.ty,
+        lead,
         used: false,
     });
     drop(st);
@@ -494,7 +527,9 @@ pub(crate) fn start(handle: &GroupHandle, answer: &[u8]) {
         }
         let mut rest: VecDeque<Candidate> = candidates.into();
         let mut first = Vec::new();
-        let mut plan = slot.plan.borrow_mut();
+        let Ok(mut plan) = slot.plan.try_borrow_mut() else {
+            return;
+        };
         while first.len() < PREFETCH_WINDOW {
             let Some(cand) = rest.front().copied() else {
                 break;
@@ -588,7 +623,9 @@ pub(crate) fn beside(handle: &GroupHandle, dnskey: &Key) {
         ) else {
             return;
         };
-        let mut plan = slot.plan.borrow_mut();
+        let Ok(mut plan) = slot.plan.try_borrow_mut() else {
+            return;
+        };
         match claim(&inputs.env, &mut plan, handle, &cand) {
             Claim::Led(led) => {
                 let Some(p) = plan.as_ref().map(Arc::clone) else {
@@ -633,16 +670,16 @@ pub(crate) fn take_passed(key: &Key) -> Option<Kept> {
     .flatten()
 }
 
-/// Whether a library ask that waited for the running validation's plan question for `key` and got
-/// nothing is to fail at once, as its own question would have (ADR-217's waiter asks again with its
-/// whole budget, which can outlast the lookup's share of the validation's deadline): the plan's
-/// question failed, or the wait ran out (`timed_out`) for a question of the plan.
-pub(crate) fn gave_up(key: &Key, timed_out: bool) -> bool {
+/// Whether a library ask that waited for the leader `lead` of `key` and got nothing is to fail at
+/// once, as its own question would have (ADR-217's waiter asks again with its whole budget, which can
+/// outlast the lookup's share of the validation's deadline): `lead` is the running validation's plan
+/// question for `key`, and it failed, or the wait ran out (`timed_out`).
+pub(crate) fn gave_up(key: &Key, lead: u64, timed_out: bool) -> bool {
     PLAN.try_with(|slot| {
         slot.plan
             .try_borrow()
             .ok()
-            .and_then(|p| p.as_ref().map(|p| p.gave_up(key, timed_out)))
+            .and_then(|p| p.as_ref().map(|p| p.gave_up(key, lead, timed_out)))
             .unwrap_or(false)
     })
     .unwrap_or(false)
