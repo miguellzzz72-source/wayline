@@ -2209,7 +2209,11 @@ export interface paths {
          *     filter does NOT match, add `nameNot`, `clientNot`, `statusNot`, `qtypeNot`, or `rcodeNot`
          *     (`=true`): `?name=doubleclick&nameNot=true&from=-1h` is every query in the last hour whose
          *     name does not contain `doubleclick`. A negated search reads every block the time range and
-         *     the other filters leave, so give a time range or another filter on a long log.
+         *     the other filters leave, so give a time range or another filter on a long log. A row of a
+         *     device recognized by client ID shows the device's name as `clientName`, with `byClientId`
+         *     true, and the address the query came from as `client`: only for a row this node wrote (not
+         *     one another node shipped here), and not at query-log privacy level 2 and above; searching
+         *     by such a device's name isn't available yet.
          */
         get: operations["queries"];
         put?: never;
@@ -6588,8 +6592,7 @@ export interface components {
                 /**
                  * @description For clients (REQ: OBS-001, API-010; ADR-218): a device recognized by client ID, counted
                  *     under its name whatever address its queries came from. `key` is then the device's name
-                 *     (give it as `client`); the query log, which keeps those addresses, can't be searched by it
-                 *     yet.
+                 *     (give it as `client`); the query log can't be searched by that name yet (its rows show it).
                  */
                 byClientId?: boolean;
                 byStatus?: components["schemas"]["ClientStatusCounts"] | null;
@@ -8104,12 +8107,25 @@ export interface components {
         QueryRow: {
             /** Format: int32 */
             answers: number;
-            /** @description Client address. */
+            /**
+             * @description REQ: OBS-001, API-010 (ADR-231) — `clientName` is a configured device that has a client ID,
+             *     found from this node's history of which device each number was: only for a row read from this
+             *     node's own query log (not a row another node shipped here), and not at query-log privacy
+             *     level 2 and above. A row older than the history, or from before the device had an ID, is not
+             *     named this way (it shows the address's name, if any). Absent when false.
+             */
+            byClientId?: boolean;
+            /**
+             * @description The address the query came from (for a device recognized by client ID behind a proxy or a
+             *     tunnel, the proxy's or the tunnel's).
+             */
             client: string;
             /**
              * @description The name shown for the client: a configured device's name, else what the router or mDNS
              *     reports for the address (or a Kubernetes workload's `namespace/kind/name`). Only a
              *     configured device's name works in a quick rule's `devices`; use the address for the others.
+             *     With `byClientId`, the device recognized by client ID that the query was recognized as, found
+             *     from this node's history of which device each number was; `client` stays the address.
              */
             clientName?: string | null;
             /** @description The client's primary group. */
@@ -9036,8 +9052,7 @@ export interface components {
             /**
              * @description For clients (REQ: OBS-001, API-010; ADR-218): a device recognized by client ID, counted
              *     under its name whatever address its queries came from. `key` is then the device's name
-             *     (give it as `client`); the query log, which keeps those addresses, can't be searched by it
-             *     yet.
+             *     (give it as `client`); the query log can't be searched by that name yet (its rows show it).
              */
             byClientId?: boolean;
             byStatus?: components["schemas"]["ClientStatusCounts"] | null;
@@ -10102,7 +10117,7 @@ export interface operations {
                     "application/json": components["schemas"]["Problem"];
                 };
             };
-            /** @description `client_id_device_unsupported`: a `client` condition names a device recognized by client ID (the query log keeps the addresses its queries came from); `client_id_given`: a client ID was given. */
+            /** @description `client_id_device_unsupported`: a `client` condition names a device recognized by client ID (the query log can't be read by such a name yet); `client_id_given`: a client ID was given. */
             422: {
                 headers: {
                     [name: string]: unknown;
@@ -11342,7 +11357,7 @@ export interface operations {
                     "application/json": components["schemas"]["Problem"];
                 };
             };
-            /** @description `privacy_level`: the query log's privacy level hides devices; `client_id_device_unsupported`: a device recognized by client ID (the query log keeps the addresses its queries came from); `client_id_given`: a client ID was given (a device is given by its name). */
+            /** @description `privacy_level`: the query log's privacy level hides devices; `client_id_device_unsupported`: a device recognized by client ID (the query log can't be read by such a name yet); `client_id_given`: a client ID was given (a device is given by its name). */
             422: {
                 headers: {
                     [name: string]: unknown;
@@ -13983,9 +13998,10 @@ export interface operations {
                  *     a device in that group is found by its name. A device that no node has an address to search
                  *     at (a network alone, or a MAC recognized nowhere now) is a 404; at query-log privacy level 2
                  *     and above every device's name is a 422 (`privacy_level`). A device recognized by client ID
-                 *     (keyed: an `id:` key and no wide network), given by its name, is refused with the reason
-                 *     (`client_id_device_unsupported`: the query log keeps the addresses its queries came from); a
-                 *     client ID itself too (`client_id_given`).
+                 *     (keyed: an `id:` key and no wide network) can't be given by its name yet: that is refused
+                 *     with the reason (`client_id_device_unsupported`; `privacy_level` at privacy level 2 and
+                 *     above), and its rows show its name in `clientName` (`byClientId`) and the address the query
+                 *     came from in `client`. A client ID itself is refused too (`client_id_given`).
                  */
                 client?: string;
                 /** @description Keep the rows from every client except `client`. Needs `client`. Default: false. */
@@ -14071,7 +14087,7 @@ export interface operations {
                     "application/json": components["schemas"]["Problem"];
                 };
             };
-            /** @description `client_id_device_unsupported`: `client` names a device recognized by client ID (the query log keeps the addresses its queries came from); `client_id_given`: a client ID was given; `privacy_level`: `client` names a device and the query log's privacy level (2 and above) hides clients. */
+            /** @description `client_id_device_unsupported`: `client` names a device recognized by client ID (the query log can't be read by such a name yet: its rows show the device's name, and the address each query came from); `client_id_given`: a client ID was given; `privacy_level`: `client` names a device and the query log's privacy level (2 and above) hides clients, where no row is named. */
             422: {
                 headers: {
                     [name: string]: unknown;
@@ -14156,7 +14172,7 @@ export interface operations {
                     "application/json": components["schemas"]["Problem"];
                 };
             };
-            /** @description `client_id_device_unsupported`: `client` names a device recognized by client ID (the stream shows the addresses its queries came from); `client_id_given`: a client ID was given. */
+            /** @description `client_id_device_unsupported`: `client` names a device recognized by client ID (the stream shows the addresses its queries came from, not the device's name); `client_id_given`: a client ID was given. */
             422: {
                 headers: {
                     [name: string]: unknown;
@@ -15208,7 +15224,7 @@ export interface operations {
                     "application/json": components["schemas"]["Problem"];
                 };
             };
-            /** @description `privacy_level`: the privacy level hides devices; `client_id_device_unsupported`: a device recognized by client ID (its flow is read from the query log, which keeps the addresses its queries came from); `client_id_given`: a client ID was given. */
+            /** @description `privacy_level`: the privacy level hides devices; `client_id_device_unsupported`: a device recognized by client ID (its flow is read from the query log, which can't be read by such a name yet); `client_id_given`: a client ID was given. */
             422: {
                 headers: {
                     [name: string]: unknown;
