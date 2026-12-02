@@ -23,7 +23,7 @@ use tracing::{info, warn};
 
 use crate::election::{Ask, Ballot, Elector, LEASE_MS, Out, Reply};
 use crate::net::Cluster;
-use crate::node::{Identity, Role};
+use crate::node::{BallotRead, Identity, Role};
 
 /// The vote RPC.
 pub const KIND: &str = "elect.ask";
@@ -118,16 +118,42 @@ pub fn log_registry_failure(e: &str) {
     }
 }
 
+/// When the failure to read this node's vote record was last logged.
+static BALLOT_UNREADABLE_LOG: OncePerMinute = OncePerMinute::new();
+
+/// REQ: CLU-005 (ADR-056) — logs that the vote record can't be read (`e` names the file and the
+/// error), once a minute at most by `gate`; whether it logged. `gate` and `now` are parameters so
+/// a test can use its own.
+fn log_ballot_unreadable(gate: &OncePerMinute, now: Instant, e: &str) -> bool {
+    let due = gate.due(now);
+    if due {
+        warn!("cluster: can't read this node's vote record, so it doesn't vote: {e}");
+    }
+    due
+}
+
 /// This node's ballot on this process's election clock ([`Ballot::adopt`]). A ballot moved
 /// from another clock is stored at once, so later reads don't extend its lease again.
-pub(crate) fn load_ballot(cluster: &Cluster, now: u64) -> Ballot {
-    let mut b = cluster.identity.ballot();
+///
+/// REQ: CLU-005 (ADR-056) — `Err` when the vote record can't be read (it is there, and isn't a
+/// vote record this node can use: [`BallotRead::Unreadable`]; the text names the file and the
+/// error, and is logged once a minute): this node can't tell what it voted before, so the caller
+/// must not vote. No file at all is a node that never voted: the empty ballot, as always.
+pub(crate) fn load_ballot(cluster: &Cluster, now: u64) -> Result<Ballot, String> {
+    let mut b = match cluster.identity.read_ballot() {
+        BallotRead::Missing => Ballot::default(),
+        BallotRead::Stored(b) => b,
+        BallotRead::Unreadable(e) => {
+            log_ballot_unreadable(&BALLOT_UNREADABLE_LOG, Instant::now(), &e);
+            return Err(e);
+        }
+    };
     if b.adopt(crate::clock::id(), now)
         && let Err(e) = cluster.identity.save_ballot(&b)
     {
         log_ballot_failure(&e);
     }
-    b
+    Ok(b)
 }
 
 /// Answers `peer`'s vote request. Without a running election (a witness, or a node in manual
@@ -171,7 +197,17 @@ pub fn answer(cluster: &Cluster, peer: &str, body: &[u8]) -> Result<Vec<u8>, Str
         let voted = vote_of(&el.ballot) != before;
         (reply, changed.then(|| el.ballot.clone()), voted)
     } else {
-        let mut b = load_ballot(cluster, now);
+        // REQ: CLU-005 (ADR-056) — with no election running the vote record is read for each
+        // ask, so a record that can't be read refuses every ask (a pre-vote too, at any epoch)
+        // until it reads again: this node can't tell what it voted before.
+        let mut b = match load_ballot(cluster, now) {
+            Ok(b) => b,
+            Err(e) => {
+                return Err(format!(
+                    "this node can't read its vote record, so it doesn't vote: {e}"
+                ));
+            }
+        };
         let before = b.clone();
         let reply = b.decide(&ask, now, (0, 0));
         let voted = vote_of(&b) != vote_of(&before);
@@ -299,12 +335,24 @@ fn step(cluster: &Cluster, id: &Identity, reply: Option<(String, Reply)>, now: u
         .as_ref()
         .is_none_or(|e| e.voters != voters || e.eligible != can_lead)
     {
-        let mut el = Elector::new(
-            &id.meta.node_id,
-            voters,
-            can_lead,
-            load_ballot(cluster, now),
-        );
+        // REQ: CLU-005 (ADR-056) — the election starts from the stored ballot. When the vote
+        // record can't be read (load_ballot logs it): a running election's ballot is still this
+        // node's vote record (every change of it was stored, or kept in memory when the store
+        // failed), so a new election for a changed voter list starts from that one; with none
+        // running (a restart) this node can't tell what it voted before, so it doesn't stand or
+        // vote: no election is built, and a primary doesn't publish. The next turn reads the
+        // file again, so it takes the election up by itself once the file reads.
+        let ballot = match load_ballot(cluster, now) {
+            Ok(b) => b,
+            Err(_) => match guard.as_ref() {
+                Some(running) => running.ballot.clone(),
+                None => {
+                    cluster.set_lease_ok(!cluster.is_primary());
+                    return Vec::new();
+                }
+            },
+        };
+        let mut el = Elector::new(&id.meta.node_id, voters, can_lead, ballot);
         // A primary that restarts resumes its epoch if its own ballot is for it.
         let (role, epoch) = cluster.role();
         if role == Role::Primary
@@ -562,5 +610,133 @@ mod tests {
         assert!(!gate.due(t0 + Duration::from_secs(61)));
         assert!(!gate.due(t0 + Duration::from_secs(119)));
         assert!(gate.due(t0 + Duration::from_secs(120)));
+    }
+
+    /// REQ: CLU-005 (ADR-056) — a vote record that can't be read is logged once a minute (it is
+    /// read at every ask, and at every turn of the election while no election runs).
+    #[test]
+    fn clu_005_an_unreadable_vote_record_is_logged_once_a_minute() {
+        let gate = OncePerMinute::new();
+        let t0 = Instant::now();
+        let e = "/data/cluster/ballot.json: Input/output error (os error 5)";
+        assert!(
+            log_ballot_unreadable(&gate, t0, e),
+            "the first one is logged"
+        );
+        assert!(!log_ballot_unreadable(
+            &gate,
+            t0 + Duration::from_secs(5),
+            e
+        ));
+        assert!(!log_ballot_unreadable(
+            &gate,
+            t0 + Duration::from_secs(59),
+            e
+        ));
+        assert!(log_ballot_unreadable(
+            &gate,
+            t0 + Duration::from_secs(60),
+            e
+        ));
+    }
+
+    /// A node in automatic failover (itself and two eligible nodes are the voters, it holds the
+    /// cluster key), as it is after a restart: no election is running yet.
+    fn auto_node(dir: &std::path::Path) -> Arc<Cluster> {
+        let id = Identity::init(dir, "home", vec!["https://127.0.0.1:1".into()], "k8s").unwrap();
+        id.save_registry(&registry_with(&id, &["node-c", "node-d"]))
+            .unwrap();
+        id.save_failover("auto").unwrap();
+        Cluster::new(id.reload(), "0.1.0")
+    }
+
+    /// `id`'s registry with `more` eligible nodes added.
+    fn registry_with(id: &Identity, more: &[&str]) -> Vec<crate::node::NodeRecord> {
+        let mut nodes = id.registry();
+        for node_id in more {
+            nodes.push(crate::node::NodeRecord {
+                node_id: (*node_id).into(),
+                site: "pi".into(),
+                eligible: true,
+                advertise: vec![],
+                joined: 1,
+                witness: false,
+                ephemeral: false,
+            });
+        }
+        nodes
+    }
+
+    /// `who` asks `voter` for its vote in `epoch` (from a node as far along as can be).
+    fn ask_for(voter: &Cluster, who: &str, epoch: u64) -> Result<Reply, String> {
+        let body = serde_json::to_vec(&Ask {
+            epoch,
+            candidate: who.into(),
+            round: epoch,
+            pre: false,
+            applied: (9, 9),
+        })
+        .unwrap();
+        answer(voter, who, &body).map(|b| serde_json::from_slice(&b).unwrap())
+    }
+
+    /// REQ: CLU-005 (ADR-056) — a restarted node whose vote record can't be read builds no
+    /// election: it can't tell what it voted before, so it doesn't stand (its own vote isn't
+    /// counted) and doesn't answer a vote request, and a primary doesn't publish; the turn
+    /// after the file reads again, the election is built.
+    #[test]
+    fn clu_005_a_restarted_node_with_an_unreadable_vote_record_builds_no_election() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = auto_node(dir.path());
+        let file = c.identity.dir.join("ballot.json");
+        assert!(c.is_primary(), "this node holds the cluster key");
+        std::fs::write(&file, b"\x00\xffnot a vote record").unwrap();
+        let outs = step(&c, &c.identity.reload(), None, crate::clock::now_ms());
+        assert!(outs.is_empty(), "nothing to send: {outs:?}");
+        assert!(c.election.lock().unwrap().is_none(), "no election is built");
+        assert!(
+            !c.may_publish(),
+            "a primary without a vote record doesn't publish"
+        );
+        let err = ask_for(&c, "node-c", 2).unwrap_err();
+        assert!(err.contains("can't read its vote record"), "{err}");
+        // The file is put right (here: removed, a node that never voted): the next turn builds
+        // the election.
+        std::fs::remove_file(&file).unwrap();
+        step(&c, &c.identity.reload(), None, crate::clock::now_ms());
+        assert!(
+            c.election.lock().unwrap().is_some(),
+            "the election is built"
+        );
+    }
+
+    /// REQ: CLU-005 (ADR-056) — a running election's ballot is this node's vote record (every
+    /// change of it was stored, or kept in memory when the store failed): when the file turns
+    /// unreadable and the voters change, the election is rebuilt for the new voters from that
+    /// ballot, not from an empty one, and it keeps answering from it.
+    #[test]
+    fn clu_005_a_running_election_keeps_its_vote_when_the_record_turns_unreadable() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = auto_node(dir.path());
+        step(&c, &c.identity.reload(), None, crate::clock::now_ms());
+        assert!(c.election.lock().unwrap().is_some());
+        assert!(ask_for(&c, "node-c", 2).unwrap().granted);
+        // The file is damaged, and a fourth voter joins.
+        let file = c.identity.dir.join("ballot.json");
+        std::fs::write(&file, b"\x00\xffnot a vote record").unwrap();
+        let id = c.identity.reload();
+        id.save_registry(&registry_with(&id, &["node-e"])).unwrap();
+        step(&c, &c.identity.reload(), None, crate::clock::now_ms());
+        {
+            let guard = c.election.lock().unwrap();
+            let el = guard.as_ref().unwrap();
+            assert_eq!(el.voters.len(), 4, "rebuilt for the new voters");
+            assert_eq!(
+                (el.ballot.epoch, el.ballot.candidate.as_str()),
+                (2, "node-c")
+            );
+        }
+        // It still answers from its ballot: another candidate in epoch 2 is refused.
+        assert!(!ask_for(&c, "node-d", 2).unwrap().granted);
     }
 }

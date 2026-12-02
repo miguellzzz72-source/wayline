@@ -21,6 +21,10 @@ struct Recorder {
     synced: RefCell<Vec<u64>>,
     /// The length of the file synced last, until it is renamed.
     pending: Cell<Option<u64>>,
+    /// How many files were read through the disk (kept apart from `calls`).
+    reads: Cell<usize>,
+    /// The error every read fails with, while it is set.
+    read_fault: RefCell<Option<std::io::ErrorKind>>,
 }
 
 /// A temporary file's name without its process and write numbers (`ballot.tmp.12.3` → `ballot.tmp`).
@@ -54,6 +58,16 @@ impl Recorder {
     /// The length of each file when it was synced, and forgets them.
     fn take_synced(&self) -> Vec<u64> {
         std::mem::take(&mut *self.synced.borrow_mut())
+    }
+
+    /// How many files were read since the last time, and forgets them.
+    fn take_reads(&self) -> usize {
+        self.reads.replace(0)
+    }
+
+    /// Makes every read fail with `kind` (`None`: they work again).
+    fn fail_reads(&self, kind: Option<std::io::ErrorKind>) {
+        *self.read_fault.borrow_mut() = kind;
     }
 
     /// Writes the call down; whether it is to fail.
@@ -111,6 +125,14 @@ impl Disk for Recorder {
             return Err(injected());
         }
         RealDisk.sync_dir(dir)
+    }
+
+    fn read_file(&self, path: &Path) -> std::io::Result<Vec<u8>> {
+        self.reads.set(self.reads.get() + 1);
+        if let Some(kind) = *self.read_fault.borrow() {
+            return Err(std::io::Error::new(kind, "injected read failure"));
+        }
+        RealDisk.read_file(path)
     }
 }
 
@@ -705,7 +727,7 @@ fn clu_005_the_first_write_after_a_restart_is_one_full_sequence_and_the_next_non
                 // As `step` builds the election on a restarted node: from the adopted ballot.
                 let me = c.identity.meta.node_id.clone();
                 let voters = vec![me.clone(), "node-c".to_owned(), "node-d".to_owned()];
-                let ballot = crate::failover::load_ballot(&c, crate::clock::now_ms());
+                let ballot = crate::failover::load_ballot(&c, crate::clock::now_ms()).unwrap();
                 *c.election.lock().unwrap() = Some(Elector::new(&me, voters, true, ballot));
             }
             assert!(ask(&c, "node-c", 2).unwrap().granted);
@@ -865,5 +887,84 @@ fn clu_005_a_voter_answers_again_once_its_vote_record_reads() {
         assert!(!other.granted, "{how}: node-c's vote is honoured");
         assert_eq!(other.epoch, 2);
         assert!(ask(&c, "node-c", 2).unwrap().granted, "{how}");
+    }
+}
+
+/// REQ: CLU-005 (ADR-056) — a read that fails for any reason but "no such file" (a permission, an
+/// I/O error, a timeout) is a vote record that can't be read, not a node that never voted: the
+/// voter refuses every ask while it fails, and answers (and honours its vote) when it works
+/// again. One read per ask, as before, and a read that finds no file is a new node.
+#[test]
+fn clu_005_a_read_error_is_not_a_missing_file() {
+    use std::io::ErrorKind::{InvalidData, NotFound, Other, PermissionDenied, TimedOut};
+    for kind in [PermissionDenied, Other, InvalidData, TimedOut] {
+        let dir = tempfile::tempdir().unwrap();
+        let c = voter(dir.path());
+        assert!(ask(&c, "node-c", 2).unwrap().granted, "the vote before");
+        let disk = Recorder::new();
+        disk.fail_reads(Some(kind));
+        with_disk(disk.clone(), || {
+            for (who, epoch, pre) in [
+                ("node-d", 5, true),
+                ("node-d", 5, false),
+                ("node-d", 2, false),
+            ] {
+                let err = ask_with(&c, who, epoch, pre).unwrap_err();
+                assert!(
+                    err.contains("injected read failure") && err.contains("ballot.json"),
+                    "{kind:?}: {err}"
+                );
+            }
+            assert_eq!(
+                disk.take_reads(),
+                3,
+                "{kind:?}: one read per ask, failing or not"
+            );
+            disk.fail_reads(None);
+            assert!(
+                !ask(&c, "node-d", 2).unwrap().granted,
+                "{kind:?}: the vote is honoured"
+            );
+            assert!(ask(&c, "node-c", 2).unwrap().granted, "{kind:?}");
+        });
+    }
+    // No such file at all: a node that never voted.
+    let dir = tempfile::tempdir().unwrap();
+    let c = voter(dir.path());
+    let disk = Recorder::new();
+    disk.fail_reads(Some(NotFound));
+    with_disk(disk, || {
+        assert!(ask(&c, "node-c", 2).unwrap().granted);
+    });
+}
+
+/// REQ: CLU-005 (ADR-056) — the vote record is read as often as it always was: once per ask
+/// without an election running, never with one (the election holds the ballot), and once when an
+/// election is built; a record that reads costs no read more than before.
+#[test]
+fn clu_005_the_vote_record_is_read_once_per_ask_without_an_election_and_never_with_one() {
+    for election_runs in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let c = voter(dir.path());
+        if election_runs {
+            start_election(&c);
+        }
+        let disk = Recorder::new();
+        with_disk(disk.clone(), || {
+            for epoch in [2, 2, 2] {
+                assert!(ask(&c, "node-c", epoch).unwrap().granted);
+            }
+            assert_eq!(
+                disk.take_reads(),
+                if election_runs { 0 } else { 3 },
+                "three asks, election running: {election_runs}"
+            );
+            crate::failover::load_ballot(&c, crate::clock::now_ms()).unwrap();
+            assert_eq!(
+                disk.take_reads(),
+                1,
+                "building an election reads the record once"
+            );
+        });
     }
 }

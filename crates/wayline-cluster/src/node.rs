@@ -186,6 +186,19 @@ pub enum TrustStep {
     Older,
 }
 
+/// REQ: CLU-005 (ADR-056) — what reading the vote record (`ballot.json`) found
+/// ([`Identity::read_ballot`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BallotRead {
+    /// There is no file: a node that never voted (a new one) starts from the empty ballot.
+    Missing,
+    /// The ballot the file holds.
+    Stored(crate::election::Ballot),
+    /// The file is there and can't be used. The text names the file and the error. A voter that
+    /// finds this doesn't vote: it can't tell what it voted before.
+    Unreadable(String),
+}
+
 /// A node's loaded identity.
 #[derive(Debug, Clone)]
 pub struct Identity {
@@ -209,8 +222,8 @@ pub(crate) fn write(path: &Path, data: &[u8], secret: bool) -> std::io::Result<(
 
 /// REQ: CLU-005 (ADR-056) — what a disk write does besides writing the bytes, as three calls the
 /// write makes in this order: sync the temporary file, rename it over the target, sync the
-/// directory. [`RealDisk`] does them; a test passes a double that records the order or fails one
-/// call (it sets the double with `TEST_DISK`).
+/// directory; and the read of the vote record. [`RealDisk`] does them; a test passes a double that
+/// records the order, counts the reads, or fails a call (it sets the double with `TEST_DISK`).
 pub(crate) trait Disk {
     /// Flushes the temporary file's data to the disk.
     fn sync_file(&self, file: &std::fs::File) -> std::io::Result<()>;
@@ -219,6 +232,9 @@ pub(crate) trait Disk {
     /// Flushes the directory entry the rename made (where the platform lets a directory be
     /// opened and synced).
     fn sync_dir(&self, dir: &Path) -> std::io::Result<()>;
+    /// Reads the whole of a file that is a regular file; anything else at that path (a
+    /// directory, a pipe) is an error, and is never opened.
+    fn read_file(&self, path: &Path) -> std::io::Result<Vec<u8>>;
 }
 
 /// The real disk.
@@ -246,6 +262,16 @@ impl Disk for RealDisk {
             let _ = dir;
             Ok(())
         }
+    }
+
+    fn read_file(&self, path: &Path) -> std::io::Result<Vec<u8>> {
+        if !std::fs::metadata(path)?.is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "not a regular file",
+            ));
+        }
+        std::fs::read(path)
     }
 }
 
@@ -822,12 +848,35 @@ impl Identity {
         write(&self.dir.join("cluster.json"), b.as_bytes(), false).map_err(|e| e.to_string())
     }
 
-    /// This node's election ballot (ADR-056): what it voted, and the lease it granted.
+    /// REQ: CLU-005 (ADR-056) — this node's election ballot as `ballot.json` holds it (what it
+    /// voted, and the lease it granted), told apart from a vote record that can't be used: a node
+    /// that never voted has no file ([`BallotRead::Missing`]); a file that can't be read (a
+    /// permission, an I/O error), isn't a regular file, or isn't a vote record (damaged, cut off)
+    /// is [`BallotRead::Unreadable`] and must not be taken for the empty ballot of a node that
+    /// never voted: such a node would vote again in an epoch it already voted in.
+    pub fn read_ballot(&self) -> BallotRead {
+        let path = self.dir.join("ballot.json");
+        let unreadable = |what: &dyn std::fmt::Display| {
+            BallotRead::Unreadable(format!("{}: {what}", path.display()))
+        };
+        let bytes = match on_disk(|disk| disk.read_file(&path)) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return BallotRead::Missing,
+            Err(e) => return unreadable(&e),
+        };
+        match serde_json::from_slice(&bytes) {
+            Ok(ballot) => BallotRead::Stored(ballot),
+            Err(e) => unreadable(&format_args!("not a vote record: {e}")),
+        }
+    }
+
+    /// The stored ballot, or the empty one when there is none or it can't be used: for what only
+    /// looks at it (a display, a test). A voter reads with [`Self::read_ballot`].
     pub fn ballot(&self) -> crate::election::Ballot {
-        std::fs::read(self.dir.join("ballot.json"))
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default()
+        match self.read_ballot() {
+            BallotRead::Stored(ballot) => ballot,
+            BallotRead::Missing | BallotRead::Unreadable(_) => crate::election::Ballot::default(),
+        }
     }
 
     /// REQ: CLU-005 (ADR-056) — whether this process has stored the vote in `b` (its epoch and
