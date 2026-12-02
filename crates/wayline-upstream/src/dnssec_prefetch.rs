@@ -289,7 +289,7 @@ impl Plan {
         // own would have been (the library's ask that finds this one is a hit).
         self.env.stats.question_cache_misses[kind.index()].fetch_add(1, Ordering::Relaxed);
         match handle
-            .fetch(&question, kind, handle.budget().min(left_now))
+            .fetch(&question, kind, handle.budget().min(left_now), true)
             .await
         {
             Err(_) => {

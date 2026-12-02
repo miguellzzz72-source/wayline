@@ -210,7 +210,7 @@ impl Group {
     /// member, so they never add client latency. SERVFAIL/REFUSED answers are kept as a
     /// fallback while other members are tried.
     pub async fn resolve(&self, q: Question, budget: Duration) -> Result<Answer, ResolveError> {
-        self.resolve_without(q, budget, None).await
+        self.resolve_without(q, budget, None, false).await
     }
 
     /// REQ: UPS-006, DNS-011 (ADR-201) — whether a member other than `id` has a closed breaker
@@ -227,6 +227,10 @@ impl Group {
     ///
     /// REQ: NFR-001 — `q` by value, as `resolve` takes it, moved in from there:
     /// the path that doesn't validate copies the question no more than it did before.
+    ///
+    /// REQ: UPS-006, DNS-011 (ADR-230) — `speculative`: a question asked ahead of the one that needs
+    /// it (a validation's plan): what its attempts come to is told to each member's health
+    /// without their failures counting against the member (`Health::record_speculative`).
     #[allow(clippy::too_many_lines)] // the attempt loop of `resolve`, unchanged
     #[allow(clippy::large_types_passed_by_value)] // see above: a reference would add a copy
     pub(crate) async fn resolve_without(
@@ -234,6 +238,7 @@ impl Group {
         q: Question,
         budget: Duration,
         without: Option<u16>,
+        speculative: bool,
     ) -> Result<Answer, ResolveError> {
         let start = Instant::now();
         let order = self.attempt_order(start, without);
@@ -269,7 +274,7 @@ impl Group {
             } else {
                 up.hedge_delay()
             };
-            set.spawn(async move { (up.id, up.exchange(&q, timeout).await) });
+            set.spawn(async move { (up.id, up.exchange_as(&q, timeout, speculative).await) });
             Some((delay, hedge_now))
         };
 

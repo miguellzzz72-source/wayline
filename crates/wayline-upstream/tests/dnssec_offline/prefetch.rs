@@ -5,6 +5,7 @@
 
 use super::*;
 use wayline_upstream::dnssec::{PrefetchResult, PrefetchType};
+use wayline_upstream::health::Breaker;
 
 /// A UDP question for `name` `qtype` sent from a socket of its own to `server`: the time it took
 /// to be answered, and the answer's response code.
@@ -2032,4 +2033,87 @@ async fn dns_011_offline_prefetch_a_ds_held_past_the_budget_leaves_the_verdict_c
             "{what}: within two budgets, took {took:?}"
         );
     }
+}
+
+/// Eight NS names at `v.t.` that the relay holds for 1.5 s, longer than any budget of these tests.
+const HELD_EIGHT: [&str; 8] = [
+    "h1.v.t.", "h2.v.t.", "h3.v.t.", "h4.v.t.", "h5.v.t.", "h6.v.t.", "h7.v.t.", "h8.v.t.",
+];
+
+/// REQ: UPS-006, DNS-011, NFR-004 (ADR-230) — what questions asked ahead come to is the member's
+/// health too, but their failures are not held against it: one cold query whose plan asks eight NS
+/// questions that all time out at the member is eight timeouts at once (three in a row open a
+/// breaker, for 10 s and longer), and the member is no less healthy for it. The member counts the
+/// eight failures (the metrics show them), its breaker stays closed, and no failure is consecutive.
+#[tokio::test]
+async fn dns_011_offline_prefetch_questions_asked_ahead_that_time_out_leave_the_breaker_closed() {
+    let z = Arc::new(zone());
+    let server = serve(Arc::clone(&z), Arc::new(AtomicUsize::new(0))).await;
+    let counts = Arc::default();
+    let hold = HELD_EIGHT
+        .iter()
+        .map(|name| (*name, RecordType::NS, 1_500))
+        .collect();
+    let relay = member_lagged(server, as_served(), recording(&counts, hold)).await;
+    let keys: Vec<(&str, u16)> = HELD_EIGHT
+        .iter()
+        .map(|name| (name.trim_end_matches('.'), rtype::NS))
+        .collect();
+    let (v, stats, _dir) = planning(&z, &keys);
+    let g = group_at(&[relay.addr], Strategy::Failover);
+    let r = v
+        .resolve(
+            &g,
+            question("a", rtype::A),
+            Duration::from_millis(400),
+            true,
+            false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(r.verdict, Verdict::Secure);
+    assert!(v.wait_prefetch_idle(Duration::from_secs(5)).await);
+    // The attempts that outlived their questions end at their own timeouts.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        prefetch_counts(&stats, PrefetchType::Ns)[0],
+        8,
+        "the plan asked all eight"
+    );
+    let health = &g.members()[0].health;
+    let snapshot = health.snapshot();
+    assert_eq!(snapshot.failures, 8, "the member counts the eight timeouts");
+    assert_eq!(health.consecutive_failures(), 0, "none of them in a row");
+    assert_eq!(
+        snapshot.breaker,
+        Breaker::Closed,
+        "and its breaker is closed"
+    );
+}
+
+/// REQ: UPS-006 (ADR-230) — a real question's timeouts count against the member exactly as before:
+/// three in a row open the breaker (the same relay, the same hold, asked through the group).
+#[tokio::test]
+async fn dns_011_offline_real_questions_that_time_out_still_open_the_breaker() {
+    let z = Arc::new(zone());
+    let server = serve(Arc::clone(&z), Arc::new(AtomicUsize::new(0))).await;
+    let counts = Arc::default();
+    let hold = vec![("h1.v.t.", RecordType::NS, 1_500)];
+    let relay = member_lagged(server, as_served(), recording(&counts, hold)).await;
+    let g = group_at(&[relay.addr], Strategy::Failover);
+    for _ in 0..3 {
+        let r = g
+            .resolve(question("h1.v.t", rtype::NS), Duration::from_millis(150))
+            .await;
+        assert!(r.is_err(), "held past the budget");
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let health = &g.members()[0].health;
+    let snapshot = health.snapshot();
+    assert_eq!(snapshot.failures, 3, "the three timeouts counted");
+    assert_eq!(
+        snapshot.breaker,
+        Breaker::Open,
+        "and three in a row open it"
+    );
 }
