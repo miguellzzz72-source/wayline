@@ -706,7 +706,10 @@ mod tests {
         let gate = Mutex::new(LogEvery::default());
         let t0 = 1_000;
         let e = "/data/cluster/ballot.json: Input/output error (os error 5)";
-        assert!(log_ballot_unreadable(&gate, t0, e), "the first one is logged");
+        assert!(
+            log_ballot_unreadable(&gate, t0, e),
+            "the first one is logged"
+        );
         assert!(!log_ballot_unreadable(&gate, t0 + 5_000, e));
         assert!(!log_ballot_unreadable(&gate, t0 + 59_000, e));
         assert!(log_ballot_unreadable(&gate, t0 + 60_000, e));
