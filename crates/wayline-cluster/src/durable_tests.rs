@@ -4,6 +4,8 @@
 //! synced, then renamed, then the directory is synced, all before the write returns.
 
 use super::*;
+use crate::election::{Ask, Ballot, Elector, Reply};
+use crate::net::Cluster;
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -168,4 +170,222 @@ fn clu_005_a_failed_directory_sync_is_the_writes_error() {
     assert_eq!(err.to_string(), "injected failure");
     assert_eq!(disk.take().len(), 3);
     assert_eq!(std::fs::read(&target).unwrap(), b"new");
+}
+
+// ---- the vote record and the registry, through the failover answer and the identity ----
+
+/// Runs `run` with `disk` as this thread's disk for the ballot and the registry.
+fn with_disk<R>(disk: Rc<dyn Disk>, run: impl FnOnce() -> R) -> R {
+    struct Restore;
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            TEST_DISK.with(|d| *d.borrow_mut() = None);
+        }
+    }
+    TEST_DISK.with(|d| *d.borrow_mut() = Some(disk));
+    let _restore = Restore;
+    run()
+}
+
+fn record(id: &str) -> NodeRecord {
+    NodeRecord {
+        node_id: id.into(),
+        site: "pi".into(),
+        eligible: true,
+        advertise: vec![],
+        joined: 1,
+        witness: false,
+        ephemeral: false,
+    }
+}
+
+/// The calls of one durable write of `file` through `tmp`: what the ballot and the registry both
+/// must make.
+fn durable(tmp: &str, file: &str) -> Vec<String> {
+    vec![
+        "sync_file".to_owned(),
+        format!("rename {tmp} {file}"),
+        "sync_dir cluster".to_owned(),
+    ]
+}
+
+/// A node that has joined a cluster of itself and two eligible candidates, `node-c` and `node-d`,
+/// with a ballot already on this process's election clock (reading it rewrites nothing).
+fn voter(dir: &Path) -> Arc<Cluster> {
+    let id = Identity::init(dir, "home", vec!["https://127.0.0.1:1".into()], "k8s").unwrap();
+    let mut nodes = id.registry();
+    nodes.push(record("node-c"));
+    nodes.push(record("node-d"));
+    id.save_registry(&nodes).unwrap();
+    id.save_ballot(&Ballot {
+        clock: crate::clock::id(),
+        ..Ballot::default()
+    })
+    .unwrap();
+    Cluster::new(id, "0.1.0")
+}
+
+/// Starts the election on `voter`, as `step` does when automatic failover is on.
+fn start_election(voter: &Cluster) {
+    let me = voter.identity.meta.node_id.clone();
+    let voters = vec![me.clone(), "node-c".to_owned(), "node-d".to_owned()];
+    let el = Elector::new(&me, voters, true, voter.identity.ballot());
+    *voter.election.lock().unwrap() = Some(el);
+}
+
+/// `who` asks `voter` for its vote in `epoch`.
+fn ask(voter: &Cluster, who: &str, epoch: u64) -> Result<Reply, String> {
+    let body = serde_json::to_vec(&Ask {
+        epoch,
+        candidate: who.into(),
+        round: epoch,
+        pre: false,
+        applied: (0, 0),
+    })
+    .unwrap();
+    crate::failover::answer(voter, who, &body).map(|b| serde_json::from_slice(&b).unwrap())
+}
+
+/// REQ: CLU-005 (ADR-056) — a node stores the vote it gives (the file synced, renamed, the
+/// directory synced) before it answers, and the answer is the one it gave before.
+#[test]
+fn clu_005_a_vote_is_stored_durably_before_it_is_answered() {
+    for election_runs in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let c = voter(dir.path());
+        if election_runs {
+            start_election(&c);
+        }
+        let disk = Recorder::new();
+        let reply = with_disk(disk.clone(), || ask(&c, "node-c", 2));
+        assert_eq!(
+            reply,
+            Ok(Reply {
+                round: 2,
+                granted: true,
+                epoch: 2
+            }),
+            "election running: {election_runs}"
+        );
+        assert_eq!(
+            disk.take(),
+            durable("ballot.tmp", "ballot.json"),
+            "election running: {election_runs}"
+        );
+        assert_eq!(c.identity.ballot().candidate, "node-c");
+    }
+}
+
+/// REQ: CLU-005 (ADR-056) — when the vote can't be stored durably (the directory sync fails),
+/// the answer is an error and no vote leaves the node; another candidate in that epoch is
+/// refused meanwhile, and the same candidate's retry is granted once the write works, and stored
+/// durably then.
+#[test]
+fn clu_005_a_vote_that_could_not_be_stored_is_not_answered_and_a_retry_is() {
+    for election_runs in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let c = voter(dir.path());
+        if election_runs {
+            start_election(&c);
+        }
+        let disk = Recorder::failing("sync_dir");
+        with_disk(disk.clone(), || {
+            let err = ask(&c, "node-c", 2).unwrap_err();
+            assert!(err.contains("injected"), "{err}");
+            let other = ask(&c, "node-d", 2).unwrap();
+            assert!(!other.granted, "election running: {election_runs}");
+            disk.take();
+            let retry = ask(&c, "node-c", 2).unwrap();
+            assert!(retry.granted, "election running: {election_runs}");
+            assert_eq!(
+                disk.take(),
+                durable("ballot.tmp", "ballot.json"),
+                "election running: {election_runs}"
+            );
+        });
+    }
+}
+
+/// REQ: CLU-005 (ADR-056) — only a new vote (another epoch or candidate) pays for the directory
+/// sync: a lease renewal of the vote already stored is written as it always was (file synced,
+/// renamed).
+#[test]
+fn clu_005_a_renewal_of_a_stored_vote_adds_no_directory_sync() {
+    let dir = tempfile::tempdir().unwrap();
+    let id = Identity::init(dir.path(), "home", vec![], "k8s").unwrap();
+    let vote = |epoch, who: &str, lease| Ballot {
+        epoch,
+        candidate: who.into(),
+        lease_until_ms: lease,
+        clock: 7,
+    };
+    let disk = Recorder::new();
+    with_disk(disk.clone(), || {
+        id.save_ballot(&vote(2, "node-c", 1_000)).unwrap();
+        assert_eq!(
+            disk.take(),
+            durable("ballot.tmp", "ballot.json"),
+            "a new vote"
+        );
+        for lease in [6_000, 11_000, 16_000] {
+            id.save_ballot(&vote(2, "node-c", lease)).unwrap();
+            assert_eq!(
+                disk.take(),
+                ["sync_file", "rename ballot.tmp ballot.json"],
+                "a renewal"
+            );
+        }
+        id.save_ballot(&vote(3, "node-d", 30_000)).unwrap();
+        assert_eq!(
+            disk.take(),
+            durable("ballot.tmp", "ballot.json"),
+            "a new epoch"
+        );
+    });
+}
+
+/// REQ: CLU-001, CLU-005 — the member registry is stored durably on every write: the file synced,
+/// renamed, the directory synced (a change that leaves the registry as it is writes nothing).
+#[test]
+fn clu_005_the_registry_is_stored_durably() {
+    let dir = tempfile::tempdir().unwrap();
+    let id = Identity::init(dir.path(), "home", vec![], "k8s").unwrap();
+    let disk = Recorder::new();
+    with_disk(disk.clone(), || {
+        let mut nodes = id.registry();
+        nodes.push(record("node-c"));
+        id.save_registry(&nodes).unwrap();
+        assert_eq!(disk.take(), durable("nodes.tmp", "nodes.json"));
+        id.update_registry(|n| {
+            n.push(record("node-d"));
+            true
+        })
+        .unwrap();
+        assert_eq!(disk.take(), durable("nodes.tmp", "nodes.json"));
+        id.update_registry(|_| false).unwrap();
+        assert!(disk.take().is_empty());
+    });
+    assert_eq!(id.registry().len(), 3);
+}
+
+/// REQ: CLU-001 — a registry write whose sync fails is reported to the caller as before (an
+/// error string), and one that fails before the rename leaves the registry as it was.
+#[test]
+fn clu_005_a_registry_write_that_cannot_sync_is_reported() {
+    let dir = tempfile::tempdir().unwrap();
+    let id = Identity::init(dir.path(), "home", vec![], "k8s").unwrap();
+    let mut nodes = id.registry();
+    nodes.push(record("node-c"));
+    let disk = Recorder::failing("sync_dir");
+    let err = with_disk(disk, || id.save_registry(&nodes)).unwrap_err();
+    assert!(err.contains("injected"), "{err}");
+    let disk = Recorder::failing("sync_file");
+    nodes.push(record("node-d"));
+    let err = with_disk(disk, || id.save_registry(&nodes)).unwrap_err();
+    assert!(err.contains("injected"), "{err}");
+    assert_eq!(
+        id.registry().len(),
+        2,
+        "the registry before the failed sync is kept"
+    );
 }
