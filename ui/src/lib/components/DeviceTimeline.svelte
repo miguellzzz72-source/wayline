@@ -4,6 +4,7 @@
   // contacts, anomalies, blocked bursts) and the change markers. Lane labels open the query log.
   import { api, type S } from '../api';
   import { href } from '../router.svelte';
+  import { appLink } from '../routes';
   import { clock as hm, num, weekdayDate as day } from '../format';
   import ErrorNote from './ErrorNote.svelte';
   import { LABEL_W, LANE_H, LAT_H, draw, geometry, hit, spans, xOf, type Timeline } from '../timeline';
@@ -169,7 +170,7 @@
               <a
                 class="event {evShape[e.kind] ?? ''}"
                 style:left="{xOf(data, g, e.timeUnixSeconds)}px"
-                href={e.href}
+                href={appLink(e.href) ?? undefined}
                 title="{hm(e.timeUnixSeconds)} · {e.summary}"
                 data-testid="timeline-event"
                 data-kind={e.kind}

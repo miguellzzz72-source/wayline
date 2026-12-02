@@ -864,6 +864,9 @@ pub struct Aggregates {
     recent: RecentClients,
     /// REQ: API-005 (ADR-158) — per-client counts over the last hour, in 5-minute slots.
     last_hour: crate::last_hour::LastHour,
+    /// REQ: OBS-041 (ADR-225 decision 15) — the distinct-clients set of every closed 5-minute
+    /// slot of the last 48 hours, built from `last_hour` when a slot ends.
+    clients: crate::client_slots::ClientSlots,
     /// REQ: OBS-016 (T11.1) — answers slower than this (µs) count as `slow` in the time
     /// buckets: the latency objective's threshold (`[slo] latency_ms`).
     pub slo_latency_us: u64,
@@ -912,6 +915,11 @@ impl Aggregates {
             exported: Exported::default(),
             recent: RecentClients::default(),
             last_hour: crate::last_hour::LastHour::default(),
+            clients: crate::client_slots::ClientSlots::new(
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_secs()),
+            ),
             slo_latency_us: DEFAULT_SLO_LATENCY_US,
             latency_hist: true,
             internal: crate::internal::InternalNames::default(),
@@ -1007,8 +1015,62 @@ impl Aggregates {
         if level == 0 {
             self.record_as(r, internal);
         } else {
+            if level >= 2 {
+                // REQ: OBS-041 — the table holds the zero key for this slot from now on: it is
+                // never closed into a client set.
+                self.clients.hide_record(r);
+            }
             self.record_as(&crate::event::private(r, level), internal);
         }
+    }
+
+    /// REQ: OBS-041 (ADR-225 decision 15) — the aggregator thread's once-a-tick step: closes the
+    /// 5-minute slots that have ended into client sets, and takes the drop counter at the start
+    /// of a slot. At privacy level 2 and above it closes nothing, drops what it kept, and hides
+    /// the slot the clock is in (so a level that is raised and lowered again between two queries
+    /// still leaves that slot out). `dropped` is the total of events the rings dropped; it is
+    /// called only when a slot starts or closes, never every tick.
+    pub fn close_client_slots(&mut self, now_s: u64, level: u8, dropped: impl FnMut() -> u64) {
+        self.close_client_slots_with(now_s, level, crate::client_key::client_key, dropped);
+    }
+
+    /// [`Self::close_client_slots`] with the key given (the key is read only when a slot closes).
+    pub fn close_client_slots_with(
+        &mut self,
+        now_s: u64,
+        level: u8,
+        key: impl FnOnce() -> Option<crate::client_key::ClientKey>,
+        dropped: impl FnMut() -> u64,
+    ) {
+        if level >= 2 {
+            self.clients.hide_through(now_s / crate::last_hour::SLOT_S);
+            self.clients.forget();
+            return;
+        }
+        self.clients.close(&self.last_hour, now_s, key, dropped);
+    }
+
+    /// REQ: OBS-041 — the closed slots newer than `after` (all for `None`), oldest first: each
+    /// one's number (Unix seconds / 300), estimate, and set.
+    pub fn client_slots_since(&self, after: Option<u64>) -> Vec<crate::client_slots::ClosedSlot> {
+        self.clients.since(after)
+    }
+
+    /// REQ: OBS-041 — the ring of closed slots and its state.
+    pub fn client_slots(&self) -> &crate::client_slots::ClientSlots {
+        &self.clients
+    }
+
+    /// REQ: OBS-041 — the hub followed a step of the wall clock and the clock is at `now_s`: the
+    /// slot it is in may be missing the clients stamped before the step, so it closes `partial`.
+    pub fn client_slots_clock_step(&mut self, now_s: u64) {
+        self.clients.mark_partial(now_s / crate::last_hour::SLOT_S);
+    }
+
+    /// REQ: OBS-041 — for a test, or a process that learns its clock was set after it started:
+    /// the time this process started, which decides the slot closed `partial`.
+    pub fn set_client_slots_start(&mut self, started_s: u64) {
+        self.clients.set_start(started_s);
     }
 
     fn is_internal(&self, r: &Record) -> bool {

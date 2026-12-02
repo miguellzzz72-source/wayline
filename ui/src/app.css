@@ -46,6 +46,16 @@
   --hm-hatch: #9aa7b4;
   --side-hover: rgb(255 255 255 / 7%);
   --card-border: transparent;
+  /* REQ: OBS-040 — the Service health page: the identity of a node or an upstream in a chart, in a fixed order (validated for
+     colour-vision separation of adjacent pairs, and kept apart from the status colours), and one blue ramp for the latency
+     percentiles (p50, p95, p99). */
+  --cat-1: #3b6fb6;
+  --cat-2: #e0752d;
+  --cat-3: #7a5bd6;
+  --cat-4: #d65d93;
+  --seq-1: #6a93cf;
+  --seq-2: #3b6fb6;
+  --seq-3: #1f3f73;
   --mono: ui-monospace, 'SF Mono', 'Cascadia Mono', Menlo, Consolas, monospace;
   color-scheme: light;
 }
@@ -90,6 +100,13 @@
     --hm-hatch: #6b7c8c;
     --side-hover: rgb(255 255 255 / 6%);
     --card-border: #223140;
+    --cat-1: #6a9ee8;
+    --cat-2: #e07f3e;
+    --cat-3: #9f88ef;
+    --cat-4: #e8709f;
+    --seq-1: #4d72a9;
+    --seq-2: #6a9ee8;
+    --seq-3: #b9d2f6;
     color-scheme: dark;
   }
 }
@@ -133,6 +150,13 @@
   --hm-hatch: #6b7c8c;
   --side-hover: rgb(255 255 255 / 6%);
   --card-border: #223140;
+  --cat-1: #6a9ee8;
+  --cat-2: #e07f3e;
+  --cat-3: #9f88ef;
+  --cat-4: #e8709f;
+  --seq-1: #4d72a9;
+  --seq-2: #6a9ee8;
+  --seq-3: #b9d2f6;
   color-scheme: dark;
 }
 

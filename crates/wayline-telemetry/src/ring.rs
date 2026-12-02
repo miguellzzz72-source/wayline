@@ -316,6 +316,20 @@ impl Hub {
             .collect()
     }
 
+    /// REQ: OBS-041 — events the rings have dropped so far, summed without allocating (unlike
+    /// [`Self::ring_stats`], which copies every ring's name): the aggregator thread reads it
+    /// when a 5-minute slot starts and when it closes, to tell a slot that may be missing
+    /// clients.
+    pub fn dropped_total(&self) -> u64 {
+        self.stats
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .fold(0u64, |a, (_, s)| {
+                a.saturating_add(s.dropped.load(Ordering::Relaxed))
+            })
+    }
+
     /// The aggregates (live windows, top-K, histograms). Hold the guard briefly: the
     /// aggregator thread needs it every drain.
     pub fn aggregates(&self) -> MutexGuard<'_, Aggregates> {
@@ -342,7 +356,7 @@ impl Hub {
                 loop {
                     let done = flag.load(Ordering::Acquire);
                     let t = Instant::now();
-                    hub.resync_clock();
+                    let clock_stepped = hub.resync_clock().is_some();
                     {
                         let level = hub.privacy.load(Ordering::Relaxed);
                         let excluded = hub.exclusions();
@@ -377,6 +391,14 @@ impl Hub {
                                 analytics(&mut agg, &mut sink, k);
                             });
                         });
+                        // REQ: OBS-041 — the slots that ended become client sets (two integer
+                        // compares on a tick that closes none); at privacy level 2 and above
+                        // none, and the slot the clock is in is hidden.
+                        let now_s = hub.ts_us(Instant::now()) / 1_000_000;
+                        if clock_stepped {
+                            agg.client_slots_clock_step(now_s);
+                        }
+                        agg.close_client_slots(now_s, level, || hub.dropped_total());
                     }
                     if let Some(s) = sink.as_mut() {
                         s.tick(Instant::now());

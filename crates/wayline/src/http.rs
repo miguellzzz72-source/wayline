@@ -112,6 +112,9 @@ pub(crate) struct Sources {
     pub(crate) shadow: Arc<crate::shadow::Shadow>,
     /// REQ: OBS-017 (T11.6) — latency exemplars and the queries waiting to go out as traces.
     pub(crate) traces: Arc<crate::traces::Traces>,
+    /// REQ: OBS-001, OBS-004 (ADR-218) — the node's client-ID history as this process holds it:
+    /// which `client_ref` was which device when, the key to naming this node's own query-log rows.
+    pub(crate) client_history: Arc<crate::client_ids::History>,
 }
 
 impl Sources {
