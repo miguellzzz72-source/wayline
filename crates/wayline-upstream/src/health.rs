@@ -198,6 +198,9 @@ struct Inner {
     counted_until: Option<Instant>,
     /// An active check holds the half-open probe until then: its outcome alone settles it.
     check_until: Option<Instant>,
+    /// The last check that held the probe failed with an answer (REFUSED, FORMERR, SERVFAIL): the
+    /// upstream is up and fails the check's question, so a query is its next probe.
+    check_declined: bool,
     /// How many active check loops look after this upstream (a loop replaced on a reload
     /// overlaps with the one it replaces for a moment).
     watchers: u32,
@@ -229,6 +232,7 @@ impl Default for Health {
             last_answer: None,
             counted_until: None,
             check_until: None,
+            check_declined: false,
             watchers: 0,
             requests: 0,
             failures: 0,
@@ -256,13 +260,18 @@ impl Health {
     /// run out: a query isn't admitted to it as the probe, so the probe is the check's fixed
     /// question and not the first question of any name that comes. It is still tried as a last
     /// resort, as any benched upstream is. An upstream no loop looks after (no active checks,
-    /// a draft upstream) is probed by its first query, as before.
+    /// a draft upstream) is probed by its first query, as before; so is one whose last check
+    /// that held the probe was answered with a refusal (see `check_declined`: it is up, and the
+    /// check's question is not one it passes), so that it recovers on a node with queries.
     pub fn admit(&self, now: Instant) -> Admission {
         let mut h = self.0.lock();
         match h.breaker {
             Breaker::Closed => Admission::Yes,
             Breaker::Open => match h.open_until {
-                Some(t) if now >= t && !(h.watchers > 0 && now < t + CHECK_GRACE) => {
+                Some(t)
+                    if now >= t
+                        && !(h.watchers > 0 && !h.check_declined && now < t + CHECK_GRACE) =>
+                {
                     h.breaker = Breaker::HalfOpen;
                     h.probe_in_flight = true;
                     Admission::Probe
@@ -371,6 +380,36 @@ impl Inner {
         }
     }
 
+    /// The outcome of the half-open probe: a success closes the breaker, anything else opens it
+    /// again with the backoff doubled.
+    ///
+    /// REQ: UPS-006 (ADR-232) — an active check that fails with an answer (REFUSED, FORMERR or
+    /// SERVFAIL for its question) found the upstream up: the next probe is a query's, as it was
+    /// before checks took the probe, so that an upstream that fails the check's question still
+    /// recovers on a node with queries. A check that gets no answer keeps the check as the probe.
+    fn settle_probe(&mut self, a: &Finished) {
+        let now = a.ended;
+        self.probe_in_flight = false;
+        self.check_until = None;
+        if a.outcome == Outcome::Ok {
+            self.breaker = Breaker::Closed;
+            self.backoff = BASE_BACKOFF;
+            self.check_declined = false;
+            self.reset_window();
+        } else {
+            let next = (self.backoff * 2).min(MAX_BACKOFF);
+            self.backoff = next;
+            self.breaker = Breaker::Open;
+            self.open_until = Some(now + next);
+            if a.probe {
+                self.check_declined = matches!(
+                    a.outcome,
+                    Outcome::ServFail | Outcome::Refused | Outcome::OtherRcode
+                );
+            }
+        }
+    }
+
     /// One attempt. `ok` goes into the rolling window; `down` (a failure that isn't an answer,
     /// see [`Outcome::is_answer`]) is what counts toward the consecutive failures that open the
     /// breaker, and an attempt that was answered ends the streak.
@@ -399,8 +438,8 @@ impl Inner {
             // REQ: UPS-006 (ADR-232) — (a) a timeout that the upstream's own answer during the
             // attempt explains doesn't count; (b) a failure that started before the previous
             // counted one ended ran at the same time, and counts with it.
-            let explained = a.outcome == Outcome::Timeout
-                && self.last_answer.is_some_and(|t| t > a.started && t <= now);
+            let explained =
+                a.outcome == Outcome::Timeout && self.last_answer.is_some_and(|t| t > a.started);
             let overlaps = self.counted_until.is_some_and(|end| a.started < end);
             if !explained && !overlaps {
                 self.consecutive_failures += 1;
@@ -409,9 +448,10 @@ impl Inner {
         } else {
             self.consecutive_failures = 0;
         }
-        // Whatever it said, an upstream that answered is up.
+        // Whatever it said, an upstream that answered is up. The latest answer stays the latest
+        // when one that ended earlier is recorded later (records arrive in about end order).
         if ok || a.outcome.is_answer() {
-            self.last_answer = Some(now);
+            self.last_answer = Some(self.last_answer.map_or(now, |t| t.max(now)));
         }
         // A query's outcome doesn't settle a half-open breaker whose probe is an active check's.
         let held = !a.probe && self.check_until.is_some_and(|t| now < t);
@@ -422,18 +462,7 @@ impl Inner {
         match self.breaker {
             Breaker::HalfOpen if held => None,
             Breaker::HalfOpen => {
-                self.probe_in_flight = false;
-                self.check_until = None;
-                if ok {
-                    self.breaker = Breaker::Closed;
-                    self.backoff = BASE_BACKOFF;
-                    self.reset_window();
-                } else {
-                    let next = (self.backoff * 2).min(MAX_BACKOFF);
-                    self.backoff = next;
-                    self.breaker = Breaker::Open;
-                    self.open_until = Some(now + next);
-                }
+                self.settle_probe(a);
                 None
             }
             Breaker::Closed => {
@@ -1013,6 +1042,163 @@ mod tests {
         assert_eq!(h.admit(due), Admission::No);
         h.unwatch();
         assert_eq!(h.admit(due), Admission::Probe, "nobody looks after it now");
+    }
+
+    /// Ends a check that took the probe at `at` with `outcome`, 5 ms later.
+    fn check_ends(h: &Health, at: Instant, outcome: Outcome) -> Instant {
+        let ended = at + 5 * MS;
+        h.record_attempt(Finished {
+            outcome,
+            started: at,
+            ended,
+            latency: 5 * MS,
+            probe: true,
+        });
+        ended
+    }
+
+    /// REQ: UPS-006 (ADR-198, ADR-232) — an upstream whose check is answered but fails (REFUSED,
+    /// FORMERR or SERVFAIL for `. NS`: it is up, and a stub zone is what fits it) is probed by a
+    /// query at the end of its next backoff, as it was before checks took the probe, so it
+    /// recovers on a node with queries. A check that gets no answer keeps the check as the probe,
+    /// and the last check decides.
+    #[test]
+    fn ups_006_a_check_answered_with_a_refusal_releases_the_next_probe_to_a_query() {
+        let t = Instant::now();
+        let first = t + Duration::from_secs(11);
+        for refusal in [Outcome::Refused, Outcome::OtherRcode, Outcome::ServFail] {
+            let h = Health::default();
+            h.watch();
+            open_at(&h, t);
+            assert!(h.begin_check(first));
+            let end = check_ends(&h, first, refusal);
+            assert_eq!(h.snapshot().breaker, Breaker::Open);
+            let due = end + 2 * BASE_BACKOFF;
+            let early = end + (2 * BASE_BACKOFF).saturating_sub(2 * MS);
+            assert_eq!(h.admit(early), Admission::No, "{refusal:?}: not yet");
+            assert_eq!(
+                h.admit(due),
+                Admission::Probe,
+                "{refusal:?}: a query is the probe"
+            );
+        }
+
+        // No answer at all (silence, an error, a malformed answer): the check keeps the probe.
+        for silence in [Outcome::Timeout, Outcome::Network, Outcome::BadResponse] {
+            let h = Health::default();
+            h.watch();
+            open_at(&h, t);
+            assert!(h.begin_check(first));
+            let due = check_ends(&h, first, silence) + 2 * BASE_BACKOFF;
+            assert_eq!(
+                h.admit(due),
+                Admission::No,
+                "{silence:?}: left to the check"
+            );
+            assert!(h.check_due(due));
+        }
+
+        // The last check decides: a refusal, then silence, hands the probe back to the check.
+        let h = Health::default();
+        h.watch();
+        open_at(&h, t);
+        assert!(h.begin_check(first));
+        let due = check_ends(&h, first, Outcome::Refused) + 2 * BASE_BACKOFF;
+        assert!(h.begin_check(due), "a check may still take the probe first");
+        let due = check_ends(&h, due, Outcome::Timeout) + 4 * BASE_BACKOFF;
+        assert_eq!(h.admit(due), Admission::No);
+
+        // A success clears it: the next opening is the check's again.
+        let h = Health::default();
+        h.watch();
+        open_at(&h, t);
+        assert!(h.begin_check(first));
+        let due = check_ends(&h, first, Outcome::Refused) + 2 * BASE_BACKOFF;
+        assert_eq!(h.admit(due), Admission::Probe);
+        assert_eq!(ran(&h, Outcome::Ok, due, 0, 5), None);
+        assert_eq!(h.snapshot().breaker, Breaker::Closed);
+        open_at(&h, due);
+        let again = due + BASE_BACKOFF;
+        assert_eq!(h.admit(again), Admission::No, "the check's again");
+    }
+
+    /// REQ: UPS-006 (ADR-232) — the latest answer explains a timeout whatever order answers are
+    /// recorded in: one that ended earlier but is recorded later doesn't move it back, and one
+    /// stamped just after the timeout's end but recorded before it explains it too. Both only
+    /// add to what is explained, the direction in which a mistake costs nothing.
+    #[test]
+    fn ups_006_the_latest_answer_explains_a_timeout_in_whatever_order_answers_are_recorded() {
+        let t = Instant::now();
+        let h = Health::default();
+        ran(&h, Outcome::Ok, t, 480, 500);
+        ran(&h, Outcome::Ok, t, 90, 100);
+        ran(&h, Outcome::Timeout, t, 400, 2000);
+        assert_eq!(
+            h.consecutive_failures(),
+            0,
+            "the answer at 500 ms is still the latest"
+        );
+
+        let h = Health::default();
+        ran(&h, Outcome::Ok, t, 2000, 2005);
+        ran(&h, Outcome::Timeout, t, 100, 2000);
+        assert_eq!(
+            h.consecutive_failures(),
+            0,
+            "an answer stamped after its end explains it"
+        );
+
+        // An answer from before the attempt started explains nothing.
+        let h = Health::default();
+        ran(&h, Outcome::Ok, t, 0, 50);
+        ran(&h, Outcome::Timeout, t, 50, 2050);
+        assert_eq!(h.consecutive_failures(), 1);
+    }
+
+    /// Runs `pattern` (true: a timeout that an answer inside its window explains, false: an
+    /// answer) over 100 attempts, one ending every 100 ms, and returns the openings.
+    fn explained_stream(h: &Health, t: Instant, pattern: &[bool]) -> Vec<Opened> {
+        let mut opened = Vec::new();
+        let mut last_answer_end = 0;
+        for (i, &timeout) in (0u64..100).zip(pattern.iter().cycle()) {
+            let end = 100 * i + 100;
+            if timeout {
+                // Started before the latest answer ended: that answer is inside its window.
+                opened.extend(ran(h, Outcome::Timeout, t, last_answer_end - 5, end));
+            } else {
+                opened.extend(ran(h, Outcome::Ok, t, end - 10, end));
+                last_answer_end = end;
+            }
+        }
+        opened
+    }
+
+    /// REQ: UPS-006 (ADR-232) — what the rate rule still decides: an upstream whose timeouts are
+    /// all explained by its answers stays closed while it fails 40 % of what it is asked (it
+    /// answers the rest), and opens, by the rate, when it fails 60 %.
+    #[test]
+    fn ups_006_forty_percent_explained_timeouts_stay_closed_and_sixty_open_by_the_rate() {
+        let t = Instant::now();
+        let h = Health::default();
+        let opened = explained_stream(&h, t, &[false, true, false, true, false]);
+        assert!(
+            opened.is_empty(),
+            "40 %: never more than half of the window"
+        );
+        assert_eq!(h.snapshot().breaker, Breaker::Closed);
+        assert_eq!(h.consecutive_failures(), 0, "every timeout is explained");
+        assert_eq!(h.snapshot().opens, [0, 0]);
+
+        let h = Health::default();
+        let opened = explained_stream(&h, t, &[false, true, false, true, true]);
+        assert_eq!(
+            opened,
+            vec![Opened {
+                cause: OpenCause::Rate,
+                backoff: BASE_BACKOFF,
+            }]
+        );
+        assert_eq!(h.snapshot().opens, [0, 1]);
     }
 
     #[test]

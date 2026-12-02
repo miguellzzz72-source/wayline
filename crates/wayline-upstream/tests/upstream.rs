@@ -46,6 +46,9 @@ enum Fake {
     /// Never answers names that start with `dead` (a zone whose servers drop every query) and
     /// answers the others, the root's NS included, at once: an upstream that is up.
     DeadNames,
+    /// Answers REFUSED to the root's NS (what a health check asks) and everything else at once: a
+    /// forward that answers only names, which the docs say to make a stub zone.
+    RefusesRoot,
 }
 
 fn answer(req: &[u8], rc: u16, tag: u8, tc: bool) -> Option<Vec<u8>> {
@@ -132,6 +135,13 @@ async fn fake(kind: Fake) -> SocketAddr {
                     Fake::DeadNames => {
                         if req.get(13..17) == Some(b"dead".as_slice()) {
                             None
+                        } else {
+                            answer(&req, rcode::NOERROR, 1, false)
+                        }
+                    }
+                    Fake::RefusesRoot => {
+                        if req.get(12) == Some(&0) {
+                            answer(&req, rcode::REFUSED, 0, false)
                         } else {
                             answer(&req, rcode::NOERROR, 1, false)
                         }
@@ -1011,32 +1021,187 @@ async fn ups_006_one_dead_name_in_three_types_is_one_window_and_three_windows_st
     assert_eq!(up.health.snapshot().opens, [1, 0]);
 }
 
-/// REQ: UPS-006 (ADR-232) — a healthy upstream that answers other queries between the dead
-/// names isn't benched however many of them a client sends one after another: every window
-/// has an answer inside it.
+/// REQ: UPS-006 (ADR-232) — three dead names that start one after another (at 0, 100 and 200 ms)
+/// around one answer (at 250 ms, inside all three windows) don't bench an upstream that is up:
+/// each timeout is explained by that answer. Before, the answer came first and the three
+/// timeouts ended after it, at 300, 400 and 500 ms with nothing in between: three failures in a
+/// row, and the breaker opened.
 #[tokio::test]
-async fn ups_006_dead_names_one_after_another_between_answers_never_bench_the_upstream() {
+async fn ups_006_dead_names_started_one_after_another_around_an_answer_do_not_bench_the_upstream() {
     let up = upstream(1, fake(Fake::DeadNames).await, 1);
-    let wait = Duration::from_millis(80);
+    let wait = Duration::from_millis(300);
+    let dead = [
+        question("dead1.example"),
+        question("dead2.example"),
+        question("dead3.example"),
+    ];
     let alive = question("alive.example");
-    for i in 0..6 {
-        let dead_name = question(&format!("dead{i}.example"));
-        let (dead, live, live_too) = tokio::join!(
-            up.exchange(&dead_name, wait),
-            async {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-                up.exchange(&alive, wait).await
-            },
-            async {
-                tokio::time::sleep(Duration::from_millis(40)).await;
-                up.exchange(&alive, wait).await
-            },
-        );
-        assert!(dead.is_err() && live.is_ok() && live_too.is_ok());
-    }
-    assert_eq!(timeouts_of(&up), 6);
-    assert_eq!(up.health.consecutive_failures(), 0);
+    let (first, second, third, live) = tokio::join!(
+        up.exchange(&dead[0], wait),
+        async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            up.exchange(&dead[1], wait).await
+        },
+        async {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            up.exchange(&dead[2], wait).await
+        },
+        async {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            up.exchange(&alive, wait).await
+        },
+    );
+    assert!(first.is_err() && second.is_err() && third.is_err());
+    assert!(live.is_ok());
+    assert_eq!(
+        timeouts_of(&up),
+        3,
+        "all three are still counted as timeouts"
+    );
+    assert_eq!(
+        up.health.consecutive_failures(),
+        0,
+        "and none of them as a failure in a row"
+    );
     assert_eq!(up.health.snapshot().breaker, Breaker::Closed);
+    assert_eq!(up.health.snapshot().opens, [0, 0]);
+}
+
+/// A query every 250 ms at `g`, each its own task with `budget`, for 50 s or until aborted.
+fn stream(g: &Arc<Group>, budget: Duration) -> tokio::task::JoinHandle<()> {
+    let g = Arc::clone(g);
+    tokio::spawn(async move {
+        for i in 0..200 {
+            let g = Arc::clone(&g);
+            tokio::spawn(async move {
+                let _ = g.resolve(question(&format!("q{i}.example")), budget).await;
+            });
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    })
+}
+
+/// REQ: UPS-006 (ADR-232) — a member that answers nothing is still benched under a concurrent
+/// stream of queries, by the three windows one after another and not by the rate: the stream
+/// is slow enough (one query per 250 ms, attempts of 300 ms) that fewer than ten attempts have
+/// ended when the third window does, at about 1.3 s. Only one attempt per window counts; the
+/// rate would take 2.5 s. A rule that never counted overlapping attempts would fail this.
+#[tokio::test]
+async fn ups_006_a_silent_sole_member_under_a_concurrent_stream_is_benched_in_three_windows() {
+    let dead = upstream(1, fake(Fake::Blackhole).await, 1);
+    let g = Arc::new(Group::new(
+        "one",
+        vec![Arc::clone(&dead)],
+        Strategy::Failover,
+    ));
+    let queries = stream(&g, Duration::from_millis(300));
+    wait_until("three windows bench the silent member", 2, || {
+        dead.health.snapshot().breaker == Breaker::Open
+    })
+    .await;
+    queries.abort();
+    assert_eq!(
+        dead.health.snapshot().opens,
+        [1, 0],
+        "by three in a row, not by the rate"
+    );
+}
+
+/// REQ: UPS-006 (ADR-232) — the same for one member of two (`failover`, the silent one first):
+/// the other answers every query at once, the silent one's attempts of 400 ms run on in the
+/// background, and its breaker opens on the third window, at about 1.4 s, not by the rate
+/// (2.6 s); the member that answers stays closed.
+#[tokio::test]
+async fn ups_006_a_silent_member_of_two_under_a_concurrent_stream_is_benched_in_three_windows() {
+    let dead = upstream(1, fake(Fake::Blackhole).await, 1);
+    let live = upstream(2, fake(HEALTHY).await, 1);
+    let g = Arc::new(Group::new(
+        "two",
+        vec![Arc::clone(&dead), Arc::clone(&live)],
+        Strategy::Failover,
+    ));
+    let queries = stream(&g, Duration::from_secs(2));
+    wait_until("three windows bench the silent member", 2, || {
+        dead.health.snapshot().breaker == Breaker::Open
+    })
+    .await;
+    queries.abort();
+    assert_eq!(
+        dead.health.snapshot().opens,
+        [1, 0],
+        "by three in a row, not by the rate"
+    );
+    assert_eq!(live.health.snapshot().breaker, Breaker::Closed);
+    assert_eq!(live.health.snapshot().opens, [0, 0]);
+}
+
+/// REQ: UPS-006 (ADR-232) — the claim on an upstream that a check loop makes ends with the loop:
+/// while it runs, a query isn't admitted as the probe in the seconds after the backoff; once it
+/// is aborted (a reload that replaces it, a shutdown), the first query is the probe again.
+#[tokio::test]
+async fn ups_006_the_probe_goes_back_to_queries_when_the_check_loop_stops() {
+    let up = upstream(1, fake(Fake::Blackhole).await, 1);
+    // Benched 5 s ago: the backoff runs out in 5 s, and `then` is a second after that.
+    bench(&up, Duration::from_secs(5));
+    let checks = tokio::spawn(wayline_upstream::active_health_checks(
+        vec![Arc::clone(&up)],
+        wayline_upstream::HEALTH_CHECK_INTERVAL,
+    ));
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let then = Instant::now() + Duration::from_secs(6);
+    assert_eq!(up.health.admit(then), Admission::No, "left to the check");
+    checks.abort();
+    let _ = checks.await;
+    assert_eq!(
+        up.health.admit(then),
+        Admission::Probe,
+        "nobody looks after it now"
+    );
+}
+
+/// REQ: UPS-006 (ADR-198, ADR-232) — a forward that answers REFUSED to the check's question but
+/// answers names (what the docs call a server for a stub zone) isn't kept benched by the check
+/// loop on a node with queries: its check is answered, so at the end of the next backoff a query
+/// is the probe, and its answer closes the breaker. A member whose check gets no answer at all
+/// keeps the check as its probe.
+#[tokio::test]
+async fn ups_006_an_upstream_that_refuses_the_checks_question_is_closed_by_a_query() {
+    let refuser = upstream(1, fake(Fake::RefusesRoot).await, 1);
+    let silent = upstream(2, fake(Fake::Blackhole).await, 1);
+    bench(&refuser, Duration::from_secs(11));
+    bench(&silent, Duration::from_secs(11));
+    let checks = tokio::spawn(wayline_upstream::active_health_checks(
+        vec![Arc::clone(&refuser), Arc::clone(&silent)],
+        wayline_upstream::HEALTH_CHECK_INTERVAL,
+    ));
+    // The loop's first checks end: REFUSED for the one, a 400 ms timeout for the other. Each
+    // opens its breaker again with the backoff doubled to 20 s.
+    wait_until("both checks have ended", 3, || {
+        refuser.health.snapshot().requests == 4 && silent.health.snapshot().requests == 4
+    })
+    .await;
+    for up in [&refuser, &silent] {
+        assert_eq!(up.health.snapshot().breaker, Breaker::Open);
+    }
+
+    // The loop still looks after both: at the end of the backoff only the answered one takes a query.
+    let end_of_backoff = Instant::now() + Duration::from_secs(21);
+    assert_eq!(
+        silent.health.admit(end_of_backoff),
+        Admission::No,
+        "no answer to its check: the check keeps the probe"
+    );
+    assert_eq!(
+        refuser.health.admit(end_of_backoff),
+        Admission::Probe,
+        "its check was answered: a query is the probe"
+    );
+    refuser
+        .exchange(&question("x.example"), Duration::from_secs(1))
+        .await
+        .unwrap();
+    assert_eq!(refuser.health.snapshot().breaker, Breaker::Closed);
+    checks.abort();
 }
 
 /// REQ: UPS-006 (ADR-198, ADR-232) — the check loop closes a benched upstream that queries
