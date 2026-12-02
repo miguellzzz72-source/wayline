@@ -14,6 +14,8 @@ mod bootstrap;
 mod conn;
 pub mod dnscrypt;
 pub mod dnssec;
+/// REQ: DNS-011, NFR-001, NFR-004 (ADR-230)
+mod dnssec_prefetch;
 /// REQ: DNS-011, NFR-001 (ADR-217)
 mod dnssec_questions;
 mod doh;

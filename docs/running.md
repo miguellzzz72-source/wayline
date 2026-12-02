@@ -2012,6 +2012,41 @@ negative_trust_anchors = ["corp.example"]   # internal zones that aren't signed
   them. Every answer it serves is validated again, as a fresh one is; a validation that ends bogus,
   undecided or without an answer drops the answers it used, so the next one asks again; a client's
   own question always goes upstream; and a reload starts it empty (ADR-217).
+- **Questions asked together:** the first lookup of a name used to ask, one after another, the
+  questions of its walk: where each unsigned name of the answer lives in a zone (NS questions at the
+  name and at its parents) and, for each zone, its keys and then its DS. With `[dnssec] prefetch`
+  (on by default), the validator works those that don't depend on each other's answers out from the
+  question's own answer, as soon as it has arrived, and asks them together; the validation then
+  finds them in flight or answered. Every answer is checked as before: for upstreams whose answers
+  depend only on the question no verdict changes, only when its questions are asked; timing and
+  transient faults can make two runs differ, and so can a member that answers wrongly while another is
+  up, or an attempt timeout as long as the query budget (ADR-230).
+  - **Bounds:** at most 8 questions of one validation are out at once, a validation claims at most
+    16 keys, and a node has at most 32 questions of all its validations out at once; with none free
+    a validation asks one after another, as before, and nothing starts in the last 100 ms of the
+    validation's deadline. The bounds count questions, not packets: with `recursive://` upstreams a
+    question for a name several labels below its zone is up to 11 queries (a label at a time, RFC
+    9156) and, after a chain of referrals, up to 96 (the recursor's own cap), and a group that hedges
+    can send a question twice, so one validation sends up to 16 × 96 queries, at most 8 questions at
+    once. These questions sit outside `max_inflight`. Where the library would stop early (a failed
+    question at an unsigned owner), the plan has asked the owner's whole chain of parents: up to 16
+    times the questions of one cold query. A plan's questions that time out are counted in the
+    member's failures but don't open its breaker (the member's next attempt hands over to the next
+    member at once for 10 s, as it does after a failed question).
+  - **What isn't needed:** a question that its validation didn't end up asking ends within its
+    budget, detached from the validation, and its answer is kept for its TTL when the validation
+    ended with a verdict (secure or insecure) and dropped when it ended bogus, undecided or
+    without an answer (so is every answer that plan kept). `wayline_dnssec_prefetch_total{type,result}`
+    counts them (`asked`, `used`, `skipped`, `late`): `asked` minus `used` is the waste.
+  - **Cost:** the sum of `wayline_dnssec_question_seconds_total` can now add up to more than the
+    time of a validation, since questions wait together. Link-by-link validation of a CNAME chain
+    (below) stays one link after another, and a cache hit never reaches the validator.
+  - **Switching it off:** `prefetch = false` asks one after another, as before, from the next
+    reload on (validations already running finish as they were; nothing is flushed from the
+    cache). It isn't written while it is on, since the cluster shares `[dnssec]` and an older node
+    refuses a key it doesn't know: set `false` only once every node runs a build that knows the
+    key. After a reload the old validator's questions still out run to their end, up to 32 more
+    at once for a moment.
 - **A slow first lookup:** a validated miss waits as any miss does, the query budget plus
   100 ms (2.1 s by default). If its validation is still running then (a cold start with a
   slow upstream, or full recursion to distant servers), the client gets SERVFAIL with EDE 22

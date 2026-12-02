@@ -784,7 +784,7 @@ impl Upstream {
             return;
         }
         let _ = self
-            .attempt(&self.health_question(), self.attempt_timeout(), probe)
+            .attempt(&self.health_question(), self.attempt_timeout(), probe, false)
             .await;
     }
 
@@ -896,17 +896,31 @@ impl Upstream {
         q: &Question,
         timeout: Duration,
     ) -> Result<Vec<u8>, ExchangeError> {
-        self.attempt(q, timeout, false).await
+        self.attempt(q, timeout, false, false).await
+    }
+
+    /// REQ: UPS-006, DNS-011 (ADR-230) — [`Self::exchange`] for a question asked ahead of the one
+    /// that needs it (`speculative`): its failures are counted but don't count against the member
+    /// ([`Health::record_speculative`]).
+    pub(crate) async fn exchange_as(
+        &self,
+        q: &Question,
+        timeout: Duration,
+        speculative: bool,
+    ) -> Result<Vec<u8>, ExchangeError> {
+        self.attempt(q, timeout, false, speculative).await
     }
 
     /// [`Self::exchange`], for an active check that took the half-open probe (`probe`) or any
     /// other attempt: when it started goes to the health record with its outcome, so that
-    /// attempts that ran together are counted once (ADR-232).
+    /// attempts that ran together are counted once (ADR-232). `speculative`: see
+    /// [`Self::exchange_as`].
     async fn attempt(
         &self,
         q: &Question,
         timeout: Duration,
         probe: bool,
+        speculative: bool,
     ) -> Result<Vec<u8>, ExchangeError> {
         let start = Instant::now();
         let result = self.exchange_inner(q, timeout).await;
@@ -930,14 +944,19 @@ impl Upstream {
         } else {
             start.elapsed().max(timeout)
         };
-        let opened = self.health.record_attempt(Finished {
-            outcome,
-            started: start,
-            ended: Instant::now(),
-            latency,
-            probe,
-        });
-        self.note_opening(opened);
+        if speculative {
+            self.health
+                .record_speculative(outcome, latency, Instant::now());
+        } else {
+            let opened = self.health.record_attempt(Finished {
+                outcome,
+                started: start,
+                ended: Instant::now(),
+                latency,
+                probe,
+            });
+            self.note_opening(opened);
+        }
         result
     }
 

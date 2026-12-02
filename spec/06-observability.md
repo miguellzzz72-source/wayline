@@ -112,6 +112,9 @@ A custom, append-only columnar segment format optimized for "filter by time, cli
 | `wayline_dnssec_questions_total`, `wayline_dnssec_question_seconds_total` (OBS-001, DNS-011, ADR-216) | counter | `type` (`question`, `ns`, `ds`, `dnskey`, `soa`, `other`) |
 | `wayline_dnssec_question_cache_total` (DNS-011, ADR-217) | counter | `type` (`ns`, `ds`, `dnskey`, `soa`), `result` (`hit`, `miss`) |
 | `wayline_dnssec_question_cache_entries`, `wayline_dnssec_question_cache_bytes` (NFR-001, ADR-217) | gauge | |
+| `wayline_dnssec_prefetch_total` (OBS-001, NFR-001, ADR-230) | counter | `type` (`ns`, `ds`, `soa`), `result` (`asked`, `used`, `skipped`, `late`) |
+| `wayline_dnssec_prefetch_plans_total` (NFR-001, ADR-230) | counter | |
+| `wayline_dnssec_prefetch_in_flight` (NFR-004, ADR-230) | gauge | |
 
 ### Others
 - **OTLP (P1):** the same metric set via OTLP/HTTP; optional QueryEvent export as OTel logs.
