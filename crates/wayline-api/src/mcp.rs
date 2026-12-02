@@ -178,7 +178,7 @@ pub fn tools() -> Vec<Tool> {
             input_schema: || {
                 json!({"type": "object", "properties": {
                 "name": {"type": "string", "description": "Part of the queried name."},
-                "client": {"type": "string", "description": "Client IP or device name."},
+                "client": {"type": "string", "description": "Client IP, device name (searched at every address the device has, up to 64; `clientTruncated` in the answer says when more were left out), or Kubernetes workload (namespace/kind/name). With `group`, a device is found by its name only if it is in that group. A device with no address to search at (a network alone, or a MAC recognized nowhere now) is a 404 (not_found); at query-log privacy level 2 and above a device's name is refused (privacy_level)."},
                 "group": {"type": "string", "description": "Client group."},
                 "status": {"type": "string", "description": "blocked, cached, forwarded, local, refused, error, ..."},
                 "qtype": {"type": "string", "description": "A, AAAA, HTTPS, ..."},
@@ -252,7 +252,7 @@ pub fn tools() -> Vec<Tool> {
         },
         Tool {
             name: "get_client_profile",
-            description: "Read-only. A device's profile: its identity, groups, top domains this hour, its rhythm (per tracked domain, how regularly it's queried: the dominant period such as 'every 2.5 s' and its share), and its most recent queries (with latency and status). Give a device name or IP. Recent queries need the querylog:read scope; without it that part is reported as not allowed. A device recognized by client ID (DoT/DoH) is given by its name: its rhythm is its own, whatever addresses its queries came from; its recent queries are reported as not available yet (the query log keeps those addresses), and its IDs are never shown.",
+            description: "Read-only. A device's profile: its identity, groups, top domains this hour, its rhythm (per tracked domain, how regularly it's queried: the dominant period such as 'every 2.5 s' and its share), and its most recent and slowest queries (with latency and status), from every address the device has (up to 64; for a device named only by its MAC, where that MAC is recognized now; `clientTruncated` says when more were left out). Give a device name or IP. Recent queries need the querylog:read scope; without it that part is reported as not allowed. A device recognized by client ID (DoT/DoH) is given by its name: its rhythm is its own, whatever addresses its queries came from; its recent queries are reported as not available yet (the query log keeps those addresses), and its IDs are never shown.",
             input_schema: || {
                 json!({"type": "object", "properties": {
                 "client": {"type": "string", "description": "Device name (as in the device list) or IP."},
@@ -2807,9 +2807,12 @@ impl Mcp {
                 m.retain(|x| !x.as_str().is_some_and(crate::client_ids::is_id_value));
                 by_client_id = m.len() != before;
             }
-            // The query log filters by address: the IP given, or the device's first one; a
-            // Kubernetes workload (`ns/kind/name`) by its name (FLT-017); a device recognized by
-            // client ID by its name (which the query log refuses, with the reason).
+            // The query log is searched by the IP given; a Kubernetes workload (`ns/kind/name`) by
+            // its name (FLT-017); a device recognized by client ID by its name (which the query log
+            // refuses, with the reason); any other configured device by its name too (REQ: OBS-003,
+            // OBS-025, AGT-005, ADR-229): the query log searches every address it is looked up at,
+            // not the first of its keys alone. A device whose name reads as an address would be
+            // searched as that address: it keeps the first of its address keys, as it had.
             let ip = if by_client_id
                 || c.parse::<std::net::IpAddr>().is_ok()
                 || c.split('/').count() == 3
@@ -2818,15 +2821,23 @@ impl Mcp {
             } else {
                 found
                     .as_ref()
-                    .and_then(|d| d.get("match"))
-                    .and_then(Value::as_array)
-                    .and_then(|m| {
-                        m.iter()
-                            .filter_map(Value::as_str)
-                            // An address, or a single-host network (`/32`, `/128`).
-                            .map(|x| x.trim_end_matches("/32").trim_end_matches("/128"))
-                            .find(|x| x.parse::<std::net::IpAddr>().is_ok())
-                            .map(str::to_owned)
+                    .and_then(|d| d.get("name"))
+                    .and_then(Value::as_str)
+                    .filter(|n| n.parse::<std::net::IpAddr>().is_err())
+                    .map(str::to_owned)
+                    .or_else(|| {
+                        found
+                            .as_ref()
+                            .and_then(|d| d.get("match"))
+                            .and_then(Value::as_array)
+                            .and_then(|m| {
+                                m.iter()
+                                    .filter_map(Value::as_str)
+                                    // An address, or a single-host network (`/32`, `/128`).
+                                    .map(|x| x.trim_end_matches("/32").trim_end_matches("/128"))
+                                    .find(|x| x.parse::<std::net::IpAddr>().is_ok())
+                                    .map(str::to_owned)
+                            })
                     })
             };
             out.insert("device".into(), found.unwrap_or(Value::Null));

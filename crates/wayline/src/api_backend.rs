@@ -687,9 +687,9 @@ fn qlog_filter(q: &QueryParams, from_us: u64, to_us: u64) -> Result<qlog::Filter
         None => None,
         Some(c) => Some(mapped(c.parse::<IpAddr>().map_err(|_| {
             Problem::invalid(format!(
-                "`client`: `{c}` is not an IP address or a Kubernetes workload"
+                "`client`: `{c}` is not an IP address, the name of a device, or a Kubernetes workload"
             ))
-            .hint("Give an address, or a workload as namespace/kind/name (GET /api/v1/kubernetes/workloads).")
+            .hint("Give an address, a device's name as the Clients page shows it (GET /api/v1/clients), or a workload as namespace/kind/name (GET /api/v1/kubernetes/workloads).")
         })?)),
     };
     let status = csv(q.status.as_ref())
@@ -803,6 +803,102 @@ impl ApiBackend {
         Ok(self.src.identify.get(&addr))
     }
 
+    /// REQ: OBS-003, OBS-025, AGT-004 (ADR-229) — the filter of a search whose `client` is not an
+    /// address but names a configured device (see [`ApiBackend::device_search`]), and whether more
+    /// addresses were left out. `None` for any other search. The filter has no address when the
+    /// device has none to search at on this node.
+    fn device_filter(
+        &self,
+        q: &QueryParams,
+        from_us: u64,
+        to_us: u64,
+    ) -> Result<Option<(qlog::Filter, bool)>, Problem> {
+        let Some(name) = q.client.as_deref().filter(|c| c.parse::<IpAddr>().is_err()) else {
+            return Ok(None);
+        };
+        let Some((keys, truncated)) = self.device_search(name, q.group.as_deref())? else {
+            return Ok(None);
+        };
+        let mut plain = q.clone();
+        plain.client = None;
+        let mut filter = qlog_filter(&plain, from_us, to_us)?;
+        filter.client_any = keys;
+        Ok(Some((filter, truncated)))
+    }
+
+    /// REQ: OBS-003, OBS-025, AGT-004 (ADR-229) — a configured device named as the `client` of a
+    /// query-log search (in any case): the addresses it is looked up at ([`DeviceLookup`]), as the
+    /// query log keys them, at most [`MAX_DEVICE_ADDRESSES`] of them, and whether more were left
+    /// out. `None` for a name no device has and, when the search is for a `group`, for a device that
+    /// is not in it (as the device list narrows a restricted token's view): the name is then refused
+    /// as any other, so a token learns of no device outside its group. At query-log privacy level
+    /// 2 and above, which hide clients, a device's name is a 422 (`privacy_level`): a page of no
+    /// rows would read as "no queries". A device with no address to search at on THIS node (a
+    /// network alone, or a MAC this node's table does not give it: the kernel's entries are per
+    /// network segment) has no addresses here, which is not an error of the node: the page says so
+    /// (`client_unresolved`) and the route answers 404 only when no node had one.
+    fn device_search(
+        &self,
+        name: &str,
+        group: Option<&str>,
+    ) -> Result<Option<DeviceSearch>, Problem> {
+        let cfg = self.src.config.load();
+        let Some(c) = cfg
+            .client
+            .iter()
+            .find(|c| c.name.as_str().eq_ignore_ascii_case(name))
+        else {
+            return Ok(None);
+        };
+        if let Some(g) = group
+            && !device_in_group(&self.src.pipeline.current().policy.clients, c, g)
+        {
+            return Ok(None);
+        }
+        let privacy = cfg.telemetry.qlog.privacy_level;
+        if privacy >= 2 {
+            return Err(Problem::new(
+                wayline_api::problem::Code::PrivacyLevel,
+                format!("the query log's privacy level ({privacy}) hides devices"),
+            )
+            .hint("The network's heatmap and flow work at every level."));
+        }
+        let mut keys = DeviceLookup::new(&self.src, [c]).keys(c);
+        let truncated = keys.len() > MAX_DEVICE_ADDRESSES;
+        keys.truncate(MAX_DEVICE_ADDRESSES);
+        Ok(Some((keys, truncated)))
+    }
+
+    /// REQ: FLT-017 — the addresses a Kubernetes workload held in the window, as the filter's
+    /// client set (the newest [`MAX_WORKLOAD_ADDRESSES`]), and whether more were left out. Held
+    /// none: the filter matches no row (no address is a key).
+    fn workload_addresses(
+        &self,
+        text: &str,
+        from_us: u64,
+        to_us: u64,
+        filter: &mut qlog::Filter,
+    ) -> bool {
+        let until_s = if to_us == 0 {
+            u64::MAX
+        } else {
+            to_us / 1_000_000 + 1
+        };
+        let mut ips =
+            self.src
+                .pipeline
+                .workloads
+                .load()
+                .addresses_of(text, from_us / 1_000_000, until_s);
+        let truncated = ips.len() > MAX_WORKLOAD_ADDRESSES;
+        ips.truncate(MAX_WORKLOAD_ADDRESSES);
+        filter.client_any = ips.into_iter().map(mapped).collect();
+        if filter.client_any.is_empty() {
+            filter.client_ip = Some(wayline_telemetry::workload::key(text));
+        }
+        truncated
+    }
+
     /// A page of this node's query logs: `logs` says which (REQ: CLU-007, ADR-055; OBS-028,
     /// ADR-219).
     fn search_logs(
@@ -841,37 +937,35 @@ impl ApiBackend {
             .client
             .as_deref()
             .and_then(|c| crate::kubernetes::workload_ref(c, &self.src.pipeline.workloads.load()));
-        let mut filter = match &workload {
-            Some(_) => {
+        // REQ: OBS-003, OBS-025, AGT-004 (ADR-229) — `client` may name a configured device: the
+        // search covers every address it is looked up at (up to `MAX_DEVICE_ADDRESSES`).
+        let device = match &workload {
+            None => self.device_filter(q, from_us, to_us)?,
+            Some(_) => None,
+        };
+        let unresolved = device.as_ref().is_some_and(|d| d.0.client_any.is_empty());
+        let (mut filter, mut client_truncated) = match (device, &workload) {
+            (Some(found), _) => found,
+            (None, Some(_)) => {
                 let mut plain = q.clone();
                 plain.client = None;
-                qlog_filter(&plain, from_us, to_us)?
+                (qlog_filter(&plain, from_us, to_us)?, false)
             }
-            None => qlog_filter(q, from_us, to_us)?,
+            (None, None) => (qlog_filter(q, from_us, to_us)?, false),
         };
-        let mut client_truncated = false;
         if let Some(text) = &workload {
-            let until_s = if to_us == 0 {
-                u64::MAX
-            } else {
-                to_us / 1_000_000 + 1
-            };
-            let mut ips =
-                self.src
-                    .pipeline
-                    .workloads
-                    .load()
-                    .addresses_of(text, from_us / 1_000_000, until_s);
-            client_truncated = ips.len() > MAX_WORKLOAD_ADDRESSES;
-            ips.truncate(MAX_WORKLOAD_ADDRESSES);
-            filter.client_any = ips.into_iter().map(mapped).collect();
-            if filter.client_any.is_empty() {
-                // Nothing held by it in the window: match no row (no address is a key).
-                filter.client_ip = Some(wayline_telemetry::workload::key(text));
-            }
+            client_truncated = self.workload_addresses(text, from_us, to_us, &mut filter);
         }
         if let Some(g) = &q.group {
             filter.group = Some(self.group_index(g)?);
+        }
+        // REQ: OBS-003, CLU-002 (ADR-229) — a device with no address to search at here: no rows, and
+        // the page says so (the route answers 404 if no node that answered had one).
+        if unresolved {
+            return Ok(QueryPage {
+                client_unresolved: true,
+                ..QueryPage::default()
+            });
         }
         let plain_cursor = || match &q.cursor {
             None => Ok(None),
@@ -970,6 +1064,7 @@ impl ApiBackend {
             },
             missing_nodes: Vec::new(),
             client_truncated: false,
+            client_unresolved: false,
         })
     }
 
@@ -3889,81 +3984,186 @@ fn client_info(c: &wayline_config::ClientConfig, managed: &[String]) -> ClientIn
     }
 }
 
-/// REQ: OBS-025 — the single addresses a named device is matched by, as the query log shows
-/// them (`192.168.1.20`, `10.0.0.5/32`; not networks, MACs, or client IDs).
-fn device_addresses(c: &wayline_config::ClientConfig) -> Vec<String> {
-    c.match_keys
-        .iter()
-        .filter_map(|k| {
-            let k = k.as_str().trim();
-            let k = k
-                .strip_suffix("/32")
-                .or_else(|| k.strip_suffix("/128"))
-                .unwrap_or(k);
-            k.parse::<IpAddr>().ok()
-        })
-        .map(|ip| {
-            let o = match ip {
-                IpAddr::V4(v4) => v4.to_ipv6_mapped().octets(),
-                IpAddr::V6(v6) => v6.octets(),
-            };
-            wayline_telemetry::agg::client_text(o)
-        })
-        .collect()
-}
-
-/// REQ: FLT-006, OBS-025, OBS-031, CLU-002 (ADR-211) — the addresses a named device is looked up at
-/// for its identity and rhythm by name and the Clients page's guess. A device with single-address
-/// keys is looked up there alone, as [`device_addresses`] gives them (exactly as before). A device
-/// with none is looked up where the MAC table holds one of its MAC keys now (the kernel's entries,
-/// then the router bindings this node and the members vouch for), and only where the
-/// identification chain gives this very device: a withheld, shared or absent MAC, or a router's MAC
-/// with `router_macs` off, gives no address, and an address another key or source claims is never
-/// this device's. In the table's order (IPv4 first, then by address), as the query log shows them.
-/// No MAC is in the result. At query-log privacy level 2 and above, which hide clients, a device is
-/// never looked up by its MAC (as `recognition` is left out there): it keeps its address keys alone.
-/// For API reads, never the query path.
-fn device_lookup_addresses(src: &Sources, c: &wayline_config::ClientConfig) -> Vec<String> {
-    let addrs = device_addresses(c);
-    // REQ: FLT-006 (ADR-211, ADR-102) — the address a device has now is what level 2 hides.
-    if !addrs.is_empty() || src.config.load().telemetry.qlog.privacy_level >= 2 {
-        return addrs;
-    }
-    let macs: Vec<[u8; 6]> = c
-        .match_keys
-        .iter()
-        .filter_map(|k| match wayline_config::MatchKey::parse(k) {
-            // A MAC that can identify a device: not all zero, and unicast.
-            Ok(wayline_config::MatchKey::Mac(m)) if m != [0; 6] && m[0] & 1 == 0 => Some(m),
-            _ => None,
-        })
-        .collect();
-    if macs.is_empty() {
-        return Vec::new();
-    }
-    let state = src.pipeline.current();
-    let clients = &state.policy.clients;
-    let table = src.pipeline.neighbors.table();
-    let mut out: Vec<String> = Vec::new();
-    for mac in macs {
-        for ip in table.addresses_of(mac) {
-            let id = clients.identify(
-                ip,
-                None,
-                None,
-                &src.pipeline.neighbors,
-                &src.pipeline.workloads,
-            );
-            let this_one = clients
-                .client(id)
-                .is_some_and(|d| &*d.name == c.name.as_str());
-            let text = wayline_telemetry::agg::client_text(mapped(ip));
-            if this_one && !out.contains(&text) {
-                out.push(text);
-            }
+/// REQ: OBS-025 — the single addresses a named device is matched by, as the query log keys them
+/// (`192.168.1.20`, `10.0.0.5/32`; not networks, MACs, or client IDs), in the order of its keys,
+/// each once.
+fn device_address_keys(c: &wayline_config::ClientConfig) -> Vec<[u8; 16]> {
+    let mut out: Vec<[u8; 16]> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for ip in c.match_keys.iter().filter_map(single_address) {
+        let key = mapped(ip);
+        if seen.insert(key) {
+            out.push(key);
         }
     }
     out
+}
+
+/// The single address a match key is (`10.0.0.5`, `10.0.0.5/32`), if it is one.
+fn single_address(k: &wayline_config::SafeString) -> Option<IpAddr> {
+    let k = k.as_str().trim();
+    let k = k
+        .strip_suffix("/32")
+        .or_else(|| k.strip_suffix("/128"))
+        .unwrap_or(k);
+    k.parse::<IpAddr>().ok()
+}
+
+/// The MACs of a device's keys that can identify it: not all zero, and unicast.
+fn device_macs(c: &wayline_config::ClientConfig) -> impl Iterator<Item = [u8; 6]> + '_ {
+    c.match_keys
+        .iter()
+        .filter_map(|k| match wayline_config::MatchKey::parse(k) {
+            Ok(wayline_config::MatchKey::Mac(m)) if m != [0; 6] && m[0] & 1 == 0 => Some(m),
+            _ => None,
+        })
+}
+
+/// REQ: OBS-003 (ADR-229) — the most addresses one device is searched at in the query log. Without a
+/// bound a device with thousands of keys would make the search filter as long (the configuration
+/// does not limit a device's keys). The same bound a Kubernetes workload's addresses have.
+const MAX_DEVICE_ADDRESSES: usize = 64;
+
+/// The addresses a device is searched at in the query log (as it keys them), and whether more were
+/// left out ([`MAX_DEVICE_ADDRESSES`]).
+type DeviceSearch = (Vec<[u8; 16]>, bool);
+
+#[cfg(test)]
+thread_local! {
+    /// How many passes over the MAC table [`DeviceLookup`] made on this thread (a test counts them;
+    /// another code's pass is kept out by a test of the sources' text).
+    pub(crate) static MAC_TABLE_PASSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// REQ: FLT-006, OBS-025, OBS-031, OBS-003 (ADR-211, ADR-229) — the addresses configured devices are
+/// looked up at by name, for one API request. A device with single-address keys is looked up there
+/// alone, as [`device_address_keys`] gives them (exactly as before). A device with none is looked up
+/// where the MAC table holds one of its MAC keys now (the kernel's entries, then the router bindings
+/// this node and the members vouch for), and only where the identification chain gives this very
+/// device: a withheld, shared or absent MAC, or a router's MAC with `router_macs` off, gives no
+/// address, and an address another key or source claims is never this device's. In the table's order
+/// (IPv4 first, then by address), as the query log shows them. No MAC is in the result. At query-log
+/// privacy level 2 and above, which hide clients, a device is never looked up by its MAC (as
+/// `recognition` is left out there): it keeps its address keys alone.
+///
+/// ONE pass over the MAC table serves every device of the request: the state and the table are
+/// loaded once, and only if some device is named by its MAC alone. [`DeviceLookup::new`] takes the
+/// devices the request looks up, and answers for those alone. For API reads, never the query path.
+struct DeviceLookup<'s> {
+    src: &'s Sources,
+    /// REQ: FLT-006 (ADR-211, ADR-102) — the address a device has now is what level 2 hides.
+    hidden: bool,
+    /// What looking a device up by its MAC reads, when a device of the request needs it.
+    by_mac: Option<MacLookup>,
+}
+
+/// The policy in force and each wanted MAC's addresses, as of one request.
+struct MacLookup {
+    state: Arc<crate::pipeline::Dynamic>,
+    addresses: std::collections::HashMap<[u8; 6], Vec<IpAddr>>,
+}
+
+impl<'s> DeviceLookup<'s> {
+    fn new<'c>(
+        src: &'s Sources,
+        devices: impl IntoIterator<Item = &'c wayline_config::ClientConfig>,
+    ) -> Self {
+        let hidden = src.config.load().telemetry.qlog.privacy_level >= 2;
+        let mut wanted: Vec<[u8; 6]> = Vec::new();
+        if !hidden {
+            let mut seen = std::collections::HashSet::new();
+            for c in devices {
+                if c.match_keys.iter().any(|k| single_address(k).is_some()) {
+                    continue;
+                }
+                for mac in device_macs(c) {
+                    if seen.insert(mac) {
+                        wanted.push(mac);
+                    }
+                }
+            }
+        }
+        let by_mac = (!wanted.is_empty()).then(|| {
+            #[cfg(test)]
+            MAC_TABLE_PASSES.with(|n| n.set(n.get() + 1));
+            MacLookup {
+                state: src.pipeline.current(),
+                addresses: src.pipeline.neighbors.table().addresses_of_macs(&wanted),
+            }
+        });
+        Self {
+            src,
+            hidden,
+            by_mac,
+        }
+    }
+
+    /// The addresses `c` is looked up at, as the query log keys them, in order, each once, and
+    /// whether they are its own address keys (a device with one is never looked up by its MAC).
+    fn lookup(&self, c: &wayline_config::ClientConfig) -> (Vec<[u8; 16]>, bool) {
+        let keys = device_address_keys(c);
+        if !keys.is_empty() {
+            return (keys, true);
+        }
+        if self.hidden {
+            return (keys, false);
+        }
+        let Some(by_mac) = &self.by_mac else {
+            return (keys, false);
+        };
+        let clients = &by_mac.state.policy.clients;
+        let mut out: Vec<[u8; 16]> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for mac in device_macs(c) {
+            for ip in by_mac.addresses.get(&mac).into_iter().flatten() {
+                let id = clients.identify(
+                    *ip,
+                    None,
+                    None,
+                    &self.src.pipeline.neighbors,
+                    &self.src.pipeline.workloads,
+                );
+                let this_one = clients
+                    .client(id)
+                    .is_some_and(|d| &*d.name == c.name.as_str());
+                let key = mapped(*ip);
+                if this_one && seen.insert(key) {
+                    out.push(key);
+                }
+            }
+        }
+        (out, false)
+    }
+
+    /// The addresses `c` is looked up at ([`DeviceLookup::lookup`]), as the query log keys them.
+    fn keys(&self, c: &wayline_config::ClientConfig) -> Vec<[u8; 16]> {
+        self.lookup(c).0
+    }
+
+    /// [`DeviceLookup::keys`] as the identity reads and the Clients page name them.
+    fn addresses(&self, c: &wayline_config::ClientConfig) -> Vec<String> {
+        self.keys(c)
+            .into_iter()
+            .map(wayline_telemetry::agg::client_text)
+            .collect()
+    }
+}
+
+/// REQ: FLT-006, OBS-025, OBS-031 (ADR-211) — the addresses one device is looked up at, for a read of
+/// that device alone (see [`DeviceLookup`]).
+fn device_lookup_addresses(src: &Sources, c: &wayline_config::ClientConfig) -> Vec<String> {
+    DeviceLookup::new(src, [c]).addresses(c)
+}
+
+/// REQ: AGT-004, OBS-003 (ADR-229) — whether `c` is in `group` as the device list narrows a
+/// restricted token's view: the group is one of its own, or one that applies to it.
+fn device_in_group(
+    clients: &wayline_policy::ClientTable,
+    c: &wayline_config::ClientConfig,
+    group: &str,
+) -> bool {
+    c.groups.iter().any(|g| g.as_str() == group)
+        || effective_groups(clients, c).0.iter().any(|g| g == group)
 }
 
 /// The groups that apply to a configured device and where they come from (ADR-050): its
@@ -7780,6 +7980,12 @@ mod explain_mac_tests;
 #[cfg(test)]
 #[path = "api_backend_recognition_tests.rs"]
 mod recognition_tests;
+
+// REQ: OBS-003, OBS-025, FLT-006, AGT-004 (ADR-211, ADR-229) — a named device in the query log,
+// at every address it is looked up at.
+#[cfg(test)]
+#[path = "api_backend_device_queries_tests.rs"]
+mod device_queries_tests;
 
 // REQ: API-002, API-010, CLU-003 (ADR-040, ADR-051; GitHub issue #113) — a change is checked
 // against the configuration the node applies.
