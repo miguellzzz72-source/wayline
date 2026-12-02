@@ -2235,6 +2235,23 @@ pub struct DnssecConfig {
     /// REQ: DNS-011 (T9.16) — RFC 8198: answer names that validated NSEC records prove don't
     /// exist (or lack the type) from the cache, without asking upstream. On by default.
     pub aggressive_nsec: bool,
+    /// REQ: DNS-011, NFR-001 (ADR-230) — ask the questions of one validation that don't depend on each
+    /// other's answers together, in place of one after another: the walk to the zone cut of each
+    /// unsigned name of an answer, and a zone's DS beside its keys. At most 8 questions at once for a
+    /// validation and 32 for a node; every answer is checked as before, so the verdicts are the same.
+    /// On by default; a reload applies it to the validations that start after it. Not written while
+    /// it is on: the cluster shares it, and an older node refuses an unknown `[dnssec]` key. Set it
+    /// to `false` (to ask one after another, as before) only once every node runs a build that knows
+    /// the key.
+    #[serde(skip_serializing_if = "is_default_prefetch")]
+    pub prefetch: bool,
+}
+
+// REQ: DNS-011, CLU-010 (ADR-230, ADR-187) — not written while it is on, so a node that doesn't know
+// the key (a rolling upgrade; the section refuses unknown fields) still reads the shared config.
+#[allow(clippy::trivially_copy_pass_by_ref)] // serde's `skip_serializing_if` takes a reference
+const fn is_default_prefetch(on: &bool) -> bool {
+    *on
 }
 
 impl Default for DnssecConfig {
@@ -2244,6 +2261,7 @@ impl Default for DnssecConfig {
             negative_trust_anchors: Vec::new(),
             trust_anchors_file: None,
             aggressive_nsec: true,
+            prefetch: true,
         }
     }
 }
