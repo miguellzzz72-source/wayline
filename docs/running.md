@@ -2535,6 +2535,22 @@ wayline cluster set-failover auto
   can be elected. Proven by a simulator that runs 10,000 random partition, crash, and
   clock-drift schedules on every CI run, with fixed sets of voters; see "Setting it up in
   order", below, for adding voters.
+- **A vote survives a power cut.** A voter writes a new vote to disk, and syncs the directory the
+  file is in, before it answers it, so a power cut doesn't make it forget the vote it gave. That
+  holds on storage that honours sync: not `tmpfs`, an `emptyDir`, or a card that acknowledges
+  flushes it hasn't made. A voter that can't store a vote answers none: the log says
+  `can't store this node's ballot`, with the step and the directory, at most once a minute.
+  While that lasts it answers no new vote, and after a restart no renewal either: with two such
+  voters of three the primary loses its lease and stops taking changes, while DNS keeps
+  answering.
+- **A voter whose vote record can't be read doesn't vote.** If `ballot.json` in the cluster
+  directory can't be read (a permission, an I/O error, a directory in its place) or isn't a vote
+  record (damaged, cut off, empty), the voter can't tell what it voted before, so it answers no
+  vote request (a pre-vote either), and doesn't stand itself after a restart. The log says
+  `can't read this node's vote record`, with the file and the error, at most once a minute. It
+  votes again by itself once the file reads. Fix the storage; or, only when no election is under
+  way, remove the damaged file so the voter starts without a vote on record. DNS, and following
+  the primary, are not affected.
 - **Clock changes don't matter.** Leases are timed on a clock that never jumps, so a Pi (no
   battery-backed clock) setting its time from NTP after boot, or a machine resuming from sleep,
   can't cut a lease short. A voter that restarts keeps any lease it granted for a full 15 s.
