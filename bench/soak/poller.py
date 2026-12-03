@@ -23,6 +23,7 @@ import os
 import pathlib
 import signal
 import ssl
+import stat
 import sys
 import threading
 import time
@@ -76,6 +77,21 @@ def read_token(path: pathlib.Path) -> str:
     if "\n" in token or "\r" in token:
         raise ValueError(f"token file {path} contains multiple lines")
     return token
+
+
+def warn_token_permissions(path: pathlib.Path, err_out: TextIO) -> None:
+    """Warn once on stderr if `path` is accessible by group or others; never fatal."""
+    try:
+        mode = stat.S_IMODE(path.stat().st_mode)
+    except OSError:
+        return
+    if mode & (stat.S_IRWXG | stat.S_IRWXO):
+        safe_path = " ".join(str(path).splitlines())
+        err_out.write(
+            f"warning: token file {safe_path} has mode {mode:04o} "
+            f"(accessible by group or others); run: chmod 600 {safe_path}\n"
+        )
+        err_out.flush()
 
 
 def sanitize_error(text: str, token: str) -> str:
@@ -219,6 +235,7 @@ def run_poller(
     base = base_url.rstrip("/")
     opener = build_opener(insecure)
     err_out = err_stream if err_stream is not None else sys.stderr
+    warn_token_permissions(token_file, err_out)
     stop = stop_event if stop_event is not None else threading.Event()
     wait = wait_fn if wait_fn is not None else stop.wait
 

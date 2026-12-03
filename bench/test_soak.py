@@ -139,6 +139,7 @@ class PollerTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             tok = pathlib.Path(td) / "token"
             tok.write_text(f"{secret}\n", encoding="utf-8")
+            tok.chmod(0o600)
             out = pathlib.Path(td) / "poller.csv"
 
             # First tick triggers the 10-minute sweep (6h, 24h, 7d) + sidebar system/health.
@@ -301,6 +302,7 @@ class PollerTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             tok = pathlib.Path(td) / "token"
             tok.write_text(secret, encoding="utf-8")
+            tok.chmod(0o600)
             out = pathlib.Path(td) / "poller.csv"
 
             for _ in range(2):
@@ -329,6 +331,65 @@ class PollerTests(unittest.TestCase):
             with contextlib.redirect_stderr(io.StringIO()):
                 with self.assertRaises(SystemExit):
                     poller.parse_args(["--base-url", "http://127.0.0.1:8080", "--token", "nope", "--out", "x.csv"])
+
+    def test_obs_045_poller_warns_once_on_group_or_other_readable_token_file(self):
+        secret = "tt_perm_warn_poller_secret_987"
+
+        def handle(req):
+            if req["auth"] != f"Bearer {secret}":
+                return 401, "unauthorized", "text/plain"
+            if req["path"] == "/api/v1/health/overview":
+                return 200, _fake_overview("6h"), "application/json"
+            return 200, _fake_health(), "application/json"
+
+        srv = _MockServer(handle)
+        self.addCleanup(srv.close)
+        with tempfile.TemporaryDirectory() as td:
+            tok = pathlib.Path(td) / "token"
+            tok.write_text(f"{secret}\n", encoding="utf-8")
+
+            # 0600: no warning.
+            tok.chmod(0o600)
+            out_600 = pathlib.Path(td) / "poller-600.csv"
+            err_600 = io.StringIO()
+            poller.run_poller(
+                base_url=srv.base_url,
+                token_file=tok,
+                out_path=out_600,
+                interval=0.01,
+                sweep_interval=3600.0,
+                timeout=5.0,
+                max_ticks=2,
+                sweep_on_first=False,
+                wait_fn=lambda _s: False,
+                err_stream=err_600,
+            )
+            self.assertEqual(err_600.getvalue(), "")
+
+            # 0644: exactly one warning line on stderr at start, non-fatal, mentions chmod 600, never leaks token.
+            tok.chmod(0o644)
+            out_644 = pathlib.Path(td) / "poller-644.csv"
+            err_644 = io.StringIO()
+            poller.run_poller(
+                base_url=srv.base_url,
+                token_file=tok,
+                out_path=out_644,
+                interval=0.01,
+                sweep_interval=3600.0,
+                timeout=5.0,
+                max_ticks=2,
+                sweep_on_first=False,
+                wait_fn=lambda _s: False,
+                err_stream=err_644,
+            )
+            warn_lines = err_644.getvalue().splitlines()
+            self.assertEqual(len(warn_lines), 1, f"expected 1 warning line, got: {warn_lines!r}")
+            self.assertIn("chmod 600", warn_lines[0])
+            self.assertNotIn(secret, err_644.getvalue())
+            with out_644.open(encoding="utf-8") as fh:
+                rows = list(csv.DictReader(fh))
+            self.assertEqual(len(rows), 4)
+            self.assertTrue(all(r["http_status"] == "200" and r["error"] == "" for r in rows))
 
 
 def _make_fake_proc(root: pathlib.Path, pid: int, comm: str, rss_kib: int, hwm_kib: int, cmdline: str | None = None):
@@ -538,6 +599,61 @@ class SamplerTests(unittest.TestCase):
                     sampler.parse_args(["--out", str(out)])
                 with self.assertRaises(SystemExit):
                     sampler.parse_args(["--local", "--metrics-url", "http://127.0.0.1:9153/metrics", "--out", str(out)])
+
+    def test_obs_040_sampler_warns_once_on_group_or_other_readable_token_file(self):
+        secret = "tt_perm_warn_sampler_secret_654"
+        metrics_body = (
+            "wayline_resident_memory_bytes 50331648\n"
+            'wayline_data_bytes{kind="rollups"} 1048576\n'
+        )
+
+        def handle(req):
+            if req["auth"] != f"Bearer {secret}":
+                return 401, "unauthorized", "text/plain"
+            return 200, metrics_body, "text/plain"
+
+        srv = _MockServer(handle)
+        self.addCleanup(srv.close)
+        with tempfile.TemporaryDirectory() as td:
+            tok = pathlib.Path(td) / "tok"
+            tok.write_text(f"{secret}\n", encoding="utf-8")
+
+            # 0600: no warning.
+            tok.chmod(0o600)
+            out_600 = pathlib.Path(td) / "sampler-600.csv"
+            err_600 = io.StringIO()
+            sampler.run_sampler(
+                out_path=out_600,
+                metrics_url=f"{srv.base_url}/metrics",
+                token_file=tok,
+                interval=300.0,
+                max_samples=2,
+                wait_fn=lambda _s: False,
+                err_stream=err_600,
+            )
+            self.assertEqual(err_600.getvalue(), "")
+
+            # 0644: exactly one warning line on stderr at start, non-fatal, mentions chmod 600, never leaks token.
+            tok.chmod(0o644)
+            out_644 = pathlib.Path(td) / "sampler-644.csv"
+            err_644 = io.StringIO()
+            sampler.run_sampler(
+                out_path=out_644,
+                metrics_url=f"{srv.base_url}/metrics",
+                token_file=tok,
+                interval=300.0,
+                max_samples=2,
+                wait_fn=lambda _s: False,
+                err_stream=err_644,
+            )
+            warn_lines = err_644.getvalue().splitlines()
+            self.assertEqual(len(warn_lines), 1, f"expected 1 warning line, got: {warn_lines!r}")
+            self.assertIn("chmod 600", warn_lines[0])
+            self.assertNotIn(secret, err_644.getvalue())
+            with out_644.open(encoding="utf-8") as fh:
+                rows = list(csv.DictReader(fh))
+            self.assertEqual(len(rows), 2)
+            self.assertTrue(all(r["rss_bytes"] == "50331648" and r["error"] == "" for r in rows))
 
 
 def _write_csv(path: pathlib.Path, fieldnames: tuple[str, ...], rows: list[dict]):
