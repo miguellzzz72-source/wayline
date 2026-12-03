@@ -1,4 +1,12 @@
 {
+  "fr-FR": {
+    "dir": "ltr",
+    "offered": false,
+    "owners": [
+      "gael1980"
+    ],
+    "since": "0.10.0"
+  },
   "zh-Hans": {
     "dir": "ltr",
     "offered": false,
