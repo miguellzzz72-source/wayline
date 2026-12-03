@@ -475,6 +475,288 @@ impl ApiBackend {
         }
     }
 
+    /// REQ: OBS-041 (ADR-225, ADR-227) — reads distinct-clients counts (and optional base64
+    /// sketches) from the in-memory ring first (short lock) and `rollups.db` only for slots older
+    /// than the ring (or hour counts for 7-day reads). Caller enforces the live privacy serve gate.
+    #[allow(clippy::too_many_lines)] // 5-minute slot path and 7-day hour path side by side
+    fn read_client_sets(
+        &self,
+        q: &wayline_api::health_overview::parts::ClientSetsQuery,
+    ) -> wayline_api::health_overview::parts::PartClients {
+        use std::collections::BTreeMap;
+
+        use wayline_api::health_overview::clients::encode_set;
+        use wayline_api::health_overview::parts::{
+            LastClientSlot, PART_CLIENT_SLOTS, PartClients,
+        };
+        use wayline_telemetry::clients::{
+            MAX_CLIENTS, SetBody, Sketch, encode_section, flags, parse_section, split_section,
+        };
+        use wayline_telemetry::last_hour::SLOT_S;
+
+        struct SlotRow {
+            n: u32,
+            flags: u8,
+            section: Option<Vec<u8>>,
+        }
+
+        let max_clients = u32::try_from(MAX_CLIENTS).unwrap_or(4_096);
+        let is_hour = q.step == Step::Hour;
+        let slot_step = if is_hour { 3600 } else { SLOT_S };
+        let first_slot_s = q.from_s - q.from_s % slot_step;
+        let end_slot_s = q.to_s;
+        let count = usize::try_from(
+            end_slot_s
+                .saturating_sub(first_slot_s)
+                .saturating_add(slot_step - 1)
+                / slot_step,
+        )
+        .unwrap_or(PART_CLIENT_SLOTS)
+        .min(if is_hour { 168 } else { PART_CLIENT_SLOTS });
+
+        // Short lock on the telemetry aggregates: copy only the needed closed slots and flags.
+        let (no_key, oldest_mem_slot, newest_mem, mem_slots) = {
+            let agg = self.src.pipeline.telemetry.aggregates();
+            let cs = agg.client_slots();
+            let no_key = cs.no_key();
+            let oldest = cs.closed().next().map(|c| c.slot.saturating_mul(SLOT_S));
+            let newest = cs.closed().last().cloned();
+            let in_range: Vec<_> = cs
+                .closed()
+                .filter(|c| {
+                    let s = c.slot.saturating_mul(SLOT_S);
+                    s >= first_slot_s && s < end_slot_s
+                })
+                .cloned()
+                .collect();
+            (no_key, oldest, newest, in_range)
+        };
+
+        let last_from_closed = |c: &wayline_telemetry::client_slots::ClosedSlot| {
+            let fl = split_section(&c.section).map_or(0, |(sec, _)| sec.flags);
+            LastClientSlot {
+                slot_s: c.slot.saturating_mul(SLOT_S),
+                n: c.n.min(max_clients),
+                flags: fl,
+                set: if q.last_set {
+                    encode_set(&c.section)
+                } else {
+                    String::new()
+                },
+            }
+        };
+
+        let db = self.src.rollups.as_ref();
+        let why = no_key.then(|| "no_key".to_owned());
+
+        if is_hour {
+            // 7-day plan: hour counts from `rollup_hour`, overlaid with in-memory closed slots for
+            // hours not yet in the database. Never sends per-hour sketches.
+            let mut by_hour: BTreeMap<u64, (u32, u8)> = BTreeMap::new();
+            if let Some(d) = db {
+                match d.client_counts(Level::Hour, first_slot_s, end_slot_s) {
+                    Ok(rows) => {
+                        for (start, set) in rows {
+                            let h = start - start % 3600;
+                            by_hour.insert(h, (set.estimate().min(max_clients), set.flags));
+                        }
+                    }
+                    Err(e) => crate::rollup_errors::client_set_read_failed(&e),
+                }
+            }
+            // Group in-memory closed slots by hour to cover hours not yet flushed or when DB is off.
+            let mut mem_hours: BTreeMap<u64, (BTreeMap<u16, Sketch>, u8)> = BTreeMap::new();
+            for c in &mem_slots {
+                let h = c.slot.saturating_mul(SLOT_S);
+                let h = h - h % 3600;
+                if let Some(parsed) = parse_section(&c.section)
+                    && let SetBody::Sketch(sk) = parsed.body
+                {
+                    let entry = mem_hours.entry(h).or_default();
+                    entry.0.entry(parsed.kid).or_default().union(&sk);
+                    entry.1 |= parsed.flags;
+                }
+            }
+            for (h, (by_kid, mut fl)) in mem_hours {
+                if by_hour.contains_key(&h) {
+                    continue;
+                }
+                if by_kid.len() > 1 {
+                    fl |= flags::OR_MORE;
+                }
+                let best = by_kid
+                    .values()
+                    .map(|sk| sk.estimate().min(max_clients))
+                    .max()
+                    .unwrap_or(0);
+                by_hour.insert(h, (best, fl));
+            }
+
+            let mut n = vec![0u32; count];
+            let mut st = vec![0u8; count];
+            let mut fls = vec![0u8; count];
+            for (i, ((nv, sv), fv)) in n
+                .iter_mut()
+                .zip(st.iter_mut())
+                .zip(fls.iter_mut())
+                .enumerate()
+            {
+                let h = first_slot_s.saturating_add((i as u64).saturating_mul(3600));
+                if let Some(&(est, fl)) = by_hour.get(&h) {
+                    *nv = est;
+                    *fv = fl & flags::KNOWN;
+                    *sv = if (fl & flags::LOWER_BOUND) != 0 { 2 } else { 1 };
+                }
+            }
+
+            let last = newest_mem.as_ref().map(last_from_closed).or_else(|| {
+                let d = db?;
+                match d.client_sets(end_slot_s.saturating_sub(3600), end_slot_s) {
+                    Ok(found) => {
+                        if found.damaged > 0 {
+                            crate::rollup_errors::damaged_sets(
+                                u64::try_from(found.damaged).unwrap_or(u64::MAX),
+                            );
+                        }
+                        found.sets.into_iter().last().map(|(s, stored)| {
+                            let set = if q.last_set
+                                && let SetBody::Sketch(sk) = &stored.body
+                            {
+                                encode_set(&encode_section(stored.kid, stored.flags, sk))
+                            } else {
+                                String::new()
+                            };
+                            LastClientSlot {
+                                slot_s: s - s % SLOT_S,
+                                n: stored.estimate().min(max_clients),
+                                flags: stored.flags & flags::KNOWN,
+                                set,
+                            }
+                        })
+                    }
+                    Err(e) => {
+                        crate::rollup_errors::client_set_read_failed(&e);
+                        None
+                    }
+                }
+            });
+
+            return PartClients {
+                step_s: 3600,
+                first_slot_s,
+                n,
+                st,
+                flags: fls,
+                sets: Vec::new(),
+                thinned: false,
+                last,
+                why,
+            };
+        }
+
+        // 5-minute slot plan (1 h, 6 h, 24 h): memory ring first, then `client_set` only for
+        // slots strictly older than the ring.
+        let mut by_slot: BTreeMap<u64, SlotRow> = BTreeMap::new();
+        let db_to = oldest_mem_slot.map_or(end_slot_s, |m| end_slot_s.min(m));
+        if first_slot_s < db_to
+            && let Some(d) = db
+        {
+            match d.client_sets(first_slot_s, db_to) {
+                Ok(found) => {
+                    if found.damaged > 0 {
+                        crate::rollup_errors::damaged_sets(
+                            u64::try_from(found.damaged).unwrap_or(u64::MAX),
+                        );
+                    }
+                    for (start, stored) in found.sets {
+                        let s = start - start % SLOT_S;
+                        let sec = if (q.series_sets || q.last_set)
+                            && let SetBody::Sketch(sk) = &stored.body
+                        {
+                            Some(encode_section(stored.kid, stored.flags, sk))
+                        } else {
+                            None
+                        };
+                        by_slot.insert(
+                            s,
+                            SlotRow {
+                                n: stored.estimate().min(max_clients),
+                                flags: stored.flags & flags::KNOWN,
+                                section: sec,
+                            },
+                        );
+                    }
+                }
+                Err(e) => crate::rollup_errors::client_set_read_failed(&e),
+            }
+        }
+        for c in &mem_slots {
+            let s = c.slot.saturating_mul(SLOT_S);
+            let fl = split_section(&c.section).map_or(0, |(sec, _)| sec.flags);
+            by_slot.insert(
+                s,
+                SlotRow {
+                    n: c.n.min(max_clients),
+                    flags: fl & flags::KNOWN,
+                    section: (q.series_sets || q.last_set).then(|| c.section.to_vec()),
+                },
+            );
+        }
+
+        let mut n = vec![0u32; count];
+        let mut st = vec![0u8; count];
+        let mut fls = vec![0u8; count];
+        let mut sets = if q.series_sets {
+            vec![String::new(); count]
+        } else {
+            Vec::new()
+        };
+        for i in 0..count {
+            let s = first_slot_s.saturating_add((i as u64).saturating_mul(SLOT_S));
+            if let Some(row) = by_slot.get(&s) {
+                n[i] = row.n;
+                fls[i] = row.flags;
+                st[i] = if (row.flags & flags::LOWER_BOUND) != 0 {
+                    2
+                } else {
+                    1
+                };
+                if q.series_sets
+                    && let Some(sec) = &row.section
+                {
+                    sets[i] = encode_set(sec);
+                }
+            }
+        }
+        if sets.iter().all(String::is_empty) {
+            sets.clear();
+        }
+        let last = newest_mem.as_ref().map(last_from_closed).or_else(|| {
+            by_slot.iter().next_back().map(|(&s, row)| LastClientSlot {
+                slot_s: s,
+                n: row.n,
+                flags: row.flags,
+                set: if q.last_set {
+                    row.section.as_deref().map(encode_set).unwrap_or_default()
+                } else {
+                    String::new()
+                },
+            })
+        });
+
+        PartClients {
+            step_s: SLOT_S,
+            first_slot_s,
+            n,
+            st,
+            flags: fls,
+            sets,
+            thinned: false,
+            last,
+            why,
+        }
+    }
+
     /// REQ: OBS-027 — the window's bad-answer clients and names: stored hours from the rollups,
     /// the current hour (and the previous one until it's stored) from memory, summed per key;
     /// and how many hours that covers. No client list at privacy level 2 and above.
@@ -2889,6 +3171,20 @@ impl Backend for ApiBackend {
         q: &wayline_api::health_overview::parts::PartQuery,
     ) -> Result<wayline_api::health_overview::parts::OverviewPart, Problem> {
         Ok(crate::health_overview::part(&self.src, self, q).0)
+    }
+
+    // REQ: OBS-041 (ADR-225, ADR-227) — this node's distinct-clients counts and (for cluster
+    // merges up to 24 h) keyed sketches, read from memory first (short lock) and `rollups.db`
+    // only for slots older than the memory ring (or hour counts for 7 d). Live serve gate:
+    // returns `None` immediately at privacy level 2 and above without reading memory or disk.
+    fn client_sets(
+        &self,
+        q: &wayline_api::health_overview::parts::ClientSetsQuery,
+    ) -> Option<wayline_api::health_overview::parts::PartClients> {
+        if self.src.config.load().telemetry.qlog.privacy_level >= 2 {
+            return None;
+        }
+        Some(self.read_client_sets(q))
     }
 
     // REQ: OPS-010 (ADR-118) — this node's own maintenance (in a cluster, the federated
