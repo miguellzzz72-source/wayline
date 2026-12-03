@@ -96,7 +96,7 @@
         </ul>
       </div>
       <ol class="guide">
-        <li><b>Prepare the machine.</b> Give it a fixed address (a DHCP reservation in your router). Then free port 53: if Pi-hole or another DNS server runs on it, stop it. Check: <code>sudo ss -Hulpn 'sport = :53'</code> should print nothing. (systemd-resolved is the one exception; see the list below.)</li>
+        <li><b>Prepare the machine.</b> Give it a fixed address (a DHCP reservation in your router). Then free port 53: if Pi-hole or another DNS server runs on it, stop it. Check: <code>sudo ss -Hultpn 'sport = :53'</code> should print nothing. (systemd-resolved is the one exception; see the list below.)</li>
         <li><b>Install it.</b> The installer checks the release's signature and checksum before installing anything, so read it, then run it:
 <pre><code>curl -fsSLO https://raw.githubusercontent.com/miguellzzz72-source/wayline/main/deploy/systemd/install.sh
 less install.sh
@@ -129,7 +129,7 @@ dig @192.168.1.2 doubleclick.net      # 0.0.0.0 or NXDOMAIN: the blocklist works
         <li><b>Install Docker</b> (skip this if you have it). On a Raspberry Pi, use Raspberry Pi OS (64-bit recommended) on a Pi 3, 4, 5, or Zero 2 W, and give it a fixed address (a DHCP reservation in your router):
 <pre><code>curl -fsSL https://get.docker.com | sh
 sudo usermod -aG docker $USER    # log out and back in</code></pre></li>
-        <li><b>Free port 53.</b> If Pi-hole or another DNS server runs on the machine, stop it (for systemd-resolved, see <a href="#trouble">troubleshooting</a>). Check: <code>sudo ss -Hulpn 'sport = :53'</code> should print nothing.</li>
+        <li><b>Free port 53.</b> If Pi-hole or another DNS server runs on the machine, stop it (for systemd-resolved, see <a href="#trouble">troubleshooting</a>). Check: <code>sudo ss -Hultpn 'sport = :53'</code> should print nothing.</li>
         <li><b>Download the bundle and start it.</b>
 <pre><code>mkdir ~/wayline && cd ~/wayline
 curl -fsSLO https://raw.githubusercontent.com/miguellzzz72-source/wayline/main/deploy/compose/compose.yaml
