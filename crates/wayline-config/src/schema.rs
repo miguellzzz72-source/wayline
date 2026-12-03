@@ -228,8 +228,9 @@ pub struct ClusterConfig {
     /// Whether this node may become the cluster primary.
     pub eligible: bool,
     /// The cluster port (mTLS, node-to-node; REQ: CLU-001). Opened only once this node has
-    /// joined or created a cluster (`wayline cluster init|join`). Peers dial the URLs given
-    /// with `--advertise`, so map this port to those.
+    /// joined or created a cluster (`wayline cluster init|join`), and never on an `ephemeral`
+    /// member, which only dials out. Peers dial the URLs given with `--advertise`, so map this
+    /// port to those.
     pub listen: SafeString,
     /// How this node's own configuration is managed (ADR-048): `file` (edited on the node or
     /// in its UI) or `gitops` (rendered from Git, e.g. by the Helm chart under Argo CD). In a

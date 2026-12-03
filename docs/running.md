@@ -2710,8 +2710,9 @@ wayline cluster status
 ```
 
 - **The cluster port** is `[cluster] listen` (default `0.0.0.0:8443`). It opens only once the node
-  is in a cluster. Only the first node's port must be reachable: joining nodes connect out
-  to it, so they can sit behind NAT. If you also serve DoH on 8443, change one of them
+  is in a cluster, and never on an ephemeral member (a Helm resolver pod), which only connects
+  out. Only the first node's port must be reachable: joining nodes connect out to it, so they
+  can sit behind NAT. If you also serve DoH on 8443, change one of them
   (`wayline config check` warns about the clash).
 - **Connections on the cluster port:** a new connection has 5 s to send its TLS `ClientHello`
   and 10 s to finish its handshake. Then a connection whose client certificate is a member's (a

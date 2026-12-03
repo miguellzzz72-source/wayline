@@ -39,6 +39,12 @@ pub(crate) fn start(
         }
     };
     info!(cluster = %id.meta.cluster_name, node = %id.meta.node_id, primary = id.is_primary(), "cluster member");
+    // REQ: CLU-009. Peers dial only the primary and the voters; an ephemeral member that joined
+    // with `join_url` and can be neither only dials out, so it opens no cluster port.
+    let dialed = !(cfg.cluster.ephemeral && cfg.cluster.join_url.is_some())
+        || id.is_primary()
+        || id.meta.eligible
+        || id.meta.witness;
     let cluster = Cluster::new(id, VERSION);
     cluster.set_ephemeral(cfg.cluster.ephemeral);
     // REQ: CLU-005 (ADR-154, GitHub issue #3) — how this node's configuration is managed goes out in
@@ -67,7 +73,9 @@ pub(crate) fn start(
             );
         }
     }
-    if let Ok(addr) = cfg.cluster.listen.as_str().parse::<SocketAddr>() {
+    if !dialed {
+        debug!("cluster port: not opened on an ephemeral member");
+    } else if let Ok(addr) = cfg.cluster.listen.as_str().parse::<SocketAddr>() {
         let (c, stop) = (Arc::clone(&cluster), stop.clone());
         tokio::spawn(async move {
             if let Err(e) = net::serve(c, addr, stop).await {
@@ -1994,5 +2002,83 @@ mod tests {
             init(&cfg, &mut out, "again", vec![], None, "api"),
             ExitCode::FAILURE
         );
+    }
+
+    /// REQ: CLU-009. A member that peers dial opens its cluster port; an ephemeral, non-eligible
+    /// replica that joined with `join_url` (a resolver pod) doesn't, and still starts.
+    #[tokio::test]
+    async fn clu_009_an_ephemeral_member_opens_no_cluster_port() {
+        // (ephemeral, joins with join_url, replica, eligible) -> the port opens
+        let cases = [
+            ((false, false, false, true), true),
+            ((true, true, true, false), false),
+            ((true, true, false, true), true),
+            ((true, true, true, true), true),
+            ((true, false, true, false), true),
+        ];
+        for ((ephemeral, joins, replica, eligible), opens) in cases {
+            let dir = tempfile::tempdir().unwrap();
+            let mut id = Identity::init(
+                dir.path(),
+                "lab",
+                vec!["https://127.0.0.1:7443".to_owned()],
+                "k8s",
+            )
+            .unwrap();
+            if replica {
+                id.save_role(wayline_cluster::node::Role::Replica, 1)
+                    .unwrap();
+            }
+            let meta = wayline_cluster::node::dir_of(dir.path()).join("cluster.json");
+            let mut json: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&meta).unwrap()).unwrap();
+            json["eligible"] = eligible.into();
+            std::fs::write(&meta, serde_json::to_vec(&json).unwrap()).unwrap();
+            let port = std::net::TcpListener::bind("127.0.0.1:0")
+                .unwrap()
+                .local_addr()
+                .unwrap()
+                .port();
+            let join = if joins {
+                "join_url = 'https://127.0.0.1:1'\nbootstrap_secret_file = '/nonexistent'\n"
+            } else {
+                ""
+            };
+            let toml = format!(
+                "[node]\ndata_dir = '{}'\n[cluster]\nlisten = '127.0.0.1:{port}'\nephemeral = {ephemeral}\n{join}",
+                dir.path().display()
+            );
+            let cfg = wayline_config::Loader::new()
+                .toml_str("t.toml", &toml)
+                .env(Vec::<(String, String)>::new())
+                .load()
+                .unwrap()
+                .config;
+            let case = format!("{ephemeral} {joins} {replica} {eligible}");
+            let (stop_tx, stop) = watch::channel(false);
+            assert!(start(&cfg, &stop).is_some(), "{case}");
+            if opens {
+                let mut open = false;
+                for _ in 0..200 {
+                    if tokio::net::TcpStream::connect(("127.0.0.1", port))
+                        .await
+                        .is_ok()
+                    {
+                        open = true;
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                assert!(open, "the port never opened: {case}");
+            } else {
+                // Nothing holds the port: binding it succeeds.
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                assert!(
+                    std::net::TcpListener::bind(("127.0.0.1", port)).is_ok(),
+                    "the port opened: {case}"
+                );
+            }
+            let _ = stop_tx.send(true);
+        }
     }
 }
