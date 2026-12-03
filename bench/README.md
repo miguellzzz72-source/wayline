@@ -232,3 +232,82 @@ exits non-zero on any failure; it does not just print it).
 - `cargo deny check` right before the push. It fails on a yanked crate or a new advisory, which
   can appear without any change of ours.
 - `cargo clippy --workspace --all-targets -- -D warnings`, last.
+
+## Soak (OBS-040, OBS-045)
+`bench/soak/` exercises a node like an open Service health page over a 7-day soak (ADR-225) while
+recording resident memory and `rollups.db` growth. Everything in `bench/soak/` is Python 3.10+
+standard library only and strictly read-only (HTTP `GET` requests and local file/proc reads; it
+creates, modifies, and deletes nothing on the node).
+
+### Starting each piece
+- **Poller** (`GET /api/v1/health/overview?range=6h` every 30 s, backing off to 60 s after three
+  consecutive failures, one request in flight at a time, 30 s timeout; `GET /api/v1/system/health`
+  on the same 30 s cadence; and a `6h`, `24h`, `7d` sweep every 10 minutes):
+  ```sh
+  python3 bench/soak/poller.py --base-url https://<node>:8443 --token-file /path/to/token --out soak-poller.csv
+  ```
+  Add `--insecure` for a self-signed TLS certificate. The bearer token is read only from
+  `--token-file` (one line, never passed on the command line and never written to logs or CSVs);
+  both `poller.py` and `sampler.py` print one non-fatal warning on stderr at start if the token
+  file is accessible by group or others (`chmod 600` clears it).
+  Each row records `utc_time,range,http_status,response_bytes,total_ms,error`. Failed requests are
+  logged and the loop continues without exiting.
+
+- **Sampler** (every 5 minutes, appending `utc_time,mode,pid,rss_bytes,hwm_bytes,rollups_db_bytes,rollups_wal_bytes,rollups_note,error`):
+  - Local mode, run on the node as an ordinary user (reads `VmRSS` and `VmHWM` of `wayline` from
+    `/proc/<pid>/status` and stats `rollups.db` and `rollups.db-wal` if readable):
+    ```sh
+    python3 bench/soak/sampler.py --local --rollups-db /var/lib/wayline/rollups.db --out soak-sampler.csv
+    ```
+    The native systemd unit uses `StateDirectoryMode=0750` (`wayline:wayline`). If the user
+    running `sampler.py` cannot read `rollups.db`, the sampler leaves the size blank and says so
+    plainly in `rollups_note` and on stderr.
+  - Metrics mode, scraping `/metrics` over HTTP (add `--token-file` and `--insecure` if scraping
+    `/metrics` on the authenticated API port instead of the metrics listener on port 9153):
+    ```sh
+    python3 bench/soak/sampler.py --metrics-url http://<node>:9153/metrics --out soak-sampler.csv
+    ```
+    Wayline exports current resident memory as `wayline_resident_memory_bytes`. It does not
+    currently export a Prometheus metric for process high-water mark (`VmHWM`) or for `rollups.db`
+    size (`wayline_data_bytes` covers only `kind="qlog"` and `kind="snapshots"`), so those columns
+    remain blank with a note in `--metrics-url` mode. Use `--local` on the node to capture `VmHWM`
+    and `rollups.db` size.
+
+- **Summarizer**:
+  ```sh
+  python3 bench/soak/summarize.py --poller soak-poller.csv --sampler soak-sampler.csv
+  ```
+
+- **Tests** (standard-library mock HTTP server and fake `/proc` directory; no live node):
+  ```sh
+  python3 bench/test_soak.py -v
+  ```
+
+### Stopping and resuming
+Stop `poller.py` or `sampler.py` with `Ctrl-C` (`SIGINT`) or `SIGTERM`. Both flush after every row
+and exit cleanly. To resume after a stop or reboot, run the same command with the same `--out`
+file: existing non-empty CSVs are appended to without duplicating the header, and `summarize.py`
+reports the longest gap between consecutive timestamps so any pause stays visible.
+
+### Reading the summary
+`summarize.py` prints one table where every data row ends with `PASS`, `FAIL`, or `NEEDS-JUDGEMENT`
+beside its numbers, and exits `1` if any row is `FAIL` (`0` otherwise). A rule that cannot be
+evaluated states why and never passes silently:
+
+- **RSS high-water**: checked against the unit's 256 MiB `MemoryMax`. `FAIL` if peak memory exceeds
+  256 MiB; `PASS` only with kernel `VmHWM` over at least `--min-days` (default 7 days);
+  `NEEDS-JUDGEMENT` if only sampled `VmRSS` is present (`--metrics-url` mode) or the span is under
+  7 days.
+- **`rollups.db` growth / week**: net growth of `rollups.db` plus `rollups.db-wal` extrapolated to
+  7 days, checked against 4 MiB/week. `FAIL` if growth exceeds 4 MiB (or 4 MiB/week over 7+ days);
+  `NEEDS-JUDGEMENT` if `rollups.db` was unreadable or unavailable, had fewer than 2 samples, or
+  spanned less than 7 days.
+- **Overview `6h`, `24h`, `7d` and sidebar `system/health`**: `p50`, `p95`, and `max` response time
+  (ms) and response size (bytes) of successful (`200`) responses. Always `NEEDS-JUDGEMENT` because
+  ADR-225 records these measurements without a fixed numeric gate (and also when a range has no
+  successful samples).
+- **Poller errors / Sampler errors**: total failed rows (non-200 HTTP status, network/timeout
+  error, sampler error, or malformed CSV row) with grouped causes; `FAIL` on any error.
+- **Poller longest gap / Sampler longest gap**: longest interval between consecutive timestamps
+  (`PASS` at `<= 120 s` for poller and `<= 600 s` for sampler over 7+ days; `NEEDS-JUDGEMENT` above
+  those bounds or when the span is under 7 days).
