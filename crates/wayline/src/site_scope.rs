@@ -99,27 +99,33 @@ pub(crate) fn site_env() -> wayline_config::SiteEnv {
     *ENV.get_or_init(wayline_config::SiteEnv::from_process)
 }
 
-/// REQ: CLU-009 (ADR-233) — `site_empty` while `WAYLINE_CLUSTER_SITE` is empty.
+/// REQ: CLU-009 (ADR-233, ADR-234) — `site_empty` while `WAYLINE_CLUSTER_SITE` is empty, or
+/// unset where required.
 pub(crate) fn env_reasons(env: wayline_config::SiteEnv, cfg: &Config) -> Vec<HealthReason> {
     if env.fell_back() {
-        vec![site_empty(&announced(cfg))]
+        vec![site_empty(&announced(cfg), env.required)]
     } else {
         Vec::new()
     }
 }
 
 /// The reason itself (also made by the tests that hold every reason to its documentation).
-pub(crate) fn site_empty(site: &str) -> HealthReason {
+pub(crate) fn site_empty(site: &str, required: bool) -> HealthReason {
+    let summary = if required {
+        format!(
+            "WAYLINE_CLUSTER_SITE is unset or empty and a site is required: it announces site `{site}`, from `[cluster] site`, but is not ready"
+        )
+    } else {
+        format!(
+            "WAYLINE_CLUSTER_SITE is empty: its site is `{site}`, from `[cluster] site`, and its devices get that site's groups"
+        )
+    };
     crate::health::with(
-        crate::health::reason(
-            crate::health::DEGRADED,
-            "site_empty",
-            format!(
-                "WAYLINE_CLUSTER_SITE is empty: its site is `{site}`, from `[cluster] site`, and its devices get that site's groups"
-            ),
-            "#/cluster",
-        ),
-        [("site", site.into())],
+        crate::health::reason(crate::health::DEGRADED, "site_empty", summary, "#/cluster"),
+        [
+            ("required", if required { "true" } else { "false" }.into()),
+            ("site", site.into()),
+        ],
     )
 }
 
@@ -391,8 +397,8 @@ mod tests {
             .config
     }
 
-    // REQ: CLU-009 (ADR-233) — `site_empty` is said only while the site variable is empty, with
-    // the site the node uses instead; no group needs `nodes` for it.
+    // REQ: CLU-009 (ADR-233, ADR-234) — `site_empty` only while the site variable is empty, or
+    // unset where required, with the site the node uses; no group needs `nodes` for it.
     #[test]
     fn clu_009_the_site_variable_says_when_the_node_fell_back() {
         use wayline_config::SiteEnv;
@@ -411,7 +417,11 @@ mod tests {
             ("site_empty", "degraded")
         );
         assert_eq!(r[0].params.get("site"), Some(&"edge".into()));
+        assert_eq!(r[0].params.get("required"), Some(&"false".into()));
         assert!(r[0].summary.contains("`edge`"), "{}", r[0].summary);
+        let r = env_reasons(env(&[("WAYLINE_CLUSTER_SITE_REQUIRED", "true")]), &cfg);
+        assert_eq!(r[0].params.get("required"), Some(&"true".into()));
+        assert!(r[0].summary.contains("not ready"), "{}", r[0].summary);
     }
 
     const HOMES: &str = r#"

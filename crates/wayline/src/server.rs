@@ -1614,6 +1614,15 @@ pub(crate) async fn serve(files: Vec<PathBuf>, cfg: Config) -> io::Result<()> {
     // REQ: OBS-005, OPS-006 — metrics and health probes. An ephemeral resolver pod is ready
     // only once it has the cluster's configuration too, so it never serves unfiltered (CLU-009).
     let readiness = Arc::new(crate::readiness::Readiness::new(cfg.cluster.ephemeral));
+    // REQ: CLU-009 (ADR-234) — an empty site that isn't required is said by the loader.
+    let site_env = crate::site_scope::site_env();
+    readiness.set_site_missing(site_env.missing());
+    if site_env.missing() {
+        warn!(
+            "{} is unset or empty and WAYLINE_CLUSTER_SITE_REQUIRED is on: not ready until the pod gets a site",
+            wayline_config::SITE_VAR
+        );
+    }
     let stats = listeners.stats();
     let (reload_tx, mut reload_rx) =
         tokio::sync::mpsc::channel::<tokio::sync::oneshot::Sender<bool>>(8);

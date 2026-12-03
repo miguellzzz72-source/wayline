@@ -766,7 +766,7 @@ mod tests {
         // REQ: FLT-005 (ADR-220) — groups follow another site than `[cluster] site` says.
         all.push(crate::site_scope::site_differs("home1", "home2"));
         // REQ: CLU-009 (ADR-233) — an empty site variable.
-        all.push(crate::site_scope::site_empty("k8s"));
+        all.push(crate::site_scope::site_empty("k8s", false));
         all
     }
 
@@ -848,7 +848,10 @@ mod tests {
                     ("configured", "home2".into()),
                 ],
             ),
-            ("site_empty", vec![("site", "k8s".into())]),
+            (
+                "site_empty",
+                vec![("required", "false".into()), ("site", "k8s".into())],
+            ),
         ];
         for (code, params) in want {
             let got = all.iter().find(|r| r.code == code).unwrap();
