@@ -95,4 +95,10 @@ fi
 other=$(render "${scaled[@]}" "${node[@]}" --set 'extraEnv[0].name=SOMETHING_ELSE' --set 'extraEnv[0].value=1' --show-only templates/resolvers.yaml)
 { [ "$(count "$other")" = 1 ] && grep -q 'fieldPath: spec.nodeName' <<<"$(env_of "$other")"; } && ok "an unrelated extraEnv entry leaves valueFrom on" || bad "an unrelated extraEnv entry changed the site: $(env_of "$other")"
 
+# An extraEnv entry of the same name as the required flag is the operator's own: the chart adds none beside it.
+req_env=("${node[@]}" --set resolvers.site.required=true --set 'extraEnv[0].name=WAYLINE_CLUSTER_SITE_REQUIRED' --set 'extraEnv[0].value=false')
+res=$(render "${scaled[@]}" "${req_env[@]}" --show-only templates/resolvers.yaml)
+reqn=$(grep -c -- 'name: WAYLINE_CLUSTER_SITE_REQUIRED$' <<<"$res" || true)
+[ "$reqn" = 1 ] && ok "required with an extraEnv entry of the same name: one entry" || bad "required with an extraEnv entry of the same name: $reqn entries"
+
 exit "$fail"
