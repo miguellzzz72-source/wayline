@@ -28,7 +28,7 @@ use std::path::Path;
 
 use toml::{Table, Value};
 
-pub use env::ENV_PREFIX;
+pub use env::{ENV_PREFIX, SITE_VAR, SiteEnv};
 pub use schema::*;
 pub use types::{ByteSize, Cidr, SafeString, parse_rfc3339};
 pub use validate::{
