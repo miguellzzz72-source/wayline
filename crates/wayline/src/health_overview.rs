@@ -201,6 +201,7 @@ pub(crate) fn part(src: &Sources, b: &dyn Backend, q: &PartQuery) -> (OverviewPa
         me,
         peers,
         checks,
+        clients: None,
     };
     // REQ: CLU-004 (ADR-225) — every list at its cap, as a peer would cut it.
     (part.bounded(plan.buckets()), health)
