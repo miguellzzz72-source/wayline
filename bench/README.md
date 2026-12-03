@@ -192,3 +192,43 @@ README or the site (`09` §3).
 
 Not yet: `resperf` ramp for max qps at < 1% loss, cgroup `memory.peak`, `flamethrower` for DoT/DoH,
 the `compare/` stack (Pi-hole, Technitium), and the Pi 4 runner.
+
+## Comparing a change with its base
+A single run on a shared or virtual machine swings by 10-20% (cache-hot qps), so one before/after
+pair proves nothing. A comparison counts when it follows this method (`AGENTS.md` rule 4):
+
+1. **Three binaries, all built with the `bench-fast` profile.** A is the base (`main`), B is the
+   change, and C is a byte-for-byte copy of A. C is the control: |A - C| is the noise, and a
+   difference between B and A that fits inside it is not a finding.
+2. **Rotate and repeat.** Run the variants in rotated order over at least three rounds (A B C,
+   B C A, C A B), on the same machine with nothing else running on it or on its host, and report
+   medians and the A-C spread. `bench-smoke` can't see an effect under about 15%; for anything
+   smaller use a criterion micro-benchmark or a longer paired run.
+3. **Choose the load from the control, not from habit.** Before an evidence run, run A, B and C at
+   several rates (for example 40, 60, 80 and 100 thousand qps) and take the highest rate at which
+   the control drops nothing. A rule such as "no telemetry drops" can't hold above the base's own
+   limit, and ingestion from thousands of distinct source addresses (`multi`) saturates well below
+   what one source (`sustain`) reaches.
+4. **Name the rule and its number before the run.** Print PASS, FAIL or NEEDS-JUDGEMENT with the
+   numbers beside it. An ambiguous rule never passes silently, and what could not be run is said.
+5. **No load on a live resolver without the operator's say-so.** When it is agreed, keep the run
+   short and niced (`nice -n 19`, `timeout`), and build the test binary elsewhere: the Dockerfile
+   pins the cross toolchain (`cargo zigbuild --release --tests -p <crate> --target
+   aarch64-unknown-linux-musl` makes a static test binary for a Pi).
+
+## Before you push: the gate
+Run it on a quiet build machine, one heavy job at a time, and read the whole output (a gate script
+exits non-zero on any failure; it does not just print it).
+
+- `cargo fmt --all --check` and `cargo check --workspace --locked`.
+- Regenerate the generated files (`docs/config-schema.json`, `docs/api/openapi.json`,
+  `docs/api/mcp-tools.json`, `ui/src/lib/api-types.ts`, and `docs/v1-requirements.md` with
+  `python3 spec/trace.py`) and require no diff.
+- `cargo test --workspace` with **no `--skip`**. A test that fails under load is a finding: rerun
+  it alone five times and say so; don't skip it.
+- **Every extra step in `.github/workflows/ci.yml`**, not only the workspace tests: for example the
+  second DNSSEC offline pass with `WAYLINE_TEST_DNSSEC_PREFETCH=0`, the fuzz crate check with
+  `--locked`, the `deploy/` end-to-end scripts, the UI checks and the whole Playwright suite.
+- `cargo deny check` right before the push. It fails on a yanked crate or a new advisory, which
+  can appear without any change of ours.
+- `cargo clippy --workspace --all-targets -- -D warnings`, last.
