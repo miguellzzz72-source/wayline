@@ -377,37 +377,18 @@ async fn obs_010_a_tls_file_error_in_a_test_send_is_generic_below_admin() {
     }
 }
 
-/// A request that may run a simulation, again while another simulation in this test binary holds
-/// the node's one slot (409), within a bound.
-async fn while_busy(
-    n: &Node,
-    method: &str,
-    uri: &str,
-    creds: &Creds,
-    body: &serde_json::Value,
-) -> (StatusCode, serde_json::Value) {
-    for _ in 0..400 {
-        let r = n.send(method, uri, creds, Some(body.clone())).await;
-        if r.0 != StatusCode::CONFLICT {
-            return r;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-    }
-    panic!("the simulation slot stayed busy");
-}
-
-/// `POST /api/v1/simulate` with `config` as the candidate.
+/// `POST /api/v1/simulate` with `config` as the candidate. Every test here that can take the
+/// node's one simulation slot runs under [`holding_the_slot`].
 async fn simulate(
     n: &Node,
     creds: &Creds,
     config: serde_json::Value,
 ) -> (StatusCode, serde_json::Value) {
-    while_busy(
-        n,
+    n.send(
         "POST",
         "/api/v1/simulate",
         creds,
-        &serde_json::json!({ "config": config }),
+        Some(serde_json::json!({ "config": config })),
     )
     .await
 }
@@ -528,13 +509,13 @@ async fn obs_024_a_dry_run_simulation_below_admin_reads_no_new_local_file() {
     std::fs::write(&ca, format!("-----BEGIN {}\n", marker())).unwrap();
     let body = serde_json::json!({ "url": "tls://192.0.2.53", "tls_server_name": "dns.example", "tls_ca": ca });
     let uri = "/api/v1/upstreams/private?dryRun=true&simulate=true";
-    let (s, v) = while_busy(&n, "PUT", uri, &n.operator, &body).await;
+    let (s, v) = n.send("PUT", uri, &n.operator, Some(body.clone())).await;
     assert!(!v.to_string().contains("illegal section start"), "{v}");
     assert_eq!(s, StatusCode::OK, "{v}");
     assert_eq!(v["applied"], false, "{v}");
     assert_eq!(v["simulation"]["available"], false, "{v}");
     assert_eq!(v["simulation"]["reason"], "local_file", "{v}");
-    let (s, v) = while_busy(&n, "PUT", uri, &n.admin, &body).await;
+    let (s, v) = n.send("PUT", uri, &n.admin, Some(body)).await;
     assert_eq!(s, StatusCode::OK, "{v}");
     assert_eq!(v["simulation"]["reason"], "no_query_log", "{v}");
 }
@@ -655,6 +636,7 @@ async fn api_002_a_valid_tls_file_in_a_check_shows_only_that_it_builds() {
 struct Catcher {
     url: String,
     seen: Arc<std::sync::Mutex<Vec<String>>>,
+    arrived: Arc<tokio::sync::Notify>,
     gate: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
 }
 
@@ -664,12 +646,14 @@ impl Catcher {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let arrived = Arc::new(tokio::sync::Notify::new());
         let gate = Arc::new((std::sync::Mutex::new(open), std::sync::Condvar::new()));
-        let (s, g) = (Arc::clone(&seen), Arc::clone(&gate));
+        let (s, a, g) = (Arc::clone(&seen), Arc::clone(&arrived), Arc::clone(&gate));
         std::thread::spawn(move || {
             for conn in listener.incoming() {
                 let Ok(mut c) = conn else { continue };
-                let (s, g, body) = (Arc::clone(&s), Arc::clone(&g), body.clone());
+                let (s, a, g, body) =
+                    (Arc::clone(&s), Arc::clone(&a), Arc::clone(&g), body.clone());
                 std::thread::spawn(move || {
                     let _ = c.set_read_timeout(Some(std::time::Duration::from_secs(5)));
                     let mut head = Vec::new();
@@ -689,6 +673,7 @@ impl Catcher {
                         .unwrap_or("")
                         .to_owned();
                     s.lock().unwrap().push(path);
+                    a.notify_waiters();
                     let (lock, cv) = &*g;
                     drop(
                         cv.wait_timeout_while(
@@ -709,11 +694,26 @@ impl Catcher {
                 });
             }
         });
-        Self { url, seen, gate }
+        Self {
+            url,
+            seen,
+            arrived,
+            gate,
+        }
     }
 
     fn saw(&self) -> Vec<String> {
         self.seen.lock().unwrap().clone()
+    }
+
+    async fn wait_for(&self, path: &str) {
+        loop {
+            let notified = self.arrived.notified();
+            if self.saw().iter().any(|p| p == path) {
+                return;
+            }
+            notified.await;
+        }
     }
 
     fn open(&self) {
@@ -827,7 +827,7 @@ fn obs_024_a_dry_run_simulation_past_the_fetch_limit_isnt_run() {
         let body =
             serde_json::json!({ "url": format!("{}/big.txt", server.url), "max_bytes": "8KiB" });
         let uri = "/api/v1/lists/big?dryRun=true&simulate=true";
-        let (s, v) = while_busy(&n, "PUT", uri, &n.operator, &body).await;
+        let (s, v) = n.send("PUT", uri, &n.operator, Some(body)).await;
         assert_eq!(server.saw(), Vec::<String>::new(), "{v}");
         assert_eq!(s, StatusCode::OK, "{v}");
         assert_eq!(v["applied"], false, "{v}");
@@ -865,15 +865,13 @@ async fn one_at_a_time_includes_downloads() {
         Some(candidate("first")),
     );
     let second = async {
-        // The first is fetching its list (held at the server).
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while !server.saw().iter().any(|p| p == "/first.txt") {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "the first simulation never fetched"
-            );
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
+        // Wait for the first simulation's fetch to arrive (held open at the server).
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            server.wait_for("/first.txt"),
+        )
+        .await
+        .expect("the first simulation never fetched");
         let r = tokio::time::timeout(
             std::time::Duration::from_secs(5),
             n.send(

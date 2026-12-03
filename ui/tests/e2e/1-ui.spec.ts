@@ -41,6 +41,7 @@ test.afterAll(async () => {
 });
 
 async function signIn(user: string, pass: string) {
+  await expect(page.getByRole('heading', { level: 1, name: 'Sign in', exact: true })).toBeVisible();
   await page.getByLabel('Username', { exact: true }).fill(user);
   await page.getByLabel('Password', { exact: true }).fill(pass);
   await page.getByRole('button', { name: 'Sign in' }).click();
@@ -52,7 +53,7 @@ const listOf = (title: string) => page.locator('section').filter({ has: page.get
 test('first run: the setup token creates the admin', async () => {
   await page.goto('/');
   const welcome = page.getByRole('heading', { name: 'Welcome to Wayline' });
-  const signInHeading = page.getByRole('heading', { name: 'Sign in' });
+  const signInHeading = page.getByRole('heading', { name: 'Sign in', exact: true });
   await expect(welcome.or(signInHeading)).toBeVisible();
   if (await signInHeading.isVisible()) {
     // A CI retry: the first attempt created the admin and then timed out (a stalled runner).
@@ -922,7 +923,7 @@ test('admins add users; viewers see less', async () => {
   await expect(page.locator('.verify-result')).toContainText('Chain intact');
   await page.getByRole('tab', { name: 'Users' }).click();
   await page.getByRole('button', { name: 'Sign out' }).click();
-  await expect(page.getByRole('heading', { name: 'Sign in' })).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'Sign in', exact: true })).toBeVisible();
   await signIn(VIEWER.user, 'wrong password!!');
   await expect(page.getByRole('alert')).toContainText('wrong username or password');
   await signIn(VIEWER.user, VIEWER.pass);
@@ -934,9 +935,47 @@ test('admins add users; viewers see less', async () => {
   await expect(page.getByRole('tab', { name: 'Audit log' })).toHaveCount(0);
   expect((await page.request.get('/api/v1/users')).status()).toBe(403);
   await page.getByRole('button', { name: 'Sign out' }).click();
+  await expect(page.getByRole('heading', { name: 'Sign in', exact: true })).toBeVisible();
   await page.goto('/');
   await signIn(ADMIN.user, ADMIN.pass);
   await expect(page.getByRole('heading', { name: 'Dashboard' })).toBeVisible();
+});
+
+// REQ: API-003, API-005 — signing out from Settings -> Users while the logout request is still in
+// flight: the Users heading carries a help button ("Who can sign in"), so only an exact heading
+// wait keeps signIn() from typing into the "Add a user" form before the sign-in form mounts.
+test('api_003 signing out from the users tab waits for the sign-in form before signing in', async () => {
+  await page.goto('/#/settings?tab=users');
+  await expect(page.getByRole('heading', { name: 'Add a user' })).toBeVisible();
+  let releaseLogout!: () => void;
+  const logoutHeld = new Promise<void>((resolve) => {
+    releaseLogout = resolve;
+  });
+  let logoutArrived!: () => void;
+  const sawLogout = new Promise<void>((resolve) => {
+    logoutArrived = resolve;
+  });
+  await page.route('**/api/v1/auth/logout', async (route) => {
+    logoutArrived();
+    await logoutHeld;
+    await route.continue();
+  });
+  try {
+    await page.getByRole('button', { name: 'Sign out' }).click();
+    await sawLogout;
+    await expect(page.getByRole('heading', { name: 'Sign in', exact: true })).toHaveCount(0);
+    const attempt = signIn(VIEWER.user, 'wrong password!!');
+    await expect(page.getByRole('heading', { name: 'Add a user' })).toBeVisible();
+    await expect(page.getByPlaceholder('username')).toHaveValue('');
+    releaseLogout();
+    await attempt;
+    await expect(page.getByRole('alert')).toContainText('wrong username or password');
+    await signIn(ADMIN.user, ADMIN.pass);
+    await expect(page.getByRole('heading', { name: 'Settings' })).toBeVisible();
+  } finally {
+    releaseLogout();
+    await page.unroute('**/api/v1/auth/logout');
+  }
 });
 
 // REQ: API-003 (issue #64) — a real 6-digit code goes through the browser's own checks: the box on
@@ -1001,7 +1040,7 @@ test('api_003 two-factor works from the browser: turn it on, sign in with a code
     // Sign in again: the password, then the code. The server takes each time step's code once, so
     // this one is the next step's (it accepts one step of clock skew).
     await page.getByRole('button', { name: 'Sign out' }).click();
-    await expect(page.getByRole('heading', { name: 'Sign in' })).toBeVisible();
+    await expect(page.getByRole('heading', { name: 'Sign in', exact: true })).toBeVisible();
     await signIn(ADMIN.user, ADMIN.pass);
     await expect(page.getByText('Enter the 6-digit code from your authenticator app.')).toBeVisible();
     await page.locator('input[name="totp"]').fill(totpAt(secret, Date.now() + 30_000));
@@ -1030,7 +1069,7 @@ test('api_004 the sign-in page says when password sign-in is restricted', async 
     const p = await ctx.newPage();
     await p.route('**/api/v1/auth/status', (route) => route.fulfill({ json: body }));
     await p.goto('/#/');
-    await expect(p.getByRole('heading', { name: 'Sign in' })).toBeVisible();
+    await expect(p.getByRole('heading', { name: 'Sign in', exact: true })).toBeVisible();
     return { p, close: () => ctx.close() };
   };
   const restricted = 'or, as an admin on a trusted network, with a password';

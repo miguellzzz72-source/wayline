@@ -175,7 +175,10 @@ impl Lab {
                 from_us: (t0_s() - 86_400) * 1_000_000,
                 to_us: (t0_s() + 1) * 1_000_000,
                 max_rows: 2_000_000,
-                max_secs: 20,
+                // Tests that check replay logic or `max_rows` must not trip a wall-clock cap
+                // when the SCHED_IDLE log reader contends with other test threads; the `max_secs`
+                // check in `obs_024_bounds` overrides this explicitly.
+                max_secs: u32::MAX,
             },
             label: Box::new(|_| None),
         }
@@ -763,22 +766,25 @@ fn obs_024_bounds() {
             b.push(&event((t0_s() - i) * 1_000_000, ip, false), wire.as_wire());
         }
     }
-    // Every row changes (a block for the name), so every device gets its label.
+    // Every row changes (a block for the name), so every device gets its label. The first label
+    // call crosses the 1 s wall-clock cap once and subsequent calls return at once, so the scan
+    // stops at the very next 64-row check regardless of host CPU load.
     let block_x = "[[rule]]\nid = \"x\"\naction = \"block\"\ndomain = \"x.example\"\n";
     let mut i = lab2.inputs(lab2.candidate(block_x), Vec::new());
     i.window.max_secs = 1;
-    i.label = Box::new(|_| {
-        std::thread::sleep(Duration::from_millis(3));
+    let delayed = AtomicBool::new(false);
+    i.label = Box::new(move |_| {
+        if !delayed.swap(true, Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_millis(1050));
+        }
         None
     });
-    let started = Instant::now();
     let t = run(i).unwrap();
     assert!(t.partial);
-    assert!(t.rows < 4000);
     assert!(
-        started.elapsed() < Duration::from_secs(2),
-        "{:?}",
-        started.elapsed()
+        t.rows <= 64,
+        "stopped at the first 64-row deadline check past max_secs, got {} rows",
+        t.rows
     );
 
     let w = window(&lab.current.simulate, Some("8d"), None, t0_s()).unwrap_err();

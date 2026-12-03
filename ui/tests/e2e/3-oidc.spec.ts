@@ -91,10 +91,10 @@ for (const id of providers) {
     // Keycloak returns to Wayline; Authentik's default flow shows its own "logged out of
     // Wayline" page instead. Either way the Wayline session is over.
     await expect(
-      page.getByRole('heading', { name: 'Sign in' }).or(page.getByRole('heading', { name: /logged out of Wayline/ })),
+      page.getByRole('heading', { name: 'Sign in', exact: true }).or(page.getByRole('heading', { name: /logged out of Wayline/ })),
     ).toBeVisible({ timeout: 20_000 });
     await page.goto('/#/');
-    await expect(page.getByRole('heading', { name: 'Sign in' })).toBeVisible();
+    await expect(page.getByRole('heading', { name: 'Sign in', exact: true })).toBeVisible();
     await page.close();
   });
 
@@ -109,7 +109,7 @@ for (const id of providers) {
     const page = await browser.newPage();
     await signIn(page, id, name, 'carol');
     await expect(page.locator('.provider-error')).toContainText('group', { timeout: 20_000 });
-    await expect(page.getByRole('heading', { name: 'Sign in' })).toBeVisible();
+    await expect(page.getByRole('heading', { name: 'Sign in', exact: true })).toBeVisible();
     await page.close();
   });
 
@@ -137,11 +137,11 @@ for (const id of providers) {
       .catch(() => false);
     if (asked) await confirm.click();
     await expect(
-      page.getByRole('heading', { name: 'Sign in' }).or(page.getByRole('heading', { name: /logged out of Wayline/ })),
+      page.getByRole('heading', { name: 'Sign in', exact: true }).or(page.getByRole('heading', { name: /logged out of Wayline/ })),
     ).toBeVisible({ timeout: 20_000 });
     // Back on Wayline: the sign-in page, in English, with the pack paused.
     await page.goto('/#/');
-    await expect(page.getByRole('heading', { name: 'Sign in' })).toBeVisible();
+    await expect(page.getByRole('heading', { name: 'Sign in', exact: true })).toBeVisible();
     await expect(page.locator('html')).toHaveAttribute('lang', 'en');
     await expect(page.getByTestId('devpack-banner')).toContainText('is paused on this page');
     // The provider's session is over: signing in again asks for the password.
@@ -186,10 +186,10 @@ for (const id of providers) {
     const confirm = page.getByRole('button', { name: /^(Logout|Log out)$/i });
     if (await confirm.waitFor({ state: 'visible', timeout: 8000 }).then(() => true, () => false)) await confirm.click();
     await expect(
-      page.getByRole('heading', { name: 'Sign in' }).or(page.getByRole('heading', { name: /logged out of Wayline/ })),
+      page.getByRole('heading', { name: 'Sign in', exact: true }).or(page.getByRole('heading', { name: /logged out of Wayline/ })),
     ).toBeVisible({ timeout: 20_000 });
     await page.goto('/#/');
-    await expect(page.getByRole('heading', { name: 'Sign in' })).toBeVisible();
+    await expect(page.getByRole('heading', { name: 'Sign in', exact: true })).toBeVisible();
     await expect(page.locator('html')).toHaveAttribute('lang', 'en');
     await page.close();
   });
@@ -234,12 +234,12 @@ for (const id of providers) {
     const confirm = page.getByRole('button', { name: /^(Logout|Log out)$/i });
     if (await confirm.waitFor({ state: 'visible', timeout: 8000 }).then(() => true, () => false)) await confirm.click();
     await expect(
-      page.getByRole('heading', { name: 'Sign in' }).or(page.getByRole('heading', { name: /logged out of Wayline/ })),
+      page.getByRole('heading', { name: 'Sign in', exact: true }).or(page.getByRole('heading', { name: /logged out of Wayline/ })),
     ).toBeVisible({ timeout: 20_000 });
     expect(asked, 'one sign-out request').toBe(1);
     await page.unrouteAll({ behavior: 'ignoreErrors' });
     await page.goto('/#/');
-    await expect(page.getByRole('heading', { name: 'Sign in' })).toBeVisible();
+    await expect(page.getByRole('heading', { name: 'Sign in', exact: true })).toBeVisible();
     await expect(page.locator('html')).toHaveAttribute('lang', 'en');
     await page.getByRole('link', { name: `Sign in with ${name}` }).click();
     await expect(id === 'keycloak' ? page.locator('#username') : page.locator('input[name="uidField"]')).toBeVisible({ timeout: 20_000 });
@@ -278,7 +278,7 @@ for (const id of providers) {
       const confirm = page.getByRole('button', { name: /^(Logout|Log out)$/i });
       if (await confirm.waitFor({ state: 'visible', timeout: 8000 }).then(() => true, () => false)) await confirm.click();
       await expect(
-        page.getByRole('heading', { name: 'Sign in' }).or(page.getByRole('heading', { name: /logged out of Wayline/ })),
+        page.getByRole('heading', { name: 'Sign in', exact: true }).or(page.getByRole('heading', { name: /logged out of Wayline/ })),
       ).toBeVisible({ timeout: 20_000 });
       // Back, through the provider's pages, to the page that left.
       const atLeft = () => page.evaluate(() => !!(history.state as { dvpLeft?: boolean } | null)?.dvpLeft).catch(() => false);
