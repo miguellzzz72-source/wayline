@@ -67,8 +67,10 @@ spec:
               valueFrom:
                 fieldRef: { fieldPath: metadata.name }
             {{- $siteSet := false }}
+            {{- $reqSet := false }}
             {{- range .Values.extraEnv }}
             {{- if eq (toString .name) "WAYLINE_CLUSTER_SITE" }}{{ $siteSet = true }}{{ end }}
+            {{- if eq (toString .name) "WAYLINE_CLUSTER_SITE_REQUIRED" }}{{ $reqSet = true }}{{ end }}
             {{- end }}
             {{- $site := .Values.resolvers.site }}
             {{- if and $site.valueFrom (not $siteSet) }}
@@ -77,7 +79,8 @@ spec:
               valueFrom:
                 {{- toYaml $site.valueFrom | nindent 16 }}
             {{- end }}
-            {{- if $site.required }}
+            {{- if and $site.required (not $reqSet) }}
+            # An extraEnv entry of the same name is the operator's own and wins.
             - name: WAYLINE_CLUSTER_SITE_REQUIRED
               value: "true"
             {{- end }}
