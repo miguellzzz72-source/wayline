@@ -247,7 +247,9 @@ creates, modifies, and deletes nothing on the node).
   python3 bench/soak/poller.py --base-url https://<node>:8443 --token-file /path/to/token --out soak-poller.csv
   ```
   Add `--insecure` for a self-signed TLS certificate. The bearer token is read only from
-  `--token-file` (one line, never passed on the command line and never written to logs or CSVs).
+  `--token-file` (one line, never passed on the command line and never written to logs or CSVs);
+  both `poller.py` and `sampler.py` print one non-fatal warning on stderr at start if the token
+  file is accessible by group or others (`chmod 600` clears it).
   Each row records `utc_time,range,http_status,response_bytes,total_ms,error`. Failed requests are
   logged and the loop continues without exiting.
 
