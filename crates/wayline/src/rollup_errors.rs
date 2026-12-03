@@ -16,9 +16,15 @@
 //! row (until one works), or for [`READ_WINDOW_MS`] after a read failed. Atomics only, written by
 //! the writer task and the API's blocking threads: nothing here is on the query path.
 
+use std::collections::BTreeMap;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use wayline_telemetry::prom::PromWriter;
+
+/// Maximum distinct peer labels tracked individually in `wayline_peer_client_set_invalid_total`
+/// before folding additional names into `"other"` (bounded cardinality).
+const MAX_INVALID_PEER_NODES: usize = 64;
 
 /// Flushes that fail in a row before history counts as unavailable (about 3 minutes: one flush a
 /// minute).
@@ -74,6 +80,17 @@ pub(crate) struct RollupErrors {
     last_read: AtomicU64,
     /// The store couldn't be opened.
     off: AtomicBool,
+    /// REQ: OBS-041 — reads of damaged rows skipped when reading `client_set`.
+    damaged_sets: AtomicU64,
+    /// REQ: OBS-041 — closed-slot sets refused by the store when writing `client_set`.
+    refused_sets: AtomicU64,
+    /// Unix seconds of the last warning logged for damaged sets (0: never).
+    last_damaged_log_s: AtomicU64,
+    /// Unix seconds of the last warning logged for refused sets (0: never).
+    last_refused_log_s: AtomicU64,
+    /// REQ: OBS-041, CLU-004 — peer client sets that failed validation, counted by peer node
+    /// label (bounded to [`MAX_INVALID_PEER_NODES`] keys; logged once per peer).
+    invalid_peer_sets: Mutex<BTreeMap<String, u64>>,
 }
 
 impl RollupErrors {
@@ -83,6 +100,11 @@ impl RollupErrors {
             failed_flushes: AtomicU32::new(0),
             last_read: AtomicU64::new(0),
             off: AtomicBool::new(false),
+            damaged_sets: AtomicU64::new(0),
+            refused_sets: AtomicU64::new(0),
+            last_damaged_log_s: AtomicU64::new(0),
+            last_refused_log_s: AtomicU64::new(0),
+            invalid_peer_sets: Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -122,6 +144,91 @@ impl RollupErrors {
     /// and every other row are kept, unlike after a read for the API fails.
     pub(crate) fn sets_not_read(&self, n: u64) {
         self.counts[Op::Read.index()].fetch_add(n, Ordering::Relaxed);
+    }
+
+    /// REQ: OBS-041 — records `n` damaged rows skipped while reading `client_set` (counted, and
+    /// logged at most once every 60 seconds; never makes history unavailable).
+    pub(crate) fn record_damaged_sets(&self, n: u64, now_s: u64) {
+        if n == 0 {
+            return;
+        }
+        self.damaged_sets.fetch_add(n, Ordering::Relaxed);
+        self.sets_not_read(n);
+        if rate_limit_minute(&self.last_damaged_log_s, now_s) {
+            tracing::warn!(
+                rows = n,
+                total = self.damaged_sets(),
+                "rollups: skipped damaged client-set row(s) while reading"
+            );
+        }
+    }
+
+    /// REQ: OBS-041 — records `n` sets refused by the store while writing `client_set` (counted as
+    /// write errors and as refused sets, and logged at most once every 60 seconds).
+    pub(crate) fn record_refused_sets(&self, n: u64, now_s: u64) {
+        if n == 0 {
+            return;
+        }
+        self.refused_sets.fetch_add(n, Ordering::Relaxed);
+        self.sets_not_written(n);
+        if rate_limit_minute(&self.last_refused_log_s, now_s) {
+            tracing::warn!(
+                sets = n,
+                total = self.refused_sets(),
+                "rollups: the store refused a closed slot's set of clients; it is dropped"
+            );
+        }
+    }
+
+    /// REQ: OBS-041, CLU-004 — records `n` peer client sets from `node` that failed validation
+    /// (counted by peer label and logged once per peer; never affects DNS or history availability).
+    pub(crate) fn record_invalid_peer_sets(&self, node: &str, n: u64) {
+        if n == 0 {
+            return;
+        }
+        let mut map = self
+            .invalid_peer_sets
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let key = if map.contains_key(node) || map.len() < MAX_INVALID_PEER_NODES {
+            node
+        } else {
+            "other"
+        };
+        let first = !map.contains_key(key);
+        let entry = map.entry(key.to_owned()).or_insert(0);
+        *entry = entry.saturating_add(n);
+        let total = *entry;
+        drop(map);
+        if first {
+            tracing::warn!(
+                node = key,
+                invalid = n,
+                total,
+                "health overview: peer sent client-set sketch(es) that failed validation; treating as lower bound"
+            );
+        }
+    }
+
+    /// Peer client sets that failed validation for `node` since start.
+    #[cfg(test)]
+    pub(crate) fn invalid_peer_sets_for(&self, node: &str) -> u64 {
+        self.invalid_peer_sets
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(node)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Reads of damaged client-set rows seen since start.
+    pub(crate) fn damaged_sets(&self) -> u64 {
+        self.damaged_sets.load(Ordering::Relaxed)
+    }
+
+    /// Refused client-set writes since start.
+    pub(crate) fn refused_sets(&self) -> u64 {
+        self.refused_sets.load(Ordering::Relaxed)
     }
 
     /// A read failed at `now_ms`.
@@ -177,6 +284,53 @@ impl RollupErrors {
         for op in Op::ALL {
             f.sample(name, &[("op", op.label())], self.count(op));
         }
+        // REQ: OBS-041 — reads of damaged client-set rows on read or sets refused on write.
+        let cs_name = "wayline_client_set_errors_total";
+        let cs = w.family(
+            cs_name,
+            "counter",
+            "Distinct-clients set errors since start, by kind: damaged (reads of damaged rows \
+             skipped as unreadable when reading client_set) or refused (closed-slot sets rejected \
+             by the store on write). DNS doesn't depend on it.",
+        );
+        cs.sample(cs_name, &[("kind", "damaged")], self.damaged_sets());
+        cs.sample(cs_name, &[("kind", "refused")], self.refused_sets());
+        // REQ: OBS-041, CLU-004 — peer client sets that failed validation, by peer node.
+        let peer_invalid: Vec<(String, u64)> = self
+            .invalid_peer_sets
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .map(|(k, v)| (k.clone(), *v))
+            .collect();
+        if !peer_invalid.is_empty() {
+            let p_name = "wayline_peer_client_set_invalid_total";
+            let pf = w.family(
+                p_name,
+                "counter",
+                "Distinct-clients sets received from cluster peers in overview parts that failed \
+                 validation since start, by peer node. Treated as lower bounds; DNS doesn't depend \
+                 on it.",
+            );
+            for (node, count) in &peer_invalid {
+                pf.sample(p_name, &[("node", node.as_str())], *count);
+            }
+        }
+    }
+}
+
+/// Returns `true` at most once every 60 seconds for a given atomic timestamp slot.
+fn rate_limit_minute(slot: &AtomicU64, now_s: u64) -> bool {
+    let stamp = now_s.max(1);
+    let mut prev = slot.load(Ordering::Relaxed);
+    loop {
+        if prev != 0 && stamp.saturating_sub(prev) < 60 {
+            return false;
+        }
+        match slot.compare_exchange_weak(prev, stamp, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return true,
+            Err(cur) => prev = cur,
+        }
     }
 }
 
@@ -185,6 +339,35 @@ static GLOBAL: RollupErrors = RollupErrors::new();
 
 pub(crate) fn global() -> &'static RollupErrors {
     &GLOBAL
+}
+
+fn now_s() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+static LAST_SET_READ_ERR_LOG_S: AtomicU64 = AtomicU64::new(0);
+
+/// REQ: OBS-041 — reads of damaged rows seen while reading `client_set`: counted and logged at
+/// most once a minute, without marking history unavailable.
+pub(crate) fn damaged_sets(n: u64) {
+    GLOBAL.record_damaged_sets(n, now_s());
+}
+
+/// REQ: OBS-041, CLU-004 — peer client sets that failed validation in an overview part: counted
+/// by peer node and logged once per peer, without affecting DNS or history availability.
+pub(crate) fn invalid_peer_client_sets(node: &str, n: u64) {
+    GLOBAL.record_invalid_peer_sets(node, n);
+}
+
+/// REQ: OBS-041 — a read of `client_set` (or hour client counts) failed for the API: counted as a
+/// read error without marking history unavailable, and logged at most once a minute.
+pub(crate) fn client_set_read_failed(e: &dyn std::fmt::Display) {
+    GLOBAL.sets_not_read(1);
+    if rate_limit_minute(&LAST_SET_READ_ERR_LOG_S, now_s()) {
+        tracing::warn!("rollups: client_set read failed (counts omitted): {e}");
+    }
 }
 
 fn now_ms() -> u64 {
