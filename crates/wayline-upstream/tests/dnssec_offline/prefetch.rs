@@ -2282,6 +2282,10 @@ async fn dns_011_offline_prefetch_questions_asked_ahead_that_time_out_leave_the_
 
 /// REQ: UPS-006 (ADR-230) — a real question's timeouts count against the member exactly as before:
 /// three in a row open the breaker (the same relay, the same hold, asked through the group).
+/// Attempts that run at the same time count once (ADR-232), so each question is asked only after
+/// the member has recorded the timeout of the one before: the client's budget and the attempt's own
+/// timeout end together, and on a slow runner the next question could start before the end of the
+/// previous attempt was recorded.
 #[tokio::test]
 async fn dns_011_offline_real_questions_that_time_out_still_open_the_breaker() {
     let z = Arc::new(zone());
@@ -2290,14 +2294,23 @@ async fn dns_011_offline_real_questions_that_time_out_still_open_the_breaker() {
     let hold = vec![("h1.v.t.", RecordType::NS, 1_500)];
     let relay = member_lagged(server, as_served(), recording(&counts, hold)).await;
     let g = group_at(&[relay.addr], Strategy::Failover);
-    for _ in 0..3 {
+    let health = &g.members()[0].health;
+    for recorded in 1..=3 {
         let r = g
             .resolve(question("h1.v.t", rtype::NS), Duration::from_millis(150))
             .await;
         assert!(r.is_err(), "held past the budget");
+        let waited = std::time::Instant::now();
+        while health.snapshot().failures < recorded && waited.elapsed() < Duration::from_secs(2) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(
+            health.snapshot().failures,
+            recorded,
+            "the timeout of question {recorded} was recorded before the next one"
+        );
     }
     tokio::time::sleep(Duration::from_millis(300)).await;
-    let health = &g.members()[0].health;
     let snapshot = health.snapshot();
     assert_eq!(snapshot.failures, 3, "the three timeouts counted");
     assert_eq!(
