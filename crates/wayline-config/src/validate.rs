@@ -1330,11 +1330,15 @@ fn cluster(cfg: &Config, r: &mut Report<'_>) {
         );
         return;
     };
+    // REQ: CLU-009. An ephemeral member that joins with `join_url` never opens the port.
+    let opens = !(cfg.cluster.ephemeral && cfg.cluster.join_url.is_some()) || cfg.cluster.eligible;
     for (i, l) in cfg.listen.iter().enumerate() {
-        if matches!(
-            l.proto,
-            crate::ListenProto::Tcp | crate::ListenProto::Dot | crate::ListenProto::Doh
-        ) && l.addr.port() == addr.port()
+        if opens
+            && matches!(
+                l.proto,
+                crate::ListenProto::Tcp | crate::ListenProto::Dot | crate::ListenProto::Doh
+            )
+            && l.addr.port() == addr.port()
         {
             r.warn(format!(
                 "cluster.listen: listen[{i}] also uses TCP port {}; the cluster port opens only after `wayline cluster init|join`, and will then fail to bind",
