@@ -45,7 +45,7 @@ a user. If a release breaks it, open an issue.
 | `/mnt/user/appdata/wayline/secrets` → `/run/secrets` (read-only, advanced) | Files for `*_file` settings, such as `password_file = "/run/secrets/smtp-password"`. |
 | Ports | 53 UDP/TCP (DNS), 8053 (web UI and API), 9153 (Prometheus metrics). |
 | Variables | `WAYLINE_LOG`; `WAYLINE_BOOTSTRAP_ADMIN_USER` with `..._PASSWORD` or `..._PASSWORD_HASH` for the first admin (read only while no user exists). |
-| Extra parameters | `--user 99:100 --read-only --cap-drop ALL --security-opt no-new-privileges`: runs as `nobody:users`, the owner of Unraid's appdata, with no capabilities. On `br0` or bridge, port 53 needs none. |
+| Extra parameters | `--user 99:100 --read-only --cap-drop ALL --security-opt no-new-privileges --restart unless-stopped`: runs as `nobody:users`, the owner of Unraid's appdata, with no capabilities, and starts again after a reboot or a crash. On `br0` or bridge, port 53 needs none. |
 
 **Router integrations (UniFi, OPNsense)**
 
