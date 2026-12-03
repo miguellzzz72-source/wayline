@@ -762,7 +762,9 @@ test('api_012 pseudo text never reaches a request or storage: the shared forms',
   await open(page, '/queries', 'table.log tbody tr');
   await page.locator('table.log button.chip-button').first().click();
   await page.locator('.chip .menu [role="menuitem"]').first().click();
-  await expect(page.locator('.drawer').first()).toBeVisible();
+  // Wait for the drawer's client fetch to finish: while loading it renders only a status line,
+  // before either the editable form or the file-defined notice mounts.
+  await expect(page.locator('.drawer form.stack, .drawer .notice').first()).toBeVisible();
   const form = page.locator('.drawer form.stack');
   if (await form.count()) {
     await form.locator('select').first().selectOption('phone');
