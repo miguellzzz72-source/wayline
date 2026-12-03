@@ -90,3 +90,5 @@ other device on the LAN.
 
 Everything else (configuration, blocking, devices, clustering) is in
 [docs/running.md](../../docs/running.md).
+
+When changing `wayline.xml`, `wayline.png`, or this file, run `python3 deploy/unraid/check_template.py` (also run in CI) to verify ports, paths, variables, flags, and the icon against the defaults.
