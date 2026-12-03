@@ -1134,8 +1134,10 @@ def binary_failures(results, rounds, min_sets):
 def report_multi(results, rounds=RUNS_PER_LABEL, min_sets=MIN_SETS_OF_B):
     """The rules of the comparison over the runs of `multi` (each a dict as `cmd_multi` writes), grouped by
     privacy level and label: A, B and C are the right binaries in `rounds` rounds each ([binary_failures]);
-    every run passed; B's CPU is within the spread of A and C plus 1 %; B's peak RSS is at most A's plus
-    512 KiB (level 0) and within the spread of A and C (level 2). Returns (lines, failures)."""
+    every run passed; B's CPU is within the spread of A and C plus 1 %; B's final RSS (`server.rss_kib`) is
+    within the A-C spread plus 512 KiB (level 0) or 256 KiB (level 2), with peak RSS printed as REPORT-only
+    numbers. When the A-C final RSS spread exceeds 512 KiB and B stays within spread plus budget, a
+    NEEDS-JUDGEMENT line is emitted instead of passing silently. Returns (lines, failures)."""
     by = {}
     for r in results:
         by.setdefault((r["privacy_level"], r["label"]), []).append(r)
@@ -1143,7 +1145,8 @@ def report_multi(results, rounds=RUNS_PER_LABEL, min_sets=MIN_SETS_OF_B):
     for (level, label), runs in sorted(by.items()):
         bad = [r for r in runs if not r["pass"]]
         lines.append(f"level {level} {label}: {len(runs)} runs, {len(runs) - len(bad)} passed; CPU "
-                     f"{[r['server']['cpu_pct'] for r in runs]}, peak RSS KiB {[r['server']['peak_rss_kib'] for r in runs]}")
+                     f"{[r['server']['cpu_pct'] for r in runs]}, final RSS KiB {[r['server'].get('rss_kib') for r in runs]}, "
+                     f"peak RSS KiB {[r['server']['peak_rss_kib'] for r in runs]}")
         for r in bad:
             failures += [f"level {level} {label} (round {r['params'].get('round')}): {f}" for f in r["failures"]]
     for level in sorted({lv for lv, _ in by}):
@@ -1159,11 +1162,35 @@ def report_multi(results, rounds=RUNS_PER_LABEL, min_sets=MIN_SETS_OF_B):
         if cpu_b - cpu_a > allowed:
             failures.append(f"level {level}: B's CPU {cpu_b:.1f}% is {cpu_b - cpu_a:.1f} over A's {cpu_a:.1f}%, more than the "
                             f"A-C spread plus {CPU_SLACK_PCT:g}% ({allowed:.1f})")
-        rss_a, rss_b = med("A", "peak_rss_kib"), med("B", "peak_rss_kib")
-        rss_allowed = RSS_SLACK_KIB if level == 0 else spread("peak_rss_kib") + RSS_NOISE_KIB
-        lines.append(f"level {level}: peak RSS B {rss_b:.0f} KiB vs A {rss_a:.0f} KiB (allowed +{rss_allowed:.0f})")
+        if any(r["server"].get("rss_kib") is None for lb in "ABC" for r in got[lb]):
+            failures.append(f"level {level}: final RSS (server.rss_kib) is missing")
+            continue
+        # REQ: OBS-041, NFR-001 — judge final RSS against A with the A-C spread as the noise allowance;
+        # peak RSS is bimodal across runs of the same binary and is printed as REPORT-only.
+        rss_a, rss_b, rss_c = med("A", "rss_kib"), med("B", "rss_kib"), med("C", "rss_kib")
+        # The noise is how far the runs of the same binary (A and its copy C) range, not only how far two
+        # medians of a few runs happen to sit apart: with a bimodal footprint the medians can agree by
+        # luck while single runs differ by tens of MiB.
+        a_c_runs = [r["server"]["rss_kib"] for lb in "AC" for r in got[lb]]
+        rss_spread = max(abs(rss_a - rss_c), max(a_c_runs) - min(a_c_runs))
+        rss_budget = RSS_SLACK_KIB if level == 0 else RSS_NOISE_KIB
+        rss_allowed = rss_spread + rss_budget
+        peak_a, peak_b, peak_c = med("A", "peak_rss_kib"), med("B", "peak_rss_kib"), med("C", "peak_rss_kib")
+        lines.append(
+            f"level {level}: final RSS B {rss_b:.0f} KiB vs A {rss_a:.0f} KiB "
+            f"(C {rss_c:.0f}, A-C run range {rss_spread:.0f}, allowed +{rss_allowed:.0f}); "
+            f"peak RSS REPORT B {peak_b:.0f} vs A {peak_a:.0f}, C {peak_c:.0f} KiB"
+        )
         if rss_b - rss_a > rss_allowed:
-            failures.append(f"level {level}: B's peak RSS is {rss_b - rss_a:.0f} KiB over A's, more than the {rss_allowed:.0f} allowed")
+            failures.append(
+                f"level {level}: B's final RSS {rss_b:.0f} KiB is {rss_b - rss_a:.0f} KiB over A's {rss_a:.0f} KiB, "
+                f"more than the A-C run range plus {rss_budget} KiB ({rss_allowed:.0f})"
+            )
+        elif rss_spread > RSS_SLACK_KIB:
+            lines.append(
+                f"NEEDS-JUDGEMENT level {level}: final RSS A-C run range {rss_spread:.0f} KiB > {RSS_SLACK_KIB} KiB budget — "
+                f"not resolvable at this noise: needs the quiet measurement"
+            )
     return lines, failures
 
 
@@ -1176,7 +1203,14 @@ def cmd_multi_report(args):
         print(line, file=sys.stderr)
     for f in failures:
         print(f"FAIL {f}", file=sys.stderr)
-    print("PASS" if not failures else "FAIL", file=sys.stderr)
+    needs_judgement = any(line.startswith("NEEDS-JUDGEMENT ") for line in lines)
+    if failures:
+        verdict = "FAIL"
+    elif needs_judgement:
+        verdict = "NEEDS-JUDGEMENT"
+    else:
+        verdict = "PASS"
+    print(verdict, file=sys.stderr)
     return 1 if failures else 0
 
 
