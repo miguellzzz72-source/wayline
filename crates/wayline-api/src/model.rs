@@ -3165,8 +3165,8 @@ pub struct HealthReason {
     /// `slo_burn`, `probe_failing`, `cert_expiring`, `cert_expired`, `cluster_pinned`,
     /// `rollout_stuck`, `kubernetes_stale`, `history_unavailable` (a node's history store fails:
     /// degraded, never severe), `site_differs` (a node's groups follow the site it announced, not
-    /// the one `[cluster] site` says now), `site_empty` (`WAYLINE_CLUSTER_SITE` is empty: the node
-    /// uses its `[cluster] site`).
+    /// the one `[cluster] site` says now), `site_empty` (`WAYLINE_CLUSTER_SITE` is empty, or unset
+    /// where a site is required: the node uses its `[cluster] site`).
     #[schema(example = "upstream_down")]
     pub code: String,
     /// In words, with the numbers.

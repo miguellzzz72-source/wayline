@@ -1134,9 +1134,10 @@ nodes = ["site:home1"]
   that sets `nodes` and keeps serving its last version. A write that sets `nodes` (the UI, the API
   and the MCP plan) warns, naming the members on an earlier version, and the sites it names that no
   member announces.
-- **In Helm**, `resolvers.siteFromNode: true` gives each resolver pod its Kubernetes node's name as
-  its site (see [Scaling in Kubernetes](running/kubernetes.md#scaling-in-kubernetes) for what a
-  site decides for a pod): the controller keeps `cluster.site`.
+- **In Helm**, `resolvers.site` gives the resolver pods their site: a fixed `value`, or a
+  `valueFrom` read for each pod, such as its node's name or its zone (see
+  [Scaling in Kubernetes](running/kubernetes.md#scaling-in-kubernetes) for the forms, what a site
+  decides for a pod, and what an empty one does): the controller keeps `cluster.site`.
 
 ### Upstream servers per group
 Each group can send its questions to its own `[[upstream_group]]` instead of `default`: a

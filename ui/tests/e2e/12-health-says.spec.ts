@@ -47,7 +47,8 @@ const REASONS: [string, Record<string, number | string>, string][] = [
   ['history_unavailable', { op: 'open', failures: 1 }, "The history store couldn't be opened"],
   ['history_unavailable', { op: 'write', failures: 3 }, 'The history store failed 3 writes in a row'],
   ['history_unavailable', { op: 'read', failures: 1 }, "The history store couldn't be read"],
-  ['site_empty', { site: 'k8s' }, "Its site variable is empty: it uses site k8s and that site's groups"],
+  ['site_empty', { site: 'k8s', required: 'false' }, "Its site variable is empty: it uses site k8s and that site's groups"],
+  ['site_empty', { site: 'k8s', required: 'true' }, 'It has no site of its own and one is required: not ready'],
 ];
 
 test('obs_040 api_012 every health reason of the running guide has its sentence, in English from its parameters', () => {

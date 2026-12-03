@@ -112,8 +112,12 @@ const REASONS: Table = {
     has(p, 'announced', 'configured')
       ? t('Its groups follow site {announced}, the one it announced when it joined; [cluster] site now says {configured}', { announced: s(p.announced), configured: s(p.configured) })
       : undefined,
-  // REQ: CLU-009, OBS-040 (ADR-233) — WAYLINE_CLUSTER_SITE is empty: the node uses its configured site.
-  site_empty: (p) => (has(p, 'site') ? t('Its site variable is empty: it uses site {site} and that site\'s groups', { site: s(p.site) }) : undefined),
+  // REQ: CLU-009, OBS-040 (ADR-233, ADR-234) — WAYLINE_CLUSTER_SITE is empty, or unset where required.
+  site_empty: (p) => {
+    if (!has(p, 'site')) return undefined;
+    if (p.required === 'true') return t('It has no site of its own and one is required: not ready');
+    return t('Its site variable is empty: it uses site {site} and that site\'s groups', { site: s(p.site) });
+  },
 };
 
 /** The sentence of one health reason from its parameters, or `undefined` (a code or a parameter it doesn't have). */
