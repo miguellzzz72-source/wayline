@@ -118,6 +118,7 @@ dig @192.168.1.2 doubleclick.net      # 0.0.0.0 or NXDOMAIN: the blocklist works
         <li>Logs: <code>journalctl -u wayline -f</code>. Reload after editing the config: <code>sudo systemctl reload wayline</code>.</li>
         <li>Uninstall: <code>sudo sh install.sh --uninstall</code>. It removes the service and binary, offers to give the machine its own resolver back (systemd-resolved, as it was before), and keeps your config and data unless you ask it to delete them (<code>--purge</code>).</li>
       </ul>
+      <p class="muted"><strong>OpenWrt:</strong> routers with <code>x86_64</code>, <code>aarch64</code>, or hard-float <code>armv7</code> CPUs can run the static binary under <code>procd</code> alongside <code>dnsmasq</code> for DHCP (community-supported, manual setup; no package feed or MIPS build). See the <a href="https://github.com/miguellzzz72-source/wayline/blob/main/docs/openwrt.md">OpenWrt manual setup guide</a> and the <a href="faq.html#q-router">FAQ</a>.</p>
     </div>
 
     <div class="panel" id="docker"><h3>Docker</h3>
