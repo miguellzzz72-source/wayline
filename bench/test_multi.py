@@ -35,7 +35,7 @@ def run(level=0, label="B", cpu=300.0, rss=60_000, **over):
     r = {"label": label, "privacy_level": level, "params": {"round": 1}, "pass": True, "failures": [],
          "sender_failures": [], "sets_failures": [],
          "server": {"alive": True, "queries": 1_000_000.0, "events": 1_000_100.0, "dropped": 0.0,
-                    "rollup_errors": 0.0, "cpu_pct": cpu, "peak_rss_kib": rss}}
+                    "rollup_errors": 0.0, "cpu_pct": cpu, "rss_kib": rss, "peak_rss_kib": rss}}
     r["server"].update(over)
     return r
 
@@ -163,13 +163,96 @@ class Report(unittest.TestCase):
         _, failures = bench.report_multi(self.rotation(cpu_pct=303.9))
         self.assertEqual(failures, [])
 
-    def test_obs_041_b_peak_rss_may_be_512_kib_over_a_at_level_0(self):
-        _, failures = bench.report_multi(self.rotation(peak_rss_kib=60_000 + 512))
+    def test_obs_041_b_final_rss_uses_ac_spread_plus_budget_and_peak_is_report_only(self):
+        # A is 60,000 KiB and C is 60,100 KiB (spread 100 KiB <= 512 KiB budget).
+        # At level 0 B may be spread + 512 = 612 KiB over A; at level 2 spread + 256 = 356 KiB.
+        lines, failures = bench.report_multi(self.rotation(rss_kib=60_000 + 612))
         self.assertEqual([f for f in failures if "level 0" in f], [])
-        _, failures = bench.report_multi(self.rotation(peak_rss_kib=60_000 + 513))
+        self.assertFalse(any(line.startswith("NEEDS-JUDGEMENT") for line in lines), lines)
+        self.assertTrue(any("peak RSS" in line and "REPORT" in line for line in lines), lines)
+        _, failures = bench.report_multi(self.rotation(rss_kib=60_000 + 613))
         self.assertEqual(len([f for f in failures if "level 0" in f]), 1)
-        # At level 2 it is the spread of A and C (100 KiB) and the noise floor (256).
         self.assertEqual(len([f for f in failures if "level 2" in f]), 1)
+        _, failures = bench.report_multi(self.rotation(rss_kib=60_000 + 356))
+        self.assertEqual([f for f in failures if "level 2" in f], [])
+        _, failures = bench.report_multi(self.rotation(rss_kib=60_000 + 357))
+        self.assertEqual(len([f for f in failures if "level 2" in f]), 1)
+        # Peak RSS is report-only and never fails a run whose final RSS is within budget.
+        lines, failures = bench.report_multi(self.rotation(peak_rss_kib=120_000))
+        self.assertEqual(failures, [])
+        self.assertTrue(any("peak RSS" in line and "REPORT" in line for line in lines), lines)
+
+    def test_obs_041_c_above_b_and_low_a_does_not_fail_and_needs_judgement(self):
+        # Bimodal RSS noise: C is higher than B and A is low, so A-C spread exceeds the 512 KiB budget
+        # while B sits below C. That must not FAIL, and must be reported as NEEDS-JUDGEMENT.
+        rs = []
+        for round_ in (1, 2):
+            a = binary_run(0, "A", 152.0, 73_278, round_)
+            b = binary_run(0, "B", 158.0, 82_964, round_)
+            c = binary_run(0, "C", 161.0, 86_018, round_)
+            a["server"]["peak_rss_kib"] = 89_778
+            b["server"]["peak_rss_kib"] = 107_778
+            c["server"]["peak_rss_kib"] = 126_358
+            rs += [a, b, c]
+        lines, failures = bench.report_multi(rs, rounds=2)
+        self.assertEqual(failures, [], failures)
+        nj = [line for line in lines if line.startswith("NEEDS-JUDGEMENT")]
+        self.assertEqual(len(nj), 1, lines)
+        self.assertIn("not resolvable at this noise: needs the quiet measurement", nj[0])
+        # cmd_multi_report prints NEEDS-JUDGEMENT (not PASS or FAIL) and exits 0.
+        with tempfile.TemporaryDirectory() as d:
+            for i, r in enumerate(rs):
+                p = pathlib.Path(d) / f"20261203T00000{i}Z-multi-{r['label']}-L{r['privacy_level']}.json"
+                p.write_text(json.dumps(r))
+            import contextlib
+            import io
+            buf = io.StringIO()
+            args = type("A", (), {"dir": d, "rounds": 2, "min_sets": 2})()
+            with contextlib.redirect_stderr(buf):
+                rc = bench.cmd_multi_report(args)
+            self.assertEqual(rc, 0)
+            out_lines = buf.getvalue().strip().splitlines()
+            self.assertEqual(out_lines[-1], "NEEDS-JUDGEMENT", out_lines)
+
+    def test_obs_041_the_noise_is_the_range_of_the_runs_not_the_gap_of_two_medians(self):
+        # The level 2 runs of the 0.10.0 window (final RSS, KiB): one run of A and one of B were in the
+        # high mode, so the runs of A and C range over ~17.8 MiB while their medians sit 764 KiB apart
+        # and B's median is 1,376 KiB over A's. That is noise, not a regression: no FAIL, and the line
+        # says it can't be resolved at this noise.
+        runs = {"A": [63_360, 47_476, 45_836], "B": [67_848, 44_708, 48_852], "C": [45_164, 48_048, 46_712]}
+        rs = []
+        for label, values in runs.items():
+            for round_, rss in enumerate(values, 1):
+                rs.append(binary_run(2, label, 82.0, rss, round_))
+        lines, failures = bench.report_multi(rs)
+        self.assertEqual(failures, [], failures)
+        nj = [line for line in lines if line.startswith("NEEDS-JUDGEMENT")]
+        self.assertEqual(len(nj), 1, lines)
+        self.assertIn("range", nj[0])
+        # A quiet baseline still catches a regression: the same medians with all runs within 100 KiB.
+        quiet = {"A": [47_476, 47_500, 47_450], "B": [48_852] * 3, "C": [47_400, 47_480, 47_420]}
+        rs = [binary_run(2, label, 82.0, rss, round_) for label, vs in quiet.items() for round_, rss in enumerate(vs, 1)]
+        _, failures = bench.report_multi(rs)
+        self.assertEqual(len(failures), 1, failures)
+
+    def test_obs_041_b_clearly_above_both_a_and_c_fails_even_with_large_spread(self):
+        # Spread between A (60,000) and C (62,000) is 2,000 KiB (> 512 KiB), but B (63,000) is
+        # 3,000 KiB over A, exceeding spread + 512 = 2,512 KiB: must FAIL.
+        rs = self.rotation()
+        for r in rs:
+            if r["label"] == "C":
+                r["server"]["rss_kib"] = 62_000
+            elif r["label"] == "B":
+                r["server"]["rss_kib"] = 63_000
+        _, failures = bench.report_multi(rs)
+        self.assertEqual(len([f for f in failures if "level 0" in f]), 1, failures)
+        self.assertEqual(len([f for f in failures if "level 2" in f]), 1, failures)
+
+    def test_obs_041_missing_final_rss_fails(self):
+        rs = self.rotation()
+        rs[0]["server"]["rss_kib"] = None
+        _, failures = bench.report_multi(rs)
+        self.assertTrue(any("final RSS" in f for f in failures), failures)
 
     def test_obs_041_a_failed_run_and_a_missing_label_fail_the_report(self):
         rs = self.rotation()
