@@ -214,6 +214,27 @@ class Report(unittest.TestCase):
             out_lines = buf.getvalue().strip().splitlines()
             self.assertEqual(out_lines[-1], "NEEDS-JUDGEMENT", out_lines)
 
+    def test_obs_041_the_noise_is_the_range_of_the_runs_not_the_gap_of_two_medians(self):
+        # The level 2 runs of the 0.10.0 window (final RSS, KiB): one run of A and one of B were in the
+        # high mode, so the runs of A and C range over ~17.8 MiB while their medians sit 764 KiB apart
+        # and B's median is 1,376 KiB over A's. That is noise, not a regression: no FAIL, and the line
+        # says it can't be resolved at this noise.
+        runs = {"A": [63_360, 47_476, 45_836], "B": [67_848, 44_708, 48_852], "C": [45_164, 48_048, 46_712]}
+        rs = []
+        for label, values in runs.items():
+            for round_, rss in enumerate(values, 1):
+                rs.append(binary_run(2, label, 82.0, rss, round_))
+        lines, failures = bench.report_multi(rs)
+        self.assertEqual(failures, [], failures)
+        nj = [line for line in lines if line.startswith("NEEDS-JUDGEMENT")]
+        self.assertEqual(len(nj), 1, lines)
+        self.assertIn("range", nj[0])
+        # A quiet baseline still catches a regression: the same medians with all runs within 100 KiB.
+        quiet = {"A": [47_476, 47_500, 47_450], "B": [48_852] * 3, "C": [47_400, 47_480, 47_420]}
+        rs = [binary_run(2, label, 82.0, rss, round_) for label, vs in quiet.items() for round_, rss in enumerate(vs, 1)]
+        _, failures = bench.report_multi(rs)
+        self.assertEqual(len(failures), 1, failures)
+
     def test_obs_041_b_clearly_above_both_a_and_c_fails_even_with_large_spread(self):
         # Spread between A (60,000) and C (62,000) is 2,000 KiB (> 512 KiB), but B (63,000) is
         # 3,000 KiB over A, exceeding spread + 512 = 2,512 KiB: must FAIL.

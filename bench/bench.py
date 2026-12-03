@@ -1168,23 +1168,27 @@ def report_multi(results, rounds=RUNS_PER_LABEL, min_sets=MIN_SETS_OF_B):
         # REQ: OBS-041, NFR-001 — judge final RSS against A with the A-C spread as the noise allowance;
         # peak RSS is bimodal across runs of the same binary and is printed as REPORT-only.
         rss_a, rss_b, rss_c = med("A", "rss_kib"), med("B", "rss_kib"), med("C", "rss_kib")
-        rss_spread = abs(rss_a - rss_c)
+        # The noise is how far the runs of the same binary (A and its copy C) range, not only how far two
+        # medians of a few runs happen to sit apart: with a bimodal footprint the medians can agree by
+        # luck while single runs differ by tens of MiB.
+        a_c_runs = [r["server"]["rss_kib"] for lb in "AC" for r in got[lb]]
+        rss_spread = max(abs(rss_a - rss_c), max(a_c_runs) - min(a_c_runs))
         rss_budget = RSS_SLACK_KIB if level == 0 else RSS_NOISE_KIB
         rss_allowed = rss_spread + rss_budget
         peak_a, peak_b, peak_c = med("A", "peak_rss_kib"), med("B", "peak_rss_kib"), med("C", "peak_rss_kib")
         lines.append(
             f"level {level}: final RSS B {rss_b:.0f} KiB vs A {rss_a:.0f} KiB "
-            f"(C {rss_c:.0f}, A-C spread {rss_spread:.0f}, allowed +{rss_allowed:.0f}); "
+            f"(C {rss_c:.0f}, A-C run range {rss_spread:.0f}, allowed +{rss_allowed:.0f}); "
             f"peak RSS REPORT B {peak_b:.0f} vs A {peak_a:.0f}, C {peak_c:.0f} KiB"
         )
         if rss_b - rss_a > rss_allowed:
             failures.append(
                 f"level {level}: B's final RSS {rss_b:.0f} KiB is {rss_b - rss_a:.0f} KiB over A's {rss_a:.0f} KiB, "
-                f"more than the A-C spread plus {rss_budget} KiB ({rss_allowed:.0f})"
+                f"more than the A-C run range plus {rss_budget} KiB ({rss_allowed:.0f})"
             )
         elif rss_spread > RSS_SLACK_KIB:
             lines.append(
-                f"NEEDS-JUDGEMENT level {level}: final RSS A-C spread {rss_spread:.0f} KiB > {RSS_SLACK_KIB} KiB budget — "
+                f"NEEDS-JUDGEMENT level {level}: final RSS A-C run range {rss_spread:.0f} KiB > {RSS_SLACK_KIB} KiB budget — "
                 f"not resolvable at this noise: needs the quiet measurement"
             )
     return lines, failures
