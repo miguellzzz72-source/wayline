@@ -113,6 +113,8 @@ curl -fsSLO https://raw.githubusercontent.com/miguellzzz72-source/wayline/main/d
 docker compose up -d
 docker compose exec wayline wayline auth setup-token     # then open http://<host>:8053/
 ```
+Check port 53 before the first start: `sudo ss -Hulpn 'sport = :53'` should print nothing. If it shows a program (on Ubuntu, systemd-resolved), the container stops at start with "Address in use" and Docker restarts it in a loop, with the reason only in `docker compose logs`: see **Port 53 already in use**, below.
+
 The container uses the host network, a read-only root filesystem, and only `NET_BIND_SERVICE`, as root inside the container by default. To run it as the image's unprivileged user, set `net.ipv4.ip_unprivileged_port_start=53` on the host (`echo net.ipv4.ip_unprivileged_port_start=53 | sudo tee /etc/sysctl.d/50-wayline.conf && sudo sysctl --system`) and switch `user:` in `compose.yaml`. Updates: `docker compose pull && docker compose up -d`. Reload the config without a restart: see [Reload in Docker](#reload-in-docker).
 
 **Port 53 already in use:** the default listeners are on `0.0.0.0` and `[::]`, and on Linux a program that listens on port 53 on any one address of the machine is enough to block them (always for TCP; for UDP, a program that also sets `SO_REUSEPORT` and runs as the same user doesn't block the bind, and then shares the port with Wayline). The start then stops with, for example, `wayline: Udp 0.0.0.0:53: Address already in use (os error 98)`, followed on the same line by what to do. To see which program holds the port (`sudo` shows the processes of every user):
