@@ -843,9 +843,12 @@ test('api_013 a pack is cleared when the server build changes', async ({ browser
   const b = await fresh(browser);
   await b.page.clock.install();
   await storePack(b.page, FR_TEXT);
+  // A first answer of a load with another build reloads (as above), so only a later one may say one.
+  const firstBuild = b.page.waitForResponse((r) => new URL(r.url()).pathname === '/api/v1/system/info' && r.frame().url().includes('tab=account'));
   await b.page.goto('/#/settings?tab=account');
   await expect(b.page.locator('html')).toHaveAttribute('lang', 'fr');
   await expect(banner(b.page)).toContainText('Test language pack: fr.json');
+  await firstBuild;
   await b.page.route('**/api/v1/system/info', async (r) => {
     const res = await r.fetch();
     const info = await res.json();
@@ -853,11 +856,43 @@ test('api_013 a pack is cleared when the server build changes', async ({ browser
     await r.fulfill({ response: res, json: info });
   });
   await b.page.evaluate(() => ((window as unknown as { __dvpNoReload: boolean }).__dvpNoReload = true));
-  await b.page.clock.runFor(61_000);
-  await expect(banner(b.page)).toContainText('Wayline was updated: the test pack goes away when you reload.');
+  // The poll sets its next tick only once it has handled an answer, which may be after an advance.
+  await expect(async () => {
+    await b.page.clock.runFor(61_000);
+    await expect(banner(b.page)).toContainText('Wayline was updated: the test pack goes away when you reload.', { timeout: 1_000 });
+  }).toPass({ timeout: 15_000 });
   expect(await b.page.evaluate(() => (window as unknown as { __dvpNoReload?: boolean }).__dvpNoReload)).toBe(true);
   expect(JSON.parse((await kept(b.page)) ?? '{}').gone).toBe('upgrade');
   await done(b);
+});
+
+test('api_013 a first build answer without a commit still ends the first answer of a load', async ({ browser }) => {
+  // A later answer with another build is said in the tab, without a reload, as in the test above.
+  const s = await fresh(browser);
+  await s.page.clock.install();
+  await storePack(s.page, FR_TEXT);
+  let answers = 0;
+  await s.page.route('**/api/v1/system/info', async (r) => {
+    // Only this load's answers: the page storePack opened may still ask.
+    if (!r.request().frame().url().includes('tab=account')) return r.continue();
+    const res = await r.fetch();
+    const info = await res.json();
+    info.build.commit = answers++ === 0 ? '' : 'a-newer-build';
+    await r.fulfill({ response: res, json: info });
+  });
+  await s.page.goto('/#/settings?tab=account');
+  await expect(s.page.locator('html')).toHaveAttribute('lang', 'fr');
+  await expect(banner(s.page)).toContainText('Test language pack: fr.json');
+  await expect.poll(() => answers).toBeGreaterThanOrEqual(1);
+  await s.page.evaluate(() => ((window as unknown as { __dvpNoReload: boolean }).__dvpNoReload = true));
+  // The poll sets its next tick only once it has handled an answer, which may be after an advance.
+  await expect(async () => {
+    await s.page.clock.runFor(61_000);
+    await expect(banner(s.page)).toContainText('Wayline was updated: the test pack goes away when you reload.', { timeout: 1_000 });
+  }).toPass({ timeout: 15_000 });
+  expect(await s.page.evaluate(() => (window as unknown as { __dvpNoReload?: boolean }).__dvpNoReload)).toBe(true);
+  expect(JSON.parse((await kept(s.page)) ?? '{}').gone).toBe('upgrade');
+  await done(s);
 });
 
 test('api_013 a page that fails to draw with the pack loads once more without it', async ({ browser }) => {
