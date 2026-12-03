@@ -159,6 +159,15 @@ Then **Docker → Add Container**, pick **Wayline**, give it a fixed IP address,
 
 [deploy/unraid/README.md](../deploy/unraid/README.md) has the details.
 
+## OpenWrt
+Wayline can run directly on an OpenWrt router with an `x86_64`, `aarch64`, or hard-float `armv7` CPU as a manual static-binary install managed by `procd` (MIPS and older ARM routers aren't supported, and there is no `.ipk`/`.apk` package feed or LuCI app).
+
+- **Storage and memory:** allow about 30 MB for the static binary and set `[node] data_dir` to persistent flash or USB storage (on OpenWrt `/var` lives in `/tmp`, which is RAM). Bound `[telemetry.qlog]` (2 GiB by default) or turn it off on flash. Leave 256 MiB or more of RAM for compiling large blocklists.
+- **Coexistence and WAN access:** keep `dnsmasq` for DHCP with its DNS port turned off (or forwarding `.lan` only), bind `[[listen]]`, `[api] listen`, and `[telemetry.metrics] listen` to the LAN address only, and keep ports 53, 8053, and 9153 blocked from the WAN zone.
+- **Updates:** replace the verified binary and restart the `procd` service rather than running `wayline self-update` (which assumes `systemd` and keeps a second copy of the binary).
+
+[docs/openwrt.md](openwrt.md) walks through the full manual setup, `procd` script, `dnsmasq` options, and firewall rules.
+
 ## Moving from Pi-hole
 `wayline import pihole PATH -o pihole.toml` turns a Pi-hole setup into Wayline configuration. PATH is a Teleporter export (Settings → Teleporter → Export: a `.zip` from Pi-hole v6, a `.tar.gz` from v5), a `gravity.db`, or a copy of `/etc/pihole`. The output is checked to load before it's written.
 
