@@ -42,10 +42,10 @@ export const resetRestored = (page: Pick<Page, 'evaluate'>) => page.evaluate(() 
  * sign-in page, another document of this address, then Back. The count is reset afterwards. */
 export async function restoresPages(page: Page): Promise<{ restored: boolean; why: string }> {
   await page.goto('/?devpack-probe=1');
-  await expect(page.getByRole('heading', { name: 'Sign in' })).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'Sign in', exact: true })).toBeVisible();
   await page.goto('/livez');
   await page.goBack({ waitUntil: 'commit' });
-  await expect(page.getByRole('heading', { name: 'Sign in' })).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'Sign in', exact: true })).toBeVisible();
   const r = await howShown(page);
   await resetRestored(page);
   return { restored: r.restored > 0, why: r.notRestored };
