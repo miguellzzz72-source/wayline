@@ -26,8 +26,8 @@ Chart: `deploy/helm/wayline`.
 | Value `mode` | Objects | Use |
 |---|---|---|
 | `allInOne` (default) | 1× StatefulSet (role=all, PVC) + Services | Small clusters, single replica, simplest |
-| `scaled` | StatefulSet `controller` (1 replica, PVC, role=controller, eligible) + Deployment `resolver` (N replicas, role=resolver, ship telemetry) + HPA on CPU or `wayline_queries` rate + PDB (minAvailable 1) + topologySpreadConstraints/anti-affinity | Production, HA within the cluster |
-| `daemonSet` | resolver as a DaemonSet with `hostNetwork: true` + controller StatefulSet | Bare-metal clusters wanting true client IPs and node-local DNS |
+| `scaled` | StatefulSet `controller` (1 replica, PVC, role=controller, eligible) + Deployment `resolver` (N replicas, role=resolver, ship telemetry) + HPA on CPU or `wayline_queries` rate + PDB (minAvailable 1) + topologySpreadConstraints/anti-affinity. With `resolvers.kind: DaemonSet` (ADR-238) the resolver pods are a DaemonSet instead: the same pod on every node that `resolvers.nodeSelector`, `affinity` and `tolerations` allow, no replica count. Not on the host network | Production, HA within the cluster; the DaemonSet where each node answers the devices in front of it (`externalTrafficPolicy: Local`, an address per node or per site) |
+| `daemonSet` | not a mode of its own: `mode: scaled` with `resolvers.kind: DaemonSet` (ADR-238), the controller StatefulSet beside it | Bare-metal clusters wanting true client IPs and node-local DNS |
 
 ### 3.2 Exposure and the client-IP problem (critical for analytics)
 Per-client analytics are worthless if every query appears to come from a node IP. The chart therefore:

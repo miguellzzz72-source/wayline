@@ -1,18 +1,22 @@
 {{- if include "wayline.scaled" . }}
+{{- /* REQ: OPS-002 (ADR-238). resolvers.kind picks a Deployment or a DaemonSet. */}}
+{{- $daemonSet := eq .Values.resolvers.kind "DaemonSet" }}
 # REQ: CLU-009 — resolver pods: they join the controller on start (ephemeral members), serve
 # its configuration and lists, ship their query log to it, and turn ready only once synced.
 apiVersion: apps/v1
-kind: Deployment
+kind: {{ if $daemonSet }}DaemonSet{{ else }}Deployment{{ end }}
 metadata:
   name: {{ include "wayline.fullname" . }}-resolver
   labels:
     {{- include "wayline.labels" . | nindent 4 }}
 spec:
+  {{- if not $daemonSet }}
   replicas: {{ .Values.resolvers.replicas }}
+  {{- end }}
   selector:
     matchLabels:
       {{- include "wayline.resolverLabels" . | nindent 6 }}
-  strategy:
+  {{ if $daemonSet }}updateStrategy{{ else }}strategy{{ end }}:
     type: RollingUpdate
     rollingUpdate: { maxUnavailable: 0, maxSurge: 1 }
   template:

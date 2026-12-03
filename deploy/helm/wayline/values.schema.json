@@ -4,7 +4,7 @@
   "type": "object",
   "properties": {
     "mode": {
-      "description": "allInOne (one StatefulSet) or scaled (a controller StatefulSet plus resolver pods that join it, CLU-009). daemonSet comes later.",
+      "description": "allInOne (one StatefulSet) or scaled (a controller StatefulSet plus resolver pods that join it, CLU-009; resolvers.kind makes them a Deployment or a DaemonSet).",
       "enum": [
         "allInOne",
         "scaled"
@@ -282,6 +282,13 @@
     "resolvers": {
       "type": "object",
       "properties": {
+        "kind": {
+          "description": "REQ: OPS-002 (ADR-238). The object that runs the resolver pods: a Deployment with resolvers.replicas pods, or a DaemonSet with one pod on every selected node.",
+          "enum": [
+            "Deployment",
+            "DaemonSet"
+          ]
+        },
         "replicas": {
           "type": "integer",
           "minimum": 0
