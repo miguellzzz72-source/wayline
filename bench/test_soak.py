@@ -27,7 +27,7 @@ import urllib.parse
 HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
-from soak import poller, sampler  # noqa: E402
+from soak import poller, sampler, summarize  # noqa: E402
 
 
 class _ThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
@@ -538,6 +538,310 @@ class SamplerTests(unittest.TestCase):
                     sampler.parse_args(["--out", str(out)])
                 with self.assertRaises(SystemExit):
                     sampler.parse_args(["--local", "--metrics-url", "http://127.0.0.1:9153/metrics", "--out", str(out)])
+
+
+def _write_csv(path: pathlib.Path, fieldnames: tuple[str, ...], rows: list[dict]):
+    with path.open("w", encoding="utf-8", newline="") as fh:
+        w = csv.DictWriter(fh, fieldnames=fieldnames, lineterminator="\n")
+        w.writeheader()
+        for r in rows:
+            w.writerow(r)
+
+
+def _iso_offset(base_unix: float, offset_s: float) -> str:
+    import datetime
+
+    dt = datetime.datetime.fromtimestamp(base_unix + offset_s, tz=datetime.timezone.utc)
+    return dt.strftime("%Y-%m-%dT%H:%M:%S.000Z")
+
+
+class SummarizeTests(unittest.TestCase):
+    def test_obs_040_summarize_full_seven_day_clean_run(self):
+        t0 = 1796169600.0
+        week = 7 * 86400.0
+        with tempfile.TemporaryDirectory() as td:
+            p_csv = pathlib.Path(td) / "poller.csv"
+            s_csv = pathlib.Path(td) / "sampler.csv"
+
+            # Build poller rows spanning 7 days with 30 s gaps (endpoints + synthetic series).
+            p_rows = []
+            # Use 20 evenly-spaced samples for range stats + ensure max gap <= 120s?
+            # Put a dense 7-day timeline via steps of 120 s (<= 120 s limit): 5041 ticks -> fast in Python.
+            step = 120.0
+            n_steps = int(week // step)
+            for i in range(n_steps + 1):
+                ts = _iso_offset(t0, i * step)
+                p_rows.append({
+                    "utc_time": ts,
+                    "range": "6h",
+                    "http_status": 200,
+                    "response_bytes": 10000 + (i % 100),
+                    "total_ms": f"{10.0 + (i % 20):.2f}",
+                    "error": "",
+                })
+                p_rows.append({
+                    "utc_time": ts,
+                    "range": "system/health",
+                    "http_status": 200,
+                    "response_bytes": 1200,
+                    "total_ms": "3.00",
+                    "error": "",
+                })
+                if i % 5 == 0:
+                    p_rows.append({
+                        "utc_time": ts,
+                        "range": "24h",
+                        "http_status": 200,
+                        "response_bytes": 30000,
+                        "total_ms": "25.00",
+                        "error": "",
+                    })
+                    p_rows.append({
+                        "utc_time": ts,
+                        "range": "7d",
+                        "http_status": 200,
+                        "response_bytes": 20000,
+                        "total_ms": "40.00",
+                        "error": "",
+                    })
+            _write_csv(p_csv, poller.CSV_FIELDS, p_rows)
+
+            s_rows = []
+            s_step = 300.0
+            s_n = int(week // s_step)
+            start_db = 2 * 1024 * 1024
+            growth = int(1.5 * 1024 * 1024)
+            for i in range(s_n + 1):
+                ts = _iso_offset(t0, i * s_step)
+                cur_db = start_db + int(growth * i / s_n)
+                s_rows.append({
+                    "utc_time": ts,
+                    "mode": "local",
+                    "pid": 4242,
+                    "rss_bytes": 48 * 1024 * 1024,
+                    "hwm_bytes": 64 * 1024 * 1024,
+                    "rollups_db_bytes": cur_db,
+                    "rollups_wal_bytes": 4096,
+                    "rollups_note": "",
+                    "error": "",
+                })
+            _write_csv(s_csv, sampler.CSV_FIELDS, s_rows)
+
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = summarize.main(["--poller", str(p_csv), "--sampler", str(s_csv)])
+            self.assertEqual(rc, 0)
+            table = buf.getvalue()
+            lines = [ln for ln in table.splitlines() if ln.strip()]
+            # Header + separator + data rows; every data row ends with PASS, FAIL or NEEDS-JUDGEMENT.
+            data_lines = lines[2:]
+            self.assertGreaterEqual(len(data_lines), 10)
+            for ln in data_lines:
+                self.assertRegex(ln, r"(PASS|FAIL|NEEDS-JUDGEMENT)\s*$")
+            by_metric = {ln.split("  ")[0].strip(): ln for ln in data_lines}
+            self.assertTrue(by_metric["RSS high-water"].endswith("PASS"))
+            self.assertIn("64.0 MiB", by_metric["RSS high-water"])
+            self.assertTrue(by_metric["rollups.db growth / week"].endswith("PASS"))
+            self.assertIn("1.50 MiB/wk", by_metric["rollups.db growth / week"])
+            self.assertTrue(by_metric["Overview 6h"].endswith("NEEDS-JUDGEMENT"))
+            self.assertIn("p50=", by_metric["Overview 6h"])
+            self.assertIn("p95=", by_metric["Overview 6h"])
+            self.assertIn("max=", by_metric["Overview 6h"])
+            self.assertTrue(by_metric["Overview 24h"].endswith("NEEDS-JUDGEMENT"))
+            self.assertTrue(by_metric["Overview 7d"].endswith("NEEDS-JUDGEMENT"))
+            self.assertTrue(by_metric["Poller errors"].endswith("PASS"))
+            self.assertTrue(by_metric["Sampler errors"].endswith("PASS"))
+            self.assertTrue(by_metric["Poller longest gap"].endswith("PASS"))
+            self.assertTrue(by_metric["Sampler longest gap"].endswith("PASS"))
+
+    def test_obs_040_summarize_fails_over_limits_and_lists_error_causes(self):
+        t0 = 1796169600.0
+        week = 7 * 86400.0
+        with tempfile.TemporaryDirectory() as td:
+            p_csv = pathlib.Path(td) / "poller.csv"
+            s_csv = pathlib.Path(td) / "sampler.csv"
+            _write_csv(
+                p_csv,
+                poller.CSV_FIELDS,
+                [
+                    {"utc_time": _iso_offset(t0, 0), "range": "6h", "http_status": 503, "response_bytes": 50, "total_ms": "20001.00", "error": "HTTP 503: busy"},
+                    {"utc_time": _iso_offset(t0, 30), "range": "6h", "http_status": 503, "response_bytes": 50, "total_ms": "20002.00", "error": "HTTP 503: busy"},
+                    {"utc_time": _iso_offset(t0, 60), "range": "6h", "http_status": 0, "response_bytes": 0, "total_ms": "30000.00", "error": "TimeoutError: timed out"},
+                    {"utc_time": _iso_offset(t0, 90), "range": "6h", "http_status": 200, "response_bytes": 5000, "total_ms": "12.00", "error": ""},
+                ],
+            )
+            _write_csv(
+                s_csv,
+                sampler.CSV_FIELDS,
+                [
+                    {"utc_time": _iso_offset(t0, 0), "mode": "local", "pid": 10, "rss_bytes": 200 * 1024 * 1024, "hwm_bytes": 270 * 1024 * 1024, "rollups_db_bytes": 1 * 1024 * 1024, "rollups_wal_bytes": 0, "rollups_note": "", "error": ""},
+                    {"utc_time": _iso_offset(t0, week), "mode": "local", "pid": 10, "rss_bytes": 210 * 1024 * 1024, "hwm_bytes": 270 * 1024 * 1024, "rollups_db_bytes": 7 * 1024 * 1024, "rollups_wal_bytes": 0, "rollups_note": "", "error": "process disappeared"},
+                ],
+            )
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = summarize.main(["--poller", str(p_csv), "--sampler", str(s_csv)])
+            self.assertEqual(rc, 1)
+            out = buf.getvalue()
+            rows = {ln.split("  ")[0].strip(): ln for ln in out.splitlines()[2:] if ln.strip()}
+            self.assertTrue(rows["RSS high-water"].endswith("FAIL"))
+            self.assertTrue(rows["rollups.db growth / week"].endswith("FAIL"))
+            self.assertTrue(rows["Poller errors"].endswith("FAIL"))
+            self.assertIn("HTTP 503: busy", rows["Poller errors"])
+            self.assertIn("TimeoutError: timed out", rows["Poller errors"])
+            self.assertTrue(rows["Sampler errors"].endswith("FAIL"))
+            self.assertIn("process disappeared", rows["Sampler errors"])
+
+    def test_obs_040_summarize_never_passes_silently_when_unevaluable(self):
+        t0 = 1796169600.0
+        with tempfile.TemporaryDirectory() as td:
+            # Case 1: metrics-url mode over 7 days (no VmHWM, no rollups.db), plus big gap & missing 7d.
+            p_csv = pathlib.Path(td) / "poller.csv"
+            s_csv = pathlib.Path(td) / "sampler.csv"
+            _write_csv(
+                p_csv,
+                poller.CSV_FIELDS,
+                [
+                    {"utc_time": _iso_offset(t0, 0), "range": "6h", "http_status": 200, "response_bytes": 1000, "total_ms": "10.00", "error": ""},
+                    {"utc_time": _iso_offset(t0, 3600), "range": "6h", "http_status": 200, "response_bytes": 1000, "total_ms": "11.00", "error": ""},
+                ],
+            )
+            _write_csv(
+                s_csv,
+                sampler.CSV_FIELDS,
+                [
+                    {"utc_time": _iso_offset(t0, 0), "mode": "metrics", "pid": "", "rss_bytes": 50 * 1024 * 1024, "hwm_bytes": "", "rollups_db_bytes": "", "rollups_wal_bytes": "", "rollups_note": "no Prometheus metric for rollups.db size", "error": ""},
+                    {"utc_time": _iso_offset(t0, 7 * 86400), "mode": "metrics", "pid": "", "rss_bytes": 52 * 1024 * 1024, "hwm_bytes": "", "rollups_db_bytes": "", "rollups_wal_bytes": "", "rollups_note": "no Prometheus metric for rollups.db size", "error": ""},
+                ],
+            )
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = summarize.main(["--poller", str(p_csv), "--sampler", str(s_csv)])
+            self.assertEqual(rc, 0)
+            rows = {ln.split("  ")[0].strip(): ln for ln in buf.getvalue().splitlines()[2:] if ln.strip()}
+            self.assertTrue(rows["RSS high-water"].endswith("NEEDS-JUDGEMENT"))
+            self.assertIn("VmHWM", rows["RSS high-water"])
+            self.assertTrue(rows["rollups.db growth / week"].endswith("NEEDS-JUDGEMENT"))
+            self.assertIn("no Prometheus metric", rows["rollups.db growth / week"])
+            self.assertTrue(rows["Overview 7d"].endswith("NEEDS-JUDGEMENT"))
+            self.assertIn("no successful samples", rows["Overview 7d"])
+            self.assertTrue(rows["Poller longest gap"].endswith("NEEDS-JUDGEMENT"))
+            self.assertIn("3600.0 s", rows["Poller longest gap"])
+            self.assertTrue(rows["Poller errors"].endswith("NEEDS-JUDGEMENT"))
+
+            # Case 2: empty CSVs (header only) must never emit PASS on any line.
+            _write_csv(p_csv, poller.CSV_FIELDS, [])
+            _write_csv(s_csv, sampler.CSV_FIELDS, [])
+            buf2 = io.StringIO()
+            with contextlib.redirect_stdout(buf2):
+                summarize.main(["--poller", str(p_csv), "--sampler", str(s_csv)])
+            for ln in buf2.getvalue().splitlines()[2:]:
+                if ln.strip():
+                    self.assertTrue(ln.endswith("NEEDS-JUDGEMENT"), ln)
+
+    def test_obs_040_end_to_end_poller_sampler_and_summarizer(self):
+        secret = "tt_e2e_token_999"
+
+        def handle(req):
+            if req["auth"] != f"Bearer {secret}":
+                return 401, "unauthorized", "text/plain"
+            if req["path"] == "/api/v1/health/overview":
+                return 200, _fake_overview(req["query"].get("range", ["6h"])[0]), "application/json"
+            if req["path"] == "/api/v1/system/health":
+                return 200, _fake_health(), "application/json"
+            return 404, "not found", "text/plain"
+
+        srv = _MockServer(handle)
+        self.addCleanup(srv.close)
+
+        with tempfile.TemporaryDirectory() as td:
+            tok = pathlib.Path(td) / "token"
+            tok.write_text(f"{secret}\n", encoding="utf-8")
+            proc = pathlib.Path(td) / "proc"
+            _make_fake_proc(proc, 777, "wayline", 45000, 50000, "/usr/local/bin/wayline\x00run\x00")
+            db = pathlib.Path(td) / "rollups.db"
+            db.write_bytes(b"0" * 100000)
+
+            p_csv = pathlib.Path(td) / "poller.csv"
+            s_csv = pathlib.Path(td) / "sampler.csv"
+
+            poller.run_poller(
+                base_url=srv.base_url,
+                token_file=tok,
+                out_path=p_csv,
+                interval=0.01,
+                sweep_interval=600.0,
+                timeout=5.0,
+                max_ticks=2,
+                wait_fn=lambda _s: False,
+                err_stream=io.StringIO(),
+            )
+            sampler.run_sampler(
+                out_path=s_csv,
+                local=True,
+                proc_dir=proc,
+                rollups_db=db,
+                interval=0.01,
+                max_samples=2,
+                wait_fn=lambda _s: False,
+                err_stream=io.StringIO(),
+            )
+
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = summarize.main(["--poller", str(p_csv), "--sampler", str(s_csv)])
+            self.assertEqual(rc, 0)
+            out = buf.getvalue()
+            self.assertNotIn(secret, out)
+            self.assertIn("RSS high-water", out)
+            self.assertIn("Overview 6h", out)
+            self.assertIn("Overview 24h", out)
+            self.assertIn("Overview 7d", out)
+            self.assertIn("Sidebar system/health", out)
+
+    def test_obs_040_summarize_fails_on_metrics_rss_over_limit_and_malformed_csv(self):
+        t0 = 1796169600.0
+        with tempfile.TemporaryDirectory() as td:
+            p_csv = pathlib.Path(td) / "poller.csv"
+            s_csv = pathlib.Path(td) / "sampler.csv"
+            # Write a truncated/malformed poller row (missing fields).
+            p_csv.write_text(
+                ",".join(poller.CSV_FIELDS) + "\n"
+                + f"{_iso_offset(t0, 0)},6h,200,1000,12.00,\n"
+                + "2026-12-02T00:00:30.000Z,6h,truncated\n",
+                encoding="utf-8",
+            )
+            _write_csv(
+                s_csv,
+                sampler.CSV_FIELDS,
+                [
+                    {"utc_time": _iso_offset(t0, 0), "mode": "metrics", "pid": "", "rss_bytes": 260 * 1024 * 1024, "hwm_bytes": "", "rollups_db_bytes": "", "rollups_wal_bytes": "", "rollups_note": "no Prometheus metric for rollups.db size", "error": ""},
+                ],
+            )
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = summarize.main(["--poller", str(p_csv), "--sampler", str(s_csv)])
+            self.assertEqual(rc, 1)
+            rows = {ln.split("  ")[0].strip(): ln for ln in buf.getvalue().splitlines()[2:] if ln.strip()}
+            self.assertTrue(rows["RSS high-water"].endswith("FAIL"))
+            self.assertTrue(rows["Poller errors"].endswith("FAIL"))
+            self.assertIn("malformed CSV row", rows["Poller errors"])
+
+    def test_obs_045_tls_insecure_flag_toggles_certificate_verification(self):
+        import ssl
+
+        strict = poller.make_ssl_context(insecure=False)
+        self.assertTrue(strict.check_hostname)
+        self.assertEqual(strict.verify_mode, ssl.CERT_REQUIRED)
+        relaxed = poller.make_ssl_context(insecure=True)
+        self.assertFalse(relaxed.check_hostname)
+        self.assertEqual(relaxed.verify_mode, ssl.CERT_NONE)
+
+        s_strict = sampler.make_ssl_context(insecure=False)
+        self.assertEqual(s_strict.verify_mode, ssl.CERT_REQUIRED)
+        s_relaxed = sampler.make_ssl_context(insecure=True)
+        self.assertFalse(s_relaxed.check_hostname)
+        self.assertEqual(s_relaxed.verify_mode, ssl.CERT_NONE)
 
 
 if __name__ == "__main__":
