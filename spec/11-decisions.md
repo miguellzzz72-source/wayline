@@ -4801,7 +4801,7 @@ REQ: UPS-006, OBS-011.
 
 **Alternatives considered:**
 - *Keep `""` as a site.* A site no selector matches, shown blank; nothing says why.
-- *Refuse to start.* For a site with one node, a resolver that never starts takes down DNS for that whole site; A stricter choice belongs where the site comes from (the Helm chart's).
+- *Refuse to start.* For a site with one node, a resolver that never starts takes down DNS for that whole site; a stricter choice belongs where the site comes from (the Helm chart's).
 - *Treat every empty `WAYLINE_*` variable as unset.* An empty value means something for other keys (an empty list, an empty string setting); the site is the one where empty is never a meaningful value.
 
 **Consequences:**
