@@ -152,6 +152,11 @@ impl Hub {
         self.privacy.store(level, Ordering::Relaxed);
     }
 
+    /// REQ: OBS-041 — the live query-log privacy level in force (`0..=3`).
+    pub fn privacy(&self) -> u8 {
+        self.privacy.load(Ordering::Relaxed)
+    }
+
     /// REQ: OBS-022 (T12.1) — from the next drain on, queries these match are left out of the
     /// analytics and every sink (`None` or empty: nothing is).
     pub fn set_exclusions(&self, x: Option<crate::exclude::Exclusions>) {

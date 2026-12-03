@@ -942,3 +942,16 @@ fn obs_041_bench_memory_of_the_ring_per_slot() {
         );
     }
 }
+
+// REQ: OBS-041 — `Hub::privacy` returns the live privacy level set by `Hub::set_privacy`.
+#[test]
+fn obs_041_hub_privacy_reflects_live_level() {
+    let hub = Hub::new(64 * 1024);
+    assert_eq!(hub.privacy(), 0);
+    hub.set_privacy(2);
+    assert_eq!(hub.privacy(), 2);
+    hub.set_privacy(3);
+    assert_eq!(hub.privacy(), 3);
+    hub.set_privacy(1);
+    assert_eq!(hub.privacy(), 1);
+}
