@@ -27,7 +27,7 @@ import urllib.parse
 HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
-from soak import poller  # noqa: E402
+from soak import poller, sampler  # noqa: E402
 
 
 class _ThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
@@ -329,6 +329,215 @@ class PollerTests(unittest.TestCase):
             with contextlib.redirect_stderr(io.StringIO()):
                 with self.assertRaises(SystemExit):
                     poller.parse_args(["--base-url", "http://127.0.0.1:8080", "--token", "nope", "--out", "x.csv"])
+
+
+def _make_fake_proc(root: pathlib.Path, pid: int, comm: str, rss_kib: int, hwm_kib: int, cmdline: str | None = None):
+    pdir = root / str(pid)
+    pdir.mkdir(parents=True, exist_ok=True)
+    (pdir / "comm").write_text(f"{comm}\n", encoding="utf-8")
+    if cmdline is not None:
+        (pdir / "cmdline").write_bytes(cmdline.encode("utf-8"))
+    status = (
+        f"Name:\t{comm}\n"
+        f"State:\tS (sleeping)\n"
+        f"Pid:\t{pid}\n"
+        f"VmHWM:\t   {hwm_kib} kB\n"
+        f"VmRSS:\t   {rss_kib} kB\n"
+    )
+    (pdir / "status").write_text(status, encoding="utf-8")
+
+
+class SamplerTests(unittest.TestCase):
+    def test_obs_040_sampler_metrics_mode_reads_rss_and_notes_missing_rollups_metric(self):
+        metrics_body = (
+            "# HELP wayline_resident_memory_bytes Resident set size.\n"
+            "# TYPE wayline_resident_memory_bytes gauge\n"
+            "wayline_resident_memory_bytes 50331648\n"
+            "# HELP wayline_data_bytes Space used by the query log and filter snapshots.\n"
+            "# TYPE wayline_data_bytes gauge\n"
+            'wayline_data_bytes{kind="qlog"} 1048576\n'
+            'wayline_data_bytes{kind="snapshots"} 2097152\n'
+        )
+        srv = _MockServer(lambda req: (200, metrics_body, "text/plain; version=0.0.4"))
+        self.addCleanup(srv.close)
+
+        with tempfile.TemporaryDirectory() as td:
+            out = pathlib.Path(td) / "sampler.csv"
+            err = io.StringIO()
+            sampler.run_sampler(
+                out_path=out,
+                metrics_url=f"{srv.base_url}/metrics",
+                interval=300.0,
+                max_samples=2,
+                wait_fn=lambda _s: False,
+                err_stream=err,
+            )
+            with out.open(encoding="utf-8") as fh:
+                rows = list(csv.DictReader(fh))
+            self.assertEqual(len(rows), 2)
+            self.assertEqual(rows[0]["mode"], "metrics")
+            self.assertEqual(rows[0]["rss_bytes"], "50331648")
+            self.assertEqual(rows[0]["hwm_bytes"], "")
+            self.assertEqual(rows[0]["rollups_db_bytes"], "")
+            self.assertIn("no Prometheus metric", rows[0]["rollups_note"])
+            self.assertEqual(rows[0]["error"], "")
+            self.assertIsNone(srv.requests[0]["auth"])
+
+    def test_obs_040_sampler_metrics_mode_supports_token_file_and_logs_errors(self):
+        secret = "tt_metrics_secret_xyz"
+        calls = {"n": 0}
+
+        def handle(req):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return 500, f"fail {secret}", "text/plain"
+            if req["auth"] != f"Bearer {secret}":
+                return 401, "unauthorized", "text/plain"
+            return 200, "wayline_resident_memory_bytes 6.291456e+07\n", "text/plain"
+
+        srv = _MockServer(handle)
+        self.addCleanup(srv.close)
+
+        with tempfile.TemporaryDirectory() as td:
+            tok = pathlib.Path(td) / "tok"
+            tok.write_text(f"{secret}\n", encoding="utf-8")
+            out = pathlib.Path(td) / "sampler.csv"
+            err = io.StringIO()
+            sampler.run_sampler(
+                out_path=out,
+                metrics_url=f"{srv.base_url}/metrics",
+                token_file=tok,
+                interval=300.0,
+                max_samples=2,
+                wait_fn=lambda _s: False,
+                err_stream=err,
+            )
+            raw = out.read_text(encoding="utf-8")
+            self.assertNotIn(secret, raw)
+            self.assertNotIn(secret, err.getvalue())
+            rows = list(csv.DictReader(io.StringIO(raw)))
+            self.assertEqual(rows[0]["rss_bytes"], "")
+            self.assertIn("HTTP 500", rows[0]["error"])
+            self.assertIn("[REDACTED]", rows[0]["error"])
+            self.assertEqual(rows[1]["rss_bytes"], "62914560")
+            self.assertEqual(rows[1]["error"], "")
+
+    def test_obs_040_sampler_local_mode_reads_fake_proc_and_rollups_db(self):
+        with tempfile.TemporaryDirectory() as td:
+            proc = pathlib.Path(td) / "proc"
+            _make_fake_proc(proc, 100, "systemd", 1024, 2048, "/sbin/init\x00")
+            _make_fake_proc(proc, 4242, "wayline", 49152, 53248, "/usr/local/bin/wayline\x00run\x00")
+            db = pathlib.Path(td) / "rollups.db"
+            db.write_bytes(b"x" * 123456)
+            wal = pathlib.Path(td) / "rollups.db-wal"
+            wal.write_bytes(b"y" * 4096)
+            out = pathlib.Path(td) / "sampler.csv"
+
+            sampler.run_sampler(
+                out_path=out,
+                local=True,
+                proc_dir=proc,
+                rollups_db=db,
+                interval=300.0,
+                max_samples=1,
+                wait_fn=lambda _s: False,
+                err_stream=io.StringIO(),
+            )
+            with out.open(encoding="utf-8") as fh:
+                rows = list(csv.DictReader(fh))
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0]["mode"], "local")
+            self.assertEqual(rows[0]["pid"], "4242")
+            self.assertEqual(rows[0]["rss_bytes"], str(49152 * 1024))
+            self.assertEqual(rows[0]["hwm_bytes"], str(53248 * 1024))
+            self.assertEqual(rows[0]["rollups_db_bytes"], "123456")
+            self.assertEqual(rows[0]["rollups_wal_bytes"], "4096")
+            self.assertEqual(rows[0]["rollups_note"], "")
+            self.assertEqual(rows[0]["error"], "")
+
+    def test_obs_040_sampler_local_mode_says_plainly_when_rollups_unreadable_or_missing(self):
+        with tempfile.TemporaryDirectory() as td:
+            proc = pathlib.Path(td) / "proc"
+            _make_fake_proc(proc, 4242, "wayline", 40000, 42000, "/usr/local/bin/wayline\x00run\x00")
+            missing_db = pathlib.Path(td) / "nope" / "rollups.db"
+            out = pathlib.Path(td) / "sampler.csv"
+            err = io.StringIO()
+
+            sampler.run_sampler(
+                out_path=out,
+                local=True,
+                proc_dir=proc,
+                rollups_db=missing_db,
+                interval=300.0,
+                max_samples=1,
+                wait_fn=lambda _s: False,
+                err_stream=err,
+            )
+            with out.open(encoding="utf-8") as fh:
+                rows = list(csv.DictReader(fh))
+            self.assertEqual(rows[0]["rss_bytes"], str(40000 * 1024))
+            self.assertEqual(rows[0]["hwm_bytes"], str(42000 * 1024))
+            self.assertEqual(rows[0]["rollups_db_bytes"], "")
+            self.assertIn("not found", rows[0]["rollups_note"])
+            self.assertIn("rollups.db", err.getvalue())
+            self.assertEqual(rows[0]["error"], "")
+
+            # Also test permission-denied directory (when not running as root).
+            if os.geteuid() != 0:
+                locked = pathlib.Path(td) / "locked"
+                locked.mkdir()
+                locked_db = locked / "rollups.db"
+                locked_db.write_bytes(b"secret")
+                locked.chmod(0o000)
+                try:
+                    out2 = pathlib.Path(td) / "sampler2.csv"
+                    err2 = io.StringIO()
+                    sampler.run_sampler(
+                        out_path=out2,
+                        local=True,
+                        proc_dir=proc,
+                        rollups_db=locked_db,
+                        interval=300.0,
+                        max_samples=1,
+                        wait_fn=lambda _s: False,
+                        err_stream=err2,
+                    )
+                    with out2.open(encoding="utf-8") as fh:
+                        rows2 = list(csv.DictReader(fh))
+                    self.assertEqual(rows2[0]["rollups_db_bytes"], "")
+                    self.assertIn("not readable", rows2[0]["rollups_note"])
+                    self.assertIn("not readable", err2.getvalue())
+                finally:
+                    locked.chmod(0o700)
+
+    def test_obs_040_sampler_appends_across_restarts_and_requires_exactly_one_mode(self):
+        with tempfile.TemporaryDirectory() as td:
+            proc = pathlib.Path(td) / "proc"
+            _make_fake_proc(proc, 4242, "wayline", 40000, 42000)
+            db = pathlib.Path(td) / "rollups.db"
+            db.write_bytes(b"a" * 512)
+            out = pathlib.Path(td) / "sampler.csv"
+
+            for _ in range(2):
+                sampler.run_sampler(
+                    out_path=out,
+                    local=True,
+                    proc_dir=proc,
+                    rollups_db=db,
+                    interval=300.0,
+                    max_samples=1,
+                    wait_fn=lambda _s: False,
+                    err_stream=io.StringIO(),
+                )
+            lines = out.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(lines), 3)
+            self.assertEqual(sum(1 for l in lines if l.startswith("utc_time,")), 1)
+
+            with contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit):
+                    sampler.parse_args(["--out", str(out)])
+                with self.assertRaises(SystemExit):
+                    sampler.parse_args(["--local", "--metrics-url", "http://127.0.0.1:9153/metrics", "--out", str(out)])
 
 
 if __name__ == "__main__":
