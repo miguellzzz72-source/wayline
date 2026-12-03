@@ -47,6 +47,51 @@ const RESERVED: &[&str] = &[
     "DRILL_IGNORE_HEALTH",
 ];
 
+/// REQ: CLU-009 (ADR-233) — the site variable; it counts as unset when empty.
+pub const SITE_VAR: &str = "WAYLINE_CLUSTER_SITE";
+
+/// REQ: CLU-009 (ADR-233) — what the environment says of this node's site.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SiteEnv {
+    /// `WAYLINE_CLUSTER_SITE` is set and not empty: it is the node's site.
+    pub set: bool,
+    /// `WAYLINE_CLUSTER_SITE` is set but empty (or only spaces): ignored.
+    pub empty: bool,
+}
+
+impl SiteEnv {
+    /// Reads `vars` as [`crate::Loader::env`] takes them.
+    pub fn from_vars<I, K, V>(vars: I) -> Self
+    where
+        I: IntoIterator<Item = (K, V)>,
+        K: AsRef<str>,
+        V: AsRef<str>,
+    {
+        let mut out = Self::default();
+        for (k, v) in vars {
+            if k.as_ref() == SITE_VAR {
+                let v = v.as_ref().trim();
+                out.set = !v.is_empty();
+                out.empty = v.is_empty();
+            }
+        }
+        out
+    }
+
+    /// Reads the process environment (non-UTF-8 variables are skipped).
+    pub fn from_process() -> Self {
+        Self::from_vars(
+            std::env::vars_os()
+                .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?))),
+        )
+    }
+
+    /// The node runs with its configured site because the variable is empty.
+    pub fn fell_back(&self) -> bool {
+        self.empty
+    }
+}
+
 /// Applies matching variables onto `root`, using `defaults` for path resolution and types.
 /// Returns warnings; errors are pushed to `errors`.
 pub(crate) fn apply(
@@ -64,6 +109,12 @@ pub(crate) fn apply(
     for (name, raw) in sorted {
         let rest = &name[ENV_PREFIX.len()..];
         if RESERVED.contains(&rest) {
+            continue;
+        }
+        if name == SITE_VAR && raw.trim().is_empty() {
+            warnings.push(format!(
+                "{SITE_VAR} is empty: ignoring it, the site is `[cluster] site` from the config files"
+            ));
             continue;
         }
         let parts: Vec<String> = rest

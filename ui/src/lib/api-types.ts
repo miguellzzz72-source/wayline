@@ -5514,7 +5514,8 @@ export interface components {
              *     `slo_burn`, `probe_failing`, `cert_expiring`, `cert_expired`, `cluster_pinned`,
              *     `rollout_stuck`, `kubernetes_stale`, `history_unavailable` (a node's history store fails:
              *     degraded, never severe), `site_differs` (a node's groups follow the site it announced, not
-             *     the one `[cluster] site` says now).
+             *     the one `[cluster] site` says now), `site_empty` (`WAYLINE_CLUSTER_SITE` is empty: the node
+             *     uses its `[cluster] site`).
              * @example upstream_down
              */
             code: string;

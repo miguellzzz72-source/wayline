@@ -765,6 +765,8 @@ mod tests {
         all.extend(cluster_reasons(&view));
         // REQ: FLT-005 (ADR-220) — groups follow another site than `[cluster] site` says.
         all.push(crate::site_scope::site_differs("home1", "home2"));
+        // REQ: CLU-009 (ADR-233) — an empty site variable.
+        all.push(crate::site_scope::site_empty("k8s"));
         all
     }
 
@@ -846,6 +848,7 @@ mod tests {
                     ("configured", "home2".into()),
                 ],
             ),
+            ("site_empty", vec![("site", "k8s".into())]),
         ];
         for (code, params) in want {
             let got = all.iter().find(|r| r.code == code).unwrap();
@@ -881,7 +884,7 @@ mod tests {
     }
 
     // REQ: OBS-040, OBS-015, DOC-006 (ADR-225) — the page's author finds every reason's parameters
-    // in one place: `docs/running/web-ui-api-and-agents.md` has a row for each of the 18 codes that
+    // in one place: `docs/running/web-ui-api-and-agents.md` has a row for each of the 20 codes that
     // names each of its parameters (the ones the code really sets, from the fixtures of the other
     // tests).
     #[test]
@@ -937,7 +940,7 @@ mod tests {
         let mut codes: Vec<&str> = all.iter().map(|r| r.code.as_str()).collect();
         codes.sort_unstable();
         codes.dedup();
-        assert_eq!(codes.len(), 19, "every code of OBS-015: {codes:?}");
+        assert_eq!(codes.len(), 20, "every code of OBS-015: {codes:?}");
         for code in codes {
             let row = docs
                 .lines()
