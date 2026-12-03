@@ -485,6 +485,17 @@ pub trait Backend: Send + Sync + 'static {
             "the Service health overview isn't available on this node",
         ))
     }
+    /// REQ: OBS-041 (ADR-225, ADR-227) — this node's distinct-clients counts (and, when
+    /// `q.series_sets` is true and `q.step` is not `Step::Hour`, keyed sketches) for `[q.from_s,
+    /// q.to_s)`, plus the newest closed 5-minute slot. `None` at live privacy level 2 and above,
+    /// or when this backend does not record them. Never federates.
+    fn client_sets(
+        &self,
+        q: &health_overview::parts::ClientSetsQuery,
+    ) -> Option<health_overview::parts::PartClients> {
+        let _ = q;
+        None
+    }
     /// REQ: OBS-045 (ADR-225) — the nodes this backend's reads cover, as a key: two scopes that
     /// name the same nodes in other words have the same key (empty: this node's own data).
     fn scope_key(&self) -> String {

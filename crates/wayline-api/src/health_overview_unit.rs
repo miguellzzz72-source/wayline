@@ -649,7 +649,9 @@ fn obs_040_series_are_summed_and_start_with_the_data() {
         "before the first data: null, not 0"
     );
     assert_eq!(series.p95_ms[50], Some(10.0));
-    assert_eq!(series.clients[50], None, "not recorded yet");
+    assert_eq!(series.clients[50], None, "parts carry no client sets");
+    assert_eq!(series.clients_or_more.len(), series.clients.len());
+    assert!(!series.clients_or_more[50]);
     assert!(!o.signals.clients.available);
 }
 
@@ -1889,7 +1891,7 @@ async fn obs_045_a_computation_past_its_limit_answers_503() {
 #[tokio::test]
 async fn obs_045_a_computation_that_stops_without_an_answer_is_tried_again() {
     let memo = Memo::default();
-    let key = (Range::Hour, Detail::Full, String::new());
+    let key = (Range::Hour, Detail::Full, String::new(), 0);
     let first = memo.get(key.clone(), |_turn| async { stops() }).await;
     assert_eq!(
         first.unwrap_err().code_status(),
@@ -1904,7 +1906,7 @@ async fn obs_045_a_computation_that_stops_without_an_answer_is_tried_again() {
 #[tokio::test]
 async fn obs_045_an_answer_is_serialized_once_and_shared() {
     let memo = Memo::default();
-    let key = (Range::Hour, Detail::Full, String::new());
+    let key = (Range::Hour, Detail::Full, String::new(), 0);
     let first = memo
         .get(key.clone(), |_turn| async { an_answer() })
         .await
@@ -1925,3 +1927,6 @@ async fn obs_045_an_answer_is_serialized_once_and_shared() {
     assert!(String::from_utf8_lossy(&a.user).contains("bad!line-7f3a"));
     assert!(!String::from_utf8_lossy(&a.agent).contains("bad!line-7f3a"));
 }
+
+#[path = "health_overview_clients_tests.rs"]
+mod clients_tests;
