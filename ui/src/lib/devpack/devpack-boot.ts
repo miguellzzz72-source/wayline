@@ -112,10 +112,10 @@ export async function boot(value: string, signal: AbortSignal): Promise<Choice |
 function watchServer(r: PackRecord) {
   let first = true;
   devpack.onBuild = (commit) => {
-    if (!commit) return;
+    // Any answer the poll gets ends the first one of the load, with a commit or without.
     const wasFirst = first;
     first = false;
-    if (!record || commit === r.server.commit) return;
+    if (!commit || !record || commit === r.server.commit) return;
     // Another server build (an upgrade, a rollback or a downgrade): the pack goes, with a notice. The first
     // answer of a load reloads, once the key no longer holds the pack (a reload never finds it again).
     record = null;
