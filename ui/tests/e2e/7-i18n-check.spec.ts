@@ -574,12 +574,35 @@ test('api_012 check and sync take plural categories from the committed table', (
   expect(() => lib.sync(missing, 'qaa')).toThrow('ask a maintainer to add the language');
 });
 
-test('api_012 the ui offers no language yet', () => {
-  // The made-up locale lives in the fixtures only. The manifest may list a language that is shipped and
-  // tried with `?lang=<tag>`, but until the language setting exists none of them is offered.
+test('api_012 the ui offers exactly zh-Hans, fr-FR and ru-RU', () => {
+  // The made-up locale lives in the fixtures only. The manifest lists the languages that are shipped; these
+  // three are offered (the language setting lists them, and a browser whose languages ask for one gets it).
   expect(existsSync(join(UI, 'src/locales/qaa.json'))).toBe(false);
   const manifest = JSON.parse(readFileSync(join(UI, 'src/locales/manifest.json'), 'utf8')) as Record<string, { offered?: boolean }>;
-  expect(Object.entries(manifest).filter(([, e]) => e.offered !== false).map(([tag]) => tag)).toEqual([]);
+  expect(Object.keys(manifest).sort()).toEqual(['fr-FR', 'ru-RU', 'zh-Hans']);
+  expect(Object.entries(manifest).filter(([, e]) => e.offered === true).map(([tag]) => tag).sort()).toEqual(['fr-FR', 'ru-RU', 'zh-Hans']);
+  // What the page reads is the same: the generated table of languages offers the same three.
+  const shipped = checkUi().shipped;
+  expect(Object.entries(shipped).filter(([, s]) => s.offered).map(([tag]) => tag).sort()).toEqual(['fr-FR', 'ru-RU', 'zh-Hans']);
+});
+
+test('api_012 no offered language is under 80 percent', () => {
+  // ADR-189's rule: a language that is offered covers at least 80 % of the text. The check reports (never fails) a
+  // language under it; this test is what holds a release to it, with the figure the setting shows.
+  const r = checkUi();
+  const under = Object.entries(r.shipped)
+    .filter(([, s]) => s.offered && s.percent < lib.OFFER_MIN)
+    .map(([tag, s]) => `${tag} ${s.percent}%`);
+  expect(under, 'offered languages under 80 %').toEqual([]);
+  expect(r.findings.find((f) => f.rule === 'offered-under-80')?.msg).toBe('offered languages under 80 %: none');
+  // The figure is what the pack covers now: whole, rounded down, and never 100 while a message has no translation.
+  for (const [tag, s] of Object.entries(r.shipped)) {
+    const line = r.findings.find((f) => f.rule === 'coverage' && f.file === `src/locales/${tag}.json`)?.msg ?? '';
+    const [, done, total] = /: (\d+) of (\d+) messages/.exec(line) ?? [];
+    expect(s.percent, tag).toBe(Math.floor((Number(done) * 100) / Number(total)));
+    expect(Number.isInteger(s.percent) && s.percent >= 0 && s.percent <= 100, tag).toBe(true);
+    if (Number(done) < Number(total)) expect(s.percent, tag).toBeLessThan(100);
+  }
 });
 
 test('api_012 the languages tool says which node it needs', () => {

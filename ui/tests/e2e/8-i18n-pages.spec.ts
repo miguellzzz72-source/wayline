@@ -86,7 +86,8 @@ test('api_012 lang parameter applies to one page load and stores nothing', async
 
 // A count of 0, 1 and 2 on pages whose text comes from tn(): the English plural rule gives `0 answers`,
 // `1 answer`, `2 answers` whatever language the browser asks for (French counts 0 as one; Japanese has one
-// form; Russian has few and many).
+// form; Russian has few and many). French and Russian are offered, so a browser that asks for them gets those
+// languages unless English is chosen: the context keeps English as the stored choice, as the language setting does.
 test('api_012 english plurals ignore the browser language', async ({ browser }) => {
   const baseURL = test.info().project.use.baseURL;
   const lookup = { name: 'i18n.example', entries: [0, 1, 2].map((answers) => ({ ageSeconds: 1, answers, authentic: false, bytes: 90, checkingDisabled: false, dnssecOk: false, hits: 2, node: null, qtype: 'A', rcode: 'NOERROR', ttlLeftSeconds: 30 })) };
@@ -94,6 +95,13 @@ test('api_012 english plurals ignore the browser language', async ({ browser }) 
   const read: Record<string, string[]> = {};
   for (const locale of ['en-US', 'fr-FR', 'ja-JP', 'ru-RU']) {
     const context = await browser.newContext({ baseURL, locale });
+    await context.addInitScript(() => {
+      try {
+        localStorage.setItem('wayline.locale', 'en');
+      } catch {
+        // Storage blocked: the browser's languages decide.
+      }
+    });
     const page = await context.newPage();
     listen(page);
     let removed = [0, 1, 2];
