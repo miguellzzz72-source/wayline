@@ -41,7 +41,7 @@
 </script>
 
 {#snippet name()}
-  {label}{#if withEnglish}<span class="en" lang="en" translate="no"> · Language</span>{/if}
+  {label}{#if withEnglish}{' '}<span class="en" lang="en" translate="no">· Language</span>{/if}
 {/snippet}
 
 {#snippet control()}
