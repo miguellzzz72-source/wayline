@@ -11,6 +11,7 @@ import { gzipSync, constants } from 'node:zlib';
 import ts from 'typescript';
 import { parse as parseSvelte } from 'svelte/compiler';
 import { englishKey, hash, normalize } from '../src/lib/i18n/ident.ts';
+import { ownName } from '../src/lib/i18n/names.ts';
 import { CATEGORIES, LEFTOVER, LIMITS, merge, parse, serialize, shapeError, skeleton } from '../src/lib/i18n/pairs.ts';
 import { identity, ship } from '../src/lib/i18n/shipping.ts';
 import { writeTemplate } from '../src/lib/i18n/template.ts';
@@ -26,6 +27,13 @@ export const COMMON = 'common';
 export const COMMON_MAX = 40;
 export const LOCALE_BUDGET = 80 * 1024;
 export const LOCALES_BUDGET = 400 * 1024;
+/** REQ: API-012 (ADR-189) — an offered language under this completion (percent) is listed in the report. */
+export const OFFER_MIN = 80;
+/** The languages of the installer (`deploy/systemd/install.sh`), written as the README line says them. */
+export const INSTALLER_LANGUAGES = ['English', '简体中文'];
+export const README_BEGIN = '<!-- languages:begin -->';
+export const README_END = '<!-- languages:end -->';
+const TRANSLATE_PAGE = 'https://miguellzzz72-source.github.io/wayline/dev-languages.html';
 /** The attributes whose text a reader sees or hears, on any element (and `label` on `<optgroup>`):
  * read by the literal-text lint and the codemod's inputs. */
 export const TEXT_ATTRS = ['aria-label', 'title', 'placeholder', 'alt', 'aria-roledescription', 'aria-description', 'aria-valuetext', 'aria-placeholder'];
@@ -694,6 +702,48 @@ function isCatalogShape(v) {
   return !!v && typeof v === 'object' && !Array.isArray(v) && Object.values(v).every((a) => Array.isArray(a));
 }
 
+/**
+ * REQ: API-012 (ADR-189) — the completion of a language: the whole percent of the current messages its pack
+ * covers, rounded DOWN (88.2 % is 88, 99.9 % is 99, never 100 until every message is translated), so a
+ * language never looks more complete than it is. The one definition: the report prints it, `prebuild` writes
+ * it into the table the language setting reads, and the README line carries it. Integer arithmetic only.
+ */
+export function completion(translated, total) {
+  if (!total) return 100;
+  const n = translated * 100;
+  return (n - (n % total)) / total;
+}
+
+/** A list in the words of the README line: `a`, `a and b`, `a, b and c`. */
+const joinWords = (words) => (words.length < 2 ? words.join('') : `${words.slice(0, -1).join(', ')} and ${words[words.length - 1]}`);
+
+/**
+ * REQ: API-012 — the README's languages line, from a check's `shipped` table: the web UI's languages (English,
+ * then each offered language by its own name with its completion, in the order of their tags) and the
+ * installer's. `report --readme-line` prints it, and the check fails when the README differs.
+ */
+export function languagesLine(shipped) {
+  const offered = Object.entries(shipped)
+    .filter(([, s]) => s.offered)
+    .sort(([a], [b]) => cmp(a, b))
+    .map(([tag, s]) => `${ownName(tag) ?? tag} (${s.percent}%)`);
+  return `**Languages:** web UI in ${joinWords(['English', ...offered])} · installer in ${joinWords(INSTALLER_LANGUAGES)} · [help translate](${TRANSLATE_PAGE})`;
+}
+
+/** The finding for a README whose text between the markers is not `line` (or has no markers, or is missing). */
+function readmeFinding(path, line) {
+  const file = 'README.md';
+  const fail = (msg, values) => ({ level: 'fail', rule: 'readme-languages', file, msg, ...(values ? { values } : {}) });
+  if (!existsSync(path)) return fail('the README is missing');
+  const text = readFileSync(path, 'utf8');
+  const at = text.indexOf(`${README_BEGIN}\n`);
+  const end = at < 0 ? -1 : text.indexOf(`\n${README_END}`, at);
+  if (at < 0 || end < 0) return fail(`the languages line stands between ${README_BEGIN} and ${README_END}, each on a line of its own`);
+  const found = text.slice(at + README_BEGIN.length + 1, end);
+  if (found === line) return null;
+  return fail('the languages line is not the one `node scripts/i18n.mjs report --readme-line` prints: replace it', [line, found]);
+}
+
 /** Reads a catalog-shaped data file (notes, verbatim) into identity -> value. */
 function byIdentity(cat) {
   const m = new Map();
@@ -705,10 +755,12 @@ function byIdentity(cat) {
  * The whole check. Returns `{ findings, entries, shipped, files }`:
  * - findings: `{ level: 'fail'|'report', rule, file, line?, msg, values? }` (catalog text only in `values`);
  * - entries: identity -> { ctx, english, note, files } for every message in the source now;
- * - shipped: tag -> { hash: translation } of the current pairs that agree with their English.
+ * - shipped: tag -> { json, dir, offered, percent }: the current pairs that agree with their English, and
+ *   the language's completion (`completion`).
  * `previous`: tag -> the text of that locale file one commit back, or null when it cannot be read.
+ * `readme`: the path of the README whose languages line is held to `languagesLine` (a `readme-languages` FAIL).
  */
-export function check(root, { previous = null, ratchets = true } = {}) {
+export function check(root, { previous = null, ratchets = true, readme = null } = {}) {
   const findings = [];
   const add = (f) => findings.push(f);
   const data = loadData(root, findings);
@@ -805,8 +857,9 @@ export function check(root, { previous = null, ratchets = true } = {}) {
       const near = nearest(l.english, current.filter(([, e]) => e.ctx === l.ctx).map(([, e]) => e.english));
       add({ level: 'report', rule: 'left-over', file, msg: `context ${JSON.stringify(l.ctx)}: this English is no longer in the source; it is not shipped`, values: near === null ? [show(l.english)] : [show(l.english), `nearest now: ${show(near)}`] });
     }
-    const pct = current.length ? Math.floor((translated.size * 1000) / current.length) / 10 : 100;
-    add({ level: 'report', rule: 'coverage', file, msg: `${JSON.stringify(tag)}: ${translated.size} of ${current.length} messages (${pct}%)${data.baseline ? baselineCoverage(data.baseline, translated) : ''}; owners: ${(meta?.owners ?? []).join(', ')}` });
+    // REQ: API-012 — the figure the language setting shows (a whole percent, rounded down).
+    const percent = completion(translated.size, current.length);
+    add({ level: 'report', rule: 'coverage', file, msg: `${JSON.stringify(tag)}: ${translated.size} of ${current.length} messages (${percent}%)${data.baseline ? baselineCoverage(data.baseline, translated) : ''}; owners: ${(meta?.owners ?? []).join(', ')}` });
     // Sensitive changes and swaps, against the file one commit back.
     const prev = previous ? previous[tag] : null;
     if (prev === null || prev === undefined) add({ level: 'report', rule: 'not-checked', file, msg: 'sensitive and swap lines: not checked (no previous version of this file)' });
@@ -815,9 +868,17 @@ export function check(root, { previous = null, ratchets = true } = {}) {
     const gz = gzipSync(json, { level: constants.Z_BEST_COMPRESSION }).length;
     total += gz;
     if (gz > LOCALE_BUDGET) add({ level: 'fail', rule: 'size', file, msg: `${(gz / 1024).toFixed(1)} KiB gzipped; a language may take ${LOCALE_BUDGET / 1024} KiB` });
-    shipped[tag] = { json, dir, offered: meta?.offered === true };
+    shipped[tag] = { json, dir, offered: meta?.offered === true, percent };
   }
   if (total > LOCALES_BUDGET) add({ level: 'fail', rule: 'size', file: 'src/locales', msg: `all languages: ${(total / 1024).toFixed(1)} KiB gzipped; together they may take ${LOCALES_BUDGET / 1024} KiB` });
+  // REQ: API-012 (ADR-189) — a language offered under 80 % is reported (never failed: the release decides).
+  const under = Object.entries(shipped).filter(([, s]) => s.offered && s.percent < OFFER_MIN);
+  add({ level: 'report', rule: 'offered-under-80', file: 'src/locales/manifest.json', msg: `offered languages under ${OFFER_MIN} %: ${under.length ? under.map(([tag, s]) => `${tag} ${s.percent}%`).join(', ') : 'none'}` });
+  // REQ: API-012 — the README's languages line is the one `report --readme-line` prints.
+  if (readme) {
+    const f = readmeFinding(readme, languagesLine(shipped));
+    if (f) add(f);
+  }
 
   if (ratchets) ratchetFindings(root, files, add);
   return { findings, entries, shipped, files, data };
@@ -1036,7 +1097,7 @@ export function prebuild(root, result = check(root, { ratchets: false })) {
     mkdirSync(outDir, { recursive: true });
     writeFileSync(join(outDir, name), s.json);
     emitted.push({ file: name, tag });
-    rows.push(`  ${JSON.stringify(tag)}: { url: ${JSON.stringify(`/assets/locales/${name}`)}, dir: ${JSON.stringify(s.dir)}, offered: ${s.offered} },`);
+    rows.push(`  ${JSON.stringify(tag)}: { url: ${JSON.stringify(`/assets/locales/${name}`)}, dir: ${JSON.stringify(s.dir)}, offered: ${s.offered}, percent: ${s.percent} },`);
   }
   // REQ: API-013 (ADR-190) — the pair-file template, always (it is how a first language is made).
   // Its address is a literal of the table file, which only the entry module imports, so the
