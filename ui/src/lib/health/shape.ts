@@ -118,6 +118,11 @@ export function padNull(values: readonly (number | null)[] | undefined, n: numbe
   return Array.from({ length: n }, (_, i) => values?.[i] ?? null);
 }
 
+/** REQ: OBS-041 — `values` padded or cut to `n` booleans, defaulting to `false`. */
+export function padBool(values: readonly boolean[] | undefined, n: number): boolean[] {
+  return Array.from({ length: n }, (_, i) => !!values?.[i]);
+}
+
 /** The first bucket to draw: leading buckets before `collectingSince` have no data on any node and are never drawn. */
 export function firstBucket(times: readonly number[], step: number, collectingSince: number | null | undefined): number {
   if (collectingSince == null) return 0;
@@ -166,6 +171,30 @@ export function nowAndPeak(values: readonly (number | null)[], times: readonly n
     if (peak === null || v > peak.v) peak = { v, i };
   }
   return now === null || peak === null ? null : { now, peak: peak.v, at: times[peak.i] };
+}
+
+/**
+ * REQ: OBS-041 — like `nowAndPeak`, carrying whether the newest closed bucket and the peak
+ * bucket are lower bounds (`clientsOrMore`), for the Active clients chart's screen-reader summary.
+ */
+export function nowAndPeakClients(
+  values: readonly (number | null)[],
+  orMore: readonly boolean[],
+  times: readonly number[],
+): { now: number; nowOrMore: boolean; peak: number; peakOrMore: boolean; at: number } | null {
+  const end = values.length > 3 ? values.length - 1 : values.length;
+  let now: { v: number; orMore: boolean } | null = null;
+  let peak: { v: number; i: number; orMore: boolean } | null = null;
+  for (let i = 0; i < end; i++) {
+    const v = values[i];
+    if (v == null) continue;
+    const om = !!orMore[i];
+    now = { v, orMore: om };
+    if (peak === null || v > peak.v || (v === peak.v && om)) peak = { v, i, orMore: om };
+  }
+  return now === null || peak === null
+    ? null
+    : { now: now.v, nowOrMore: now.orMore, peak: peak.v, peakOrMore: peak.orMore, at: times[peak.i] };
 }
 
 // ---- Rows folded into at most four coloured series

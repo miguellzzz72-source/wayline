@@ -100,6 +100,12 @@ pub struct Rollups {
     /// REQ: OBS-041 — retention runs that could not remove old sets (see
     /// [`Rollups::take_set_purge_errors`]).
     set_purge_errors: AtomicU64,
+    /// REQ: OBS-041 — damaged rows of `client_set` skipped during hour rollups (see
+    /// [`Rollups::take_set_damaged`]).
+    set_damaged: AtomicU64,
+    /// REQ: OBS-041 — reads performed through [`Rollups::client_sets`] or
+    /// [`Rollups::client_counts`] on this handle.
+    set_reads: AtomicU64,
 }
 
 /// Version 2 added the transport-column count (DoT and DoH, T4.5); version 1 rows had two.
@@ -638,6 +644,8 @@ impl Rollups {
             conn: Mutex::new(conn),
             set_read_errors: AtomicU64::new(0),
             set_purge_errors: AtomicU64::new(0),
+            set_damaged: AtomicU64::new(0),
+            set_reads: AtomicU64::new(0),
         })
     }
 
@@ -666,10 +674,11 @@ impl Rollups {
         }
         let mut hours: Vec<u64> = rows.iter().map(|(s, _)| s - s % 3600).collect();
         hours.dedup();
-        let unreadable = roll_up(&tx, &hours)?;
+        let (unreadable, damaged) = roll_up(&tx, &hours)?;
         tx.commit()?;
         self.set_read_errors
             .fetch_add(unreadable, Ordering::Relaxed);
+        self.set_damaged.fetch_add(damaged, Ordering::Relaxed);
         Ok(())
     }
 
@@ -712,10 +721,11 @@ impl Rollups {
         let mut hours: Vec<u64> = valid.iter().map(|(slot, _)| slot - slot % 3600).collect();
         hours.sort_unstable();
         hours.dedup();
-        let unreadable = roll_up(&tx, &hours)?;
+        let (unreadable, damaged) = roll_up(&tx, &hours)?;
         tx.commit()?;
         self.set_read_errors
             .fetch_add(unreadable, Ordering::Relaxed);
+        self.set_damaged.fetch_add(damaged, Ordering::Relaxed);
         Ok(refused)
     }
 
@@ -734,11 +744,24 @@ impl Rollups {
         self.set_purge_errors.swap(0, Ordering::Relaxed)
     }
 
+    /// REQ: OBS-041 — how many damaged rows of `client_set` were skipped during hour rollups
+    /// since the last call, and resets the count.
+    pub fn take_set_damaged(&self) -> u64 {
+        self.set_damaged.swap(0, Ordering::Relaxed)
+    }
+
+    /// REQ: OBS-041 — how many distinct-clients reads ([`Rollups::client_sets`] or
+    /// [`Rollups::client_counts`]) ran on this store instance.
+    pub fn set_reads(&self) -> u64 {
+        self.set_reads.load(Ordering::Relaxed)
+    }
+
     /// REQ: OBS-041 — the sets of distinct clients of the slots that start in `[from_s, to_s)`,
     /// oldest first, each by the slot's start. A row that cannot be read is left out and counted
     /// (`damaged`), never an error. This is the one read that materialises a set; [`Self::range`]
     /// never does.
     pub fn client_sets(&self, from_s: u64, to_s: u64) -> Result<ClientSets> {
+        self.set_reads.fetch_add(1, Ordering::Relaxed);
         let conn = self.conn();
         let found = slot_sets(&conn, from_s, to_s)?;
         let mut out = ClientSets {
@@ -768,6 +791,7 @@ impl Rollups {
         if level == Level::Minute {
             return Ok(Vec::new());
         }
+        self.set_reads.fetch_add(1, Ordering::Relaxed);
         let conn = self.conn();
         Ok(raw_rows(&conn, level, from_s, to_s)?
             .into_iter()
@@ -1066,6 +1090,30 @@ impl Rollups {
         n += conn.execute("DELETE FROM hour_latency WHERE start < ?1", [h])?;
         Ok(u64::try_from(n).unwrap_or(0))
     }
+
+    /// REQ: OBS-041 (ADR-227) — removes every stored client set (`DELETE FROM client_set`) when
+    /// the live query-log privacy level is 2 or above. When rows are actually deleted, enables
+    /// `PRAGMA secure_delete = ON` around the delete so freed SQLite pages are overwritten with
+    /// zeros and runs `PRAGMA wal_checkpoint(TRUNCATE)` afterwards so the WAL does not retain the
+    /// old frames (restoring `secure_delete = OFF` afterwards). Counts already rolled into
+    /// earlier hour and day rows are left alone (and never served at level 2 or above).
+    pub fn purge_client_sets(&self) -> Result<u64> {
+        let conn = self.conn();
+        let had: bool = conn
+            .prepare_cached("SELECT EXISTS(SELECT 1 FROM client_set)")?
+            .query_row([], |r| r.get(0))?;
+        if !had {
+            return Ok(0);
+        }
+        conn.execute_batch("PRAGMA secure_delete = ON;")?;
+        let del = conn.execute("DELETE FROM client_set", []);
+        let _ = conn.execute_batch("PRAGMA secure_delete = OFF;");
+        let n = del?;
+        if n > 0 {
+            let _ = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
+        }
+        Ok(u64::try_from(n).unwrap_or(0))
+    }
 }
 
 fn sql(v: u64) -> i64 {
@@ -1167,17 +1215,18 @@ fn upsert(
 
 /// Recomputes the hour rows at `hours` (ascending) from their minutes (and the slots' sets), and
 /// the day rows they fall in from their hours. An hour with no minute row is left as it is: an
-/// hour is only ever rolled up from minutes. Returns how many hours were written without a count
-/// of distinct clients because the table of sets could not be read (REQ: OBS-041).
-fn roll_up(conn: &Connection, hours: &[u64]) -> Result<u64> {
+/// hour is only ever rolled up from minutes. Returns `(unreadable_hours, damaged_rows)` (REQ: OBS-041).
+fn roll_up(conn: &Connection, hours: &[u64]) -> Result<(u64, u64)> {
     let mut days: Vec<u64> = Vec::new();
     let mut unreadable = 0;
+    let mut damaged = 0;
     for h in hours {
         let Some(hour) = hour_sum(conn, *h)? else {
             continue;
         };
         upsert(conn, Level::Hour, *h, &hour.counts, hour.clients.as_deref())?;
         unreadable += u64::from(hour.sets_unreadable);
+        damaged += hour.sets_damaged;
         days.push(h - h % 86_400);
     }
     days.dedup();
@@ -1185,7 +1234,7 @@ fn roll_up(conn: &Connection, hours: &[u64]) -> Result<u64> {
         let (sum, count) = day_sum(conn, d)?;
         upsert(conn, Level::Day, d, &sum, count.as_deref())?;
     }
-    Ok(unreadable)
+    Ok((unreadable, damaged))
 }
 
 /// One hour as [`hour_sum`] makes it.
@@ -1195,6 +1244,8 @@ struct HourSum {
     clients: Option<Vec<u8>>,
     /// The table of sets could not be read: the hour has no count for that reason.
     sets_unreadable: bool,
+    /// Damaged rows in `client_set` skipped while reading this hour.
+    sets_damaged: u64,
 }
 
 /// What one 5-minute slot of an hour holds, for its count of distinct clients.
@@ -1231,25 +1282,29 @@ fn hour_sum(conn: &Connection, hour: u64) -> Result<Option<HourSum>> {
     if minutes == 0 {
         return Ok(None);
     }
-    let without_count = |counts, sets_unreadable| {
+    let without_count = |counts, sets_unreadable, sets_damaged| {
         Ok(Some(HourSum {
             counts,
             clients: None,
             sets_unreadable,
+            sets_damaged,
         }))
     };
     let Ok(found) = slot_sets(conn, hour, hour + 3600) else {
-        return without_count(sum, true);
+        return without_count(sum, true, 0);
     };
+    let mut damaged_rows = u64::try_from(found.unkeyed).unwrap_or(u64::MAX);
     for (start, set) in found.rows {
         let slot = slots.entry(start - start % SLOT_S).or_default();
-        match set {
-            Some(set) => slot.set = Some(set),
-            None => slot.damaged = true,
+        if let Some(set) = set {
+            slot.set = Some(set);
+        } else {
+            slot.damaged = true;
+            damaged_rows += 1;
         }
     }
     if slots.values().all(|s| s.set.is_none()) {
-        return without_count(sum, false);
+        return without_count(sum, false, damaged_rows);
     }
     let mut by_key: std::collections::BTreeMap<u16, Sketch> = std::collections::BTreeMap::new();
     // A row of the table that belongs to no slot is a set that cannot be counted.
@@ -1278,12 +1333,13 @@ fn hour_sum(conn: &Connection, hour: u64) -> Result<Option<HourSum>> {
         .map(|(kid, sketch)| (sketch.estimate(), std::cmp::Reverse(*kid)))
         .max();
     let Some((n, std::cmp::Reverse(kid))) = best else {
-        return without_count(sum, false);
+        return without_count(sum, false, damaged_rows);
     };
     Ok(Some(HourSum {
         counts: sum,
         clients: Some(count_row(kid, bits, n)),
         sets_unreadable: false,
+        sets_damaged: damaged_rows,
     }))
 }
 
@@ -3141,5 +3197,117 @@ mod tests {
                 assert!(usize::try_from(longest).unwrap() <= CLIENT_SET_MAX);
             }
         }
+    }
+
+    // REQ: OBS-041 (ADR-227) — `purge_client_sets` removes every row in `client_set` and leaves
+    // counts already rolled into earlier hour and day rows intact.
+    #[test]
+    fn obs_041_purge_client_sets_removes_all_sets_and_keeps_hour_counts() {
+        let r = Rollups::in_memory().unwrap();
+        r.put_minutes(&[
+            (slot_minute(0, 1), counts(5, 0)),
+            (slot_minute(12, 1), counts(5, 0)),
+        ])
+        .unwrap();
+        assert!(
+            r.put_client_set(slot_minute(0, 0), &section_of(0..30, 0))
+                .unwrap()
+        );
+        assert!(
+            r.put_client_set(slot_minute(12, 0), &section_of(0..50, 0))
+                .unwrap()
+        );
+        assert_eq!(r.client_sets(H0, H0 + 7200).unwrap().sets.len(), 2);
+        assert_eq!(
+            r.client_counts(Level::Hour, H0, H0 + 7200).unwrap().len(),
+            2
+        );
+
+        let removed = r.purge_client_sets().unwrap();
+        assert_eq!(removed, 2, "both stored sets removed");
+        assert!(
+            r.client_sets(H0, H0 + 7200).unwrap().sets.is_empty(),
+            "table is empty"
+        );
+        assert_eq!(
+            r.client_counts(Level::Hour, H0, H0 + 7200).unwrap().len(),
+            2,
+            "earlier hour counts stay"
+        );
+        assert_eq!(
+            r.client_counts(Level::Day, H0, H0 + 86_400).unwrap().len(),
+            1,
+            "earlier day count stays"
+        );
+        // Second call is a cheap no-op.
+        assert_eq!(r.purge_client_sets().unwrap(), 0);
+    }
+
+    // REQ: OBS-041 (ADR-227) — `purge_client_sets` physically overwrites deleted `client_set`
+    // pages (`PRAGMA secure_delete = ON`) and truncates the WAL (`PRAGMA wal_checkpoint(TRUNCATE)`)
+    // when rows were removed, so raw sketch bytes do not remain in `rollups.db` or `rollups.db-wal`.
+    #[test]
+    fn obs_041_purge_client_sets_physically_overwrites_db_and_wal() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("physical-purge.db");
+        let wal = dir.path().join("physical-purge.db-wal");
+        let r = Rollups::open(&path).unwrap();
+        let dense = section_of(0..1_000, 0);
+        let needle = &dense[20..84];
+        let sets: Vec<(u64, &[u8])> = (0..24u64)
+            .map(|s| (H0 + s * 300, dense.as_slice()))
+            .collect();
+        assert_eq!(r.put_client_sets(&sets).unwrap(), 0);
+
+        let contains_needle = |p: &Path| -> bool {
+            std::fs::read(p).is_ok_and(|b| b.windows(needle.len()).any(|w| w == needle))
+        };
+        assert!(
+            contains_needle(&path) || contains_needle(&wal),
+            "sketch bytes should exist on disk before purge"
+        );
+
+        assert_eq!(r.purge_client_sets().unwrap(), 24);
+        assert!(
+            !contains_needle(&path),
+            "sketch bytes must be overwritten in rollups.db after purge"
+        );
+        assert!(
+            !contains_needle(&wal),
+            "sketch bytes must be gone from rollups.db-wal after purge"
+        );
+        let wal_len = std::fs::metadata(&wal).map_or(0, |m| m.len());
+        assert_eq!(wal_len, 0, "WAL must be truncated after purge");
+    }
+
+    // REQ: OBS-041 (ADR-227) — timing of `DELETE FROM client_set` on a full 7-day table
+    // (2,016 slots, dense sets) and on an already-empty table.
+    #[test]
+    #[ignore = "numbers for the benchmark: run with --release --ignored --nocapture"]
+    fn obs_041_bench_purge_2016_slots() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("purge-2016.db");
+        let r = Rollups::open(&path).unwrap();
+        let dense = section_of(0..1_000, 0);
+        let sets: Vec<(u64, &[u8])> = (0..2_016u64)
+            .map(|s| (H0 + s * 300, dense.as_slice()))
+            .collect();
+        assert_eq!(r.put_client_sets(&sets).unwrap(), 0);
+        assert_eq!(
+            r.client_sets(H0, H0 + 2_016 * 300).unwrap().sets.len(),
+            2_016
+        );
+        let t0 = std::time::Instant::now();
+        let removed = r.purge_client_sets().unwrap();
+        let full_elapsed = t0.elapsed();
+        assert_eq!(removed, 2_016);
+        let t1 = std::time::Instant::now();
+        let again = r.purge_client_sets().unwrap();
+        let empty_elapsed = t1.elapsed();
+        assert_eq!(again, 0);
+        eprintln!(
+            "obs_041 bench: purge_client_sets on 2,016 dense slots ({} B each): {full_elapsed:?} ({removed} rows); empty table: {empty_elapsed:?}",
+            dense.len()
+        );
     }
 }

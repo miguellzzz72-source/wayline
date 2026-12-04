@@ -21,6 +21,8 @@
     hasSome,
     levelTone,
     nowAndPeak,
+    nowAndPeakClients,
+    padBool,
     padNull,
     parseRange,
     planSeries,
@@ -31,7 +33,7 @@
     when,
     type Range,
   } from '../lib/health/shape';
-  import { checkWord, estimate, missingWord, reasonAsCoded, roleWord, say, stateHint, stateWord, type Said } from '../lib/health/says';
+  import { checkWord, clientCount, clientsTile, estimate, missingWord, reasonAsCoded, roleWord, say, stateHint, stateWord, type Said } from '../lib/health/says';
   import type { RawSeries } from '../lib/dash/smooth';
   import type { Marker } from '../lib/annotations.svelte';
   import { route, navigate } from '../lib/router.svelte';
@@ -128,17 +130,11 @@
           ? t('{names} benched', { names: benchedRows.map((x) => x.name).join(', ') })
           : t('{n} benched', { n: u.benched });
     const upstreams = mk('upstreams', 'mon-upstreams', label.ups, u.level, u.total === 0 ? '–' : t('{n} of {total}', { n: u.healthy, total: u.total }), u.total === 0 ? [t('none configured')] : [benchedSub]);
-    const c = sig.clients;
-    const active = c.active == null ? '–' : c.saturated ? t('{n} or more', { n: num(c.active) }) : num(c.active);
-    const clients = mk(
-      'clients',
-      'mon-cli',
-      label.cli,
-      null,
-      c.available ? active : '–',
-      c.available ? [c.peak == null ? t('now') : t('now · peak {peak}', { peak: num(c.peak) }), ...(c.masked ? [t('addresses, not devices')] : [])] : c.note ? [say(c.note, 'note')] : [],
-      true,
-    );
+    // REQ: OBS-041 (ADR-227) — exact count, "about N" past a dozen, "N or more" from `orMore` /
+    // `clientsOrMore` (never applying range-wide `saturated` to an exact recent `active` slot),
+    // or "–" with the note when unavailable or stale.
+    const ct = clientsTile(sig.clients, verdictFull?.series);
+    const clients = mk('clients', 'mon-cli', label.cli, null, ct.value, ct.subs, true);
     return [resolution, latency, nodes, upstreams, clients];
   });
   /** Scrolls to the evidence of a tile; a tile whose chart is folded away opens the fold first. */
@@ -172,6 +168,7 @@
   const from = $derived(full ? firstBucket(times, step, full.collectingSinceUnixSeconds) : 0);
   const tt = $derived(times.slice(from));
   const cut = (v: readonly (number | null)[] | undefined) => padNull(v, times.length).slice(from);
+  const cutBool = (v: readonly boolean[] | undefined) => padBool(v, times.length).slice(from);
   const series = $derived(full?.series ?? null);
   const unavailable = $derived(!!full && !hasData(series?.answers));
   const nodeRows = $derived(full?.nodes ?? []);
@@ -201,9 +198,26 @@
     { key: 'p95', label: t('p95'), color: '--seq-2', values: cut(series?.p95Ms) },
     { key: 'p99', label: t('p99'), color: '--seq-3', values: cut(series?.p99Ms) },
   ]);
-  const clientsOn = $derived(!!sig?.clients.available);
-  const clientSeries = $derived<RawSeries[]>([{ key: 'clients', label: t('Active clients'), color: '--s-forwarded', values: cut(series?.clients) }]);
-  const clientNote = $derived(sig?.clients.note ? say(sig.clients.note, 'note') : null);
+  const rangeClients = $derived(full?.signals.clients ?? sig?.clients ?? null);
+  const clientsOn = $derived(!!rangeClients?.available);
+  const clientsWindowS = $derived(rangeClients?.windowSeconds || (step >= 3600 ? 3600 : 300));
+  const clientsValues = $derived(cut(series?.clients));
+  const clientsOrMoreCut = $derived(cutBool(series?.clientsOrMore));
+  // REQ: OBS-041 (ADR-227) — distinct clients series with per-bucket `orMore` flags for lower bounds.
+  const clientSeries = $derived<RawSeries[]>([
+    { key: 'clients', label: t('Active clients'), color: '--s-forwarded', values: clientsValues, orMore: clientsOrMoreCut },
+  ]);
+  const clientNote = $derived(rangeClients?.note ? say(rangeClients.note, 'note') : null);
+  const spokenClients = $derived.by(() => {
+    const x = nowAndPeakClients(clientsValues, clientsOrMoreCut, tt);
+    return x
+      ? t('Now {now}; highest {peak} at {at}.', {
+          now: clientCount(x.now, x.nowOrMore),
+          peak: clientCount(x.peak, x.peakOrMore),
+          at: when(x.at),
+        })
+      : t('No data yet.');
+  });
 
   /** Screen readers get each chart in one sentence: now, and the peak with its time. */
   const spoken = (values: readonly (number | null)[], f: (n: number) => string): string => {
@@ -414,10 +428,16 @@
                 <SmoothChart title={t('Latency percentiles')} times={tt} series={latSeries} mode="line" height={chartH} maxPoints={pts} legendValue="last" format={estimate} axisFormat={short} axes="minimal" sync="mon" />
               </div>
               <div class="card chart" class:compact={!clientsOn} id="mon-cli" data-testid="mon-chart-clients">
-                <h3>{t('Active clients')} {#if clientsOn}<span class="muted">{step >= 3600 ? t('distinct devices per hour') : t('distinct devices per 5 min')}</span>{/if}</h3>
+                <h3>
+                  {t('Active clients')}
+                  {#if clientsOn}<span class="muted">{clientsWindowS >= 3600 ? t('distinct devices per hour · estimates') : t('distinct devices per 5 min · estimates')}</span>{/if}
+                </h3>
                 {#if clientsOn}
-                  <p class="sr-only">{spoken(cut(series?.clients), num)}</p>
-                  <SmoothChart title={t('Active clients')} times={tt} series={clientSeries} mode="area" height={chartH} maxPoints={pts} legend={false} legendValue="none" axes="minimal" sync="mon" />
+                  <p class="sr-only">{spokenClients}</p>
+                  <SmoothChart title={t('Active clients')} times={tt} series={clientSeries} mode="area" height={chartH} maxPoints={pts} legend={false} legendValue="none" format={clientCount} axisFormat={short} axes="minimal" sync="mon" />
+                  {#if clientNote}
+                    <p class="muted small clients-note" data-testid="mon-clients-note">{@render sentence(clientNote)}</p>
+                  {/if}
                 {:else if clientNote}
                   <p class="muted small clients-note" data-testid="mon-clients-note">{@render sentence(clientNote)}</p>
                 {/if}
@@ -649,7 +669,7 @@
     justify-items: start;
     align-content: start;
     text-align: start;
-    min-height: 0;
+    min-height: 62px;
     padding: 2px 0;
     border: 0;
     border-radius: 6px;

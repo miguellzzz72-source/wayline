@@ -11735,7 +11735,7 @@
               "null"
             ],
             "format": "int64",
-            "description": "Distinct clients in the last closed 5-minute slot, every node together (null when not\navailable).",
+            "description": "Distinct clients in the last closed 5-minute slot, every node together (null when not\navailable or when the newest recorded slot is older than three 5-minute slots). An\nestimate (standard error at most 3.25 %); present as \"about N\" past a dozen or so.",
             "minimum": 0
           },
           "available": {
@@ -11750,12 +11750,16 @@
             "oneOf": [
               {
                 "$ref": "#/components/schemas/Coded",
-                "description": "Why the count is missing, when it is."
+                "description": "Why the count is missing, partial, masked, or a lower bound, when applicable."
               },
               {
                 "type": "null"
               }
             ]
+          },
+          "orMore": {
+            "type": "boolean",
+            "description": "REQ: OBS-041 (ADR-227) — true when `active` or `peak` is a lower bound (\"at least N\")\nrather than an estimate of the full union (e.g. a capped, partial, or lossy slot, a\nmissing node or older peer, thinned sets, count-only summary merge, mixed keys, or 7 days\nwith two or more nodes)."
           },
           "peak": {
             "type": [
@@ -11768,7 +11772,13 @@
           },
           "saturated": {
             "type": "boolean",
-            "description": "A node saw 4,096 clients or more in a slot: show the count as \"4,096 or more\"."
+            "description": "A node's per-client table reached its 4,096-client cap and refused a client in a slot of\nthe range."
+          },
+          "windowSeconds": {
+            "type": "integer",
+            "format": "int64",
+            "description": "REQ: OBS-041 (ADR-227) — width of each client-count window in seconds: `300` (5-minute\nslots) for 1 h, 6 h, and 24 h; `3600` (hour counts) for 7 d.",
+            "minimum": 0
           }
         }
       },
@@ -20104,7 +20114,14 @@
               "format": "int64",
               "minimum": 0
             },
-            "description": "REQ: OBS-041 — distinct clients per bucket, every node together without counting a\ndevice twice; null where nothing is recorded (see `signals.clients`)."
+            "description": "REQ: OBS-041 (ADR-227) — distinct clients per bucket (an estimate, standard error at most\n3.25 %): merged across nodes without counting a device twice for ranges of 24 hours or\nless (5-minute slots, repeated across the 5 one-minute buckets of a 1-hour view); over\n7 days, hour counts (a lower bound with two or more nodes). Null where nothing is recorded\nor for the open slot (see `signals.clients`)."
+          },
+          "clientsOrMore": {
+            "type": "array",
+            "items": {
+              "type": "boolean"
+            },
+            "description": "REQ: OBS-041 (ADR-227) — parallel to `clients`: true where that bucket's count is a lower\nbound (\"at least N\") rather than an estimate of the full union."
           },
           "p50Ms": {
             "type": "array",

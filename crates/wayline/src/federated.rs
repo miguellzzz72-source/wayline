@@ -2312,6 +2312,13 @@ impl Backend for Federated {
     ) -> Result<wayline_api::health_overview::parts::OverviewPart, Problem> {
         self.local.health_overview_part(q)
     }
+    // REQ: OBS-041 (ADR-227) — local node's client sets for its own overview part.
+    fn client_sets(
+        &self,
+        q: &wayline_api::health_overview::parts::ClientSetsQuery,
+    ) -> Option<wayline_api::health_overview::parts::PartClients> {
+        self.local.client_sets(q)
+    }
     // REQ: OPS-010 (ADR-118) — maintenance is the node's own state: a request for another
     // node goes to that node over the cluster channel (not to the primary).
     fn maintenance(

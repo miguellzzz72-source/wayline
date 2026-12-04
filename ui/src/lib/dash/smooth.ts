@@ -19,11 +19,15 @@ export interface RawSeries {
   values: (number | null)[];
   /** A ratio series: `values` are numerators and `den` the denominators; shown as a percentage. */
   den?: (number | null)[];
+  /** REQ: OBS-041 (ADR-227) — parallel to `values`: true where the bucket is a lower bound ("N or more"). */
+  orMore?: boolean[];
 }
 
 export interface Shown extends RawSeries {
   /** What the chart draws and the tooltip says, per bucket; `null`: no data for it. */
   shown: (number | null)[];
+  /** REQ: OBS-041 — per shown bucket: true when any source bucket in it was a lower bound. */
+  orMore?: boolean[];
   /** The whole range: a sum, or a percentage for a ratio (a bucket with no data is left out). */
   total: number;
 }
@@ -62,9 +66,15 @@ export function rebucket(times: number[], series: RawSeries[], maxPts: number): 
     // REQ: OBS-040 — a bucket is no data (`null`) only when every source bucket in it is: a sum counts the others.
     const values: (number | null)[] = [];
     const den: (number | null)[] | undefined = s.den ? [] : undefined;
+    const orMore: boolean[] | undefined = s.orMore ? [] : undefined;
     for (let i = first; i < end; i += f) {
       values.push(groupSum(s.values, i, f));
       den?.push(groupSum(s.den, i, f));
+      if (orMore && s.orMore) {
+        let any = false;
+        for (let j = i; j < i + f; j++) if (s.orMore[j]) any = true;
+        orMore.push(any);
+      }
     }
     const share = (v: number | null, d: number | null | undefined) => (v == null || d == null ? null : d > 0 ? (v / d) * 100 : 0);
     const shown = den ? values.map((v, k) => share(v, den[k])) : values;
@@ -76,7 +86,7 @@ export function rebucket(times: number[], series: RawSeries[], maxPts: number): 
       sum += v;
       dsum += den?.[k] ?? 0;
     });
-    out.series.push({ ...s, values, den, shown, total: den ? (dsum > 0 ? (sum / dsum) * 100 : 0) : sum });
+    out.series.push({ ...s, values, den, orMore, shown, total: den ? (dsum > 0 ? (sum / dsum) * 100 : 0) : sum });
   }
   return out;
 }

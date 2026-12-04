@@ -111,9 +111,10 @@ impl ClientSlots {
     }
 
     /// Forgets what was closed in memory: the level is 2 or above, and this ring keeps no history
-    /// of a level the operator has since hidden. It is the ring only: the sets the writer already
-    /// stored stay in the database until its retention removes them (7 days), and whether they may
-    /// be read at that level is for the reads of those rows to decide.
+    /// of a level the operator has since hidden. On its next minute tick while the live privacy
+    /// level is 2 or above, the rollup writer deletes stored rows from `client_set` as well
+    /// (counts already rolled into earlier hour and day rows stay, and reads refuse all client
+    /// counts at level 2 and above).
     pub fn forget(&mut self) {
         self.closed.clear();
         self.marks.clear();
