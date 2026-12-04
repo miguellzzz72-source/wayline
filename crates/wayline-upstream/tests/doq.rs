@@ -720,3 +720,48 @@ async fn ups_002_doq_a_longer_timeout_gives_the_handshake_that_long() {
     let s = up.connections().snapshot();
     assert_eq!((s.opened, s.open_failed), (1, 0));
 }
+
+/// REQ: UPS-008 (ADR-235) — a DoQ connection whose idle timer expires while a query went
+/// unanswered is counted as `unanswered`, not `idle`.
+#[tokio::test]
+async fn ups_008_doq_idle_timeout_with_unanswered_query_is_counted_unanswered() {
+    let c = cert();
+    let srv = doq_server(&c, Behave::Answer, None);
+    let down = Arc::new(AtomicBool::new(false));
+    let relay = udp_relay(srv.addr, Arc::clone(&down)).await;
+    let up = upstream_idle(&c, relay, Duration::from_millis(400));
+    assert!(ask(&up).await.is_ok());
+
+    down.store(true, Ordering::SeqCst);
+    let _ = up.exchange(&question(), Duration::from_secs(3)).await;
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            closed(&up, Close::Unanswered) == 1
+        })
+        .await,
+        "silent idle timeout with an unanswered query is counted unanswered: {:?}",
+        up.connections().snapshot()
+    );
+    assert_eq!(closed(&up, Close::Idle), 0);
+}
+
+/// REQ: UPS-008 (ADR-235) — a quiet DoQ connection whose queries were all answered still closes
+/// as `idle`, never `unanswered` (negative test N5).
+#[tokio::test]
+async fn ups_008_doq_quiet_idle_timeout_stays_idle() {
+    let c = cert();
+    let srv = doq_server(&c, Behave::Answer, None);
+    let up = upstream_idle(&c, srv.addr, Duration::from_millis(250));
+    assert!(ask(&up).await.is_ok());
+
+    assert!(
+        wait_until(Duration::from_secs(3), || closed(&up, Close::Idle) == 1).await,
+        "quiet idle timeout stays idle: {:?}",
+        up.connections().snapshot()
+    );
+    assert_eq!(closed(&up, Close::Unanswered), 0);
+
+    // Next query after idle close opens a second connection cleanly.
+    assert!(ask(&up).await.is_ok());
+    assert_eq!(up.connections().snapshot().opened, 2);
+}
