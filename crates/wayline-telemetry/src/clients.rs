@@ -12,9 +12,12 @@
 //! 2.5 % past a few dozen clients, and it is exact up to about ten.
 //!
 //! A set is stored in the node's own rollups as a *section* (see [`encode_section`]):
-//! `ver | kind | kid | flags | body`. No set is sent to another node today; the key identifier is what
-//! lets a reader tell sets made under another key apart if they ever are. This module never trusts
-//! a section: every length, count, index and rank is checked, and the estimator's loops are bounded.
+//! `ver | kind | kid | flags | body`. Between cluster members, sets travel only in the
+//! `monitoring_parts` reply so nodes that share the privacy key can merge them without double
+//! counting (never in existing cluster reads, never over the HTTP API). The key identifier lets a
+//! reader group sets by key and never merge sets made under different keys. This module never
+//! trusts a section: every length, count, index and rank is checked, and the estimator's loops are
+//! bounded.
 
 use std::fmt;
 

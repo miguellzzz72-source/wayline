@@ -61,12 +61,22 @@ pub(crate) fn start(
         .map(|d| spawn(Arc::clone(d), Arc::clone(pipeline), privacy));
     (db, writer)
 }
-/// Starts the once-a-minute writer. `privacy` is the query log's privacy level, which the
-/// stored top lists follow ([`hour_tops`]).
+/// Starts the once-a-minute writer. `privacy` is the start-time query-log privacy level for
+/// stored top lists ([`hour_tops`]); distinct-clients sets always read the live level from
+/// `pipeline.telemetry.privacy()`.
 pub(crate) fn spawn(
     db: Arc<Rollups>,
     pipeline: Arc<Pipeline>,
     privacy: u8,
+) -> tokio::task::JoinHandle<()> {
+    spawn_with_interval(db, pipeline, privacy, Duration::from_secs(60))
+}
+
+fn spawn_with_interval(
+    db: Arc<Rollups>,
+    pipeline: Arc<Pipeline>,
+    privacy: u8,
+    period: Duration,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         // Minutes before this process started are already on disk (or lost); never replace
@@ -83,13 +93,14 @@ pub(crate) fn spawn(
         let mut purged_at = 0u64;
         // REQ: OBS-041 — the newest 5-minute slot whose set of distinct clients the database has.
         let mut attached_to: Option<u64> = None;
-        let mut tick = tokio::time::interval(Duration::from_secs(60));
+        let mut tick = tokio::time::interval(period);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tick.tick().await;
             let t = now();
             let done_to = t - t % 60; // minutes before this one are complete
             let from = flushed_to.saturating_sub(REFLUSH_S).max(started_minute);
+            let live_privacy = pipeline.telemetry.privacy();
             let (rows, extras, backfill, sets) = {
                 let agg = pipeline.telemetry.aggregates();
                 let mut rows = agg.series(Resolution::Minute, from, done_to);
@@ -124,12 +135,17 @@ pub(crate) fn spawn(
                 if replayed {
                     backfill_for = None;
                 }
-                // REQ: OBS-041 — the slots closed since the last flush (a few hundred bytes each).
-                let sets = agg.client_slots_since(attached_to);
+                // REQ: OBS-041 — the slots closed since the last flush (none at level 2+).
+                let sets = if live_privacy >= 2 {
+                    Vec::new()
+                } else {
+                    agg.client_slots_since(attached_to)
+                };
                 (rows, extras, backfill, sets)
             };
             let d = Arc::clone(&db);
             let purge = t.saturating_sub(purged_at) >= 3600;
+            let purge_sets = live_privacy >= 2;
             let result = tokio::task::spawn_blocking(move || {
                 flush(
                     &d,
@@ -138,6 +154,7 @@ pub(crate) fn spawn(
                     backfill.as_ref(),
                     extras.as_ref(),
                     purge.then_some(t),
+                    purge_sets,
                 )
             })
             .await;
@@ -153,6 +170,7 @@ pub(crate) fn spawn(
                         &done.attached,
                         done.sets_unreadable,
                         done.sets_not_purged,
+                        done.sets_damaged,
                         crate::rollup_errors::global(),
                         &SETS_LOGGED,
                     )
@@ -186,6 +204,8 @@ struct Flushed {
     sets_unreadable: u64,
     /// Times the retention couldn't remove old sets (the rest of it was applied).
     sets_not_purged: u64,
+    /// Damaged rows in `client_set` skipped while recomputing hours.
+    sets_damaged: u64,
 }
 
 /// One flush on the blocking thread: the minutes (and the hours and days they fall in), the
@@ -200,11 +220,29 @@ fn flush(
     backfill: Option<&(u64, Extras)>,
     extras: Option<&(u64, Extras)>,
     purge_at: Option<u64>,
+    purge_sets: bool,
 ) -> Result<Flushed, wayline_store::state::StateError> {
+    // REQ: OBS-041 (ADR-227) — at privacy level 2 and above, remove stored sets (at most one
+    // DELETE per minute tick; physically zeroed + WAL truncated when rows were deleted) before
+    // writing minutes so the hour in progress (and, in the first 3 minutes of an hour when
+    // `REFLUSH_S` re-flushes the previous hour's tail, that hour too) is recomputed without sets
+    // while older hours' counts stay intact; fail-soft so a broken `client_set` table never stops
+    // the flush.
+    let mut extra_not_purged = 0u64;
+    if purge_sets && d.purge_client_sets().is_err() {
+        extra_not_purged = 1;
+    }
     d.put_minutes(rows)?;
     // REQ: OBS-041 — right after the minutes: whatever goes wrong with a slot's set is returned
-    // below, and holds nothing else back.
-    let attached = attach_client_sets(d, sets);
+    // below, and holds nothing else back. Nothing is attached while live privacy is 2 or above.
+    let attached = if purge_sets {
+        Ok(Attached {
+            newest: None,
+            refused: 0,
+        })
+    } else {
+        attach_client_sets(d, sets)
+    };
     if let Some((h, (tops, lat))) = backfill
         && d.latency(*h)?.is_empty()
         && d.top(*h, "domains", 1)?.is_empty()
@@ -225,7 +263,8 @@ fn flush(
         removed,
         attached,
         sets_unreadable: d.take_set_read_errors(),
-        sets_not_purged: d.take_set_purge_errors(),
+        sets_not_purged: d.take_set_purge_errors() + extra_not_purged,
+        sets_damaged: d.take_set_damaged(),
     })
 }
 
@@ -267,7 +306,6 @@ pub(crate) fn attach_client_sets(
 /// lasts (the writer runs every minute) and again if it comes back after a flush without it.
 #[derive(Debug)]
 pub(crate) struct SetsLogged {
-    refused: AtomicBool,
     unreadable: AtomicBool,
     failed: AtomicBool,
     not_purged: AtomicBool,
@@ -276,7 +314,6 @@ pub(crate) struct SetsLogged {
 impl SetsLogged {
     pub(crate) const fn new() -> Self {
         Self {
-            refused: AtomicBool::new(false),
             unreadable: AtomicBool::new(false),
             failed: AtomicBool::new(false),
             not_purged: AtomicBool::new(false),
@@ -295,6 +332,7 @@ fn note_sets(
     attached: &Result<Attached, wayline_store::state::StateError>,
     sets_unreadable: u64,
     sets_not_purged: u64,
+    sets_damaged: u64,
     errors: &crate::rollup_errors::RollupErrors,
     logged: &SetsLogged,
 ) -> Option<u64> {
@@ -302,13 +340,7 @@ fn note_sets(
         Ok(a) => {
             logged.failed.store(false, Ordering::Relaxed);
             if a.refused > 0 {
-                errors.sets_not_written(u64::try_from(a.refused).unwrap_or(u64::MAX));
-                if !logged.refused.swap(true, Ordering::Relaxed) {
-                    warn!(
-                        sets = a.refused,
-                        "rollups: the store refused a closed slot's set of clients; it is dropped"
-                    );
-                }
+                errors.record_refused_sets(u64::try_from(a.refused).unwrap_or(u64::MAX), now());
             }
             a.newest
         }
@@ -342,6 +374,9 @@ fn note_sets(
         }
     } else {
         logged.not_purged.store(false, Ordering::Relaxed);
+    }
+    if sets_damaged > 0 {
+        errors.record_damaged_sets(sets_damaged, now());
     }
     newest
 }
@@ -785,7 +820,7 @@ mod tests {
                     "{attached:?}"
                 );
                 assert_eq!(
-                    note_sets(&attached, 0, 0, &errors, &logged),
+                    note_sets(&attached, 0, 0, 0, &errors, &logged),
                     Some(6_000_002),
                     "the writer moves past the refused set"
                 );
@@ -849,6 +884,7 @@ mod tests {
             None,
             extras.as_ref(),
             Some(H0 + 60),
+            false,
         )
         .unwrap();
         (dir, db, done)
@@ -896,6 +932,7 @@ mod tests {
                         &done.attached,
                         done.sets_unreadable,
                         done.sets_not_purged,
+                        done.sets_damaged,
                         &errors,
                         &logged
                     ),
@@ -922,16 +959,247 @@ mod tests {
             newest: Some(1),
             refused: 0,
         });
-        assert_eq!(note_sets(&fine, 0, 0, &errors, &logged), Some(1));
+        assert_eq!(note_sets(&fine, 0, 0, 0, &errors, &logged), Some(1));
         let again = warnings_in(|| {
             note_sets(
                 &done.attached,
                 done.sets_unreadable,
                 done.sets_not_purged,
+                done.sets_damaged,
                 &errors,
                 &logged,
             );
         });
         assert_eq!(again, 3);
+    }
+
+    /// REQ: OBS-041 (ADR-227) — raising privacy level to 2+ deletes all stored sets on the next
+    /// flush tick while leaving earlier hour counts intact; lowering it again stores only new sets.
+    #[test]
+    fn obs_041_raising_privacy_purges_stored_sets_and_keeps_earlier_hour_counts() {
+        use wayline_store::rollup::Level;
+        use wayline_telemetry::agg::Counts;
+        let db = Rollups::in_memory().unwrap();
+        let minute = |total| Counts {
+            total,
+            ..Counts::default()
+        };
+        // Hour 0 and hour 1 at level 0: minutes + sets stored.
+        flush(
+            &db,
+            &[(H0 + 60, minute(10)), (H0 + 3600 + 3540, minute(12))],
+            &[
+                closed(H0 / 300, 0..25),
+                closed((H0 + 3600) / 300 + 11, 0..30),
+            ],
+            None,
+            None,
+            None,
+            false,
+        )
+        .unwrap();
+        assert_eq!(db.client_sets(H0, H0 + 10_800).unwrap().sets.len(), 2);
+        assert_eq!(
+            db.client_counts(Level::Hour, H0, H0 + 10_800)
+                .unwrap()
+                .len(),
+            2
+        );
+
+        // Privacy raised to 2 in the first 3 minutes of hour 2 (`REFLUSH_S` re-flushes minute
+        // 59 of hour 1 together with minute 1 of hour 2): one flush tick purges `client_set` and
+        // writes no sets; hour 0's count stays while hour 1 (recomputed by re-flush) and hour 2
+        // (in progress) lose their counts.
+        let done = flush(
+            &db,
+            &[(H0 + 3600 + 3540, minute(12)), (H0 + 7260, minute(8))],
+            &[closed((H0 + 7200) / 300, 0..15)],
+            None,
+            None,
+            None,
+            true,
+        )
+        .unwrap();
+        assert_eq!(done.sets_not_purged, 0);
+        assert!(
+            db.client_sets(H0, H0 + 10_800).unwrap().sets.is_empty(),
+            "all stored sets are gone after one tick at level >= 2"
+        );
+        let hours = db.client_counts(Level::Hour, H0, H0 + 10_800).unwrap();
+        assert_eq!(
+            hours.len(),
+            1,
+            "hour 0 stays; hour 1 (re-flushed within first 3 min) and hour 2 (in progress) lose counts"
+        );
+        assert_eq!(hours[0].0, H0);
+
+        // Privacy lowered back to 0 in hour 3: only the new set is stored.
+        flush(
+            &db,
+            &[(H0 + 10_860, minute(6))],
+            &[closed((H0 + 10_800) / 300, 0..20)],
+            None,
+            None,
+            None,
+            false,
+        )
+        .unwrap();
+        let held = db.client_sets(H0, H0 + 14_400).unwrap();
+        assert_eq!(held.sets.len(), 1, "only the new set after lowering");
+        assert_eq!(held.sets[0].0, H0 + 10_800);
+    }
+
+    /// REQ: OBS-041 (ADR-227) — `spawn` reads the live `pipeline.telemetry.privacy()` level (not
+    /// its start-time `privacy` argument): raising privacy on a running writer purges stored sets
+    /// and skips attaching new ones; lowering it later writes only newly closed sets.
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)] // tests both direct spawn and raise->lower cycle
+    async fn obs_041_spawn_uses_live_privacy_for_purge_and_stops_writing_sets() {
+        use wayline_telemetry::client_key::ClientKey;
+        use wayline_telemetry::clients::{Sketch, encode_section};
+        use wayline_telemetry::event::{Name, QueryEvent, Record};
+        use wayline_telemetry::last_hour::SLOT_S;
+        use wayline_telemetry::{Proto, Status};
+
+        let src = crate::http::tests::sources();
+        let db = Arc::new(Rollups::in_memory().unwrap());
+        let k = ClientKey::derive(&[0x77u8; 32]);
+        let make_sec = |r: std::ops::Range<u32>| {
+            let mut s = Sketch::new();
+            for i in r {
+                let mut ip = [0u8; 16];
+                ip[10] = 0xff;
+                ip[11] = 0xff;
+                ip[12..16].copy_from_slice(&i.to_be_bytes());
+                s.insert_hash(k.hash(&ip));
+            }
+            encode_section(k.kid(), 0, &s)
+        };
+        let t_now = now();
+        let first_slot = (t_now - 3600) - (t_now - 3600) % SLOT_S;
+        let second_slot = first_slot + SLOT_S;
+        assert!(db.put_client_set(first_slot, &make_sec(0..15)).unwrap());
+        assert!(db.put_client_set(second_slot, &make_sec(0..25)).unwrap());
+        assert_eq!(db.client_sets(0, u64::MAX / 2).unwrap().sets.len(), 2);
+
+        // 1. Call `spawn` directly with start-time `privacy = 0`, while live hub privacy is 2:
+        // the immediate tick must purge both stored sets.
+        src.pipeline.telemetry.set_privacy(2);
+        let h_prod = spawn(Arc::clone(&db), Arc::clone(&src.pipeline), 0);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while !db.client_sets(0, u64::MAX / 2).unwrap().sets.is_empty() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "spawn must purge stored sets using live privacy (not start-time 0)"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        h_prod.abort();
+
+        // 2. Live raise -> no attachment, then lower -> only newly closed slot appears.
+        assert!(db.put_client_set(first_slot, &make_sec(0..15)).unwrap());
+        let h = spawn_with_interval(
+            Arc::clone(&db),
+            Arc::clone(&src.pipeline),
+            0,
+            Duration::from_millis(40),
+        );
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while !db.client_sets(0, u64::MAX / 2).unwrap().sets.is_empty() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "live privacy 2 must purge stored sets"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        // Lower privacy back to 0 and close a new slot in the memory ring.
+        src.pipeline.telemetry.set_privacy(0);
+        let new_slot = (t_now - t_now % SLOT_S).saturating_sub(SLOT_S);
+        {
+            let mut agg = src.pipeline.telemetry.aggregates();
+            agg.set_client_slots_start(new_slot.saturating_sub(SLOT_S * 2));
+            let name = Name::from_wire(b"\x01a\x07example\x00");
+            for i in 0..20u32 {
+                let mut ip = [0u8; 16];
+                ip[10] = 0xff;
+                ip[11] = 0xff;
+                ip[12..16].copy_from_slice(&i.to_be_bytes());
+                let e = QueryEvent {
+                    ts_us: (new_slot + 10) * 1_000_000,
+                    client_ip: ip,
+                    client_ref: 0,
+                    group: 0,
+                    qtype: 1,
+                    qclass: 1,
+                    rcode: Some(0),
+                    status: Status::Cached,
+                    proto: Proto::Udp,
+                    flags: 0x8180,
+                    rule: None,
+                    upstream: 0,
+                    attempts: 0,
+                    t_total_us: 100,
+                    t_dnssec_us: 0,
+                    t_upstream_us: 0,
+                    resp_size: 64,
+                    answers: 1,
+                };
+                agg.record_private(&Record::Query(e, name), 0);
+            }
+            agg.close_client_slots_with(new_slot + SLOT_S + 15, 0, || Some(k), || 0);
+        }
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let held = loop {
+            let found = db.client_sets(0, u64::MAX / 2).unwrap().sets;
+            if !found.is_empty() {
+                break found;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "after lowering privacy to 0, newly closed set must be stored"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        h.abort();
+        assert_eq!(held.len(), 1, "only the newly closed set appears");
+        assert_eq!(held[0].0, new_slot);
+    }
+
+    /// REQ: OBS-041 (AGENTS rule 5) — when `client_set` is missing, a flush at level 2+ still
+    /// writes minutes and counts the failed purge without failing the flush.
+    #[test]
+    fn obs_041_dropped_client_set_table_is_fail_soft_on_purge() {
+        use wayline_store::rollup::Level;
+        use wayline_telemetry::agg::Counts;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rollups.db");
+        let db = Rollups::open(&path).unwrap();
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute_batch("DROP TABLE client_set")
+            .unwrap();
+        let done = flush(
+            &db,
+            &[(
+                H0 + 60,
+                Counts {
+                    total: 4,
+                    ..Counts::default()
+                },
+            )],
+            &[],
+            None,
+            None,
+            None,
+            true,
+        )
+        .unwrap();
+        assert!(
+            done.sets_not_purged >= 1,
+            "failed purge counted: {}",
+            done.sets_not_purged
+        );
+        assert_eq!(db.range(Level::Minute, H0, H0 + 3600).unwrap().len(), 1);
     }
 }

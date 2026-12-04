@@ -3,7 +3,7 @@
 // shapes the page draws from an overview. Like 5-markers.spec.ts, it needs no server.
 import { expect, test } from '@playwright/test';
 import { rebucket, type RawSeries } from '../../src/lib/dash/smooth';
-import { RANGES, estimateParts, firstBucket, levelTone, nowAndPeak, normaliseEvents, padNull, parseRange, planSeries, readAnswer, scrub, shareSeries, stateTone, sumSeries, upstreamKey } from '../../src/lib/health/shape';
+import { RANGES, estimateParts, firstBucket, levelTone, nowAndPeak, nowAndPeakClients, normaliseEvents, padBool, padNull, parseRange, planSeries, readAnswer, scrub, shareSeries, stateTone, sumSeries, upstreamKey } from '../../src/lib/health/shape';
 import { registerRoutes } from '../../src/lib/routes';
 import { coded, event, node, overview, summary, upstream } from './health-fixtures';
 
@@ -296,4 +296,22 @@ test('obs_040 the strings of an answer lose the characters that reorder text, an
   expect(a?.events[0]).toMatchObject({ text: 'vw', node: 'nm', params: { upstream: 'qx' } });
   expect(a?.common.status.headline.params).toMatchObject({ upstream: 'uv' });
   expect(a?.common.status.headline.text).toBe('hi');
+});
+
+test('obs_041 rebucket preserves and ORs per-bucket orMore flags, and nowAndPeakClients tracks lower-bound flags', () => {
+  const t = minutes(6);
+  const s = series([10, 20, 30, 40, 50, 60], { orMore: [false, true, false, false, true, false] });
+  const one = rebucket(t, [s], 100);
+  expect(one.series[0].orMore).toEqual([false, true, false, false, true]);
+  const wide = rebucket(minutes(10), [series([1, 2, 3, 4, 5, 6, 7, 8, 9, 10], { orMore: [false, false, true, false, false, false, false, false, false, false] })], 4);
+  expect(wide.series[0].orMore?.some(Boolean)).toBe(true);
+  expect(padBool([true], 3)).toEqual([true, false, false]);
+  expect(padBool(undefined, 2)).toEqual([false, false]);
+  expect(nowAndPeakClients([10, 50, 50, 20, 99], [false, false, true, false, false], t.slice(0, 5))).toEqual({
+    now: 20,
+    nowOrMore: false,
+    peak: 50,
+    peakOrMore: true,
+    at: t[2],
+  });
 });

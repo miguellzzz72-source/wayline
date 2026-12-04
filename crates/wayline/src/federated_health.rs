@@ -112,10 +112,18 @@ impl Federated {
             match r.map(|b| serde_json::from_slice::<OverviewPart>(&b)) {
                 Ok(Ok(p)) => {
                     answered.insert(peer.clone());
+                    // REQ: OBS-041, CLU-004 — count and log once per peer any client sets that
+                    // fail validation before bounding clears oversized strings.
+                    if let Some(c) = &p.clients {
+                        let invalid = wayline_api::health_overview::clients::count_invalid_sets(c);
+                        if invalid > 0 {
+                            crate::rollup_errors::invalid_peer_client_sets(&label, invalid);
+                        }
+                    }
                     parts.push(LabelledPart {
                         id: peer,
                         label,
-                        part: p.bounded(plan.buckets()),
+                        part: p.bounded_at(plan.buckets(), now),
                     });
                 }
                 Ok(Err(_)) => missing.push(MissingNode {

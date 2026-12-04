@@ -28,6 +28,8 @@ use crate::{Shared, blocking, pick};
 
 #[path = "health_overview_assemble.rs"]
 mod assemble;
+#[path = "health_overview_clients.rs"]
+pub mod clients;
 #[path = "health_overview_links.rs"]
 pub mod links;
 #[path = "health_overview_parts.rs"]
@@ -492,21 +494,34 @@ pub struct UpstreamsSignal {
 /// REQ: OBS-041 — distinct clients. Informational: no level.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
+#[allow(clippy::struct_excessive_bools)] // independent API response flags
 pub struct ClientsSignal {
     /// Distinct clients over time can be shown. False at query-log privacy level 2 and above
     /// (no client is kept), or where nothing is recorded yet: `note` says which.
     pub available: bool,
     /// Distinct clients in the last closed 5-minute slot, every node together (null when not
-    /// available).
+    /// available or when the newest recorded slot is older than three 5-minute slots). An
+    /// estimate (standard error at most 3.25 %); present as "about N" past a dozen or so.
     pub active: Option<u64>,
     /// The most in any slot of the range.
     pub peak: Option<u64>,
-    /// A node saw 4,096 clients or more in a slot: show the count as "4,096 or more".
+    /// A node's per-client table reached its 4,096-client cap and refused a client in a slot of
+    /// the range.
     pub saturated: bool,
     /// Client addresses look masked on some node (a forwarder, a NAT, or a Kubernetes node in
     /// front): the counts are addresses, not devices.
     pub masked: bool,
-    /// Why the count is missing, when it is.
+    /// REQ: OBS-041 (ADR-227) — width of each client-count window in seconds: `300` (5-minute
+    /// slots) for 1 h, 6 h, and 24 h; `3600` (hour counts) for 7 d.
+    #[serde(default)]
+    pub window_seconds: u64,
+    /// REQ: OBS-041 (ADR-227) — true when `active` or `peak` is a lower bound ("at least N")
+    /// rather than an estimate of the full union (e.g. a capped, partial, or lossy slot, a
+    /// missing node or older peer, thinned sets, count-only summary merge, mixed keys, or 7 days
+    /// with two or more nodes).
+    #[serde(default)]
+    pub or_more: bool,
+    /// Why the count is missing, partial, masked, or a lower bound, when applicable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<Coded>,
 }
@@ -533,9 +548,16 @@ pub struct OverviewSeries {
     pub p50_ms: Vec<Option<f64>>,
     pub p95_ms: Vec<Option<f64>>,
     pub p99_ms: Vec<Option<f64>>,
-    /// REQ: OBS-041 — distinct clients per bucket, every node together without counting a
-    /// device twice; null where nothing is recorded (see `signals.clients`).
+    /// REQ: OBS-041 (ADR-227) — distinct clients per bucket (an estimate, standard error at most
+    /// 3.25 %): merged across nodes without counting a device twice for ranges of 24 hours or
+    /// less (5-minute slots, repeated across the 5 one-minute buckets of a 1-hour view); over
+    /// 7 days, hour counts (a lower bound with two or more nodes). Null where nothing is recorded
+    /// or for the open slot (see `signals.clients`).
     pub clients: Vec<Option<u64>>,
+    /// REQ: OBS-041 (ADR-227) — parallel to `clients`: true where that bucket's count is a lower
+    /// bound ("at least N") rather than an estimate of the full union.
+    #[serde(default)]
+    pub clients_or_more: Vec<bool>,
 }
 
 /// One SERVFAIL cause over the range.
@@ -863,14 +885,16 @@ pub(crate) async fn health_overview(
     let range = Range::parse(p.range.as_deref())?;
     let detail = Detail::parse(p.detail.as_deref())?;
     let b = pick(&b, p.scope.as_deref())?;
-    // Kept per the nodes the scope resolves to, not per its spelling.
+    // Kept per the nodes the scope resolves to, not per its spelling; keyed by live privacy
+    // level too so raising privacy to 2+ never serves a cached level-0 answer (REQ: OBS-041).
     let scope = b.scope_key();
+    let privacy = b.qlog_privacy_level();
     let agent = crate::auth::routes::principal(&ext).is_ok_and(|p| p.agent.is_some());
     // REQ: OBS-045, CLU-004 (ADR-225) — worked out once per range, detail, and nodes every 10 s,
     // however many pages, walls, and agents ask at the same time; serialized once, on the
     // blocking thread that worked it out, so a request kept costs a reference count.
     let a = memo
-        .get((range, detail, scope), move |permit| async move {
+        .get((range, detail, scope, privacy), move |permit| async move {
             // The permit stays with the thread that works it out, even if the callers have
             // given up: a stalled read keeps its place and never piles up another.
             blocking(move || {
@@ -946,7 +970,7 @@ pub(crate) fn routes_with(backend: Shared, memo: Arc<Memo>) -> Router {
         .with_state((backend, memo))
 }
 
-type MemoKey = (Range, Detail, String);
+type MemoKey = (Range, Detail, String, u8);
 
 /// What a computation ends with (`None` while it runs).
 type Outcome = Option<Result<Arc<Answer>, Problem>>;
