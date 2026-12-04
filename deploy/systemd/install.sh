@@ -151,7 +151,7 @@ msg_en() {
     upstream_6) printf '%s' 'AdGuard, encrypted (also blocks ads)' ;;
     upstream_7) printf '%s' 'Cloudflare and Quad9, plain DNS (for networks that block port 853)' ;;
     upstream_8) printf 'your own: %s' "$2" ;;
-    upstream_9) printf '%s' 'Alibaba and Tencent (AliDNS and DNSPod), encrypted, whichever is faster' ;;
+    upstream_9) printf '%s' 'Alibaba (AliDNS, plain DNS) and Tencent (DNSPod, encrypted), whichever is faster' ;;
     list_1) printf '%s' 'HaGeZi Pro: ads, trackers, and more; the balanced choice' ;;
     list_2) printf '%s' 'HaGeZi Light: fewer names, the safest picks' ;;
     list_3) printf '%s' 'HaGeZi Pro++: stricter, may need an occasional allow' ;;
@@ -337,7 +337,7 @@ msg_zh_hans() {
     upstream_6) printf '%s' 'AdGuard，加密（也会拦截广告）' ;;
     upstream_7) printf '%s' 'Cloudflare 和 Quad9，明文 DNS（适用于封锁 853 端口的网络）' ;;
     upstream_8) printf '你自己的：%s' "$2" ;;
-    upstream_9) printf '%s' '阿里和腾讯（AliDNS 和 DNSPod），加密，取较快的一个' ;;
+    upstream_9) printf '%s' '阿里（AliDNS，明文 DNS）和腾讯（DNSPod，加密），取较快的一个' ;;
     list_1) printf '%s' 'HaGeZi Pro：广告、跟踪器及其他；均衡之选' ;;
     list_2) printf '%s' 'HaGeZi Light：规则更少，最稳妥的选择' ;;
     list_3) printf '%s' 'HaGeZi Pro++：更严格，偶尔需要放行' ;;
@@ -968,7 +968,8 @@ write_config() { # file
       6) up adguard "tls://94.140.14.14:853" dns.adguard-dns.com; up adguard-2 "tls://94.140.15.15:853" dns.adguard-dns.com; M='"adguard", "adguard-2"' ;;
       7) up cloudflare "udp://1.1.1.1"; up quad9 "udp://9.9.9.9"; M='"cloudflare", "quad9"' ;;
       8) up mine "$CUSTOM_URL" "$CUSTOM_SNI"; M='"mine"' ;;
-      9) up alibaba "tls://223.5.5.5:853" dns.alidns.com; up tencent "tls://dot.pub:853" "" 119.29.29.29; M='"alibaba", "tencent"' ;;
+      # AliDNS's free service is documented as UDP and TCP only (presets/upstreams.toml), so it is plain DNS here.
+      9) up alibaba "udp://223.5.5.5"; up alibaba-2 "udp://223.6.6.6"; up tencent "tls://dot.pub:853" "" 119.29.29.29; M='"alibaba", "alibaba-2", "tencent"' ;;
     esac
     case "$M" in *,*) S=fastest ;; *) S=failover ;; esac
     printf '[[upstream_group]]\nname = "default"\nmembers = [%s]\nstrategy = "%s"\n' "$M" "$S"
