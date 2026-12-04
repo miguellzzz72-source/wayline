@@ -47,6 +47,15 @@ const HANDSHAKE_LIMIT: Duration = crate::conn::STALE;
 /// RFC 9250 §4.3 `DOQ_EXCESSIVE_LOAD`: the server closed the connection because of load.
 const DOQ_EXCESSIVE_LOAD: u32 = 0x4;
 
+/// REQ: UPS-002 (ADR-235) — minimum span of transport silence (unchanged authenticated server
+/// frames across non-overlapping timeouts) before evicting a silent DoQ connection.
+const EVICT_SILENCE_SPAN: Duration = Duration::from_secs(1);
+
+/// REQ: UPS-002 (ADR-235) — minimum time between evictions on one DoQ upstream; doubles on
+/// consecutive silent replacements up to [`EVICT_MAX_INTERVAL`] and resets on any answer.
+const EVICT_BASE_INTERVAL: Duration = Duration::from_secs(10);
+const EVICT_MAX_INTERVAL: Duration = Duration::from_secs(300);
+
 /// Where to connect, resolved per connection (hostnames through bootstrap).
 pub(crate) type Resolve = Arc<
     dyn Fn() -> std::pin::Pin<
@@ -82,6 +91,12 @@ impl Endpoints {
 pub(crate) struct Doq {
     opener: Opener,
     slot: Mutex<Slot>,
+    /// The most recently installed live connection, read synchronously on timeout / breaker-open
+    /// paths without blocking behind an in-progress handshake. Never touched on the reuse fast
+    /// path.
+    current: parking_lot::Mutex<Option<Arc<TrackedConn>>>,
+    /// Eviction rate limit and backoff state (touched on timeout / eviction paths only).
+    evict: parking_lot::Mutex<EvictState>,
     /// Monotonic id assigned to each opened connection.
     next_id: AtomicU64,
     /// REQ: UPS-008 — the upstream's connection counters.
@@ -89,6 +104,44 @@ pub(crate) struct Doq {
     /// Dropped with the upstream (a reload): a handshake still running stops, and the open
     /// connection is closed (counted as `unused`).
     gone: watch::Sender<()>,
+}
+
+/// Eviction rate limit and exponential backoff state per DoQ upstream.
+struct EvictState {
+    silence_span: Duration,
+    base_interval: Duration,
+    last_evicted: Option<Instant>,
+    next_wait: Duration,
+}
+
+impl Default for EvictState {
+    fn default() -> Self {
+        Self {
+            silence_span: EVICT_SILENCE_SPAN,
+            base_interval: EVICT_BASE_INTERVAL,
+            last_evicted: None,
+            next_wait: EVICT_BASE_INTERVAL,
+        }
+    }
+}
+
+/// Authenticated transport and application sign-of-life counters captured on timeout only.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct LifeSnapshot {
+    last_life_sent: u64,
+    acks: u64,
+    streams: u64,
+    resets: u64,
+    stops: u64,
+}
+
+/// Silence baseline for one DoQ connection, touched on timeout and breaker-open paths only.
+struct SilenceMark {
+    life: LifeSnapshot,
+    since: Instant,
+    last_ended: Instant,
+    silent_timeouts: u32,
+    last_log: Option<Instant>,
 }
 
 /// What a handshake needs, cloned into the task that runs it.
@@ -116,6 +169,8 @@ struct TrackedConn {
     /// Set before closing this connection due to transport silence so `track()` counts
     /// `Close::Unanswered` instead of `Close::Unused`.
     evicted: AtomicBool,
+    /// Silence mark taken on timeout (touched on timeout / breaker-open paths only).
+    silence: parking_lot::Mutex<Option<SilenceMark>>,
 }
 
 impl TrackedConn {
@@ -127,6 +182,7 @@ impl TrackedConn {
             last_life_sent: AtomicU64::new(0),
             timed_out: AtomicU64::new(0),
             evicted: AtomicBool::new(false),
+            silence: parking_lot::Mutex::new(None),
         }
     }
 
@@ -138,8 +194,22 @@ impl TrackedConn {
         self.last_life_sent.fetch_max(seq, Ordering::Relaxed);
     }
 
+    fn has_had_life(&self) -> bool {
+        self.last_life_sent.load(Ordering::Acquire) > 0
+    }
+
     fn has_unanswered(&self) -> bool {
         self.sent.load(Ordering::Acquire) > self.last_life_sent.load(Ordering::Acquire)
+    }
+
+    fn life_snapshot(&self, qs: &quinn::ConnectionStats) -> LifeSnapshot {
+        LifeSnapshot {
+            last_life_sent: self.last_life_sent.load(Ordering::Acquire),
+            acks: qs.frame_rx.acks,
+            streams: qs.frame_rx.stream,
+            resets: qs.frame_rx.reset_stream,
+            stops: qs.frame_rx.stop_sending,
+        }
     }
 }
 
@@ -209,10 +279,20 @@ impl Doq {
                 endpoints: Arc::default(),
             },
             slot: Mutex::default(),
+            current: parking_lot::Mutex::new(None),
+            evict: parking_lot::Mutex::new(EvictState::default()),
             next_id: AtomicU64::new(1),
             stats,
             gone: watch::Sender::new(()),
         })
+    }
+
+    /// Test helper: overrides the silence span and base eviction interval.
+    pub(crate) fn set_evict_timings(&self, silence_span: Duration, base_interval: Duration) {
+        let mut st = self.evict.lock();
+        st.silence_span = silence_span;
+        st.base_interval = base_interval;
+        st.next_wait = base_interval;
     }
 
     /// The open connection and `true` (reused), or a new one and `false`. `attempt` is the
@@ -241,6 +321,7 @@ impl Doq {
                 && c.conn.close_reason().is_none()
             {
                 slot.conn = Some(Arc::clone(&c));
+                *self.current.lock() = Some(Arc::clone(&c));
                 return Ok((c, true));
             }
         }
@@ -254,6 +335,7 @@ impl Doq {
         slot.opening = None;
         let conn = done.map_err(|e| io(&e))??;
         slot.conn = Some(Arc::clone(&conn));
+        *self.current.lock() = Some(Arc::clone(&conn));
         Ok((conn, false))
     }
 
@@ -290,11 +372,13 @@ impl Doq {
     }
 
     /// One query (its ID already 0) and its answer; `attempt` is the caller's timeout (the
-    /// caller applies it).
+    /// caller applies it). Records the acquired connection's id in `conn_id` so the caller can
+    /// report a non-speculative timeout against the exact connection it used (ADR-235).
     pub(crate) async fn exchange(
         &self,
         query: &[u8],
         attempt: Duration,
+        conn_id: &mut u64,
     ) -> Result<Vec<u8>, ExchangeError> {
         let len = u16::try_from(query.len()).map_err(|_| ExchangeError::BadResponse)?;
         let mut framed = Vec::with_capacity(2 + query.len());
@@ -303,6 +387,7 @@ impl Doq {
         let mut retried = false;
         let data = loop {
             let (conn, reused) = self.connection(attempt).await?;
+            *conn_id = conn.id;
             match ask(&conn, &framed).await {
                 Ok(data) => break data,
                 Err(Failed::Connection(e)) => {
@@ -332,6 +417,164 @@ impl Doq {
             return Err(ExchangeError::BadResponse);
         }
         Ok(msg.to_vec())
+    }
+
+    /// REQ: UPS-002, UPS-006, UPS-008 (ADR-235) — called after a non-speculative attempt timed
+    /// out on `conn_id`. Logs rate-limited QUIC counters at `debug`, updates the connection's
+    /// silence mark, and evicts synchronously when consecutive failures >= 2 and no
+    /// authenticated server frames arrived across at least `silence_span`.
+    pub(crate) fn on_timeout(
+        &self,
+        conn_id: u64,
+        started: Instant,
+        ended: Instant,
+        consecutive: u32,
+    ) {
+        let tracked = {
+            let cur = self.current.lock();
+            cur.as_ref()
+                .filter(|c| c.id == conn_id && c.conn.close_reason().is_none())
+                .cloned()
+        };
+        let Some(tracked) = tracked else {
+            return;
+        };
+        tracked.timed_out.fetch_add(1, Ordering::Relaxed);
+        let qs = tracked.conn.stats();
+        let snap = tracked.life_snapshot(&qs);
+        let silence_span = self.evict.lock().silence_span;
+
+        let (should_log, silent_timeouts, should_evict) = {
+            let mut guard = tracked.silence.lock();
+            match guard.as_mut() {
+                Some(m) if m.life == snap => {
+                    if started >= m.last_ended {
+                        m.silent_timeouts = m.silent_timeouts.saturating_add(1);
+                        m.last_ended = ended;
+                    }
+                    let log = m.last_log.is_none();
+                    if log {
+                        m.last_log = Some(ended);
+                    }
+                    let evict = consecutive >= 2
+                        && m.silent_timeouts >= 2
+                        && ended.saturating_duration_since(m.since) >= silence_span;
+                    (log, m.silent_timeouts, evict)
+                }
+                _ => {
+                    let prev_log = guard.as_ref().and_then(|m| m.last_log);
+                    let log =
+                        prev_log.is_none_or(|t| ended.saturating_duration_since(t) >= silence_span);
+                    *guard = Some(SilenceMark {
+                        life: snap,
+                        since: ended,
+                        last_ended: ended,
+                        silent_timeouts: 1,
+                        last_log: if log { Some(ended) } else { prev_log },
+                    });
+                    (log, 1, false)
+                }
+            }
+        };
+
+        if should_log && tracing::enabled!(Level::DEBUG) {
+            tracing::debug!(
+                server = %self.opener.name,
+                conn_id = tracked.id,
+                consecutive,
+                silent_timeouts,
+                tx_stream = qs.frame_tx.stream,
+                tx_ping = qs.frame_tx.ping,
+                tx_streams_blocked = qs.frame_tx.streams_blocked_bidi,
+                rx_acks = qs.frame_rx.acks,
+                rx_stream = qs.frame_rx.stream,
+                rx_reset_stream = qs.frame_rx.reset_stream,
+                sent_packets = qs.path.sent_packets,
+                lost_packets = qs.path.lost_packets,
+                rtt_ms = qs.path.rtt.as_millis(),
+                cwnd = qs.path.cwnd,
+                black_holes = qs.path.black_holes_detected,
+                mtu = qs.path.current_mtu,
+                "DoQ upstream timeout on live connection"
+            );
+        }
+
+        if should_evict {
+            self.try_evict(&tracked, ended, "silence");
+        }
+    }
+
+    /// REQ: UPS-002, UPS-006, UPS-008 (ADR-235) — called when the circuit breaker opens with
+    /// cause `consecutive`. Closes the current connection if it has shown no sign of life across
+    /// the failing timeouts, so the half-open probe opens a fresh connection.
+    pub(crate) fn on_breaker_open(&self, now: Instant) {
+        let tracked = {
+            let cur = self.current.lock();
+            cur.as_ref()
+                .filter(|c| c.conn.close_reason().is_none())
+                .cloned()
+        };
+        let Some(tracked) = tracked else {
+            return;
+        };
+        let qs = tracked.conn.stats();
+        let snap = tracked.life_snapshot(&qs);
+        let silent = {
+            let guard = tracked.silence.lock();
+            guard
+                .as_ref()
+                .is_some_and(|m| m.life == snap && m.silent_timeouts >= 2)
+        };
+        if silent {
+            self.try_evict(&tracked, now, "breaker_open");
+        }
+    }
+
+    /// Closes `tracked` synchronously as `unanswered`, subject to the per-upstream eviction rate
+    /// limit and exponential backoff (10 s → 20 s → … → 300 s, reset by any answer).
+    fn try_evict(&self, tracked: &Arc<TrackedConn>, now: Instant, trigger: &'static str) -> bool {
+        let allowed = {
+            let mut st = self.evict.lock();
+            if tracked.has_had_life() {
+                st.next_wait = st.base_interval;
+            }
+            if let Some(last) = st.last_evicted
+                && now.saturating_duration_since(last) < st.next_wait
+            {
+                false
+            } else if tracked.conn.close_reason().is_some()
+                || tracked
+                    .evicted
+                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                    .is_err()
+            {
+                false
+            } else {
+                let had_prev = st.last_evicted.is_some();
+                st.last_evicted = Some(now);
+                if tracked.has_had_life() || !had_prev {
+                    st.next_wait = st.base_interval;
+                } else {
+                    st.next_wait = (st.next_wait * 2).min(EVICT_MAX_INTERVAL);
+                }
+                true
+            }
+        };
+        if !allowed {
+            return false;
+        }
+        tracked.conn.close(quinn::VarInt::from_u32(0), b"");
+        let mut cur = self.current.lock();
+        if cur.as_ref().is_some_and(|c| c.id == tracked.id) {
+            *cur = None;
+        }
+        tracing::debug!(
+            server = %self.opener.name,
+            conn_id = tracked.id,
+            trigger,
+            "DoQ: closed silent upstream connection"
+        );
+        true
     }
 }
 
