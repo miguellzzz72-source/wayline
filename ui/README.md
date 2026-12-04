@@ -65,11 +65,35 @@ tests/demo/run.sh            # or `tests/demo/run.sh 60` for a quick look
 The UI's text goes through a small layer of its own (`src/lib/i18n/`, `spec/11` ADR-189, API-012).
 English is the key: the English stays in the source, and with English active `t()` returns it
 unchanged. Every other language is a data file fetched before the page is drawn; a translation is
-shown only if it agrees with the English it replaces, otherwise English is. No language is offered
-yet; `?lang=en-XA` shows the pseudo-locale (accented, longer English) for one page load. The in-app
-help (the tooltip and panel of each "?" button) and the words the server composes (error details,
-alert text) are outside the layer: they stay in English, a pack's count of translated texts leaves
-them out, and the help is marked `lang="en"` on a page in another language.
+shown only if it agrees with the English it replaces, otherwise English is. Three languages are
+offered (`fr-FR`, `ru-RU` and `zh-Hans`, the entries of `src/locales/manifest.json` with
+`offered: true`); `?lang=en-XA` shows the pseudo-locale (accented, longer English) for one page load.
+The in-app help (the tooltip and panel of each "?" button) and the words the server composes (error
+details, alert text) are outside the layer: they stay in English, a pack's count of translated texts
+leaves them out, and the help is marked `lang="en"` on a page in another language.
+
+**The language setting** (`src/lib/components/LanguageSetting.svelte`, logic in
+`src/lib/i18n/setting.ts`, API-012) is a card under Settings → Account (both detail views) and a
+line under the sign-in and first-run forms, shown only when a language other than English is offered.
+It lists the browser's language (the stored choice removed), English, and each offered language by
+its own name with its completion (`Français · 99%`), each name marked with its `lang`. A choice is
+stored in the browser as `wayline.locale` (a tag, or `en`; nothing for the browser's language) and
+reloads the page, without a `?lang=` in the address; a browser that would not keep it is told so and
+the page stays. While a test language pack is applied to the page the choices are disabled and a
+sentence says why; where the pack is paused (sign-in, setup, another user) the setting works. It
+needs no server state and no API.
+
+**The completion figure** of a language is the whole percent of the current messages its pack
+covers, rounded down (88.2% is 88; 99.9% is 99, never 100 while a message has no translation). One
+definition, `completion()` in `scripts/i18n-lib.mjs`: `node scripts/i18n.mjs report` prints it in
+each language's coverage line, `prebuild` writes it into the table the setting reads
+(`locales.gen.ts`, `percent`), and the README's languages line carries it. That line stands between
+`<!-- languages:begin -->` and `<!-- languages:end -->`; `npm run check:i18n` fails when it is not
+the one `node scripts/i18n.mjs report --readme-line` prints, so a change that moves a figure past a
+whole percent (English added or removed, or a translation changed) pastes that command's output
+between the markers; the failure prints the line to paste. The report also lists offered languages under 80% (`offered languages under 80 %`): a
+report line, never a failure, and `api_012 no offered language is under 80 percent` holds a release
+to it.
 
 **Add a string.** In the file that shows it, bind the file's context (its name in lower camel case:
 `pages/Cache.svelte` is `cache`; `src/locales/contexts.json` renames a file whose name another
@@ -142,8 +166,8 @@ ternaries (`tn()` takes the `one` form for -1), labels used as keys, canvas text
 
 **Add a language.** A new language's pull request carries two things: its pack,
 `src/locales/<tag>.json`, and its entry in `src/locales/manifest.json` (`owners`: the GitHub logins
-of the people who answer for its content; `dir`; `offered: false` until a release turns it on;
-`since`). The check fails either one alone (a pack with no entry is `stray`, an entry with no pack
+of the people who answer for its content; `dir`; `offered: false` until a release turns it on (see
+**Offering a language** below); `since`). The check fails either one alone (a pack with no entry is `stray`, an entry with no pack
 is `... is missing`), so the translator adds the entry or asks a maintainer to add it to the
 branch. If the language is not in `src/locales/plurals.json`, a maintainer adds it (`node
 scripts/i18n.mjs plurals` writes it from CLDR; review the diff). A tag names the script where the
@@ -160,6 +184,19 @@ one number in your language. The CLDR plural rules for the language list what ea
 After an English edit that keeps the meaning, a maintainer runs `node scripts/i18n.mjs carry
 <context> --from "<old>" --to "<new>"`; otherwise the old pair is reported as left over and English
 is shown until the language's owner confirms the new text.
+
+**Offering a language.** A maintainer sets `offered: true` in the language's manifest entry at release
+time. From then on the language setting lists it, with its completion, and a browser whose languages
+ask for it gets it on the first load. Before that, read the report: `offered languages under 80 %`
+names any offered language below ADR-189's rule (the completion is the figure above; the rule is
+judged against the previous release's text at two releases in a row, and no release step applies it
+yet), the **left-over** and **missing** sections say what the language still lacks, and the **sensitive**
+lines need a back-translation in the pull request that changes one (`src/locales/notes.json` marks the
+messages; none is marked yet). A language is requested by its tag as the browser writes it: a catalog
+named with a region (`fr-FR`) is taken for requests that name that tag, a catalog without one (`fr`)
+for every request of that language and script, so name a catalog by the language alone unless it is
+meant for one region. After offering one, run `node scripts/i18n.mjs report --readme-line` and paste
+the line between the README's markers.
 
 **Without a checkout: test a pack in the browser** (API-013, ADR-190). For a translator without Node:
 Settings → Account (Advanced view) → **Test a language pack**. The template for a tag is byte for byte
@@ -194,7 +231,8 @@ two rules for a catalog the build shipped, and does for any other.
 
 1. The pull request changes only that language's pack, and for a new language adds its manifest
    entry (`owners`, `dir`, `offered: false`, `since`). An update to a language already in the
-   manifest changes its pack only.
+   manifest changes its pack only, plus the README's languages line if an offered language's whole
+   percentage changes.
 2. `npm run check:i18n` is green: every translation keeps the placeholders, tags and web addresses
    of its English, every structural token (a URL, a path, `[x]`, `=`, `_`, `$`, `|`, a host and port,
    an IP address, a glossary term), every number, and every word `src/locales/verbatim.json` lists

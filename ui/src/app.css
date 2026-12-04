@@ -484,6 +484,21 @@ form.stack {
   color: var(--text);
   font-weight: 600;
 }
+/* REQ: API-012 — on a phone a switch's label may be longer than the card (French: "Uniquement ceux apparemment
+   générés automatiquement"): the track stays inside it and the label wraps. */
+@media (max-width: 480px) {
+  .switch-track {
+    max-width: 100%;
+    white-space: normal;
+    border-radius: 16px;
+  }
+  .switch {
+    min-width: 0;
+  }
+  .switch input[type='checkbox'][role='switch'] {
+    flex: none;
+  }
+}
 input[type='checkbox'][role='switch'] {
   appearance: none;
   -webkit-appearance: none;

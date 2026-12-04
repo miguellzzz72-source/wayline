@@ -298,26 +298,46 @@ if sh deploy/systemd/install.sh --lang --help > "$E/lang-bad.out" 2>&1; then
   cat "$E/lang-bad.out"; fail "--lang took --help as a language tag"
 fi
 grep -q 'unknown language --help' "$E/lang-bad.out" || { cat "$E/lang-bad.out"; fail "--lang --help: not refused as a language"; }
-# REQ: OPS-004 — the language is chosen with --lang or WAYLINE_LANG: the locale alone (LANG, LC_ALL,
-# LC_MESSAGES) keeps English, --help too, until the web UI offers the language. The detection stays
-# in install.sh for then: switched on in a copy, a zh_CN locale picks Chinese and zh_TW doesn't.
+# REQ: OPS-004 (ADR-214) — the web UI offers zh-Hans, so LOCALE_LANGS lists it and a locale that means
+# Simplified Chinese picks it by itself, --help too. --lang en and WAYLINE_LANG=en still force English
+# (--lang wins over the locale), and every other locale keeps English: Traditional Chinese (a Simplified
+# catalog is not given to a reader of Traditional), English, C. With LOCALE_LANGS emptied in a copy, no
+# locale picks a language: the list is the rule.
+NOLOC='env -u WAYLINE_LANG -u LC_ALL -u LC_MESSAGES -u LANG'
 for loc in LANG=zh_CN.UTF-8 LC_ALL=zh_CN.UTF-8 LC_MESSAGES=zh_SG.UTF-8 LANG=zh_Hans LANG=zh; do
-  printf '\n' | env -u WAYLINE_LANG -u LC_ALL -u LC_MESSAGES -u LANG "$loc" sh deploy/systemd/install.sh --interactive --config-only "$E/loc.toml" > "$E/loc.out" 2>&1 \
-    || { cat "$E/loc.out"; fail "ops_004_locale_alone_keeps_english: $loc: install.sh exited non-zero"; }
-  { grep -qF 'Welcome to Wayline.' "$E/loc.out" && ! grep -q '欢迎' "$E/loc.out"; } \
-    || { cat "$E/loc.out"; fail "ops_004_locale_alone_keeps_english: $loc chose Chinese"; }
-  env -u WAYLINE_LANG -u LC_ALL -u LC_MESSAGES -u LANG "$loc" sh deploy/systemd/install.sh --help > "$E/loc-help.out" 2>&1 \
-    || { cat "$E/loc-help.out"; fail "ops_004_locale_alone_keeps_english: $loc: --help exited non-zero"; }
-  { grep -q '^# Options:' "$E/loc-help.out" && ! grep -q '用法' "$E/loc-help.out"; } \
-    || { cat "$E/loc-help.out"; fail "ops_004_locale_alone_keeps_english: $loc: --help isn't English"; }
+  printf '\n' | $NOLOC "$loc" sh deploy/systemd/install.sh --interactive --config-only "$E/loc.toml" > "$E/loc.out" 2>&1 \
+    || { cat "$E/loc.out"; fail "ops_004_locale_picks_a_language_the_web_ui_offers: $loc: install.sh exited non-zero"; }
+  grep -q '欢迎使用 Wayline' "$E/loc.out" \
+    || { cat "$E/loc.out"; fail "ops_004_locale_picks_a_language_the_web_ui_offers: $loc didn't pick Chinese"; }
+  $NOLOC "$loc" sh deploy/systemd/install.sh --help > "$E/loc-help.out" 2>&1 \
+    || { cat "$E/loc-help.out"; fail "ops_004_locale_picks_a_language_the_web_ui_offers: $loc: --help exited non-zero"; }
+  grep -q '用法：sudo sh install.sh' "$E/loc-help.out" \
+    || { cat "$E/loc-help.out"; fail "ops_004_locale_picks_a_language_the_web_ui_offers: $loc: --help isn't Chinese"; }
+  # English on request: --lang en, and WAYLINE_LANG=en.
+  printf '\n' | $NOLOC "$loc" sh deploy/systemd/install.sh --lang en --interactive --config-only "$E/loc-en.toml" > "$E/loc-en.out" 2>&1 \
+    || { cat "$E/loc-en.out"; fail "ops_004_locale_picks_a_language_the_web_ui_offers: $loc --lang en: install.sh exited non-zero"; }
+  { grep -qF 'Welcome to Wayline.' "$E/loc-en.out" && ! grep -q '欢迎' "$E/loc-en.out"; } \
+    || { cat "$E/loc-en.out"; fail "ops_004_locale_picks_a_language_the_web_ui_offers: $loc --lang en wasn't English"; }
+  printf '\n' | $NOLOC "$loc" WAYLINE_LANG=en sh deploy/systemd/install.sh --interactive --config-only "$E/loc-en.toml" > "$E/loc-en.out" 2>&1 \
+    || { cat "$E/loc-en.out"; fail "ops_004_locale_picks_a_language_the_web_ui_offers: $loc WAYLINE_LANG=en: install.sh exited non-zero"; }
+  { grep -qF 'Welcome to Wayline.' "$E/loc-en.out" && ! grep -q '欢迎' "$E/loc-en.out"; } \
+    || { cat "$E/loc-en.out"; fail "ops_004_locale_picks_a_language_the_web_ui_offers: $loc WAYLINE_LANG=en wasn't English"; }
 done
-sed 's/^LOCALE_LANGS=$/LOCALE_LANGS=zh-Hans/' deploy/systemd/install.sh > "$E/locale-on.sh"
-grep -qx 'LOCALE_LANGS=zh-Hans' "$E/locale-on.sh" || fail "ops_004_locale_alone_keeps_english: install.sh has no empty LOCALE_LANGS= line to switch on"
-env -u WAYLINE_LANG -u LC_ALL -u LC_MESSAGES LANG=zh_CN.UTF-8 sh "$E/locale-on.sh" --help > "$E/locale-on.out" 2>&1 || true
-grep -q '用法：sudo sh install.sh' "$E/locale-on.out" || { cat "$E/locale-on.out"; fail "ops_004_locale_alone_keeps_english: switched on, a zh_CN locale didn't pick Chinese"; }
-env -u WAYLINE_LANG -u LC_ALL -u LC_MESSAGES LANG=zh_TW.UTF-8 sh "$E/locale-on.sh" --help > "$E/locale-tw.out" 2>&1 || true
-grep -q '^# Options:' "$E/locale-tw.out" || { cat "$E/locale-tw.out"; fail "ops_004_locale_alone_keeps_english: switched on, a zh_TW locale didn't keep English"; }
-echo "ok ops_004_locale_alone_keeps_english"
+for loc in LANG=zh_TW.UTF-8 LANG=zh_HK.UTF-8 LANG=en_US.UTF-8 LANG=C LANG=de_DE.UTF-8; do
+  printf '\n' | $NOLOC "$loc" sh deploy/systemd/install.sh --interactive --config-only "$E/loc.toml" > "$E/loc.out" 2>&1 \
+    || { cat "$E/loc.out"; fail "ops_004_locale_picks_a_language_the_web_ui_offers: $loc: install.sh exited non-zero"; }
+  { grep -qF 'Welcome to Wayline.' "$E/loc.out" && ! grep -q '欢迎' "$E/loc.out"; } \
+    || { cat "$E/loc.out"; fail "ops_004_locale_picks_a_language_the_web_ui_offers: $loc chose Chinese"; }
+  $NOLOC "$loc" sh deploy/systemd/install.sh --help > "$E/loc-help.out" 2>&1 \
+    || { cat "$E/loc-help.out"; fail "ops_004_locale_picks_a_language_the_web_ui_offers: $loc: --help exited non-zero"; }
+  { grep -q '^# Options:' "$E/loc-help.out" && ! grep -q '用法' "$E/loc-help.out"; } \
+    || { cat "$E/loc-help.out"; fail "ops_004_locale_picks_a_language_the_web_ui_offers: $loc: --help isn't English"; }
+done
+sed 's/^LOCALE_LANGS=.*/LOCALE_LANGS=/' deploy/systemd/install.sh > "$E/locale-off.sh"
+grep -qx 'LOCALE_LANGS=' "$E/locale-off.sh" || fail "ops_004_locale_picks_a_language_the_web_ui_offers: install.sh has no LOCALE_LANGS= line"
+$NOLOC LANG=zh_CN.UTF-8 sh "$E/locale-off.sh" --help > "$E/locale-off.out" 2>&1 || true
+grep -q '^# Options:' "$E/locale-off.out" || { cat "$E/locale-off.out"; fail "ops_004_locale_picks_a_language_the_web_ui_offers: with LOCALE_LANGS empty a zh_CN locale picked a language"; }
+echo "ok ops_004_locale_picks_a_language_the_web_ui_offers"
 # REQ: OPS-004 (ADR-214) — one rule decides when the locale picks a language: LOCALE_LANGS in install.sh
 # lists exactly the languages the web UI offers ("offered": true in ui/src/locales/manifest.json) that
 # the installer has a catalog for. Checked on the files, and on copies where only one side offers
