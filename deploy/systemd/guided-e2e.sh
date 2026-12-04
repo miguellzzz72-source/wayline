@@ -111,16 +111,21 @@ menu_claims_check() { # install.sh: prints each claim that doesn't hold and, if 
       line=$(sed -n '/^2\. /,/^3\. /p' "$out" | sed -n "s/^   $n) //p" | LC_ALL=C tr 'A-Z' 'a-z')
       [ -n "$line" ] || { echo "$lang $n: the menu has no line for it"; return 1; }
       enc_n=0; plain_n=0
-      for url in $(sed -n 's/^url = "\(.*\)"$/\1/p' "$cfg"); do
+      for url in $(awk '/^\[\[/ { s = $0 } s == "[[upstream]]" && /^url = "/ { u = $0; sub(/^url = "/, "", u); sub(/"$/, "", u); print u }' "$cfg"); do
         sc=${url%%://*}; host=${url#*://}; host=${host%%/*}
         case "$host" in \[*) host=${host#\[}; host=${host%%]*} ;; *) host=${host%%:*} ;; esac
         case "$sc" in tls|https|h3|quic) enc_n=$((enc_n + 1)) ;; *) plain_n=$((plain_n + 1)) ;; esac
         read -r known ok < <(awk -v s="$sc" -v h="$host" '$3 == h { k[$1] = 1 } { r[NR] = $0 }
           END { for (i = 1; i <= NR; i++) { split(r[i], f, " "); if (f[1] in k) { known = 1; if (f[2] == s) ok = 1 } } print known + 0, ok + 0 }' "$E/preset-endpoints")
-        if [ "$known" = 1 ] && [ "$ok" = 0 ]; then
+        if [ "$known" = 0 ]; then
+          echo "$lang $n: writes $url, but $host is not in presets/upstreams.toml"; bad=1
+        elif [ "$ok" = 0 ]; then
           echo "$lang $n: writes $url, but presets/upstreams.toml lists no $sc endpoint for the provider at $host"; bad=1
         fi
       done
+      if [ $((enc_n + plain_n)) -eq 0 ]; then
+        echo "$lang $n: wrote no upstream"; bad=1
+      fi
       says_enc=no; says_pl=no
       case "$line" in *"$enc"*) says_enc=yes ;; esac
       case "$line" in *"$pl"*) says_pl=yes ;; esac
@@ -151,6 +156,8 @@ EOF
 sed -e '/^      9) up /{' -e "r $E/old9.txt" -e d -e '}' deploy/systemd/install.sh > "$E/claims-old9.sh"
 sed -e '/^msg_en() {/,/^}/s/^\(    upstream_7) printf .%s. .Cloudflare and Quad9, \)plain DNS/\1encrypted/' deploy/systemd/install.sh > "$E/claims-7enc.sh"
 sed -e '/^msg_en() {/,/^}/s/(AliDNS, plain DNS)/(AliDNS)/' deploy/systemd/install.sh > "$E/claims-9noplain.sh"
+sed -e 's|up tencent "tls://dot.pub:853" "" 119.29.29.29|up tencent "udp://119.29.29.29"|' deploy/systemd/install.sh > "$E/claims-9noenc.sh"
+sed -e 's|up alibaba "udp://223.5.5.5"|up alibaba "tls://dns.alidns.com:853" "" 223.5.5.5|' deploy/systemd/install.sh > "$E/claims-9unknown.sh"
 claim_breaks() { # copy-name expected-line: the check fails on the copy and names this claim
   cmp -s deploy/systemd/install.sh "$E/claims-$1.sh" && fail "ops_004_menu_says_what_it_writes: the test's copy '$1' is the installer itself"
   if menu_claims_check "$E/claims-$1.sh" > "$E/claims-$1.out" 2>&1; then
@@ -160,7 +167,11 @@ claim_breaks() { # copy-name expected-line: the check fails on the copy and name
 }
 claim_breaks old9 "en 9: writes tls://223.5.5.5:853, but presets/upstreams.toml lists no tls endpoint for the provider at 223.5.5.5"
 claim_breaks 7enc "en 7: writes 2 plain upstream(s), but its menu line doesn't say plain"
+grep -qF -- "en 7: its menu line says encrypted, but no upstream written is" "$E/claims-7enc.out" \
+  || { cat "$E/claims-7enc.out"; fail "ops_004_menu_says_what_it_writes: 7enc didn't fail the encrypted-without-encrypted check"; }
 claim_breaks 9noplain "en 9: writes 2 plain upstream(s), but its menu line doesn't say plain"
+claim_breaks 9noenc "en 9: its menu line says encrypted, but no upstream written is"
+claim_breaks 9unknown "en 9: writes tls://dns.alidns.com:853, but dns.alidns.com is not in presets/upstreams.toml"
 echo "ok ops_004_menu_says_what_it_writes"
 f=$(run ipv6-listen '2\n\n\n\n2\n2001:db8::53\n\n\n\n3\ny\n')
 grep -q 'addr = "\[2001:db8::53\]:53"' "$f" || { cat "$f"; fail "IPv6 listen address"; }
