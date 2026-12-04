@@ -6,7 +6,7 @@
 import { expect, test } from '@playwright/test';
 import { readFileSync, readdirSync } from 'node:fs';
 import { join, resolve } from 'node:path';
-import { checkWord, estimate, missingWord, reasonAsCoded, roleWord, say, sayReason, stateHint, stateWord, type Coded, type Place } from '../../src/lib/health/says';
+import { checkWord, clientCount, clientsLowerBounds, clientsTile, estimate, missingWord, reasonAsCoded, roleWord, say, sayReason, stateHint, stateWord, type Coded, type Place } from '../../src/lib/health/says';
 import { when } from '../../src/lib/health/shape';
 
 const UI = resolve(import.meta.dirname, '../..');
@@ -146,12 +146,109 @@ test('obs_040 api_012 the notes, the node states and roles, and the reasons a no
   const note = (code: string, params: Record<string, number | string> = {}) => en(code, params, 'note').text;
   expect(note('clients_privacy', { privacyLevel: 2 })).toBe("Distinct clients aren't kept at query-log privacy level 2");
   expect(note('clients_not_recorded')).toBe("Distinct clients over time aren't recorded yet");
+  expect(note('clients_not_recorded', { reason: 'no_key' })).toBe("Distinct clients aren't recorded: no privacy key is available");
+  expect(note('clients_partial', { nodes: 1, of: 2 })).toBe('Counts cover 1 of 2 nodes; slots with traffic on other nodes are lower bounds');
+  expect(note('clients_masked')).toBe('Counts are source addresses, not devices; recent traffic looks masked');
+  expect(note('clients_at_least')).toBe('Some counts are lower bounds (at least this many distinct clients)');
   expect(note('history_older_version')).toBe('Older version: no history');
   expect(note('history_missing', { reason: 'timeout' })).toBe('History missing (no answer within 2 s)');
   expect(note('history_unavailable', { op: 'read', failures: 1 })).toBe("The history store couldn't be read");
   // A note this build doesn't know, and one without its parameters: the server's English.
   expect(say(c('a_new_note', {}, 'as the server says it'), 'note')).toEqual({ text: 'as the server says it', en: true });
   expect(say(c('clients_privacy', {}, 'as the server says it'), 'note')).toEqual({ text: 'as the server says it', en: true });
+  expect(say(c('clients_not_recorded', { reason: 'future_reason' }, 'as the server says it'), 'note')).toEqual({ text: 'as the server says it', en: true });
+  expect(say(c('clients_partial', { nodes: 1 }, 'as the server says it'), 'note')).toEqual({ text: 'as the server says it', en: true });
+});
+
+test('obs_041 api_012 distinct-clients counts are exact up to a dozen, about N past a dozen, and N or more when lower bounds', () => {
+  expect(clientCount(null)).toBe('–');
+  expect(clientCount(undefined, true)).toBe('–');
+  expect(clientCount(0)).toBe('0');
+  expect(clientCount(1)).toBe('1');
+  expect(clientCount(12)).toBe('12');
+  expect(clientCount(13)).toBe('about 13');
+  expect(clientCount(50)).toBe('about 50');
+  expect(clientCount(3000)).toBe('about 3,000');
+  expect(clientCount(1, true)).toBe('1 or more');
+  expect(clientCount(37, true)).toBe('37 or more');
+  expect(clientCount(4096, true)).toBe('4,096 or more');
+});
+
+test('obs_041 api_012 clientsTile separates an earlier capped peak from an exact recent active count, and handles stale, partial, masked, 7d, privacy, and no_key states', () => {
+  // Exact small counts.
+  expect(clientsTile({ available: true, active: 8, peak: 12, orMore: false, windowSeconds: 300 })).toEqual({
+    value: '8',
+    subs: [{ text: 'now · peak 12', en: false }],
+  });
+  // Estimate past a dozen.
+  expect(clientsTile({ available: true, active: 50, peak: 120, orMore: false, windowSeconds: 300 })).toEqual({
+    value: 'about 50',
+    subs: [{ text: 'now · peak about 120', en: false }],
+  });
+  // Earlier slot hit 4,096 cap (saturated=true, orMore=true), but newest closed slot (37) is exact.
+  const seriesCap = { clients: [4096, 37, null], clientsOrMore: [true, false, false] };
+  expect(clientsLowerBounds({ available: true, active: 37, peak: 4096, saturated: true, orMore: true, windowSeconds: 300 }, seriesCap)).toEqual({
+    activeOrMore: false,
+    peakOrMore: true,
+  });
+  expect(clientsTile({ available: true, active: 37, peak: 4096, saturated: true, orMore: true, windowSeconds: 300 }, seriesCap)).toEqual({
+    value: 'about 37',
+    subs: [{ text: 'now · peak 4,096 or more', en: false }],
+  });
+  // Restart or offline replica: newest slot itself is a lower bound, with clients_partial note.
+  const seriesPartial = { clients: [25, 37, null], clientsOrMore: [false, true, false] };
+  expect(
+    clientsTile(
+      {
+        available: true,
+        active: 37,
+        peak: 37,
+        orMore: true,
+        windowSeconds: 300,
+        note: c('clients_partial', { nodes: 1, of: 2 }),
+      },
+      seriesPartial,
+    ),
+  ).toEqual({
+    value: '37 or more',
+    subs: [
+      { text: 'now · peak 37 or more', en: false },
+      { text: 'Counts cover 1 of 2 nodes; slots with traffic on other nodes are lower bounds', en: false },
+    ],
+  });
+  // Stale last slot (> 15 min old): active is null, peak stays.
+  expect(clientsTile({ available: true, active: null, peak: 42, orMore: false, windowSeconds: 300 })).toEqual({
+    value: '–',
+    subs: [{ text: 'none in last 15 min · peak about 42', en: false }],
+  });
+  // Masked traffic keeps the count and says addresses, not devices.
+  expect(clientsTile({ available: true, active: 3, peak: 3, masked: true, orMore: false, note: c('clients_masked') })).toEqual({
+    value: '3',
+    subs: [
+      { text: 'now · peak 3', en: false },
+      { text: 'addresses, not devices', en: false },
+    ],
+  });
+  // 7d multi-node: falls back to signal orMore with clients_at_least.
+  expect(clientsTile({ available: true, active: 50, peak: 120, orMore: true, windowSeconds: 3600, note: c('clients_at_least') })).toEqual({
+    value: '50 or more',
+    subs: [
+      { text: 'now · peak 120 or more', en: false },
+      { text: 'Some counts are lower bounds (at least this many distinct clients)', en: false },
+    ],
+  });
+  // Unavailable: privacy level 2 and no privacy key.
+  expect(clientsTile({ available: false, note: c('clients_privacy', { privacyLevel: 2 }) })).toEqual({
+    value: '–',
+    subs: [{ text: "Distinct clients aren't kept at query-log privacy level 2", en: false }],
+  });
+  expect(clientsTile({ available: false, note: c('clients_not_recorded', { reason: 'no_key' }) })).toEqual({
+    value: '–',
+    subs: [{ text: "Distinct clients aren't recorded: no privacy key is available", en: false }],
+  });
+});
+
+test('obs_040 api_012 the notes, node states and roles helper words are covered', () => {
   expect(['answering', 'reachable', 'not_answering', 'unreachable', 'no_contact', 'maintenance', 'left', 'a_new_state'].map(stateWord)).toEqual([
     'Answering',
     'Reachable',

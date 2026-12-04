@@ -338,15 +338,119 @@ test('obs_040 at query-log privacy level 2 the clients tile says so, with no cha
 });
 
 test('obs_040 when distinct clients are recorded the tile counts them, or more when a node is at its cap, and the chart appears', async ({ page }) => {
-  const clients = { available: true, masked: true, saturated: true, active: 4096, peak: 4096, note: null };
-  const o = overview({ signals: { clients }, series: { clients: Array.from({ length: 72 }, (_, i) => 20 + (i % 7)) } });
+  const clients = { available: true, masked: true, saturated: true, orMore: true, windowSeconds: 300, active: 4096, peak: 4096, note: coded('clients_masked', 'server masked') };
+  const clientsSeries = Array.from({ length: 72 }, (_, i) => (i === 71 ? null : i === 70 ? 4096 : 20 + (i % 7)));
+  const clientsOrMore = Array.from({ length: 72 }, (_, i) => i === 70);
+  const o = overview({ signals: { clients }, series: { clients: clientsSeries, clientsOrMore } });
   await mockOverview(page, answer(o));
   await openHealth(page);
   await expect(tile(page, 'clients').locator('.sv')).toHaveText('4,096 or more');
-  await expect(tile(page, 'clients')).toContainText('now · peak 4,096');
+  await expect(tile(page, 'clients')).toContainText('now · peak 4,096 or more');
   await expect(tile(page, 'clients')).toContainText('addresses, not devices');
   await expect(page.getByTestId('mon-chart-clients').locator('figure.sc')).toHaveCount(1);
   await expect(page.getByTestId('mon-chart-clients')).toContainText('distinct devices per 5 min');
+  await expect(page.getByTestId('mon-clients-note')).toContainText('Counts are source addresses, not devices; recent traffic looks masked');
+});
+
+test('obs_041 exact counts, about N past a dozen, earlier capped peak does not mark exact active as or more, and table marks lower bounds', async ({ page }) => {
+  // 1. Small exact count (<= 12).
+  const small = overview({
+    signals: { clients: { available: true, masked: false, saturated: false, orMore: false, windowSeconds: 300, active: 8, peak: 12, note: null } },
+    series: {
+      clients: Array.from({ length: 72 }, (_, i) => (i === 71 ? null : i === 70 ? 8 : 12)),
+      clientsOrMore: Array.from({ length: 72 }, () => false),
+    },
+  });
+  await mockOverview(page, answer(small));
+  await openHealth(page);
+  await expect(tile(page, 'clients').locator('.sv')).toHaveText('8');
+  await expect(tile(page, 'clients')).toContainText('now · peak 12');
+
+  // 2. Earlier slot hit cap (4,096 or more), newest closed slot is exact (37 -> "about 37", NOT "37 or more").
+  const cappedEarlier = overview({
+    range: '24h',
+    signals: { clients: { available: true, masked: false, saturated: true, orMore: true, windowSeconds: 300, active: 37, peak: 4096, note: coded('clients_at_least', 'server at least') } },
+    series: {
+      clients: Array.from({ length: 288 }, (_, i) => (i === 287 ? null : i === 100 ? 4096 : i === 286 ? 37 : 25)),
+      clientsOrMore: Array.from({ length: 288 }, (_, i) => i === 100),
+    },
+  });
+  await page.unrouteAll();
+  await mockOverview(page, answer(cappedEarlier));
+  await page.goto('/#/health?range=24h');
+  await expect(tile(page, 'clients').locator('.sv')).toHaveText('about 37');
+  await expect(tile(page, 'clients')).toContainText('now · peak 4,096 or more');
+  // Open Table on the Active clients chart: capped slot shows "4,096 or more", exact slots show "about 25" / "about 37".
+  const cliChart = page.getByTestId('mon-chart-clients');
+  await cliChart.getByRole('button', { name: 'Table' }).click();
+  await expect(cliChart.locator('.table-view tbody td.num', { hasText: '4,096 or more' })).toHaveCount(1);
+  await expect(cliChart.locator('.table-view tbody td.num', { hasText: 'about 37' })).toHaveCount(1);
+  await expect(page.getByTestId('mon-clients-note')).toContainText('Some counts are lower bounds (at least this many distinct clients)');
+});
+
+test('obs_041 stale active shows none in last 15 min, no_key shows reason, partial and 7d windowSeconds work, and loading does not shift tiles', async ({ page }) => {
+  // Hold the first overview response briefly to verify no vertical layout shift in the signals row.
+  let release!: () => void;
+  const gate = new Promise<void>((r) => (release = r));
+  const stale = overview({
+    signals: { clients: { available: true, masked: false, saturated: false, orMore: false, windowSeconds: 300, active: null, peak: 42, note: null } },
+    series: {
+      clients: Array.from({ length: 72 }, (_, i) => (i === 10 ? 42 : null)),
+      clientsOrMore: Array.from({ length: 72 }, () => false),
+    },
+  });
+  await signIn(page);
+  await page.route('**/api/v1/health/overview**', async (route) => {
+    await gate;
+    return route.fulfill({ json: stale });
+  });
+  await page.goto('/#/health');
+  await expect(tile(page, 'clients').locator('.sv')).toHaveText('–');
+  const beforeTop = await page.getByTestId('mon-signals').evaluate((el) => Math.round(el.getBoundingClientRect().top));
+  release();
+  await expect(tile(page, 'clients')).toContainText('none in last 15 min · peak about 42');
+  await expect(tile(page, 'clients')).not.toContainText(/\bnow\b/);
+  const afterTop = await page.getByTestId('mon-signals').evaluate((el) => Math.round(el.getBoundingClientRect().top));
+  expect(afterTop).toBe(beforeTop);
+
+  // no_key reason.
+  await page.unrouteAll();
+  const noKey = overview({
+    signals: { clients: { available: false, masked: false, saturated: false, orMore: false, windowSeconds: 300, active: null, peak: null, note: coded('clients_not_recorded', 'server no key', { reason: 'no_key' }) } },
+  });
+  await mockOverview(page, answer(noKey));
+  await page.goto('/#/health?range=1h');
+  await expect(tile(page, 'clients').locator('.sv')).toHaveText('–');
+  await expect(tile(page, 'clients')).toContainText("Distinct clients aren't recorded: no privacy key is available");
+  await expect(page.getByTestId('mon-clients-note')).toContainText("Distinct clients aren't recorded: no privacy key is available");
+
+  // 7d range uses windowSeconds = 3600 ("per hour") and shows clients_partial note.
+  await page.unrouteAll();
+  const weekPartial = overview({
+    range: '7d',
+    signals: {
+      clients: {
+        available: true,
+        masked: false,
+        saturated: false,
+        orMore: true,
+        windowSeconds: 3600,
+        active: 55,
+        peak: 180,
+        note: coded('clients_partial', 'server partial', { nodes: 1, of: 2 }),
+      },
+    },
+    series: {
+      clients: Array.from({ length: 168 }, (_, i) => (i === 167 ? 55 : 180)),
+      clientsOrMore: Array.from({ length: 168 }, () => true),
+    },
+  });
+  await mockOverview(page, answer(weekPartial));
+  await page.goto('/#/health?range=7d');
+  await expect(tile(page, 'clients').locator('.sv')).toHaveText('55 or more');
+  await expect(tile(page, 'clients')).toContainText('Counts cover 1 of 2 nodes');
+  await expect(page.getByTestId('mon-chart-clients')).toContainText('distinct devices per hour');
+  await expect(page.getByTestId('mon-clients-note')).toContainText('Counts cover 1 of 2 nodes');
 });
 
 // ---- Summary only
@@ -633,9 +737,18 @@ test('obs_040 the page shows the real overview of a one-node server', async ({ p
   await expect(banner).toContainText(/Healthy|Degraded|Severe/);
   await expect(page.locator('[data-testid^="mon-signal-"]')).toHaveCount(5);
   await expect(page.locator('[data-testid^="mon-node-"]')).toHaveCount(1);
-  // Distinct clients are not recorded yet, or are not kept at this privacy level: a dash and the reason.
-  await expect(tile(page, 'clients').locator('.sv')).toHaveText('–');
-  await expect(tile(page, 'clients')).toContainText(/Distinct clients (over time aren't recorded yet|aren't kept at query-log privacy level \d)/);
+  // REQ: OBS-041 — this assertion is conditional because the full Playwright suite runs ~9 minutes
+  // on a shared server and cannot force a 5-minute client-slot close on demand: when this test
+  // runs before the first 5-minute slot closes the tile shows "–" with its note; once a slot has
+  // closed it shows a recorded count (exact, "about N", or "N or more"). Deterministic checks for
+  // every tile and chart state live in the mocked and unit specs above.
+  const clientsVal = tile(page, 'clients').locator('.sv');
+  await expect(clientsVal).toHaveText(/^(–|(about )?[\d,]+( or more)?)$/);
+  if (((await clientsVal.textContent()) ?? '').trim() === '–') {
+    await expect(tile(page, 'clients')).toContainText(/Distinct clients (over time aren't recorded yet|aren't kept at query-log privacy level \d|aren't recorded: no privacy key is available)|none in last 15 min/);
+  } else {
+    await expect(tile(page, 'clients')).toContainText(/\bnow\b/);
+  }
   await expect(page.getByTestId('mon-error')).toHaveCount(0);
   await expect(page.getByTestId('mon-asof')).toContainText('refreshes every 30 s');
 });

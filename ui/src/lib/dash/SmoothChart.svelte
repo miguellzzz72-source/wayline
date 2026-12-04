@@ -38,7 +38,7 @@
     /** `area`: each series over the others, softly filled; `stack`: bands that add up; `line`: lines only. */
     mode?: 'area' | 'stack' | 'line';
     height?: number;
-    format?: (n: number) => string;
+    format?: (n: number, orMore?: boolean) => string;
     /** Most points to draw (0 = by width, about one per 6 px). */
     maxPoints?: number;
     legend?: boolean;
@@ -120,9 +120,38 @@
   const compact = $derived(h <= 170);
 
   const pctText = (v: number) => `${v.toFixed(v < 10 ? 1 : 0)}%`;
-  /** REQ: OBS-040 — a bucket with no data (`null`) is said so, in the legend, a tooltip and the table: never shown as a 0. */
-  const fmt = (s: Shown, v: number | null) => (v == null ? tx('no data') : s.den ? pctText(v) : format(v));
-  const legendText = (s: Shown) => (legendValue === 'last' ? fmt(s, s.shown[s.shown.length - 1] ?? null) : fmt(s, s.total));
+  /** REQ: OBS-040, OBS-041 — a bucket with no data (`null`) is said so, in the legend, a tooltip and the table: never shown as a 0;
+   * a lower-bound bucket (`orMore[i]`) passes `true` to `format`. */
+  const fmt = (s: Shown, v: number | null, i?: number) => (v == null ? tx('no data') : s.den ? pctText(v) : format(v, i != null && !!s.orMore?.[i]));
+  const legendText = (s: Shown) =>
+    legendValue === 'last' ? fmt(s, s.shown[s.shown.length - 1] ?? null, s.shown.length - 1) : fmt(s, s.total);
+
+  /** REQ: OBS-041 — marks lower-bound buckets (`s.orMore[i]`) with a hollow circle on the curve. */
+  function drawLowerBounds(u: uPlot) {
+    const surface = color('--surface');
+    const ctx = u.ctx;
+    for (const s of view.series) {
+      if (!s.orMore || !s.orMore.some(Boolean)) continue;
+      const stroke = color(s.color);
+      ctx.save();
+      ctx.strokeStyle = stroke;
+      ctx.fillStyle = surface;
+      ctx.lineWidth = 2 * devicePixelRatio;
+      const r = 3.5 * devicePixelRatio;
+      for (let k = 0; k < view.times.length; k++) {
+        const v = s.shown[k];
+        if (!s.orMore[k] || v == null) continue;
+        const x = u.valToPos(view.times[k], 'x', true);
+        const y = u.valToPos(v, 'y', true);
+        if (!Number.isFinite(x) || !Number.isFinite(y)) continue;
+        ctx.beginPath();
+        ctx.arc(x, y, r, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+      }
+      ctx.restore();
+    }
+  }
   /** A series with a gap is drawn with the straight path, which breaks at a bucket with no data. */
   const gapped = (s: Shown) => s.shown.some((v) => v == null);
   const allRatio = $derived(view.series.length > 0 && view.series.every((s) => s.den));
@@ -177,8 +206,14 @@
         ...(sync ? { sync: { key: sync } } : {}),
       },
       hooks: {
-        // Placing the markers reads them: untracked, so new markers don't rebuild the plot.
-        draw: [(u: uPlot) => untrack(() => place(u))],
+        // Placing the markers and drawing lower-bound rings reads reactive state: untracked, so updates don't rebuild the plot.
+        draw: [
+          (u: uPlot) =>
+            untrack(() => {
+              drawLowerBounds(u);
+              place(u);
+            }),
+        ],
         setCursor: [
           (u: uPlot) =>
             untrack(() => {
@@ -308,7 +343,7 @@
           {#each view.times as t, i (t)}
             <tr>
               <td>{bucketLabel(t, view.span, multiDay)}</td>
-              {#each view.series as s (s.key)}<td class="num">{fmt(s, s.shown[i] ?? null)}</td>{/each}
+              {#each view.series as s (s.key)}<td class="num">{fmt(s, s.shown[i] ?? null, i)}</td>{/each}
             </tr>
           {/each}
         </tbody>
@@ -374,7 +409,7 @@
       <div class="tip" class:compact role="tooltip" bind:clientWidth={tipW} style:left={`${tipLeft}px`} style:top={`${hover.y}px`}>
         <div class="when">{compact ? bucketStart(view.times[hover.i], view.span, multiDay) : bucketLabel(view.times[hover.i], view.span, multiDay)}</div>
         {#each view.series as s (s.key)}
-          <div class="line"><i style:background={css(s.color)}></i><span translate={s.named ? 'no' : undefined}>{s.label}</span><b>{fmt(s, s.shown[hover.i] ?? null)}</b></div>
+          <div class="line"><i style:background={css(s.color)}></i><span translate={s.named ? 'no' : undefined}>{s.label}</span><b>{fmt(s, s.shown[hover.i] ?? null, hover.i)}</b></div>
         {/each}
         {#if hoverTotal != null}
           <div class="line sum"><span>{tx('Total')}</span><b>{format(hoverTotal)}</b></div>
