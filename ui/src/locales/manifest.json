@@ -1,7 +1,7 @@
 {
   "fr-FR": {
     "dir": "ltr",
-    "offered": false,
+    "offered": true,
     "owners": [
       "gael1980"
     ],
@@ -9,7 +9,7 @@
   },
   "ru-RU": {
     "dir": "ltr",
-    "offered": false,
+    "offered": true,
     "owners": [
       "iteterin"
     ],
@@ -17,7 +17,7 @@
   },
   "zh-Hans": {
     "dir": "ltr",
-    "offered": false,
+    "offered": true,
     "owners": [
       "snnh"
     ],

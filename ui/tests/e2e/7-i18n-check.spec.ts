@@ -8,6 +8,7 @@ import { existsSync, readFileSync, readdirSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { fnv1a, hash } from '../../src/lib/i18n/ident';
 import { tk, tr } from '../../src/lib/i18n';
+import { ownName } from '../../src/lib/i18n/names';
 import * as lib from '../../scripts/i18n-lib.mjs';
 import { FIXTURE, UI, checkUi, cleanup, edit, failRules, fails, manifest, project, put, qaa, run, table, under, type Result } from './i18n-fixture';
 
@@ -436,7 +437,8 @@ test('api_012 prebuild writes the shipped catalogs and the url table', () => {
   expect(Object.keys(shipped).every((k) => /^[0-9a-f]{8}$/.test(k))).toBe(true);
   expect(JSON.stringify(shipped)).not.toContain('Holds'); // no English
   const gen = readFileSync(join(dir, 'src/lib/i18n/locales.gen.ts'), 'utf8');
-  expect(gen).toContain(`"qaa": { url: "/assets/locales/${names[0]}", dir: "ltr", offered: false }`);
+  // REQ: API-012 — the row carries the completion figure the setting shows (qaa covers 8 of 9 messages: 88.9 %, so 88).
+  expect(gen).toContain(`"qaa": { url: "/assets/locales/${names[0]}", dir: "ltr", offered: false, percent: 88 }`);
   // No locale: an empty table, and the folder holds the template only.
   manifest(dir, (m) => delete m.qaa);
   rmSync(join(dir, 'src/locales/qaa.json'));
@@ -452,6 +454,96 @@ test('api_012 prebuild writes the shipped catalogs and the url table', () => {
   const broken = project((d) => put(d, 'i18n-baseline.json', '{ "literal": '));
   expect(lib.prebuild(broken)).toBe(1);
   expect(failRules(run(broken))).toEqual(['malformed']);
+});
+
+// REQ: API-012 (ADR-189 amendment) — the completion figure of a language: one definition, computed by the
+// build, shown by the language setting, printed by the report and written in the README.
+test('api_012 the completion figure is the whole percent a pack covers, rounded down', () => {
+  // The arithmetic: never rounded up, so a language never looks more complete than it is.
+  const cases: [number, number, number][] = [
+    [2823, 2825, 99], // 99.93 %: not 100
+    [2496, 2825, 88], // 88.35 %
+    [2531, 2825, 89], // 89.59 %: not 90
+    [441, 500, 88], // 88.2 %
+    [999, 1000, 99],
+    [1, 3, 33],
+    [2, 3, 66], // 66.67 %: not 67
+    [0, 9, 0],
+    [9, 9, 100],
+    [0, 0, 100], // nothing to translate: complete
+  ];
+  for (const [done, total, want] of cases) expect(lib.completion(done, total), `${done} of ${total}`).toBe(want);
+  // The fixture's pack covers 8 of 9 messages (88.9 %, which rounds to 89 and shows as 88): one figure in what
+  // ships, in the report line and in the table the page reads.
+  const r = run(project());
+  expect(r.shipped.qaa.percent).toBe(88);
+  expect(r.findings.find((f) => f.rule === 'coverage')?.msg).toMatch(/^"qaa": 8 of 9 messages \(88%\); owners: example-owner$/);
+  const dir = project();
+  lib.prebuild(dir);
+  expect(readFileSync(join(dir, 'src/lib/i18n/locales.gen.ts'), 'utf8')).toContain('offered: false, percent: 88 }');
+});
+
+test('api_012 the report lists offered languages under 80 percent and never fails them', () => {
+  expect(lib.OFFER_MIN).toBe(80);
+  const line = (r: Result) => r.findings.find((f) => f.rule === 'offered-under-80');
+  const offer = (d: string) => manifest(d, (m) => (m.qaa.offered = true));
+  // One message more in English than the pack covers: 7 of 9, 77 %.
+  const behind = (d: string) => edit(d, 'src/pages/Cache.svelte', (s) => s.replace("t('Holds')", "t('Holds today')"));
+  // Not offered: not listed, whatever its figure.
+  expect(line(run(project(behind)))).toMatchObject({ level: 'report', msg: 'offered languages under 80 %: none' });
+  // Offered at 88 %: nothing to list.
+  expect(line(run(project(offer)))?.msg).toBe('offered languages under 80 %: none');
+  // Offered at 77 %: listed with its figure, reported and not failed.
+  const offered = run(project((d) => (offer(d), behind(d))));
+  expect(line(offered)).toMatchObject({ level: 'report', msg: 'offered languages under 80 %: qaa 77%' });
+  expect(failRules(offered)).toEqual([]);
+  // The console report prints it.
+  expect(lib.formatReport(offered)).toContain('REPORT offered-under-80 src/locales/manifest.json: offered languages under 80 %: qaa 77%');
+});
+
+test('api_012 the readme line is the one the report computes', () => {
+  const offered = (d: string) => manifest(d, (m) => (m.qaa.offered = true));
+  const r = run(project(offered));
+  const line = lib.languagesLine(r.shipped);
+  // What is offered, with its completion, then the installer's languages and the link for translators.
+  expect(line).toBe(`**Languages:** web UI in English and ${ownName('qaa')} (88%) · installer in English and 简体中文 · [help translate](https://miguellzzz72-source.github.io/wayline/dev-languages.html)`);
+  // Not offered: the web UI is English only.
+  expect(lib.languagesLine(run(project()).shipped)).toMatch(/^\*\*Languages:\*\* web UI in English · installer in English and 简体中文 · \[help translate\]\(/);
+  // With the real languages, in the order of their tags.
+  const three = lib.languagesLine({ 'zh-Hans': { offered: true, percent: 89 }, 'fr-FR': { offered: true, percent: 99 }, 'ru-RU': { offered: true, percent: 88 }, de: { offered: false, percent: 5 } });
+  expect(three).toContain('web UI in English, Français (99%), Русский (88%) and 简体中文 (89%) · installer');
+  // The check compares the text between the markers with that line, when it is given the README.
+  const readme = (inner: string) => `# A\n\n<div align="center">\n\n<!-- languages:begin -->\n${inner}\n<!-- languages:end -->\n\n</div>\n`;
+  const dir = project(offered);
+  const path = join(dir, 'README.md');
+  const rules = (text: string | null) => {
+    if (text !== null) put(dir, 'README.md', text);
+    return fails(run(dir, { readme: path })).filter((f) => f.rule === 'readme-languages');
+  };
+  expect(rules(readme(line))).toEqual([]);
+  // One figure out of date, a language missing, the markers gone, a second line between them, no file.
+  expect(rules(readme(line.replace('88%', '89%'))).map((f) => f.values)).toEqual([[line, line.replace('88%', '89%')]]);
+  expect(rules(readme(line.replace(/ and [^ ]+ \(88%\)/, ''))).length).toBe(1);
+  expect(rules(readme(line).replace('<!-- languages:begin -->\n', '')).length).toBe(1);
+  expect(rules(readme(`${line}\n\nanother line`)).length).toBe(1);
+  rmSync(path);
+  expect(rules(null).length).toBe(1);
+  // Without the option nothing reads a README (the build's own step never does).
+  expect(fails(run(dir)).filter((f) => f.rule === 'readme-languages')).toEqual([]);
+});
+
+test('api_012 the readme of this repository holds the line the report prints', () => {
+  const root = join(UI, '..', 'README.md');
+  const line = lib.languagesLine(checkUi().shipped);
+  expect(fails(lib.check(UI, { readme: root })).filter((f) => f.rule === 'readme-languages')).toEqual([]);
+  expect(readFileSync(root, 'utf8')).toContain(`<!-- languages:begin -->\n${line}\n<!-- languages:end -->`);
+  // `report --readme-line` prints it (and nothing else), and the check command passes on this tree.
+  const out = spawnSync(process.execPath, [join(UI, 'scripts/i18n.mjs'), 'report', '--readme-line'], { encoding: 'utf8' });
+  expect(out.status).toBe(0);
+  expect(out.stdout).toBe(`${line}\n`);
+  // (The report lists every missing message of three languages: more than spawnSync's default buffer.)
+  const check = spawnSync(process.execPath, [join(UI, 'scripts/i18n.mjs'), 'check'], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
+  expect(check.status, check.stdout.split('\n').filter((l) => l.startsWith('FAIL')).join('\n')).toBe(0);
 });
 
 test('api_012 check and sync take plural categories from the committed table', () => {
@@ -482,12 +574,35 @@ test('api_012 check and sync take plural categories from the committed table', (
   expect(() => lib.sync(missing, 'qaa')).toThrow('ask a maintainer to add the language');
 });
 
-test('api_012 the ui offers no language yet', () => {
-  // The made-up locale lives in the fixtures only. The manifest may list a language that is shipped and
-  // tried with `?lang=<tag>`, but until the language setting exists none of them is offered.
+test('api_012 the ui offers exactly zh-Hans, fr-FR and ru-RU', () => {
+  // The made-up locale lives in the fixtures only. The manifest lists the languages that are shipped; these
+  // three are offered (the language setting lists them, and a browser whose languages ask for one gets it).
   expect(existsSync(join(UI, 'src/locales/qaa.json'))).toBe(false);
   const manifest = JSON.parse(readFileSync(join(UI, 'src/locales/manifest.json'), 'utf8')) as Record<string, { offered?: boolean }>;
-  expect(Object.entries(manifest).filter(([, e]) => e.offered !== false).map(([tag]) => tag)).toEqual([]);
+  expect(Object.keys(manifest).sort()).toEqual(['fr-FR', 'ru-RU', 'zh-Hans']);
+  expect(Object.entries(manifest).filter(([, e]) => e.offered === true).map(([tag]) => tag).sort()).toEqual(['fr-FR', 'ru-RU', 'zh-Hans']);
+  // What the page reads is the same: the generated table of languages offers the same three.
+  const shipped = checkUi().shipped;
+  expect(Object.entries(shipped).filter(([, s]) => s.offered).map(([tag]) => tag).sort()).toEqual(['fr-FR', 'ru-RU', 'zh-Hans']);
+});
+
+test('api_012 no offered language is under 80 percent', () => {
+  // ADR-189's rule: a language that is offered covers at least 80 % of the text. The check reports (never fails) a
+  // language under it; this test is what holds a release to it, with the figure the setting shows.
+  const r = checkUi();
+  const under = Object.entries(r.shipped)
+    .filter(([, s]) => s.offered && s.percent < lib.OFFER_MIN)
+    .map(([tag, s]) => `${tag} ${s.percent}%`);
+  expect(under, 'offered languages under 80 %').toEqual([]);
+  expect(r.findings.find((f) => f.rule === 'offered-under-80')?.msg).toBe('offered languages under 80 %: none');
+  // The figure is what the pack covers now: whole, rounded down, and never 100 while a message has no translation.
+  for (const [tag, s] of Object.entries(r.shipped)) {
+    const line = r.findings.find((f) => f.rule === 'coverage' && f.file === `src/locales/${tag}.json`)?.msg ?? '';
+    const [, done, total] = /: (\d+) of (\d+) messages/.exec(line) ?? [];
+    expect(s.percent, tag).toBe(Math.floor((Number(done) * 100) / Number(total)));
+    expect(Number.isInteger(s.percent) && s.percent >= 0 && s.percent <= 100, tag).toBe(true);
+    if (Number(done) < Number(total)) expect(s.percent, tag).toBeLessThan(100);
+  }
 });
 
 test('api_012 the languages tool says which node it needs', () => {

@@ -54,7 +54,7 @@
     <li><b>Pull request:</b> GitHub's way of proposing a change to the project.</li>
     <li><b>Manifest:</b> <code>ui/src/locales/manifest.json</code>, the list of languages with their owners and whether each is offered.</li>
   </ul>
-  <div class="callout"><p><b>Where this stands.</b> No language ships with Wayline yet, and Settings has no language setting yet (ADR-189 puts it under Settings, Account, shown only once a language is offered). What exists today: the card <b class="ui">Test a language pack</b>, the repository tool, and <code>?lang=en-XA</code>, a pseudo-language for finding text that cannot be translated yet. A pack you try is yours alone, in your browser.</p></div>
+  <div class="callout"><p><b>Where this stands.</b> Three languages ship with Wayline and are offered: French (<code>fr-FR</code>), Russian (<code>ru-RU</code>) and Simplified Chinese (<code>zh-Hans</code>). <b class="ui">Settings → Account → Language</b> (and a line on the sign-in page) lists them with how complete each one is, and a browser whose languages ask for one gets it on the first load. For a language that is not offered yet there is the card <b class="ui">Test a language pack</b>, the repository tool, and <code>?lang=en-XA</code>, a pseudo-language for finding text that cannot be translated yet. A pack you try is yours alone, in your browser; while one is in use, the language setting is disabled there and says why.</p></div>
 </section>
 
 <section id="template">
@@ -254,7 +254,7 @@ i18n: 2 failure(s)</code></pre>
 
 <section id="send">
   <h2>Send it</h2>
-  <p>A pull request for a new language carries two things: your pack, and the language's entry in the manifest. The check fails either one alone. Ask in an issue first (<a href="https://github.com/miguellzzz72-source/wayline/blob/main/CONTRIBUTING.md#translations">CONTRIBUTING.md</a> says so). A pull request that updates a language already in the manifest changes only its pack.</p>
+  <p>A pull request for a new language carries two things: your pack, and the language's entry in the manifest. The check fails either one alone. Ask in an issue first (<a href="https://github.com/miguellzzz72-source/wayline/blob/main/CONTRIBUTING.md#translations">CONTRIBUTING.md</a> says so). A pull request that updates a language already in the manifest changes only its pack (and the README's languages line if an offered language's whole percentage changes).</p>
   <ol class="steps">
     <li class="step">Be sure nothing is under <b class="ui">Breaks a rule, shown in English</b>.</li>
     <li class="step">Choose <b class="ui">Download for a pull request (de.json)</b>. It is your file in the exact form the project keeps, with the texts you have not translated added as empty pairs. Or use the file <code>sync</code> wrote. Do not edit it afterwards: an editor can add Windows line ends or a byte-order mark.</li>
@@ -276,13 +276,14 @@ i18n: 2 failure(s)</code></pre>
   </ol>
   <h3>Who checks what</h3>
   <ul>
-    <li><b>The reviewers check structure and need not read the language.</b> The pull request changes only that language's pack, with its manifest entry when the language is new. <code>npm run check:i18n</code> is green. Every sensitive and swap line in the job summary is explained. The language's owner has approved.</li>
+    <li><b>The reviewers check structure and need not read the language.</b> The pull request changes only that language's pack, with its manifest entry when the language is new (and the README's languages line if an offered language's whole percentage changes). <code>npm run check:i18n</code> is green. Every sensitive and swap line in the job summary is explained. The language's owner has approved.</li>
     <li><b>The language's owner checks the translation:</b> that it is right, reads well and means what the English means. The checks cannot know that.</li>
   </ul>
   <h3>How a language is offered, and taken off</h3>
   <ul>
-    <li><b>A new language starts with <code>"offered": false</code></b>. A maintainer sets it to <code>true</code> at release time. Only then does the web UI use it for people whose browser asks for it. The setting that lets a person choose a language is not built yet.</li>
-    <li><b>The 80% rule</b> (ADR-189): if a language covers under 80% of the previous release's text at two releases in a row, it stops being offered until it catches up. It stays reachable with <code>?lang=</code>. No release step applies this yet, and there is no language to judge.</li>
+    <li><b>A new language starts with <code>"offered": false</code></b>. A maintainer sets it to <code>true</code> at release time. Only then does the web UI use it for people whose browser asks for it, and list it in <b class="ui">Settings → Account → Language</b> and on the sign-in page. The tag names the browsers it answers: a catalog named with a region (<code>fr-FR</code>) answers requests for that tag, one named by the language alone (<code>fr</code>) answers every request of that language and script, so name it for one region only on purpose. A maintainer then pastes the new line of the README's languages list: <code>node scripts/i18n.mjs report --readme-line</code> prints it and <code>npm run check:i18n</code> fails when it differs.</li>
+    <li><b>The percentage</b> beside a language is the share of the web UI's texts its pack covers at this build, rounded down: 88.9% shows as 88% and 99.9% as 99%, never 100% until every text is translated. The report prints the same figure in each language's <code>coverage</code> line. It counts the texts of the layer; the in-app help and the server's own messages stay in English and are not in it. A text added in English lowers every language until it is translated.</li>
+    <li><b>The 80% rule</b> (ADR-189): if a language covers under 80% of the previous release's text at two releases in a row, it stops being offered until it catches up. It stays reachable with <code>?lang=</code>. The report names any offered language under 80% (<code>offered languages under 80 %</code>), and a test holds a release to it; no release step applies the two-release rule yet.</li>
     <li><b>Right to left</b> is not offered before the layout is ready: the check fails <code>offered: true</code> for such a language.</li>
   </ul>
 </section>
