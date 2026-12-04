@@ -156,6 +156,13 @@ test('api_012 a choice is kept in this browser, reloads the page, and outlasts ?
   await expect(html(page)).toHaveAttribute('lang', 'en');
   expect(await stored(page)).toBe('en');
   await expect(option(page, 'en')).toHaveAttribute('aria-pressed', 'true');
+  // Clicking the already-stored choice while `?lang=` overrides the page still strips `?lang=` and reloads.
+  await page.goto('/?lang=fr-FR#/settings?tab=account');
+  await expect(html(page)).toHaveAttribute('lang', 'fr-FR');
+  await pick(page, 'en');
+  await expect(html(page)).toHaveAttribute('lang', 'en');
+  expect(page.url()).not.toContain('lang=');
+  expect(page.url()).toContain('#/settings?tab=account');
   // The browser's language removes the stored choice.
   await pick(page, 'auto');
   expect(await stored(page)).toBeNull();
@@ -209,8 +216,8 @@ test('api_012 the sign-in page has the setting, readable in a language the reade
     await page.goto('/');
     await expect(html(page)).toHaveAttribute('lang', l.tag);
     await expect(setting(page)).toBeVisible();
-    // Its name reads "Language" in a pack that has not translated it yet (never twice), and "English" is named as it is.
-    await expect(setting(page).locator('.lbl')).toHaveText('Language');
+    // Its name always ends in English "Language" (never duplicated as "Language · Language"), and "English" is named as it is.
+    await expect(setting(page).locator('.lbl')).toHaveText(/^(?:(?!Language$).+ · )?Language$/);
     await expect(option(page, 'en')).toHaveText('English');
     await pick(page, 'en');
     await expect(html(page)).toHaveAttribute('lang', 'en');
