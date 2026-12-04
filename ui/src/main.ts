@@ -5,9 +5,12 @@ import { installFormat, makeFormat } from './lib/format';
 import { earlyCalls, install, load, tr, type Choice } from './lib/i18n';
 import { DEVPACK_KEY, devpack } from './lib/i18n/devpack';
 import { LOCALES, TEMPLATE } from './lib/i18n/locales.gen';
+import { LOCALE_KEY, languages } from './lib/i18n/setting';
 
 // REQ: API-013 (ADR-190) — this web UI's template, for a test language pack.
 devpack.template = TEMPLATE;
+// REQ: API-012 (ADR-189 amendment) — the languages this build offers, for the language setting.
+languages.table = LOCALES;
 
 // REQ: API-012 (ADR-189) — the language is settled before the page is drawn: `?lang=` (this page
 // load only, never stored), the stored choice, then the browser's languages. A catalog has 4 s to
@@ -24,7 +27,7 @@ async function start() {
   let stored: string | null = null;
   let pack: string | null = null;
   try {
-    stored = localStorage.getItem('wayline.locale');
+    stored = localStorage.getItem(LOCALE_KEY);
     pack = localStorage.getItem(DEVPACK_KEY);
   } catch {
     // Storage blocked: the browser's languages decide.

@@ -16,6 +16,7 @@
   import DomainIcon from '../lib/icons/DomainIcon.svelte';
   import { iconPrefs, setIconPrefs } from '../lib/icons/prefs.svelte';
   import DevPackStub from '../lib/devpack/DevPackStub.svelte';
+  import LanguageSetting from '../lib/components/LanguageSetting.svelte';
   import { tr } from '../lib/i18n';
   import T from '../lib/i18n/T.svelte';
   const { t, tn } = tr('settings');
@@ -527,6 +528,9 @@
           <div><button onclick={startTotp}>{t('Set up two-factor sign-in')}</button></div>
         {/if}
       </section>
+
+      <!-- REQ: API-012 (ADR-189) — the language of this browser's pages (shown when a language other than English is offered). -->
+      <LanguageSetting />
 
       <!-- REQ: OBS-039 (ADR-167) — how this browser draws the mark left of a domain name. -->
       <section class="card stack-card" data-testid="icons-card">
