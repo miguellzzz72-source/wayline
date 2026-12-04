@@ -112,6 +112,9 @@ struct EvictState {
     base_interval: Duration,
     last_evicted: Option<Instant>,
     next_wait: Duration,
+    /// True after an eviction until any connection receives a sign of life; doubling applies only
+    /// while consecutive silent replacements fail to answer.
+    silent_streak: bool,
 }
 
 impl Default for EvictState {
@@ -121,6 +124,7 @@ impl Default for EvictState {
             base_interval: EVICT_BASE_INTERVAL,
             last_evicted: None,
             next_wait: EVICT_BASE_INTERVAL,
+            silent_streak: false,
         }
     }
 }
@@ -195,16 +199,16 @@ impl TrackedConn {
     }
 
     fn has_had_life(&self) -> bool {
-        self.last_life_sent.load(Ordering::Acquire) > 0
+        self.last_life_sent.load(Ordering::Relaxed) > 0
     }
 
     fn has_unanswered(&self) -> bool {
-        self.sent.load(Ordering::Acquire) > self.last_life_sent.load(Ordering::Acquire)
+        self.sent.load(Ordering::Relaxed) > self.last_life_sent.load(Ordering::Relaxed)
     }
 
     fn life_snapshot(&self, qs: &quinn::ConnectionStats) -> LifeSnapshot {
         LifeSnapshot {
-            last_life_sent: self.last_life_sent.load(Ordering::Acquire),
+            last_life_sent: self.last_life_sent.load(Ordering::Relaxed),
             acks: qs.frame_rx.acks,
             streams: qs.frame_rx.stream,
             resets: qs.frame_rx.reset_stream,
@@ -309,6 +313,15 @@ impl Doq {
             .filter(|c| c.conn.close_reason().is_none())
         {
             return Ok((Arc::clone(c), true));
+        }
+        // Any answered connection that closed cleanly (idle or server close) ends a silent
+        // eviction streak so the next unrelated outage starts from the base cooldown.
+        if let Some(prev) = slot.conn.as_ref()
+            && prev.has_had_life()
+        {
+            let mut st = self.evict.lock();
+            st.next_wait = st.base_interval;
+            st.silent_streak = false;
         }
         // REQ: UPS-002 (ADR-213) — a handshake that ended while no query waited for it (they
         // had all run out of time) answers nobody: a failure is dropped and a new handshake
@@ -537,6 +550,7 @@ impl Doq {
             let mut st = self.evict.lock();
             if tracked.has_had_life() {
                 st.next_wait = st.base_interval;
+                st.silent_streak = false;
             }
             if let Some(last) = st.last_evicted
                 && now.saturating_duration_since(last) < st.next_wait
@@ -550,12 +564,12 @@ impl Doq {
             {
                 false
             } else {
-                let had_prev = st.last_evicted.is_some();
                 st.last_evicted = Some(now);
-                if tracked.has_had_life() || !had_prev {
-                    st.next_wait = st.base_interval;
-                } else {
+                if st.silent_streak {
                     st.next_wait = (st.next_wait * 2).min(EVICT_MAX_INTERVAL);
+                } else {
+                    st.next_wait = st.base_interval;
+                    st.silent_streak = true;
                 }
                 true
             }
@@ -652,12 +666,13 @@ fn track(
 /// is `unanswered`; a quiet idle timeout is `idle`; our own close on reload is `unused`;
 /// anything else came from the server (a close, a stateless reset, a protocol error).
 fn ended(e: &quinn::ConnectionError, tracked: &TrackedConn) -> Close {
-    if tracked.evicted.load(Ordering::Acquire) {
-        return Close::Unanswered;
-    }
+    let evicted = tracked.evicted.load(Ordering::Acquire);
     match e {
-        quinn::ConnectionError::TimedOut if tracked.has_unanswered() => Close::Unanswered,
+        quinn::ConnectionError::TimedOut if evicted || tracked.has_unanswered() => {
+            Close::Unanswered
+        }
         quinn::ConnectionError::TimedOut => Close::Idle,
+        quinn::ConnectionError::LocallyClosed if evicted => Close::Unanswered,
         quinn::ConnectionError::LocallyClosed => Close::Unused,
         _ => Close::Server,
     }
@@ -665,8 +680,8 @@ fn ended(e: &quinn::ConnectionError, tracked: &TrackedConn) -> Close {
 
 /// One query on `tracked`, on a stream of its own: the framed query out, the framed answer back.
 async fn ask(tracked: &TrackedConn, framed: &[u8]) -> Result<Vec<u8>, Failed> {
-    let seq = tracked.record_sent();
     let (mut send, mut recv) = tracked.conn.open_bi().await.map_err(|e| lost(&e, io(&e)))?;
+    let seq = tracked.record_sent();
     // A stream the server stopped (`STOP_SENDING`, RFC 9000 §3.5) is its refusal of this query,
     // like a reset: final, a sign of life from the server, and the connection stays in use.
     send.write_all(framed).await.map_err(|e| match &e {
