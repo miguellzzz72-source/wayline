@@ -234,8 +234,20 @@ const CHECKS: Table = {
 // ---- Notes (the clients signal's, a node's history)
 
 const NOTES: Table = {
+  // REQ: OBS-041 (ADR-227) — distinct-clients notes (privacy, not recorded / no key, partial, masked, at least).
   clients_privacy: (p) => (has(p, 'privacyLevel') ? t("Distinct clients aren't kept at query-log privacy level {privacyLevel}", { privacyLevel: n(p.privacyLevel) }) : undefined),
-  clients_not_recorded: () => t("Distinct clients over time aren't recorded yet"),
+  clients_not_recorded: (p) =>
+    p.reason === 'no_key'
+      ? t("Distinct clients aren't recorded: no privacy key is available")
+      : !has(p, 'reason')
+        ? t("Distinct clients over time aren't recorded yet")
+        : undefined,
+  clients_partial: (p) =>
+    has(p, 'nodes', 'of')
+      ? t('Counts cover {nodes} of {of} nodes; slots with traffic on other nodes are lower bounds', { nodes: n(p.nodes), of: n(p.of) })
+      : undefined,
+  clients_masked: () => t('Counts are source addresses, not devices; recent traffic looks masked'),
+  clients_at_least: () => t('Some counts are lower bounds (at least this many distinct clients)'),
   history_older_version: () => t('Older version: no history'),
   history_missing: (p) => (has(p, 'reason') ? t('History missing ({reason})', { reason: missingWord(s(p.reason)) }) : t('History missing')),
 };
@@ -328,4 +340,97 @@ export function estimate(ms: number | null | undefined): string {
   if (e.unit === 's') return t('≈ {n} s', { n: num(e.n) });
   if (e.unit === 'ms') return t('≈ {n} ms', { n: num(e.n) });
   return t('≈ {n} µs', { n: num(e.n) });
+}
+
+// ---- Distinct clients (REQ: OBS-041, ADR-227)
+
+/**
+ * REQ: OBS-041 (ADR-227) — a distinct-clients count in words: exact up to a dozen (where the
+ * sketch is exact or within 1), "about N" past a dozen (standard error at most 3.25 %), and
+ * "N or more" whenever the count is a lower bound (capped, partial, lossy, missing node or
+ * older peer, thinned sets, mixed keys, or multi-node 7 d). `null`: "–".
+ */
+export function clientCount(value: number | null | undefined, orMore = false): string {
+  if (value == null || !Number.isFinite(value)) return '–';
+  if (orMore) return t('{n} or more', { n: num(value) });
+  if (value > 12) return t('about {n}', { n: num(value) });
+  return num(value);
+}
+
+/** Structural slice of `ClientsSignal` needed to format the "Active clients" tile. */
+export interface ClientsSignalLike {
+  available: boolean;
+  active?: number | null;
+  peak?: number | null;
+  saturated?: boolean;
+  masked?: boolean;
+  windowSeconds?: number;
+  orMore?: boolean;
+  note?: Coded | null;
+}
+
+/**
+ * REQ: OBS-041 (ADR-227) — resolves whether `active` and `peak` are individually lower bounds.
+ * On a full 5-minute series (`windowSeconds < 3600`) with `clientsOrMore`, checks the newest
+ * closed slot for `active` and any slot matching `peak` for `peak`, so an earlier capped slot
+ * never marks an exact recent `active` count as "or more". Otherwise (7 d or summary), falls back
+ * to `c.orMore`.
+ */
+export function clientsLowerBounds(
+  c: ClientsSignalLike,
+  series?: { clients?: readonly (number | null)[]; clientsOrMore?: readonly boolean[] } | null,
+): { activeOrMore: boolean; peakOrMore: boolean } {
+  const fallback = !!c.orMore;
+  const vals = series?.clients;
+  const flags = series?.clientsOrMore;
+  if (!vals || !flags || flags.length === 0) {
+    return { activeOrMore: fallback, peakOrMore: fallback };
+  }
+  let peakOrMore = false;
+  if (c.peak != null) {
+    let foundPeak = false;
+    for (let i = 0; i < vals.length; i++) {
+      if (vals[i] === c.peak) {
+        foundPeak = true;
+        if (flags[i]) peakOrMore = true;
+      }
+    }
+    if (!foundPeak) peakOrMore = fallback;
+  }
+  let activeOrMore = fallback;
+  if (c.active != null && (c.windowSeconds ?? 300) < 3600) {
+    for (let i = vals.length - 1; i >= 0; i--) {
+      if (vals[i] != null) {
+        if (vals[i] === c.active) activeOrMore = !!flags[i];
+        break;
+      }
+    }
+  }
+  return { activeOrMore, peakOrMore };
+}
+
+/** REQ: OBS-041 (ADR-227) — chooses the "Active clients" tile's headline value and sub-lines. */
+export function clientsTile(
+  c: ClientsSignalLike,
+  series?: { clients?: readonly (number | null)[]; clientsOrMore?: readonly boolean[] } | null,
+): { value: string; subs: Said[] } {
+  if (!c.available) {
+    return { value: '–', subs: c.note ? [say(c.note, 'note')] : [] };
+  }
+  const { activeOrMore, peakOrMore } = clientsLowerBounds(c, series);
+  const subs: Said[] = [];
+  if (c.active == null) {
+    subs.push({
+      text: c.peak == null ? t('none in last 15 min') : t('none in last 15 min · peak {peak}', { peak: clientCount(c.peak, peakOrMore) }),
+      en: false,
+    });
+  } else {
+    subs.push({
+      text: c.peak == null ? t('now') : t('now · peak {peak}', { peak: clientCount(c.peak, peakOrMore) }),
+      en: false,
+    });
+  }
+  if (c.masked) subs.push({ text: t('addresses, not devices'), en: false });
+  else if (c.note) subs.push(say(c.note, 'note'));
+  return { value: clientCount(c.active, activeOrMore), subs };
 }
