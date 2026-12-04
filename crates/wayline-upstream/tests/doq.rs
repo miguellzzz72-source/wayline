@@ -943,13 +943,13 @@ async fn ups_002_doq_overlapping_timeouts_do_not_evict() {
     assert_eq!(closed(&up, Close::Unanswered), 0, "{s:?}");
 }
 
-/// REQ: UPS-002, UPS-008 (ADR-235) — server stream resets are a sign of life and keep the
-/// connection open (negative test N4).
+/// REQ: UPS-002, UPS-008 (ADR-235) — server stream resets are a sign of life, keep the
+/// connection open, and let a subsequent idle close stay `idle` rather than `unanswered` (N4).
 #[tokio::test]
 async fn ups_002_doq_server_stream_resets_keep_the_connection() {
     let c = cert();
     let srv = doq_server(&c, Behave::ResetEveryStream, None);
-    let up = upstream(&c, srv.addr);
+    let up = upstream_idle(&c, srv.addr, Duration::from_millis(250));
     up.set_doq_evict_timings(Duration::from_millis(50), Duration::from_millis(200));
 
     for _ in 0..3 {
@@ -959,6 +959,12 @@ async fn ups_002_doq_server_stream_resets_keep_the_connection() {
     let s = up.connections().snapshot();
     assert_eq!(s.opened, 1, "stream resets keep the connection: {s:?}");
     assert_eq!(closed(&up, Close::Unanswered), 0, "{s:?}");
+    assert!(
+        wait_until(Duration::from_secs(3), || closed(&up, Close::Idle) == 1).await,
+        "after server resets, idle close stays idle (record_life ran): {:?}",
+        up.connections().snapshot()
+    );
+    assert_eq!(closed(&up, Close::Unanswered), 0);
 }
 
 async fn trigger_silent_evict(
@@ -1028,7 +1034,8 @@ async fn ups_002_doq_eviction_rate_limit_doubles_backoff() {
     );
 
     // An answer on the replacement connection resets the eviction backoff back to base_interval
-    // (350 ms) instead of the doubled 1,400 ms wait.
+    // (350 ms) instead of the doubled 1,400 ms wait from `t3`: total time from `t3` must stay
+    // well below 1,400 ms (cannot pass if backoff failed to reset).
     down.store(false, Ordering::SeqCst);
     assert!(ask(&up).await.is_ok());
     assert_eq!(srv.seen.conns.load(Ordering::SeqCst), 4);
@@ -1044,9 +1051,11 @@ async fn ups_002_doq_eviction_rate_limit_doubles_backoff() {
         let _ = up.exchange(&question(), Duration::from_millis(70)).await;
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    let gap_after_answer = Instant::now().saturating_duration_since(t_reset_start);
+    let t4 = Instant::now();
+    let since_t3 = t4.saturating_duration_since(t3);
+    let since_answer = t4.saturating_duration_since(t_reset_start);
     assert!(
-        gap_after_answer < Duration::from_millis(1200),
-        "backoff should have reset after an answer (got {gap_after_answer:?})"
+        since_t3 < Duration::from_millis(1250) && since_answer < Duration::from_millis(700),
+        "backoff should have reset after an answer (since_t3={since_t3:?}, since_answer={since_answer:?})"
     );
 }
