@@ -4879,3 +4879,31 @@ REQ: CLU-009, OBS-015.
 **Verification:** `wayline-config`, `tests/config.rs`: `clu_009_site_env_reads_the_variables` (the required flag), `clu_009_a_required_flag_that_is_not_a_boolean_is_warned`. `readiness.rs`: `clu_009_a_missing_required_site_keeps_the_node_unready`. `site_scope.rs`: `clu_009_the_site_variable_says_when_the_node_fell_back` (required). The chart: `deploy/helm/site-test.sh`; on kind (Kubernetes 1.35 or later), `deploy/helm/site-e2e.sh`: the zone label copied onto the pods and announced as their site, the fallback of a pod on a node without it, a site's group applied through that site's pods only, and `required` keeping such a pod unready without a restart. Playwright: `12-health-says.spec.ts` (the required sentence).
 
 REQ: CLU-009, FLT-005, OBS-015.
+
+## ADR-235 — DoQ connections close as `unanswered` on transport silence, with rate-limited eviction and QUIC debug counters (Proposed)
+
+**Context:** ADR-213 left one main gap open: a DoQ connection that stops receiving packets from the server without a close or stateless reset stayed in use until QUIC's idle timer ended it (30 s by default), the close was counted as `idle`, and the timeouts in between could open the circuit breaker and leave the half-open probe reusing the same silent connection. Issue #127 recorded that pattern (`cause="consecutive"` alongside an idle close and a retry). A naive timeout count would evict healthy connections on slow names or short hedged attempts, so eviction must distinguish transport silence from a server that is still acknowledging frames.
+
+**Decision:**
+1. **Unanswered classification (`Close::Unanswered`).** Each DoQ connection tracks two relaxed atomics on the query path (`sent` and `last_life_sent`, updated on every DNS reply, bad reply, `RESET_STREAM`, or `STOP_SENDING`, with no lock and no allocation). A QUIC `TimedOut` while queries went unanswered since the last sign of life, and a connection closed by our silence eviction, are counted as `wayline_upstream_connections_closed_total{reason="unanswered"}` rather than `idle` or `unused`. Quiet idle closes stay `idle`.
+2. **Debug diagnostics.** On timeout (rate-limited to one line per silent streak and at least one silence span apart) and when a DoQ connection ends, when `debug` logging is enabled, log the connection's authenticated QUIC frame and path counters (`tx_stream`, `tx_ping`, `tx_streams_blocked`, `rx_acks`, `rx_stream`, `rx_reset_stream`, `sent_packets`, `lost_packets`, `rtt_ms`, `cwnd`, `black_holes`, `mtu`; never `udp_rx` and never the query name).
+3. **Eviction on transport silence only.** Non-speculative `Outcome::Timeout` attempts on a DoQ connection report the connection id they used after `Health::record_attempt` (not through a future drop guard, so cancelled callers do not count). A connection is closed synchronously when either:
+   - `Health::consecutive_failures() >= 2` (reusing ADR-232's answer-in-between and overlap rules) and non-overlapping timeouts over at least 1 s show no new sign of life (`last_life_sent`, `frame_rx.acks`, `frame_rx.stream`, `frame_rx.reset_stream`, `frame_rx.stop_sending` all unchanged); or
+   - the circuit breaker opens with `cause="consecutive"` while the current connection has at least two non-overlapping timeouts with no sign of life, so the half-open probe opens a fresh connection.
+   Closing synchronously fails in-flight queries with `LocallyClosed`, which triggers the existing ADR-213 single retry on a replacement connection.
+4. **Rate limit and backoff.** Evictions are limited to at most one every 10 s per DoQ upstream, doubling (20 s, 40 s, …, 300 s) when consecutive replacement connections are evicted without answering anything, and resetting to 10 s as soon as a connection receives any sign of life.
+5. **Supersedes** ADR-213's "Not done: closing a DoQ connection that answers nothing" item.
+
+**Alternatives considered:**
+- *Evict on timeout count alone (or a sliding window such as 6 of 10 timeouts).* Evicts healthy connections on slow names, short non-patient attempts, or overlapping burst queries when ACKs are flowing normally.
+- *An RAII drop guard inside `Doq::ask`.* Cannot distinguish attempt timeouts from caller cancellations (`JoinSet` aborts) or speculative DNSSEC prefetch queries.
+- *Rebind the UDP source port, rotate bootstrap addresses, disable PMTUD, or change DoH over HTTP/3 in the same change.* Separate behaviours with independent trade-offs; left out unless diagnostics point to them.
+
+**Consequences:**
+- A DoQ connection that goes silent is replaced after two non-overlapping timeouts spanning at least 1 s (or when `consecutive` opens the breaker), instead of waiting up to `idle_timeout_ms`, and is counted under `reason="unanswered"`.
+- A healthy connection whose server ACKs queries but answers slowly or drops individual streams stays open; its timeouts remain visible in `wayline_upstream_failures_total{kind="timeout"}` and in the `debug` counter lines.
+- The success path adds no lock, no allocation, and two relaxed atomic operations per DoQ exchange; `Connection::stats()` is read only on timeouts or `debug`-enabled connection closes.
+
+**Verification:** `wayline-upstream`, `tests/doq.rs`: `ups_008_doq_idle_timeout_with_unanswered_query_is_counted_unanswered`, `ups_008_doq_quiet_idle_timeout_stays_idle`, `ups_002_doq_a_silent_connection_is_evicted_and_replaced`, `ups_002_doq_breaker_opening_evicts_silent_connection_for_probe`, `ups_002_doq_slow_answers_keep_the_connection`, `ups_002_doq_acked_unanswered_streams_keep_the_connection`, `ups_002_doq_overlapping_timeouts_do_not_evict`, `ups_002_doq_server_stream_resets_keep_the_connection`, `ups_002_doq_eviction_rate_limit_doubles_backoff`. `wayline-upstream`, `src/upstream.rs`: `ups_002_doq_speculative_timeouts_do_not_evict`.
+
+REQ: UPS-002, UPS-006, UPS-008.
