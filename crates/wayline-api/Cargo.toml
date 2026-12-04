@@ -27,9 +27,9 @@ openidconnect = { version = "4.0.1", default-features = false }
 rust-embed = { version = "8.12.0", default-features = false }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.151"
-wayline-store = { version = "0.10.0", path = "../wayline-store" }
+wayline-store = { version = "0.11.0", path = "../wayline-store" }
 # REQ: OBS-017 — trace IDs (already a dependency of wayline-store).
-wayline-telemetry = { version = "0.10.0", path = "../wayline-telemetry" }
+wayline-telemetry = { version = "0.11.0", path = "../wayline-telemetry" }
 # `time`: the overview's answer is worked out within a limit (OBS-045).
 tokio = { version = "1.53.2", features = ["rt", "sync", "time"] }
 tracing = "0.1"
