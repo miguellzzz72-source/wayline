@@ -29,7 +29,7 @@
   const locked = devpack.applied;
 
   function choose(value: string) {
-    if (locked || value === chosen) return;
+    if (locked || (value === chosen && !new URLSearchParams(location.search).has('lang'))) return;
     if (!keep(store, value)) {
       refused = true;
       return;

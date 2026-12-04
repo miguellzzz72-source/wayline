@@ -231,7 +231,8 @@ two rules for a catalog the build shipped, and does for any other.
 
 1. The pull request changes only that language's pack, and for a new language adds its manifest
    entry (`owners`, `dir`, `offered: false`, `since`). An update to a language already in the
-   manifest changes its pack only.
+   manifest changes its pack only, plus the README's languages line if an offered language's whole
+   percentage changes.
 2. `npm run check:i18n` is green: every translation keeps the placeholders, tags and web addresses
    of its English, every structural token (a URL, a path, `[x]`, `=`, `_`, `$`, `|`, a host and port,
    an IP address, a glossary term), every number, and every word `src/locales/verbatim.json` lists

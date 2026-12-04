@@ -185,7 +185,8 @@ placeholders, tags, web addresses, and numbers of its English. The Languages sec
   the line to paste between its markers, and `npm run check:i18n` fails when it differs.
 - **A translation pull request** changes only that language's file and, for a new language, its
   manifest entry (the check fails either one alone). An update to a language already in the manifest
-  changes its pack only. `node scripts/i18n.mjs sync <tag>`, run in `ui/`, writes the file with the
+  changes its pack only (and the README's languages line when an offered language's whole percentage
+  changes). `node scripts/i18n.mjs sync <tag>`, run in `ui/`, writes the file with the
   empty translations to fill in.
 - **Each language has an owner.** The checks and the review look at a translation's structure; the
   language's owner reads the translation itself and approves it.
