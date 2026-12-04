@@ -296,6 +296,26 @@ test('api_012 with a test language pack in use the setting is disabled and says 
   await context.close();
 });
 
+// The pages that reached past the window at 360 px under the pseudo-locale (8-i18n-fit.spec.ts reports them) were
+// measured with the real text of each language: of the pages listed there only this one overflowed, in French, where a
+// switch's label ("Uniquement ceux apparemment générés automatiquement") was kept on one line wider than its card.
+test('api_012 the anomalies page fits at 360 px in French, Russian and Chinese', async ({ browser }) => {
+  for (const tag of ['fr-FR', 'ru-RU', 'zh-Hans']) {
+    const { context, page } = await fresh(browser, { width: 360 });
+    await page.goto(`/?lang=${tag}#/anomalies`);
+    await expect(html(page)).toHaveAttribute('lang', tag);
+    // The switch that was too wide is the last of the page's switches (the "new domains" list's).
+    await expect(page.getByRole('switch').last()).toBeVisible();
+    const over = await page.evaluate(async () => {
+      await document.fonts.ready;
+      for (let i = 0; i < 8; i++) await new Promise<void>((done) => requestAnimationFrame(() => done()));
+      return document.documentElement.scrollWidth - document.documentElement.clientWidth;
+    });
+    expect(over, `${tag}: pixels past the window`).toBe(0);
+    await context.close();
+  }
+});
+
 test('api_012 the setting fits at 360 px in each language, on the sign-in page and in Settings', async ({ browser }) => {
   for (const locale of ['en-US', 'fr-FR', 'ru-RU', 'zh-CN']) {
     for (const where of ['signed-out', 'settings'] as const) {
