@@ -598,7 +598,7 @@ fn obs_041_seven_day_overlays_unflushed_memory_hours() {
         .unwrap();
     let c7 = p7.clients.as_ref().expect("7d part carries clients");
     assert_eq!(c7.step_s, 3600);
-    assert!(c7.sets.is_empty());
+    assert!(c7.sets.is_empty(), "7d never carries per-hour sketches");
     let idx = usize::try_from((mem_hour - c7.first_slot_s) / 3600).unwrap();
     assert!(c7.st[idx] > 0, "unflushed memory hour must appear in 7d");
     assert!(

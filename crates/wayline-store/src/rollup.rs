@@ -3260,9 +3260,7 @@ mod tests {
         assert_eq!(r.put_client_sets(&sets).unwrap(), 0);
 
         let contains_needle = |p: &Path| -> bool {
-            std::fs::read(p)
-                .map(|b| b.windows(needle.len()).any(|w| w == needle))
-                .unwrap_or(false)
+            std::fs::read(p).is_ok_and(|b| b.windows(needle.len()).any(|w| w == needle))
         };
         assert!(
             contains_needle(&path) || contains_needle(&wal),
@@ -3278,7 +3276,7 @@ mod tests {
             !contains_needle(&wal),
             "sketch bytes must be gone from rollups.db-wal after purge"
         );
-        let wal_len = std::fs::metadata(&wal).map(|m| m.len()).unwrap_or(0);
+        let wal_len = std::fs::metadata(&wal).map_or(0, |m| m.len());
         assert_eq!(wal_len, 0, "WAL must be truncated after purge");
     }
 
