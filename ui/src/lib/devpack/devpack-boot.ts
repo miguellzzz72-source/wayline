@@ -93,6 +93,8 @@ export async function boot(value: string, signal: AbortSignal): Promise<Choice |
   record = r;
   held = r ?? out.notice ?? null;
   installed = !late && out.choice !== null;
+  // REQ: API-012 — the language setting is disabled while the pack decides this page's language.
+  devpack.applied = installed;
   devpack.failed = failed;
   if (view.kind !== 'none') {
     devpack.active = true;
