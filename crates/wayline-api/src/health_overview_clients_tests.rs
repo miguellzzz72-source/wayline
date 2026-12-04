@@ -1015,8 +1015,8 @@ fn obs_041_summary_peak_from_two_nodes_sets_signal_or_more() {
     let peak_idx = 100; // 15+ hours ago, well closed
     let last_idx = plan.buckets() - 2; // newest closed 5-minute slot
     let last_s = times[last_idx];
-    let (na_last, seta_last) = section_b64(&k, 0..20, 0);
-    let (nb_last, setb_last) = section_b64(&k, 10..30, 0);
+    let (alpha_last_n, alpha_last_set) = section_b64(&k, 0..20, 0);
+    let (beta_last_n, beta_last_set) = section_b64(&k, 10..30, 0);
 
     let mk = |id: &str, peak_n: u32, last_n: u32, last_set: String| {
         let mut p = part(id);
@@ -1048,8 +1048,8 @@ fn obs_041_summary_peak_from_two_nodes_sets_signal_or_more() {
     let mut i = inputs_range(
         Range::Day,
         vec![
-            ("a", mk("a", 100, na_last, seta_last)),
-            ("b", mk("b", 100, nb_last, setb_last)),
+            ("a", mk("a", 100, alpha_last_n, alpha_last_set)),
+            ("b", mk("b", 100, beta_last_n, beta_last_set)),
         ],
         vec![],
     );
@@ -1272,47 +1272,47 @@ fn obs_041_invalid_sketch_in_merge_falls_back_to_count_with_or_more() {
     let plan = Plan::new(Range::SixHours, NOW);
     let times = plan.times();
     let idx = plan.buckets() - 2;
-    let (na, seta) = section_b64(&k, 0..30, 0);
+    let (alpha_n, alpha_set) = section_b64(&k, 0..30, 0);
 
     let mut pa = part_with_slot_answers("a", &plan, &[idx]);
-    let mut na_vec = vec![0; plan.buckets()];
-    let mut sta = vec![0; plan.buckets()];
-    let mut setsa = vec![String::new(); plan.buckets()];
-    na_vec[idx] = na;
-    sta[idx] = 1;
-    setsa[idx] = seta.clone();
+    let mut alpha_counts = vec![0; plan.buckets()];
+    let mut alpha_states = vec![0; plan.buckets()];
+    let mut alpha_sets = vec![String::new(); plan.buckets()];
+    alpha_counts[idx] = alpha_n;
+    alpha_states[idx] = 1;
+    alpha_sets[idx] = alpha_set.clone();
     pa.clients = Some(PartClients {
         step_s: 300,
         first_slot_s: times[0],
-        n: na_vec,
-        st: sta,
+        n: alpha_counts,
+        st: alpha_states,
         flags: vec![0; plan.buckets()],
-        sets: setsa,
+        sets: alpha_sets,
         thinned: false,
         last: Some(LastClientSlot {
             slot_s: times[idx],
-            n: na,
+            n: alpha_n,
             flags: 0,
-            set: seta,
+            set: alpha_set,
         }),
         why: None,
     });
 
     // Peer B sends a malformed base64 sketch in the series and an oversized sketch in `last`.
     let mut pb = part_with_slot_answers("b", &plan, &[idx]);
-    let mut nb_vec = vec![0; plan.buckets()];
-    let mut stb = vec![0; plan.buckets()];
-    let mut setsb = vec![String::new(); plan.buckets()];
-    nb_vec[idx] = 70;
-    stb[idx] = 1;
-    setsb[idx] = "!!!corrupt-sketch!!!".into();
+    let mut beta_counts = vec![0; plan.buckets()];
+    let mut beta_states = vec![0; plan.buckets()];
+    let mut beta_sets = vec![String::new(); plan.buckets()];
+    beta_counts[idx] = 70;
+    beta_states[idx] = 1;
+    beta_sets[idx] = "!!!corrupt-sketch!!!".into();
     let pb_clients = PartClients {
         step_s: 300,
         first_slot_s: times[0],
-        n: nb_vec,
-        st: stb,
+        n: beta_counts,
+        st: beta_states,
         flags: vec![0; plan.buckets()],
-        sets: setsb,
+        sets: beta_sets,
         thinned: false,
         last: Some(LastClientSlot {
             slot_s: times[idx],

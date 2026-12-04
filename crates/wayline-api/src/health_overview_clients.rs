@@ -298,6 +298,7 @@ fn merge_last(
 
 /// REQ: OBS-041 (ADR-225, ADR-227) — merges all parts' distinct-clients data into the overview
 /// series and `ClientsSignal`.
+#[allow(clippy::too_many_lines)] // privacy gate, series merge, active/peak/orMore, and note in order
 pub(crate) fn assemble_clients(
     range: Range,
     plan: &Plan,

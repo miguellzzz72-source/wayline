@@ -1053,6 +1053,7 @@ mod tests {
     /// its start-time `privacy` argument): raising privacy on a running writer purges stored sets
     /// and skips attaching new ones; lowering it later writes only newly closed sets.
     #[tokio::test]
+    #[allow(clippy::too_many_lines)] // tests both direct spawn and raise->lower cycle
     async fn obs_041_spawn_uses_live_privacy_for_purge_and_stops_writing_sets() {
         use wayline_telemetry::client_key::ClientKey;
         use wayline_telemetry::clients::{Sketch, encode_section};
@@ -1075,10 +1076,10 @@ mod tests {
             encode_section(k.kid(), 0, &s)
         };
         let t_now = now();
-        let old1 = (t_now - 3600) - (t_now - 3600) % SLOT_S;
-        let old2 = old1 + SLOT_S;
-        assert!(db.put_client_set(old1, &make_sec(0..15)).unwrap());
-        assert!(db.put_client_set(old2, &make_sec(0..25)).unwrap());
+        let first_slot = (t_now - 3600) - (t_now - 3600) % SLOT_S;
+        let second_slot = first_slot + SLOT_S;
+        assert!(db.put_client_set(first_slot, &make_sec(0..15)).unwrap());
+        assert!(db.put_client_set(second_slot, &make_sec(0..25)).unwrap());
         assert_eq!(db.client_sets(0, u64::MAX / 2).unwrap().sets.len(), 2);
 
         // 1. Call `spawn` directly with start-time `privacy = 0`, while live hub privacy is 2:
@@ -1096,7 +1097,7 @@ mod tests {
         h_prod.abort();
 
         // 2. Live raise -> no attachment, then lower -> only newly closed slot appears.
-        assert!(db.put_client_set(old1, &make_sec(0..15)).unwrap());
+        assert!(db.put_client_set(first_slot, &make_sec(0..15)).unwrap());
         let h = spawn_with_interval(
             Arc::clone(&db),
             Arc::clone(&src.pipeline),
