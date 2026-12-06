@@ -3000,7 +3000,7 @@
     ["A different response code (SERVFAIL, REFUSED, ...).","Иной код ответа (SERVFAIL, REFUSED, …)."],
     ["Address","Адрес"],
     ["Answer quality","Качество ответов"],
-    ["Answer time over time","Время ответа со временем"],
+    ["Answer time over time","Динамика времени ответа"],
     ["Both had addresses, none in common: CDNs and geo-DNS answer per resolver, usually harmless.","У обо были адреса, но ни одного общего: CDN и geo-DNS отвечают по каждому резолверу, обычно безвредно."],
     ["DNSSEC","DNSSEC"],
     ["Doesn't work: {error}","Не работает: {error}"],
