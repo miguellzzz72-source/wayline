@@ -2342,9 +2342,12 @@ pub struct OutboundConfig {
     /// Send outbound HTTP fetches through this proxy:
     /// `http://[user:password@]host:port` (HTTP CONNECT) or
     /// `socks5://[user:password@]host:port` (SOCKS5; `socks5h` is an alias). The host is an IP
-    /// address or a DNS name; the port is required. Credentials are used for the proxy and never
-    /// logged, shown in the UI, or included in a support package. Omitted: a direct connection.
-    /// Covers the update check (and Check now) and URL list downloads, redirects included.
+    /// address or a DNS name; the port is required. Credentials are sent verbatim (not
+    /// percent-decoded) and are never logged, shown in the UI, or included in a support package.
+    /// Omitted: a direct connection. Covers the update check (and Check now) and URL list
+    /// downloads, redirects included, and updates on reload without a restart. `http://` proxies
+    /// tunnel via `CONNECT`, so `https://` list URLs are recommended (or the proxy must permit
+    /// `CONNECT` on the target port).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub proxy: Option<SafeString>,
 }

@@ -57,6 +57,8 @@ fn ops_004_outbound_proxy_is_validated() {
         "http://:3128",
         "http://proxy.example:0",
         "http://proxy.example:notaport",
+        "http://u@127.0.0.1:3128",
+        "http://:p@127.0.0.1:3128",
         "socks5://u@127.0.0.1:1080",
     ] {
         let errs = load_str(&format!("[outbound]\nproxy = \"{bad}\"\n")).unwrap_err();

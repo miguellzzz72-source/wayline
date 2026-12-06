@@ -77,11 +77,21 @@ impl Proxy {
                 };
                 Ok(Self::Socks5 { host, port, auth })
             }
-            "http" => Ok(Self::HttpConnect {
-                host,
-                port,
-                auth: auth.map(str::to_owned),
-            }),
+            "http" => {
+                let auth = match auth {
+                    Some(a) => {
+                        let (u, _) = a.split_once(':').ok_or_else(|| {
+                            "HTTP proxy credentials look like user:password".to_owned()
+                        })?;
+                        if u.is_empty() {
+                            return Err("HTTP proxy credentials look like user:password".to_owned());
+                        }
+                        Some(a.to_owned())
+                    }
+                    None => None,
+                };
+                Ok(Self::HttpConnect { host, port, auth })
+            }
             other => Err(format!(
                 "proxy scheme `{other}://` isn't supported (http:// or socks5://)"
             )),
@@ -193,11 +203,19 @@ async fn http_connect(
         stream.read_exact(&mut b).await?;
         head.push(b[0]);
     }
-    let line = String::from_utf8_lossy(&head);
-    let status = line.split_whitespace().nth(1).unwrap_or("");
-    if status != "200" {
+    let head_str = String::from_utf8_lossy(&head);
+    let first = head_str.lines().next().unwrap_or("");
+    let mut parts = first.split_whitespace();
+    let version = parts.next().unwrap_or("");
+    let status = parts.next().unwrap_or("");
+    if !version.starts_with("HTTP/1.") || status != "200" {
         return Err(fail(format!(
-            "HTTP proxy answered {status} to CONNECT {target}"
+            "HTTP proxy answered {} to CONNECT {target}",
+            if status.is_empty() {
+                first.trim()
+            } else {
+                status
+            }
         )));
     }
     Ok(())
@@ -231,7 +249,7 @@ async fn socks5(
             stream.write_all(&m).await?;
             let mut a = [0u8; 2];
             stream.read_exact(&mut a).await?;
-            if a[1] != 0 {
+            if a[0] != 1 || a[1] != 0 {
                 return Err(fail("SOCKS5 proxy refused the username or password"));
             }
         }
@@ -344,7 +362,42 @@ mod tests {
         assert!(Proxy::parse("http://127.0.0.1:0").is_err());
         assert!(Proxy::parse("http://:3128").is_err());
         assert!(Proxy::parse("socks5://u@127.0.0.1:1080").is_err());
+        assert!(Proxy::parse("http://u@127.0.0.1:3128").is_err());
+        assert!(Proxy::parse("http://:p@127.0.0.1:3128").is_err());
         assert_eq!(base64(b"user:pass"), "dXNlcjpwYXNz");
+    }
+
+    #[tokio::test]
+    async fn ops_004_http_connect_rejects_non_http_and_socks5_bad_auth_version() {
+        // Non-HTTP response containing "200" must not be accepted as a CONNECT tunnel.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let _ = read_head(&mut s).await;
+            s.write_all(b"JUNK 200 OK\r\n\r\n").await.unwrap();
+        });
+        let proxy = Proxy::parse(&format!("http://{addr}")).unwrap();
+        let stream = TcpStream::connect(addr).await.unwrap();
+        assert!(proxy.tunnel(stream, "updates.example", 443).await.is_err());
+        server.await.unwrap();
+
+        // SOCKS5 RFC 1929 auth reply with wrong version byte (2 != 1) must be rejected.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let mut hello = [0u8; 4];
+            s.read_exact(&mut hello).await.unwrap();
+            s.write_all(&[5, 0x02]).await.unwrap();
+            let mut auth = [0u8; 10];
+            s.read_exact(&mut auth).await.unwrap();
+            s.write_all(&[2, 0]).await.unwrap();
+        });
+        let proxy = Proxy::parse(&format!("socks5://a:bcdefg@{addr}")).unwrap();
+        let stream = TcpStream::connect(addr).await.unwrap();
+        assert!(proxy.tunnel(stream, "updates.example", 443).await.is_err());
+        server.await.unwrap();
     }
 
     #[tokio::test]
