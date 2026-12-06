@@ -54,6 +54,9 @@ pub(crate) const ROUTER: &str = "router";
 /// REQ: DNS-001 (ADR-236) — node-local DNS listening interfaces: one entry, `default`,
 /// restricting this node's wildcard `[[listen]]` entries to the named interfaces.
 pub(crate) const LISTEN_INTERFACES: &str = "listen_interfaces";
+/// REQ: OPS-004, FLT-004 (ADR-240) — `[outbound]` proxy: one entry, `default`, replacing
+/// `[outbound]`. Shared across a cluster.
+pub(crate) const OUTBOUND_PROXY: &str = "outbound_proxy";
 
 /// An API entry for a kind that can override the files (ADR-069): a definition, or the
 /// files' entry of that name left out.
@@ -234,6 +237,8 @@ pub(crate) struct Entries {
     pub(crate) routers: Vec<(String, Ovr<wayline_config::RouterConfig>)>,
     /// REQ: DNS-001 (ADR-236) — node-local DNS listening interfaces (`listen_interfaces`).
     pub(crate) listen_interfaces: Option<ListenInterfaces>,
+    /// REQ: OPS-004, FLT-004 (ADR-240) — `[outbound]` set through the API or UI.
+    pub(crate) outbound_proxy: Option<wayline_config::OutboundConfig>,
 }
 
 /// Where the state database lives.
@@ -330,6 +335,10 @@ pub(crate) fn entries(state: &State) -> Entries {
         kubernetes_map: decode_ovr(state, KUBERNETES_MAP),
         routers: decode_ovr(state, ROUTER),
         listen_interfaces: decode::<ListenInterfaces>(state, LISTEN_INTERFACES)
+            .into_iter()
+            .next()
+            .map(|(_, x)| x),
+        outbound_proxy: decode::<wayline_config::OutboundConfig>(state, OUTBOUND_PROXY)
             .into_iter()
             .next()
             .map(|(_, x)| x),
@@ -783,6 +792,9 @@ fn apply_one_of(cfg: &mut Config, e: &Entries) {
     }
     if let Some(x) = &e.listen_interfaces {
         apply_listen_interfaces(cfg, x);
+    }
+    if let Some(x) = &e.outbound_proxy {
+        cfg.outbound = x.clone();
     }
 }
 
