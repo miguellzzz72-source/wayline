@@ -4930,3 +4930,27 @@ REQ: UPS-002, UPS-006, UPS-008.
 **Verification:** `wayline-config`: `dns_001_listener_interface_validation_and_serialization`; `wayline-net`: `dns_001_bind_to_loopback_interface_and_reject_missing`, `dns_001_discover_host_interfaces`; `wayline`: `dns_001_listener_interface_reload_and_probes`, `api_002_listen_interfaces_managed_override_and_git_toml`; `wayline-api`: `api_001_committed_openapi`; `wayline-support`: `ops_011_every_string_field_of_the_schema_has_a_class`; `ui`: `npm run check`, `npm run check:i18n`, `npm run build`.
 
 REQ: DNS-001, API-002, API-005, OBS-020, OPS-011, CLU-006.
+
+---
+
+## ADR-237 — Built-in lazy-loaded API Explorer under Settings → API tokens (Proposed)
+
+**Context:** GitHub issue #178. Every Wayline node already serves its complete OpenAPI 3.1 document at `GET /api/v1/openapi.json` (ADR-168, 123 paths / 151 operations, every operation carrying a summary and description per `AGT-001`), yet users creating script or agent tokens under **Settings → API tokens** had no in-browser way to explore endpoints or test what a token can access. Meanwhile, the embedded web UI enforces a strict 400 KiB gzipped core bundle budget (`postbuild.mjs`, `API-005`, `API-012`) and an offline-first posture with zero external CDN requests.
+
+**Decision:**
+1. **Zero-dependency, lazy-loaded Svelte component (`ApiExplorerStub.svelte` + `ApiExplorer.svelte` + `openapi.ts`).** Place a collapsed **API explorer** card directly beneath the **API tokens** card in **Settings → API tokens** (plus a one-click **Test in explorer** button on the newly created token notice). Opening it dynamically imports `ApiExplorer.svelte` (~11.4 KiB gzipped JS+CSS) and fetches `/api/v1/openapi.json` once into module memory. Zero new npm dependencies and zero Rust binary/image growth.
+2. **Isolated Bearer-token testing.** The explorer supports either the current browser session (`credentials: 'same-origin'` + `X-CSRF-Token`) or an in-memory pasted API token (`credentials: 'omit'` + `Authorization: Bearer <token>`). Omitting cookies ensures requests test only the token's own role, agent scopes, group filter, and rate limit rather than silently falling back to the browser's session cookie. The explorer uses a direct `fetch()` wrapper rather than `api.ts`'s `call()` so `401` on a bad or revoked token never signs the user out of the web UI. Tokens are never written to `localStorage`, `sessionStorage`, or URL fragments, and `curl` snippets redact secrets (`$WAYLINE_TOKEN`).
+3. **Wayline-native safety & response handling.** Operations with a `dryRun` parameter default `dryRun=true`; live mutating requests without `dryRun` require an explicit two-step inline confirmation. Optional headers (`X-Wayline-Reason`, `If-Match`, `Idempotency-Key` with generator) and cycle-safe schema-derived JSON templates are built in. Responses handle `application/problem+json` (highlighting `code`, `detail`, `hint`), pretty JSON, bounded `text/event-stream` previews with a Stop button, and `application/gzip`/`application/octet-stream` downloads cleanly.
+
+**Alternatives considered:**
+- *Bundling Swagger UI, Scalar, or Redoc.* Each exceeds 200–350 KiB gzipped (breaking the 400 KiB core UI budget), pulls dozens of transitive npm dependencies, and lacks Wayline-specific `dryRun=true` defaults, `X-Wayline-Reason`, and Bearer-vs-session cookie isolation.
+- *Loading a viewer from a public CDN.* Breaks offline/air-gapped LAN installs and violates the zero-external-network design.
+
+**Consequences:**
+- Core UI stays within the 400 KiB gzipped budget (~382 KiB) with zero added dependencies and zero initial page-load cost until opened.
+- Users can verify newly minted user and agent tokens immediately without leaving the Settings page.
+
+**Verification:** `ui`: `npm run check`, `npm run check:help`, `npm run check:i18n`, `npm run build`, and Playwright `13-api-explorer.spec.ts`; `docs/index.py --check`, `site/build.py --check`, `spec/trace.py --check`.
+
+REQ: API-001, API-005, API-012, AGT-001, AGT-002, AGT-004, DOC-006.
+

@@ -31,6 +31,11 @@ export function setCsrf(token: string | undefined) {
   csrf = token;
 }
 
+/** Reads the current session's CSRF token (for the built-in API explorer). */
+export function getCsrf(): string | undefined {
+  return csrf;
+}
+
 /** Called when a request finds the session gone (expired, signed out elsewhere). */
 export function whenSignedOut(f: () => void) {
   onSignedOut = f;
