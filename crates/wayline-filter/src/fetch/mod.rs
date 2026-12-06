@@ -266,6 +266,11 @@ impl Fetcher {
         }
     }
 
+    /// REQ: OPS-004, FLT-004 (ADR-240) — updates the outbound proxy used by future downloads.
+    pub fn set_proxy(&self, proxy: Option<Proxy>) {
+        self.client.set_proxy(proxy);
+    }
+
     pub fn store(&self) -> &Store {
         &self.store
     }

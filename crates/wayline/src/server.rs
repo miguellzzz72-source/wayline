@@ -2064,12 +2064,11 @@ pub(crate) async fn serve(files: Vec<PathBuf>, cfg: Config) -> io::Result<()> {
     crate::drill::spawn(Arc::clone(&sources), http_stopped.clone());
     // REQ: CLU-011 (T8.1) — warm the cache from the cluster's hot names.
     tokio::spawn(crate::warm::run(Arc::clone(&sources), http_stopped.clone()));
-    // REQ: OPS-004 (ADR-046) — a daily check of the signed release index (off: nothing leaves).
+    // REQ: OPS-004 (ADR-046, ADR-240) — a daily check of the signed release index (off: nothing leaves).
+    let update_sources = Arc::clone(&sources);
     tokio::spawn(crate::updates::run(
         Arc::clone(&sources.update),
-        cfg.updates.check,
-        cfg.updates.index_url.as_ref().map(ToString::to_string),
-        cfg.outbound.proxy.as_ref().map(ToString::to_string),
+        move || update_sources.config.load_full(),
         http_stopped.clone(),
     ));
     start_http(&cfg, &sources, &http_stopped).await?;

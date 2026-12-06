@@ -743,14 +743,21 @@ fn proxy_url(s: &str) -> Result<(), &'static str> {
         Some((a, h)) => (Some(a), h),
         None => (None, rest),
     };
-    if matches!(scheme.as_str(), "socks5" | "socks5h")
-        && let Some(a) = auth
-    {
-        let (u, p) = a
-            .split_once(':')
-            .ok_or("SOCKS5 proxy credentials look like user:password")?;
-        if u.is_empty() || p.is_empty() || u.len() > 255 || p.len() > 255 {
-            return Err("SOCKS5 proxy credentials are user:password, 1 to 255 bytes each");
+    if let Some(a) = auth {
+        if matches!(scheme.as_str(), "socks5" | "socks5h") {
+            let (u, p) = a
+                .split_once(':')
+                .ok_or("SOCKS5 proxy credentials look like user:password")?;
+            if u.is_empty() || p.is_empty() || u.len() > 255 || p.len() > 255 {
+                return Err("SOCKS5 proxy credentials are user:password, 1 to 255 bytes each");
+            }
+        } else {
+            let (u, _) = a
+                .split_once(':')
+                .ok_or("HTTP proxy credentials look like user:password")?;
+            if u.is_empty() {
+                return Err("HTTP proxy credentials look like user:password");
+            }
         }
     }
     let (host, port) = if let Some(v6) = hostport.strip_prefix('[') {

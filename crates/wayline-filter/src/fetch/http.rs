@@ -5,7 +5,7 @@
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError, RwLock};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -94,9 +94,10 @@ impl HttpError {
 
 impl std::fmt::Debug for Client {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let proxy = self.proxy.read().unwrap_or_else(PoisonError::into_inner);
         f.debug_struct("Client")
             .field("user_agent", &self.user_agent)
-            .field("proxy", &self.proxy)
+            .field("proxy", &*proxy)
             .finish_non_exhaustive()
     }
 }
@@ -113,8 +114,8 @@ pub struct Client {
     /// ([`Client::with_server_name`]).
     server_name: Option<String>,
     /// REQ: OPS-004 (ADR-240) — an outbound proxy for every request this client makes
-    /// ([`Client::with_proxy`]); none by default.
-    proxy: Option<super::proxy::Proxy>,
+    /// ([`Client::with_proxy`], updated live on reload via [`Client::set_proxy`]); none by default.
+    proxy: Arc<RwLock<Option<super::proxy::Proxy>>>,
 }
 
 /// REQ: API-002, AGT-009 (review 06 q5) — addresses no list or integration needs and a
@@ -159,7 +160,7 @@ impl Client {
             ),
             link_local: false,
             server_name: None,
-            proxy: None,
+            proxy: Arc::new(RwLock::new(None)),
         })
     }
 
@@ -185,9 +186,15 @@ impl Client {
     /// SOCKS5 proxy). The update check and the list fetcher set this from `[outbound] proxy`; other callers leave
     /// it unset and connect directly.
     #[must_use]
-    pub fn with_proxy(mut self, proxy: Option<super::proxy::Proxy>) -> Self {
-        self.proxy = proxy;
+    pub fn with_proxy(self, proxy: Option<super::proxy::Proxy>) -> Self {
+        self.set_proxy(proxy);
         self
+    }
+
+    /// REQ: OPS-004, FLT-004 (ADR-240) — updates the outbound proxy for subsequent requests
+    /// (used on config reload and cluster sync so the list fetcher doesn't need a restart).
+    pub fn set_proxy(&self, proxy: Option<super::proxy::Proxy>) {
+        *self.proxy.write().unwrap_or_else(PoisonError::into_inner) = proxy;
     }
 
     /// The TLS name for a connection to `bare_host`.
@@ -267,7 +274,7 @@ impl Client {
             ),
             link_local: false,
             server_name: None,
-            proxy: None,
+            proxy: Arc::new(RwLock::new(None)),
         })
     }
 
@@ -485,7 +492,12 @@ impl Client {
         // name itself (so no lookup of it leaks here). A literal link-local target is still
         // refused; a name is left to the proxy, as a SOCKS5 proxy may resolve what this host
         // cannot.
-        if let Some(proxy) = &self.proxy {
+        let proxy = self
+            .proxy
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        if let Some(proxy) = proxy {
             if !self.link_local && host.parse::<IpAddr>().is_ok_and(link_local) {
                 return Err(HttpError::fatal(format!(
                     "{host} is a link-local or cloud-metadata address: refused (set [filter] allow_link_local_urls = true for a list hosted there)"
@@ -499,11 +511,11 @@ impl Client {
                 Ok(Ok(s)) => Ok(s),
                 Ok(Err(e)) => Err(HttpError::retry(format!(
                     "proxy {}: {e}",
-                    proxy_debug_host(proxy)
+                    proxy_debug_host(&proxy)
                 ))),
                 Err(_) => Err(HttpError::retry(format!(
                     "proxy {}: the tunnel timed out",
-                    proxy_debug_host(proxy)
+                    proxy_debug_host(&proxy)
                 ))),
             };
         }
