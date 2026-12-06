@@ -3617,6 +3617,9 @@ Logs go to stderr. Set the level with `WAYLINE_LOG` (`error`, `warn`, `info` (de
 | Malformed (bad name, QDCOUNT ≠ 1, bad OPT, …) | FORMERR |
 | EDNS version > 0 | BADVERS with an OPT record of version 0 (RFC 6891) |
 | No upstream group applies (none configured) | REFUSED + EDE 14 "no upstreams configured" |
+| Upstream answer carries an EDE (RFC 8914) | Forwarded with the upstream's numeric EDE info code only (no extra text, no other upstream EDNS options), for EDNS clients on both misses and cache hits |
 | Shorter than a DNS header, or a response (QR=1) | Silently dropped |
+
+When an upstream attaches an Extended DNS Error to its answer — whether a failure such as `SERVFAIL` with EDE 6 (`DNSSEC Bogus`) or a non-error answer such as `NXDOMAIN`/`NOERROR` with EDE 15 (`Blocked`) or EDE 17 (`Filtered`) — Wayline passes only the numeric info code on to clients that sent EDNS, without the upstream's extra text or any other upstream EDNS options. Cached answers (including 5-second cached `SERVFAIL`s) keep the code; clients without EDNS receive no OPT record or EDE; and Wayline's own EDE codes (such as EDE 3 on stale answers, EDE 6/7/8/10 on local DNSSEC failures, or EDE 15/17 on local blocks) always take precedence.
 
 Responses larger than the client's UDP limit are truncated (TC=1) so the client retries over TCP. TCP follows RFC 7766: pipelined queries, answers in completion order, a 10-second idle timeout, at most 64 outstanding queries per connection, and at most 1024 connections.

@@ -7,8 +7,8 @@ use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use wayline_proto::{
-    EdnsOut, FlagBit, HEADER_LEN, NameBuf, Query, append_opt, header, patch_ttls_packed, rcode,
-    read_name, records, set_ttls, set_ttls_packed, summarize,
+    EdnsOut, FlagBit, HEADER_LEN, NameBuf, Query, append_opt, ede_from_opt_rdata, header,
+    patch_ttls_packed, rcode, read_name, records, set_ttls, set_ttls_packed, summarize,
 };
 
 use crate::CachePolicy;
@@ -33,8 +33,14 @@ pub(crate) struct Entry {
     /// Seconds the entry is fresh for.
     pub(crate) ttl: u32,
     pub(crate) hits: u32,
+    /// REQ: DNS-013, DNS-005 (ADR-242) — first Extended DNS Error info code from the upstream's
+    /// OPT record (code only; extra text is never stored). Fits in existing struct padding.
+    pub(crate) ede: Option<u16>,
     pub(crate) prefetch_signaled: bool,
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<Entry>() == 40);
 
 /// The reference point for `Entry::inserted`. Set a month back where the clock allows, so an
 /// entry restored from disk with an age (warm start) still fits after it.
@@ -61,6 +67,7 @@ pub(crate) fn expires(e: &Entry) -> u32 {
 
 impl Entry {
     /// Packs the parts into one allocation. `None` if a part is too large to describe.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         name: &[u8],
         wire: &[u8],
@@ -69,6 +76,7 @@ impl Entry {
         inserted: u32,
         ttl: u32,
         hits: u32,
+        ede: Option<u16>,
     ) -> Option<Self> {
         let mut data = Vec::with_capacity(offsets.len() * 2 + name.len() + wire.len());
         for o in offsets {
@@ -84,6 +92,7 @@ impl Entry {
             inserted,
             ttl,
             hits,
+            ede,
             prefetch_signaled: false,
         })
     }
@@ -104,7 +113,7 @@ impl Entry {
         (min_ttl, cap): (u32, u32),
     ) -> Option<Self> {
         let inserted = tenths(now).checked_sub(age_secs.checked_mul(10)?)?;
-        let mut e = Self::new(name, wire, offsets, question_end, inserted, ttl, hits)?;
+        let mut e = Self::new(name, wire, offsets, question_end, inserted, ttl, hits, None)?;
         let start = e.wire_start();
         for &off in offsets {
             let at = start + usize::from(off);
@@ -291,6 +300,7 @@ fn finish(
     let mut offsets = Vec::new();
     let mut ttls = Vec::new();
     let mut seen_opt = false;
+    let mut ede = None;
     for r in records(resp).map_err(|_| Uncacheable::Malformed)? {
         let r = r.map_err(|_| Uncacheable::Malformed)?;
         if seen_opt {
@@ -299,6 +309,9 @@ fn finish(
         if r.is_opt() {
             seen_opt = true;
             arcount = arcount.saturating_sub(1);
+            // REQ: DNS-013, DNS-005 (ADR-242) — keep only the numeric EDE info code from the
+            // upstream's OPT record; extra text and all other EDNS options are discarded.
+            ede = ede_from_opt_rdata(r.rdata(resp));
             continue;
         }
         end = r.rdata_off + usize::from(r.rdlen);
@@ -313,6 +326,7 @@ fn finish(
         tenths(now),
         ttl,
         0,
+        ede,
     )
     .ok_or(Uncacheable::Malformed)?;
     let start = entry.wire_start();
@@ -394,7 +408,18 @@ pub(crate) fn write(
         }
     }
     match &client.edns {
-        Some(edns) => append_opt(out, len, edns).ok(),
+        Some(edns) => {
+            // REQ: DNS-013, DNS-005 (ADR-242) — pass on the cached upstream EDE info code (code
+            // only, empty extra text) to EDNS clients unless Wayline already set its own EDE
+            // (e.g. EDE 3 Stale Answer).
+            let mut edns = *edns;
+            if edns.ede.is_none()
+                && let Some(code) = e.ede
+            {
+                edns.ede = Some((code, ""));
+            }
+            append_opt(out, len, &edns).ok()
+        }
         None => Some(len),
     }
 }
