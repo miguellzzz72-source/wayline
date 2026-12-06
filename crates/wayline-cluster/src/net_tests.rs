@@ -2660,7 +2660,7 @@ fn clu_001_a_peer_with_an_open_stream_is_never_forgotten() {
     stream_ended(&c, "streaming");
     stream_ended(&c, "gone");
     let (tx, rx) = tokio::sync::mpsc::channel::<Frame>(1);
-    c.outbox.lock().unwrap().insert("streaming".into(), tx);
+    c.register_outbox("streaming", c.next_stream_id(), tx);
     let later = after_the_up_window();
     assert_eq!(
         c.forget_stray_peers_at(&c.identity.reload(), later),
@@ -2691,7 +2691,7 @@ fn clu_002_a_witness_is_reachable_but_serves_no_reads() {
     let mut rxs = Vec::new();
     for peer in ["replica-b", "witness-w"] {
         let (tx, rx) = tokio::sync::mpsc::channel::<Frame>(1);
-        c.outbox.lock().unwrap().insert(peer.into(), tx);
+        c.register_outbox(peer, c.next_stream_id(), tx);
         rxs.push(rx);
     }
     let mut reachable = c.reachable_peers();
@@ -2754,7 +2754,7 @@ fn clu_002_who_is_a_witness_follows_the_registry_as_it_is_now() {
     let mut rxs = Vec::new();
     for peer in ["replica-b", "witness-w"] {
         let (tx, rx) = tokio::sync::mpsc::channel::<Frame>(1);
-        c.outbox.lock().unwrap().insert(peer.into(), tx);
+        c.register_outbox(peer, c.next_stream_id(), tx);
         rxs.push(rx);
         meet(&c, peer, false);
     }
@@ -3201,6 +3201,7 @@ async fn clu_001_a_role_change_resends_hello_on_open_streams() {
         tx,
         EchoSlot::default(),
         Some("peer-b".into()),
+        c.next_stream_id(),
     ));
     let mut frames = Frames::new(body);
     let first = frames
@@ -4245,4 +4246,75 @@ async fn clu_001_the_named_primary_is_tried_before_a_link_to_another_flagged_pri
     assert_eq!(urls.first(), Some(&p_url), "{urls:?}");
     assert!(urls.contains(&x_url), "{urls:?}");
     stop_tx.send(true).unwrap();
+}
+
+// REQ: CLU-001, CLU-002 (GitHub issue #175) — a peer that holds both an inbound stream and an
+// outbound stream keeps the first stream in the outbox when the second stream opens and later
+// closes: `reachable_peers` still includes it, `call` routes over the surviving stream, and
+// closing the second stream does not clear `connected`.
+#[tokio::test]
+async fn clu_001_second_stream_closing_keeps_first_stream_in_outbox() {
+    let (c, _dir) = lone_replica(true);
+    meet(&c, "pi", false);
+
+    // 1. First stream (e.g. replica's inbound link) registers its sender.
+    let s1 = c.next_stream_id();
+    let (tx1, mut rx1) = tokio::sync::mpsc::channel::<Frame>(8);
+    c.register_outbox("pi", s1, tx1);
+    // 2. Second stream (e.g. primary's outbound link failing over to pi) also registers.
+    let s2 = c.next_stream_id();
+    let (tx2, rx2) = tokio::sync::mpsc::channel::<Frame>(8);
+    c.register_outbox("pi", s2, tx2);
+    assert_eq!(c.reachable_peers(), vec!["pi".to_owned()]);
+
+    // 3. Second stream ends (even before its writer drops rx2): unregistering s2 keeps s1 live.
+    c.unregister_outbox(s2);
+    drop(rx2);
+    c.prune_outbox();
+
+    // 4. First stream is still live: peer stays reachable and `call` delivers on rx1.
+    assert_eq!(c.reachable_peers(), vec!["pi".to_owned()]);
+    assert!(c.has_open_stream("pi"));
+
+    let c2 = Arc::clone(&c);
+    let call_task = tokio::spawn(async move {
+        c2.call("pi", "ping", b"hi".to_vec(), Duration::from_secs(2))
+            .await
+    });
+    let req_frame = rx1
+        .recv()
+        .await
+        .expect("RPC sent on surviving first stream");
+    let Some(Body::RpcRequest(req)) = req_frame.body else {
+        panic!("expected RpcRequest frame");
+    };
+    assert_eq!(req.kind, "ping");
+    // Answer the RPC so `call` finishes cleanly.
+    let mut peer = Some("pi".to_owned());
+    let echo = EchoSlot::default();
+    c.on_frame(
+        &mut peer,
+        Frame {
+            body: Some(Body::RpcResponse(RpcResponse {
+                id: req.id,
+                body: b"pong".to_vec(),
+                error: String::new(),
+            })),
+        },
+        "inbound",
+        &echo,
+    )
+    .unwrap();
+    let answer = call_task.await.unwrap().unwrap();
+    assert_eq!(answer, b"pong");
+
+    // Once the first stream closes too, the peer leaves `reachable_peers` and `call` fails fast.
+    drop(rx1);
+    c.prune_outbox();
+    assert_eq!(c.reachable_peers(), Vec::<String>::new());
+    let err = c
+        .call("pi", "ping", Vec::new(), Duration::from_secs(1))
+        .await
+        .unwrap_err();
+    assert!(err.contains("no stream to pi"), "{err}");
 }

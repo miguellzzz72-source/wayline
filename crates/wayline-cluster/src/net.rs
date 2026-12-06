@@ -834,6 +834,21 @@ const MAX_BLOB: usize = 256 << 20;
 /// Blobs fetched at once.
 const FETCH_PARALLEL: usize = 8;
 
+/// One live stream's RPC sender in [`Cluster::outbox`]: `(stream_id, sender)`.
+type OutboxEntry = (u64, tokio::sync::mpsc::Sender<Frame>);
+
+/// Active RPC senders per peer, keyed by node ID.
+type OutboxMap = HashMap<String, Vec<OutboxEntry>>;
+
+/// Removes a stream's outbox entry on drop when `write_frames` exits.
+struct UnregisterOnDrop(Arc<Cluster>, u64);
+
+impl Drop for UnregisterOnDrop {
+    fn drop(&mut self) {
+        self.0.unregister_outbox(self.1);
+    }
+}
+
 /// A node's cluster runtime: identity, peers, and its own reported state.
 #[derive(Debug)]
 pub struct Cluster {
@@ -885,8 +900,12 @@ pub struct Cluster {
     fence: Mutex<()>,
     /// `gitops` or `file`: how this node's own configuration is managed (ADR-048).
     config_source: Mutex<String>,
-    /// Extra frames to send on the stream to each peer (RPC), by peer node ID.
-    outbox: Mutex<HashMap<String, tokio::sync::mpsc::Sender<Frame>>>,
+    /// Active RPC senders per peer (`(stream_id, sender)`, newest last). A peer can briefly hold
+    /// both an inbound and an outbound stream at once (CLU-001, GitHub issue #175): tagging each
+    /// sender with its stream ID lets a closing stream remove only itself without stranding any
+    /// other still-open stream.
+    outbox: Mutex<OutboxMap>,
+    next_stream: std::sync::atomic::AtomicU64,
     /// RPCs awaiting an answer, by request ID.
     pending: Mutex<PendingCalls>,
     next_rpc: std::sync::atomic::AtomicU64,
@@ -956,6 +975,7 @@ impl Cluster {
             fence: Mutex::new(()),
             config_source: Mutex::new("file".into()),
             outbox: Mutex::new(HashMap::new()),
+            next_stream: std::sync::atomic::AtomicU64::new(1),
             withheld: Mutex::new(std::collections::HashSet::new()),
             ephemeral: std::sync::atomic::AtomicBool::new(false),
             joins: Mutex::new(std::collections::VecDeque::new()),
@@ -1627,13 +1647,74 @@ impl Cluster {
         let _ = self.rpc_handler.set(HandlerSlot(h));
     }
 
+    /// Allocates a unique ID for a cluster stream pair (`read_frames` + `write_frames`).
+    pub(crate) fn next_stream_id(&self) -> u64 {
+        self.next_stream
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Records a stream's RPC sender for `peer`, keeping any other live senders intact so a
+    /// closing duplicate stream never strands an open stream without an outbox entry
+    /// (REQ: CLU-001, CLU-002; GitHub issue #175).
+    pub(crate) fn register_outbox(
+        &self,
+        peer: &str,
+        stream_id: u64,
+        tx: tokio::sync::mpsc::Sender<Frame>,
+    ) {
+        let mut outbox = self.outbox.lock().unwrap_or_else(PoisonError::into_inner);
+        let list = outbox.entry(peer.to_owned()).or_default();
+        list.retain(|(id, s)| *id != stream_id && !s.is_closed());
+        list.push((stream_id, tx));
+    }
+
+    /// Removes `stream_id`'s sender (plus any closed senders) from the outbox, leaving any other
+    /// live stream for the same peer intact.
+    pub(crate) fn unregister_outbox(&self, stream_id: u64) {
+        let mut outbox = self.outbox.lock().unwrap_or_else(PoisonError::into_inner);
+        outbox.retain(|_, list| {
+            list.retain(|(id, s)| *id != stream_id && !s.is_closed());
+            !list.is_empty()
+        });
+    }
+
+    /// Drops closed senders from the outbox, removing a peer only once none remain live.
+    pub(crate) fn prune_outbox(&self) {
+        let mut outbox = self.outbox.lock().unwrap_or_else(PoisonError::into_inner);
+        outbox.retain(|_, list| {
+            list.retain(|(_, s)| !s.is_closed());
+            !list.is_empty()
+        });
+    }
+
+    /// Returns the newest live RPC sender for `peer`, pruning any closed senders along the way.
+    fn outbox_sender(&self, peer: &str) -> Option<tokio::sync::mpsc::Sender<Frame>> {
+        let mut outbox = self.outbox.lock().unwrap_or_else(PoisonError::into_inner);
+        let list = outbox.get_mut(peer)?;
+        list.retain(|(_, s)| !s.is_closed());
+        let sender = list.last().map(|(_, s)| s.clone());
+        if list.is_empty() {
+            outbox.remove(peer);
+        }
+        sender
+    }
+
+    /// Whether `peer` still has at least one live stream sender registered in the outbox.
+    fn has_open_stream(&self, peer: &str) -> bool {
+        self.outbox_sender(peer).is_some()
+    }
+
     /// Peers with an open stream (their node IDs). A stream whose write side has ended is
     /// dropped here: the read side ends first, and it purges before the writer notices, so a
     /// peer that left would otherwise stay listed (and show up as a node that didn't answer).
     pub fn reachable_peers(&self) -> Vec<String> {
-        let mut outbox = self.outbox.lock().unwrap_or_else(PoisonError::into_inner);
-        outbox.retain(|_, tx| !tx.is_closed());
-        outbox.keys().cloned().collect()
+        self.prune_outbox();
+        self.outbox
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .keys()
+            .cloned()
+            .collect()
     }
 
     /// REQ: CLU-002 (ADR-056) — the node IDs the registry marks as witnesses. A witness only
@@ -1682,11 +1763,7 @@ impl Cluster {
         timeout: Duration,
     ) -> Result<Vec<u8>, String> {
         let tx = self
-            .outbox
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(peer)
-            .cloned()
+            .outbox_sender(peer)
             .ok_or_else(|| format!("no stream to {peer}"))?;
         let id = self
             .next_rpc
@@ -1736,13 +1813,7 @@ impl Cluster {
 
     /// Answers an RPC from a peer on its stream.
     fn on_rpc(self: &Arc<Self>, peer: &str, req: RpcRequest) {
-        let Some(tx) = self
-            .outbox
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(peer)
-            .cloned()
-        else {
+        let Some(tx) = self.outbox_sender(peer) else {
             return;
         };
         let handler = self.rpc_handler.get().map(|h| Arc::clone(&h.0));
@@ -2799,6 +2870,7 @@ async fn read_frames(
     via: &'static str,
     echo: &EchoSlot,
     switch: Option<&Notify>,
+    stream_id: u64,
 ) -> Result<(), String> {
     // REQ: CLU-001, CLU-008 (ADR-173) — a stream the caller ends (a replica moving back to the
     // primary) is marked disconnected too: ending it from outside used to skip the clean-up
@@ -2810,13 +2882,12 @@ async fn read_frames(
         },
         None => read_loop(cluster, body, &mut peer, via, echo).await,
     };
-    // Streams that ended can't carry RPCs any more.
-    cluster
-        .outbox
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .retain(|_, tx| !tx.is_closed());
-    if let Some(id) = &peer {
+    // Remove only this stream's sender from the outbox (plus any closed ones), keeping any other
+    // live stream for the same peer intact (REQ: CLU-001, GitHub issue #175).
+    cluster.unregister_outbox(stream_id);
+    if let Some(id) = &peer
+        && !cluster.has_open_stream(id)
+    {
         let mut members = cluster
             .members
             .lock()
@@ -2862,6 +2933,7 @@ async fn write_frames(
     mut tx: http_body_util::channel::Sender<Bytes>,
     echo: EchoSlot,
     peer: Option<String>,
+    stream_id: u64,
 ) {
     // Watched before the first Hello is made, so a change in between is announced too.
     let mut roles = cluster.role_watch();
@@ -2877,14 +2949,12 @@ async fn write_frames(
     // REQ: CLU-013 — the canary head reaches only its peers (`head_for`).
     let mut canaries = cluster.canary.subscribe();
     let mut changed = cluster.local_changed.subscribe();
-    // RPC frames for this peer go out on this stream (CLU-002).
+    // RPC frames for this peer go out on this stream (CLU-002, GitHub issue #175).
+    // Remove only this stream's sender if the writer exits before the reader notices.
+    let _unregister = UnregisterOnDrop(Arc::clone(&cluster), stream_id);
     let (out_tx, mut outbox) = tokio::sync::mpsc::channel::<Frame>(64);
     if let Some(p) = &peer {
-        cluster
-            .outbox
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(p.clone(), out_tx);
+        cluster.register_outbox(p, stream_id, out_tx);
     }
     let mut tick = tokio::time::interval(HEARTBEAT);
     tick.tick().await;
@@ -3100,11 +3170,13 @@ async fn handle(
             let (tx, body) = Channel::<Bytes>::new(16);
             let c = Arc::clone(&cluster);
             let echo = EchoSlot::default();
-            tokio::spawn(write_frames(
+            let stream_id = cluster.next_stream_id();
+            let writer = tokio::spawn(write_frames(
                 Arc::clone(&cluster),
                 tx,
                 Arc::clone(&echo),
                 Some(id.clone()),
+                stream_id,
             ));
             tokio::spawn(async move {
                 if let Err(e) = read_frames(
@@ -3114,11 +3186,13 @@ async fn handle(
                     "inbound",
                     &echo,
                     None,
+                    stream_id,
                 )
                 .await
                 {
                     debug!(peer = %id, "cluster stream ended: {e}");
                 }
+                writer.abort();
             });
             Response::new(http_body_util::Either::Right(body))
         }
@@ -3608,11 +3682,13 @@ async fn stream_once(
         main: main.into(),
         ..StreamSlot::default()
     });
+    let stream_id = cluster.next_stream_id();
     let writer = tokio::spawn(write_frames(
         Arc::clone(&cluster),
         tx,
         Arc::clone(&echo),
         server_id.clone(),
+        stream_id,
     ));
     let r = send
         .send_request(
@@ -3649,6 +3725,7 @@ async fn stream_once(
         "outbound",
         &echo,
         Some(&switch),
+        stream_id,
     )
     .await;
     writer.abort();
