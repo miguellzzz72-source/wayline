@@ -1794,6 +1794,37 @@ async fn obs_003_a_name_search_no_node_could_resolve_is_a_404() {
     assert!(v.get("clientUnresolved").is_none(), "{v}");
 }
 
+#[tokio::test]
+async fn api_002_suggested_lists_cover_the_installer_and_oisd_big() {
+    let (app, _) = app();
+    let (status, _, catalog) = get(&app, "/api/v1/presets/lists").await;
+    assert_eq!(status, StatusCode::OK);
+    let rows = catalog.as_array().unwrap();
+    let mut names = std::collections::BTreeSet::new();
+    let mut urls = std::collections::BTreeSet::new();
+    for row in rows {
+        assert!(names.insert(row["name"].as_str().unwrap()));
+        let url = row["url"].as_str().unwrap();
+        assert!(url.starts_with("https://") && urls.insert(url));
+        assert_ne!(row["title"].as_str().unwrap(), "");
+        assert_ne!(row["description"].as_str().unwrap(), "");
+    }
+    assert_eq!(
+        names,
+        [
+            "hagezi-light",
+            "hagezi-pro",
+            "hagezi-pro-plus",
+            "hagezi-tif",
+            "stevenblack",
+            "oisd-small",
+            "oisd-big"
+        ]
+        .into_iter()
+        .collect()
+    );
+}
+
 // REQ: OBS-003, API-001 (ADR-229) — the route's documentation lists the 404 that its `client` text
 // says, and the page says (`clientUnresolved`) what the 404 is made from.
 #[tokio::test]
@@ -1851,7 +1882,8 @@ async fn api_001_openapi_is_served_and_documents_every_route() {
     // /nodes/{id}/update; 120 with FLT-004's /lists/{name}/check and /lists/{name}/refresh.
     // 121 with OBS-045's /health/overview; 123 with DNS-001 (ADR-236)'s /system/interfaces and
     // /listen-interfaces/default.
-    assert_eq!(paths.len(), 123);
+    // 124 with API-002's /presets/lists.
+    assert_eq!(paths.len(), 124);
     for (path, ops) in paths {
         for (method, op) in ops.as_object().unwrap() {
             // AGT-001: every operation has a summary and a description for agents.
