@@ -1,5 +1,5 @@
 {{- if not (has .Values.mode (list "allInOne" "scaled")) }}
-{{- fail "mode: allInOne or scaled (daemonSet comes later)" }}
+{{- fail "mode: allInOne or scaled" }}
 {{- end }}
 {{- if and (include "wayline.scaled" .) .Values.hostNetwork }}
 {{- fail "mode: scaled with hostNetwork isn't supported yet: resolver pods would compete for port 53 on a node" }}

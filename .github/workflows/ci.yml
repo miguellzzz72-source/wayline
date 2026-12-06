@@ -233,6 +233,9 @@ jobs:
       # REQ: OPS-003 (GitHub issue #2) — the install notes warn about alsoServe next to resolver pods.
       - name: Install notes warn about alsoServe
         run: bash deploy/helm/notes-test.sh
+      # REQ: OPS-002 (ADR-239) — resolvers.kind renders and refusals.
+      - name: Resolver pods as a Deployment or a DaemonSet
+        run: bash deploy/helm/resolvers-kind-test.sh
       # REQ: OPS-014 — the upgrade hook renders as a pre-upgrade Job only when asked for.
       - name: Upgrade hook
         run: bash deploy/helm/upgrade-hook-test.sh
@@ -365,6 +368,9 @@ jobs:
       # REQ: CLU-009, FLT-005 (ADR-233, ADR-234) — `resolvers.site` on kind (Kubernetes 1.35+).
       - name: Resolver pods' site on kind (zone label, fallback, required)
         run: bash deploy/helm/site-e2e.sh target/bench-fast/wayline
+      # REQ: OPS-002, OPS-003 (ADR-239) — the scaled flow with a DaemonSet on three nodes.
+      - name: Helm scaled mode on kind, resolver pods as a DaemonSet
+        run: KIND=DaemonSet bash deploy/helm/scaled-e2e.sh target/bench-fast/wayline
 
   # REQ: API-007 — moving to and between Wayline installs: importers against the real
   # Pi-hole and Technitium images (Docker), and backup/restore across two nodes. A job of its
