@@ -84,11 +84,15 @@ const FEDERATED_OWN_PARTS: &[(&str, &str, usize)] = &[
     ("clients", "identities", 1),
     ("clients", "identity", 1),
     ("clients_and_lookups", "clients", 1),
+    // REQ: CLU-008 (GitHub issue #176) — `Federated::cluster` reads `self.local.cluster()` before
+    // merging sibling nodes from the primary.
+    ("cluster", "cluster", 1),
     // REQ: DNS-001 (ADR-236) — `listen_interfaces` stays node-local (`self.local` early return,
     // merge on unfiltered reads, and local fallback).
     ("config_entries", "config_entries", 3),
     ("config_version", "config_version", 1),
     ("exemplars", "exemplars", 1),
+    ("health", "cluster", 1),
     ("health", "health", 1),
     ("heatmap_key", "heatmap_key", 1),
     ("heatmap_network", "heatmap_network", 1),
@@ -157,7 +161,7 @@ const ALLOWED: &[Allowed] = &[
         file: "wayline/src/alerts.rs",
         in_fn: "observe",
         method: "*",
-        count: 7,
+        count: 12,
         why: "`alerts::run` calls `observe` only inside its one `spawn_blocking` (the rules' \
               reads); the other callers are the module's tests. A new read in it is in that \
               closure too, and is counted here",
@@ -180,7 +184,7 @@ const ALLOWED: &[Allowed] = &[
         file: "wayline/src/api_backend.rs",
         in_fn: "*",
         method: "*",
-        count: 12,
+        count: 13,
         why: "this is the node's own backend: its methods read this node's data and each other, \
               and never ask a peer. The federating backend is `federated.rs`. Any new call in the \
               file changes the count, and has to be looked at",
@@ -197,11 +201,27 @@ const ALLOWED: &[Allowed] = &[
         file: "wayline/src/federated.rs",
         in_fn: "answer",
         method: "*",
-        count: 31,
+        count: 32,
         why: "`answer` runs a peer's read on this node's own backend (`b` is the local \
               `ApiBackend`): one call for each kind of read. A new kind of read adds a call, and \
               has to be looked at. (`Read::Identity` calls `identity_for_peer`, which asks the \
               local backend alone and never federates, so it isn't counted: ADR-183)",
+    },
+    Allowed {
+        file: "wayline/src/federated_health.rs",
+        in_fn: "overview",
+        method: "cluster",
+        count: 1,
+        why: "REQ: OBS-040, CLU-008 — reads this node's own `self.local.cluster()`, called only \
+              from `Federated::health_overview` (already inside `blocking`)",
+    },
+    Allowed {
+        file: "wayline/src/health_overview.rs",
+        in_fn: "own",
+        method: "cluster",
+        count: 1,
+        why: "REQ: OBS-040, CLU-008 — reads this node's own backend (`ApiBackend`) inside \
+              `blocking`",
     },
     Allowed {
         file: "wayline/src/health_overview.rs",
@@ -327,7 +347,7 @@ const ALLOWED: &[Allowed] = &[
         file: "wayline/src/support.rs",
         in_fn: "collect",
         method: "*",
-        count: 8,
+        count: 9,
         why: "reads this node's own `ApiBackend` (`me`), not the federating one: a support part \
               is this node's, each collector on a thread of its own with a deadline. A new \
               collector adds a call, and is counted here",
