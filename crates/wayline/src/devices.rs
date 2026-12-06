@@ -98,16 +98,178 @@ const RETRY_FOR_S: u64 = 120;
 /// 30 minutes plus one exchange: a node passes on only what its own routers said.
 pub(crate) const PEER_MACS_FOR_S: u64 = 900;
 
+/// REQ: CLU-002, FLT-006, T8.2 (ADR-207) — largest `devices.names` answer this node writes:
+/// leaves 4 KiB under the cluster channel's 1 MiB frame (`wayline_cluster::wire::MAX_FRAME`,
+/// whose RPC cap is 1 KiB under the frame) so a node with several large routers never fails the
+/// whole exchange with "answer too large".
+pub(crate) const MAX_OWN_FRAME: usize = wayline_cluster::wire::MAX_FRAME - 4096;
+
 /// What this node answers: only the names it learned itself, never ones it got from peers
 /// (a name a router forgot doesn't keep circulating between nodes). REQ: FLT-006 (ADR-183) —
-/// marked `vetted`: its router bindings follow the rules of ADR-183.
+/// marked `vetted`: its router bindings follow the rules of ADR-183. Bounded to [`MAX_OWN_FRAME`]
+/// so several routers at their caps cannot exceed the cluster channel's frame (ADR-207).
 pub(crate) fn own(pipeline: &crate::pipeline::Pipeline) -> Result<Vec<u8>, String> {
-    let names = Names {
-        routers: (**pipeline.router_leases.load()).clone(),
-        mdns: (**pipeline.mdns_names.load()).clone(),
+    encode_own(
+        (**pipeline.router_leases.load()).clone(),
+        (**pipeline.mdns_names.load()).clone(),
+        MAX_OWN_FRAME,
+    )
+}
+
+struct RouterCandidate {
+    ip: Ipv4Addr,
+    bare: Lease,
+    bare_len: usize,
+    hostname: Option<String>,
+    name_delta: usize,
+}
+
+fn entry_json_len(ip: Ipv4Addr, lease: &Lease) -> Result<usize, String> {
+    let key = serde_json::to_vec(&ip).map_err(|e| e.to_string())?;
+    let val = serde_json::to_vec(lease).map_err(|e| e.to_string())?;
+    Ok(key.len() + 1 + val.len())
+}
+
+fn router_rank(c: &RouterCandidate, unsure_first: bool) -> (u8, std::cmp::Reverse<u64>, Ipv4Addr) {
+    let l = &c.bare;
+    let tier = if !l.offline && !l.stale {
+        if unsure_first {
+            u8::from(!l.unsure)
+        } else {
+            u8::from(l.unsure)
+        }
+    } else if !l.offline {
+        2
+    } else {
+        3
+    };
+    let recency = if l.offline { l.expires } else { 0 };
+    (tier, std::cmp::Reverse(recency), c.ip)
+}
+
+fn pack_routers(
+    routers: Leases,
+    mut budget: usize,
+) -> Result<(Leases, usize, usize, usize), String> {
+    let mut candidates: Vec<RouterCandidate> = Vec::with_capacity(routers.len());
+    for (ip, mut lease) in routers {
+        let hostname = lease.hostname.take();
+        let bare_len = entry_json_len(ip, &lease)?;
+        // `,"hostname":` (12 bytes) + JSON-encoded string (including quotes).
+        let name_delta = match &hostname {
+            Some(h) => 12 + serde_json::to_vec(h).map_err(|e| e.to_string())?.len(),
+            None => 0,
+        };
+        candidates.push(RouterCandidate {
+            ip,
+            bare: lease,
+            bare_len,
+            hostname,
+            name_delta,
+        });
+    }
+    candidates.sort_by_key(|c| router_rank(c, true));
+
+    let mut kept: Vec<RouterCandidate> = Vec::with_capacity(candidates.len());
+    let mut routers_dropped = 0usize;
+    for c in candidates {
+        let cost = c.bare_len + usize::from(!kept.is_empty());
+        if cost <= budget {
+            budget -= cost;
+            kept.push(c);
+        } else {
+            routers_dropped += 1;
+        }
+    }
+
+    kept.sort_by_key(|c| router_rank(c, false));
+    let mut names_dropped = 0usize;
+    for c in &mut kept {
+        if let Some(h) = c.hostname.take() {
+            if c.name_delta <= budget {
+                budget -= c.name_delta;
+                c.bare.hostname = Some(h);
+            } else {
+                names_dropped += 1;
+            }
+        }
+    }
+    let kept_routers: Leases = kept.into_iter().map(|c| (c.ip, c.bare)).collect();
+    Ok((kept_routers, budget, routers_dropped, names_dropped))
+}
+
+/// REQ: CLU-002, FLT-006, T8.2 (ADR-207) — encodes this node's `devices.names` answer within
+/// `limit` bytes. Fast path: returns the full answer unchanged when it fits. Over `limit`, keeps
+/// router rows without host names first so MAC bindings and fail-closed tombstones survive
+/// (non-stale `unsure`, then active bindings, then `stale`, then `offline` most recent first),
+/// then restores host names in active-first order while bytes remain, reserving up to a quarter
+/// of the frame (plus any unused router bytes) for mDNS names. Local router tables are never
+/// modified.
+pub(crate) fn encode_own(routers: Leases, mdns: Leases, limit: usize) -> Result<Vec<u8>, String> {
+    let full = Names {
+        routers,
+        mdns,
         vetted: true,
     };
-    serde_json::to_vec(&names).map_err(|e| e.to_string())
+    let bytes = serde_json::to_vec(&full).map_err(|e| e.to_string())?;
+    if bytes.len() <= limit {
+        return Ok(bytes);
+    }
+
+    let Names { routers, mdns, .. } = full;
+    let envelope = serde_json::to_vec(&Names {
+        routers: Leases::new(),
+        mdns: Leases::new(),
+        vetted: true,
+    })
+    .map_err(|e| e.to_string())?
+    .len();
+
+    let mut mdns_entries: Vec<(Ipv4Addr, Lease, usize)> = Vec::with_capacity(mdns.len());
+    for (ip, lease) in mdns {
+        let len = entry_json_len(ip, &lease)?;
+        mdns_entries.push((ip, lease, len));
+    }
+    mdns_entries.sort_by_key(|(ip, _, _)| *ip);
+    let mdns_full: usize = mdns_entries
+        .iter()
+        .enumerate()
+        .map(|(i, (_, _, len))| *len + usize::from(i > 0))
+        .sum();
+
+    let rem = limit.saturating_sub(envelope);
+    let mdns_reserve = mdns_full.min(rem / 4);
+    let (kept_routers, router_rem, routers_dropped, names_dropped) =
+        pack_routers(routers, rem.saturating_sub(mdns_reserve))?;
+
+    let mut mdns_rem = mdns_reserve + router_rem;
+    let mut kept_mdns = Leases::new();
+    let mut mdns_dropped = 0usize;
+    for (ip, lease, len) in mdns_entries {
+        let cost = len + usize::from(!kept_mdns.is_empty());
+        if cost <= mdns_rem {
+            mdns_rem -= cost;
+            kept_mdns.insert(ip, lease);
+        } else {
+            mdns_dropped += 1;
+        }
+    }
+
+    let out = serde_json::to_vec(&Names {
+        routers: kept_routers,
+        mdns: kept_mdns,
+        vetted: true,
+    })
+    .map_err(|e| e.to_string())?;
+    tracing::warn!(
+        bytes = out.len(),
+        limit,
+        routers_dropped,
+        names_dropped,
+        mdns_dropped,
+        "devices.names answer trimmed to fit cluster frame; DNS is unaffected"
+    );
+    Ok(out)
 }
 
 /// REQ: FLT-006, CLU-002 (ADR-183) — what the other full members' routers say, as this node uses it
@@ -1643,5 +1805,247 @@ mod tests {
         }
         assert_eq!(who(&some, 200), (IdSource::RouterMac, Some("radio".into())));
         assert_eq!(who(&some, 201), (IdSource::RouterMac, Some("lamp".into())));
+    }
+
+    // REQ: CLU-002, FLT-006, T8.2 (ADR-207) — fast path returns the full answer unchanged when it
+    // fits within the frame budget.
+    #[test]
+    fn clu_002_encode_own_under_limit_returns_full_answer() {
+        let mut routers = Leases::new();
+        routers.insert(
+            at(10),
+            Lease {
+                mac: "aa:bb:cc:00:00:01".into(),
+                ip: at(10),
+                hostname: Some("laptop".into()),
+                expires: 1_700_000_000,
+                offline: false,
+                unsure: false,
+                stale: false,
+            },
+        );
+        let mut mdns = Leases::new();
+        mdns.insert(
+            at(20),
+            Lease {
+                mac: String::new(),
+                ip: at(20),
+                hostname: Some("printer.local".into()),
+                expires: 0,
+                offline: false,
+                unsure: false,
+                stale: false,
+            },
+        );
+        let raw = encode_own(routers.clone(), mdns.clone(), MAX_OWN_FRAME).unwrap();
+        assert!(raw.len() <= MAX_OWN_FRAME);
+        let decoded: Names = serde_json::from_slice(&raw).unwrap();
+        assert!(decoded.vetted);
+        assert_eq!(decoded.routers, routers);
+        assert_eq!(decoded.mdns, mdns);
+    }
+
+    // REQ: CLU-002, FLT-006, T8.2 (ADR-207) — several FRITZ!Boxes at their 1,024-host caps with
+    // 253-byte host names and 64-byte MAC fields still fit under MAX_OWN_FRAME: every connected
+    // row keeps its MAC binding, host names are trimmed before connected rows are dropped, and
+    // mDNS names survive.
+    #[test]
+    fn clu_002_encode_own_bounds_multiple_fritzboxes_at_their_caps() {
+        let long_name = "h".repeat(253);
+        let mk = |ip: Ipv4Addr, mac: String, hostname: String, expires: u64, offline: bool| Lease {
+            mac,
+            ip,
+            hostname: Some(hostname),
+            expires,
+            offline,
+            unsure: false,
+            stale: false,
+        };
+        let mut routers = Leases::new();
+        for i in 0u16..2_048 {
+            let ip = Ipv4Addr::new(10, 0, (i >> 8) as u8, (i & 0xff) as u8);
+            let mac = format!("aa:bb:cc:00:{:02x}:{:02x}", i >> 8, i & 0xff);
+            routers.insert(ip, mk(ip, mac, long_name.clone(), 0, false));
+        }
+        for i in 0u16..1_024 {
+            let ip = Ipv4Addr::new(10, 1, (i >> 8) as u8, (i & 0xff) as u8);
+            let mac = format!("aa:bb:cc:01:{:02x}:{:02x}", i >> 8, i & 0xff);
+            routers.insert(
+                ip,
+                mk(
+                    ip,
+                    mac,
+                    long_name.clone(),
+                    1_700_000_000 + u64::from(i),
+                    true,
+                ),
+            );
+        }
+        let mdns: Leases = (1u8..=50)
+            .map(|i| {
+                let ip = Ipv4Addr::new(192, 168, 1, i);
+                (
+                    ip,
+                    mk(ip, String::new(), format!("mdns-{i}.local"), 0, false),
+                )
+            })
+            .collect();
+
+        let untrimmed = serde_json::to_vec(&Names {
+            routers: routers.clone(),
+            mdns: mdns.clone(),
+            vetted: true,
+        })
+        .unwrap();
+        assert!(untrimmed.len() > MAX_OWN_FRAME);
+
+        let raw = encode_own(routers, mdns.clone(), MAX_OWN_FRAME).unwrap();
+        assert!(raw.len() <= MAX_OWN_FRAME);
+        let decoded: Names = serde_json::from_slice(&raw).unwrap();
+        assert!(decoded.vetted);
+        assert_eq!(decoded.mdns, mdns);
+        for i in 0u16..2_048 {
+            let ip = Ipv4Addr::new(10, 0, (i >> 8) as u8, (i & 0xff) as u8);
+            let l = decoded.routers.get(&ip).expect("active row preserved");
+            assert!(!l.offline && eligible(l).is_some());
+        }
+        assert_eq!(decoded.routers.len(), 3_072);
+        let active_named = decoded
+            .routers
+            .values()
+            .filter(|l| !l.offline && l.hostname.is_some())
+            .count();
+        let offline_named = decoded
+            .routers
+            .values()
+            .filter(|l| l.offline && l.hostname.is_some())
+            .count();
+        assert!(active_named > 0);
+        assert!(active_named == 2_048 || offline_named == 0);
+    }
+
+    // REQ: CLU-002, FLT-006 (ADR-183, ADR-207) — under a tight budget, non-stale unsure tombstones
+    // survive ahead of active bindings (fail-closed), active bindings ahead of stale rows, and
+    // stale ahead of offline rows (newest offline first); among kept rows, active devices get
+    // host names before unsure/stale/offline rows.
+    #[test]
+    fn clu_002_encode_own_preserves_fail_closed_tombstones_and_drops_offline_first() {
+        let lease =
+            |last: u8, name: &str, offline: bool, unsure: bool, stale: bool, expires: u64| Lease {
+                mac: format!("aa:bb:cc:00:00:{last:02x}"),
+                ip: at(last),
+                hostname: Some(name.into()),
+                expires,
+                offline,
+                unsure,
+                stale,
+            };
+        let rows = [
+            lease(1, "active-host-name-padded", false, false, false, 0),
+            lease(2, "unsure-host-name-padded", false, true, false, 0),
+            lease(3, "stale-host-name-padded", false, true, true, 0),
+            lease(4, "offline-old-name-padded", true, false, false, 100),
+            lease(5, "offline-new-name-padded", true, false, false, 500),
+        ];
+        let routers = leases_of(&rows);
+
+        // Tight budget that holds only 2 bare rows (unsure + active), no names.
+        let bare_two = serde_json::to_vec(&Names {
+            routers: leases_of(&[
+                Lease {
+                    hostname: None,
+                    ..rows[0].clone()
+                },
+                Lease {
+                    hostname: None,
+                    ..rows[1].clone()
+                },
+            ]),
+            mdns: Leases::new(),
+            vetted: true,
+        })
+        .unwrap()
+        .len();
+        let raw = encode_own(routers.clone(), Leases::new(), bare_two).unwrap();
+        assert!(raw.len() <= bare_two);
+        let decoded: Names = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(decoded.routers.len(), 2);
+        assert!(
+            decoded.routers.contains_key(&at(2)),
+            "unsure tombstone kept"
+        );
+        assert!(decoded.routers.contains_key(&at(1)), "active binding kept");
+        assert!(decoded.routers[&at(1)].hostname.is_none());
+        assert!(decoded.routers[&at(2)].hostname.is_none());
+
+        // Budget that holds 4 bare rows (unsure + active + stale + newer offline), dropping only
+        // the older offline row, plus room for exactly one host name -> active gets the name.
+        let four_bare_plus_active_name = serde_json::to_vec(&Names {
+            routers: leases_of(&[
+                rows[0].clone(), // active WITH hostname
+                Lease {
+                    hostname: None,
+                    ..rows[1].clone()
+                },
+                Lease {
+                    hostname: None,
+                    ..rows[2].clone()
+                },
+                Lease {
+                    hostname: None,
+                    ..rows[4].clone()
+                },
+            ]),
+            mdns: Leases::new(),
+            vetted: true,
+        })
+        .unwrap()
+        .len();
+        let raw = encode_own(routers, Leases::new(), four_bare_plus_active_name).unwrap();
+        assert!(raw.len() <= four_bare_plus_active_name);
+        let decoded: Names = serde_json::from_slice(&raw).unwrap();
+        assert!(decoded.routers.contains_key(&at(2)));
+        assert!(decoded.routers.contains_key(&at(1)));
+        assert!(decoded.routers.contains_key(&at(3)));
+        assert!(decoded.routers.contains_key(&at(5)), "newer offline kept");
+        assert!(
+            !decoded.routers.contains_key(&at(4)),
+            "older offline dropped"
+        );
+        assert_eq!(
+            decoded.routers[&at(1)].hostname.as_deref(),
+            Some("active-host-name-padded"),
+            "active row gets host name first"
+        );
+        assert!(decoded.routers[&at(2)].hostname.is_none());
+    }
+
+    // REQ: CLU-002, T8.2 (ADR-207) — an oversized mDNS table cannot crowd out router bindings and
+    // is itself bounded to the remaining frame space.
+    #[test]
+    fn clu_002_encode_own_caps_huge_mdns_while_preserving_routers() {
+        let routers = leases_of(&[bound(5, "aa:bb:cc:00:00:01", false)]);
+        let mut mdns = Leases::new();
+        for i in 1u8..=40 {
+            mdns.insert(
+                at(i),
+                Lease {
+                    mac: String::new(),
+                    ip: at(i),
+                    hostname: Some(format!("device-{i:02}.local")),
+                    expires: 0,
+                    offline: false,
+                    unsure: false,
+                    stale: false,
+                },
+            );
+        }
+        let limit = 600;
+        let raw = encode_own(routers.clone(), mdns, limit).unwrap();
+        assert!(raw.len() <= limit);
+        let decoded: Names = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(decoded.routers, routers, "router binding preserved");
+        assert!(!decoded.mdns.is_empty(), "remaining bytes used by mDNS");
+        assert!(decoded.mdns.len() < 40, "excess mDNS trimmed");
     }
 }
