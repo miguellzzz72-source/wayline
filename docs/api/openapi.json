@@ -4983,6 +4983,186 @@
         }
       }
     },
+    "/api/v1/listen-interfaces/default": {
+      "put": {
+        "tags": [
+          "system"
+        ],
+        "summary": "Set which network interfaces this node's DNS listeners bind to.",
+        "description": "The body holds `{ \"interfaces\": [\"eth0\", \"tailscale0\"] }` (empty = listen on all interfaces).\nApplies to this node's wildcard DNS listeners (`0.0.0.0` / `[::]`) using Linux `SO_BINDTODEVICE`\nand hot-reloads immediately; `[api]` is not changed so you cannot lock yourself out of the UI.\nNode-local (never replicated across a cluster). Admins only.",
+        "operationId": "put_listen_interfaces",
+        "parameters": [
+          {
+            "name": "dryRun",
+            "in": "query",
+            "description": "Validate and report the change without applying it.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "name": "simulate",
+            "in": "query",
+            "description": "REQ: OBS-024 — with `dryRun=true`: replay the query log over this window (`24h`,\n`7d`; at most 7 days; `true` for `[simulate] default_window`) and report what the\nchange would have done to those queries (`simulation`). `auto`: only when\n`[simulate] plans_by_default` is on.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "simulateUntil",
+            "in": "query",
+            "description": "REQ: OBS-024 — where the simulated window ends: RFC 3339 or relative (`-24h`).\nDefault now.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Applied (or, with dryRun, what would change).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConfigChange"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The Idempotency-Key was used for another request, or its first request is still running (`change_in_progress`, with `Retry-After`: retry shortly for its answer).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "412": {
+            "description": "The configuration changed since the If-Match version: re-read it and retry.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "An interface name is invalid or does not exist on this node.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Too many configuration changes are running at once (`Retry-After`: retry shortly).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "system"
+        ],
+        "summary": "Go back to the config file's `[[listen]]` interface settings.",
+        "description": "Removes what the API or UI stored on this node, so `[[listen]]` in the config files (or the\ndefault: all interfaces) applies again. 404 when nothing was stored.",
+        "operationId": "delete_listen_interfaces",
+        "parameters": [
+          {
+            "name": "dryRun",
+            "in": "query",
+            "description": "Validate and report the change without applying it.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "name": "simulate",
+            "in": "query",
+            "description": "REQ: OBS-024 — with `dryRun=true`: replay the query log over this window (`24h`,\n`7d`; at most 7 days; `true` for `[simulate] default_window`) and report what the\nchange would have done to those queries (`simulation`). `auto`: only when\n`[simulate] plans_by_default` is on.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "simulateUntil",
+            "in": "query",
+            "description": "REQ: OBS-024 — where the simulated window ends: RFC 3339 or relative (`-24h`).\nDefault now.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The result.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConfigChange"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Nothing was changed through the API: the file's listeners are in effect already.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The Idempotency-Key was used for another request, or its first request is still running (`change_in_progress`, with `Retry-After`: retry shortly for its answer).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Too many configuration changes are running at once (`Retry-After`: retry shortly).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/lists": {
       "get": {
         "tags": [
@@ -8553,6 +8733,28 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/SystemInfo"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/system/interfaces": {
+      "get": {
+        "tags": [
+          "system"
+        ],
+        "summary": "Network interfaces on this node.",
+        "description": "Lists this node's network interfaces (`name`, `up`, `loopback`, and assigned IPv4/IPv6\naddresses) so an administrator can pick which interfaces DNS listeners bind to.",
+        "operationId": "system_interfaces",
+        "responses": {
+          "200": {
+            "description": "This node's network interfaces.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Items_NetworkInterface"
                 }
               }
             }
@@ -16756,6 +16958,56 @@
           }
         }
       },
+      "Items_NetworkInterface": {
+        "type": "object",
+        "description": "A list wrapper used by every collection endpoint.",
+        "required": [
+          "items"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "description": "REQ: DNS-001 (ADR-236) — one network interface on this host, for selecting which interfaces\nDNS listeners bind to.",
+              "required": [
+                "name",
+                "up",
+                "loopback"
+              ],
+              "properties": {
+                "addrs": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  },
+                  "description": "IPv4 and IPv6 addresses currently assigned to the interface."
+                },
+                "loopback": {
+                  "type": "boolean",
+                  "description": "Whether this is a loopback interface (`IFF_LOOPBACK`)."
+                },
+                "name": {
+                  "type": "string",
+                  "description": "Linux interface name (`eth0`, `br-lan`, `tailscale0`, `lo`).",
+                  "example": "eth0"
+                },
+                "up": {
+                  "type": "boolean",
+                  "description": "Whether the interface is administratively UP (`IFF_UP`)."
+                }
+              }
+            }
+          },
+          "missingNodes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Cluster nodes that couldn't be read, for federated reads (CLU-002)."
+          }
+        }
+      },
       "Items_NewDomain": {
         "type": "object",
         "description": "A list wrapper used by every collection endpoint.",
@@ -18905,6 +19157,37 @@
           "glob",
           "regex"
         ]
+      },
+      "NetworkInterface": {
+        "type": "object",
+        "description": "REQ: DNS-001 (ADR-236) — one network interface on this host, for selecting which interfaces\nDNS listeners bind to.",
+        "required": [
+          "name",
+          "up",
+          "loopback"
+        ],
+        "properties": {
+          "addrs": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "IPv4 and IPv6 addresses currently assigned to the interface."
+          },
+          "loopback": {
+            "type": "boolean",
+            "description": "Whether this is a loopback interface (`IFF_LOOPBACK`)."
+          },
+          "name": {
+            "type": "string",
+            "description": "Linux interface name (`eth0`, `br-lan`, `tailscale0`, `lo`).",
+            "example": "eth0"
+          },
+          "up": {
+            "type": "boolean",
+            "description": "Whether the interface is administratively UP (`IFF_UP`)."
+          }
+        }
       },
       "NewDisplay": {
         "type": "object",

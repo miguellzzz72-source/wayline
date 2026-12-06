@@ -2566,6 +2566,23 @@ pub struct UpstreamDisagreement {
     pub reference_answer: String,
 }
 
+/// REQ: DNS-001 (ADR-236) — one network interface on this host, for selecting which interfaces
+/// DNS listeners bind to.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct NetworkInterface {
+    /// Linux interface name (`eth0`, `br-lan`, `tailscale0`, `lo`).
+    #[schema(example = "eth0")]
+    pub name: String,
+    /// Whether the interface is administratively UP (`IFF_UP`).
+    pub up: bool,
+    /// Whether this is a loopback interface (`IFF_LOOPBACK`).
+    pub loopback: bool,
+    /// IPv4 and IPv6 addresses currently assigned to the interface.
+    #[serde(default)]
+    pub addrs: Vec<String>,
+}
+
 /// REQ: OBS-020 (ADR-107) — one synthetic probe: a DNS listener asked through its own
 /// protocol, or an extra target, from one node, and the listener's certificate.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]

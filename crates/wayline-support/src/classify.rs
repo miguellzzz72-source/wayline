@@ -139,6 +139,8 @@ const TABLE: &[(&str, Class)] = &[
     ("list[].rules[]", Free),
     ("list[].url", Url),
     ("listen[].addr", Scan),
+    // REQ: OPS-011, DNS-001 (ADR-236) — interface name (`eth0`, `br-lan`).
+    ("listen[].interface", Plain),
     ("listen[].path", Scan),
     ("listen[].tls.cert", Scan),
     ("listen[].tls.key", Scan),

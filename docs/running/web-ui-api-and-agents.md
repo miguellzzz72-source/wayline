@@ -147,6 +147,8 @@ listen = "0.0.0.0:8053"
 | Endpoint | What it returns |
 |---|---|
 | `GET /api/v1/system/info` | version, node, uptime, listeners, query log on/off, active filter snapshot |
+| `GET /api/v1/system/interfaces` | this node's network interfaces (`name`, `up`, `loopback`, assigned addresses) |
+| `PUT` / `DELETE /api/v1/listen-interfaces/default` | bind this node's wildcard DNS listeners to specific network interfaces (or revert to the config file; node-local, admins only) |
 | `GET /api/v1/system/health` | `healthy`, `degraded`, or `severe`, with every reason, its node, and where to look ([Health](#health)) |
 | `GET /api/v1/health/overview?range=6h` | the level in one sentence, the signals, the series over the range, each node's DNS state and each upstream by name, what changed, and the checks; `detail=summary` for 4 KB of it ([Service health overview](#service-health-overview)) |
 | `GET /api/v1/analytics/anomalies?acknowledged=false` | device anomalies from every node, each with its `id` and who acknowledged it; `POST /api/v1/analytics/anomalies/acknowledge` (or `/unacknowledge`) with `{"ids": [...], "note": "..."}` marks them seen ([Acknowledging](monitoring.md#acknowledging-findings)); `muted=true` also lists findings an [anomaly mute](monitoring.md#muting-a-kind-of-finding-for-a-device) matched, each with `mutedBy` |

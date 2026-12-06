@@ -1714,6 +1714,88 @@ pub(crate) fn router_routes(backend: Arc<dyn Backend>, auth: Arc<Auth>) -> Route
         .with_state((backend, auth))
 }
 
+/// REQ: DNS-001 (ADR-236) — node-local DNS listening interfaces, for admins (`require_admin`).
+pub(crate) fn listen_interfaces_routes(backend: Arc<dyn Backend>, auth: Arc<Auth>) -> Router {
+    Router::new()
+        .route(
+            "/api/v1/listen-interfaces/default",
+            axum::routing::put(put_listen_interfaces).delete(delete_listen_interfaces),
+        )
+        .with_state((backend, auth))
+}
+
+/// Set which network interfaces this node's DNS listeners bind to.
+///
+/// The body holds `{ "interfaces": ["eth0", "tailscale0"] }` (empty = listen on all interfaces).
+/// Applies to this node's wildcard DNS listeners (`0.0.0.0` / `[::]`) using Linux `SO_BINDTODEVICE`
+/// and hot-reloads immediately; `[api]` is not changed so you cannot lock yourself out of the UI.
+/// Node-local (never replicated across a cluster). Admins only.
+#[utoipa::path(put, path = "/api/v1/listen-interfaces/default", tag = "system",
+    params(DryRun),
+    request_body = Object,
+    responses(
+        (status = 200, body = ConfigChange, description = "Applied (or, with dryRun, what would change)."),
+        (status = 412, body = Problem, description = "The configuration changed since the If-Match version: re-read it and retry."),
+        (status = 422, body = Problem, description = "An interface name is invalid or does not exist on this node."),
+        (status = 409, body = Problem, description = "The Idempotency-Key was used for another request, or its first request is still running (`change_in_progress`, with `Retry-After`: retry shortly for its answer)."),
+        (status = 503, body = Problem, description = "Too many configuration changes are running at once (`Retry-After`: retry shortly)."),
+    ))]
+pub(crate) async fn put_listen_interfaces(
+    State((backend, auth)): State<Ctx>,
+    Query(q): Query<DryRun>,
+    headers: HeaderMap,
+    ext: axum::http::Extensions,
+    b: Result<Json<serde_json::Value>, JsonRejection>,
+) -> Response {
+    let input = match body(b) {
+        Ok(i) => i,
+        Err(p) => return p.into_response(),
+    };
+    let request = format!("PUT /listen-interfaces/default {}", json_of(&input));
+    write(
+        backend,
+        auth,
+        headers,
+        ext,
+        dry(&q),
+        request,
+        "default".to_owned(),
+        Op::Managed(ManagedKind::ListenInterfaces, Some(input)),
+    )
+    .await
+}
+
+/// Go back to the config file's `[[listen]]` interface settings.
+///
+/// Removes what the API or UI stored on this node, so `[[listen]]` in the config files (or the
+/// default: all interfaces) applies again. 404 when nothing was stored.
+#[utoipa::path(delete, path = "/api/v1/listen-interfaces/default", tag = "system",
+    params(DryRun),
+    responses(
+        (status = 200, body = ConfigChange, description = "The result."),
+        (status = 404, body = Problem, description = "Nothing was changed through the API: the file's listeners are in effect already."),
+        (status = 409, body = Problem, description = "The Idempotency-Key was used for another request, or its first request is still running (`change_in_progress`, with `Retry-After`: retry shortly for its answer)."),
+        (status = 503, body = Problem, description = "Too many configuration changes are running at once (`Retry-After`: retry shortly)."),
+    ))]
+pub(crate) async fn delete_listen_interfaces(
+    State((backend, auth)): State<Ctx>,
+    Query(q): Query<DryRun>,
+    headers: HeaderMap,
+    ext: axum::http::Extensions,
+) -> Response {
+    write(
+        backend,
+        auth,
+        headers,
+        ext,
+        dry(&q),
+        "DELETE /listen-interfaces/default".to_owned(),
+        "default".to_owned(),
+        Op::Managed(ManagedKind::ListenInterfaces, None),
+    )
+    .await
+}
+
 /// REQ: CLU-013 — `[cluster.rollout]`, for admins (merged with `require_admin`).
 pub(crate) fn rollout_settings_routes(backend: Arc<dyn Backend>, auth: Arc<Auth>) -> Router {
     Router::new()
@@ -1897,6 +1979,7 @@ impl Op {
             Self::Managed(ManagedKind::Rollout, _) => "rollout_settings",
             Self::Managed(ManagedKind::KubernetesMap, _) => "kubernetes_map",
             Self::Managed(ManagedKind::Router, _) => "router",
+            Self::Managed(ManagedKind::ListenInterfaces, _) => "listen_interfaces",
         }
     }
     fn deleting(&self) -> bool {
@@ -2483,6 +2566,7 @@ async fn write(
         op.audit_kind(),
         if op.deleting() { "delete" } else { "put" }
     );
+    let local_version = matches!(op, Op::Managed(ManagedKind::ListenInterfaces, _));
     let work = {
         let (backend, auth) = (Arc::clone(&backend), Arc::clone(&auth));
         async move {
@@ -2605,10 +2689,18 @@ async fn write(
     };
     match result {
         Ok(c) => {
+            let local_v = c["configVersion"].as_u64();
             let mut r = Json(c).into_response();
             // REQ: CLU-004 (ADR-174) — a replica reads the version from the primary: off the
-            // runtime's worker. The change is made either way, so a failed read is no ETag.
-            let version = blocking(move || Ok(backend.config_version())).await;
+            // runtime's worker. Node-local writes (`listen_interfaces`) use this node's own
+            // `configVersion` so `ETag` stays consistent with `If-Match` on replicas.
+            let version = if local_version {
+                local_v.ok_or(())
+            } else {
+                blocking(move || Ok(backend.config_version()))
+                    .await
+                    .map_err(|_| ())
+            };
             if let Ok(version) = version
                 && let Ok(v) = HeaderValue::from_str(&format!("\"{version}\""))
             {

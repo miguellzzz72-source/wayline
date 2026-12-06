@@ -200,6 +200,8 @@ pub const DEFAULT_UNIX_MODE: u32 = 0o660;
 #[derive(Clone, Debug)]
 pub struct DohConfig {
     pub bind: DohBind,
+    /// REQ: DNS-001 (ADR-236) — optional Linux network interface name (`SO_BINDTODEVICE`, TCP only).
+    pub interface: Option<String>,
     /// URL path (default `/dns-query`); `<path>/<client-id>` also matches.
     pub path: String,
     /// Certificate store (`None` = plain HTTP/1.1 only, ADR-194).
@@ -228,6 +230,7 @@ impl DohConfig {
     pub fn new(addr: SocketAddr, tls: Arc<CertStore>) -> Self {
         Self {
             bind: DohBind::Tcp(addr),
+            interface: None,
             path: "/dns-query".to_owned(),
             tls: Some(tls),
             proxy_protocol: false,
@@ -246,6 +249,7 @@ impl DohConfig {
     pub fn plain_tcp(addr: SocketAddr) -> Self {
         Self {
             bind: DohBind::Tcp(addr),
+            interface: None,
             path: "/dns-query".to_owned(),
             tls: None,
             proxy_protocol: false,
@@ -265,6 +269,7 @@ impl DohConfig {
     pub fn plain_unix(path: PathBuf, mode: u32) -> Self {
         Self {
             bind: DohBind::Unix { path, mode },
+            interface: None,
             path: "/dns-query".to_owned(),
             tls: None,
             proxy_protocol: false,
@@ -437,6 +442,49 @@ fn bind_unix(path: &Path, mode: u32) -> io::Result<(tokio::net::UnixListener, Un
     Ok((listener, guard))
 }
 
+fn validate_doh_config(cfg: &DohConfig) -> io::Result<()> {
+    if cfg.is_plain() {
+        if cfg.proxy_protocol == cfg.x_forwarded_for {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "plain HTTP DoH requires exactly one of proxy_protocol or x_forwarded_for",
+            ));
+        }
+        if let DohBind::Tcp(addr) = cfg.bind {
+            if !addr.ip().to_canonical().is_loopback() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "plain HTTP DoH must bind loopback or a Unix socket",
+                ));
+            }
+            if cfg.x_forwarded_for && cfg.trusted_proxies.is_empty() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "plain HTTP DoH with x_forwarded_for on TCP requires trusted_proxies",
+                ));
+            }
+        }
+        #[cfg(unix)]
+        if matches!(cfg.bind, DohBind::Unix { .. })
+            && !cfg.x_forwarded_for
+            && !cfg.trusted_proxies.is_empty()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "trusted_proxies on a Unix socket is only valid with x_forwarded_for",
+            ));
+        }
+    }
+    #[cfg(unix)]
+    if matches!(cfg.bind, DohBind::Unix { .. }) && cfg.interface.is_some() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "interface is not valid for a Unix socket DoH listener",
+        ));
+    }
+    Ok(())
+}
+
 impl DohServer {
     /// Binds and starts accepting. Must be called from within a Tokio runtime.
     pub fn bind<H: QueryHandler>(mut cfg: DohConfig, handler: Arc<H>) -> io::Result<Self> {
@@ -445,44 +493,13 @@ impl DohServer {
         if cfg.x_forwarded_for || cfg.is_plain() {
             cfg.alt_svc = None;
         }
-        if cfg.is_plain() {
-            if cfg.proxy_protocol == cfg.x_forwarded_for {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "plain HTTP DoH requires exactly one of proxy_protocol or x_forwarded_for",
-                ));
-            }
-            if let DohBind::Tcp(addr) = cfg.bind {
-                if !addr.ip().to_canonical().is_loopback() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "plain HTTP DoH must bind loopback or a Unix socket",
-                    ));
-                }
-                if cfg.x_forwarded_for && cfg.trusted_proxies.is_empty() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "plain HTTP DoH with x_forwarded_for on TCP requires trusted_proxies",
-                    ));
-                }
-            }
-            #[cfg(unix)]
-            if matches!(cfg.bind, DohBind::Unix { .. })
-                && !cfg.x_forwarded_for
-                && !cfg.trusted_proxies.is_empty()
-            {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "trusted_proxies on a Unix socket is only valid with x_forwarded_for",
-                ));
-            }
-        }
+        validate_doh_config(&cfg)?;
         let (stop, stop_rx) = watch::channel(false);
         let stats = Arc::new(DohStats::default());
         match (&cfg.bind, cfg.tls.as_ref()) {
             (DohBind::Tcp(addr), Some(store)) => {
                 let tls = store.server_config(&[b"h2", b"http/1.1"])?;
-                let listener = crate::tcp::listen(*addr)?;
+                let listener = crate::tcp::listen(*addr, cfg.interface.as_deref())?;
                 let local_addr = listener.local_addr()?;
                 let task = tokio::spawn(accept_tcp_loop(
                     listener,
@@ -500,7 +517,7 @@ impl DohServer {
                 })
             }
             (DohBind::Tcp(addr), None) => {
-                let listener = crate::tcp::listen(*addr)?;
+                let listener = crate::tcp::listen(*addr, cfg.interface.as_deref())?;
                 let local_addr = listener.local_addr()?;
                 let task = tokio::spawn(accept_tcp_loop(
                     listener,

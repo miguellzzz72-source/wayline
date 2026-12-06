@@ -90,7 +90,7 @@ function newKey(): string {
   return Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, '0')).join('');
 }
 
-export type EntryPath = 'upstreams' | 'upstream-groups' | 'lists' | 'groups' | 'alerts/destinations' | 'alerts/rules' | 'schedules' | 'anomaly-mutes' | 'ratelimit' | 'exclusions' | 'simulate-settings' | 'cluster/rollout-settings' | 'routers';
+export type EntryPath = 'upstreams' | 'upstream-groups' | 'lists' | 'groups' | 'alerts/destinations' | 'alerts/rules' | 'schedules' | 'anomaly-mutes' | 'ratelimit' | 'exclusions' | 'simulate-settings' | 'cluster/rollout-settings' | 'routers' | 'listen-interfaces';
 
 /** REQ: OPS-011 — a support package's manifest (`MANIFEST.json`). */
 export type SupportManifest = {
@@ -249,6 +249,8 @@ export const api = {
   annotate: (b: S['NoteRequest']) => post<S['Annotation']>('/annotations', b),
   // REQ: OBS-020 — the synthetic probes of every node's listeners.
   probes: () => get<S['Items_ProbeResult']>('/system/probes'),
+  // REQ: DNS-001 (ADR-236) — this node's network interfaces.
+  interfaces: () => get<S['Items_NetworkInterface']>('/system/interfaces'),
   // REQ: OBS-009 (T7.14)
   newDomains: (since = '-24h', limit = 200) =>
     get<S['Items_NewDomain']>('/analytics/new-domains', { since, limit: String(limit) }),

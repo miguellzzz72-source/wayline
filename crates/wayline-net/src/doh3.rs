@@ -28,6 +28,8 @@ use crate::tls::CertStore;
 #[derive(Debug, Clone)]
 pub struct Doh3Config {
     pub addr: SocketAddr,
+    /// REQ: DNS-001 (ADR-236) — optional Linux network interface name (`SO_BINDTODEVICE`).
+    pub interface: Option<String>,
     pub tls: Arc<CertStore>,
     /// URL path (default `/dns-query`); `<path>/<client-id>` also matches.
     pub path: String,
@@ -43,6 +45,7 @@ impl Doh3Config {
     pub fn new(addr: SocketAddr, tls: Arc<CertStore>) -> Self {
         Self {
             addr,
+            interface: None,
             tls,
             path: "/dns-query".to_owned(),
             idle_timeout: Duration::from_secs(30),
@@ -74,7 +77,8 @@ impl Doh3Server {
         let mut transport = quinn::TransportConfig::default();
         transport.max_idle_timeout(quinn::IdleTimeout::try_from(cfg.idle_timeout).ok());
         server.transport_config(Arc::new(transport));
-        let endpoint = quinn::Endpoint::server(server, cfg.addr)?;
+        let endpoint =
+            crate::ifaces::bind_quic_endpoint(server, cfg.addr, cfg.interface.as_deref())?;
         let local = endpoint.local_addr()?;
         let stats = Arc::new(DohStats::default());
         let (stop, rx) = watch::channel(false);

@@ -1860,6 +1860,34 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/listen-interfaces/default": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Set which network interfaces this node's DNS listeners bind to.
+         * @description The body holds `{ "interfaces": ["eth0", "tailscale0"] }` (empty = listen on all interfaces).
+         *     Applies to this node's wildcard DNS listeners (`0.0.0.0` / `[::]`) using Linux `SO_BINDTODEVICE`
+         *     and hot-reloads immediately; `[api]` is not changed so you cannot lock yourself out of the UI.
+         *     Node-local (never replicated across a cluster). Admins only.
+         */
+        put: operations["put_listen_interfaces"];
+        post?: never;
+        /**
+         * Go back to the config file's `[[listen]]` interface settings.
+         * @description Removes what the API or UI stored on this node, so `[[listen]]` in the config files (or the
+         *     default: all interfaces) applies again. 404 when nothing was stored.
+         */
+        delete: operations["delete_listen_interfaces"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/lists": {
         parameters: {
             query?: never;
@@ -2851,6 +2879,27 @@ export interface paths {
          *     snapshot. Cheap; suitable for health dashboards.
          */
         get: operations["system_info"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/system/interfaces": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Network interfaces on this node.
+         * @description Lists this node's network interfaces (`name`, `up`, `loopback`, and assigned IPv4/IPv6
+         *     addresses) so an administrator can pick which interfaces DNS listeners bind to.
+         */
+        get: operations["system_interfaces"];
         put?: never;
         post?: never;
         delete?: never;
@@ -6286,6 +6335,24 @@ export interface components {
             missingNodes?: string[];
         };
         /** @description A list wrapper used by every collection endpoint. */
+        Items_NetworkInterface: {
+            items: {
+                /** @description IPv4 and IPv6 addresses currently assigned to the interface. */
+                addrs?: string[];
+                /** @description Whether this is a loopback interface (`IFF_LOOPBACK`). */
+                loopback: boolean;
+                /**
+                 * @description Linux interface name (`eth0`, `br-lan`, `tailscale0`, `lo`).
+                 * @example eth0
+                 */
+                name: string;
+                /** @description Whether the interface is administratively UP (`IFF_UP`). */
+                up: boolean;
+            }[];
+            /** @description Cluster nodes that couldn't be read, for federated reads (CLU-002). */
+            missingNodes?: string[];
+        };
+        /** @description A list wrapper used by every collection endpoint. */
         Items_NewDomain: {
             items: {
                 client: string;
@@ -7198,6 +7265,23 @@ export interface components {
          * @enum {string}
          */
         NameMatch: "substring" | "exact" | "suffix" | "glob" | "regex";
+        /**
+         * @description REQ: DNS-001 (ADR-236) — one network interface on this host, for selecting which interfaces
+         *     DNS listeners bind to.
+         */
+        NetworkInterface: {
+            /** @description IPv4 and IPv6 addresses currently assigned to the interface. */
+            addrs?: string[];
+            /** @description Whether this is a loopback interface (`IFF_LOOPBACK`). */
+            loopback: boolean;
+            /**
+             * @description Linux interface name (`eth0`, `br-lan`, `tailscale0`, `lo`).
+             * @example eth0
+             */
+            name: string;
+            /** @description Whether the interface is administratively UP (`IFF_UP`). */
+            up: boolean;
+        };
         /** @description A new display: its link's code, shown only in this response. */
         NewDisplay: {
             /**
@@ -13250,6 +13334,143 @@ export interface operations {
             };
         };
     };
+    put_listen_interfaces: {
+        parameters: {
+            query?: {
+                /** @description Validate and report the change without applying it. */
+                dryRun?: boolean;
+                /**
+                 * @description REQ: OBS-024 — with `dryRun=true`: replay the query log over this window (`24h`,
+                 *     `7d`; at most 7 days; `true` for `[simulate] default_window`) and report what the
+                 *     change would have done to those queries (`simulation`). `auto`: only when
+                 *     `[simulate] plans_by_default` is on.
+                 */
+                simulate?: string;
+                /**
+                 * @description REQ: OBS-024 — where the simulated window ends: RFC 3339 or relative (`-24h`).
+                 *     Default now.
+                 */
+                simulateUntil?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": Record<string, never>;
+            };
+        };
+        responses: {
+            /** @description Applied (or, with dryRun, what would change). */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConfigChange"];
+                };
+            };
+            /** @description The Idempotency-Key was used for another request, or its first request is still running (`change_in_progress`, with `Retry-After`: retry shortly for its answer). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The configuration changed since the If-Match version: re-read it and retry. */
+            412: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description An interface name is invalid or does not exist on this node. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Too many configuration changes are running at once (`Retry-After`: retry shortly). */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    delete_listen_interfaces: {
+        parameters: {
+            query?: {
+                /** @description Validate and report the change without applying it. */
+                dryRun?: boolean;
+                /**
+                 * @description REQ: OBS-024 — with `dryRun=true`: replay the query log over this window (`24h`,
+                 *     `7d`; at most 7 days; `true` for `[simulate] default_window`) and report what the
+                 *     change would have done to those queries (`simulation`). `auto`: only when
+                 *     `[simulate] plans_by_default` is on.
+                 */
+                simulate?: string;
+                /**
+                 * @description REQ: OBS-024 — where the simulated window ends: RFC 3339 or relative (`-24h`).
+                 *     Default now.
+                 */
+                simulateUntil?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The result. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConfigChange"];
+                };
+            };
+            /** @description Nothing was changed through the API: the file's listeners are in effect already. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The Idempotency-Key was used for another request, or its first request is still running (`change_in_progress`, with `Retry-After`: retry shortly for its answer). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Too many configuration changes are running at once (`Retry-After`: retry shortly). */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
     lists: {
         parameters: {
             query?: never;
@@ -15743,6 +15964,26 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["SystemInfo"];
+                };
+            };
+        };
+    };
+    system_interfaces: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description This node's network interfaces. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Items_NetworkInterface"];
                 };
             };
         };

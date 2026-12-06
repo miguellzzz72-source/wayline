@@ -569,7 +569,7 @@ fn spawn_health_checks(router: &Router) -> JoinHandle<()> {
 /// The running DNS listeners: UDP keyed by address, stream listeners (TCP, DoT, DoH) by their
 /// whole config entry.
 struct Listeners {
-    udp: Vec<(SocketAddr, UdpListener)>,
+    udp: Vec<((SocketAddr, Option<String>), UdpListener)>,
     streams: Vec<(Listener, Stream)>,
     workers: usize,
     handler: Arc<Handler>,
@@ -780,16 +780,31 @@ fn bind_hint(l: &Listener, kind: io::ErrorKind, own_port: bool) -> Option<String
 /// families stay apart for them; DoQ and DoH3 are bound by quinn without it, so on `[::]` (with
 /// the usual `net.ipv6.bindv6only = 0`) either side being one of those takes the IPv4 port too.
 /// Unix domain sockets don't hold a TCP/UDP port.
-fn takes_port(held: ListenProto, at: Option<SocketAddr>, l: &Listener) -> bool {
+fn takes_port(
+    held: ListenProto,
+    at: Option<SocketAddr>,
+    held_iface: Option<&str>,
+    l: &Listener,
+) -> bool {
     let (Some(at), Some(want)) = (at, l.addr.socket()) else {
         return false;
     };
-    let dual = |p: ListenProto, a: SocketAddr| {
-        matches!(p, ListenProto::Doq | ListenProto::Doh3) && a.is_ipv6() && a.ip().is_unspecified()
+    let iface_overlaps = match (held_iface, l.interface.as_deref()) {
+        (Some(a), Some(b)) => a == b,
+        _ => true,
     };
-    held.is_tcp_based() == l.proto.is_tcp_based()
+    let dual = |p: ListenProto, a: SocketAddr, iface: Option<&str>| {
+        iface.is_none()
+            && matches!(p, ListenProto::Doq | ListenProto::Doh3)
+            && a.is_ipv6()
+            && a.ip().is_unspecified()
+    };
+    iface_overlaps
+        && held.is_tcp_based() == l.proto.is_tcp_based()
         && at.port() == want.port()
-        && (at.is_ipv4() == want.is_ipv4() || dual(held, at) || dual(l.proto, want))
+        && (at.is_ipv4() == want.is_ipv4()
+            || dual(held, at, held_iface)
+            || dual(l.proto, want, l.interface.as_deref()))
         && (at.ip().is_unspecified() || want.ip().is_unspecified() || at.ip() == want.ip())
 }
 
@@ -829,12 +844,24 @@ impl Listeners {
                 | ListenProto::Doh3
                     if !self.streams.iter().any(|(c, _)| c == l) =>
                 {
-                    // Same protocol and address with other settings: replace it. The two can't
-                    // share the address, so the old one goes first.
-                    let same = self
+                    // Same protocol and address with conflicting settings or wildcard/interface
+                    // switch: close every conflicting unlisted listener before binding, skipping
+                    // any already restored into `put_back`. Distinct `Some(a)`/`Some(b)` interfaces
+                    // coexist without closing first (no gap during eth0 -> wg0).
+                    let conflicts: Vec<usize> = self
                         .streams
                         .iter()
-                        .position(|(c, _)| c.proto == l.proto && c.addr == l.addr);
+                        .enumerate()
+                        .filter(|(_, (c, _))| {
+                            c.proto == l.proto
+                                && c.addr == l.addr
+                                && !put_back.contains(c)
+                                && (c.interface == l.interface
+                                    || (!listen.contains(c)
+                                        && (c.interface.is_none() || l.interface.is_none())))
+                        })
+                        .map(|(i, _)| i)
+                        .collect();
                     // REQ: OPS-009 (ADR-200) — the new certificate and key are read before
                     // anything is closed: if they can't be, the old listener stays as it is (no
                     // gap, no drain), and a later reload only reads them again. A listener that
@@ -844,36 +871,26 @@ impl Listeners {
                         Err(e) => {
                             let own = self.holds_port_of(l);
                             let mut err = bind_error(l, &e, own);
-                            if let Some((c, _)) = same.and_then(|i| self.streams.get(i)) {
-                                warn!(addr = %c.addr, proto = ?c.proto, "the listener's new certificate files could not be read: it keeps its previous settings");
-                                err = io::Error::new(
-                                    err.kind(),
-                                    format!(
-                                        "{err}; the {:?} {} listener keeps its previous settings",
-                                        c.proto, c.addr
-                                    ),
-                                );
-                                put_back.push(c.clone());
+                            for &i in &conflicts {
+                                if let Some((c, _)) = self.streams.get(i) {
+                                    warn!(addr = %c.addr, proto = ?c.proto, "the listener's new certificate files could not be read: it keeps its previous settings");
+                                    err = io::Error::new(
+                                        err.kind(),
+                                        format!(
+                                            "{err}; the {:?} {} listener keeps its previous settings",
+                                            c.proto, c.addr
+                                        ),
+                                    );
+                                    put_back.push(c.clone());
+                                }
                             }
                             failed.push((l, own, err));
                             continue;
                         }
                     };
-                    let mut previous = None;
-                    if let Some(i) = same {
-                        let (c, old) = self.streams.remove(i);
-                        let draining = std::time::Instant::now();
-                        old.shutdown().await;
-                        // REQ: OPS-009 (ADR-200) — new connections wait while it drains.
-                        let drained = draining.elapsed();
-                        if drained > Duration::from_secs(1) {
-                            let ms = u64::try_from(drained.as_millis()).unwrap_or(u64::MAX);
-                            info!(addr = %c.addr, proto = ?c.proto, ms, "the replaced listener's open connections took this long to finish");
-                        }
-                        previous = Some(c);
-                    }
+                    let previous = self.close_streams(&conflicts).await;
                     match self
-                        .bind_after_close(l, store, alt.as_deref(), previous.is_some())
+                        .bind_after_close(l, store, alt.as_deref(), !previous.is_empty())
                         .await
                     {
                         Ok(stream) => self.streams.push((l.clone(), stream)),
@@ -883,9 +900,9 @@ impl Listeners {
                             // still in use is this server's own endpoint letting it go: no hint
                             // about another program.
                             let quic = matches!(l.proto, ListenProto::Doq | ListenProto::Doh3);
-                            let own_hint = own || (quic && previous.is_some());
+                            let own_hint = own || (quic && !previous.is_empty());
                             let mut err = bind_error(l, &e, own_hint);
-                            if let Some(c) = previous {
+                            for c in previous {
                                 err = self
                                     .bind_previous(c, &err, alt.as_deref(), &mut put_back)
                                     .await;
@@ -903,6 +920,64 @@ impl Listeners {
         }
         self.remove_unlisted(listen, &mut failed, &put_back);
         failures(failed.into_iter().map(|(_, _, e)| e).collect())
+    }
+
+    async fn close_streams(&mut self, indices: &[usize]) -> Vec<Listener> {
+        let mut removed = Vec::with_capacity(indices.len());
+        for &i in indices.iter().rev() {
+            let (c, old) = self.streams.remove(i);
+            let draining = std::time::Instant::now();
+            old.shutdown().await;
+            // REQ: OPS-009 (ADR-200) — new connections wait while it drains.
+            let drained = draining.elapsed();
+            if drained > Duration::from_secs(1) {
+                let ms = u64::try_from(drained.as_millis()).unwrap_or(u64::MAX);
+                info!(addr = %c.addr, proto = ?c.proto, ms, "the replaced listener's open connections took this long to finish");
+            }
+            removed.push(c);
+        }
+        removed.reverse();
+        removed
+    }
+
+    fn apply_udp<'a>(
+        &mut self,
+        l: &'a Listener,
+        failed: &mut Vec<(&'a Listener, bool, io::Error)>,
+    ) {
+        let Some(sa) = l.addr.socket() else {
+            let err = io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "udp requires an ip:port address",
+            );
+            failed.push((l, false, bind_error(l, &err, false)));
+            return;
+        };
+        if self
+            .udp
+            .iter()
+            .any(|((a, iface), _)| *a == sa && iface.as_deref() == l.interface.as_deref())
+        {
+            return;
+        }
+        let mut ucfg = UdpConfig::new(sa, self.workers);
+        ucfg.interface = l.interface.as_deref().map(str::to_owned);
+        match UdpListener::spawn(&ucfg, &self.handler, &self.rt) {
+            Ok(listener) => {
+                info!(
+                    addr = %listener.local_addr(),
+                    interface = l.interface.as_deref().unwrap_or("any"),
+                    workers = self.workers,
+                    "listening (udp)"
+                );
+                self.udp
+                    .push(((sa, l.interface.as_deref().map(str::to_owned)), listener));
+            }
+            Err(e) => {
+                let own = self.holds_port_of(l);
+                failed.push((l, own, bind_error(l, &e, own)));
+            }
+        }
     }
 
     /// REQ: OPS-009 (ADR-200) — closes the listeners `listen` no longer has, except, so that DNS
@@ -928,10 +1003,10 @@ impl Listeners {
     ) {
         // Why a removed listener of `proto` bound on `at` stays: the failure it is kept for (an
         // index into `failed`), and whether it holds that failure's port.
-        let kept_for = |proto: ListenProto, at: Option<SocketAddr>| {
+        let kept_for = |proto: ListenProto, at: Option<SocketAddr>, iface: Option<&str>| {
             failed
                 .iter()
-                .position(|(f, own, _)| *own && takes_port(proto, at, f))
+                .position(|(f, own, _)| *own && takes_port(proto, at, iface, f))
                 .map(|i| (i, true))
                 .or_else(|| {
                     failed
@@ -943,36 +1018,46 @@ impl Listeners {
         // (failure, protocol, bound address display, holds the failure's port)
         let mut kept: Vec<(usize, ListenProto, String, bool)> = Vec::new();
         let (mut udp, mut udp_gone) = (Vec::new(), Vec::new());
-        for (addr, u) in self.udp.drain(..) {
-            if listen
-                .iter()
-                .any(|l| l.proto == ListenProto::Udp && l.addr.socket() == Some(addr))
+        for (key, u) in self.udp.drain(..) {
+            if listen.iter().any(|l| {
+                l.proto == ListenProto::Udp
+                    && l.addr.socket() == Some(key.0)
+                    && l.interface.as_deref() == key.1.as_deref()
+            }) {
+                udp.push((key, u));
+            } else if let Some((i, holder)) =
+                kept_for(ListenProto::Udp, Some(u.local_addr()), key.1.as_deref())
             {
-                udp.push((addr, u));
-            } else if let Some((i, holder)) = kept_for(ListenProto::Udp, Some(u.local_addr())) {
                 kept.push((i, ListenProto::Udp, u.local_addr().to_string(), holder));
-                udp.push((addr, u));
+                udp.push((key, u));
             } else {
-                udp_gone.push((addr, u));
+                udp_gone.push((key, u));
             }
         }
         let (mut streams, mut closing) = (Vec::new(), Vec::new());
         for (c, s) in self.streams.drain(..) {
             if listen.contains(&c) || put_back.contains(&c) {
                 streams.push((c, s));
-            } else if let Some((i, holder)) = kept_for(c.proto, s.socket_addr()) {
+            } else if let Some((i, holder)) =
+                kept_for(c.proto, s.socket_addr(), c.interface.as_deref())
+            {
                 kept.push((i, c.proto, s.bound_display(), holder));
                 streams.push((c, s));
             } else {
                 closing.push((c, s));
             }
         }
-        for (addr, u) in udp_gone {
-            info!(%addr, "closing udp listener");
+        for ((addr, iface), u) in udp_gone {
+            info!(%addr, interface = iface.as_deref().unwrap_or("any"), "closing udp listener");
             u.shutdown();
         }
         for (c, s) in closing {
-            info!(addr = %c.addr, proto = ?c.proto, "closing listener");
+            info!(
+                addr = %c.addr,
+                proto = ?c.proto,
+                interface = c.interface.as_deref().unwrap_or("any"),
+                "closing listener"
+            );
             tokio::spawn(s.shutdown()); // drains its connections in the background
         }
         self.udp = udp;
@@ -1071,15 +1156,22 @@ impl Listeners {
     /// REQ: OPS-009 (ADR-200) — what serves, for the log after a reload: each listener's
     /// protocol and bound address (UDP, then the others in the order they were bound).
     fn bound(&self) -> String {
+        let fmt_iface = |iface: Option<&str>| match iface {
+            Some(i) => format!("@{i}"),
+            None => String::new(),
+        };
         let all: Vec<String> = self
             .udp
             .iter()
-            .map(|(_, u)| format!("Udp {}", u.local_addr()))
-            .chain(
-                self.streams
-                    .iter()
-                    .map(|(c, s)| format!("{:?} {}", c.proto, s.bound_display())),
-            )
+            .map(|((_, iface), u)| format!("Udp {}{}", u.local_addr(), fmt_iface(iface.as_deref())))
+            .chain(self.streams.iter().map(|(c, s)| {
+                format!(
+                    "{:?} {}{}",
+                    c.proto,
+                    s.bound_display(),
+                    fmt_iface(c.interface.as_deref())
+                )
+            }))
             .collect();
         if all.is_empty() {
             "none".to_owned()
@@ -1094,13 +1186,12 @@ impl Listeners {
     /// its own listener: the hint about another program would be wrong there. Start-up and
     /// reload only.
     fn holds_port_of(&self, l: &Listener) -> bool {
-        self.udp
+        self.udp.iter().any(|((_, iface), u)| {
+            takes_port(ListenProto::Udp, Some(u.local_addr()), iface.as_deref(), l)
+        }) || self
+            .streams
             .iter()
-            .any(|(_, u)| takes_port(ListenProto::Udp, Some(u.local_addr()), l))
-            || self
-                .streams
-                .iter()
-                .any(|(c, s)| takes_port(c.proto, s.socket_addr(), l))
+            .any(|(c, s)| takes_port(c.proto, s.socket_addr(), c.interface.as_deref(), l))
     }
 
     /// REQ: OPS-009 (ADR-200) — `l`'s certificate and key, read and checked as its bind will use
@@ -1113,34 +1204,6 @@ impl Listeners {
                 Ok(Some(store))
             }
             None => Ok(None),
-        }
-    }
-
-    fn apply_udp<'a>(
-        &mut self,
-        l: &'a Listener,
-        failed: &mut Vec<(&'a Listener, bool, io::Error)>,
-    ) {
-        let Some(sa) = l.addr.socket() else {
-            let err = io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "udp requires an ip:port address",
-            );
-            failed.push((l, false, bind_error(l, &err, false)));
-            return;
-        };
-        if self.udp.iter().any(|(a, _)| *a == sa) {
-            return;
-        }
-        match UdpListener::spawn(&UdpConfig::new(sa, self.workers), &self.handler, &self.rt) {
-            Ok(listener) => {
-                info!(addr = %listener.local_addr(), workers = self.workers, "listening (udp)");
-                self.udp.push((sa, listener));
-            }
-            Err(e) => {
-                let own = self.holds_port_of(l);
-                failed.push((l, own, bind_error(l, &e, own)));
-            }
         }
     }
 
@@ -1165,6 +1228,7 @@ impl Listeners {
                     )
                 })?;
                 let mut cfg = wayline_net::Doh3Config::new(sa, Arc::clone(&store));
+                cfg.interface = l.interface.as_deref().map(str::to_owned);
                 if let Some(p) = &l.path {
                     p.as_str().trim_end_matches('/').clone_into(&mut cfg.path);
                 }
@@ -1175,7 +1239,11 @@ impl Listeners {
                     cfg.max_connections_per_address = n as usize;
                 }
                 let s = wayline_net::Doh3Server::bind(&cfg, handler)?;
-                info!(addr = %s.local_addr(), "listening (doh3)");
+                info!(
+                    addr = %s.local_addr(),
+                    interface = l.interface.as_deref().unwrap_or("any"),
+                    "listening (doh3)"
+                );
                 Ok(Stream::Doh3(s, watch_cert(store)))
             }
             (ListenProto::Doq, Some(store)) => {
@@ -1186,6 +1254,7 @@ impl Listeners {
                     )
                 })?;
                 let mut cfg = wayline_net::DoqConfig::new(sa, Arc::clone(&store));
+                cfg.interface = l.interface.as_deref().map(str::to_owned);
                 if let Some(n) = l.max_connections {
                     cfg.max_connections = n as usize;
                 }
@@ -1193,7 +1262,11 @@ impl Listeners {
                     cfg.max_connections_per_address = n as usize;
                 }
                 let s = wayline_net::DoqServer::bind(&cfg, handler)?;
-                info!(addr = %s.local_addr(), "listening (doq)");
+                info!(
+                    addr = %s.local_addr(),
+                    interface = l.interface.as_deref().unwrap_or("any"),
+                    "listening (doq)"
+                );
                 Ok(Stream::Doq(s, watch_cert(store)))
             }
             (proto, store) => {
@@ -1204,6 +1277,7 @@ impl Listeners {
                     )
                 })?;
                 let mut cfg = TcpConfig::new(sa);
+                cfg.interface = l.interface.as_deref().map(str::to_owned);
                 cfg.proxy_protocol = l.proxy_protocol;
                 if let Some(n) = l.max_connections {
                     cfg.max_connections = n as usize;
@@ -1221,13 +1295,19 @@ impl Listeners {
                 } else {
                     "tcp"
                 };
-                info!(addr = %s.local_addr(), proxy_protocol = l.proxy_protocol, "listening ({label})");
+                info!(
+                    addr = %s.local_addr(),
+                    interface = l.interface.as_deref().unwrap_or("any"),
+                    proxy_protocol = l.proxy_protocol,
+                    "listening ({label})"
+                );
                 Ok(Stream::Tcp(s, store.map(watch_cert)))
             }
         }
     }
 
     fn apply_doh_common(cfg: &mut DohConfig, l: &Listener) {
+        cfg.interface = l.interface.as_deref().map(str::to_owned);
         if let Some(p) = &l.path {
             p.as_str().trim_end_matches('/').clone_into(&mut cfg.path);
         }
@@ -1267,16 +1347,23 @@ impl Listeners {
         Self::apply_doh_common(&mut cfg, l);
         let behind = cfg.behind_listed_proxies();
         let s = DohServer::bind(cfg, handler)?;
+        let interface = l.interface.as_deref().unwrap_or("any");
         if behind {
             info!(
                 addr = %s.bound(),
+                interface,
                 proxy_protocol = l.proxy_protocol,
                 x_forwarded_for = l.x_forwarded_for,
                 trusted_proxies = l.trusted_proxies.len(),
                 "listening (doh)"
             );
         } else {
-            info!(addr = %s.bound(), proxy_protocol = l.proxy_protocol, "listening (doh)");
+            info!(
+                addr = %s.bound(),
+                interface,
+                proxy_protocol = l.proxy_protocol,
+                "listening (doh)"
+            );
         }
         Ok(Stream::Doh(s, Some(watch_cert(store))))
     }
@@ -2916,6 +3003,7 @@ mod tests {
         Listener {
             proto,
             addr: wayline_config::ListenAddr::Socket(addr),
+            interface: None,
             path: None,
             tls: None,
             plain_http: false,
@@ -3190,6 +3278,7 @@ mod tests {
         takes_port(
             held,
             Some(at.parse().unwrap()),
+            None,
             &listener(want, addr.parse().unwrap()),
         )
     }
@@ -3970,6 +4059,81 @@ mod tests {
             "the address still answers"
         );
         ops_009_close(&mut ls).await;
+    }
+
+    /// REQ: DNS-001, OBS-020 (ADR-236) — hot-reloading a listener between all interfaces and `lo`
+    /// replaces both UDP and TCP sockets cleanly, and probes skip non-loopback interface-bound
+    /// listeners while probing `lo`-bound ones.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn dns_001_listener_interface_reload_and_probes() {
+        let port = ops_009_free_port().port();
+        let any_v4: SocketAddr = format!("0.0.0.0:{port}").parse().unwrap();
+        let udp_any = listener(ListenProto::Udp, any_v4);
+        let tcp_any = listener(ListenProto::Tcp, any_v4);
+        let mut udp_lo = udp_any.clone();
+        udp_lo.interface = Some(wayline_config::SafeString::new("lo").unwrap());
+        let mut tcp_lo = tcp_any.clone();
+        tcp_lo.interface = Some(wayline_config::SafeString::new("lo").unwrap());
+
+        let mut ls = ops_listeners();
+        ls.apply(&[udp_any.clone(), tcp_any.clone()]).await.unwrap();
+        // Reloading onto `lo` closes the wildcard listeners and binds with SO_BINDTODEVICE.
+        match ls.apply(&[udp_lo.clone(), tcp_lo.clone()]).await {
+            Ok(()) => {
+                assert!(ls.bound().contains("@lo"), "{}", ls.bound());
+                assert_eq!(
+                    ops_009_ask(&format!("udp://127.0.0.1:{port}")).await,
+                    wayline_proto::rcode::NOERROR
+                );
+                assert_eq!(
+                    ops_009_ask(&format!("tcp://127.0.0.1:{port}")).await,
+                    wayline_proto::rcode::NOERROR
+                );
+                // Reloading back to all interfaces also succeeds cleanly.
+                ls.apply(&[udp_any.clone(), tcp_any.clone()]).await.unwrap();
+                assert!(!ls.bound().contains("@lo"), "{}", ls.bound());
+
+                // Partial failure switching `None -> [bad_if, lo]` must restore `None` and NOT
+                // close the restored `None` listener on the second entry (`put_back` preserved).
+                let mut tcp_bad = tcp_any.clone();
+                tcp_bad.interface =
+                    Some(wayline_config::SafeString::new("tt_no_such_if0").unwrap());
+                let err = ls.apply(&[tcp_bad, tcp_lo]).await.unwrap_err();
+                assert!(err.to_string().contains("does not exist"), "{err}");
+                assert!(
+                    ls.streams.iter().any(|(c, _)| c == &tcp_any),
+                    "previous wildcard TCP listener must stay restored: {:?}",
+                    ls.bound()
+                );
+            }
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+                assert!(e.to_string().contains("CAP_NET_RAW"), "{e}");
+            }
+            Err(e) => panic!("unexpected error reloading onto lo: {e}"),
+        }
+        ops_009_close(&mut ls).await;
+
+        // Probes skip non-loopback interface-bound listeners (including names starting with `lo`
+        // like `local0`) and probe `lo`-bound ones.
+        let cfg = wayline_config::Loader::new()
+            .toml_str(
+                "t.toml",
+                "[[listen]]\nproto = \"udp\"\naddr = \"0.0.0.0:53\"\ninterface = \"eth0\"\n\
+                 [[listen]]\nproto = \"udp\"\naddr = \"0.0.0.0:53\"\ninterface = \"local0\"\n\
+                 [[listen]]\nproto = \"udp\"\naddr = \"0.0.0.0:53\"\ninterface = \"lo\"\n",
+            )
+            .env(Vec::<(String, String)>::new())
+            .load()
+            .unwrap()
+            .config;
+        let ts = crate::probes::targets(&cfg);
+        let eth0 = ts.iter().find(|t| t.url.ends_with("@eth0")).unwrap();
+        assert!(eth0.skipped.is_some(), "{eth0:?}");
+        let local0 = ts.iter().find(|t| t.url.ends_with("@local0")).unwrap();
+        assert!(local0.skipped.is_some(), "{local0:?}");
+        let lo_t = ts.iter().find(|t| t.url == "udp://127.0.0.1:53").unwrap();
+        assert!(lo_t.skipped.is_none(), "{lo_t:?}");
     }
 }
 

@@ -80,7 +80,7 @@ pub(crate) fn effective(file: &Config) -> Config {
         && let Some(pm) = rollout::pinned_manifest(&node::dir_of(data_dir(file)))
     {
         match merged(file, &pm) {
-            Ok(c) => return c,
+            Ok(c) => return crate::managed::apply_local_only(&c),
             Err(e) => {
                 error!("the pinned cluster version doesn't merge with this node's settings: {e}");
             }
@@ -101,7 +101,7 @@ pub(crate) fn unpinned(file: &Config) -> Config {
     if file.cluster.git.is_some() && matches!(id.meta.role, Some(node::Role::Primary)) {
         if let Some(shared) = crate::gitsource::shared(file) {
             match wayline_config::shared::with_shared(file, &shared) {
-                Ok(c) => return c,
+                Ok(c) => return crate::managed::apply_local_only(&c),
                 Err(e) => {
                     error!("the Git commit in use doesn't merge with this node's settings: {e:?}");
                 }
@@ -110,9 +110,9 @@ pub(crate) fn unpinned(file: &Config) -> Config {
         if let Some(m) = &base
             && let Ok(c) = merged(file, m)
         {
-            return c;
+            return crate::managed::apply_local_only(&c);
         }
-        return file.clone();
+        return crate::managed::apply_local_only(file);
     }
     let gitops_source = id.meta.config_authority == "gitops" && gitops_capable(file);
     let m = match id.meta.role {
@@ -134,7 +134,7 @@ pub(crate) fn unpinned(file: &Config) -> Config {
     }
     match merged(file, &m) {
         Ok(c) if with_managed => crate::managed::effective(&c),
-        Ok(c) => c,
+        Ok(c) => crate::managed::apply_local_only(&c),
         Err(e) => {
             error!(
                 "cluster configuration seq {} unusable ({e}); using this node's own configuration",

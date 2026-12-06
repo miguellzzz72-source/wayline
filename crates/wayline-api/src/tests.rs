@@ -1849,8 +1849,9 @@ async fn api_001_openapi_is_served_and_documents_every_route() {
     // 114 with OBS-038's /anomaly-mutes/{name}; 116 with OPS-011's /system/support-package and
     // /system/support-package/{id}/map; 117 with T8.2's router routes; 118 with OPS-014's
     // /nodes/{id}/update; 120 with FLT-004's /lists/{name}/check and /lists/{name}/refresh.
-    // 121 with OBS-045's /health/overview.
-    assert_eq!(paths.len(), 121);
+    // 121 with OBS-045's /health/overview; 123 with DNS-001 (ADR-236)'s /system/interfaces and
+    // /listen-interfaces/default.
+    assert_eq!(paths.len(), 123);
     for (path, ops) in paths {
         for (method, op) in ops.as_object().unwrap() {
             // AGT-001: every operation has a summary and a description for agents.

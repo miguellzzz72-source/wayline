@@ -31,6 +31,8 @@ const MAX_STREAM: usize = 2 + 65_535;
 #[derive(Debug, Clone)]
 pub struct DoqConfig {
     pub addr: SocketAddr,
+    /// REQ: DNS-001 (ADR-236) — optional Linux network interface name (`SO_BINDTODEVICE`).
+    pub interface: Option<String>,
     pub tls: Arc<CertStore>,
     /// A connection with no traffic for this long is closed (RFC 9250 §5.5: 30 s or more).
     pub idle_timeout: Duration,
@@ -47,6 +49,7 @@ impl DoqConfig {
     pub fn new(addr: SocketAddr, tls: Arc<CertStore>) -> Self {
         Self {
             addr,
+            interface: None,
             tls,
             idle_timeout: Duration::from_secs(30),
             max_streams: 100,
@@ -97,7 +100,8 @@ impl DoqServer {
             .max_concurrent_bidi_streams(cfg.max_streams.into())
             .max_concurrent_uni_streams(0u8.into());
         server.transport_config(Arc::new(transport));
-        let endpoint = quinn::Endpoint::server(server, cfg.addr)?;
+        let endpoint =
+            crate::ifaces::bind_quic_endpoint(server, cfg.addr, cfg.interface.as_deref())?;
         let local = endpoint.local_addr()?;
         let stats = Arc::new(DoqStats::default());
         let (stop, rx) = watch::channel(false);

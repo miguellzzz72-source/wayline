@@ -122,6 +122,37 @@
       ? t('Changes reach {named} (and the primary) first, and the rest after {n} minutes if nothing fails.', { named, n: Math.round(secs / 60) })
       : t('Changes reach {named} (and the primary) first, and the rest after {n} s if nothing fails.', { named, n: secs });
   };
+  // REQ: DNS-001 (ADR-236) — node-local DNS listening interfaces (`[[listen]] interface`).
+  let hostInterfaces = $state<S['NetworkInterface'][]>([]);
+  const listenInterfaceFields = $derived.by((): Field[] => {
+    const options = hostInterfaces.map((i) => i.name);
+    const optionLabels: Record<string, string> = Object.fromEntries(
+      hostInterfaces.map((i) => {
+        const list = i.addrs ?? [];
+        const addrs = list.length ? list.slice(0, 3).join(', ') : t('no address');
+        const state = i.loopback ? t('loopback') : i.up ? t('up') : t('down');
+        return [i.name, `${i.name} — ${addrs} (${state})`];
+      }),
+    );
+    return [
+      {
+        key: 'interfaces',
+        label: t('Interfaces'),
+        type: 'multi',
+        options,
+        optionLabels,
+        help: t('Leave all unchecked to listen on every interface. Picking specific interfaces restricts this node\'s wildcard DNS listeners (0.0.0.0 / [::]) using Linux SO_BINDTODEVICE; the web UI and API listener is unchanged.'),
+      },
+    ];
+  });
+  const listenInterfaceNote = (v: Record<string, unknown>) => {
+    const list = (v.interfaces as string[] | undefined) ?? [];
+    if (!hostInterfaces.length) return t('No host network interfaces detected on this platform.');
+    if (!list.length) return t('All interfaces: DNS listens on every interface on this node.');
+    return t('DNS listens only on {interfaces} on this node (never replicated across a cluster).', {
+      interfaces: list.join(', '),
+    });
+  };
   const tab = $derived(activeTab(tabs));
 
   // ---- account
@@ -412,7 +443,10 @@
     if (tab === 'tokens') void loadTokens();
     if (tab === 'users' && can('admin')) void loadUsers();
     if (tab === 'audit' && can('admin')) void loadAudit();
-    if (tab === 'system') api.info().then((i) => (info = i)).catch(() => {});
+    if (tab === 'system') {
+      api.info().then((i) => (info = i)).catch(() => {});
+      api.interfaces().then((r) => (hostInterfaces = r.items)).catch(() => {});
+    }
     if (tab === 'cluster') api.cluster().then((v) => (clusterView = v)).catch(() => {});
   });
   $effect(() => {
@@ -841,6 +875,28 @@
       {/if}
       <p class="muted small"><T ctx="settings" msg={'API reference: <openapi/> (OpenAPI 3.1).'} {openapi} /></p>
     </section>
+    <!-- REQ: DNS-001 (ADR-236) — node-local DNS listening interfaces (config-as-code + UI). -->
+    <ConfigEditor
+      kind="listen_interfaces"
+      path="listen-interfaces"
+      singleton
+      role="admin"
+      title={t('Network interfaces')}
+      noun={t('listening interfaces')}
+      fields={listenInterfaceFields}
+      note={listenInterfaceNote}
+      onchanged={() => {
+        api.info().then((i) => (info = i)).catch(() => {});
+        void loadProbes();
+      }}
+      summary={(d) => {
+        const list = Array.isArray(d.interfaces) ? (d.interfaces as string[]) : [];
+        return list.length ? list.join(', ') : t('All interfaces');
+      }}
+    />
+    <p class="muted small">
+      {t('Applies to this node\'s wildcard DNS listeners only (never replicated across a cluster). In config files, set interface = "..." on [[listen]].')}
+    </p>
     <!-- REQ: OBS-020 (ADR-107) — can clients reach each listener? -->
     <section class="card" data-testid="probes">
       <h2>{t('Listener checks')}<HelpButton id="probes" /></h2>

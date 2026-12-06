@@ -1479,19 +1479,93 @@ fn node(cfg: &Config, r: &mut Report<'_>) {
     }
 }
 
+/// REQ: DNS-001 (ADR-236) — Linux `dev_valid_name` (`IFNAMSIZ - 1` = 15 bytes, no whitespace,
+/// `/`, or `:`, and not `.` or `..`).
+pub fn valid_interface_name(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 15
+        && s != "."
+        && s != ".."
+        && s.bytes()
+            .all(|b| b.is_ascii_graphic() && b != b'/' && b != b':')
+}
+
+/// REQ: DNS-001 (ADR-236) — whether `s` names a loopback interface (`lo` or `lo0`, `lo1`, ...),
+/// without misclassifying names like `local0` or `longhorn0`.
+pub fn is_loopback_interface_name(s: &str) -> bool {
+    s == "lo"
+        || s.strip_prefix("lo")
+            .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn listener_interface(
+    l: &crate::schema::Listener,
+    p: &str,
+    any_iface: &mut HashSet<(crate::ListenProto, std::net::SocketAddr)>,
+    bound_iface: &mut HashSet<(crate::ListenProto, std::net::SocketAddr)>,
+    r: &mut Report<'_>,
+) {
+    if let Some(name) = l.interface.as_deref() {
+        if l.addr.is_unix() {
+            r.err(format!("{p}.interface"), "not valid for a unix socket");
+        } else if !valid_interface_name(name) {
+            r.err(
+                format!("{p}.interface"),
+                "must be a valid network interface name (1–15 ASCII characters, no whitespace, `/`, or `:`)",
+            );
+        } else if let Some(sa) = l.addr.socket()
+            && sa.ip().to_canonical().is_loopback()
+            && !is_loopback_interface_name(name)
+        {
+            r.warn(format!(
+                "{p}.interface: loopback address {} paired with non-loopback interface `{name}`",
+                sa.ip()
+            ));
+        }
+        if let Some(sa) = l.addr.socket() {
+            if any_iface.contains(&(l.proto, sa)) {
+                r.err(
+                    format!("{p}.interface"),
+                    format!(
+                        "cannot mix an all-interfaces listener and an interface-bound listener on {:?} {}",
+                        l.proto, l.addr
+                    ),
+                );
+            }
+            bound_iface.insert((l.proto, sa));
+        }
+    } else if let Some(sa) = l.addr.socket() {
+        if bound_iface.contains(&(l.proto, sa)) {
+            r.err(
+                p,
+                format!(
+                    "cannot mix an all-interfaces listener and an interface-bound listener on {:?} {}",
+                    l.proto, l.addr
+                ),
+            );
+        }
+        any_iface.insert((l.proto, sa));
+    }
+}
+
 fn listeners(cfg: &Config, r: &mut Report<'_>) {
     if cfg.listen.is_empty() {
         r.err("listen", "at least one listener is required");
     }
     let mut seen = HashSet::new();
+    let mut any_iface = HashSet::new();
+    let mut bound_iface = HashSet::new();
     for (i, l) in cfg.listen.iter().enumerate() {
         let p = format!("listen[{i}]");
-        if !seen.insert((l.proto, l.addr.clone())) {
+        let iface = l.interface.as_deref();
+        if !seen.insert((l.proto, l.addr.clone(), iface)) {
+            let suffix = iface.map_or_else(String::new, |name| format!(" on interface `{name}`"));
             r.err(
                 &p,
-                format!("duplicate listener {:?} on {}", l.proto, l.addr),
+                format!("duplicate listener {:?} on {}{suffix}", l.proto, l.addr),
             );
         }
+        listener_interface(l, &p, &mut any_iface, &mut bound_iface, r);
         // REQ: DNS-003 (ADR-194) — forgetting `tls` on a `doh` listener still gives today's
         // message unless `plain_http = true` opts in explicitly.
         let plain_doh = l.proto == crate::ListenProto::Doh && l.plain_http;

@@ -183,7 +183,8 @@ path = "wayline/shared.toml"
       <tr><td>Change simulation</td><td>Settings → Query handling</td><td><code>[simulate]</code></td><td><code>/api/v1/simulate-settings/default</code></td></tr>
       <tr><td>Alerts</td><td>Alerts</td><td><code>[[alerts.destination]]</code>, <code>[[alerts.rule]]</code></td><td><code>/api/v1/alerts/destinations/{name}</code>, <code>/api/v1/alerts/rules/{name}</code></td></tr>
       <tr><td>Staged rollouts</td><td>Settings → Cluster</td><td><code>[cluster.rollout]</code></td><td><code>/api/v1/cluster/rollout-settings/default</code></td></tr>
-      <tr><td>Listeners, the API, sign-in, telemetry, cache, the node</td><td>(config file only)</td><td><code>[[listen]]</code>, <code>[api]</code>, <code>[auth]</code>, <code>[telemetry]</code>, <code>[cache]</code>, <code>[node]</code></td><td>(config file only)</td></tr>
+      <tr><td>DNS listening interfaces (per node)</td><td>Settings → System → Network interfaces</td><td><code>[[listen]] interface</code></td><td><code>/api/v1/listen-interfaces/default</code></td></tr>
+      <tr><td>Other listener options, the API, sign-in, telemetry, cache, the node</td><td>(config file only)</td><td><code>[[listen]]</code>, <code>[api]</code>, <code>[auth]</code>, <code>[telemetry]</code>, <code>[cache]</code>, <code>[node]</code></td><td>(config file only)</td></tr>
     </tbody>
   </table></div>
   <p class="muted">Every change through the UI or API is checked first, refused if it would leave the configuration invalid, and recorded in the audit log with who made it. The full API is described at <code>/api/v1/openapi.json</code> on every node.</p>
