@@ -200,7 +200,9 @@ pub trait Backend: Send + Sync + 'static {
     }
     /// REQ: API-005 (ADR-158) — the clients with the most queries in the last hour (60–65
     /// minutes, whole 5-minute slots), most first, exact counts; with `group`, only clients
-    /// whose settings come from it (their first group).
+    /// whose settings come from it (their first group). A client whose group depends on the
+    /// site of the node that answers (groups with `nodes`) is in a group's list only when every
+    /// site gives it that group (REQ: FLT-005, AGT-004; ADR-220).
     fn top_clients_rolling(
         &self,
         limit: usize,
@@ -336,6 +338,20 @@ pub trait Backend: Send + Sync + 'static {
     }
     fn groups(&self) -> Vec<GroupInfo>;
     fn clients(&self) -> Vec<ClientInfo>;
+    /// REQ: OBS-025, FLT-006, CLU-002 (ADR-211, ADR-229) — [`Backend::clients`] with, for each device
+    /// named only by its MAC that has no identity at the addresses this node looks it up at by name,
+    /// those addresses (as the query log shows them, in the order [`Backend::identity`] takes them):
+    /// what the cluster's page asks the other nodes about, so it does not look every such device up
+    /// again. `None` when the backend does not say (the page then looks a device up with
+    /// `identity`).
+    fn clients_and_lookups(
+        &self,
+    ) -> (
+        Vec<ClientInfo>,
+        Option<std::collections::HashMap<String, Vec<String>>>,
+    ) {
+        (self.clients(), None)
+    }
     fn upstreams(&self) -> Vec<UpstreamInfo>;
     /// The configuration version (bumped by every change made through the API; ADR-040).
     /// Device anomaly findings whose window started at or after `since_s`, newest first.
@@ -364,6 +380,10 @@ pub trait Backend: Send + Sync + 'static {
     /// REQ: OBS-020 (ADR-107) — the synthetic probes' latest results (every node, in a
     /// cluster).
     fn probes(&self) -> Vec<model::ProbeResult> {
+        Vec::new()
+    }
+    /// REQ: DNS-001 (ADR-236) — this node's network interfaces and their current addresses.
+    fn network_interfaces(&self) -> Vec<model::NetworkInterface> {
         Vec::new()
     }
     /// REQ: OBS-033 (ADR-133) — change markers in `f`'s window, newest first, at most
@@ -468,6 +488,17 @@ pub trait Backend: Send + Sync + 'static {
         Err(Problem::unavailable(
             "the Service health overview isn't available on this node",
         ))
+    }
+    /// REQ: OBS-041 (ADR-225, ADR-227) — this node's distinct-clients counts (and, when
+    /// `q.series_sets` is true and `q.step` is not `Step::Hour`, keyed sketches) for `[q.from_s,
+    /// q.to_s)`, plus the newest closed 5-minute slot. `None` at live privacy level 2 and above,
+    /// or when this backend does not record them. Never federates.
+    fn client_sets(
+        &self,
+        q: &health_overview::parts::ClientSetsQuery,
+    ) -> Option<health_overview::parts::PartClients> {
+        let _ = q;
+        None
     }
     /// REQ: OBS-045 (ADR-225) — the nodes this backend's reads cover, as a key: two scopes that
     /// name the same nodes in other words have the same key (empty: this node's own data).
@@ -985,6 +1016,10 @@ pub enum ManagedKind {
     /// devices. Its key, secret, or password may come in the body; they're written to files in the
     /// data directory, never stored or returned (ADR-181).
     Router,
+    /// REQ: DNS-001 (ADR-236) — node-local DNS listening interfaces (`/listen-interfaces/default`):
+    /// restricts this node's wildcard DNS listeners (`0.0.0.0` / `[::]`) to the named network
+    /// interfaces (empty = all interfaces). Admins only; never replicated across a cluster.
+    ListenInterfaces,
 }
 
 /// REQ: T8.2, API-002 (ADR-181) — the credentials of a router, as a body pastes them, and the
@@ -1114,6 +1149,7 @@ fn rest_router(backend: Shared, auth: Arc<auth::Auth>) -> Router {
         .route("/api/v1/system/info", get(system_info))
         .route("/api/v1/system/health", get(system_health))
         .route("/api/v1/system/probes", get(system_probes))
+        .route("/api/v1/system/interfaces", get(system_interfaces))
         .route("/api/v1/cluster", get(cluster))
         .route("/api/v1/cluster/compare", get(compare::cluster_compare))
         .route("/api/v1/stats/summary", get(stats_summary))
@@ -1221,6 +1257,12 @@ fn rest_router(backend: Shared, auth: Arc<auth::Auth>) -> Router {
             config_api::router_routes(Arc::clone(&backend), Arc::clone(&auth))
                 .route_layer(from_fn(auth::routes::require_admin)),
         )
+        // REQ: DNS-001 (ADR-236) — binding DNS listeners to specific interfaces is node-local and
+        // admin-only (never for agents).
+        .merge(
+            config_api::listen_interfaces_routes(Arc::clone(&backend), Arc::clone(&auth))
+                .route_layer(from_fn(auth::routes::require_admin)),
+        )
         // REQ: CLU-013 — the rollout settings decide what every node serves: admin (agents:
         // cluster:admin).
         .merge(
@@ -1320,7 +1362,7 @@ async fn fallback(
         license(name = "Apache-2.0 OR MIT")
     ),
     paths(
-        system_info, system_health, health_overview::health_overview, system_probes, maintenance_api::start, maintenance_api::end, update_api::node_update_status, update_api::node_update_request, drill_api::start, drill_api::end, drill_api::active, drill_api::list, drill_api::report, drill_api::affinity, upstream_checks, shadow_lists, overblocking, update_check, plans::list, plans::approve, plans::reject, cluster, compare::cluster_compare, rhythm_api::client_rhythm, timeline::client_timeline, config_api::cluster_promote, config_api::backup_download, support_api::make, support_api::map, git_hook, stats_summary, stats_timeseries, stats_top, stats_latency, stats_slo, attribution::slo_attribution, heatmap::stats_heatmap, flow::stats_flow, latency_heatmap::latency_heatmap, latency_heatmap::latency_exemplars, queries,
+        system_info, system_health, health_overview::health_overview, system_probes, system_interfaces, maintenance_api::start, maintenance_api::end, update_api::node_update_status, update_api::node_update_request, drill_api::start, drill_api::end, drill_api::active, drill_api::list, drill_api::report, drill_api::affinity, upstream_checks, shadow_lists, overblocking, update_check, plans::list, plans::approve, plans::reject, cluster, compare::cluster_compare, rhythm_api::client_rhythm, timeline::client_timeline, config_api::cluster_promote, config_api::backup_download, support_api::make, support_api::map, git_hook, stats_summary, stats_timeseries, stats_top, stats_latency, stats_slo, attribution::slo_attribution, heatmap::stats_heatmap, flow::stats_flow, latency_heatmap::latency_heatmap, latency_heatmap::latency_exemplars, queries,
         queries_stream,
         explain, lists, groups, services, clients, upstreams,
         auth::routes::status, auth::routes::setup, auth::routes::login, auth::routes::logout,
@@ -1331,14 +1373,14 @@ async fn fallback(
         auth::routes::user_tokens, auth::routes::revoke_user_token,
         auth::routes::audit_log, auth::routes::audit_verify, auth::routes::oidc_start,
         auth::routes::oidc_callback, config_api::put_client, config_api::delete_client,
-        local_names, zones, alerts_status, config_api::put_alert_destination, config_api::delete_alert_destination, config_api::put_alert_rule, config_api::delete_alert_rule, config_api::test_alert_destination, config_api::check_upstream, config_api::check_list, lists_api::check_now, lists_api::refresh_now, config_api::put_schedule, config_api::delete_schedule, config_api::put_router, config_api::delete_router, config_api::put_anomaly_mute, config_api::delete_anomaly_mute, config_api::put_ratelimit, config_api::delete_ratelimit, config_api::put_exclusions, config_api::delete_exclusions, config_api::put_simulate_settings, config_api::delete_simulate_settings, config_api::put_rollout_settings, config_api::delete_rollout_settings, rollout_api::rollout_status, rollout_api::cluster_versions, rollout_api::rollout_promote, rollout_api::rollout_abort, rollout_api::pin_version, rollout_api::unpin_cluster, cluster_nodes_api::remove_node, simulate_api::simulate, identify_api::identities, identify_api::identity, kubernetes_api::workloads, kubernetes_api::status, config_api::put_kubernetes_map, config_api::delete_kubernetes_map, forwards, rules, anomalies, annotations_api::list_annotations, annotations_api::add_note, anomaly_api::acknowledge, anomaly_api::unacknowledge, new_domains, vqlog_query, dhcp_leases, cache_api::stats, cache_api::lookup, cache_api::entries, cache_api::flush, blocking_api::state, blocking_api::pause, blocking_api::resume, config_entries, config_api::put_upstream, config_api::delete_upstream, config_api::put_upstream_group, config_api::delete_upstream_group, config_api::put_list, config_api::delete_list, config_api::put_group, config_api::delete_group, config_api::put_records, config_api::delete_records, config_api::put_rule, config_api::delete_rule,
+        local_names, zones, alerts_status, config_api::put_alert_destination, config_api::delete_alert_destination, config_api::put_alert_rule, config_api::delete_alert_rule, config_api::test_alert_destination, config_api::check_upstream, config_api::check_list, lists_api::check_now, lists_api::refresh_now, config_api::put_schedule, config_api::delete_schedule, config_api::put_router, config_api::delete_router, config_api::put_anomaly_mute, config_api::delete_anomaly_mute, config_api::put_ratelimit, config_api::delete_ratelimit, config_api::put_exclusions, config_api::delete_exclusions, config_api::put_simulate_settings, config_api::delete_simulate_settings, config_api::put_rollout_settings, config_api::delete_rollout_settings, config_api::put_listen_interfaces, config_api::delete_listen_interfaces, rollout_api::rollout_status, rollout_api::cluster_versions, rollout_api::rollout_promote, rollout_api::rollout_abort, rollout_api::pin_version, rollout_api::unpin_cluster, cluster_nodes_api::remove_node, simulate_api::simulate, identify_api::identities, identify_api::identity, kubernetes_api::workloads, kubernetes_api::status, config_api::put_kubernetes_map, config_api::delete_kubernetes_map, forwards, rules, anomalies, annotations_api::list_annotations, annotations_api::add_note, anomaly_api::acknowledge, anomaly_api::unacknowledge, new_domains, vqlog_query, dhcp_leases, cache_api::stats, cache_api::lookup, cache_api::entries, cache_api::flush, blocking_api::state, blocking_api::pause, blocking_api::resume, config_entries, config_api::put_upstream, config_api::delete_upstream, config_api::put_upstream_group, config_api::delete_upstream_group, config_api::put_list, config_api::delete_list, config_api::put_group, config_api::delete_group, config_api::put_records, config_api::delete_records, config_api::put_rule, config_api::delete_rule,
         config_api::put_forward, config_api::delete_forward
     ),
     components(schemas(
         Problem, problem::Code, model::NodeUpdate, model::NodeUpdateRequest, model::NodeUpdatePending, model::NodeUpdateRun, model::NodeUpdateHeld, SystemInfo, MaskedClients, ClusterInfo, ClusterPeer, ClusterView, ClusterNode, ClusterEvent, ClusterCheck, ClusterConflict, ClusterFailover, ClusterSource, HostReport, HostInfo, HostPoint, model::RuleInput, model::RuleInfo, model::CacheNodeStats, model::CacheEntry, model::CacheLookup, model::CacheFlushRequest, model::CacheFlushNode, model::CacheFlushResult, model::CacheSettings, model::CacheWarmStart, model::CachePoint, model::CacheSizing, model::CacheSizingStep, model::CacheMakeup, model::CacheTopEntry, model::CacheNodeEntries, model::BlockingRequest, model::BlockingNode, model::PauseInfo, model::ConfigEntry, plans::Plan, model::ServiceInfo, PromoteRequest, model::PromotePlan, Summary, TimeBucket, TopItem, model::ClientStatusCounts, LatencyRow, QueryPage, QueryRow,
         TailDropped,
         ScanStats, Explanation, ExplainClient, ExplainBlock, ExplainFilter, ExplainRule,
-        ExplainLine, ExplainRoute, ListInfo, GroupInfo, ClientInfo, ClientInput, ClientChange, LocalName, RecordInput, RecordsInput, ForwardInfo, ForwardInput, ConfigChange, AnomalyFinding, model::AnomalyAckInfo, model::AnomalyAckRequest, model::AnomalyAckResult, model::Annotation, model::AnnotationPage, model::NoteRequest, model::Health, model::HealthReason, health_overview::OverviewAnswer, health_overview::HealthOverview, health_overview::HealthSummary, health_overview::SummaryEvent, health_overview::SummaryText, health_overview::Coded, health_overview::CodedParam, health_overview::OverviewStatus, health_overview::OverviewIncident, health_overview::OverviewSignals, health_overview::ResolutionSignal, health_overview::LatencySignal, health_overview::NodesSignal, health_overview::UpstreamsSignal, health_overview::ClientsSignal, health_overview::OverviewSeries, health_overview::CauseSeries, health_overview::NodeRow, health_overview::NodeRun, health_overview::UpstreamRow, health_overview::OverviewEvent, health_overview::OverviewCheck, health_overview::MissingNode, model::NodeMaintenance, model::MaintenanceRequest, model::MaintenanceResult, model::DrillAll, model::DrillTargets, model::DrillRequest, model::DrillMode, model::DrillCheck, model::DrillTargetDevice, model::DrillStart, model::ActiveDrill, model::DrillDevice, model::DrillNodeCount, model::DrillSummary, model::DrillReport, model::DrillPage, model::AffinityNode, model::AffinityRow, model::AffinityPage, model::GuardReadings, model::ClusterPin, model::ClusterRollout, model::RolloutFailure, model::RolloutNode, model::RolloutStatus, model::ClusterVersion, model::ClusterVersions, model::PinRequest, model::RolloutAction, model::NodeRemoval, model::SupportPackageRequest, model::DeviceIdentity, model::IdentityEvidence, model::WorkloadEvidence, model::ExplainWorkload, model::WorkloadInfo, model::WorkloadPod, model::WorkloadPage, model::KubernetesStatus, model::MatchedDomain, model::IdentityRunnerUp, model::Simulation, model::SimulatedClass, model::SimulatedName, model::SimulatedDevice, model::SimulatedGroup, model::SimulateRequest, model::SloStatus, attribution::SloAttribution, attribution::AttributionBudget, attribution::AttributionPoint, attribution::AttributionRow, attribution::AttributionCoverage, heatmap::Heatmap, flow::QueryFlow, flow::FlowNode, flow::FlowLink, compare::NodeCompare, compare::NodeNumbers, compare::NodeSeries, compare::NodeFinding, rhythm_api::ClientRhythm, rhythm_api::RhythmDomain, timeline::DeviceTimeline, timeline::TimelineLane, timeline::TimelineEvent, latency_heatmap::LatencyHeatmap, latency_heatmap::LatencyExemplar, latency_heatmap::LatencyExemplars, model::SloObjective, model::SloBurn, model::ProbeResult, model::UpstreamChecks, model::UpstreamQuality, model::EdeCount, model::UpstreamDisagreement, model::ShadowListStats, model::NameCount, model::OverblockSuspect, NewDomain, VqlogResult, VqlogCost, ZoneInfo, model::RewriteInfo, model::AlertsStatus, model::FiringAlert, model::AlertDelivery, model::AlertTest, model::CheckResult, model::ListNowResult, ListShare, DhcpLease, UpstreamInfo, Step, TopKind,
+        ExplainLine, ExplainRoute, ListInfo, GroupInfo, ClientInfo, ClientInput, ClientChange, LocalName, RecordInput, RecordsInput, ForwardInfo, ForwardInput, ConfigChange, AnomalyFinding, model::AnomalyAckInfo, model::AnomalyAckRequest, model::AnomalyAckResult, model::Annotation, model::AnnotationPage, model::NoteRequest, model::Health, model::HealthReason, health_overview::OverviewAnswer, health_overview::HealthOverview, health_overview::HealthSummary, health_overview::SummaryEvent, health_overview::SummaryText, health_overview::Coded, health_overview::CodedParam, health_overview::OverviewStatus, health_overview::OverviewIncident, health_overview::OverviewSignals, health_overview::ResolutionSignal, health_overview::LatencySignal, health_overview::NodesSignal, health_overview::UpstreamsSignal, health_overview::ClientsSignal, health_overview::OverviewSeries, health_overview::CauseSeries, health_overview::NodeRow, health_overview::NodeRun, health_overview::UpstreamRow, health_overview::OverviewEvent, health_overview::OverviewCheck, health_overview::MissingNode, model::NodeMaintenance, model::MaintenanceRequest, model::MaintenanceResult, model::DrillAll, model::DrillTargets, model::DrillRequest, model::DrillMode, model::DrillCheck, model::DrillTargetDevice, model::DrillStart, model::ActiveDrill, model::DrillDevice, model::DrillNodeCount, model::DrillSummary, model::DrillReport, model::DrillPage, model::AffinityNode, model::AffinityRow, model::AffinityPage, model::GuardReadings, model::ClusterPin, model::ClusterRollout, model::RolloutFailure, model::RolloutNode, model::RolloutStatus, model::ClusterVersion, model::ClusterVersions, model::PinRequest, model::RolloutAction, model::NodeRemoval, model::SupportPackageRequest, model::DeviceIdentity, model::IdentityEvidence, model::WorkloadEvidence, model::ExplainWorkload, model::WorkloadInfo, model::WorkloadPod, model::WorkloadPage, model::KubernetesStatus, model::MatchedDomain, model::IdentityRunnerUp, model::Simulation, model::SimulatedClass, model::SimulatedName, model::SimulatedDevice, model::SimulatedGroup, model::SimulateRequest, model::SloStatus, attribution::SloAttribution, attribution::AttributionBudget, attribution::AttributionPoint, attribution::AttributionRow, attribution::AttributionCoverage, heatmap::Heatmap, flow::QueryFlow, flow::FlowNode, flow::FlowLink, compare::NodeCompare, compare::NodeNumbers, compare::NodeSeries, compare::NodeFinding, rhythm_api::ClientRhythm, rhythm_api::RhythmDomain, timeline::DeviceTimeline, timeline::TimelineLane, timeline::TimelineEvent, latency_heatmap::LatencyHeatmap, latency_heatmap::LatencyExemplar, latency_heatmap::LatencyExemplars, model::SloObjective, model::SloBurn, model::ProbeResult, model::NetworkInterface, model::UpstreamChecks, model::UpstreamQuality, model::EdeCount, model::UpstreamDisagreement, model::ShadowListStats, model::NameCount, model::OverblockSuspect, NewDomain, VqlogResult, VqlogCost, ZoneInfo, model::RewriteInfo, model::AlertsStatus, model::FiringAlert, model::AlertDelivery, model::AlertTest, model::CheckResult, model::ListNowResult, ListShare, DhcpLease, UpstreamInfo, Step, TopKind,
         Hour, model::TopHour, LatencyBy, NameMatch, auth::Role, auth::Scope, auth::routes::Me,
         auth::routes::AuthStatus, auth::routes::SetupRequest, auth::routes::LoginRequest,
         auth::routes::LoginResponse, auth::routes::PasswordChange, auth::routes::TotpSetup,
@@ -1533,6 +1575,23 @@ async fn system_probes(
     let items = blocking(move || Ok(bk.probes())).await?;
     Ok(Json(Items {
         missing_nodes: b.missing_nodes(),
+        items,
+    }))
+}
+
+/// Network interfaces on this node.
+///
+/// Lists this node's network interfaces (`name`, `up`, `loopback`, and assigned IPv4/IPv6
+/// addresses) so an administrator can pick which interfaces DNS listeners bind to.
+#[utoipa::path(get, path = "/api/v1/system/interfaces", tag = "system",
+    responses((status = 200, body = Items<model::NetworkInterface>, description = "This node's network interfaces.")))]
+async fn system_interfaces(
+    State(b): State<Shared>,
+) -> Result<Json<Items<model::NetworkInterface>>, Problem> {
+    let bk = Arc::clone(&b);
+    let items = blocking(move || Ok(bk.network_interfaces())).await?;
+    Ok(Json(Items {
+        missing_nodes: Vec::new(),
         items,
     }))
 }
@@ -1805,7 +1864,7 @@ async fn stats_timeseries(
         (status = 200, description = "`text/event-stream` of `query` (QueryRow) and `dropped` (TailDropped) events.",
             content_type = "text/event-stream", body = String),
         (status = 400, body = Problem, description = "Invalid request: problem+json says which parameter and how to fix it."),
-        (status = 422, body = Problem, description = "`client_id_device_unsupported`: `client` names a device recognized by client ID (the stream shows the addresses its queries came from); `client_id_given`: a client ID was given."),
+        (status = 422, body = Problem, description = "`client_id_device_unsupported`: `client` names a device recognized by client ID (the stream shows the addresses its queries came from, not the device's name); `client_id_given`: a client ID was given."),
         (status = 503, body = Problem, description = "Not available on this node right now.")))]
 async fn queries_stream(
     State(b): State<Shared>,
@@ -1874,22 +1933,40 @@ async fn queries_stream(
         (status = 422, body = Problem, description = "`client_id_given`: a client ID was given as `client` (a device recognized by client ID is given by its name).")))]
 async fn stats_top(
     State(b): State<Shared>,
+    ext: axum::http::Extensions,
     Query(p): Query<TopParams>,
 ) -> Result<Json<Items<TopItem>>, Problem> {
+    let devices = Arc::clone(&b);
     let b = pick(&b, p.scope.as_deref())?;
     let limit = p.limit.unwrap_or(10).clamp(1, 100);
-    // REQ: API-010 (ADR-218) — an address, or a device recognized by client ID by its name (its
-    // key: the analytics keep its domains under it); an ID never.
+    // REQ: API-010, AGT-004 (ADR-218; ADR-231) — an address, or a device recognized by client ID by its
+    // name (its key: the analytics keep its domains under it); an ID never. A group-restricted
+    // principal is given a device only if `/clients` shows it to them: any other name answers as a
+    // string that is no device does (the list is read only for that principal).
     let client = match &p.client {
         None => None,
-        Some(c) => Some(match client_ids::analytics(b.as_ref(), c)? {
-            Some((key, _)) => key,
-            None => c.parse::<IpAddr>().map_err(|_| {
-                Problem::invalid(format!("`client`: `{c}` is not an IP address")).hint(
-                    "Give an address, or the name of a device recognized by client ID (Clients page).",
-                )
-            })?,
-        }),
+        Some(c) => {
+            let found = match restricted_group(&ext) {
+                None => client_ids::analytics(b.as_ref(), c)?,
+                Some(g) => {
+                    let (bk, c) = (Arc::clone(&b), c.clone());
+                    blocking(move || {
+                        let list = || devices.clients();
+                        let shown: &dyn Fn() -> Vec<model::ClientInfo> = &list;
+                        client_ids::analytics_for(bk.as_ref(), &c, Some((g.as_str(), shown)))
+                    })
+                    .await?
+                }
+            };
+            Some(match found {
+                Some((key, _)) => key,
+                None => c.parse::<IpAddr>().map_err(|_| {
+                    Problem::invalid(format!("`client`: `{c}` is not an IP address")).hint(
+                        "Give an address, or the name of a device recognized by client ID (Clients page).",
+                    )
+                })?,
+            })
+        }
     };
     if client.is_some() && p.kind != TopKind::Domains {
         return Err(Problem::invalid("`client` only applies to kind=domains"));
@@ -1999,22 +2076,32 @@ pub const MAX_QUERY_PAGE: usize = 1_000;
 /// Newest first. Filters combine with AND: name (substring by default; `match=exact|suffix|
 /// glob|regex`), client, status, query type, response code, upstream, minimum latency, and
 /// time range. Pass `nextCursor` back as `cursor` for older rows. Example:
-/// `GET /api/v1/queries?name=doubleclick&status=blocked&from=-1h&limit=50`. To keep what a
+/// `GET /api/v1/queries?name=doubleclick&status=blocked&from=-1h&limit=50`. `client` is an address,
+/// or the name of a configured device (the query log is searched at every address the device has,
+/// up to 64: `?client=living-room-tv`), or a Kubernetes workload. To keep what a
 /// filter does NOT match, add `nameNot`, `clientNot`, `statusNot`, `qtypeNot`, or `rcodeNot`
 /// (`=true`): `?name=doubleclick&nameNot=true&from=-1h` is every query in the last hour whose
 /// name does not contain `doubleclick`. A negated search reads every block the time range and
-/// the other filters leave, so give a time range or another filter on a long log.
+/// the other filters leave, so give a time range or another filter on a long log. A row of a
+/// device recognized by client ID shows the device's name as `clientName`, with `byClientId`
+/// true, and the address the query came from as `client`: only for a row this node wrote (not
+/// one another node shipped here), and not at query-log privacy level 2 and above; searching
+/// by such a device's name isn't available yet.
 #[utoipa::path(get, path = "/api/v1/queries", tag = "queries", params(QueryParams),
     responses((status = 200, body = QueryPage, description = "The result."), (status = 400, body = Problem, description = "Invalid request: problem+json says which parameter and how to fix it."),
-        (status = 422, body = Problem, description = "`client_id_device_unsupported`: `client` names a device recognized by client ID (the query log keeps the addresses its queries came from); `client_id_given`: a client ID was given."),
+        (status = 404, body = Problem, description = "`client` names a device that no node has an address to search at (named by a network alone, or by a MAC recognized nowhere now)."),
+        (status = 422, body = Problem, description = "`client_id_device_unsupported`: `client` names a device recognized by client ID (the query log can't be read by such a name yet: its rows show the device's name, and the address each query came from); `client_id_given`: a client ID was given; `privacy_level`: `client` names a device and the query log's privacy level (2 and above) hides clients, where no row is named."),
         (status = 503, body = Problem, description = "The query log is off.")))]
 async fn queries(
     State(b): State<Shared>,
+    ext: axum::http::Extensions,
     Query(p): Query<QueryParams>,
 ) -> Result<Json<QueryPage>, Problem> {
+    let group = restricted_group(&ext);
     // REQ: OBS-028, CLU-007 (ADR-219) — a node's scope is read by the whole backend, which finds the
     // node's rows wherever they are kept (the parts a node in ship mode delivered are on another node).
     let whole = Arc::clone(&b);
+    let devices = Arc::clone(&b);
     let node_scope = p.scope.clone().filter(|s| s.starts_with("node:"));
     let b = pick(&b, p.scope.as_deref())?;
     let now = b.now_unix_seconds();
@@ -2036,12 +2123,28 @@ async fn queries(
         ("qtypeNot", p.qtype_not, "qtype", listed(p.qtype.as_ref())),
         ("rcodeNot", p.rcode_not, "rcode", listed(p.rcode.as_ref())),
     ])?;
-    // REQ: API-010, OBS-003 (ADR-218, condition 9) — the query log keeps the address each query
-    // came from, so it can't be searched by a device recognized by client ID yet: refused with
-    // the reason. An ID names nothing.
+    // REQ: API-010, OBS-003, AGT-004 (ADR-218, condition 9; ADR-229, ADR-231) — the query log can't be
+    // searched by a device recognized by client ID's name yet (its rows show the name): refused with
+    // the reason, or `privacy_level` at level 2 and above. An ID names nothing. This check comes
+    // before the backend, which finds any other device by its name (ADR-229: all of its address keys).
+    // A group-restricted principal is told this only of a device `/clients` shows it: any other name
+    // answers as a string that is no device does, so the answer doesn't say that the device exists
+    // (the list is read only in that case).
     if let Some(c) = &p.client {
-        client_ids::query_log(b.as_ref(), c)?;
+        match group {
+            None => client_ids::queries(b.as_ref(), c, None)?,
+            Some(g) => {
+                let (bk, c) = (Arc::clone(&b), c.clone());
+                blocking(move || {
+                    let list = || devices.clients();
+                    let shown: &dyn Fn() -> Vec<model::ClientInfo> = &list;
+                    client_ids::queries(bk.as_ref(), &c, Some((g.as_str(), shown)))
+                })
+                .await?;
+            }
+        }
     }
+    let named = p.client.clone();
     // REQ: OBS-017 (ADR-110) — a trace ID names the microsecond its query started; of the rows
     // logged then, the one whose fields give the same ID. Checked here, after every node
     // answered, so nodes that don't know `trace` still help.
@@ -2079,6 +2182,18 @@ async fn queries(
     // A node's read names the nodes it missed itself.
     if !by_node {
         page.missing_nodes = b.missing_nodes();
+    }
+    // REQ: OBS-003, CLU-002 (ADR-229) — a device no node that answered has an address for: the one
+    // 404 of a name search, raised here from what every node said (a node that does not see a MAC
+    // is not a node that failed). With nodes missing the page is the empty page, with the flag.
+    if page.client_unresolved
+        && page.missing_nodes.is_empty()
+        && let Some(name) = named
+    {
+        return Err(Problem::not_found(format!(
+            "`{name}` has no address to search the query log at"
+        ))
+        .hint("Search by one of the device's IP addresses."));
     }
     Ok(Json(page))
 }
@@ -2187,6 +2302,13 @@ async fn groups(State(b): State<Shared>) -> Json<Items<GroupInfo>> {
     })
 }
 
+/// REQ: AGT-004 — the group a group-restricted agent is limited to (`None`: no such limit).
+fn restricted_group(ext: &axum::http::Extensions) -> Option<String> {
+    ext.get::<auth::Principal>()
+        .and_then(|p| p.agent.as_ref())
+        .and_then(|a| a.group.clone())
+}
+
 /// Configured clients (devices) and how they're recognized.
 ///
 /// Each device's name, the IPs, CIDRs, MACs, or client IDs that identify it, and its groups in
@@ -2198,10 +2320,7 @@ async fn clients(
     ext: axum::http::Extensions,
 ) -> Result<impl IntoResponse, Problem> {
     // REQ: AGT-004 — a group-restricted agent sees its group's devices only.
-    let group = ext
-        .get::<auth::Principal>()
-        .and_then(|p| p.agent.as_ref())
-        .and_then(|a| a.group.clone());
+    let group = restricted_group(&ext);
     // REQ: CLU-004 (ADR-174) — both reads can wait for the cluster (a replica asks the primary
     // for the version, and every node for the identities): off the runtime's worker, in one
     // closure so they hold one pool thread.
@@ -2210,9 +2329,7 @@ async fn clients(
         let version = b.config_version();
         let mut items = b.clients();
         if let Some(g) = &group {
-            items.retain(|c| {
-                c.groups.iter().any(|x| x == g) || c.effective_groups.iter().any(|x| x == g)
-            });
+            items.retain(|c| c.in_group(g));
         }
         Ok((version, items))
     })
@@ -2333,7 +2450,7 @@ async fn new_domains(
 #[utoipa::path(get, path = "/api/v1/analytics/vqlog", tag = "queries",
     params(VqlogParams),
     responses((status = 200, body = VqlogResult, description = "The result."), (status = 400, body = Problem, description = "Invalid request: problem+json says what's wrong in the query and how to fix it."),
-        (status = 422, body = Problem, description = "`client_id_device_unsupported`: a `client` condition names a device recognized by client ID (the query log keeps the addresses its queries came from); `client_id_given`: a client ID was given."),
+        (status = 422, body = Problem, description = "`client_id_device_unsupported`: a `client` condition names a device recognized by client ID (the query log can't be read by such a name yet); `client_id_given`: a client ID was given."),
         (status = 503, body = Problem, description = "The query log is off.")))]
 async fn vqlog_query(
     State(b): State<Shared>,

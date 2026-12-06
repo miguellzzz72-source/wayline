@@ -66,6 +66,24 @@ spec:
             - name: WAYLINE_POD
               valueFrom:
                 fieldRef: { fieldPath: metadata.name }
+            {{- $siteSet := false }}
+            {{- $reqSet := false }}
+            {{- range .Values.extraEnv }}
+            {{- if eq (toString .name) "WAYLINE_CLUSTER_SITE" }}{{ $siteSet = true }}{{ end }}
+            {{- if eq (toString .name) "WAYLINE_CLUSTER_SITE_REQUIRED" }}{{ $reqSet = true }}{{ end }}
+            {{- end }}
+            {{- $site := .Values.resolvers.site }}
+            {{- if and $site.valueFrom (not $siteSet) }}
+            # REQ: FLT-005, CLU-009 (ADR-234) — resolver pods only; an extraEnv site wins.
+            - name: WAYLINE_CLUSTER_SITE
+              valueFrom:
+                {{- toYaml $site.valueFrom | nindent 16 }}
+            {{- end }}
+            {{- if and $site.required (not $reqSet) }}
+            # An extraEnv entry of the same name is the operator's own and wins.
+            - name: WAYLINE_CLUSTER_SITE_REQUIRED
+              value: "true"
+            {{- end }}
             # REQ: OPS-007 — keep answering briefly on shutdown while the Service moves away.
             # An environment variable, not a config key: an older image only warns about it.
             - name: WAYLINE_DRAIN_DELAY_SECS

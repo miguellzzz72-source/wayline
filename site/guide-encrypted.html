@@ -35,10 +35,11 @@
 <section id="choose">
   <h2>Choose your upstreams</h2>
   <p>Start from a preset instead of looking up addresses. The catalog covers every Pi-hole preset plus the common encrypted resolvers, and a nightly job checks that every entry still answers.</p>
-<pre><code>wayline presets list                                   # Cloudflare, Google, Quad9, AdGuard, Mullvad, Control D, NextDNS, ...
+<pre><code>wayline presets list                                   # Cloudflare, Google, Quad9, AdGuard, Mullvad, Control D, NextDNS, AliDNS, DNSPod, ...
 wayline presets show quad9 --proto tls,https --group default &gt;&gt; wayline.toml
 wayline presets show nextdns --param profile=abc123    # templated presets need your account ID</code></pre>
   <p><code>show</code> prints explicit <code>[[upstream]]</code> entries plus a <code>fastest</code> group. Your config always lists exactly what's used and never depends on the catalog.</p>
+  <p><code>alidns</code> (AliDNS, Alibaba Cloud) and <code>dnspod</code> (DNSPod Public DNS, Tencent) are free public recursive services. No filtering is documented for either, and the <code>FILTERS</code> column of <code>presets list</code> reads <code>none</code>. <code>alidns</code> lists the plain DNS addresses its provider documents for the free service, IPv4 and IPv6, and no encrypted endpoint: queries sent to it are not encrypted, and <code>wayline presets show alidns --proto tls,https</code> ends with the error <code>no usable endpoints for the chosen options</code> instead of printing plain DNS entries. <code>dnspod</code> adds DNS over TLS (<code>dot.pub</code>) and DNS over HTTPS (<code>doh.pub</code>), and its documentation places its first-level cache nodes in mainland China. <code>wayline presets show dnspod</code> without <code>--proto</code> puts the plain UDP addresses in the group next to those two; <code>--proto tls,https</code> gives only the two encrypted endpoints. Both are free services with limits and no availability commitment: AliDNS limits concurrent requests per source address and per resolver node, and DNSPod limits a single domain to 20 queries per second. A busy network can meet those limits, so give the group a second provider (<code>strategy = "fastest"</code> or <code>"failover"</code>). The <code>DNSSEC</code> and <code>ECS</code> columns of <code>presets list</code> follow what each provider documents: AliDNS states neither, DNSPod states ECS only.</p>
   <p>A group's <code>strategy</code> decides which members a query goes to:</p>
   <ul>
     <li><code>failover</code>: the first healthy member, in the order of <code>members</code>.</li>
@@ -119,7 +120,7 @@ tls_server_name = "dns.google"</code></pre>
 name = "adguard-doq"
 url = "quic://94.140.14.14"                 # DNS over QUIC, port 853
 tls_server_name = "dns.adguard-dns.com"</code></pre>
-      <p>One QUIC connection per upstream with a stream per query. It reconnects when the connection closes and never uses 0-RTT. A query that finds the connection already closed by the server is sent once more on a new one, and a new connection's handshake goes on (for up to 3 s once the address is known; the pre-save check and the probes allow it their longer timeout) for the next query when the query that started it runs out of time. A stream the server resets or stops is its answer to that query and isn't sent again. DoQ connections are counted in the <code>wayline_upstream_connections_*</code> metrics; in one report, quiet DoQ upstreams failed far less often with <code>idle_timeout_ms = 600000</code> than with the default 30 s.</p>
+      <p>One QUIC connection per upstream with a stream per query. It reconnects when the connection closes and never uses 0-RTT. A query that finds the connection already closed by the server is sent once more on a new one, and a new connection's handshake goes on (for up to 3 s once the address is known; the pre-save check and the probes allow it their longer timeout) for the next query when the query that started it runs out of time. A stream the server resets or stops is its answer to that query and isn't sent again. When a connection stops receiving anything at all from the server (no answers, resets, or QUIC acknowledgements across timeouts), it is closed as <code>unanswered</code> (rate-limited per upstream) so in-flight queries retry on a new one. DoQ connections are counted in the <code>wayline_upstream_connections_*</code> metrics; in one report, quiet DoQ upstreams failed far less often with <code>idle_timeout_ms = 600000</code> than with the default 30 s.</p>
     </div>
     <div class="panel" id="up-dnscrypt"><h3>DNSCrypt and DNS stamps</h3>
       <p>Paste an <code>sdns://</code> stamp (for example from the public list at dnscrypt.info) as the URL:</p>
@@ -231,11 +232,21 @@ tls = { cert = "/etc/wayline/tls.crt", key = "/etc/wayline/tls.key" }</code></pr
 
 <section id="behind-proxy">
   <h2>DoH behind a reverse proxy</h2>
-  <p>A reverse proxy in front of DoH (to share port 443 with other sites, or to handle certificates) makes every query look like it comes from the proxy. List the proxies on the listener, and it takes each client's address from them. The listener keeps its TLS: the proxy re-encrypts to it, on the same host or across your network.</p>
+  <p>A reverse proxy in front of DoH (to share port 443 with other sites, or to handle certificates) makes every query look like it comes from the proxy. Configure the listener to take each client's address from the proxy: over TLS across your network, or with <code>plain_http = true</code> on loopback or a Unix socket when the proxy runs on the same host.</p>
   <div class="tabs">
     <div role="tablist" aria-label="How the proxy names its clients">
+      <button role="tab" type="button">Same host (plain HTTP)</button>
       <button role="tab" type="button">X-Forwarded-For</button>
-      <button role="tab" type="button">PROXY protocol</button>
+      <button role="tab" type="button">PROXY protocol (TLS)</button>
+    </div>
+    <div class="panel" id="behind-proxy-plain"><h3>A TLS-terminating proxy on the same host</h3>
+<pre><code>[[listen]]
+proto = "doh"
+addr = "unix:/run/wayline/doh.sock"   # or 127.0.0.1:8053 (loopback only)
+plain_http = true
+proxy_protocol = true                  # or x_forwarded_for = true
+unix_mode = "0660"                     # default; group access for the proxy</code></pre>
+      <p>For example Caddy's <code>reverse_proxy /dns-query* unix//run/wayline/doh.sock</code> with <code>transport http { proxy_protocol v2 }</code>. Plain HTTP is allowed only on loopback or a Unix socket (HTTP/1.1 only; one request per connection with PROXY v2). Prefer a Unix socket with <code>0660</code> over loopback, where any local process can connect.</p>
     </div>
     <div class="panel" id="behind-proxy-xff"><h3>A proxy that sends X-Forwarded-For</h3>
 <pre><code>[[listen]]
@@ -254,15 +265,15 @@ addr = "127.0.0.1:8443"
 tls = { cert = "/etc/wayline/tls.crt", key = "/etc/wayline/tls.key" }
 proxy_protocol = true
 trusted_proxies = ["127.0.0.1/32"]</code></pre>
-      <p>For example Caddy's <code>reverse_proxy https://127.0.0.1:8443</code> with <code>transport http { proxy_protocol v2 }</code>, or a balancer that passes TLS through. A proxy that pools connections must keep one per client (Caddy does).</p>
+      <p>For example Caddy's <code>reverse_proxy https://127.0.0.1:8443</code> with <code>transport http { proxy_protocol v2 }</code>, or a balancer that passes TLS through. On a TLS listener, a proxy that pools connections must keep one per client (Caddy does).</p>
     </div>
   </div>
   <ul>
-    <li><b>Only the listed proxies connect.</b> Any other address is closed at once.</li>
+    <li><b>Only the listed proxies connect</b> (on TCP listeners with <code>trusted_proxies</code>); any other address is closed at once. On a Unix socket, <code>unix_mode</code> controls who connects.</li>
     <li><b>Nothing is answered without a client's address:</b> a PROXY header that is <code>LOCAL</code> or has no address, a missing or unreadable <code>X-Forwarded-For</code>, and a loopback or unspecified client are refused (a request gets <code>403</code>; on HTTP/1.1 its connection is closed). A device on the proxy's own host uses the local listeners instead, and a proxy's health check goes to a TCP connect or the web UI's <code>/livez</code>.</li>
     <li><b>The real client is the client everywhere:</b> allowed networks, the rate limit, groups and devices, the query log. Clients outside your allowed networks are refused.</li>
-    <li><b>List only your proxies</b>, never a whole network: each listed address can name any client. <code>config check</code> refuses <code>0.0.0.0/0</code> and warns about wider networks.</li>
-    <li>Behind <code>x_forwarded_for</code>, client IDs come from the URL path (<code>/dns-query/kids-tablet</code>), not the certificate name, and the listener isn't probed: add the proxy's public URL to <code>[probe] targets</code>.</li>
+    <li><b>List only your proxies</b>, never a whole network: each listed address can name any client. <code>config check</code> refuses <code>0.0.0.0/0</code> and warns about wider networks and world-writable socket modes.</li>
+    <li>Behind <code>plain_http</code> or <code>x_forwarded_for</code>, client IDs come from the URL path (<code>/dns-query/kids-tablet</code>), not the certificate name, no <code>Alt-Svc</code> is sent, and the listener isn't probed: add the proxy's public URL to <code>[probe] targets</code>.</li>
     <li>In a cluster, set it on every node: listener settings are never shared. Remove the keys before going back to an older version, which refuses them.</li>
   </ul>
   <p class="muted">Every rule, the metric, and Kubernetes notes: <a href="https://github.com/miguellzzz72-source/wayline/blob/main/docs/running.md#behind-a-reverse-proxy">Behind a reverse proxy in the docs</a>.</p>
@@ -406,6 +417,7 @@ negative_trust_anchors = ["corp.example"]   # internal zones that aren't signed<
     <li>It works on cache misses only, and a validated answer is cached with its AD bit. A first lookup whose validation takes longer than the client waits (2.1 s by default) gets SERVFAIL with Extended DNS Error 22, "validation still running"; the validation goes on and the next question is answered from the cache.</li>
     <li>Which questions validation asked, by type (the query's own, NS, DS, DNSKEY, SOA), and how long they waited, is in <code>wayline_dnssec_questions_total</code> and <code>wayline_dnssec_question_seconds_total</code>. With <code>WAYLINE_LOG=debug</code>, each validation logs one <code>DNSSEC: questions</code> line with those counts.</li>
     <li>The validator keeps the answers to its own NS, DS, DNSKEY and SOA questions for their TTL (no longer than their signatures are valid, 15 minutes at most), so a validation doesn't ask the same question twice. Each answer is still checked every time it's used, and a client's own question always goes upstream.</li>
+    <li>The questions of a first lookup that don't depend on each other's answers (where each unsigned name's zone is cut, a zone's DS beside its keys) are asked together, 8 at a time for a validation and 32 for a node, as soon as the question's own answer has arrived; every answer is checked as before, so for upstreams whose answers depend only on the question only the time changes. A question the validation didn't need ends on its own and is kept only if the validation ended with a verdict; its timeouts are counted but don't open the member's breaker. Cold validations save the round trips now overlapped, while warm-zone validations with no round trip to save pay about 20 to 30 µs for planning; <code>[dnssec] prefetch = false</code> restores the previous sequential behaviour and timing exactly at the next reload: set it only once every node runs a version that knows the key. The bounds count questions, not packets: with <code>recursive://</code> upstreams one question is up to 11 queries, and up to 96 after a chain of referrals. <code>wayline_dnssec_prefetch_total</code> counts what was asked, used, skipped and late.</li>
     <li>The root's 2017 and 2024 keys are built in, so the root key rollover needs nothing from you.</li>
   </ul>
   <p class="muted">NSEC proofs, unsigned-zone handling, and trust anchors: <a href="https://github.com/miguellzzz72-source/wayline/blob/main/docs/running.md#dnssec-validation">DNSSEC validation in the docs</a>.</p>
@@ -415,7 +427,7 @@ negative_trust_anchors = ["corp.example"]   # internal zones that aren't signed<
   <h2>When an upstream fails</h2>
   <ul>
     <li><b>Slow upstreams are hedged.</b> If an upstream is slow, the next one is tried in parallel rather than after a timeout, and the first good answer wins.</li>
-    <li><b>Failing upstreams are benched.</b> One that fails 3 times in a row (or more than half the time) is benched for 10 seconds, doubling up to 5 minutes, then probed again. A SERVFAIL or REFUSED answer counts toward "more than half the time" but not "3 in a row", so one broken domain can't bench a healthy upstream.</li>
+    <li><b>Failing upstreams are benched.</b> One that fails 3 times in a row that its own answers don't explain (or more than half the time) is benched for 10 seconds, doubling up to 5 minutes, then probed again by the node's own health check. A SERVFAIL or REFUSED answer counts toward "more than half the time" but not "3 in a row", so one broken domain can't bench a healthy upstream.</li>
     <li><b>Stale answers keep you going.</b> If upstreams don't answer within 1.8 s and an expired answer is still cached (up to a day old by default), it's served with TTL 30 and Extended DNS Error 3 ("Stale Answer") while the refresh continues.</li>
     <li><b>All failed:</b> the client gets SERVFAIL with Extended DNS Error 22, and the SERVFAIL is cached for 5 seconds.</li>
   </ul>

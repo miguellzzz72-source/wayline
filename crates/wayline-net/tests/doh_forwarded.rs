@@ -227,7 +227,7 @@ fn addressless() -> [(&'static str, Vec<u8>); 3] {
 #[tokio::test]
 async fn dns_003_xff_only_from_listed_peers() {
     let (server, seen, stats) = server(xff);
-    let addr = server.local_addr();
+    let addr = server.socket_addr().unwrap();
 
     let mut other = tcp_from("127.0.0.1", addr).await;
     assert!(closes(&mut other).await, "an unlisted peer is closed");
@@ -252,7 +252,7 @@ async fn dns_003_xff_only_from_listed_peers() {
 #[tokio::test]
 async fn dns_020_proxy_v2_only_from_listed_peers() {
     let (server, seen, stats) = server(proxied("127.0.0.2/32"));
-    let addr = server.local_addr();
+    let addr = server.socket_addr().unwrap();
     let client: SocketAddr = "192.0.2.7:4000".parse().unwrap();
 
     let mut other = tcp_from("127.0.0.1", addr).await;
@@ -277,7 +277,7 @@ async fn dns_020_proxy_v2_only_from_listed_peers() {
 #[tokio::test]
 async fn dns_020_local_refused_once_trusted_proxies_is_set() {
     let (server, seen, stats) = server(proxied("127.0.0.1/32"));
-    let addr = server.local_addr();
+    let addr = server.socket_addr().unwrap();
     for (n, (what, header)) in addressless().into_iter().enumerate() {
         let mut s = tcp_from("127.0.0.1", addr).await;
         s.write_all(&header).await.unwrap();
@@ -299,7 +299,7 @@ async fn dns_020_local_refused_once_trusted_proxies_is_set() {
 #[tokio::test]
 async fn dns_020_refused_headers_are_counted_as_refusals_only() {
     let (strict, seen, stats) = server(proxied("127.0.0.1/32"));
-    let addr = strict.local_addr();
+    let addr = strict.socket_addr().unwrap();
     for (n, (what, header)) in addressless().into_iter().enumerate() {
         let mut s = tcp_from("127.0.0.1", addr).await;
         s.write_all(&header).await.unwrap();
@@ -320,7 +320,7 @@ async fn dns_020_refused_headers_are_counted_as_refusals_only() {
     strict.shutdown().await;
 
     let (plain, seen, stats) = server(|c| c.proxy_protocol = true);
-    let addr = plain.local_addr();
+    let addr = plain.socket_addr().unwrap();
     for (what, header) in addressless() {
         let (mut c, _conn) = h2_from("127.0.0.1", addr, "dns.test", &header).await;
         assert_eq!(send(&mut c, get("/dns-query", &[])).await.0, 200, "{what}");
@@ -342,7 +342,7 @@ async fn dns_020_refused_headers_are_counted_as_refusals_only() {
 #[tokio::test]
 async fn dns_020_local_keeps_socket_address_without_new_keys() {
     let (server, seen, stats) = server(|c| c.proxy_protocol = true);
-    let addr = server.local_addr();
+    let addr = server.socket_addr().unwrap();
     let [(_, local), _, _] = addressless();
     let (mut c, _conn) = h2_from("127.0.0.1", addr, "dns.test", &local).await;
     assert_eq!(send(&mut c, get("/dns-query", &[])).await.0, 200);
@@ -361,7 +361,7 @@ async fn dns_020_forwarded_unspecified_or_loopback_refused() {
     let sources = ["0.0.0.0", "::", "127.0.0.5", "::1", "::ffff:127.0.0.1"];
 
     let (balanced, seen, stats) = server(proxied("127.0.0.1/32"));
-    let addr = balanced.local_addr();
+    let addr = balanced.socket_addr().unwrap();
     for (n, ip) in sources.iter().enumerate() {
         let src = SocketAddr::new(ip.parse().unwrap(), 0);
         let mut s = tcp_from("127.0.0.1", addr).await;
@@ -376,7 +376,7 @@ async fn dns_020_forwarded_unspecified_or_loopback_refused() {
     balanced.shutdown().await;
 
     let (forwarded, seen, stats) = server(xff);
-    let addr = forwarded.local_addr();
+    let addr = forwarded.socket_addr().unwrap();
     for ip in sources {
         let (mut c, _conn) = h2_from("127.0.0.2", addr, "dns.test", b"").await;
         let (st, _) = send(&mut c, get("/dns-query", &[("x-forwarded-for", ip)])).await;
@@ -403,7 +403,7 @@ async fn dns_020_proxy_v2_port_zero_and_empty_destination_accepted() {
     }
 
     let (balanced, seen, _) = server(proxied("127.0.0.1/32"));
-    let addr = balanced.local_addr();
+    let addr = balanced.socket_addr().unwrap();
     let clients = [at("192.0.2.7:0"), at("[2001:db8::7]:0")];
     for client in clients {
         let zero = if client.is_ipv4() {
@@ -430,7 +430,7 @@ async fn dns_020_proxy_v2_port_zero_and_empty_destination_accepted() {
 #[tokio::test]
 async fn dns_003_xff_missing_or_unusable_refused() {
     let (server, seen, stats) = server(xff);
-    let addr = server.local_addr();
+    let addr = server.socket_addr().unwrap();
     let cases: [&[(&str, &str)]; 5] = [
         &[],
         &[("x-forwarded-for", "127.0.0.2")],
@@ -458,7 +458,7 @@ async fn dns_003_xff_missing_or_unusable_refused() {
 #[tokio::test]
 async fn dns_003_xff_ignored_without_the_key() {
     let (server, seen, _) = server(|_| {});
-    let addr = server.local_addr();
+    let addr = server.socket_addr().unwrap();
     let (mut c, _conn) = h2_from("127.0.0.2", addr, "dns.test", b"").await;
     let headers = [
         ("x-forwarded-for", "192.0.2.7"),
@@ -500,7 +500,7 @@ async fn read_to_close<S: AsyncRead + Unpin>(s: &mut S) -> Option<String> {
 #[tokio::test]
 async fn dns_003_forwarded_listener_closes_after_a_refused_request() {
     let (server, seen, _) = server(xff);
-    let addr = server.local_addr();
+    let addr = server.socket_addr().unwrap();
 
     let mut s = tls_from("127.0.0.2", addr, "dns.test", b"http/1.1", b"").await;
     let two = format!("{}{}", h1_get(&[]), h1_get(&["192.0.2.7"]));
@@ -547,7 +547,7 @@ async fn dns_003_forwarded_listener_closes_after_a_refused_request() {
 #[tokio::test]
 async fn dns_003_xff_listener_closes_after_conflicting_framing() {
     let (server, seen, _) = server(xff);
-    let addr = server.local_addr();
+    let addr = server.socket_addr().unwrap();
     let q = query(9);
     let chunked = format!("{:x}\r\n", q.len());
     let behind = h1_get(&["198.51.100.9"]);
@@ -594,7 +594,7 @@ async fn dns_003_plain_and_xff_listeners_send_no_alt_svc() {
         xff(c);
         c.alt_svc = Some("h3=\":443\"; ma=86400".into());
     });
-    let (mut c, _conn) = h2_from("127.0.0.2", server.local_addr(), "dns.test", b"").await;
+    let (mut c, _conn) = h2_from("127.0.0.2", server.socket_addr().unwrap(), "dns.test", b"").await;
     let (st, h) = send(
         &mut c,
         get("/dns-query", &[("x-forwarded-for", "192.0.2.7")]),
@@ -610,7 +610,13 @@ async fn dns_003_plain_and_xff_listeners_send_no_alt_svc() {
 #[tokio::test]
 async fn dns_003_xff_listener_ignores_sni_client_ids() {
     let (server, seen, _) = server(xff);
-    let (mut c, _conn) = h2_from("127.0.0.2", server.local_addr(), "phone.dns.test", b"").await;
+    let (mut c, _conn) = h2_from(
+        "127.0.0.2",
+        server.socket_addr().unwrap(),
+        "phone.dns.test",
+        b"",
+    )
+    .await;
     let (st, _) = send(
         &mut c,
         get("/dns-query", &[("x-forwarded-for", "192.0.2.7")]),
@@ -626,7 +632,13 @@ async fn dns_003_xff_listener_ignores_sni_client_ids() {
 #[tokio::test]
 async fn dns_003_client_id_from_path_survives_forwarding() {
     let (server, seen, _) = server(xff);
-    let (mut c, _conn) = h2_from("127.0.0.2", server.local_addr(), "phone.dns.test", b"").await;
+    let (mut c, _conn) = h2_from(
+        "127.0.0.2",
+        server.socket_addr().unwrap(),
+        "phone.dns.test",
+        b"",
+    )
+    .await;
     let (st, _) = send(
         &mut c,
         get(
@@ -651,7 +663,7 @@ async fn dns_003_per_address_limit_counts_the_proxy_with_xff() {
         xff(c);
         c.max_connections_per_address = 1;
     });
-    let addr = server.local_addr();
+    let addr = server.socket_addr().unwrap();
     let (mut held, _conn) = h2_from("127.0.0.2", addr, "dns.test", b"").await;
     let (st, _) = send(
         &mut held,
@@ -771,7 +783,7 @@ async fn dns_003_a_refusal_line_names_its_reason() {
     tracing::callsite::rebuild_interest_cache();
 
     let (behind_xff, _, stats) = server(xff);
-    let addr = behind_xff.local_addr();
+    let addr = behind_xff.socket_addr().unwrap();
     let mut other = tcp_from("127.0.0.1", addr).await;
     assert!(closes(&mut other).await, "an unlisted peer is closed");
     assert!(until(|| stats.unlisted_peer.load(Relaxed) == 1).await);
@@ -791,7 +803,7 @@ async fn dns_003_a_refusal_line_names_its_reason() {
     behind_xff.shutdown().await;
 
     let (behind_proxy, _, stats) = server(proxied("127.0.0.1/32"));
-    let mut s = tcp_from("127.0.0.1", behind_proxy.local_addr()).await;
+    let mut s = tcp_from("127.0.0.1", behind_proxy.socket_addr().unwrap()).await;
     s.write_all(&addressless()[0].1).await.unwrap();
     assert!(closes(&mut s).await, "LOCAL is refused");
     assert!(until(|| stats.no_client_address.load(Relaxed) == 1).await);

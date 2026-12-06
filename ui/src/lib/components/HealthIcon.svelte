@@ -4,6 +4,7 @@
   // (severe). The shape changes with the color, so it reads without color too. Clicking lists
   // the reasons, each with its node and where to look.
   import { health } from '../health.svelte';
+  import { appLink } from '../routes';
   import { dateTime } from '../format';
   import Icon from './Icon.svelte';
   import { own, tr } from '../i18n';
@@ -83,9 +84,10 @@
       {:else}
         <ul>
           {#each h.reasons as r, i (i)}
+            {@const link = appLink(r.link)}
             <li class={r.level}>
               <span class="small">{#if r.node}<strong>{r.node}</strong>: {/if}{r.summary}</span>
-              {#if r.link}<a class="small" href={r.link} onclick={() => (open = false)}>{t('Look')}</a>{/if}
+              {#if link}<a class="small" href={link} onclick={() => (open = false)}>{t('Look')}</a>{/if}
             </li>
           {/each}
         </ul>
@@ -103,6 +105,8 @@
         <p class="small muted">{t("Didn't answer: {nodes}", { nodes: h.missingNodes.join(', ') })}</p>
       {/if}
       {#if h?.checkedAt}<p class="small muted">{t('Checked {when}', { when: dateTime(Date.parse(h.checkedAt) / 1000) })}</p>{/if}
+      <!-- REQ: OBS-040 — the page that puts the verdict, its evidence and what changed in one place. -->
+      <p class="small"><a href="#/health" data-testid="health-open-page" onclick={() => (open = false)}>{t('Open Service health')}</a></p>
     </div>
   {/if}
 </span>

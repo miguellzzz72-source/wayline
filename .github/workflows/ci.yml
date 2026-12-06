@@ -48,6 +48,13 @@ jobs:
         run: |
           set -o pipefail
           cargo test --workspace 2>&1 | tee "$RUNNER_TEMP/test.log"
+      # REQ: DNS-011 (ADR-230) — the offline DNSSEC binary again with the validator's prefetch off: the
+      # same verdicts and the same question budget (the run above has it on, the default).
+      - name: DNSSEC offline tests without the prefetch
+        shell: bash
+        run: |
+          set -o pipefail
+          WAYLINE_TEST_DNSSEC_PREFETCH=0 cargo test -p wayline-upstream --test dnssec_offline 2>&1 | tee -a "$RUNNER_TEMP/test.log"
       # REQ: CLU-005 — T5.4b AC: the election simulator's 10,000 partition schedules.
       - name: wayline-sim (10k schedules, release)
         shell: bash
@@ -99,6 +106,8 @@ jobs:
       - run: python3 site/build.py --selftest
       # REQ: OBS-005 — the Grafana dashboard is regenerated from deploy/grafana/build.py.
       - run: python3 deploy/grafana/build.py --check
+      # REQ: OPS-004 — the Unraid template matches default ports, paths, variables, README, and icon.
+      - run: python3 deploy/unraid/check_template.py && python3 deploy/unraid/test_check_template.py
       # T10.6 — every P0 requirement has tests or evidence, and docs/v1-requirements.md is current.
       - run: python3 spec/trace.py --check
 
@@ -227,6 +236,9 @@ jobs:
       # REQ: OPS-014 — the upgrade hook renders as a pre-upgrade Job only when asked for.
       - name: Upgrade hook
         run: bash deploy/helm/upgrade-hook-test.sh
+      # REQ: FLT-005, CLU-009 (ADR-220, ADR-234) — the resolver pods' site (`resolvers.site`), never the controller's.
+      - name: Resolver pods' site
+        run: bash deploy/helm/site-test.sh
       # REQ: OBS-016 — the standalone SLO rules file is rendered from the chart.
       - name: Standalone SLO rules are current
         # Its own virtualenv: chart-testing-action 2.9 leaves one active that has no pip.
@@ -295,6 +307,11 @@ jobs:
       # OPS-010 (T13.4): a node in maintenance isn't elected; the primary hands over.
       - name: Cluster automatic failover (primary, replica, witness)
         run: bash deploy/cluster/failover-e2e.sh target/bench-fast/wayline
+      # REQ: CLU-005, CLU-001 (ADR-228, GitHub issue #144) — voters that joined before any version
+      # was applied still give the primary its first lease: they join while it runs in manual
+      # mode and don't start, the primary restarts into automatic failover, then they start.
+      - name: Cluster automatic failover (voters that joined before the first version)
+        run: E2E_ORDER=joined-first E2E_STOP_AFTER=1 bash deploy/cluster/failover-e2e.sh target/bench-fast/wayline
       # REQ: CLU-005 (ADR-154, GitHub issue #3) — the GitOps authority with automatic failover:
       # a node that isn't Git-managed becomes the emergency primary, and when the Git-managed
       # node returns it asks for the handover and is elected, with DNS answered throughout.
@@ -345,6 +362,9 @@ jobs:
         with: { install_only: true }
       - name: Helm scaled mode on kind
         run: bash deploy/helm/scaled-e2e.sh target/bench-fast/wayline
+      # REQ: CLU-009, FLT-005 (ADR-233, ADR-234) — `resolvers.site` on kind (Kubernetes 1.35+).
+      - name: Resolver pods' site on kind (zone label, fallback, required)
+        run: bash deploy/helm/site-e2e.sh target/bench-fast/wayline
 
   # REQ: API-007 — moving to and between Wayline installs: importers against the real
   # Pi-hole and Technitium images (Docker), and backup/restore across two nodes. A job of its
@@ -383,7 +403,7 @@ jobs:
       # REQ: T8.2 — router integrations against fake UniFi, OPNsense, and MikroTik APIs.
       - name: Router integrations
         run: bash deploy/routers-e2e.sh target/bench-fast/wayline
-      # REQ: FLT-006, DNS-014, DNS-015 (ADR-223) — clients named by a trusted forwarder's ECS,
+      # REQ: FLT-006, DNS-014, DNS-015 (ADR-238) — clients named by a trusted forwarder's ECS,
       # behind real CoreDNS, dnsmasq, nginx and HAProxy.
       - name: ECS from DNS forwarders
         run: bash deploy/ecs-e2e.sh target/bench-fast/wayline

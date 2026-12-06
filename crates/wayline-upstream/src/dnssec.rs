@@ -54,8 +54,10 @@ use hickory_net::{DnsHandle, NetError};
 use parking_lot::Mutex;
 use wayline_proto::{NameBuf, read_name_uncompressed};
 
+use crate::dnssec_prefetch::{Candidate, Env, PLAN, PREFETCH_POOL, PlanInputs, PlanSlot};
 use crate::dnssec_questions::{
-    Fetched, GROUP_BYTES, GROUP_ENTRIES, Key, Lookup, QuestionCache, RETRY_SHARE, keeps, shared,
+    Fetched, GROUP_BYTES, GROUP_ENTRIES, Key, Leader, Lookup, QuestionCache, RETRY_SHARE, keeps,
+    shared,
 };
 use crate::group::{Answer, Group, ResolveError};
 use crate::upstream::Question;
@@ -127,6 +129,88 @@ pub struct Stats {
     pub question_cache_entries: AtomicU64,
     /// ...and their bytes.
     pub question_cache_bytes: AtomicU64,
+    /// REQ: DNS-011, NFR-001, OBS-001 (ADR-230) — the questions a validation's plan claimed ahead of
+    /// the validation library, by [`PrefetchType::index`] and [`PrefetchResult::index`]: asked, used
+    /// by the validation that planned them, skipped (planned, not asked), and late (answered after
+    /// their validation ended)...
+    pub prefetch: [[AtomicU64; 4]; 3],
+    /// ...the validations that started a plan...
+    pub prefetch_plans: AtomicU64,
+    /// ...and the permits of the validators' pools in use now (a validator that a reload replaced
+    /// still holds its questions in flight).
+    pub prefetch_in_flight: AtomicU64,
+}
+
+/// REQ: OBS-001, NFR-001 (ADR-230) — the type of a question the prefetch asks ahead.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrefetchType {
+    Ns,
+    Ds,
+    Soa,
+}
+
+impl PrefetchType {
+    /// Every type, in the order of [`Self::index`].
+    pub const ALL: [Self; 3] = [Self::Ns, Self::Ds, Self::Soa];
+
+    /// Its `type` label, in `/metrics`.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Ns => "ns",
+            Self::Ds => "ds",
+            Self::Soa => "soa",
+        }
+    }
+
+    /// Its place in the counters of [`Stats`].
+    pub fn index(self) -> usize {
+        self as usize
+    }
+
+    /// The type of the question of `qtype`; `None` for a type the prefetch doesn't ask.
+    pub(crate) fn of_type(qtype: u16) -> Option<Self> {
+        use wayline_proto::rtype;
+        match qtype {
+            rtype::NS => Some(Self::Ns),
+            rtype::DS => Some(Self::Ds),
+            rtype::SOA => Some(Self::Soa),
+            _ => None,
+        }
+    }
+}
+
+/// REQ: OBS-001, NFR-001 (ADR-230) — what became of a question the prefetch planned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrefetchResult {
+    /// Sent to the upstream group.
+    Asked,
+    /// Taken by the validation that planned it: its library asked for the same key and found it.
+    Used,
+    /// Planned and not asked: the cache held the key, the window, the plan's keys, the pool or the
+    /// deadline had no room, or the validation was over.
+    Skipped,
+    /// Answered after its validation ended (kept, or dropped when it ended in doubt).
+    Late,
+}
+
+impl PrefetchResult {
+    /// Every result, in the order of [`Self::index`].
+    pub const ALL: [Self; 4] = [Self::Asked, Self::Used, Self::Skipped, Self::Late];
+
+    /// Its `result` label, in `/metrics`.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Asked => "asked",
+            Self::Used => "used",
+            Self::Skipped => "skipped",
+            Self::Late => "late",
+        }
+    }
+
+    /// Its place in the counters of [`Stats`].
+    pub fn index(self) -> usize {
+        self as usize
+    }
 }
 
 impl Stats {
@@ -149,6 +233,16 @@ impl Stats {
     #[allow(clippy::cast_precision_loss)] // microseconds: exact far beyond any uptime
     pub fn question_seconds_of(&self, k: QuestionKind) -> f64 {
         self.question_us[k.index()].load(Ordering::Relaxed) as f64 / 1e6
+    }
+
+    /// REQ: OBS-001 (ADR-230) — the prefetch's questions of type `t` that ended as `r` so far.
+    pub fn prefetch_of(&self, t: PrefetchType, r: PrefetchResult) -> u64 {
+        self.prefetch[t.index()][r.index()].load(Ordering::Relaxed)
+    }
+
+    /// REQ: OBS-001 (ADR-230) — `n` more of the prefetch's questions of type `t` ended as `r`.
+    pub(crate) fn prefetch_count(&self, t: PrefetchType, r: PrefetchResult, n: u64) {
+        self.prefetch[t.index()][r.index()].fetch_add(n, Ordering::Relaxed);
     }
 
     /// REQ: NFR-001 (ADR-217) — the questions of kind `k` the question cache answered so far
@@ -207,7 +301,7 @@ impl QuestionKind {
     }
 
     /// The kind of a lookup the proof of an answer needs, by its type.
-    fn of_type(qtype: u16) -> Self {
+    pub(crate) fn of_type(qtype: u16) -> Self {
         use wayline_proto::rtype;
         match qtype {
             rtype::NS => Self::Ns,
@@ -424,7 +518,7 @@ fn answered_by(upstream_id: u16, attempts: u8) {
 /// REQ: DNS-011 (ADR-217) — the question a group handle sends for `name` `qtype` `qclass`: DO and
 /// CD set (we check; the upstream mustn't drop what it thinks is bogus), no client subnet. Every
 /// question of a group handle is sent so, which is why the question cache's key leaves them out.
-fn validator_question(name: NameBuf, qtype: u16, qclass: u16) -> Question {
+pub(crate) fn validator_question(name: NameBuf, qtype: u16, qclass: u16) -> Question {
     Question {
         name,
         qtype,
@@ -437,7 +531,7 @@ fn validator_question(name: NameBuf, qtype: u16, qclass: u16) -> Question {
 
 /// Sends a hickory request through one of our upstream groups.
 #[derive(Clone)]
-struct GroupHandle {
+pub(crate) struct GroupHandle {
     group: Arc<Group>,
     budget: Duration,
     /// REQ: UPS-006, DNS-011 (ADR-201) — the member this handle never asks: for a retry, the one
@@ -471,7 +565,114 @@ impl DnsHandle for GroupHandle {
     }
 }
 
+/// REQ: DNS-011, NFR-004 (ADR-217) — what claiming a question's slot in the question cache came to.
+#[allow(clippy::large_enum_variant)] // a value returned once per claim and taken apart at once
+pub(crate) enum Claimed {
+    /// A kept answer, or the outcome of the same question another validation was asking.
+    Found(crate::dnssec_questions::Kept),
+    /// Nothing: ask, and tell the validations waiting for the question its outcome through the
+    /// leader.
+    Lead(Leader),
+    /// Ask without sharing the question: there was no room to note it, or the question another
+    /// validation was asking gave nothing within the wait (`waited`: the id of the leader it
+    /// waited for, which failed or took longer; `timed_out`: the wait ran out the handle's budget).
+    Ask {
+        waited: Option<u64>,
+        timed_out: bool,
+    },
+}
+
 impl GroupHandle {
+    /// The handle's query budget.
+    pub(crate) fn budget(&self) -> Duration {
+        self.budget
+    }
+
+    /// REQ: DNS-011 (ADR-230) — the handle's question cache.
+    pub(crate) fn cache(&self) -> &Arc<QuestionCache> {
+        &self.cache
+    }
+
+    /// REQ: DNS-011 (ADR-230) — a handle over `group` and `cache` (budget 2 s, no member left out),
+    /// for the plan's unit tests.
+    #[cfg(test)]
+    pub(crate) fn for_tests(
+        group: Arc<Group>,
+        stats: Arc<Stats>,
+        cache: Arc<QuestionCache>,
+    ) -> Self {
+        Self {
+            group,
+            budget: Duration::from_secs(2),
+            without: None,
+            stats,
+            cache,
+        }
+    }
+
+    /// REQ: DNS-011 (ADR-230) — this handle with another budget, for the plan's unit tests.
+    #[cfg(test)]
+    pub(crate) fn with_budget_for_tests(mut self, budget: Duration) -> Self {
+        self.budget = budget;
+        self
+    }
+
+    /// REQ: DNS-011, NFR-004 (ADR-217) — what the question cache has for `key` now (its lookup, for
+    /// a claim that must not wait).
+    pub(crate) fn lookup(&self, key: &Key) -> Lookup {
+        self.cache.lookup(key, std::time::Instant::now())
+    }
+
+    /// REQ: DNS-011, NFR-004 (ADR-217) — the question cache's part of asking `key`: a kept answer,
+    /// or the outcome of the same question in flight (waited for within the handle's budget), or the
+    /// lead of asking it.
+    pub(crate) async fn claim(&self, key: &Key) -> Claimed {
+        match self.lookup(key) {
+            Lookup::Hit(kept) => Claimed::Found(kept),
+            // REQ: NFR-004 (ADR-217) — a question whose wait gave nothing (the one it waited
+            // for failed) asks with its whole budget: the validation's own deadlines bound it.
+            Lookup::Wait(outcome, leader) => {
+                let began = std::time::Instant::now();
+                // REQ: DNS-011, NFR-004 (ADR-230) — a wait for the validation's own plan's question
+                // outlasts it by a margin, so that the question's end is processed first.
+                let wait = self.budget + crate::dnssec_prefetch::wait_margin(key, leader);
+                match shared(outcome, wait).await {
+                    Some(kept) => Claimed::Found(kept),
+                    None => Claimed::Ask {
+                        waited: Some(leader),
+                        timed_out: began.elapsed() >= self.budget,
+                    },
+                }
+            }
+            Lookup::Lead(l) => Claimed::Lead(l),
+            Lookup::Ask => Claimed::Ask {
+                waited: None,
+                timed_out: false,
+            },
+        }
+    }
+
+    /// REQ: OBS-001 (ADR-216) — `question` through the group, within `budget`, counted as `kind`
+    /// with the time it waits: the group's answer, or why there is none.
+    ///
+    /// REQ: UPS-006, DNS-011 (ADR-230) — `speculative`: the question is a plan's, asked ahead of the
+    /// one that needs it: its failures don't count against the member's health.
+    pub(crate) async fn fetch(
+        &self,
+        question: &Question,
+        kind: QuestionKind,
+        budget: Duration,
+        speculative: bool,
+    ) -> Result<Answer, NetError> {
+        let asking = Asking::start(&self.stats, kind);
+        let a = self
+            .group
+            .resolve_without(*question, budget, self.without, speculative)
+            .await;
+        drop(asking);
+        a.map_err(upstream_failure)
+    }
+
     /// `question` through the group, within the handle's budget.
     ///
     /// REQ: OBS-001 (ADR-216) — counted by what it is for, with the time it waits.
@@ -497,19 +698,38 @@ impl GroupHandle {
             .unwrap_or_else(|| (QuestionKind::of_type(question.qtype), false));
         let key = (!own && keeps(question.qtype, question.qclass))
             .then(|| Key::new(question.name, question.qtype, question.qclass));
-        let budget = self.budget;
         let mut leader = None;
         if let Some(key) = key {
-            let found = match self.cache.lookup(&key, std::time::Instant::now()) {
-                Lookup::Hit(kept) => Some(kept),
-                // REQ: NFR-004 (ADR-217) — a question whose wait gave nothing (the one it waited
-                // for failed) asks with its whole budget: the validation's own deadlines bound it.
-                Lookup::Wait(outcome) => shared(outcome, budget).await,
-                Lookup::Lead(l) => {
-                    leader = Some(l);
-                    None
-                }
-                Lookup::Ask => None,
+            // REQ: NFR-001 (ADR-230) — an answer of the plan's own question that the cache doesn't keep.
+            let passed = crate::dnssec_prefetch::take_passed(&key);
+            let found = match passed {
+                Some(kept) => Some(kept),
+                None => match self.claim(&key).await {
+                    Claimed::Found(kept) => Some(kept),
+                    Claimed::Lead(l) => {
+                        leader = Some(l);
+                        // REQ: DNS-011, NFR-001 (ADR-230) — the zone's DS is asked beside its keys.
+                        if key.qtype() == wayline_proto::rtype::DNSKEY {
+                            crate::dnssec_prefetch::beside(self, &key);
+                        }
+                        None
+                    }
+                    Claimed::Ask { waited, timed_out } => {
+                        // REQ: DNS-011, NFR-004 (ADR-230) — the question this one waited for was its
+                        // own plan's, asked ahead, and it failed (a leader of any other validation,
+                        // or another leader of the same key, keeps ADR-217's rule: the waiter asks
+                        // for itself): it fails at once, as its own question would have, one budget
+                        // after it began. Asking again with a whole budget would outlast the lookup's
+                        // share of the validation's deadline, and a bogus verdict that another member
+                        // could have corrected would be lost.
+                        if let Some(leader) = waited
+                            && crate::dnssec_prefetch::gave_up(&key, leader, timed_out)
+                        {
+                            return Err(crate::dnssec_prefetch::failed_ahead());
+                        }
+                        None
+                    }
+                },
             };
             let i = kind.index();
             if let Some(kept) = found {
@@ -523,19 +743,15 @@ impl GroupHandle {
                         }
                     }
                 });
+                // REQ: DNS-011, NFR-004 (ADR-230) — a question the validation's plan asked ahead.
+                crate::dnssec_prefetch::used(&key);
                 answered_by(kept.upstream_id, kept.attempts);
                 let bytes = kept.bytes_at(std::time::Instant::now());
                 return DnsResponse::from_buffer(bytes).map_err(|e| NetError::from(e.to_string()));
             }
             self.stats.question_cache_misses[i].fetch_add(1, Ordering::Relaxed);
         }
-        let asking = Asking::start(&self.stats, kind);
-        let a = self
-            .group
-            .resolve_without(*question, budget, self.without)
-            .await;
-        drop(asking);
-        let a = a.map_err(upstream_failure)?;
+        let a = self.fetch(question, kind, self.budget, false).await?;
         if let Some(leader) = leader
             && let Some(key) = key
             && let Some(kept) = leader.finish(&Fetched {
@@ -552,6 +768,11 @@ impl GroupHandle {
             });
         }
         answered_by(a.upstream_id, a.attempts);
+        if kind == QuestionKind::Question {
+            // REQ: DNS-011, NFR-001 (ADR-230) — the validation's own question is answered: its plan
+            // claims, before the library gets the answer, the questions the library asks next.
+            crate::dnssec_prefetch::start(self, &a.bytes);
+        }
         DnsResponse::from_buffer(a.bytes).map_err(|e| NetError::from(e.to_string()))
     }
 }
@@ -583,6 +804,15 @@ fn root_keys(anchors: &TrustAnchors) -> Vec<AnchorKey> {
             algorithm: u8::from(k.algorithm()),
             key: k.public_bytes().to_vec(),
         })
+        .collect()
+}
+
+/// REQ: DNS-011 (ADR-230) — the owners of `keys` that aren't the root (a trust anchors file may hold
+/// the keys of other names): a zone whose keys are trust anchors has no DS question to ask ahead.
+fn anchor_owners(keys: &[AnchorKey]) -> Arc<[NameBuf]> {
+    keys.iter()
+        .filter(|k| k.owner != ".")
+        .filter_map(|k| NameBuf::from_presentation(&k.owner).ok())
         .collect()
 }
 
@@ -672,6 +902,14 @@ pub struct Validator {
     retries: ProofGate,
     /// REQ: DNS-011, NFR-001 (ADR-196) — entries of each group's validation cache.
     cache_entries: usize,
+    /// REQ: DNS-011, NFR-001, NFR-004 (ADR-230) — a validation asks the questions that don't depend
+    /// on each other together (`[dnssec] prefetch`, on by default): [`PREFETCH_POOL`] of them at
+    /// once for this validator, in the pool.
+    prefetch: bool,
+    prefetch_pool: Arc<tokio::sync::Semaphore>,
+    anchor_owners: Arc<[NameBuf]>,
+    /// Test support: the keys a plan claims in place of the validation's own.
+    prefetch_keys: Arc<[Candidate]>,
     pub stats: Arc<Stats>,
 }
 
@@ -713,6 +951,10 @@ impl Validator {
             links: ProofGate::with_slots(MAX_LINK_WALKS),
             retries: ProofGate::with_slots(MAX_RETRIES),
             cache_entries: VALIDATION_CACHE_ENTRIES,
+            prefetch: true,
+            prefetch_pool: Arc::new(tokio::sync::Semaphore::new(PREFETCH_POOL)),
+            anchor_owners: Arc::from(Vec::new()),
+            prefetch_keys: Arc::from(Vec::new()),
             stats,
         }
     }
@@ -721,6 +963,15 @@ impl Validator {
     #[must_use]
     pub fn with_aggressive_nsec(mut self, on: bool) -> Self {
         self.aggressive = on;
+        self
+    }
+
+    /// REQ: DNS-011, NFR-001 (ADR-230) — a validation asks the questions that don't depend on each
+    /// other's answers together (the default), or one after another as the validation library
+    /// asks them. Validations that start after it is set use it; the verdicts are the same.
+    #[must_use]
+    pub fn with_prefetch(mut self, on: bool) -> Self {
+        self.prefetch = on;
         self
     }
 
@@ -744,6 +995,7 @@ impl Validator {
                 tracing::info!(path, keys = a.len(), "DNSSEC: trust anchors from file");
                 self.anchors = Arc::new(a);
                 self.anchor_keys = file_keys(&text);
+                self.anchor_owners = anchor_owners(&self.anchor_keys);
             }
             Ok(_) => {
                 tracing::warn!(
@@ -782,6 +1034,67 @@ impl Validator {
     #[must_use]
     pub fn hold_link_slots(&self, leave: usize) -> Vec<tokio::sync::SemaphorePermit<'_>> {
         self.links.hold(leave)
+    }
+
+    /// REQ: DNS-011 (ADR-230) — whether a validation that starts now asks the questions that don't
+    /// depend on each other together (tests, the pipeline's reload test).
+    #[doc(hidden)]
+    pub fn prefetching(&self) -> bool {
+        self.prefetch
+    }
+
+    /// Test support (`tests/`): takes every free permit of the prefetch's pool but `leave`, until the
+    /// permits are dropped (ADR-230).
+    #[doc(hidden)]
+    #[must_use]
+    pub fn hold_prefetch_slots(&self, leave: usize) -> Vec<tokio::sync::OwnedSemaphorePermit> {
+        let n = self.prefetch_pool.available_permits().saturating_sub(leave);
+        u32::try_from(n)
+            .ok()
+            .and_then(|n| {
+                Arc::clone(&self.prefetch_pool)
+                    .try_acquire_many_owned(n)
+                    .ok()
+            })
+            .into_iter()
+            .collect()
+    }
+
+    /// Test support (`tests/`): the permits of the prefetch's pool that are free now (ADR-230).
+    #[doc(hidden)]
+    pub fn prefetch_slots_free(&self) -> usize {
+        self.prefetch_pool.available_permits()
+    }
+
+    /// Test support (`tests/`): waits until none of the prefetch's questions is in flight, at most
+    /// `timeout` (a validation's leftover questions end within their budgets, detached from it);
+    /// whether none is.
+    #[doc(hidden)]
+    pub async fn wait_prefetch_idle(&self, timeout: Duration) -> bool {
+        let until = std::time::Instant::now() + timeout;
+        loop {
+            if self.stats.prefetch_in_flight.load(Ordering::Relaxed) == 0 {
+                return true;
+            }
+            if std::time::Instant::now() >= until {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    /// Test support (`tests/`): a validation's plan claims these keys (name, type: NS, DS or SOA, of
+    /// class IN) in place of the questions it would work out from the answer.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_prefetch_keys_for_tests(mut self, keys: &[(&str, u16)]) -> Self {
+        self.prefetch_keys = keys
+            .iter()
+            .filter_map(|(name, qtype)| {
+                Candidate::of(NameBuf::from_presentation(name).ok()?, *qtype)
+            })
+            .collect();
+        self
     }
 
     /// Test support, for tests only (the pipeline's tests): remembers `zone` (lowercase, without
@@ -1042,28 +1355,39 @@ impl Validator {
         ask: &Ask<'_>,
         handle: &DnssecDnsHandle<GroupHandle>,
     ) -> (Result<Validated, ResolveError>, Option<std::time::Instant>) {
-        let (result, at, tally) = TALLY
-            .scope(
-                RefCell::new(Tally::of(ask.q)),
-                ANSWERED.scope(Cell::new(None), async {
-                    let result = self.validate_once(ask, handle).await;
-                    let tally = TALLY
-                        .try_with(|t| t.try_borrow_mut().map(|mut t| std::mem::take(&mut *t)))
-                        .ok()
-                        .and_then(Result::ok)
-                        .unwrap_or_default();
-                    (result, answered_at(), tally)
-                }),
-            )
-            .await;
+        let scoped = TALLY.scope(
+            RefCell::new(Tally::of(ask.q)),
+            ANSWERED.scope(Cell::new(None), async {
+                let result = self.validate_once(ask, handle).await;
+                let tally = TALLY
+                    .try_with(|t| t.try_borrow_mut().map(|mut t| std::mem::take(&mut *t)))
+                    .ok()
+                    .and_then(Result::ok)
+                    .unwrap_or_default();
+                // REQ: DNS-011, NFR-001 (ADR-230) — its plan, if it made one.
+                let plan = PLAN.try_with(PlanSlot::take).ok().flatten();
+                (result, answered_at(), tally, plan)
+            }),
+        );
+        let (result, at, tally, plan) = match self.plan_slot(ask) {
+            Some(slot) => PLAN.scope(slot, scoped).await,
+            None => scoped.await,
+        };
         // REQ: DNS-011 (ADR-217) — drop on doubt: a validation that ends bogus, indeterminate or
         // without an answer drops the kept answers it used from its handle's question cache, before
         // a bogus answer is asked again (ADR-201, through a cache of its own), so that the next
         // validation asks them again.
+        //
+        // REQ: DNS-011, NFR-004 (ADR-230) — also the answers its plan's questions kept, used or not:
+        // the plan ends first, so that a question of it still out when the validation ended in doubt
+        // drops its answer instead of keeping it. The plan's lock is not held while the cache's is
+        // taken here.
         let doubtful =
             !matches!(&result, Ok(v) if matches!(v.verdict, Verdict::Secure | Verdict::Insecure));
+        let ended = plan.map(|p| p.end(doubtful)).unwrap_or_default();
         if doubtful {
             handle.inner().cache.forget(&tally.used);
+            handle.inner().cache.forget(&ended.kept);
         }
         let own_ms = at.map_or(0, |at| {
             u64::try_from(at.elapsed().as_millis()).unwrap_or(u64::MAX)
@@ -1076,10 +1400,29 @@ impl Validator {
             questions = tally.total(),
             kept = tally.kept(),
             by_kind = %tally,
+            prefetch = %ended.summary(),
             own_ms,
             "DNSSEC: questions"
         );
         (result, at)
+    }
+
+    /// REQ: DNS-011, NFR-001 (ADR-230) — what the plan of `ask`'s validation works from, when the
+    /// switch is on: plain values, so that a validation that claims nothing makes no task and no plan.
+    fn plan_slot(&self, ask: &Ask<'_>) -> Option<PlanSlot> {
+        self.prefetch.then(|| {
+            PlanSlot::new(PlanInputs {
+                env: Env {
+                    pool: Arc::clone(&self.prefetch_pool),
+                    stats: Arc::clone(&self.stats),
+                    deadline: ask.deadline,
+                },
+                own: (ask.q.name, ask.q.qtype),
+                anchors: Arc::clone(&self.anchor_owners),
+                proof_free: self.proofs.slots.available_permits(),
+                test_keys: Arc::clone(&self.prefetch_keys),
+            })
+        })
     }
 
     /// [`Self::validate`], inside the scope of its [`ANSWERED`].
@@ -1305,7 +1648,7 @@ fn finish(
     })
 }
 
-fn unix_now_u32() -> u32 {
+pub(crate) fn unix_now_u32() -> u32 {
     let s = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
@@ -1374,7 +1717,31 @@ const MAX_PROOFS: usize = 8;
 /// REQ: DNS-011, NFR-004 (ADR-203) — the unsigned-zone proof slots a denial's proof
 /// leaves free once it has its own: half of them, for the proofs that rescue an answer. So it
 /// starts only while more than half are free.
-const DENIAL_PROOF_LEAVES: usize = MAX_PROOFS / 2;
+pub(crate) const DENIAL_PROOF_LEAVES: usize = MAX_PROOFS / 2;
+/// Test support (`tests/`): the keys a validation's plan claims for `answer`, an answer to `qname`
+/// `qtype`, in order (ADR-230), with every slot of the unsigned-zone proof free.
+#[doc(hidden)]
+pub fn prefetch_keys_for_tests(answer: &[u8], qname: &str, qtype: u16) -> Vec<(NameBuf, u16)> {
+    prefetch_keys_gated_for_tests(answer, qname, qtype, MAX_PROOFS)
+}
+
+/// [`prefetch_keys_for_tests`] with `free` slots of the unsigned-zone proof free.
+#[doc(hidden)]
+pub fn prefetch_keys_gated_for_tests(
+    answer: &[u8],
+    qname: &str,
+    qtype: u16,
+    free: usize,
+) -> Vec<(NameBuf, u16)> {
+    let Ok(name) = NameBuf::from_presentation(qname) else {
+        return Vec::new();
+    };
+    crate::dnssec_prefetch::plan_keys(answer, &(name, qtype), free)
+        .into_iter()
+        .map(|c| (*c.key.name(), c.key.qtype()))
+        .collect()
+}
+
 /// REQ: DNS-011, NFR-004 (ADR-188) — link-by-link validations running at once, on slots of their
 /// own: the unsigned-zone proofs their links need take one of `MAX_PROOFS`. One that finds no slot
 /// is "not proven".
@@ -1389,7 +1756,7 @@ const MAX_UNPROVEN: usize = 4096;
 const MAX_RETRIES: usize = 8;
 /// REQ: DNS-011 (ADR-201) — the least time the validation's deadline must leave for a retry: the
 /// least time for a try of ADR-197.
-const MIN_RETRY: Duration = Duration::from_millis(100);
+pub(crate) const MIN_RETRY: Duration = Duration::from_millis(100);
 /// REQ: DNS-011, NFR-001 (ADR-201, ADR-196) — a retry handle's validation cache holds this share of
 /// a group's: 1,024 record-set proofs, about 1.6 MiB at most per member a retry leaves out.
 const RETRY_CACHE_SHARE: usize = 8;
@@ -1564,7 +1931,7 @@ enum NoVerdict {
 }
 
 /// What is left of `deadline`.
-fn left(deadline: std::time::Instant) -> Duration {
+pub(crate) fn left(deadline: std::time::Instant) -> Duration {
     deadline.saturating_duration_since(std::time::Instant::now())
 }
 
@@ -2891,7 +3258,7 @@ impl std::fmt::Display for UpstreamFailure {
 
 impl std::error::Error for UpstreamFailure {}
 
-fn upstream_failure(e: impl std::fmt::Display) -> NetError {
+pub(crate) fn upstream_failure(e: impl std::fmt::Display) -> NetError {
     NetError::Io(Arc::new(std::io::Error::other(UpstreamFailure(
         e.to_string(),
     ))))

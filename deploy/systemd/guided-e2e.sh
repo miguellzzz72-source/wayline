@@ -42,15 +42,17 @@ grep -q 'url = "tls://1.1.1.1:853"' "$f" && grep -q 'name = "hagezi-pro"' "$f" |
 for up in 1 2 3 4 5 6 7; do
   run "up-$up" "2\n1\n$up\n\n\n\n\n\n\ny\n" >/dev/null
 done
-# The mainland-China pair (9): one AliDNS server, pinned with its TLS name; one DNSPod server, its
-# DoT name (dot.pub) looked up through its own plain resolver; the group races the two.
+# The mainland-China pair (9): AliDNS as plain DNS (its provider documents the free service as UDP and
+# TCP only, as the preset lists it): two servers, no TLS name; one DNSPod server over TLS, its DoT name
+# (dot.pub) looked up through its own plain resolver; the group races the three.
 f=$(run up-alibaba-tencent '2\n1\n9\n\n\n\n\n\n\ny\n')
-grep -q 'name = "alibaba"' "$f" && grep -q 'url = "tls://223.5.5.5:853"' "$f" \
-  && grep -q 'tls_server_name = "dns.alidns.com"' "$f" || { cat "$f"; fail "Alibaba upstream"; }
+{ grep -q 'name = "alibaba"' "$f" && grep -q 'url = "udp://223.5.5.5"' "$f" \
+  && grep -q 'name = "alibaba-2"' "$f" && grep -q 'url = "udp://223.6.6.6"' "$f"; } || { cat "$f"; fail "Alibaba upstreams"; }
+if grep -q 'tls://223\.' "$f" || grep -q 'alidns\.com' "$f"; then cat "$f"; fail "Alibaba upstreams: encrypted, which AliDNS's free service isn't documented to be"; fi
 grep -q 'name = "tencent"' "$f" && grep -q 'url = "tls://dot.pub:853"' "$f" \
   && grep -q 'bootstrap = \["119.29.29.29"\]' "$f" || { cat "$f"; fail "Tencent upstream"; }
-grep -q 'strategy = "fastest"' "$f" || { cat "$f"; fail "Alibaba and Tencent together"; }
-[ "$(grep -c '^\[\[upstream\]\]' "$f")" = 2 ] || { cat "$f"; fail "Alibaba and Tencent together: not one each"; }
+grep -q 'members = \["alibaba", "alibaba-2", "tencent"\]' "$f" && grep -q 'strategy = "fastest"' "$f" || { cat "$f"; fail "Alibaba and Tencent together"; }
+[ "$(grep -c '^\[\[upstream\]\]' "$f")" = 3 ] || { cat "$f"; fail "Alibaba and Tencent together: not two and one"; }
 f=$(run custom-tls '2\n2\n8\ntls://192.0.2.53\ndns.example.net\n0\n2\n192.0.2.10\nn\n1\n30\n2\ny\n')
 grep -q 'tls_server_name = "dns.example.net"' "$f" || { cat "$f"; fail "custom TLS upstream"; }
 grep -q 'addr = "192.0.2.10:53"' "$f" || { cat "$f"; fail "listen address"; }
@@ -71,18 +73,106 @@ f=$(run menu-8 '2\n1\n8\n192.0.2.53\n\n\n\n\n\n\ny\n')
 { grep -q 'name = "mine"' "$f" && grep -q 'url = "udp://192.0.2.53"' "$f"; } \
   || { cat "$f"; fail "ops_004_upstream_menu_numbers_are_stable: 8 isn't your own server"; }
 f=$(run menu-9 '2\n1\n9\n\n\n\n\n\n\ny\n')
-{ grep -q 'url = "tls://223.5.5.5:853"' "$f" && grep -q 'url = "tls://dot.pub:853"' "$f" \
-  && [ "$(grep -c '^\[\[upstream\]\]' "$f")" = 2 ]; } \
+{ grep -q 'url = "udp://223.5.5.5"' "$f" && grep -q 'url = "udp://223.6.6.6"' "$f" && grep -q 'url = "tls://dot.pub:853"' "$f" \
+  && [ "$(grep -c '^\[\[upstream\]\]' "$f")" = 3 ]; } \
   || { cat "$f"; fail "ops_004_upstream_menu_numbers_are_stable: 9 isn't AliDNS and DNSPod"; }
-for line in '   7) Cloudflare and Quad9, plain DNS' '   8) Your own server' '   9) Alibaba and Tencent'; do
+# REQ: OPS-004 — and 9 says which of the two is plain DNS and which is encrypted.
+for line in '   7) Cloudflare and Quad9, plain DNS' '   8) Your own server' '   9) Alibaba (AliDNS, plain DNS) and Tencent (DNSPod, encrypted), whichever is faster'; do
   grep -qF -- "$line" "$E/menu-9.out" || { cat "$E/menu-9.out"; fail "ops_004_upstream_menu_numbers_are_stable: the menu has no '$line'"; }
 done
 printf '2\n1\n9\n\n\n\n\n\n\nn\n' | sh deploy/systemd/install.sh --lang zh-Hans --interactive --config-only "$E/menu-zh.toml" > "$E/menu-zh.out" 2>&1 \
   || { cat "$E/menu-zh.out"; fail "ops_004_upstream_menu_numbers_are_stable: zh-Hans: install.sh exited non-zero"; }
-for line in '   7) Cloudflare 和 Quad9，明文 DNS' '   8) 你自己的服务器' '   9) 阿里和腾讯'; do
+for line in '   7) Cloudflare 和 Quad9，明文 DNS' '   8) 你自己的服务器' '   9) 阿里（AliDNS，明文 DNS）和腾讯（DNSPod，加密），取较快的一个'; do
   grep -qF -- "$line" "$E/menu-zh.out" || { cat "$E/menu-zh.out"; fail "ops_004_upstream_menu_numbers_are_stable: the zh-Hans menu has no '$line'"; }
 done
 echo "ok ops_004_upstream_menu_numbers_are_stable"
+# REQ: OPS-004 — the upstream menu says what the installer writes, in English and in Chinese. For each
+# choice but 8 (your own server: what was typed), the menu line is held against the upstreams written:
+#   - a line that says "encrypted" (加密) and not "plain" (明文) writes only tls://, https://, h3:// or
+#     quic:// upstreams, and any plain one (udp://, tcp://) is written only where the line says plain;
+#   - a line that says plain writes one, and a line that says encrypted writes at least one encrypted one;
+#   - no upstream is written over a transport that the preset catalog (presets/upstreams.toml, which
+#     follows each provider's own documentation) doesn't list for the provider at that address, so a
+#     choice can't call a provider encrypted when the catalog lists it as plain DNS only.
+menu_claims_check() { # install.sh: prints each claim that doesn't hold and, if all do, "checked N choices"
+  local inst=$1 lang enc pl n out cfg line url sc host known ok enc_n plain_n says_enc says_pl bad=0 checked=0
+  awk '/^id = "/ { id = $3; gsub(/"/, "", id) }
+       /^ *\{ url = "/ { u = $0; sub(/^.*url = "/, "", u); sub(/".*$/, "", u)
+         split(u, a, "://"); h = a[2]; sub(/\/.*/, "", h)
+         if (h ~ /^\[/) { sub(/^\[/, "", h); sub(/\].*/, "", h) } else sub(/:.*/, "", h)
+         print id, a[1], h }' presets/upstreams.toml > "$E/preset-endpoints"
+  [ "$(wc -l < "$E/preset-endpoints")" -ge 40 ] || { echo "the preset endpoints couldn't be read"; return 1; }
+  for lang in en zh-Hans; do
+    if [ "$lang" = en ]; then enc=encrypted pl=plain; else enc=加密 pl=明文; fi
+    for n in 1 2 3 4 5 6 7 9; do
+      cfg="$E/claims-$lang-$n.toml"; out="$E/claims-$lang-$n.out"
+      printf '2\n1\n%s\n\n\n\n\n\n\ny\n' "$n" | sh "$inst" --lang "$lang" --interactive --config-only "$cfg" > "$out" 2>&1 \
+        || { cat "$out"; echo "$lang $n: install.sh exited non-zero"; return 1; }
+      line=$(sed -n '/^2\. /,/^3\. /p' "$out" | sed -n "s/^   $n) //p" | LC_ALL=C tr 'A-Z' 'a-z')
+      [ -n "$line" ] || { echo "$lang $n: the menu has no line for it"; return 1; }
+      enc_n=0; plain_n=0
+      for url in $(awk '/^\[\[/ { s = $0 } s == "[[upstream]]" && /^url = "/ { u = $0; sub(/^url = "/, "", u); sub(/"$/, "", u); print u }' "$cfg"); do
+        sc=${url%%://*}; host=${url#*://}; host=${host%%/*}
+        case "$host" in \[*) host=${host#\[}; host=${host%%]*} ;; *) host=${host%%:*} ;; esac
+        case "$sc" in tls|https|h3|quic) enc_n=$((enc_n + 1)) ;; *) plain_n=$((plain_n + 1)) ;; esac
+        read -r known ok < <(awk -v s="$sc" -v h="$host" '$3 == h { k[$1] = 1 } { r[NR] = $0 }
+          END { for (i = 1; i <= NR; i++) { split(r[i], f, " "); if (f[1] in k) { known = 1; if (f[2] == s) ok = 1 } } print known + 0, ok + 0 }' "$E/preset-endpoints")
+        if [ "$known" = 0 ]; then
+          echo "$lang $n: writes $url, but $host is not in presets/upstreams.toml"; bad=1
+        elif [ "$ok" = 0 ]; then
+          echo "$lang $n: writes $url, but presets/upstreams.toml lists no $sc endpoint for the provider at $host"; bad=1
+        fi
+      done
+      if [ $((enc_n + plain_n)) -eq 0 ]; then
+        echo "$lang $n: wrote no upstream"; bad=1
+      fi
+      says_enc=no; says_pl=no
+      case "$line" in *"$enc"*) says_enc=yes ;; esac
+      case "$line" in *"$pl"*) says_pl=yes ;; esac
+      if [ "$plain_n" -gt 0 ] && [ "$says_pl" = no ]; then
+        echo "$lang $n: writes $plain_n plain upstream(s), but its menu line doesn't say plain: $line"; bad=1
+      fi
+      if [ "$says_pl" = yes ] && [ "$plain_n" = 0 ]; then
+        echo "$lang $n: its menu line says plain, but every upstream written is encrypted: $line"; bad=1
+      fi
+      if [ "$says_enc" = yes ] && [ "$enc_n" = 0 ]; then
+        echo "$lang $n: its menu line says encrypted, but no upstream written is: $line"; bad=1
+      fi
+      checked=$((checked + 1))
+    done
+  done
+  [ "$bad" = 0 ] || return 1
+  echo "checked $checked choices"
+}
+menu_claims_check deploy/systemd/install.sh > "$E/claims.out" 2>&1 \
+  || { cat "$E/claims.out"; fail "ops_004_menu_says_what_it_writes: a menu line says something the installer doesn't write"; }
+grep -qx 'checked 16 choices' "$E/claims.out" || { cat "$E/claims.out"; fail "ops_004_menu_says_what_it_writes: not every choice was checked"; }
+# The check itself, on copies of install.sh that break each claim in turn, which must fail naming it:
+# the menu 9 this installer once had (AliDNS over TLS, as its documentation doesn't define it), a plain
+# choice that calls itself encrypted, and a mixed choice that doesn't say which part is plain.
+cat > "$E/old9.txt" <<'EOF'
+      9) up alibaba "tls://223.5.5.5:853" dns.alidns.com; up tencent "tls://dot.pub:853" "" 119.29.29.29; M='"alibaba", "tencent"' ;;
+EOF
+sed -e '/^      9) up /{' -e "r $E/old9.txt" -e d -e '}' deploy/systemd/install.sh > "$E/claims-old9.sh"
+sed -e '/^msg_en() {/,/^}/s/^\(    upstream_7) printf .%s. .Cloudflare and Quad9, \)plain DNS/\1encrypted/' deploy/systemd/install.sh > "$E/claims-7enc.sh"
+sed -e '/^msg_en() {/,/^}/s/(AliDNS, plain DNS)/(AliDNS)/' deploy/systemd/install.sh > "$E/claims-9noplain.sh"
+sed -e 's|up tencent "tls://dot.pub:853" "" 119.29.29.29|up tencent "udp://119.29.29.29"|' deploy/systemd/install.sh > "$E/claims-9noenc.sh"
+sed -e 's|up alibaba "udp://223.5.5.5"|up alibaba "tls://dns.alidns.com:853" "" 223.5.5.5|' deploy/systemd/install.sh > "$E/claims-9unknown.sh"
+claim_breaks() { # copy-name expected-line: the check fails on the copy and names this claim
+  cmp -s deploy/systemd/install.sh "$E/claims-$1.sh" && fail "ops_004_menu_says_what_it_writes: the test's copy '$1' is the installer itself"
+  if menu_claims_check "$E/claims-$1.sh" > "$E/claims-$1.out" 2>&1; then
+    cat "$E/claims-$1.out"; fail "ops_004_menu_says_what_it_writes: the copy '$1' passed the check"
+  fi
+  grep -qF -- "$2" "$E/claims-$1.out" || { cat "$E/claims-$1.out"; fail "ops_004_menu_says_what_it_writes: the copy '$1' didn't fail for the claim it breaks"; }
+}
+claim_breaks old9 "en 9: writes tls://223.5.5.5:853, but presets/upstreams.toml lists no tls endpoint for the provider at 223.5.5.5"
+claim_breaks 7enc "en 7: writes 2 plain upstream(s), but its menu line doesn't say plain"
+grep -qF -- "en 7: its menu line says encrypted, but no upstream written is" "$E/claims-7enc.out" \
+  || { cat "$E/claims-7enc.out"; fail "ops_004_menu_says_what_it_writes: 7enc didn't fail the encrypted-without-encrypted check"; }
+claim_breaks 9noplain "en 9: writes 2 plain upstream(s), but its menu line doesn't say plain"
+claim_breaks 9noenc "en 9: its menu line says encrypted, but no upstream written is"
+claim_breaks 9unknown "en 9: writes tls://dns.alidns.com:853, but dns.alidns.com is not in presets/upstreams.toml"
+echo "ok ops_004_menu_says_what_it_writes"
 f=$(run ipv6-listen '2\n\n\n\n2\n2001:db8::53\n\n\n\n3\ny\n')
 grep -q 'addr = "\[2001:db8::53\]:53"' "$f" || { cat "$f"; fail "IPv6 listen address"; }
 # An admin made now: the config is the same; the summary names the user.
@@ -208,26 +298,46 @@ if sh deploy/systemd/install.sh --lang --help > "$E/lang-bad.out" 2>&1; then
   cat "$E/lang-bad.out"; fail "--lang took --help as a language tag"
 fi
 grep -q 'unknown language --help' "$E/lang-bad.out" || { cat "$E/lang-bad.out"; fail "--lang --help: not refused as a language"; }
-# REQ: OPS-004 — the language is chosen with --lang or WAYLINE_LANG: the locale alone (LANG, LC_ALL,
-# LC_MESSAGES) keeps English, --help too, until the web UI offers the language. The detection stays
-# in install.sh for then: switched on in a copy, a zh_CN locale picks Chinese and zh_TW doesn't.
+# REQ: OPS-004 (ADR-214) — the web UI offers zh-Hans, so LOCALE_LANGS lists it and a locale that means
+# Simplified Chinese picks it by itself, --help too. --lang en and WAYLINE_LANG=en still force English
+# (--lang wins over the locale), and every other locale keeps English: Traditional Chinese (a Simplified
+# catalog is not given to a reader of Traditional), English, C. With LOCALE_LANGS emptied in a copy, no
+# locale picks a language: the list is the rule.
+NOLOC='env -u WAYLINE_LANG -u LC_ALL -u LC_MESSAGES -u LANG'
 for loc in LANG=zh_CN.UTF-8 LC_ALL=zh_CN.UTF-8 LC_MESSAGES=zh_SG.UTF-8 LANG=zh_Hans LANG=zh; do
-  printf '\n' | env -u WAYLINE_LANG -u LC_ALL -u LC_MESSAGES -u LANG "$loc" sh deploy/systemd/install.sh --interactive --config-only "$E/loc.toml" > "$E/loc.out" 2>&1 \
-    || { cat "$E/loc.out"; fail "ops_004_locale_alone_keeps_english: $loc: install.sh exited non-zero"; }
-  { grep -qF 'Welcome to Wayline.' "$E/loc.out" && ! grep -q '欢迎' "$E/loc.out"; } \
-    || { cat "$E/loc.out"; fail "ops_004_locale_alone_keeps_english: $loc chose Chinese"; }
-  env -u WAYLINE_LANG -u LC_ALL -u LC_MESSAGES -u LANG "$loc" sh deploy/systemd/install.sh --help > "$E/loc-help.out" 2>&1 \
-    || { cat "$E/loc-help.out"; fail "ops_004_locale_alone_keeps_english: $loc: --help exited non-zero"; }
-  { grep -q '^# Options:' "$E/loc-help.out" && ! grep -q '用法' "$E/loc-help.out"; } \
-    || { cat "$E/loc-help.out"; fail "ops_004_locale_alone_keeps_english: $loc: --help isn't English"; }
+  printf '\n' | $NOLOC "$loc" sh deploy/systemd/install.sh --interactive --config-only "$E/loc.toml" > "$E/loc.out" 2>&1 \
+    || { cat "$E/loc.out"; fail "ops_004_locale_picks_a_language_the_web_ui_offers: $loc: install.sh exited non-zero"; }
+  grep -q '欢迎使用 Wayline' "$E/loc.out" \
+    || { cat "$E/loc.out"; fail "ops_004_locale_picks_a_language_the_web_ui_offers: $loc didn't pick Chinese"; }
+  $NOLOC "$loc" sh deploy/systemd/install.sh --help > "$E/loc-help.out" 2>&1 \
+    || { cat "$E/loc-help.out"; fail "ops_004_locale_picks_a_language_the_web_ui_offers: $loc: --help exited non-zero"; }
+  grep -q '用法：sudo sh install.sh' "$E/loc-help.out" \
+    || { cat "$E/loc-help.out"; fail "ops_004_locale_picks_a_language_the_web_ui_offers: $loc: --help isn't Chinese"; }
+  # English on request: --lang en, and WAYLINE_LANG=en.
+  printf '\n' | $NOLOC "$loc" sh deploy/systemd/install.sh --lang en --interactive --config-only "$E/loc-en.toml" > "$E/loc-en.out" 2>&1 \
+    || { cat "$E/loc-en.out"; fail "ops_004_locale_picks_a_language_the_web_ui_offers: $loc --lang en: install.sh exited non-zero"; }
+  { grep -qF 'Welcome to Wayline.' "$E/loc-en.out" && ! grep -q '欢迎' "$E/loc-en.out"; } \
+    || { cat "$E/loc-en.out"; fail "ops_004_locale_picks_a_language_the_web_ui_offers: $loc --lang en wasn't English"; }
+  printf '\n' | $NOLOC "$loc" WAYLINE_LANG=en sh deploy/systemd/install.sh --interactive --config-only "$E/loc-en.toml" > "$E/loc-en.out" 2>&1 \
+    || { cat "$E/loc-en.out"; fail "ops_004_locale_picks_a_language_the_web_ui_offers: $loc WAYLINE_LANG=en: install.sh exited non-zero"; }
+  { grep -qF 'Welcome to Wayline.' "$E/loc-en.out" && ! grep -q '欢迎' "$E/loc-en.out"; } \
+    || { cat "$E/loc-en.out"; fail "ops_004_locale_picks_a_language_the_web_ui_offers: $loc WAYLINE_LANG=en wasn't English"; }
 done
-sed 's/^LOCALE_LANGS=$/LOCALE_LANGS=zh-Hans/' deploy/systemd/install.sh > "$E/locale-on.sh"
-grep -qx 'LOCALE_LANGS=zh-Hans' "$E/locale-on.sh" || fail "ops_004_locale_alone_keeps_english: install.sh has no empty LOCALE_LANGS= line to switch on"
-env -u WAYLINE_LANG -u LC_ALL -u LC_MESSAGES LANG=zh_CN.UTF-8 sh "$E/locale-on.sh" --help > "$E/locale-on.out" 2>&1 || true
-grep -q '用法：sudo sh install.sh' "$E/locale-on.out" || { cat "$E/locale-on.out"; fail "ops_004_locale_alone_keeps_english: switched on, a zh_CN locale didn't pick Chinese"; }
-env -u WAYLINE_LANG -u LC_ALL -u LC_MESSAGES LANG=zh_TW.UTF-8 sh "$E/locale-on.sh" --help > "$E/locale-tw.out" 2>&1 || true
-grep -q '^# Options:' "$E/locale-tw.out" || { cat "$E/locale-tw.out"; fail "ops_004_locale_alone_keeps_english: switched on, a zh_TW locale didn't keep English"; }
-echo "ok ops_004_locale_alone_keeps_english"
+for loc in LANG=zh_TW.UTF-8 LANG=zh_HK.UTF-8 LANG=en_US.UTF-8 LANG=C LANG=de_DE.UTF-8; do
+  printf '\n' | $NOLOC "$loc" sh deploy/systemd/install.sh --interactive --config-only "$E/loc.toml" > "$E/loc.out" 2>&1 \
+    || { cat "$E/loc.out"; fail "ops_004_locale_picks_a_language_the_web_ui_offers: $loc: install.sh exited non-zero"; }
+  { grep -qF 'Welcome to Wayline.' "$E/loc.out" && ! grep -q '欢迎' "$E/loc.out"; } \
+    || { cat "$E/loc.out"; fail "ops_004_locale_picks_a_language_the_web_ui_offers: $loc chose Chinese"; }
+  $NOLOC "$loc" sh deploy/systemd/install.sh --help > "$E/loc-help.out" 2>&1 \
+    || { cat "$E/loc-help.out"; fail "ops_004_locale_picks_a_language_the_web_ui_offers: $loc: --help exited non-zero"; }
+  { grep -q '^# Options:' "$E/loc-help.out" && ! grep -q '用法' "$E/loc-help.out"; } \
+    || { cat "$E/loc-help.out"; fail "ops_004_locale_picks_a_language_the_web_ui_offers: $loc: --help isn't English"; }
+done
+sed 's/^LOCALE_LANGS=.*/LOCALE_LANGS=/' deploy/systemd/install.sh > "$E/locale-off.sh"
+grep -qx 'LOCALE_LANGS=' "$E/locale-off.sh" || fail "ops_004_locale_picks_a_language_the_web_ui_offers: install.sh has no LOCALE_LANGS= line"
+$NOLOC LANG=zh_CN.UTF-8 sh "$E/locale-off.sh" --help > "$E/locale-off.out" 2>&1 || true
+grep -q '^# Options:' "$E/locale-off.out" || { cat "$E/locale-off.out"; fail "ops_004_locale_picks_a_language_the_web_ui_offers: with LOCALE_LANGS empty a zh_CN locale picked a language"; }
+echo "ok ops_004_locale_picks_a_language_the_web_ui_offers"
 # REQ: OPS-004 (ADR-214) — one rule decides when the locale picks a language: LOCALE_LANGS in install.sh
 # lists exactly the languages the web UI offers ("offered": true in ui/src/locales/manifest.json) that
 # the installer has a catalog for. Checked on the files, and on copies where only one side offers

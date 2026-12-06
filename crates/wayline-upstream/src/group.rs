@@ -129,7 +129,7 @@ impl Group {
                 // Hedge right away behind a member whose last attempt failed.
                 Admission::Yes => {
                     closed.push(i);
-                    ready.push((i, m.health.consecutive_failures() > 0));
+                    ready.push((i, m.health.hedges_now(now)));
                 }
                 Admission::Probe => ready.push((i, true)),
                 Admission::No => rest.push(i),
@@ -210,7 +210,7 @@ impl Group {
     /// member, so they never add client latency. SERVFAIL/REFUSED answers are kept as a
     /// fallback while other members are tried.
     pub async fn resolve(&self, q: Question, budget: Duration) -> Result<Answer, ResolveError> {
-        self.resolve_without(q, budget, None).await
+        self.resolve_without(q, budget, None, false).await
     }
 
     /// REQ: UPS-006, DNS-011 (ADR-201) — whether a member other than `id` has a closed breaker
@@ -227,6 +227,10 @@ impl Group {
     ///
     /// REQ: NFR-001 — `q` by value, as `resolve` takes it, moved in from there:
     /// the path that doesn't validate copies the question no more than it did before.
+    ///
+    /// REQ: UPS-006, DNS-011 (ADR-230) — `speculative`: a question asked ahead of the one that needs
+    /// it (a validation's plan): what its attempts come to is told to each member's health
+    /// without their failures counting against the member (`Health::record_speculative`).
     #[allow(clippy::too_many_lines)] // the attempt loop of `resolve`, unchanged
     #[allow(clippy::large_types_passed_by_value)] // see above: a reference would add a copy
     pub(crate) async fn resolve_without(
@@ -234,6 +238,7 @@ impl Group {
         q: Question,
         budget: Duration,
         without: Option<u16>,
+        speculative: bool,
     ) -> Result<Answer, ResolveError> {
         let start = Instant::now();
         let order = self.attempt_order(start, without);
@@ -269,7 +274,7 @@ impl Group {
             } else {
                 up.hedge_delay()
             };
-            set.spawn(async move { (up.id, up.exchange(&q, timeout).await) });
+            set.spawn(async move { (up.id, up.exchange_as(&q, timeout, speculative).await) });
             Some((delay, hedge_now))
         };
 
@@ -344,6 +349,16 @@ impl Group {
                 Ok(a)
             }
             None if tokio::time::Instant::now() >= deadline => {
+                // REQ: UPS-006, DNS-011 (ADR-230) — a question asked ahead that ran out of its budget
+                // with attempts still out marks the members it asked as it returns, not when their
+                // timeouts fire (the question's waiter goes on at once, and its next question orders
+                // its attempts by the marks).
+                if speculative {
+                    let now = Instant::now();
+                    for a in order.iter().take(next) {
+                        a.up.health.note_speculative_failure(now);
+                    }
+                }
                 Err(ResolveError::Budget { attempts })
             }
             None => Err(ResolveError::AllFailed {
@@ -401,6 +416,31 @@ mod tests {
             .iter()
             .map(|a| (a.up.id, a.patient))
             .collect()
+    }
+
+    /// REQ: UPS-006, DNS-011 (ADR-230) — a question asked ahead that runs out of its budget with its
+    /// attempt still out marks its member as it returns: the next attempt on the member hands over at
+    /// once, before the attempt's own timeout has fired.
+    #[tokio::test]
+    async fn ups_006_a_question_asked_ahead_that_runs_out_of_budget_marks_its_member_as_it_returns()
+    {
+        let silent = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let ep = Endpoint::parse(&format!("udp://{}", silent.local_addr().unwrap())).unwrap();
+        let up = Arc::new(Upstream::new(1, "u1".to_owned(), ep, 400 * MS, 1).unwrap());
+        let g = Group::new("g", vec![Arc::clone(&up)], Strategy::Failover);
+        let q = Question {
+            name: wayline_proto::NameBuf::from_presentation("x.example").unwrap(),
+            qtype: 1,
+            qclass: 1,
+            dnssec_ok: true,
+            checking_disabled: false,
+            client_subnet: 0,
+        };
+        let r = g.resolve_without(q, 60 * MS, None, true).await;
+        assert!(matches!(r, Err(ResolveError::Budget { .. })), "{r:?}");
+        assert!(up.health.hedges_now(Instant::now()));
+        assert_eq!(up.health.consecutive_failures(), 0);
+        drop(silent);
     }
 
     /// REQ: UPS-005, UPS-006 (ADR-165) — `parallel` starts its first `parallel_fanout` members

@@ -1,4 +1,4 @@
-//! REQ: FLT-006, FLT-017, OBS-001 (ADR-223) — a client named by a trusted forwarder's ECS option:
+//! REQ: FLT-006, FLT-017, OBS-001 (ADR-238) — a client named by a trusted forwarder's ECS option:
 //! who is identified, filtered and logged, and what still goes by the forwarder's own address.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};

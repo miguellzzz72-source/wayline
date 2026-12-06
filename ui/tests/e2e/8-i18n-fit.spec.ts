@@ -14,6 +14,7 @@ const WIDTH = 360;
 /** [name, route, an element that shows the page is ready]. */
 const PAGES: [string, string, string][] = [
   ['Dashboard', '/', '[data-testid="stat-queries"]'],
+  ['Service health', '/health', 'h1'],
   ['Traffic map', '/traffic', 'h1'],
   ['Heatmap', '/heatmap', 'canvas'],
   ['Flow', '/flow', 'h1'],

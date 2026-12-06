@@ -3,7 +3,8 @@
   import { tr } from '../i18n';
   const { t } = tr('drawer');
 
-  let { title, onclose, children }: { title: string; onclose: () => void; children: Snippet } = $props();
+  // `titleLang`: the language of the title when it is not the page's (the in-app help's English on a translated page).
+  let { title, titleLang, onclose, children }: { title: string; titleLang?: string; onclose: () => void; children: Snippet } = $props();
   let panel = $state<HTMLElement | undefined>();
 
   $effect(() => {
@@ -20,7 +21,7 @@
 <div class="backdrop" role="presentation" onclick={onclose}></div>
 <div class="drawer" role="dialog" aria-modal="true" aria-label={title} tabindex="-1" bind:this={panel}>
   <header>
-    <h2>{title}</h2>
+    <h2 lang={titleLang}>{title}</h2>
     <button class="link" onclick={onclose} aria-label={t('Close')}>✕</button>
   </header>
   <div class="body">{@render children()}</div>

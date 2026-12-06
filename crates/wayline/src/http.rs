@@ -24,7 +24,7 @@ use wayline_net::{DohStats, TcpStats, WorkerStats};
 use wayline_telemetry::Metrics;
 use wayline_telemetry::prom::{CONTENT_TYPE, PromWriter};
 use wayline_upstream::Router;
-use wayline_upstream::health::{Breaker, Outcome};
+use wayline_upstream::health::{Breaker, OpenCause, Outcome};
 
 /// Everything `/metrics` reads.
 #[derive(Debug)]
@@ -112,6 +112,9 @@ pub(crate) struct Sources {
     pub(crate) shadow: Arc<crate::shadow::Shadow>,
     /// REQ: OBS-017 (T11.6) — latency exemplars and the queries waiting to go out as traces.
     pub(crate) traces: Arc<crate::traces::Traces>,
+    /// REQ: OBS-001, OBS-004 (ADR-218) — the node's client-ID history as this process holds it:
+    /// which `client_ref` was which device when, the key to naming this node's own query-log rows.
+    pub(crate) client_history: Arc<crate::client_ids::History>,
 }
 
 impl Sources {
@@ -508,6 +511,16 @@ fn render_maintenance(src: &Sources, w: &mut PromWriter) {
     );
 }
 
+/// REQ: CLU-009 (ADR-233, ADR-234) — `WAYLINE_CLUSTER_SITE` is empty, or unset where required.
+fn render_site_env(w: &mut PromWriter, env: wayline_config::SiteEnv) {
+    w.family(
+        "wayline_cluster_site_empty",
+        "gauge",
+        "1 while WAYLINE_CLUSTER_SITE is empty (or unset where a site is required): this node uses its [cluster] site.",
+    )
+    .sample("wayline_cluster_site_empty", &[], u8::from(env.fell_back()));
+}
+
 /// REQ: OPS-010 — peers' maintenance windows (kept while they're silent), so the chart's
 /// peer-down alert can stay quiet for a node stopped during its window.
 fn peer_maintenance_metrics(
@@ -764,6 +777,7 @@ pub(crate) fn render(src: &Sources) -> String {
     );
     cluster_metrics(src, &mut w);
     render_maintenance(src, &mut w);
+    render_site_env(&mut w, crate::site_scope::site_env());
     crate::simulate::render(&mut w);
     src.identify.render(&mut w);
     // REQ: FLT-017 — the workload table's size, age, and the watcher's errors.
@@ -1271,6 +1285,50 @@ fn render_dnssec(w: &mut PromWriter, s: &wayline_upstream::dnssec::Stats) {
         f.sample(name, &[("type", k.label())], s.question_seconds_of(k));
     }
     render_question_cache(w, s);
+    render_prefetch(w, s);
+}
+
+/// REQ: OBS-001, NFR-001 (ADR-230) — the questions the DNSSEC validator's plan claimed ahead of the
+/// validation library, by type and by what became of them, the validations that made a plan, and the
+/// questions of the plans in flight now.
+fn render_prefetch(w: &mut PromWriter, s: &wayline_upstream::dnssec::Stats) {
+    use std::sync::atomic::Ordering::Relaxed;
+    use wayline_upstream::dnssec::{PrefetchResult, PrefetchType};
+    let name = "wayline_dnssec_prefetch_total";
+    let f = w.family(
+        name,
+        "counter",
+        "The questions the DNSSEC validator asked ahead of its validation library, by type and result: asked (sent to the upstream group), used (taken by the validation that planned them), skipped (planned, not asked: already held by the question cache, or no room in the window, the plan's keys, the pool or the deadline), late (answered after their validation ended). Questions, not packets: a question to a recursive upstream is several.",
+    );
+    for t in PrefetchType::ALL {
+        for r in PrefetchResult::ALL {
+            f.sample(
+                name,
+                &[("type", t.label()), ("result", r.label())],
+                s.prefetch_of(t, r),
+            );
+        }
+    }
+    w.family(
+        "wayline_dnssec_prefetch_plans_total",
+        "counter",
+        "Validations that started a prefetch plan: claimed at least one question ahead of the validation library.",
+    )
+    .sample(
+        "wayline_dnssec_prefetch_plans_total",
+        &[],
+        s.prefetch_plans.load(Relaxed),
+    );
+    w.family(
+        "wayline_dnssec_prefetch_in_flight",
+        "gauge",
+        "Questions of the DNSSEC validators' prefetch plans in flight now (a validator that a reload replaced still holds its own).",
+    )
+    .sample(
+        "wayline_dnssec_prefetch_in_flight",
+        &[],
+        s.prefetch_in_flight.load(Relaxed),
+    );
 }
 
 /// REQ: DNS-011, NFR-001 (ADR-217) — the DNSSEC validator's question cache: its answers and misses
@@ -1714,6 +1772,21 @@ fn render_upstreams(w: &mut PromWriter, router: &Router) {
             Breaker::Open => 2,
         };
         w.sample("wayline_upstream_breaker_state", &[("upstream", name)], v);
+    }
+    // REQ: UPS-006, OBS-011 (ADR-232) — how often a breaker opened, by cause, over every
+    // upstream (the log line of an opening names the upstream). Both series are always there.
+    w.family(
+        "wayline_upstream_breaker_opens_total",
+        "counter",
+        "Times an upstream's circuit breaker opened, by cause: consecutive (failures in a row that its answers don't explain) or rate (more than half of its recent attempts failed).",
+    );
+    for (i, cause) in OpenCause::ALL.iter().enumerate() {
+        let n: u64 = snaps.iter().map(|(_, s)| s.opens[i]).sum();
+        w.sample(
+            "wayline_upstream_breaker_opens_total",
+            &[("cause", cause.label())],
+            n,
+        );
     }
     w.family(
         "wayline_upstream_latency_ewma_seconds",
@@ -2219,7 +2292,7 @@ fn write_doh_metrics(w: &mut PromWriter, src: &Sources) {
     w.family(
         name,
         "counter",
-        "Refusals by doh listeners with trusted_proxies or x_forwarded_for, by reason: unlisted_peer (a connection from an address trusted_proxies doesn't list, closed at accept), no_client_address (a PROXY header or an X-Forwarded-For that names no usable client).",
+        "Refusals by doh listeners with plain_http, trusted_proxies, or x_forwarded_for, by reason: unlisted_peer (a connection from an address trusted_proxies doesn't list, closed at accept), no_client_address (a PROXY header or an X-Forwarded-For that names no usable client).",
     );
     for (reason, v) in [
         ("unlisted_peer", dsum(|s| s.unlisted_peer.load(Relaxed))),

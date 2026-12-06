@@ -8,8 +8,12 @@
   import { tr } from '../i18n';
   import T from '../i18n/T.svelte';
   // REQ: API-012 — the topic's own text is English data in part A of ADR-189; the panel's words are
-  // messages (`tx`: `t` is the topic here).
-  const { t: tx } = tr('helpButton');
+  // messages (`tx`: `t` is the topic here). On a page in another language the English is marked as such
+  // (`lang="en"` on the title and on each element that shows topic text, and on nothing else: the panel's
+  // headings, the sentence around the DNS term, the flow diagram and the link are the page's own words and keep its
+  // language), as ADR-189 says; English, and the pseudo-locale (English computed from the messages), have nothing to mark.
+  const { t: tx, english } = tr('helpButton');
+  const lang = english ? undefined : 'en';
 
   let { id }: { id: string } = $props();
   const t = $derived(topic(id));
@@ -30,17 +34,17 @@
 >
 
 {#if open}
-  <Drawer title={t.title} onclose={() => (open = false)}>
+  <Drawer title={t.title} titleLang={lang} onclose={() => (open = false)}>
     <div class="help" data-testid="help-panel">
-      <p class="lead">{t.summary}</p>
+      <p class="lead" {lang}>{t.summary}</p>
       {#if t.diagram}<FlowDiagram highlight={t.diagram} />{/if}
-      {#if t.when}<h3>{tx('When you\'d use it')}</h3><p>{t.when}</p>{/if}
-      {#if t.example}<h3>{tx('Example')}</h3><p>{t.example}</p>{/if}
-      {#if t.caution}<h3>{tx('Careful')}</h3><p class="notice warn">{t.caution}</p>{/if}
+      {#if t.when}<h3>{tx('When you\'d use it')}</h3><p {lang}>{t.when}</p>{/if}
+      {#if t.example}<h3>{tx('Example')}</h3><p {lang}>{t.example}</p>{/if}
+      {#if t.caution}<h3>{tx('Careful')}</h3><p class="notice warn" {lang}>{t.caution}</p>{/if}
       {#if t.term}<p class="muted small">
-          <T ctx="helpButton" msg={'The DNS term for this is <b>{term}</b>.'} params={{ term: t.term }}>{#snippet b(x: string)}<b translate="no">{x}</b>{/snippet}</T>
+          <T ctx="helpButton" msg={'The DNS term for this is <b>{term}</b>.'} params={{ term: t.term }}>{#snippet b(x: string)}<b translate="no" {lang}>{x}</b>{/snippet}</T>
         </p>{/if}
-      {#if docsUrl(t)}<p><a href={docsUrl(t)} target="_blank" rel="noreferrer">{tx('Full documentation')}</a></p>{/if}
+      {#if docsUrl(t)}<p><a href={docsUrl(t)} hreflang="en" target="_blank" rel="noreferrer">{tx('Full documentation')}</a></p>{/if}
     </div>
   </Drawer>
 {/if}

@@ -11,6 +11,7 @@ pub mod doh3;
 pub mod doq;
 pub mod forwarded;
 pub mod handler;
+pub mod ifaces;
 mod log_line;
 pub mod neigh;
 pub mod peer_limit;
@@ -23,10 +24,11 @@ pub mod tcp;
 pub mod tls;
 pub mod udp;
 
-pub use doh::{DohConfig, DohServer, DohStats};
+pub use doh::{DEFAULT_UNIX_MODE, DohBind, DohBound, DohConfig, DohServer, DohStats};
 pub use doh3::{Doh3Config, Doh3Server};
 pub use doq::{DoqConfig, DoqServer, DoqStats};
 pub use handler::{ClientId, Deferred, QueryHandler, RequestMeta, Response, Transport};
+pub use ifaces::{NetworkInterface, interfaces};
 pub use neigh::{Neighbor, neighbors};
 #[cfg(target_os = "linux")]
 pub use sys::MappedFile;

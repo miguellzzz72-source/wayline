@@ -31,6 +31,11 @@ export function setCsrf(token: string | undefined) {
   csrf = token;
 }
 
+/** Reads the current session's CSRF token (for the built-in API explorer). */
+export function getCsrf(): string | undefined {
+  return csrf;
+}
+
 /** Called when a request finds the session gone (expired, signed out elsewhere). */
 export function whenSignedOut(f: () => void) {
   onSignedOut = f;
@@ -51,7 +56,7 @@ function qs(q?: Query): string {
 async function call<T>(
   method: string,
   path: string,
-  opts: { query?: Query; body?: unknown; headers?: Record<string, string> } = {},
+  opts: { query?: Query; body?: unknown; headers?: Record<string, string>; signal?: AbortSignal } = {},
 ): Promise<T> {
   const headers: Record<string, string> = { accept: 'application/json', ...opts.headers };
   if (opts.body !== undefined) headers['content-type'] = 'application/json';
@@ -63,6 +68,7 @@ async function call<T>(
       headers,
       credentials: 'same-origin',
       body: opts.body === undefined ? undefined : JSON.stringify(opts.body),
+      signal: opts.signal,
     });
   } catch {
     throw new ApiError({ status: 0, code: 'unavailable', detail: t('cannot reach the server') });
@@ -89,7 +95,7 @@ function newKey(): string {
   return Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, '0')).join('');
 }
 
-export type EntryPath = 'upstreams' | 'upstream-groups' | 'lists' | 'groups' | 'alerts/destinations' | 'alerts/rules' | 'schedules' | 'anomaly-mutes' | 'ratelimit' | 'exclusions' | 'simulate-settings' | 'cluster/rollout-settings' | 'routers';
+export type EntryPath = 'upstreams' | 'upstream-groups' | 'lists' | 'groups' | 'alerts/destinations' | 'alerts/rules' | 'schedules' | 'anomaly-mutes' | 'ratelimit' | 'exclusions' | 'simulate-settings' | 'cluster/rollout-settings' | 'routers' | 'listen-interfaces';
 
 /** REQ: OPS-011 — a support package's manifest (`MANIFEST.json`). */
 export type SupportManifest = {
@@ -143,7 +149,7 @@ async function callFile(method: string, path: string, body: unknown): Promise<Re
   return res;
 }
 
-const get = <T>(path: string, query?: Query) => call<T>('GET', path, { query });
+const get = <T>(path: string, query?: Query, signal?: AbortSignal) => call<T>('GET', path, { query, signal });
 const post = <T>(path: string, body?: unknown) => call<T>('POST', path, { body: body ?? {} });
 
 export const api = {
@@ -238,12 +244,18 @@ export const api = {
   unacknowledgeAnomalies: (ids: string[]) => post<S['AnomalyAckResult']>('/analytics/anomalies/unacknowledge', { ids }),
   // REQ: OBS-015 — healthy, degraded, or severe, and why.
   health: () => get<S['Health']>('/system/health'),
+  // REQ: OBS-040, OBS-045 (ADR-225) — the Service health overview: the request is the range and nothing else (the browser then
+  // keeps the answer for the server's `Cache-Control: private, max-age=10`). The answer is a `HealthOverview`, or less (a summary):
+  // `lib/health/shape.ts` checks which before the page reads it.
+  healthOverview: (range: string, signal?: AbortSignal) => get<S['HealthOverview']>('/health/overview', { range }, signal),
   // REQ: OBS-033 — change markers (every node's, newest first), and notes.
   annotations: (q: { from?: string; to?: string; kinds?: string; scope?: string; limit?: number; before?: string }) =>
     get<S['AnnotationPage']>('/annotations', q),
   annotate: (b: S['NoteRequest']) => post<S['Annotation']>('/annotations', b),
   // REQ: OBS-020 — the synthetic probes of every node's listeners.
   probes: () => get<S['Items_ProbeResult']>('/system/probes'),
+  // REQ: DNS-001 (ADR-236) — this node's network interfaces.
+  interfaces: () => get<S['Items_NetworkInterface']>('/system/interfaces'),
   // REQ: OBS-009 (T7.14)
   newDomains: (since = '-24h', limit = 200) =>
     get<S['Items_NewDomain']>('/analytics/new-domains', { since, limit: String(limit) }),

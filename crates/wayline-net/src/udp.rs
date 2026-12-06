@@ -64,6 +64,8 @@ pub struct WorkerStats {
 #[derive(Clone, Debug)]
 pub struct UdpConfig {
     pub addr: SocketAddr,
+    /// REQ: DNS-001 (ADR-236) — optional Linux network interface name (`SO_BINDTODEVICE`).
+    pub interface: Option<String>,
     /// Number of worker threads (each with its own socket).
     pub workers: usize,
     /// Datagrams per recvmmsg/sendmmsg batch.
@@ -76,6 +78,7 @@ impl UdpConfig {
     pub fn new(addr: SocketAddr, workers: usize) -> Self {
         Self {
             addr,
+            interface: None,
             workers: workers.max(1),
             batch: 32,
             recv_buffer: 4 << 20,
@@ -173,6 +176,7 @@ fn bind_socket(addr: SocketAddr, cfg: &UdpConfig) -> io::Result<Socket> {
     if addr.ip().is_unspecified() {
         crate::sys::enable_pktinfo(&sock, addr.is_ipv6())?;
     }
+    crate::ifaces::bind_device(&sock, cfg.interface.as_deref())?;
     sock.bind(&addr.into())?;
     Ok(sock)
 }

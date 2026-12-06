@@ -298,6 +298,25 @@ impl Case {
         text.lines()
             .find_map(|l| l.strip_prefix(&series)?.trim().parse().ok())
     }
+
+    /// [`Self::upstream_requests`], read again until it is `at_least` or more (fails after 30 s).
+    /// DNS answers before the metrics listener serves, and the count is the node's own, so one
+    /// read right after some answers can find no endpoint yet or a count that has not caught up.
+    fn wait_upstream_requests(&self, name: &str, at_least: u64) -> u64 {
+        let started = Instant::now();
+        loop {
+            let seen = self.upstream_requests(name);
+            if let Some(count) = seen.filter(|c| *c >= at_least) {
+                return count;
+            }
+            assert!(
+                started.elapsed() <= Duration::from_secs(30),
+                "{name}'s request count never reached {at_least} (last read: {seen:?}); {}",
+                self.tail()
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
 }
 
 impl Drop for Case {
@@ -342,8 +361,7 @@ fn ups_007_a_reload_that_changes_a_groups_upstreams_routes_to_the_new_ones() {
     for _ in 0..5 {
         assert_eq!(case.ask_new(), (1, 0), "before the reload; {}", case.tail());
     }
-    let counted = case.upstream_requests("a").unwrap_or(0);
-    assert!(counted >= 5, "{counted}; {}", case.tail());
+    let counted = case.wait_upstream_requests("a", 5);
     case.reload(KIDS_VIA_B);
     assert_eq!(
         case.logged(ROUTES_BUILT),
@@ -427,8 +445,7 @@ fn ops_009_a_reload_that_keeps_the_groups_routes_keeps_the_router() {
     for _ in 0..5 {
         assert_eq!(case.ask_new(), (1, 0), "{}", case.tail());
     }
-    let counted = case.upstream_requests("a").unwrap_or(0);
-    assert!(counted >= 5, "{counted}; {}", case.tail());
+    let counted = case.wait_upstream_requests("a", 5);
     let nxdomain = format!("{KIDS_VIA_A}block_mode = \"nxdomain\"\n");
     for (i, groups) in [nxdomain.as_str(), KIDS_VIA_A, KIDS_VIA_A]
         .into_iter()

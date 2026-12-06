@@ -11,6 +11,10 @@ export const devpack: {
   template: string | null;
   /** A pack or a notice about one is in this browser (the Settings card then shows in Simple too). */
   active: boolean;
+  /** Set by the pack's code: this page was drawn in the pack's language, so the pack, not the language setting,
+   * decides it until the pack is removed (the setting is then disabled, REQ: API-012). False where the pack is
+   * paused (the sign-in page, another user, `?lang=`), and when no pack is kept. */
+  applied: boolean;
   /** Set by the pack's code: the app's build poll calls it with the server's build commit. */
   onBuild?: (commit: string | undefined) => void;
   /** Set by the pack's code: the page failed to draw with the pack (true: handled, it reloads). */
@@ -24,4 +28,4 @@ export const devpack: {
   /** Set by the pack's code: the app's sign-out calls it when the page does not leave for the provider, so that a
    * reload held back while it waited happens now. */
   settled?: () => void;
-} = { template: null, active: false };
+} = { template: null, active: false, applied: false };

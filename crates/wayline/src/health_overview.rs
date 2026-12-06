@@ -186,10 +186,24 @@ pub(crate) fn part(src: &Sources, b: &dyn Backend, q: &PartQuery) -> (OverviewPa
             .map(|(_, _, dropped)| dropped)
             .sum(),
     };
+    let privacy = src.config.load().telemetry.qlog.privacy_level;
+    // REQ: OBS-041 (ADR-227) — live serve gate: at privacy level 2+, never read client sets.
+    let clients = if privacy >= 2 {
+        None
+    } else {
+        let in_cluster = src.cluster.is_some();
+        b.client_sets(&parts::ClientSetsQuery {
+            step: plan.read_step(),
+            from_s: plan.from_s,
+            to_s: plan.to_s,
+            series_sets: in_cluster && q.series && plan.read_step() != Step::Hour,
+            last_set: in_cluster,
+        })
+    };
     let part = OverviewPart {
         node_id: cluster.map_or_else(|| "local".into(), |c| c.identity.meta.node_id.clone()),
         version: crate::build_info::VERSION.into(),
-        privacy: src.config.load().telemetry.qlog.privacy_level,
+        privacy,
         masked: info.client_ips_masked.is_some(),
         series,
         upstreams: parts::cap_upstreams(ups, PART_UPSTREAMS),
@@ -201,9 +215,11 @@ pub(crate) fn part(src: &Sources, b: &dyn Backend, q: &PartQuery) -> (OverviewPa
         me,
         peers,
         checks,
+        clients,
     };
-    // REQ: CLU-004 (ADR-225) — every list at its cap, as a peer would cut it.
-    (part.bounded(plan.buckets()), health)
+    // REQ: CLU-004, OBS-041 (ADR-225, ADR-227) — every list at its cap, with `last.slot_s`
+    // bounded against `now`, as a peer would cut it.
+    (part.bounded_at(plan.buckets(), now), health)
 }
 
 /// REQ: CLU-007, OBS-040 (ADR-225) — the minutes other nodes shipped here that no node answering
@@ -538,3 +554,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "health_overview_clients_tests.rs"]
+mod clients_tests;

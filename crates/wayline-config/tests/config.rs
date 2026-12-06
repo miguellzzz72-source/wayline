@@ -369,7 +369,7 @@ trust_edns_mac_from = ["192.168.1.1/32"]
     assert!(c.clients.neighbor_table);
 }
 
-// REQ: FLT-006 (ADR-223) — off by default, and not written then (an older node refuses the key);
+// REQ: FLT-006 (ADR-238) — off by default, and not written then (an older node refuses the key);
 // every address is refused, a network is warned about.
 #[test]
 fn flt_006_trusted_ecs_forwarders_are_hosts() {
@@ -2460,7 +2460,7 @@ fn dns_003_new_listener_keys_not_written_at_default() {
         "{written}"
     );
     let defaults = load_str(&format!(
-        "{DOH_TLS}x_forwarded_for = false\ntrusted_proxies = []\n"
+        "{DOH_TLS}plain_http = false\nx_forwarded_for = false\ntrusted_proxies = []\n"
     ))
     .unwrap()
     .config;
@@ -2494,7 +2494,7 @@ fn dns_003_new_listener_keys_not_written_at_default() {
 #[test]
 fn clu_003_listener_keys_never_shared() {
     let with = load_str(&format!(
-        "{DOH_TLS}x_forwarded_for = true\ntrusted_proxies = [\"10.0.5.20/32\"]\nmax_connections_per_address = 0\n"
+        "{DOH_TLS}x_forwarded_for = true\ntrusted_proxies = [\"10.0.5.20/32\"]\nmax_connections_per_address = 0\n\n[[listen]]\nproto = \"doh\"\naddr = \"unix:/run/wayline/doh.sock\"\nplain_http = true\nproxy_protocol = true\nunix_mode = \"0600\"\n"
     ))
     .unwrap()
     .config;
@@ -2503,13 +2503,228 @@ fn clu_003_listener_keys_never_shared() {
     assert!(shared.get("listen").is_none(), "{shared}");
     let text = serde_json::to_string(&shared).unwrap();
     assert!(
-        !text.contains("x_forwarded_for") && !text.contains("trusted_proxies"),
+        !text.contains("x_forwarded_for")
+            && !text.contains("trusted_proxies")
+            && !text.contains("plain_http")
+            && !text.contains("unix_mode"),
         "{text}"
     );
     assert_eq!(
         text,
         serde_json::to_string(&wayline_config::shared::shared_part(&without)).unwrap()
     );
+}
+
+/// REQ: DNS-003 (ADR-194) — a `doh` listener without `tls` and without `plain_http` still fails
+/// with today's message (explicit opt-in; forgetting `tls` is never silently plain HTTP).
+#[test]
+fn dns_003_plain_doh_needs_opt_in() {
+    let errs =
+        load_str("[[listen]]\nproto = \"doh\"\naddr = \"127.0.0.1:8053\"\nproxy_protocol = true\n")
+            .unwrap_err();
+    assert_eq!(
+        errors_at(&errs, "listen[0].tls"),
+        ["required for dot, doh, doh3, and doq listeners"],
+        "{errs:?}"
+    );
+    assert_eq!(errs.len(), 1, "{errs:?}");
+}
+
+/// REQ: DNS-003 (ADR-194) — `plain_http` is allowed only on loopback (`127.0.0.0/8`, `::1`) or an
+/// absolute `unix:` socket path; any network-reachable address or relative Unix path is refused,
+/// and `unix:` is refused without `plain_http` on `doh`.
+#[test]
+fn dns_003_plain_doh_loopback_or_unix_only() {
+    for bad in [
+        "0.0.0.0:8053",
+        "[::]:8053",
+        "192.168.1.5:8053",
+        "203.0.113.9:8053",
+        "[fe80::1]:8053",
+    ] {
+        let errs = load_str(&format!(
+            "[[listen]]\nproto = \"doh\"\naddr = \"{bad}\"\nplain_http = true\nproxy_protocol = true\n"
+        ))
+        .unwrap_err();
+        assert_eq!(
+            errors_at(&errs, "listen[0].addr"),
+            [
+                "a plain_http listener must listen on loopback (127.0.0.0/8 or ::1) or a unix socket, e.g. 127.0.0.1:8053: plain HTTP must not cross a network"
+            ],
+            "{bad}: {errs:?}"
+        );
+    }
+
+    for good in [
+        "127.0.0.1:8053",
+        "127.0.0.2:8053",
+        "[::1]:8053",
+        "unix:/run/wayline/doh.sock",
+    ] {
+        let ok = load_str(&format!(
+            "[[listen]]\nproto = \"doh\"\naddr = \"{good}\"\nplain_http = true\nproxy_protocol = true\n"
+        ))
+        .unwrap();
+        assert!(listen_warnings(&ok).is_empty(), "{good}: {:?}", ok.warnings);
+        assert!(ok.config.listen[0].plain_http, "{good}");
+        let written = serde_json::to_value(&ok.config.listen[0]).unwrap();
+        assert_eq!(written["addr"], good);
+        assert_eq!(written["plain_http"], true);
+    }
+
+    // Relative and empty `unix:` paths are refused.
+    for rel in ["unix:doh.sock", "unix:run/doh.sock", "unix:"] {
+        let errs = load_str(&format!(
+            "[[listen]]\nproto = \"doh\"\naddr = \"{rel}\"\nplain_http = true\nproxy_protocol = true\n"
+        ))
+        .unwrap_err();
+        assert_eq!(
+            errors_at(&errs, "listen[0].addr"),
+            ["a unix socket needs an absolute path, e.g. unix:/run/wayline/doh.sock"],
+            "{rel}: {errs:?}"
+        );
+    }
+
+    // `unix:` on non-plain or non-doh listeners is refused.
+    for (proto, extra) in [
+        ("tcp", ""),
+        ("doh", "tls = { cert = \"/c\", key = \"/k\" }\n"),
+    ] {
+        let errs = load_str(&format!(
+            "[[listen]]\nproto = \"{proto}\"\naddr = \"unix:/run/wayline/doh.sock\"\n{extra}proxy_protocol = true\n"
+        ))
+        .unwrap_err();
+        assert_eq!(
+            errors_at(&errs, "listen[0].addr"),
+            ["a unix socket is only valid for a doh listener with `plain_http`"],
+            "{proto}: {errs:?}"
+        );
+    }
+}
+
+/// REQ: DNS-003 (ADR-194) — `unix_mode` validates octal permission modes, warns on world-writable
+/// modes, and is rejected on non-Unix listeners; `trusted_proxies` is optional with
+/// `x_forwarded_for` on a Unix socket.
+#[test]
+fn dns_003_unix_mode_and_unix_xff_validation() {
+    let ok_mode = load_str(
+        "[[listen]]\nproto = \"doh\"\naddr = \"unix:/run/wayline/doh.sock\"\nplain_http = true\nproxy_protocol = true\nunix_mode = \"0600\"\n",
+    )
+    .unwrap();
+    assert!(
+        listen_warnings(&ok_mode).is_empty(),
+        "{:?}",
+        ok_mode.warnings
+    );
+    let warn_mode = load_str(
+        "[[listen]]\nproto = \"doh\"\naddr = \"unix:/run/wayline/doh.sock\"\nplain_http = true\nproxy_protocol = true\nunix_mode = \"0666\"\n",
+    )
+    .unwrap();
+    assert_eq!(
+        listen_warnings(&warn_mode),
+        ["listen[0].unix_mode: `0666` lets every local user connect and name any client"]
+    );
+    let bad_mode = load_str(
+        "[[listen]]\nproto = \"doh\"\naddr = \"unix:/run/wayline/doh.sock\"\nplain_http = true\nproxy_protocol = true\nunix_mode = \"0888\"\n",
+    )
+    .unwrap_err();
+    assert_eq!(
+        errors_at(&bad_mode, "listen[0].unix_mode"),
+        ["must be an octal mode such as 0660"],
+        "{bad_mode:?}"
+    );
+    let non_unix_mode = load_str(
+        "[[listen]]\nproto = \"doh\"\naddr = \"127.0.0.1:8053\"\nplain_http = true\nproxy_protocol = true\nunix_mode = \"0660\"\n",
+    )
+    .unwrap_err();
+    assert_eq!(
+        errors_at(&non_unix_mode, "listen[0].unix_mode"),
+        ["only valid for a unix socket"],
+        "{non_unix_mode:?}"
+    );
+
+    // On a Unix socket with `x_forwarded_for`, `trusted_proxies` is optional (only skips hops).
+    let unix_xff = load_str(
+        "[[listen]]\nproto = \"doh\"\naddr = \"unix:/run/wayline/doh.sock\"\nplain_http = true\nx_forwarded_for = true\n",
+    )
+    .unwrap();
+    assert!(
+        listen_warnings(&unix_xff).is_empty(),
+        "{:?}",
+        unix_xff.warnings
+    );
+
+    // On a Unix socket with `proxy_protocol`, `trusted_proxies` has no effect and is refused.
+    let unix_proxy_tp = load_str(
+        "[[listen]]\nproto = \"doh\"\naddr = \"unix:/run/wayline/doh.sock\"\nplain_http = true\nproxy_protocol = true\ntrusted_proxies = [\"127.0.0.1/32\"]\n",
+    )
+    .unwrap_err();
+    assert_eq!(
+        errors_at(&unix_proxy_tp, "listen[0].trusted_proxies"),
+        [
+            "on a unix socket, `trusted_proxies` is only valid with `x_forwarded_for` (use `unix_mode` to restrict who connects)"
+        ],
+        "{unix_proxy_tp:?}"
+    );
+}
+
+/// REQ: DNS-003, DNS-020 (ADR-194) — a `plain_http` listener must have `proxy_protocol` or
+/// `x_forwarded_for` (never neither, never both), and `plain_http` is only for `doh`.
+#[test]
+fn dns_003_plain_doh_requires_a_client_address_source() {
+    let errs =
+        load_str("[[listen]]\nproto = \"doh\"\naddr = \"127.0.0.1:8053\"\nplain_http = true\n")
+            .unwrap_err();
+    assert_eq!(
+        errors_at(&errs, "listen[0].plain_http"),
+        [
+            "needs the client's address from the proxy: set `proxy_protocol = true` or `x_forwarded_for = true`"
+        ],
+        "{errs:?}"
+    );
+
+    let both = load_str(
+        "[[listen]]\nproto = \"doh\"\naddr = \"127.0.0.1:8053\"\nplain_http = true\nproxy_protocol = true\nx_forwarded_for = true\ntrusted_proxies = [\"127.0.0.1/32\"]\n",
+    )
+    .unwrap_err();
+    assert_eq!(
+        errors_at(&both, "listen[0].x_forwarded_for"),
+        ["set `proxy_protocol` or `x_forwarded_for`, not both"],
+        "{both:?}"
+    );
+
+    for (proto, extra) in [
+        ("tcp", ""),
+        ("udp", ""),
+        ("dot", "tls = { cert = \"/c\", key = \"/k\" }\n"),
+        ("doh3", "tls = { cert = \"/c\", key = \"/k\" }\n"),
+        ("doq", "tls = { cert = \"/c\", key = \"/k\" }\n"),
+    ] {
+        let errs = load_str(&format!(
+            "[[listen]]\nproto = \"{proto}\"\naddr = \"127.0.0.1:8053\"\n{extra}plain_http = true\n"
+        ))
+        .unwrap_err();
+        assert_eq!(
+            errors_at(&errs, "listen[0].plain_http"),
+            ["only valid for doh listeners"],
+            "{proto}: {errs:?}"
+        );
+    }
+}
+
+/// REQ: DNS-003 (ADR-194) — `plain_http` and `tls` are mutually exclusive.
+#[test]
+fn dns_003_plain_doh_not_with_tls() {
+    let errs = load_str(
+        "[[listen]]\nproto = \"doh\"\naddr = \"127.0.0.1:8053\"\ntls = { cert = \"/c\", key = \"/k\" }\nplain_http = true\nproxy_protocol = true\n",
+    )
+    .unwrap_err();
+    assert_eq!(
+        errors_at(&errs, "listen[0].plain_http"),
+        ["set `tls` or `plain_http`, not both"],
+        "{errs:?}"
+    );
+    assert_eq!(errs.len(), 1, "{errs:?}");
 }
 
 /// REQ: FLT-006, OBS-001 (ADR-218) — a device recognized by client ID is shown by its name in the
@@ -2675,5 +2890,223 @@ match = ["aa:bb:cc:dd:ee:01"]
         errs.iter()
             .any(|e| e.message.contains("has no IP or network")),
         "{errs:?}"
+    );
+}
+
+/// REQ: CLU-009. `config check` warns about a DNS listener on the cluster port's TCP port, but
+/// not on an ephemeral member that joins with `join_url`: it never opens that port.
+#[test]
+fn clu_009_no_cluster_port_clash_warning_for_an_ephemeral_member() {
+    let clash = |extra: &str| {
+        let toml = format!(
+            "[[listen]]\nproto = \"tcp\"\naddr = \"0.0.0.0:9443\"\n\
+             [cluster]\nlisten = \"0.0.0.0:9443\"\n{extra}"
+        );
+        load_str(&toml)
+            .unwrap()
+            .warnings
+            .iter()
+            .any(|w| w.contains("also uses TCP port 9443"))
+    };
+    assert!(clash(""));
+    let joins = "join_url = \"https://controller:9443\"\nbootstrap_secret_file = \"/s\"\n";
+    assert!(!clash(&format!(
+        "{joins}ephemeral = true\neligible = false\n"
+    )));
+    assert!(clash(&format!(
+        "{joins}ephemeral = true\neligible = true\n"
+    )));
+    assert!(clash("ephemeral = true\n"));
+}
+
+/// REQ: CLU-009 (ADR-233) — an empty (or blank) `WAYLINE_CLUSTER_SITE` keeps the file's site,
+/// with a warning; a site that isn't empty is applied.
+#[test]
+fn clu_009_empty_site_variable_keeps_the_configured_site() {
+    for empty in ["", "  "] {
+        let loaded = Loader::new()
+            .toml_str("test.toml", "[cluster]\nsite = \"edge\"\n")
+            .env([("WAYLINE_CLUSTER_SITE", empty)])
+            .load()
+            .unwrap();
+        assert_eq!(loaded.config.cluster.site.as_str(), "edge", "{empty:?}");
+        assert!(
+            loaded
+                .warnings
+                .iter()
+                .any(|w| w.contains("WAYLINE_CLUSTER_SITE is empty")),
+            "{:?}",
+            loaded.warnings
+        );
+    }
+    // The required flag is the binary's own: no "unknown variable" warning.
+    let loaded = Loader::new()
+        .env([
+            ("WAYLINE_CLUSTER_SITE", "space"),
+            ("WAYLINE_CLUSTER_SITE_REQUIRED", "true"),
+        ])
+        .load()
+        .unwrap();
+    assert_eq!(loaded.config.cluster.site.as_str(), "space");
+    assert!(
+        !loaded
+            .warnings
+            .iter()
+            .any(|w| w.contains("WAYLINE_CLUSTER_SITE")),
+        "{:?}",
+        loaded.warnings
+    );
+}
+
+/// REQ: CLU-009 (ADR-233, ADR-234) — `SiteEnv` from the variables, the required flag included.
+#[test]
+fn clu_009_site_env_reads_the_variables() {
+    use wayline_config::SiteEnv;
+    let none: [(&str, &str); 0] = [];
+    let s = SiteEnv::from_vars(none);
+    assert_eq!(s, SiteEnv::default());
+    assert!(
+        !s.missing() && !s.fell_back(),
+        "nothing asked: nothing to say"
+    );
+
+    let s = SiteEnv::from_vars([("WAYLINE_CLUSTER_SITE", "space")]);
+    assert!(s.set && !s.empty && !s.fell_back());
+
+    let s = SiteEnv::from_vars([("WAYLINE_CLUSTER_SITE", " ")]);
+    assert!(!s.set && s.empty && !s.missing() && s.fell_back());
+
+    for yes in ["true", "TRUE", "1", "yes", "On"] {
+        let s = SiteEnv::from_vars([
+            ("WAYLINE_CLUSTER_SITE", ""),
+            ("WAYLINE_CLUSTER_SITE_REQUIRED", yes),
+        ]);
+        assert!(s.required && s.missing() && s.fell_back(), "{yes}");
+    }
+    let s = SiteEnv::from_vars([("WAYLINE_CLUSTER_SITE_REQUIRED", "true")]);
+    assert!(s.missing() && !s.empty, "required and unset: missing");
+    let s = SiteEnv::from_vars([
+        ("WAYLINE_CLUSTER_SITE", "space"),
+        ("WAYLINE_CLUSTER_SITE_REQUIRED", "true"),
+    ]);
+    assert!(!s.missing() && !s.fell_back());
+    let s = SiteEnv::from_vars([
+        ("WAYLINE_CLUSTER_SITE", ""),
+        ("WAYLINE_CLUSTER_SITE_REQUIRED", "false"),
+    ]);
+    assert!(!s.required && !s.missing() && s.fell_back());
+    let s = SiteEnv::from_vars([("WAYLINE_CLUSTER_SITE_REQUIRED", "maybe")]);
+    assert!(!s.required, "not a boolean: not required");
+}
+
+/// REQ: CLU-009 (ADR-234) — a required flag that isn't a boolean is said, since the flag is the
+/// binary's own and nothing else would say it was ignored.
+#[test]
+fn clu_009_a_required_flag_that_is_not_a_boolean_is_warned() {
+    let loaded = Loader::new()
+        .env([("WAYLINE_CLUSTER_SITE_REQUIRED", "maybe")])
+        .load()
+        .unwrap();
+    assert!(
+        loaded
+            .warnings
+            .iter()
+            .any(|w| w.contains("WAYLINE_CLUSTER_SITE_REQUIRED is `maybe`, not a boolean")),
+        "{:?}",
+        loaded.warnings
+    );
+    let loaded = Loader::new()
+        .env([("WAYLINE_CLUSTER_SITE_REQUIRED", "yes")])
+        .load()
+        .unwrap();
+    assert!(
+        !loaded.warnings.iter().any(|w| w.contains("REQUIRED")),
+        "{:?}",
+        loaded.warnings
+    );
+}
+
+/// REQ: DNS-001 (ADR-236) — `[[listen]] interface` validates Linux interface names, allows the
+/// same address on distinct interfaces, refuses mixing all-interfaces with interface-bound on the
+/// same `(proto, addr)`, omits the field at default, and stays node-local.
+#[test]
+fn dns_001_listener_interface_validation_and_serialization() {
+    let ok = load_str(
+        "[[listen]]\nproto = \"udp\"\naddr = \"0.0.0.0:53\"\ninterface = \"eth0\"\n\
+         [[listen]]\nproto = \"udp\"\naddr = \"0.0.0.0:53\"\ninterface = \"wg0\"\n\
+         [[listen]]\nproto = \"tcp\"\naddr = \"[::]:53\"\ninterface = \"br-lan\"\n",
+    )
+    .unwrap();
+    assert_eq!(ok.config.listen[0].interface.as_deref(), Some("eth0"));
+    assert_eq!(ok.config.listen[1].interface.as_deref(), Some("wg0"));
+    assert_eq!(ok.config.listen[2].interface.as_deref(), Some("br-lan"));
+
+    // Node-local: never leaves the node in shared_part.
+    let shared = serde_json::to_string(&wayline_config::shared::shared_part(&ok.config)).unwrap();
+    assert!(!shared.contains("interface"), "{shared}");
+
+    // Omitted when unset.
+    let plain = load_str("[[listen]]\nproto = \"udp\"\naddr = \"0.0.0.0:53\"\n")
+        .unwrap()
+        .config;
+    let json = serde_json::to_value(&plain.listen[0]).unwrap();
+    assert!(json.get("interface").is_none(), "{json}");
+
+    // Duplicate on same interface is rejected.
+    let dup = load_str(
+        "[[listen]]\nproto = \"udp\"\naddr = \"0.0.0.0:53\"\ninterface = \"eth0\"\n\
+         [[listen]]\nproto = \"udp\"\naddr = \"0.0.0.0:53\"\ninterface = \"eth0\"\n",
+    )
+    .unwrap_err();
+    assert!(
+        dup.iter().any(|e| e.message.contains("duplicate listener")),
+        "{dup:?}"
+    );
+
+    // Mixing all-interfaces and interface-bound on the same (proto, addr) is rejected.
+    let mix = load_str(
+        "[[listen]]\nproto = \"udp\"\naddr = \"0.0.0.0:53\"\n\
+         [[listen]]\nproto = \"udp\"\naddr = \"0.0.0.0:53\"\ninterface = \"eth0\"\n",
+    )
+    .unwrap_err();
+    assert!(
+        mix.iter().any(|e| e.message.contains("cannot mix")),
+        "{mix:?}"
+    );
+
+    // Invalid interface names are rejected.
+    for bad in ["", "a/b", "eth0:1", "too-long-iface-name", ".", "..", "a b"] {
+        let errs = load_str(&format!(
+            "[[listen]]\nproto = \"udp\"\naddr = \"0.0.0.0:53\"\ninterface = \"{bad}\"\n"
+        ))
+        .unwrap_err();
+        assert!(
+            errs.iter().any(|e| e.path == "listen[0].interface"),
+            "{bad:?}: {errs:?}"
+        );
+    }
+
+    // Loopback address with a non-loopback interface warns.
+    let warn =
+        load_str("[[listen]]\nproto = \"udp\"\naddr = \"127.0.0.1:53\"\ninterface = \"eth0\"\n")
+            .unwrap();
+    assert!(
+        warn.warnings
+            .iter()
+            .any(|w| w.contains("loopback address 127.0.0.1 paired with non-loopback interface")),
+        "{:?}",
+        warn.warnings
+    );
+
+    // Unix socket listeners cannot set `interface`.
+    let unix_iface = load_str(
+        "[[listen]]\nproto = \"doh\"\naddr = \"unix:/run/wayline/doh.sock\"\nplain_http = true\ninterface = \"eth0\"\n",
+    )
+    .unwrap_err();
+    assert!(
+        unix_iface
+            .iter()
+            .any(|e| e.path == "listen[0].interface" && e.message.contains("unix socket")),
+        "{unix_iface:?}"
     );
 }

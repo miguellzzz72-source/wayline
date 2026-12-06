@@ -33,25 +33,38 @@ async fn node_at(c: &Cluster, url: &str) -> Option<String> {
         .and_then(peer_node_id)
 }
 
+/// How long a test waits for what the nodes do on their own (a link, a move, a flag) before it
+/// fails: a wall-clock bound, far more than that takes on a quiet machine, so a busy one slows a
+/// test down instead of failing it. A wait that is met does not wait for it.
+const WAIT_BUDGET: Duration = Duration::from_secs(30);
+
 async fn wait_for(mut f: impl FnMut() -> bool) {
-    for _ in 0..200 {
+    let started = std::time::Instant::now();
+    loop {
         if f() {
             return;
         }
+        if started.elapsed() > WAIT_BUDGET {
+            break;
+        }
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
-    panic!("condition not met in time");
+    panic!("condition not met within {WAIT_BUDGET:?}");
 }
 
 /// [`wait_for`] for a test with several waits: the panic says which one timed out.
 async fn wait_until(what: &str, mut f: impl FnMut() -> bool) {
-    for _ in 0..200 {
+    let started = std::time::Instant::now();
+    loop {
         if f() {
             return;
         }
+        if started.elapsed() > WAIT_BUDGET {
+            break;
+        }
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
-    panic!("not met in time: {what}");
+    panic!("not met within {WAIT_BUDGET:?}: {what}");
 }
 
 /// [`wait_until`] for what takes up to a heartbeat (and some slack): a stream's writer finds out
@@ -1700,7 +1713,20 @@ async fn replica_with_a_dead_primary_url(start: Start) {
         serve_primary(&c);
         c
     });
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    // The replica dials once the nodes that are up listen: a first try that finds one not
+    // listening yet sends it into its retry backoff (a random share of a second that doubles),
+    // and how long that takes is no part of what is tried here.
+    let up: Vec<SocketAddr> = if primary_first {
+        vec![b_addr, r_addr, p_addr]
+    } else {
+        vec![b_addr, r_addr]
+    };
+    wait_until("the nodes that are up listen", || {
+        up.iter().all(|addr| {
+            std::net::TcpStream::connect_timeout(addr, Duration::from_millis(200)).is_ok()
+        })
+    })
+    .await;
     tokio::spawn(dial(Arc::clone(&replica), stop.clone()));
     let connected_to = |id: String| {
         let r = Arc::clone(&replica);
@@ -2634,7 +2660,7 @@ fn clu_001_a_peer_with_an_open_stream_is_never_forgotten() {
     stream_ended(&c, "streaming");
     stream_ended(&c, "gone");
     let (tx, rx) = tokio::sync::mpsc::channel::<Frame>(1);
-    c.outbox.lock().unwrap().insert("streaming".into(), tx);
+    c.register_outbox("streaming", c.next_stream_id(), tx);
     let later = after_the_up_window();
     assert_eq!(
         c.forget_stray_peers_at(&c.identity.reload(), later),
@@ -2665,7 +2691,7 @@ fn clu_002_a_witness_is_reachable_but_serves_no_reads() {
     let mut rxs = Vec::new();
     for peer in ["replica-b", "witness-w"] {
         let (tx, rx) = tokio::sync::mpsc::channel::<Frame>(1);
-        c.outbox.lock().unwrap().insert(peer.into(), tx);
+        c.register_outbox(peer, c.next_stream_id(), tx);
         rxs.push(rx);
     }
     let mut reachable = c.reachable_peers();
@@ -2728,7 +2754,7 @@ fn clu_002_who_is_a_witness_follows_the_registry_as_it_is_now() {
     let mut rxs = Vec::new();
     for peer in ["replica-b", "witness-w"] {
         let (tx, rx) = tokio::sync::mpsc::channel::<Frame>(1);
-        c.outbox.lock().unwrap().insert(peer.into(), tx);
+        c.register_outbox(peer, c.next_stream_id(), tx);
         rxs.push(rx);
         meet(&c, peer, false);
     }
@@ -3175,6 +3201,7 @@ async fn clu_001_a_role_change_resends_hello_on_open_streams() {
         tx,
         EchoSlot::default(),
         Some("peer-b".into()),
+        c.next_stream_id(),
     ));
     let mut frames = Frames::new(body);
     let first = frames
@@ -3657,20 +3684,18 @@ async fn clu_001_a_plain_replica_moves_to_the_primary_once_after_a_failback() {
     b.set_role(Role::Primary, 2).unwrap();
     a.set_role(Role::Replica, 2).unwrap();
     let (stop_tx, stop) = watch::channel(false);
-    tokio::spawn(serve(Arc::clone(&a), a_addr, stop.clone()));
+    // Only `b` listens while the replica sets up its link to it, and `a` comes up once the link is
+    // there and the member table flags `b` as the primary. The replica's first look for the
+    // primary comes 50 to 100 ms after the link has said Hello in a test (1 to 2 s in production),
+    // and `b` says in that Hello that it is the primary, so the looks have nothing to do until the
+    // role moves. Starting `a` after the link keeps what is counted below one move whatever the
+    // order of events: `a` can't answer a look before the member table flags `b`.
     tokio::spawn(serve(Arc::clone(&b), b_addr, stop.clone()));
-    wait_until("both nodes listen", || {
-        [a_addr, b_addr].iter().all(|addr| {
-            std::net::TcpStream::connect_timeout(addr, Duration::from_millis(200)).is_ok()
-        })
+    wait_until("`b` listens", || {
+        std::net::TcpStream::connect_timeout(&b_addr, Duration::from_millis(200)).is_ok()
     })
     .await;
-    // Each listener is the node it should be.
-    assert_eq!(
-        node_at(&r, &a_url).await.as_ref(),
-        Some(&a_id),
-        "a's listener"
-    );
+    // The listener is the node it should be.
     assert_eq!(
         node_at(&r, &b_url).await.as_ref(),
         Some(&b_id),
@@ -3687,9 +3712,31 @@ async fn clu_001_a_plain_replica_moves_to_the_primary_once_after_a_failback() {
     wait_until("the replica links to `b`, the primary", || {
         r.connected_primary().as_ref() == Some(&b_url)
             && member(&b_id).is_some_and(|m| m.primary && m.connected)
+            && r.main_link_to_primary()
     })
     .await;
+    tokio::spawn(serve(Arc::clone(&a), a_addr, stop.clone()));
+    wait_until("`a` listens", || {
+        std::net::TcpStream::connect_timeout(&a_addr, Duration::from_millis(200)).is_ok()
+    })
+    .await;
+    assert_eq!(
+        node_at(&r, &a_url).await.as_ref(),
+        Some(&a_id),
+        "a's listener"
+    );
+    // `a` answers now, and the replica is linked to a `b` that the member table flags as the
+    // primary: it stays there. In a test it looks for the primary every 50 to 400 ms, so a second
+    // is several looks at an answering `a`. The pause can only miss a wandering replica on a busy
+    // machine; it never fails the test without one.
+    tokio::time::sleep(Duration::from_secs(1)).await;
     assert!(member(&a_id).is_none(), "no stream to `a` yet");
+    assert_eq!(
+        r.connected_primary(),
+        Some(b_url.clone()),
+        "still linked to `b`"
+    );
+    assert_eq!(streams_to_b(), 1, "{:?}", r.events());
 
     // The role moves back to `a` while the replica's link to `b` stays open.
     a.set_role(Role::Primary, 3).unwrap();
@@ -3702,7 +3749,372 @@ async fn clu_001_a_plain_replica_moves_to_the_primary_once_after_a_failback() {
     // Linked to the primary: it looks no further, so it stays. One move: one stream to `b`.
     assert!(r.main_link_to_primary());
     assert_eq!(streams_to_b(), 1, "{:?}", r.events());
+    // And a second later still: a move back to `b` (it answers, too) would show by now.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(
+        r.connected_primary(),
+        Some(a_url.clone()),
+        "{:?}",
+        r.events()
+    );
+    assert!(r.main_link_to_primary());
+    assert_eq!(streams_to_b(), 1, "{:?}", r.events());
     stop_tx.send(true).unwrap();
+}
+
+/// A TCP relay in front of `target`: each connection to the returned address is held `hold` after
+/// it is accepted, then passed on, so a node behind it sets a link up that much late. The count is
+/// how many connections it has accepted.
+async fn slow_relay(
+    target: SocketAddr,
+    hold: Duration,
+) -> (SocketAddr, Arc<std::sync::atomic::AtomicUsize>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = Arc::clone(&accepted);
+    tokio::spawn(async move {
+        while let Ok((mut from, _)) = listener.accept().await {
+            count.fetch_add(1, Ordering::SeqCst);
+            tokio::spawn(async move {
+                tokio::time::sleep(hold).await;
+                if let Ok(mut to) = TcpStream::connect(target).await {
+                    let _ = tokio::io::copy_bidirectional(&mut from, &mut to).await;
+                }
+            });
+        }
+    });
+    (addr, accepted)
+}
+
+/// A replica of `primary`'s cluster that has no URL of its own, joined with `primary_urls` as the
+/// URLs of the primary, and the registry replication gives it.
+fn replica_of(primary: &Identity, dir: &std::path::Path, primary_urls: Vec<String>) -> Identity {
+    let token = primary
+        .create_token_for(600, None, crate::node::TokenGrants::default())
+        .unwrap();
+    let key = pki::new_node_key().unwrap();
+    let req = JoinRequest {
+        witness: false,
+        ephemeral: false,
+        secret: token.secret,
+        csr_pem: key.csr_pem.clone(),
+        advertise: vec![],
+        site: "lxc".into(),
+        eligible: false,
+        version: "0.1.0".into(),
+    };
+    let mut resp = primary.accept_join(&req, None).unwrap();
+    resp.primary_urls = primary_urls;
+    let r = Identity::save_joined(dir, &key.key_pem, &resp, "lxc", false, vec![]).unwrap();
+    r.save_registry(&primary.registry()).unwrap();
+    r
+}
+
+// REQ: CLU-001 (ADR-205) — a replica whose link to the primary takes a while to come up stays
+// with the primary. Its joining URLs name `b` (the primary, which it reaches slowly: the link
+// takes half a second to set up) and then `a` (a replica, which answers at once). The first look
+// for the primary came 1 to 2 seconds after the replica started to dial (50 to 100 ms in a
+// test), before the link had said Hello: `b` wasn't known to be the primary yet and `a`
+// answered, so the replica moved to `a`, found it was a replica too, and moved back to `b`.
+// (One scenario: both nodes listen, the link to `b` is slow, the replica stays on it.)
+#[tokio::test(flavor = "multi_thread")]
+#[allow(clippy::too_many_lines)]
+async fn clu_001_a_replica_does_not_leave_the_primary_while_its_link_is_set_up() {
+    let (adir, bdir, rdir) = (
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+    );
+    let (a_addr, b_addr) = two_free_ports().await;
+    let (b_via, _) = slow_relay(b_addr, Duration::from_millis(500)).await;
+    let (a_url, b_url, relay_url) = (
+        format!("https://{a_addr}"),
+        format!("https://{b_addr}"),
+        format!("https://{b_via}"),
+    );
+    let a = Identity::init(adir.path(), "home", vec![a_url.clone()], "home").unwrap();
+    let b = join_to(&a, bdir.path(), "pi", ELIGIBLE, vec![b_url]);
+    // What joining through `b` while it led gives: its URL (here, the one the relay answers on),
+    // then the one it joined with.
+    let r = replica_of(&a, rdir.path(), vec![relay_url.clone(), a_url.clone()]);
+    b.save_registry(&a.registry()).unwrap();
+    let (a_id, b_id) = (a.meta.node_id.clone(), b.meta.node_id.clone());
+    let (a, b, r) = (
+        Cluster::new(a, "0.1.0"),
+        Cluster::new(b, "0.1.0"),
+        Cluster::new(r, "0.1.0"),
+    );
+    // `b` leads epoch 2; `a` follows it.
+    b.set_role(Role::Primary, 2).unwrap();
+    a.set_role(Role::Replica, 2).unwrap();
+    let (stop_tx, stop) = watch::channel(false);
+    // Both listen from the start: `a` answers the replica's first look.
+    tokio::spawn(serve(Arc::clone(&a), a_addr, stop.clone()));
+    tokio::spawn(serve(Arc::clone(&b), b_addr, stop.clone()));
+    wait_until("both nodes listen", || {
+        [a_addr, b_addr].iter().all(|addr| {
+            std::net::TcpStream::connect_timeout(addr, Duration::from_millis(200)).is_ok()
+        })
+    })
+    .await;
+    // Each listener is the node it should be (`b`'s through the relay).
+    assert_eq!(
+        node_at(&r, &a_url).await.as_ref(),
+        Some(&a_id),
+        "a's listener"
+    );
+    assert_eq!(
+        node_at(&r, &relay_url).await.as_ref(),
+        Some(&b_id),
+        "b's listener"
+    );
+    tokio::spawn(dial(Arc::clone(&r), stop.clone()));
+    let member = |id: &str| r.members().into_iter().find(|m| m.node_id == id);
+    let streams_to_b = || {
+        r.events()
+            .iter()
+            .filter(|e| e.kind == "connected" && e.node == b_id)
+            .count()
+    };
+    wait_until("the replica links to `b`, the primary", || {
+        r.connected_primary().as_ref() == Some(&relay_url)
+            && member(&b_id).is_some_and(|m| m.primary && m.connected)
+            && r.main_link_to_primary()
+    })
+    .await;
+    // Past the replica's looks that follow: the first and the second (100 to 200 ms later).
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    assert!(
+        member(&a_id).is_none(),
+        "no stream to `a`: {:?}",
+        r.events()
+    );
+    assert_eq!(streams_to_b(), 1, "{:?}", r.events());
+    assert_eq!(r.connected_primary(), Some(relay_url));
+    assert!(r.main_link_to_primary());
+    stop_tx.send(true).unwrap();
+}
+
+/// A stream's slot as `stream_once` makes it: `main` for this node's own link to the primary, else
+/// (a stream to a voter, say) not.
+fn slot(main: bool) -> EchoSlot {
+    Arc::new(StreamSlot {
+        main: main.into(),
+        ..StreamSlot::default()
+    })
+}
+
+/// What the tests of the look for the primary share: a replica `r` whose own link is to `b` (set
+/// by hand, no socket: `b` is not running), and `a`, a node that answers a look at `a_url` (after
+/// `hold` when a relay holds the connection first, counted by `accepted`).
+struct Look {
+    r: Arc<Cluster>,
+    cfg: Arc<ClientConfig>,
+    a_url: String,
+    b_id: String,
+    b_url: String,
+    accepted: Arc<std::sync::atomic::AtomicUsize>,
+    _stop: watch::Sender<bool>,
+    _dirs: [tempfile::TempDir; 3],
+}
+
+async fn look_fixture(hold: Option<Duration>) -> Look {
+    let dirs = [
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+    ];
+    let (a_addr, b_addr) = two_free_ports().await;
+    let (a_via, accepted) = match hold {
+        Some(hold) => slow_relay(a_addr, hold).await,
+        None => (a_addr, Arc::default()),
+    };
+    let (a_url, b_url) = (format!("https://{a_via}"), format!("https://{b_addr}"));
+    let a = Identity::init(
+        dirs[0].path(),
+        "home",
+        vec![format!("https://{a_addr}")],
+        "home",
+    )
+    .unwrap();
+    let b = join_to(&a, dirs[1].path(), "pi", ELIGIBLE, vec![b_url.clone()]);
+    let r = replica_of(&a, dirs[2].path(), vec![a_url.clone()]);
+    let b_id = b.meta.node_id.clone();
+    let (a, r) = (Cluster::new(a, "0.1.0"), Cluster::new(r, "0.1.0"));
+    let (stop_tx, stop) = watch::channel(false);
+    tokio::spawn(serve(a, a_addr, stop));
+    wait_until("`a` listens", || {
+        std::net::TcpStream::connect_timeout(&a_addr, Duration::from_millis(200)).is_ok()
+    })
+    .await;
+    let cfg = client_config(&r.identity.reload()).unwrap();
+    *r.connected.lock().unwrap() = Some(MainLink {
+        url: b_url.clone(),
+        node: Some(b_id.clone()),
+    });
+    Look {
+        r,
+        cfg,
+        a_url,
+        b_id,
+        b_url,
+        accepted,
+        _stop: stop_tx,
+        _dirs: dirs,
+    }
+}
+
+impl Look {
+    /// [`primary_is_back`] for the link to `b`, as `dial` starts it: with the counter of Hellos
+    /// as it is now, and `hello_wait` as the bound.
+    fn back(&self, hello_wait: Duration) -> impl std::future::Future<Output = String> + '_ {
+        primary_is_back(
+            &self.r,
+            &self.cfg,
+            &self.b_url,
+            self.r.main_hello.subscribe(),
+            hello_wait,
+        )
+    }
+
+    /// `b`'s Hello, read on `slot` of a stream that is `via`; `primary` is what `b` says it is.
+    fn hears_b(&self, primary: bool, via: &'static str, slot: &EchoSlot) {
+        let mut peer = Some(self.b_id.clone());
+        self.r
+            .on_frame(
+                &mut peer,
+                hello_from(&self.r, &self.b_id, &self.b_url, primary, 1, true),
+                via,
+                slot,
+            )
+            .unwrap();
+    }
+}
+
+// REQ: CLU-001 (ADR-205) — the look for the primary starts when the link has said Hello. Until
+// then the member table can't say what the link's node is, and a look would find the primary's
+// other URLs answering and leave a link that is only slow to come up. `a` answers throughout.
+// (One scenario: no Hello, the Hello of a stream that isn't the main link, the main link's Hello.)
+#[tokio::test(flavor = "multi_thread")]
+async fn clu_001_the_look_for_the_primary_starts_when_the_link_has_said_hello() {
+    let l = look_fixture(None).await;
+    let back = l.back(Duration::from_secs(60));
+    tokio::pin!(back);
+    assert!(
+        tokio::time::timeout(5 * REPROBE_MIN, &mut back)
+            .await
+            .is_err(),
+        "it looked before the link said Hello"
+    );
+    // A Hello on a stream that isn't the main link (this one says `b` is a replica, which a look
+    // would act on) doesn't start it.
+    l.hears_b(false, "outbound", &slot(false));
+    assert!(
+        tokio::time::timeout(5 * REPROBE_MIN, &mut back)
+            .await
+            .is_err(),
+        "the Hello of another stream started the look"
+    );
+    // The main link's Hello does: `b` says it is a replica, so the look finds `a`, and not
+    // sooner than the first wait after the Hello.
+    let heard = std::time::Instant::now();
+    l.hears_b(false, "outbound", &slot(true));
+    let found = tokio::time::timeout(WAIT_BUDGET, &mut back)
+        .await
+        .expect("the look finds `a` after the Hello");
+    assert_eq!(found, l.a_url);
+    assert!(heard.elapsed() >= REPROBE_MIN / 2, "{:?}", heard.elapsed());
+}
+
+// REQ: CLU-001 (ADR-205) — a link whose Hello says its node is the primary is not left: the first
+// looks after the Hello find nothing to do. (One scenario: no Hello, then the Hello, then the
+// looks it starts.)
+#[tokio::test(flavor = "multi_thread")]
+async fn clu_001_a_link_that_says_hello_as_the_primary_is_not_left() {
+    let l = look_fixture(None).await;
+    let back = l.back(Duration::from_secs(60));
+    tokio::pin!(back);
+    assert!(
+        tokio::time::timeout(5 * REPROBE_MIN, &mut back)
+            .await
+            .is_err(),
+        "it looked before the link said Hello"
+    );
+    l.hears_b(true, "outbound", &slot(true));
+    assert!(l.r.main_link_to_primary());
+    // Past the first two looks (within 100 ms and 200 ms of each other) and then some.
+    assert!(
+        tokio::time::timeout(5 * REPROBE_MIN, &mut back)
+            .await
+            .is_err(),
+        "it left the primary's link"
+    );
+}
+
+// REQ: CLU-001 (ADR-205) — only the first Hello of this node's own link counts as the one the
+// look waits for: not a Hello on a stream the peer dialed, nor one on a stream this node dialed to
+// a voter, nor a Hello a stream repeats when its node's role changes.
+#[tokio::test(flavor = "multi_thread")]
+async fn clu_001_only_the_first_hello_of_the_main_link_counts_as_the_links_hello() {
+    let l = look_fixture(None).await;
+    let count = || *l.r.main_hello.borrow();
+    assert_eq!(count(), 0);
+    l.hears_b(true, "inbound", &EchoSlot::default());
+    assert_eq!(count(), 0, "a stream the peer dialed");
+    l.hears_b(true, "outbound", &slot(false));
+    assert_eq!(count(), 0, "a stream to a voter");
+    let main = slot(true);
+    l.hears_b(true, "outbound", &main);
+    assert_eq!(count(), 1, "the main link's first Hello");
+    l.hears_b(false, "outbound", &main);
+    assert_eq!(count(), 1, "the same stream's next Hello");
+    l.hears_b(true, "outbound", &slot(true));
+    assert_eq!(count(), 2, "the next main link's first Hello");
+}
+
+// REQ: CLU-001 (ADR-205) — a link that never says Hello is looked past: the look starts when the
+// bound has passed. (A bound of 400 ms stands for the 10 s of a real link.)
+#[tokio::test(flavor = "multi_thread")]
+async fn clu_001_a_link_that_never_says_hello_is_looked_past_after_the_bound() {
+    let l = look_fixture(None).await;
+    let bound = Duration::from_millis(400);
+    let started = std::time::Instant::now();
+    let found = tokio::time::timeout(Duration::from_secs(10), l.back(bound))
+        .await
+        .expect("the look starts when the bound has passed");
+    assert_eq!(found, l.a_url);
+    assert!(
+        started.elapsed() >= bound + REPROBE_MIN / 2,
+        "{:?}",
+        started.elapsed()
+    );
+}
+
+// REQ: CLU-001 (ADR-205) — a look whose probe is on its way when the link's Hello arrives, and
+// says the link is to the primary, doesn't move the link even when the probe answers. The probe
+// of `a` is held by a relay for half a second, and the look starts at once (the bound is 50 ms).
+// (One scenario: the probe is accepted, the Hello comes, the probe answers.)
+#[tokio::test(flavor = "multi_thread")]
+async fn clu_001_a_look_under_way_when_the_hello_comes_leaves_the_link_alone() {
+    let l = look_fixture(Some(Duration::from_millis(500))).await;
+    let back = l.back(Duration::from_millis(50));
+    tokio::pin!(back);
+    let accepted = Arc::clone(&l.accepted);
+    tokio::select! {
+        u = &mut back => panic!("it moved to {u} before the Hello"),
+        () = wait_until("the look's probe reaches the relay", move || {
+            accepted.load(Ordering::SeqCst) >= 1
+        }) => {}
+    }
+    l.hears_b(true, "outbound", &slot(true));
+    assert!(l.r.main_link_to_primary());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(1500), &mut back)
+            .await
+            .is_err(),
+        "it left the primary's link for the URL a probe found before the Hello"
+    );
 }
 
 // REQ: CLU-001 (ADR-205) — the fetch tries the primary a verified version names before this
@@ -3834,4 +4246,75 @@ async fn clu_001_the_named_primary_is_tried_before_a_link_to_another_flagged_pri
     assert_eq!(urls.first(), Some(&p_url), "{urls:?}");
     assert!(urls.contains(&x_url), "{urls:?}");
     stop_tx.send(true).unwrap();
+}
+
+// REQ: CLU-001, CLU-002 (GitHub issue #175) — a peer that holds both an inbound stream and an
+// outbound stream keeps the first stream in the outbox when the second stream opens and later
+// closes: `reachable_peers` still includes it, `call` routes over the surviving stream, and
+// closing the second stream does not clear `connected`.
+#[tokio::test]
+async fn clu_001_second_stream_closing_keeps_first_stream_in_outbox() {
+    let (c, _dir) = lone_replica(true);
+    meet(&c, "pi", false);
+
+    // 1. First stream (e.g. replica's inbound link) registers its sender.
+    let s1 = c.next_stream_id();
+    let (tx1, mut rx1) = tokio::sync::mpsc::channel::<Frame>(8);
+    c.register_outbox("pi", s1, tx1);
+    // 2. Second stream (e.g. primary's outbound link failing over to pi) also registers.
+    let s2 = c.next_stream_id();
+    let (tx2, rx2) = tokio::sync::mpsc::channel::<Frame>(8);
+    c.register_outbox("pi", s2, tx2);
+    assert_eq!(c.reachable_peers(), vec!["pi".to_owned()]);
+
+    // 3. Second stream ends (even before its writer drops rx2): unregistering s2 keeps s1 live.
+    c.unregister_outbox(s2);
+    drop(rx2);
+    c.prune_outbox();
+
+    // 4. First stream is still live: peer stays reachable and `call` delivers on rx1.
+    assert_eq!(c.reachable_peers(), vec!["pi".to_owned()]);
+    assert!(c.has_open_stream("pi"));
+
+    let c2 = Arc::clone(&c);
+    let call_task = tokio::spawn(async move {
+        c2.call("pi", "ping", b"hi".to_vec(), Duration::from_secs(2))
+            .await
+    });
+    let req_frame = rx1
+        .recv()
+        .await
+        .expect("RPC sent on surviving first stream");
+    let Some(Body::RpcRequest(req)) = req_frame.body else {
+        panic!("expected RpcRequest frame");
+    };
+    assert_eq!(req.kind, "ping");
+    // Answer the RPC so `call` finishes cleanly.
+    let mut peer = Some("pi".to_owned());
+    let echo = EchoSlot::default();
+    c.on_frame(
+        &mut peer,
+        Frame {
+            body: Some(Body::RpcResponse(RpcResponse {
+                id: req.id,
+                body: b"pong".to_vec(),
+                error: String::new(),
+            })),
+        },
+        "inbound",
+        &echo,
+    )
+    .unwrap();
+    let answer = call_task.await.unwrap().unwrap();
+    assert_eq!(answer, b"pong");
+
+    // Once the first stream closes too, the peer leaves `reachable_peers` and `call` fails fast.
+    drop(rx1);
+    c.prune_outbox();
+    assert_eq!(c.reachable_peers(), Vec::<String>::new());
+    let err = c
+        .call("pi", "ping", Vec::new(), Duration::from_secs(1))
+        .await
+        .unwrap_err();
+    assert!(err.contains("no stream to pi"), "{err}");
 }

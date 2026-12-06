@@ -179,6 +179,7 @@ impl EventSinks {
             ts_unix_micros: ev.ts_us,
             client: wayline_telemetry::agg::client_text(ev.client_ip),
             client_name,
+            by_client_id: false,
             group: policy
                 .clients
                 .groups()

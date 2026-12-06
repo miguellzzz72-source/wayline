@@ -54,6 +54,20 @@ resolvers:
   replicas: 2
   # Seconds the controller keeps a resolver pod it no longer hears from.
   ephemeralTtlSeconds: 600
+  # REQ: FLT-005, CLU-009 (ADR-234) — the resolver pods' site, for groups with
+  # `nodes = ["site:<name>"]`; the controller keeps `cluster.site`. Both empty: `cluster.site`.
+  # See docs/running/kubernetes.md.
+  site:
+    # A fixed site, and the fallback of a pod whose `valueFrom` is empty.
+    value: ""
+    # Any EnvVarSource, read for each pod; wins over `value`. A site per node, or per zone
+    # (the zone label reaches pods from Kubernetes 1.35):
+    #   fieldRef: { fieldPath: spec.nodeName }
+    #   fieldRef: { fieldPath: "metadata.labels['topology.kubernetes.io/zone']" }
+    valueFrom: {}
+    # Keep a pod whose site is empty unready (`/readyz`: `site_missing`) instead of falling
+    # back; it also holds up rolling updates. Needs `valueFrom` or an extraEnv site.
+    required: false
   resources:
     requests:
       cpu: 50m

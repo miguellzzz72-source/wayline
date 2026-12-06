@@ -81,9 +81,24 @@ pub(super) fn apply(src: &Sources) {
 
 impl Node {
     /// A node whose config files are `file`, with a fresh temporary data directory.
-    pub(super) fn new(mut file: wayline_config::Config) -> Self {
+    pub(super) fn new(file: wayline_config::Config) -> Self {
+        Self::with_qlog(file, false)
+    }
+
+    /// [`Node::new`] with the query log on (the stats the writer would count): `/queries` reads
+    /// the segments in `<data>/qlog`, which a test writes with a `Builder`.
+    pub(super) fn new_logging(file: wayline_config::Config) -> Self {
+        Self::with_qlog(file, true)
+    }
+
+    /// [`Node::new`], with the query log on when `qlog` (its directory is `qlog` in the data
+    /// directory: a test writes the rows it searches for there).
+    pub(super) fn with_qlog(mut file: wayline_config::Config, qlog: bool) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let mut s = crate::http::tests::sources_in(dir.path());
+        if qlog {
+            s.qlog = Some(Arc::new(wayline_store::qlog::Stats::default()));
+        }
         file.node.data_dir =
             wayline_config::SafeString::new(dir.path().to_str().unwrap()).unwrap();
         s.file_config = arc_swap::ArcSwap::from_pointee(file.clone());
@@ -198,6 +213,18 @@ impl Node {
         creds: &Creds,
         body: Option<serde_json::Value>,
     ) -> (StatusCode, serde_json::Value) {
+        let (status, _, v) = self.send_full(method, uri, creds, body).await;
+        (status, v)
+    }
+
+    /// [`Node::send`], with the response's headers.
+    pub(super) async fn send_full(
+        &self,
+        method: &str,
+        uri: &str,
+        creds: &Creds,
+        body: Option<serde_json::Value>,
+    ) -> (StatusCode, axum::http::HeaderMap, serde_json::Value) {
         let mut req = Request::builder()
             .method(method)
             .uri(uri)
@@ -220,10 +247,15 @@ impl Node {
             .await
             .unwrap();
         let status = resp.status();
+        let headers = resp.headers().clone();
         let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
             .await
             .unwrap();
-        (status, serde_json::from_slice(&bytes).unwrap_or_default())
+        (
+            status,
+            headers,
+            serde_json::from_slice(&bytes).unwrap_or_default(),
+        )
     }
 
     pub(super) async fn put(

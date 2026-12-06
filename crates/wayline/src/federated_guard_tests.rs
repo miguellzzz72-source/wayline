@@ -64,9 +64,11 @@ impl Allowed {
 /// method of `Federated` asks this node's own backend for its part (`self.local.<method>(..)`),
 /// and its callers are what the scan checks. By function, method and count (`clients` also reads
 /// this node's identities, and, for a device named only by its MAC with no identity in its row,
-/// this node's own identity of it by name: ADR-211), not one entry for the file: a federating call moved into code that
-/// runs on the runtime (`rpc_handler`, `remote_tail`), or swapped for another in its function, is
-/// seen.
+/// this node's own identity of it by name when its backend does not say where it looked the device
+/// up: ADR-211, ADR-229; it reads this node's devices with `clients_and_lookups`, which `Federated`
+/// answers with its own `clients`), not one entry for the file: a federating call moved into code
+/// that runs on the runtime (`rpc_handler`, `remote_tail`), or swapped for another in its function,
+/// is seen.
 const FEDERATED_OWN_PARTS: &[(&str, &str, usize)] = &[
     ("annotations", "annotations", 1),
     ("anomalies", "anomalies", 1),
@@ -78,12 +80,19 @@ const FEDERATED_OWN_PARTS: &[(&str, &str, usize)] = &[
     ("cache_lookup", "cache_lookup", 1),
     ("cache_stats", "cache_stats", 1),
     ("client_rhythm", "client_rhythm", 1),
-    ("clients", "clients", 1),
+    ("clients", "clients_and_lookups", 1),
     ("clients", "identities", 1),
     ("clients", "identity", 1),
-    ("config_entries", "config_entries", 1),
+    ("clients_and_lookups", "clients", 1),
+    // REQ: CLU-008 (GitHub issue #176) — `Federated::cluster` reads `self.local.cluster()` before
+    // merging sibling nodes from the primary.
+    ("cluster", "cluster", 1),
+    // REQ: DNS-001 (ADR-236) — `listen_interfaces` stays node-local (`self.local` early return,
+    // merge on unfiltered reads, and local fallback).
+    ("config_entries", "config_entries", 3),
     ("config_version", "config_version", 1),
     ("exemplars", "exemplars", 1),
+    ("health", "cluster", 1),
     ("health", "health", 1),
     ("heatmap_key", "heatmap_key", 1),
     ("heatmap_network", "heatmap_network", 1),
@@ -139,10 +148,20 @@ const ALLOWED: &[Allowed] = &[
               calls `heatmap_network` is a call the scan checks (it federates)",
     },
     Allowed {
+        file: "wayline-api/src/lib.rs",
+        in_fn: "clients_and_lookups",
+        method: "clients",
+        count: 1,
+        why: "REQ: OBS-025, CLU-002 (ADR-229) — the `Backend` trait's default: it reads this \
+              backend's own `clients` and says no lookups. `Federated` answers it itself (an \
+              entry of `FEDERATED_OWN_PARTS`), and any other backend's `clients` is its own \
+              devices",
+    },
+    Allowed {
         file: "wayline/src/alerts.rs",
         in_fn: "observe",
         method: "*",
-        count: 7,
+        count: 12,
         why: "`alerts::run` calls `observe` only inside its one `spawn_blocking` (the rules' \
               reads); the other callers are the module's tests. A new read in it is in that \
               closure too, and is counted here",
@@ -165,7 +184,7 @@ const ALLOWED: &[Allowed] = &[
         file: "wayline/src/api_backend.rs",
         in_fn: "*",
         method: "*",
-        count: 12,
+        count: 13,
         why: "this is the node's own backend: its methods read this node's data and each other, \
               and never ask a peer. The federating backend is `federated.rs`. Any new call in the \
               file changes the count, and has to be looked at",
@@ -182,11 +201,27 @@ const ALLOWED: &[Allowed] = &[
         file: "wayline/src/federated.rs",
         in_fn: "answer",
         method: "*",
-        count: 31,
+        count: 32,
         why: "`answer` runs a peer's read on this node's own backend (`b` is the local \
               `ApiBackend`): one call for each kind of read. A new kind of read adds a call, and \
               has to be looked at. (`Read::Identity` calls `identity_for_peer`, which asks the \
               local backend alone and never federates, so it isn't counted: ADR-183)",
+    },
+    Allowed {
+        file: "wayline/src/federated_health.rs",
+        in_fn: "overview",
+        method: "cluster",
+        count: 1,
+        why: "REQ: OBS-040, CLU-008 — reads this node's own `self.local.cluster()`, called only \
+              from `Federated::health_overview` (already inside `blocking`)",
+    },
+    Allowed {
+        file: "wayline/src/health_overview.rs",
+        in_fn: "own",
+        method: "cluster",
+        count: 1,
+        why: "REQ: OBS-040, CLU-008 — reads this node's own backend (`ApiBackend`) inside \
+              `blocking`",
     },
     Allowed {
         file: "wayline/src/health_overview.rs",
@@ -265,6 +300,22 @@ const ALLOWED: &[Allowed] = &[
         why: "not a backend: `agg.latency(..)` is the aggregator's",
     },
     Allowed {
+        file: "wayline/src/rollups.rs",
+        in_fn: "flush",
+        method: "latency",
+        count: 1,
+        why: "not a backend: `d.latency(..)` is the rollup store's own, read by the writer's \
+              flush, which runs inside `spawn_blocking`",
+    },
+    Allowed {
+        file: "wayline/src/rollups.rs",
+        in_fn: "flush",
+        method: "top",
+        count: 1,
+        why: "not a backend: `d.top(..)` is the rollup store's own, read by the writer's flush, \
+              which runs inside `spawn_blocking`",
+    },
+    Allowed {
         file: "wayline/src/routers.rs",
         in_fn: "poll_unifi",
         method: "clients",
@@ -296,7 +347,7 @@ const ALLOWED: &[Allowed] = &[
         file: "wayline/src/support.rs",
         in_fn: "collect",
         method: "*",
-        count: 8,
+        count: 9,
         why: "reads this node's own `ApiBackend` (`me`), not the federating one: a support part \
               is this node's, each collector on a thread of its own with a deadline. A new \
               collector adds a call, and is counted here",
@@ -1075,6 +1126,10 @@ fn clu_004_the_federating_methods_are_derived_from_the_bridge() {
         "annotations",
         // REQ: OBS-040 (ADR-225) — through `overview` in `federated_health.rs`.
         "health_overview",
+        // REQ: OBS-025, CLU-002 (ADR-229) — the devices, and the devices with their lookups, which
+        // `Federated` answers with its own `clients`.
+        "clients",
+        "clients_and_lookups",
     ] {
         assert!(
             methods.contains(m),
@@ -1093,6 +1148,27 @@ fn clu_004_the_federating_methods_are_derived_from_the_bridge() {
         assert!(!methods.contains(m), "{m} is this node's own");
     }
     assert!(methods.len() >= 25, "{methods:?}");
+}
+
+// REQ: CLU-004, OBS-025 (ADR-229) — a call of the devices read with its lookups, made outside
+// `blocking(..)` by a handler, is a problem, as one of `clients` is: `Federated` answers it by
+// asking its peers for identities, so it federates, and the scan, which takes the methods from what
+// `Federated` implements, sees it. Inside `blocking(..)` it is not one.
+#[test]
+fn clu_004_a_bare_call_of_the_devices_read_with_its_lookups_is_flagged() {
+    let (fan, _) = federating_methods(include_str!("federated.rs"), &federated_parts());
+    assert!(fan.contains("clients_and_lookups"), "{fan:?}");
+    let bare = "async fn handler(b: Shared) {\n    let x = b.clients_and_lookups();\n}\n";
+    let r = scan(&[("x.rs".to_owned(), bare.to_owned())], &fan, &[]);
+    assert_eq!(r.problems.len(), 1, "{:?}", r.problems);
+    assert!(
+        r.problems[0].contains(".clients_and_lookups("),
+        "{}",
+        r.problems[0]
+    );
+    let wrapped = "async fn handler(b: Shared) {\n    let x = blocking(&b, |b| b.clients_and_lookups()).await;\n}\n";
+    let r = scan(&[("x.rs".to_owned(), wrapped.to_owned())], &fan, &[]);
+    assert_eq!((r.problems.len(), r.behind), (0, 1), "{:?}", r.problems);
 }
 
 // REQ: CLU-004 (ADR-174) — the guard itself. Every backend call that can federate, in the

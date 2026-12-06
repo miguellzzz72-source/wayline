@@ -14,7 +14,7 @@ use wayline_config::{Cidr, RateLimitConfig};
 const SHARDS: usize = 32;
 /// Max tracked clients per shard before idle buckets are pruned.
 const MAX_PER_SHARD: usize = 4096;
-/// REQ: DNS-014, FLT-006 (ADR-223) — how many clients' limits a forwarder has for all it names.
+/// REQ: DNS-014, FLT-006 (ADR-238) — how many clients' limits a forwarder has for all it names.
 // ponytail: a fixed factor; make it a key if an operator needs another.
 const FORWARDER_SHARE: f64 = 10.0;
 
@@ -98,7 +98,7 @@ impl RateLimiter {
         self.exempt(ip) || self.take(ip, Counted::Client, now)
     }
 
-    /// REQ: DNS-014, FLT-006 (ADR-223) — [`RateLimiter::check`] of a query that the trusted
+    /// REQ: DNS-014, FLT-006 (ADR-238) — [`RateLimiter::check`] of a query that the trusted
     /// `forwarder` sent for `client`: the client has its own limit, and the forwarder one for all
     /// it names, [`FORWARDER_SHARE`] times as large, so that a new name for every query doesn't
     /// escape the limit (nor, as it comes first, fill the table). Exempting one leaves the other.

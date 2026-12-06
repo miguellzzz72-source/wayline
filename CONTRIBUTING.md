@@ -176,9 +176,17 @@ placeholders, tags, web addresses, and numbers of its English. The Languages sec
 - **A new language** has an entry in `ui/src/locales/manifest.json`, with its owners: the GitHub
   accounts of the people who answer for its content, and `offered: false`. The translator adds the
   entry or asks a maintainer to add it to the branch. Ask in an issue first.
+- **A language is offered** when a maintainer sets `offered: true` at release time. The web UI's
+  language setting (Settings, Account, and the sign-in page) then lists it, and a browser that asks
+  for it gets it. The percentage beside it is the share of the web UI's texts the language covers,
+  rounded down (`node scripts/i18n.mjs report` prints it too); a language under 80% is listed in the
+  check's report, and a text added in English lowers every language until it is translated. The
+  README's languages line carries the figures: `node scripts/i18n.mjs report --readme-line` prints
+  the line to paste between its markers, and `npm run check:i18n` fails when it differs.
 - **A translation pull request** changes only that language's file and, for a new language, its
   manifest entry (the check fails either one alone). An update to a language already in the manifest
-  changes its pack only. `node scripts/i18n.mjs sync <tag>`, run in `ui/`, writes the file with the
+  changes its pack only (and the README's languages line when an offered language's whole percentage
+  changes). `node scripts/i18n.mjs sync <tag>`, run in `ui/`, writes the file with the
   empty translations to fill in.
 - **Each language has an owner.** The checks and the review look at a translation's structure; the
   language's owner reads the translation itself and approves it.

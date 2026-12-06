@@ -57,50 +57,83 @@ pub(crate) fn reachable(addr: SocketAddr) -> SocketAddr {
     SocketAddr::new(ip, addr.port())
 }
 
+fn listener_target(l: &wayline_config::Listener) -> Target {
+    let (scheme, proto) = match l.proto {
+        ListenProto::Udp => ("udp", "udp"),
+        ListenProto::Tcp => ("tcp", "tcp"),
+        ListenProto::Dot => ("tls", "dot"),
+        ListenProto::Doh if l.plain_http => ("http", "doh"),
+        ListenProto::Doh => ("https", "doh"),
+        ListenProto::Doh3 => ("h3", "doh3"),
+        ListenProto::Doq => ("quic", "doq"),
+    };
+    let path = match l.proto {
+        ListenProto::Doh | ListenProto::Doh3 => {
+            l.path.as_deref().unwrap_or("/dns-query").to_owned()
+        }
+        _ => String::new(),
+    };
+    let non_loopback_iface = l
+        .interface
+        .as_deref()
+        .filter(|name| !wayline_config::is_loopback_interface_name(name));
+    let url = match (&l.addr, non_loopback_iface) {
+        (wayline_config::ListenAddr::Socket(sa), Some(iface)) => {
+            format!("{scheme}://{}{path}@{iface}", reachable(*sa))
+        }
+        (wayline_config::ListenAddr::Socket(sa), None) => {
+            format!("{scheme}://{}{path}", reachable(*sa))
+        }
+        (wayline_config::ListenAddr::Unix(p), _) => {
+            format!("{scheme}://unix:{}{path}", p.display())
+        }
+    };
+    let skipped = if l.plain_http {
+        // REQ: OBS-020, DNS-003 (ADR-194) — a plain-HTTP listener sits behind a proxy on this
+        // host and requires a forwarded client address; the proxy's public URL in
+        // `[probe] targets` tests the whole path.
+        Some(
+            "it is a plain HTTP listener behind a reverse proxy; add the proxy's public URL to [probe] targets",
+        )
+    } else if l.proxy_protocol {
+        Some("it requires a PROXY protocol header, which probes don't send")
+    } else if l.x_forwarded_for {
+        // REQ: OBS-020, DNS-003 (ADR-194) — a probe is no listed proxy and sends no client
+        // address; the proxy's public URL in `[probe] targets` tests the whole path.
+        Some(
+            "it takes the client's address from a listed proxy's X-Forwarded-For; add the proxy's public URL to [probe] targets",
+        )
+    } else if non_loopback_iface.is_some() {
+        // REQ: OBS-020, DNS-001 (ADR-236) — Linux routes host-local traffic over `lo`, so a
+        // local probe cannot reach a socket bound to another interface via SO_BINDTODEVICE.
+        Some(
+            "it is bound to a network interface; local probes use loopback — add an external address to [probe] targets if needed",
+        )
+    } else {
+        None
+    };
+    Target {
+        url,
+        proto,
+        listener: true,
+        cert: l
+            .tls
+            .as_ref()
+            .filter(|_| l.proto.needs_tls() && !l.plain_http)
+            .map(|t| t.cert.to_string()),
+        self_signed: false,
+        skipped,
+    }
+}
+
 /// What to probe for `cfg`: its listeners, then the extra targets.
 pub(crate) fn targets(cfg: &Config) -> Vec<Target> {
     let mut out: Vec<Target> = Vec::new();
     for l in &cfg.listen {
-        let (scheme, proto) = match l.proto {
-            ListenProto::Udp => ("udp", "udp"),
-            ListenProto::Tcp => ("tcp", "tcp"),
-            ListenProto::Dot => ("tls", "dot"),
-            ListenProto::Doh => ("https", "doh"),
-            ListenProto::Doh3 => ("h3", "doh3"),
-            ListenProto::Doq => ("quic", "doq"),
-        };
-        let path = match l.proto {
-            ListenProto::Doh | ListenProto::Doh3 => {
-                l.path.as_deref().unwrap_or("/dns-query").to_owned()
-            }
-            _ => String::new(),
-        };
-        let url = format!("{scheme}://{}{path}", reachable(l.addr));
-        if out.iter().any(|t| t.url == url) {
-            continue;
+        let target = listener_target(l);
+        if !out.iter().any(|t| t.url == target.url) {
+            out.push(target);
         }
-        out.push(Target {
-            url,
-            proto,
-            listener: true,
-            cert: l
-                .tls
-                .as_ref()
-                .filter(|_| l.proto.needs_tls())
-                .map(|t| t.cert.to_string()),
-            self_signed: false,
-            skipped: if l.proxy_protocol {
-                Some("it requires a PROXY protocol header, which probes don't send")
-            } else if l.x_forwarded_for {
-                // REQ: OBS-020, DNS-003 (ADR-194) — a probe is no listed proxy and sends no
-                // client address; the proxy's public URL in `[probe] targets` tests the whole path.
-                Some(
-                    "it takes the client's address from a listed proxy's X-Forwarded-For; add the proxy's public URL to [probe] targets",
-                )
-            } else {
-                None
-            },
-        });
     }
     // REQ: API-003 (ADR-149) — the web UI and API over HTTPS, and their certificate.
     if cfg.api.enabled
@@ -435,9 +468,19 @@ trusted_proxies = ["10.0.5.30/32"]
 proto = "doh"
 addr = "0.0.0.0:9443"
 tls = { cert = "/etc/wayline/cert.pem", key = "/etc/wayline/key.pem" }
+[[listen]]
+proto = "doh"
+addr = "127.0.0.1:8053"
+plain_http = true
+proxy_protocol = true
+[[listen]]
+proto = "doh"
+addr = "unix:/run/wayline/doh.sock"
+plain_http = true
+proxy_protocol = true
 "#);
         let t = targets(&c);
-        assert_eq!(t.len(), 3);
+        assert_eq!(t.len(), 5);
         let xff = t[0].skipped.unwrap_or_default();
         assert!(
             xff.contains("X-Forwarded-For") && xff.contains("[probe] targets"),
@@ -449,6 +492,17 @@ tls = { cert = "/etc/wayline/cert.pem", key = "/etc/wayline/key.pem" }
             t[1]
         );
         assert_eq!(t[2].skipped, None);
+        for plain in [&t[3], &t[4]] {
+            assert_eq!(plain.cert, None);
+            assert!(
+                plain
+                    .skipped
+                    .is_some_and(|s| s.contains("plain HTTP") && s.contains("[probe] targets")),
+                "{plain:?}"
+            );
+        }
+        assert_eq!(t[3].url, "http://127.0.0.1:8053/dns-query");
+        assert_eq!(t[4].url, "http://unix:/run/wayline/doh.sock/dns-query");
     }
 
     // REQ: API-003 (ADR-149) — with `[api] tls` the web UI is checked over HTTPS, with its

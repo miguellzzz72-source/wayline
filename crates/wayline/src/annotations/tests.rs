@@ -365,3 +365,74 @@ fn obs_033_changed_sections() {
     b.slo.latency_ms += 1;
     assert_eq!(changed_sections(&a, &b), ["cache", "slo"]);
 }
+
+/// Every `.rs` file under `dir`.
+fn rust_files(dir: &std::path::Path, out: &mut Vec<PathBuf>) {
+    for entry in std::fs::read_dir(dir).unwrap().filter_map(Result::ok) {
+        let path = entry.path();
+        if path.is_dir() {
+            rust_files(&path, out);
+        } else if path.extension().is_some_and(|e| e == "rs") {
+            out.push(path);
+        }
+    }
+}
+
+// REQ: OBS-033, OBS-040 — the links a node writes on its markers are the ones the Service health
+// overview keeps: the store's own markers (a start, a configuration change, a benched upstream, a
+// list refresh) and every link written as a literal anywhere in this crate open one of the web
+// UI's own pages.
+#[test]
+fn obs_033_the_links_nodes_write_open_the_apps_own_pages() {
+    use wayline_api::health_overview::links::is_app_link;
+    let d = dir("links");
+    let a = Annotations::open(&d, NOW);
+    a.started("0.5.0", "abc", false, NOW);
+    a.breaker("quad9", "open", NOW + 1_000);
+    a.set_provenance(Provenance {
+        source: "api".into(),
+        seq: Some(7),
+        ..Provenance::default()
+    });
+    a.reloaded(vec!["upstream".into()], false, || Some(1), NOW + 2_000);
+    let mut written = all(&a);
+    let before = manifest(4, &[("ads", "h1")], 1000);
+    let after = manifest(5, &[("ads", "h9")], 1250);
+    written.push(lists_line(Some(&before), &after, NOW).unwrap());
+    let mut kinds: Vec<&str> = written.iter().map(|l| l.kind.as_str()).collect();
+    kinds.sort_unstable();
+    kinds.dedup();
+    assert_eq!(
+        kinds,
+        [
+            "build.started",
+            "config.applied",
+            "lists.refreshed",
+            "node.restarted",
+            "upstream.breaker"
+        ]
+    );
+    for l in &written {
+        let href = l.href.as_deref().unwrap_or_default();
+        assert!(is_app_link(href), "{}: {href:?}", l.kind);
+    }
+    let _ = std::fs::remove_dir_all(&d);
+
+    // The links written as plain text in this crate's code, wherever a node writes one.
+    let mut files = Vec::new();
+    rust_files(
+        &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
+        &mut files,
+    );
+    let mut literals = 0;
+    for f in files {
+        let text = std::fs::read_to_string(&f).unwrap();
+        for (at, found) in text.match_indices("href: Some(\"") {
+            let rest = &text[at + found.len()..];
+            let link = &rest[..rest.find('"').unwrap()];
+            assert!(is_app_link(link), "{}: {link:?}", f.display());
+            literals += 1;
+        }
+    }
+    assert!(literals >= 8, "{literals} links found");
+}

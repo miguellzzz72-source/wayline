@@ -39,6 +39,12 @@ pub(crate) fn start(
         }
     };
     info!(cluster = %id.meta.cluster_name, node = %id.meta.node_id, primary = id.is_primary(), "cluster member");
+    // REQ: CLU-009. Peers dial only the primary and the voters; an ephemeral member that joined
+    // with `join_url` and can be neither only dials out, so it opens no cluster port.
+    let dialed = !(cfg.cluster.ephemeral && cfg.cluster.join_url.is_some())
+        || id.is_primary()
+        || id.meta.eligible
+        || id.meta.witness;
     let cluster = Cluster::new(id, VERSION);
     cluster.set_ephemeral(cfg.cluster.ephemeral);
     // REQ: CLU-005 (ADR-154, GitHub issue #3) — how this node's configuration is managed goes out in
@@ -67,7 +73,9 @@ pub(crate) fn start(
             );
         }
     }
-    if let Ok(addr) = cfg.cluster.listen.as_str().parse::<SocketAddr>() {
+    if !dialed {
+        debug!("cluster port: not opened on an ephemeral member");
+    } else if let Ok(addr) = cfg.cluster.listen.as_str().parse::<SocketAddr>() {
         let (c, stop) = (Arc::clone(&cluster), stop.clone());
         tokio::spawn(async move {
             if let Err(e) = net::serve(c, addr, stop).await {
@@ -515,14 +523,26 @@ pub(crate) fn view(
                 .map(|w| crate::maintenance::api_window(w, now, None)),
         });
     }
-    // REQ: CLU-001 (ADR-155, GitHub issue #5) — members the registry keeps that haven't connected
-    // since this process started (a machine that's gone, or one rejoined under a new ID) are
-    // listed as down, so they can be seen and removed; they still count as voters. Not in the
-    // first minutes after a start, while the members are still reconnecting, and never for
-    // ephemeral members (they expire by themselves).
+    // REQ: CLU-001 (ADR-155, GitHub issue #5, #176) — members the registry keeps that haven't
+    // connected since this process started (a machine that's gone, or one rejoined under a new ID)
+    // are listed as down, so they can be seen and removed; they still count as voters. Only a node
+    // that expects a direct link to `r` does this: the primary (every permanent member links to
+    // it), or a voter while automatic failover's voter mesh is active (for other voters). A
+    // replica under manual failover never links to sibling replicas, so listing them here would
+    // falsely mark healthy peers down. Not in the first minutes after a start, while the members
+    // are still reconnecting, and never for ephemeral members (they expire by themselves).
+    let id_doc = c.identity.reload();
+    let is_primary = c.is_primary();
+    let voter_mesh = wayline_cluster::failover::active(&id_doc)
+        && wayline_cluster::failover::voters(&id_doc)
+            .iter()
+            .any(|v| v == &me.node_id);
     if local.uptime_s >= REGISTRY_ONLY_AFTER_S {
         for r in registry.iter().filter(|r| {
-            !r.ephemeral && r.node_id != me.node_id && !peers.iter().any(|p| p.node_id == r.node_id)
+            !r.ephemeral
+                && r.node_id != me.node_id
+                && !peers.iter().any(|p| p.node_id == r.node_id)
+                && (is_primary || (voter_mesh && r.voter()))
         }) {
             nodes.push(ClusterNode {
                 node_id: r.node_id.clone(),
@@ -605,13 +625,65 @@ fn events_view(c: &Cluster) -> Vec<wayline_api::model::ClusterEvent> {
     events
 }
 
+/// REQ: CLU-008 (GitHub issue #176) — merges sibling nodes from the primary's cluster view
+/// into a replica's local view so a replica's Cluster page shows the real cluster-wide state of
+/// members it doesn't link to directly (under manual failover or for ephemeral resolver pods),
+/// while keeping this replica's own `this_node`, `events`, `certificate`, `sync_errors`, and
+/// `node_settings` checks intact.
+pub(crate) fn merge_primary_siblings(
+    local: &mut wayline_api::model::ClusterView,
+    primary_newest_seq: u64,
+    primary_nodes: Vec<wayline_api::model::ClusterNode>,
+) {
+    let mut added = false;
+    for mut node in primary_nodes {
+        if local.nodes.iter().any(|n| n.node_id == node.node_id) {
+            continue;
+        }
+        node.this_node = false;
+        node.link = "via primary".into();
+        node.rtt_ms = None;
+        node.cert_expires_at = None;
+        local.nodes.push(node);
+        added = true;
+    }
+    if !added {
+        return;
+    }
+    // Keep `this_node` first, then sort peers by (site, node_id) just like `view()`.
+    if local.nodes.len() > 1 {
+        local.nodes[1..].sort_by(|a, b| (&a.site, &a.node_id).cmp(&(&b.site, &b.node_id)));
+    }
+    local.newest_config_seq = local.newest_config_seq.max(primary_newest_seq);
+    query_shares(&mut local.nodes);
+    let refreshed_health = health_checks(&local.nodes, false, local.newest_config_seq, None, 365);
+    let refreshed_versions = versions_check(&local.nodes);
+    let refreshed_host = host_check(&local.nodes);
+    let refreshed_balance = balance_check(&local.nodes);
+    for check in &mut local.checks {
+        match check.id.as_str() {
+            "peers_up" | "primary_present" | "in_sync" | "serving" => {
+                if let Some(updated) = refreshed_health.iter().find(|c| c.id == check.id) {
+                    *check = updated.clone();
+                }
+            }
+            "versions" => *check = refreshed_versions.clone(),
+            "host_resources" => *check = refreshed_host.clone(),
+            "load_balance" => *check = refreshed_balance.clone(),
+            _ => {}
+        }
+    }
+    local.healthy = local.checks.iter().all(|c| c.ok);
+}
+
 /// REQ: CLU-010 — mixed versions work (within one protocol version) but are meant to be
 /// brief: an upgrade in progress.
 fn versions_check(nodes: &[wayline_api::model::ClusterNode]) -> wayline_api::model::ClusterCheck {
-    // REQ: OPS-010 — a node in maintenance may be the one being upgraded.
+    // REQ: OPS-010, CLU-008 (GitHub issue #176) — a node in maintenance may be the one being
+    // upgraded, and a registry-only down node (`link == "none"`) has no known version yet.
     let mut versions: Vec<String> = nodes
         .iter()
-        .filter(|n| n.maintenance.is_none())
+        .filter(|n| n.maintenance.is_none() && n.link != "none")
         .map(|n| format!("{} (protocol {})", n.version, n.protocol))
         .collect();
     versions.sort();
@@ -1517,8 +1589,10 @@ fn witness_keep(cluster: &Cluster, signed: &wayline_cluster::sync::Signed) -> bo
         seq = m.seq,
         "witness: the registry and failover mode from the primary's manifest"
     );
-    if !m.nodes.is_empty() {
-        let _ = cluster.identity.save_registry(&m.nodes);
+    if !m.nodes.is_empty()
+        && let Err(e) = cluster.identity.save_registry(&m.nodes)
+    {
+        wayline_cluster::failover::log_registry_failure(&e);
     }
     if !m.failover.is_empty() {
         let _ = cluster.identity.save_failover(&m.failover);
@@ -1992,5 +2066,187 @@ mod tests {
             init(&cfg, &mut out, "again", vec![], None, "api"),
             ExitCode::FAILURE
         );
+    }
+
+    /// REQ: CLU-009. A member that peers dial opens its cluster port; an ephemeral, non-eligible
+    /// replica that joined with `join_url` (a resolver pod) doesn't, and still starts.
+    #[tokio::test]
+    async fn clu_009_an_ephemeral_member_opens_no_cluster_port() {
+        // (ephemeral, joins with join_url, replica, eligible) -> the port opens
+        let cases = [
+            ((false, false, false, true), true),
+            ((true, true, true, false), false),
+            ((true, true, false, true), true),
+            ((true, true, true, true), true),
+            ((true, false, true, false), true),
+        ];
+        for ((ephemeral, joins, replica, eligible), opens) in cases {
+            let dir = tempfile::tempdir().unwrap();
+            let mut id = Identity::init(
+                dir.path(),
+                "lab",
+                vec!["https://127.0.0.1:7443".to_owned()],
+                "k8s",
+            )
+            .unwrap();
+            if replica {
+                id.save_role(wayline_cluster::node::Role::Replica, 1)
+                    .unwrap();
+            }
+            let meta = wayline_cluster::node::dir_of(dir.path()).join("cluster.json");
+            let mut json: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&meta).unwrap()).unwrap();
+            json["eligible"] = eligible.into();
+            std::fs::write(&meta, serde_json::to_vec(&json).unwrap()).unwrap();
+            let port = std::net::TcpListener::bind("127.0.0.1:0")
+                .unwrap()
+                .local_addr()
+                .unwrap()
+                .port();
+            let join = if joins {
+                "join_url = 'https://127.0.0.1:1'\nbootstrap_secret_file = '/nonexistent'\n"
+            } else {
+                ""
+            };
+            let toml = format!(
+                "[node]\ndata_dir = '{}'\n[cluster]\nlisten = '127.0.0.1:{port}'\nephemeral = {ephemeral}\n{join}",
+                dir.path().display()
+            );
+            let cfg = wayline_config::Loader::new()
+                .toml_str("t.toml", &toml)
+                .env(Vec::<(String, String)>::new())
+                .load()
+                .unwrap()
+                .config;
+            let case = format!("{ephemeral} {joins} {replica} {eligible}");
+            let (stop_tx, stop) = watch::channel(false);
+            assert!(start(&cfg, &stop).is_some(), "{case}");
+            if opens {
+                let mut open = false;
+                for _ in 0..200 {
+                    if tokio::net::TcpStream::connect(("127.0.0.1", port))
+                        .await
+                        .is_ok()
+                    {
+                        open = true;
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                assert!(open, "the port never opened: {case}");
+            } else {
+                // Nothing holds the port: binding it succeeds.
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                assert!(
+                    std::net::TcpListener::bind(("127.0.0.1", port)).is_ok(),
+                    "the port opened: {case}"
+                );
+            }
+            let _ = stop_tx.send(true);
+        }
+    }
+
+    // REQ: CLU-008 (GitHub issue #176) — on a replica under manual failover, sibling replicas in
+    // the registry that this replica never links to are not fabricated as down/version-0 nodes,
+    // and merging the primary's view shows them as live (`via primary`) without disturbing local
+    // checks. Also `versions_check` skips registry-only down nodes (`protocol == 0`).
+    #[test]
+    fn clu_008_replica_cluster_view_skips_unlinked_siblings_and_merges_primary() {
+        use wayline_api::model::{ClusterCheck, ClusterNode, ClusterView};
+
+        let live = |id: &str, site: &str, role: &str, link: &str, qps: f64| ClusterNode {
+            node_id: id.into(),
+            site: site.into(),
+            role: role.into(),
+            this_node: link == "self",
+            protocol: 1,
+            version: "0.10.0".into(),
+            up: true,
+            connected: true,
+            link: link.into(),
+            config_seq: 10,
+            ready: true,
+            qps,
+            ..ClusterNode::default()
+        };
+
+        let mut local = ClusterView {
+            enabled: true,
+            cluster_id: Some("c1".into()),
+            name: Some("home".into()),
+            this_node: Some("proxmox".into()),
+            newest_config_seq: 10,
+            healthy: true,
+            nodes: vec![
+                live("proxmox", "proxmox", "replica", "self", 20.0),
+                live("ctrl", "k8s", "primary", "outbound", 40.0),
+            ],
+            checks: vec![
+                ClusterCheck {
+                    id: "peers_up".into(),
+                    ok: true,
+                    summary: "All 2 nodes are up".into(),
+                    fix: None,
+                },
+                ClusterCheck {
+                    id: "versions".into(),
+                    ok: true,
+                    summary: "Every node runs 0.10.0 (protocol 1)".into(),
+                    fix: None,
+                },
+                ClusterCheck {
+                    id: "node_settings".into(),
+                    ok: true,
+                    summary: "This node's file holds only node-local settings".into(),
+                    fix: None,
+                },
+            ],
+            events: Vec::new(),
+            authority: None,
+            conflicts: Vec::new(),
+            failover: None,
+            source: None,
+            host: None,
+            rollout: None,
+        };
+
+        let mut pi_on_primary = live("pi", "pi", "replica", "inbound", 40.0);
+        pi_on_primary.rtt_ms = Some(3);
+        let primary_nodes = vec![live("ctrl", "k8s", "primary", "self", 40.0), pi_on_primary];
+
+        merge_primary_siblings(&mut local, 10, primary_nodes);
+        assert!(local.healthy);
+        assert_eq!(local.nodes.len(), 3);
+        assert!(local.nodes[0].this_node && local.nodes[0].node_id == "proxmox");
+        let pi = local.nodes.iter().find(|n| n.node_id == "pi").unwrap();
+        assert!(pi.up && pi.ready && !pi.this_node);
+        assert_eq!(pi.link, "via primary");
+        assert_eq!(pi.rtt_ms, None);
+        assert_eq!(pi.version, "0.10.0");
+        assert!(
+            local
+                .checks
+                .iter()
+                .any(|c| c.id == "peers_up" && c.ok && c.summary.contains("3 nodes")),
+            "{:?}",
+            local.checks
+        );
+        assert!(
+            local.checks.iter().any(|c| c.id == "node_settings" && c.ok),
+            "replica-local checks preserved"
+        );
+
+        // A registry-only down node (protocol == 0) must not trigger a mixed-version failure.
+        let mut with_dead = local.nodes.clone();
+        with_dead.push(ClusterNode {
+            node_id: "gone".into(),
+            site: "old".into(),
+            role: "replica".into(),
+            link: "none".into(),
+            protocol: 0,
+            ..ClusterNode::default()
+        });
+        let ver = versions_check(&with_dead);
+        assert!(ver.ok, "unexpected versions failure: {ver:?}");
     }
 }

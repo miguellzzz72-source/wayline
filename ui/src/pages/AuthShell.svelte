@@ -1,6 +1,7 @@
 <script lang="ts">
   import type { Snippet } from 'svelte';
   import Logo from '../lib/components/Logo.svelte';
+  import LanguageSetting from '../lib/components/LanguageSetting.svelte';
 
   let { title, children }: { title: string; children: Snippet } = $props();
 </script>
@@ -10,6 +11,9 @@
     <div class="brand"><Logo /> <span translate="no">Wayline</span></div>
     <h1>{title}</h1>
     {@render children()}
+    <!-- REQ: API-012 (ADR-189) — a reader who cannot read the page, or does not know which language it is in,
+      changes it here: the sign-in and first-run pages are where nobody can reach Settings yet. -->
+    <LanguageSetting variant="inline" />
   </div>
 </main>
 

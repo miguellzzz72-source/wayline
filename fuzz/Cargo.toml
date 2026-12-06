@@ -26,6 +26,9 @@ wayline-support = { path = "../crates/wayline-support" }
 wayline-net = { path = "../crates/wayline-net" }
 # The cluster frame decoder (`cluster_frames`).
 wayline-cluster = { path = "../crates/wayline-cluster" }
+# The validator's prefetch planner (`prefetch_plan`, ADR-230); already in the lockfile through
+# wayline-cluster.
+wayline-upstream = { path = "../crates/wayline-upstream" }
 # A current-thread runtime for the PROXY v2 reader (`proxy_header`); already in the lockfile
 # through wayline-net.
 tokio = { version = "1.54.1", features = ["rt"] }
@@ -114,5 +117,19 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "client_sketch"
+path = "fuzz_targets/client_sketch.rs"
+test = false
+doc = false
+bench = false
+
 [profile.release]
 debug = 1
+
+[[bin]]
+name = "prefetch_plan"
+path = "fuzz_targets/prefetch_plan.rs"
+test = false
+doc = false
+bench = false

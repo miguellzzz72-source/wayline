@@ -22,10 +22,12 @@
 #                            the one about systemd-resolved's stub listener is still asked,
 #                            unless --disable-resolved-stub answers it.)
 #   --interactive            ask even without a terminal, reading answers from stdin
-#   --lang TAG               the language of the questions and messages: en (the default) or
-#                            zh-Hans (Simplified Chinese, case-insensitive). The locale (LANG,
-#                            LC_ALL) doesn't choose it: without --lang or WAYLINE_LANG, English.
-#                            Other tags are placeholders for now and print English.
+#   --lang TAG               the language of the questions and messages: en or zh-Hans (Simplified
+#                            Chinese, case-insensitive). Without --lang or WAYLINE_LANG, a
+#                            Simplified Chinese locale (LANG or LC_ALL: zh_CN, zh_SG, zh_Hans)
+#                            picks zh-Hans and any other locale English; --lang en (or
+#                            WAYLINE_LANG=en) forces English. Other tags are placeholders for now
+#                            and print English.
 #   --config-only FILE       ask, write the config to FILE, and stop (no root needed)
 #   --disable-resolved-stub  turn off systemd-resolved's stub listener on 127.0.0.53:53
 #                            (needed when it holds port 53; asked interactively otherwise).
@@ -102,8 +104,9 @@ ui_lang_locale() { # the process locale's language: one this installer has, else
   esac
 }
 # REQ: OPS-004 (ADR-214) — the language is chosen with --lang or WAYLINE_LANG; the locale picks only
-# a language listed here, and one is listed once the web UI offers it (ui/src/locales/manifest.json).
-LOCALE_LANGS=
+# a language listed here, and one is listed once the web UI offers it (ui/src/locales/manifest.json;
+# the web UI offers zh-Hans, and the installer has a catalog for it).
+LOCALE_LANGS=zh-Hans
 if [ -n "${WAYLINE_LANG:-}" ]; then UI_LANG="$(ui_lang_tag "$WAYLINE_LANG")"
 else
   UI_LANG="$(ui_lang_locale)"
@@ -151,7 +154,7 @@ msg_en() {
     upstream_6) printf '%s' 'AdGuard, encrypted (also blocks ads)' ;;
     upstream_7) printf '%s' 'Cloudflare and Quad9, plain DNS (for networks that block port 853)' ;;
     upstream_8) printf 'your own: %s' "$2" ;;
-    upstream_9) printf '%s' 'Alibaba and Tencent (AliDNS and DNSPod), encrypted, whichever is faster' ;;
+    upstream_9) printf '%s' 'Alibaba (AliDNS, plain DNS) and Tencent (DNSPod, encrypted), whichever is faster' ;;
     list_1) printf '%s' 'HaGeZi Pro: ads, trackers, and more; the balanced choice' ;;
     list_2) printf '%s' 'HaGeZi Light: fewer names, the safest picks' ;;
     list_3) printf '%s' 'HaGeZi Pro++: stricter, may need an occasional allow' ;;
@@ -337,7 +340,7 @@ msg_zh_hans() {
     upstream_6) printf '%s' 'AdGuard，加密（也会拦截广告）' ;;
     upstream_7) printf '%s' 'Cloudflare 和 Quad9，明文 DNS（适用于封锁 853 端口的网络）' ;;
     upstream_8) printf '你自己的：%s' "$2" ;;
-    upstream_9) printf '%s' '阿里和腾讯（AliDNS 和 DNSPod），加密，取较快的一个' ;;
+    upstream_9) printf '%s' '阿里（AliDNS，明文 DNS）和腾讯（DNSPod，加密），取较快的一个' ;;
     list_1) printf '%s' 'HaGeZi Pro：广告、跟踪器及其他；均衡之选' ;;
     list_2) printf '%s' 'HaGeZi Light：规则更少，最稳妥的选择' ;;
     list_3) printf '%s' 'HaGeZi Pro++：更严格，偶尔需要放行' ;;
@@ -527,9 +530,11 @@ wayline 系统用户，安装加固的 systemd 单元和初始配置（已有配
                            systemd-resolved stub 监听器的问题仍会询问，除非用
                            --disable-resolved-stub 回答。）
   --interactive            即使没有终端也提问，从标准输入读取回答
-  --lang TAG               问题和消息的语言：en（默认）或 zh-Hans（简体中文，不区分大小写）。
-                           系统 locale（LANG、LC_ALL）不会选择语言：未指定 --lang 或
-                           WAYLINE_LANG 时显示英文。其他标签目前只是占位，会显示英文。
+  --lang TAG               问题和消息的语言：en 或 zh-Hans（简体中文，不区分大小写）。
+                           未指定 --lang 或 WAYLINE_LANG 时，简体中文的系统 locale（LANG 或
+                           LC_ALL：zh_CN、zh_SG、zh_Hans）会选用 zh-Hans，其他 locale 显示英文；
+                           --lang en（或 WAYLINE_LANG=en）强制使用英文。其他标签目前只是占位，
+                           会显示英文。
   --config-only FILE       提问，把配置写入 FILE 后停止（不需要 root）
   --disable-resolved-stub  关闭 systemd-resolved 在 127.0.0.53:53 上的 stub 监听器
                            （它占用 53 端口时需要；否则会交互询问）。安装随后最多等待
@@ -968,7 +973,8 @@ write_config() { # file
       6) up adguard "tls://94.140.14.14:853" dns.adguard-dns.com; up adguard-2 "tls://94.140.15.15:853" dns.adguard-dns.com; M='"adguard", "adguard-2"' ;;
       7) up cloudflare "udp://1.1.1.1"; up quad9 "udp://9.9.9.9"; M='"cloudflare", "quad9"' ;;
       8) up mine "$CUSTOM_URL" "$CUSTOM_SNI"; M='"mine"' ;;
-      9) up alibaba "tls://223.5.5.5:853" dns.alidns.com; up tencent "tls://dot.pub:853" "" 119.29.29.29; M='"alibaba", "tencent"' ;;
+      # AliDNS's free service is documented as UDP and TCP only (presets/upstreams.toml), so it is plain DNS here.
+      9) up alibaba "udp://223.5.5.5"; up alibaba-2 "udp://223.6.6.6"; up tencent "tls://dot.pub:853" "" 119.29.29.29; M='"alibaba", "alibaba-2", "tencent"' ;;
     esac
     case "$M" in *,*) S=fastest ;; *) S=failover ;; esac
     printf '[[upstream_group]]\nname = "default"\nmembers = [%s]\nstrategy = "%s"\n' "$M" "$S"

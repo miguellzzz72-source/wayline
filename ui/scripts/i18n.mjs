@@ -3,6 +3,9 @@
 //                                            the author of a file controls; prints the report and,
 //                                            in GitHub Actions, the job summary
 //   node scripts/i18n.mjs report [--summary] the report only (Markdown with --summary); never fails
+//   node scripts/i18n.mjs report --readme-line   prints the README's languages line (the one between
+//                                            `<!-- languages:begin -->` and `<!-- languages:end -->`,
+//                                            which `check` holds the README to)
 //   node scripts/i18n.mjs prebuild           writes the shipped catalogs and the URL table (run by
 //                                            npm before dev, check, build and test:e2e; git-ignored)
 //   node scripts/i18n.mjs sync <tag> [--prune]   for translators: adds the missing messages, moves
@@ -23,7 +26,7 @@ if (!process.features.typescript) {
   console.error(`scripts/i18n.mjs needs Node 24 (or 22.18 and later), which strips TypeScript types; this is Node ${process.version}`);
   process.exit(2);
 }
-const { baselineOf, carry, check, formatReport, pluralTable, prebuild, serializeJson, summaryMarkdown, sync } = await import('./i18n-lib.mjs');
+const { baselineOf, carry, check, formatReport, languagesLine, pluralTable, prebuild, serializeJson, summaryMarkdown, sync } = await import('./i18n-lib.mjs');
 
 const ROOT = join(import.meta.dirname, '..');
 const [cmd, ...args] = process.argv.slice(2);
@@ -51,7 +54,12 @@ function previousLocales() {
 switch (cmd) {
   case 'check':
   case 'report': {
-    const result = check(ROOT, { previous: previousLocales() });
+    // REQ: API-012 — the README (one folder up) is held to the languages line the report computes.
+    const result = check(ROOT, { previous: previousLocales(), readme: join(ROOT, '..', 'README.md') });
+    if (cmd === 'report' && args.includes('--readme-line')) {
+      console.log(languagesLine(result.shipped));
+      break;
+    }
     if (args.includes('--summary')) process.stdout.write(summaryMarkdown(result));
     else console.log(formatReport(result));
     if (cmd === 'check' && process.env.GITHUB_STEP_SUMMARY) appendFileSync(process.env.GITHUB_STEP_SUMMARY, summaryMarkdown(result));

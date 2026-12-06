@@ -7,7 +7,11 @@
 //! with NSEC3 Opt-Out like `.com` and `.org` (ADR-184), with unsigned and signed delegations
 //! below it.
 
-#![allow(clippy::unwrap_used, clippy::too_many_lines)]
+#![allow(
+    clippy::unwrap_used,
+    clippy::too_many_lines,
+    clippy::many_single_char_names
+)]
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -23,11 +27,18 @@ use hickory_net::proto::op::{Message, OpCode, ResponseCode};
 use hickory_net::proto::rr::rdata::{A, CNAME, NS, NULL, SOA};
 use hickory_net::proto::rr::{DNSClass, Name, RData, Record, RecordSet, RecordType};
 use wayline_proto::{NameBuf, rtype};
-use wayline_upstream::dnssec::{QuestionKind, Stats, Validator, Verdict};
+use wayline_upstream::dnssec::{
+    PrefetchResult, PrefetchType, QuestionKind, Stats, Validator, Verdict,
+};
 use wayline_upstream::{
     Endpoint, Group, Question, Strategy, TlsOptions, Upstream, UpstreamOptions,
 };
 use tokio::net::UdpSocket;
+
+/// REQ: DNS-011, NFR-001, NFR-004 (ADR-230) — the prefetch's tests and the timing bench's own
+/// tests (they use this file's helpers).
+#[path = "dnssec_offline/prefetch.rs"]
+mod prefetch;
 
 fn n(s: &str) -> Name {
     Name::from_ascii(s).unwrap()
@@ -1441,9 +1452,6 @@ async fn serve(z: Arc<Zone>, asked: Arc<AtomicUsize>) -> std::net::SocketAddr {
             };
             asked.fetch_add(1, Ordering::Relaxed);
             let lag = z.lag_ms.load(Ordering::Relaxed);
-            if lag > 0 {
-                tokio::time::sleep(Duration::from_millis(lag)).await;
-            }
             let (qn, qt) = (question.name().clone(), question.query_type());
             let mut m = Message::response(q.metadata.id, OpCode::Query);
             m.metadata.recursion_desired = true;
@@ -1511,11 +1519,14 @@ async fn serve(z: Arc<Zone>, asked: Arc<AtomicUsize>) -> std::net::SocketAddr {
             let Ok(out) = m.to_vec() else {
                 continue;
             };
-            let late = if qt == RecordType::CNAME {
-                z.link_lag_ms.load(Ordering::Relaxed)
-            } else {
-                0
-            };
+            // REQ: NFR-001 — each answer is held back on its own, as a network round trip is:
+            // questions asked at once are answered at once (the receive loop never sleeps).
+            let late = lag
+                + if qt == RecordType::CNAME {
+                    z.link_lag_ms.load(Ordering::Relaxed)
+                } else {
+                    0
+                };
             if late > 0 {
                 let s = Arc::clone(&s);
                 tokio::spawn(async move {
@@ -1573,7 +1584,7 @@ async fn setup_zone(
     )
     .unwrap();
     let stats = Arc::new(Stats::default());
-    let mut v = Validator::new(&[], Arc::clone(&stats));
+    let mut v = Validator::new(&[], Arc::clone(&stats)).with_prefetch(prefetch_on());
     if anchor {
         v = v.with_anchors_file(Some(anchors.to_str().unwrap()));
     }
@@ -1615,6 +1626,7 @@ async fn warm_tld(v: &Validator, g: &Arc<Group>) {
         .await
         .unwrap();
     assert_eq!(r.verdict, Verdict::Secure, "x.t. A, signed");
+    assert!(v.wait_prefetch_idle(Duration::from_secs(5)).await);
 }
 
 /// REQ: DNS-011 — secure answers (AD for DO clients), signed NODATA and NXDOMAIN, a forged
@@ -1892,6 +1904,7 @@ async fn nfr_004_offline_slow_upstream_ends_within_two_budgets() {
         .resolve(&g, question("b.a", rtype::A), budget, true, false)
         .await;
     let took = started.elapsed();
+    eprintln!("nfr_004: ended after {took:?}, a verdict: {}", r.is_ok());
     assert!(r.is_err(), "no verdict from an upstream this slow: {r:?}");
     assert!(
         took < budget * 2 + Duration::from_millis(250),
@@ -3969,6 +3982,7 @@ const V_DENIED: &[(&str, u16)] = &[("x.t", rtype::A), ("nope.nx.v.t", rtype::A)]
 /// One shape of validated miss: a question asked of a fresh validator and upstream group, after
 /// the questions `before` (asked first on the same validator, and not counted), with its verdict
 /// and the upstream questions its own `Validator::resolve` asks.
+#[derive(Clone, Copy)]
 struct Shape {
     /// Its name in the tables.
     label: &'static str,
@@ -4144,6 +4158,9 @@ async fn warm_up(v: &Validator, g: &Arc<Group>, s: &Shape, budget: Duration) {
             .await;
         assert!(r.is_ok(), "{}: {name} {qtype} first: {r:?}", s.label);
     }
+    // A question of a plan still out ends before the count that follows starts (nothing the
+    // warm-up asked is in the sample).
+    assert!(v.wait_prefetch_idle(Duration::from_secs(5)).await);
 }
 
 /// The question budget of `shapes`, each on a fresh validator and fake upstream (through the
@@ -4160,6 +4177,8 @@ async fn check_question_budget(shapes: &[Shape]) {
         let r = v
             .resolve(&g, question(s.name, s.qtype), budget, true, false)
             .await;
+        // A question of the plan the library didn't ask ends on its own: wait for it before counting.
+        assert!(v.wait_prefetch_idle(Duration::from_secs(5)).await);
         let questions = asked.load(Ordering::Relaxed) - before;
         let verdict = r.ok().map(|r| r.verdict);
         eprintln!(
@@ -4232,6 +4251,8 @@ async fn obs_001_offline_validation_counts_its_questions_by_type() {
         let _ = v
             .resolve(&g, question(s.name, s.qtype), budget, true, false)
             .await;
+        // A question of the plan the library didn't ask ends on its own: wait for it before counting.
+        assert!(v.wait_prefetch_idle(Duration::from_secs(5)).await);
         let questions = asked.load(Ordering::Relaxed) - before;
         let now = question_counts(&stats);
         let by_kind: Vec<u64> = now.iter().zip(counted).map(|(n, c)| n - c).collect();
@@ -4815,49 +4836,265 @@ async fn dns_011_offline_a_waiting_question_whose_leader_failed_asks_with_its_wh
     );
 }
 
-/// NFR-001 — a UDP relay in front of `to`: counts the questions in `asked`, and holds back each
-/// answer by `hop` milliseconds (read when its question arrives), each answer on its own, as a
-/// network round trip: questions asked at once are answered at once.
-async fn relay(
-    to: std::net::SocketAddr,
-    hop: Arc<AtomicU64>,
-    asked: Arc<AtomicUsize>,
-) -> std::net::SocketAddr {
-    let front = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
-    let addr = front.local_addr().unwrap();
-    tokio::spawn(async move {
-        let mut buf = vec![0u8; 4096];
-        loop {
-            let Ok((len, from)) = front.recv_from(&mut buf).await else {
-                return;
-            };
-            asked.fetch_add(1, Ordering::Relaxed);
-            let delay = Duration::from_millis(hop.load(Ordering::Relaxed));
-            let (query, front) = (buf[..len].to_vec(), Arc::clone(&front));
-            tokio::spawn(async move {
-                let back = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-                back.send_to(&query, to).await.unwrap();
-                let mut answer = vec![0u8; 65_535];
-                let wait = Duration::from_secs(10);
-                let Ok(Ok((len, _))) =
-                    tokio::time::timeout(wait, back.recv_from(&mut answer)).await
-                else {
-                    return;
-                };
-                if !delay.is_zero() {
-                    tokio::time::sleep(delay).await;
-                }
-                let _ = front.send_to(&answer[..len], from).await;
-            });
-        }
-    });
-    addr
+/// NFR-001 — `SplitMix64` (Vigna's mixer, public domain), the timing bench's seeded generator: the
+/// harness needs no dependency for it.
+#[derive(Clone, Copy, Debug)]
+struct SplitMix64(u64);
+
+impl SplitMix64 {
+    fn draw(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
 }
 
-/// The fake root server behind a [`relay`], both on a thread and runtime of their own, so that
-/// their work doesn't compete with the validator's for its thread (it is still part of each round
-/// trip's time): the relay's address.
-fn serve_apart(z: Arc<Zone>, hop: Arc<AtomicU64>, asked: Arc<AtomicUsize>) -> std::net::SocketAddr {
+/// NFR-001 — how long the timing bench's relay holds back the answer to a question: one delay for
+/// every question, or (`DNSSEC_BENCH_HOP_ZONES`, `v.t=300,t=12,.=12`) one per zone, as the servers
+/// of different zones are different distances away: the entry of the longest zone the name lies in,
+/// a DS question taking its parent's entry (the parent's servers answer it), and none: no delay.
+#[derive(Debug, Default)]
+struct Hops {
+    uniform: AtomicU64,
+    zones: Vec<(Name, u64)>,
+}
+
+impl Hops {
+    /// The zones of `spec`: `zone=milliseconds`, separated by commas (a zone without its final dot
+    /// gets one; `.` is the root).
+    #[allow(clippy::panic)] // a mistyped setting stops the run
+    fn parse_zones(spec: &str) -> Vec<(Name, u64)> {
+        spec.split(',')
+            .map(str::trim)
+            .filter(|part| !part.is_empty())
+            .map(|part| {
+                let (zone, ms) = part
+                    .split_once('=')
+                    .unwrap_or_else(|| panic!("a hop zone is zone=ms, not {part:?}"));
+                let zone = zone.trim();
+                let zone = if zone.ends_with('.') {
+                    zone.to_owned()
+                } else {
+                    format!("{zone}.")
+                };
+                (n(&zone), ms.trim().parse().unwrap())
+            })
+            .collect()
+    }
+
+    /// Hops of `zones`; with none, every question takes what [`Self::uniform`] says.
+    fn per_zone(zones: Vec<(Name, u64)>) -> Self {
+        Self {
+            uniform: AtomicU64::new(0),
+            zones,
+        }
+    }
+
+    /// Milliseconds the answer to `name` `qtype` is held back.
+    fn ms_of(&self, name: &Name, qtype: RecordType) -> u64 {
+        if self.zones.is_empty() {
+            return self.uniform.load(Ordering::Relaxed);
+        }
+        let owner = if qtype == RecordType::DS {
+            name.base_name()
+        } else {
+            name.clone()
+        };
+        self.zones
+            .iter()
+            .filter(|(zone, _)| zone.zone_of(&owner))
+            .max_by_key(|(zone, _)| zone.num_labels())
+            .map_or(0, |(_, ms)| *ms)
+    }
+}
+
+/// NFR-001 — the timing bench's relay: what it holds answers back by ([`Hops`]), the answers it
+/// drops (`DNSSEC_BENCH_DROP_PCT`, seeded: whether an answer is dropped depends on the seed, the
+/// question and how many times it was asked, not on the order answers come in), and what it saw:
+/// the packets it got, the most in flight at once, and the longest chain of dependent questions.
+/// A question's depth is 1 and the largest depth among the answers already sent back when it
+/// arrived: an upper bound on the questions in a chain that is exact when each question waits for
+/// the one before and answers take long against the validator's own work (a hop of 15 ms does).
+#[derive(Debug)]
+struct Bench {
+    hops: Hops,
+    /// Whether answers are held back and dropped: off while a shape warms up.
+    armed: AtomicBool,
+    /// The share of answers dropped, in percent, and in hundredths of a percent.
+    drop_pct: f64,
+    drop_bp: u64,
+    seed: u64,
+    /// How many armed samples have started: each sample gets draws of its own, so that the samples
+    /// of a run are not one pattern of drops repeated (the same seed and the same sample number
+    /// drop the same answers, in two binaries as in two runs).
+    sample: AtomicU64,
+    /// A sample's count of each question asked, so that a question asked again gets another draw.
+    asked_before: std::sync::Mutex<std::collections::HashMap<(Vec<u8>, u16), u64>>,
+    /// Add the packets a recursive upstream would send for an NS question (`model`).
+    model: bool,
+    packets: AtomicUsize,
+    in_flight: AtomicUsize,
+    peak: AtomicUsize,
+    /// The largest depth among the answers sent back so far, and the largest depth of any question.
+    answered_depth: AtomicUsize,
+    depth: AtomicUsize,
+    modelled: AtomicUsize,
+}
+
+/// The zones of the test root, for the recursive upstream model: an NS question for a name below
+/// one of them is `1 +` its labels below the zone's apex packets (qname minimization, at most 10).
+const MODEL_APEXES: [&str; 6] = [".", "t.", "s.t.", "v.t.", "u.t.", "u."];
+
+impl Bench {
+    fn new(hops: Hops, drop_pct: f64, seed: u64, model: bool) -> Arc<Self> {
+        // Hundredths of a percent: a share is between 0 and 100, so nothing is lost but the
+        // fraction below that.
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let drop_bp = (drop_pct.clamp(0.0, 100.0) * 100.0).round() as u64;
+        Arc::new(Self {
+            hops,
+            armed: AtomicBool::new(false),
+            drop_pct,
+            drop_bp,
+            seed,
+            sample: AtomicU64::new(0),
+            asked_before: std::sync::Mutex::default(),
+            model,
+            packets: AtomicUsize::new(0),
+            in_flight: AtomicUsize::new(0),
+            peak: AtomicUsize::new(0),
+            answered_depth: AtomicUsize::new(0),
+            depth: AtomicUsize::new(0),
+            modelled: AtomicUsize::new(0),
+        })
+    }
+
+    /// Starts counting again from nothing (after a warm-up), with answers held back and dropped
+    /// from now on when `armed`.
+    fn start_sample(&self, armed: bool) {
+        self.armed.store(armed, Ordering::Relaxed);
+        if armed {
+            self.sample.fetch_add(1, Ordering::Relaxed);
+        }
+        self.asked_before.lock().unwrap().clear();
+        for c in [
+            &self.packets,
+            &self.in_flight,
+            &self.peak,
+            &self.answered_depth,
+            &self.depth,
+            &self.modelled,
+        ] {
+            c.store(0, Ordering::Relaxed);
+        }
+    }
+
+    /// A question arrived (`wire`): its depth.
+    fn arrived(&self, wire: &[u8]) -> u64 {
+        self.packets.fetch_add(1, Ordering::Relaxed);
+        let now = self.in_flight.fetch_add(1, Ordering::Relaxed) + 1;
+        self.peak.fetch_max(now, Ordering::Relaxed);
+        let depth = self.answered_depth.load(Ordering::Relaxed) + 1;
+        self.depth.fetch_max(depth, Ordering::Relaxed);
+        let packets = Message::from_vec(wire)
+            .ok()
+            .and_then(|m| m.queries.first().cloned())
+            .filter(|q| self.model && q.query_type() == RecordType::NS)
+            .map_or(1, |q| {
+                let apex = MODEL_APEXES
+                    .iter()
+                    .map(|a| n(a))
+                    .filter(|a| a.zone_of(q.name()))
+                    .max_by_key(Name::num_labels)
+                    .map_or(0, |a| a.iter().count());
+                1 + q.name().iter().count().saturating_sub(apex).min(10)
+            });
+        self.modelled.fetch_add(packets, Ordering::Relaxed);
+        u64::try_from(depth).unwrap()
+    }
+
+    /// The answer of the question that arrived with `depth` is sent back (`sent`) or dropped.
+    fn left(&self, depth: u64, sent: bool) {
+        let _ = self
+            .in_flight
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |c| {
+                Some(c.saturating_sub(1))
+            });
+        if sent {
+            self.answered_depth
+                .fetch_max(usize::try_from(depth).unwrap(), Ordering::Relaxed);
+        }
+    }
+
+    /// Milliseconds to hold back the answer `m` (0 while not armed).
+    fn lag(&self, m: &Message) -> u64 {
+        match m.queries.first() {
+            Some(q) if self.armed.load(Ordering::Relaxed) => {
+                self.hops.ms_of(q.name(), q.query_type())
+            }
+            _ => 0,
+        }
+    }
+
+    /// Whether the answer `m` is passed on (false: dropped). The draw depends on the seed, the
+    /// number of the sample, the question and how many times it was asked since the sample started.
+    fn keeps(&self, m: &Message) -> bool {
+        let Some(q) = m.queries.first() else {
+            return true;
+        };
+        if self.drop_bp == 0 || !self.armed.load(Ordering::Relaxed) {
+            return true;
+        }
+        let key = (
+            q.name().to_ascii().to_ascii_lowercase().into_bytes(),
+            u16::from(q.query_type()),
+        );
+        let nth = {
+            let mut asked = self.asked_before.lock().unwrap();
+            let c = asked.entry(key.clone()).or_insert(0);
+            *c += 1;
+            *c
+        };
+        let sample = self.sample.load(Ordering::Relaxed);
+        let mut h = self.seed
+            ^ nth.wrapping_mul(0xD6E8_FEB8_6659_FD93)
+            ^ sample.wrapping_mul(0xA24B_AED4_963E_E407)
+            ^ u64::from(key.1);
+        for b in &key.0 {
+            h = h.rotate_left(5) ^ u64::from(*b);
+            h = h.wrapping_mul(0x0100_0000_01B3);
+        }
+        SplitMix64(h).draw() % 10_000 >= self.drop_bp
+    }
+}
+
+/// Runs the future `make` builds on a runtime of its own, on a thread of its own, and waits for what
+/// it comes to: what it spawns (a fake server, relays) ends with it and its sockets are closed, so a
+/// test that runs thousands of validations (the generated faults) doesn't run out of file descriptors.
+async fn apart<T, F, Fut>(make: F) -> T
+where
+    T: Send + 'static,
+    F: FnOnce() -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = T>,
+{
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _ = tx.send(rt.block_on(make()));
+    });
+    rx.await.unwrap()
+}
+
+/// NFR-001 — the fake root server behind a [`Bench`] relay, both on a thread and runtime of their
+/// own, so that their work doesn't compete with the validator's for its thread (it is still part
+/// of each round trip's time): the relay's address. Each answer is held back on its own, as a
+/// network round trip, so questions asked at once are answered at once.
+fn serve_apart(z: Arc<Zone>, bench: Arc<Bench>) -> std::net::SocketAddr {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let rt = tokio::runtime::Builder::new_current_thread()
@@ -4866,24 +5103,42 @@ fn serve_apart(z: Arc<Zone>, hop: Arc<AtomicU64>, asked: Arc<AtomicUsize>) -> st
             .unwrap();
         rt.block_on(async move {
             let upstream = serve(z, Arc::new(AtomicUsize::new(0))).await;
-            tx.send(relay(upstream, hop, asked).await).unwrap();
+            let (for_lag, for_edit) = (Arc::clone(&bench), Arc::clone(&bench));
+            let (arrived, left) = (Arc::clone(&bench), Arc::clone(&bench));
+            let m = member_watched(
+                upstream,
+                Arc::new(move |m: &mut Message| for_edit.keeps(m)),
+                Arc::new(move |m: &Message| for_lag.lag(m)),
+                Watch {
+                    arrived: Some(Arc::new(move |wire: &[u8]| arrived.arrived(wire))),
+                    left: Some(Arc::new(move |depth: u64, sent: bool| {
+                        left.left(depth, sent);
+                    })),
+                },
+            )
+            .await;
+            tx.send(m.addr).unwrap();
             std::future::pending::<()>().await;
         });
     });
     rx.recv().unwrap()
 }
 
-/// A fresh validator whose root anchor is the test root's key (in `anchors`), and a group of one
-/// upstream at `addr`, as [`setup_zone`] builds them; or of `members` at `addr`, as
+/// A fresh validator whose root anchor is the test root's key (in `anchors`), its counters, and a
+/// group of one upstream at `addr`, as [`setup_zone`] builds them; or of `members` at `addr`, as
 /// [`setup_members`] builds them.
 fn connect(
     addr: std::net::SocketAddr,
     anchors: &std::path::Path,
     members: usize,
-) -> (Validator, Arc<Group>) {
-    let v = Validator::new(&[], Arc::new(Stats::default())).with_anchors_file(anchors.to_str());
+) -> (Validator, Arc<Group>, Arc<Stats>) {
+    let stats = Arc::new(Stats::default());
+    // `DNSSEC_BENCH_PREFETCH=0` times the validator with its prefetch off (the control of a run).
+    let v = Validator::new(&[], Arc::clone(&stats))
+        .with_anchors_file(anchors.to_str())
+        .with_prefetch(prefetch_on() && bench_setting("DNSSEC_BENCH_PREFETCH", "1") != "0");
     if members > 1 {
-        return (v, group_at(&vec![addr; members], Strategy::Failover));
+        return (v, group_at(&vec![addr; members], Strategy::Failover), stats);
     }
     let ep = Endpoint::parse(&format!("udp://{addr}")).unwrap();
     let up = Upstream::build(
@@ -4895,7 +5150,16 @@ fn connect(
     )
     .unwrap();
     let group = Group::new("default", vec![Arc::new(up)], Strategy::Failover);
-    (v, Arc::new(group))
+    (v, Arc::new(group), stats)
+}
+
+/// REQ: DNS-011 (ADR-230) — whether the validators of these tests prefetch: yes, unless
+/// `WAYLINE_TEST_DNSSEC_PREFETCH=0` (CI runs the whole binary both ways: the verdicts and the
+/// question budget are the same).
+fn prefetch_on() -> bool {
+    std::env::var("WAYLINE_TEST_DNSSEC_PREFETCH")
+        .ok()
+        .is_none_or(|v| v != "0")
 }
 
 /// A setting of the timing bench, from the environment, or `default`.
@@ -4909,23 +5173,155 @@ fn percentile_us(sorted: &[Duration], pct: usize) -> f64 {
     sorted[rank - 1].as_secs_f64() * 1e6
 }
 
+/// `values` as the bench prints a count that may differ between samples: `lo`, or `lo-hi`.
+fn spread(values: &mut [usize]) -> String {
+    values.sort_unstable();
+    let (lo, hi) = (values[0], values[values.len() - 1]);
+    if lo == hi {
+        lo.to_string()
+    } else {
+        format!("{lo}-{hi}")
+    }
+}
+
+/// The questions `stats` counted so far, of every kind.
+fn questions_total(stats: &Stats) -> usize {
+    usize::try_from(question_counts(stats).iter().sum::<u64>()).unwrap()
+}
+
+/// The prefetch's asked, used, skipped and late questions, over its types.
+fn prefetch_totals(stats: &Stats) -> [u64; 4] {
+    PrefetchResult::ALL.map(|r| {
+        PrefetchType::ALL
+            .iter()
+            .map(|t| stats.prefetch_of(*t, r))
+            .sum::<u64>()
+    })
+}
+
+/// The process's resident set, in KiB (`/proc/self/status`; 0 where there is none).
+fn rss_kib() -> u64 {
+    std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .find_map(|l| l.strip_prefix("VmRSS:"))
+                .and_then(|v| v.split_whitespace().next().and_then(|k| k.parse().ok()))
+        })
+        .unwrap_or(0)
+}
+
+/// What the timing bench's runs share: the settings from the environment, the fake upstream behind
+/// its relay, and the anchors' file.
+struct BenchEnv {
+    bench: Arc<Bench>,
+    addr: std::net::SocketAddr,
+    anchors: std::path::PathBuf,
+    /// The delays to run, in turn (uniform delays); with `DNSSEC_BENCH_HOP_ZONES`, one run.
+    hops: Vec<u64>,
+    zones: String,
+    loss: bool,
+    _dir: tempfile::TempDir,
+}
+
+impl BenchEnv {
+    fn from_env() -> Self {
+        let zones = bench_setting("DNSSEC_BENCH_HOP_ZONES", "");
+        let hops: Vec<u64> = if zones.is_empty() {
+            bench_setting("DNSSEC_BENCH_HOPS_MS", "0,5,20")
+                .split(',')
+                .map(|h| h.trim().parse().unwrap())
+                .collect()
+        } else {
+            vec![0]
+        };
+        let drop_pct: f64 = bench_setting("DNSSEC_BENCH_DROP_PCT", "0").parse().unwrap();
+        let seed: u64 = bench_setting("DNSSEC_BENCH_SEED", "1").parse().unwrap();
+        let model = bench_setting("DNSSEC_BENCH_RECURSOR_MODEL", "0") == "1";
+        let z = Arc::new(zone());
+        let bench = Bench::new(
+            Hops::per_zone(Hops::parse_zones(&zones)),
+            drop_pct,
+            seed,
+            model,
+        );
+        let addr = serve_apart(Arc::clone(&z), Arc::clone(&bench));
+        let dir = tempfile::tempdir().unwrap();
+        let anchors = dir.path().join("root.key");
+        std::fs::write(
+            &anchors,
+            format!(". 3600 IN DNSKEY 257 3 15 {}\n", b64(&z.key[4..])),
+        )
+        .unwrap();
+        Self {
+            bench,
+            addr,
+            anchors,
+            hops,
+            zones,
+            loss: drop_pct > 0.0,
+            _dir: dir,
+        }
+    }
+
+    /// What a run is called in the rows: its uniform delay, or the zones' delays.
+    fn run_label(&self, ms: u64) -> String {
+        if self.zones.is_empty() {
+            format!("hop {ms:>2} ms")
+        } else {
+            format!("zones {}", self.zones)
+        }
+    }
+
+    /// Which binary and build made the numbers, and the settings, on stdout with them (a debug
+    /// binary, or the wrong copy, would otherwise show only in the magnitudes).
+    #[allow(clippy::print_stdout)] // the bench prints its rows
+    fn print_header(&self, what: &str, extra: &str) {
+        let exe = std::env::current_exe()
+            .map_or_else(|e| format!("unknown ({e})"), |p| p.display().to_string());
+        let build = if cfg!(debug_assertions) {
+            "debug assertions on"
+        } else {
+            "optimized, no debug assertions"
+        };
+        println!("dnssec {what}: {exe} ({build})");
+        let delays = if self.zones.is_empty() {
+            format!("delays {:?} ms per upstream question", self.hops)
+        } else {
+            format!("delays by zone {}", self.zones)
+        };
+        println!(
+            "{extra}query budget {:?}, {delays}, loss {} %",
+            wayline_upstream::DEFAULT_BUDGET,
+            self.bench.drop_pct
+        );
+        if self.loss {
+            println!(
+                "loss run: answers are dropped from the seed on (DNSSEC_BENCH_SEED), so the verdicts and \
+                 question counts are not checked: `failed` counts what didn't end as the budget says"
+            );
+        }
+    }
+}
+
 /// REQ: NFR-001, DNS-011 — the timing bench of validated misses (`bench/run.sh dnssec`, see
 /// `bench/README.md`): each shape of the question budget, `DNSSEC_BENCH_SAMPLES` times (50) after one
 /// untimed sample, each time on a fresh validator and upstream group, with each upstream answer held
 /// back by each delay of `DNSSEC_BENCH_HOPS_MS` in turn (0, 5 and 20 ms), every answer on its own as
-/// a round trip; prints the binary and its build, then the p50, p90 and p99 of each shape at each
-/// delay. Only the shape's own question is timed and delayed (what it asks first is answered at
-/// once), with the default query budget. The fake upstream runs on a thread of its own.
-/// `DNSSEC_BENCH_ONLY` keeps the shapes whose label holds it, and one must. After printing the rows,
-/// it checks every sample's verdict and question count against the budget (a count that changes
-/// with a delay is a finding), never the times.
+/// a round trip, or by zone (`DNSSEC_BENCH_HOP_ZONES`, `v.t=300,t=12,.=12`); prints the binary and
+/// its build, then the p50, p90 and p99 of each shape at each delay, with the validator's questions,
+/// the packets the relay saw, the most in flight at once, the longest chain of dependent questions
+/// and the samples that didn't end as the budget says. Only the shape's own question is timed and
+/// delayed (what it asks first is answered at once), with the default query budget. The fake
+/// upstream runs on a thread of its own. `DNSSEC_BENCH_ONLY` keeps the shapes whose label holds it,
+/// and one must. `DNSSEC_BENCH_DROP_PCT` drops that share of the answers, seeded by
+/// `DNSSEC_BENCH_SEED` (1), and `DNSSEC_BENCH_RECURSOR_MODEL=1` adds the packets a recursive
+/// upstream would send for each NS question (`model`). After printing the rows, it checks every
+/// sample's verdict and the packets against the budget (a count that changes with a delay is a
+/// finding), never the times, and not at all in a run with loss.
 #[tokio::test]
 #[ignore = "timing: run by bench/run.sh dnssec"]
 async fn dns_011_offline_validated_miss_timing() {
-    let hops: Vec<u64> = bench_setting("DNSSEC_BENCH_HOPS_MS", "0,5,20")
-        .split(',')
-        .map(|h| h.trim().parse().unwrap())
-        .collect();
     let samples: usize = bench_setting("DNSSEC_BENCH_SAMPLES", "50")
         .parse::<usize>()
         .unwrap()
@@ -4940,43 +5336,29 @@ async fn dns_011_offline_validated_miss_timing() {
         "no row to time: no shape matched DNSSEC_BENCH_ONLY={only:?}"
     );
     let budget = wayline_upstream::DEFAULT_BUDGET;
-    let z = Arc::new(zone());
-    let (hop, asked) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicUsize::new(0)));
-    let addr = serve_apart(Arc::clone(&z), Arc::clone(&hop), Arc::clone(&asked));
-    let dir = tempfile::tempdir().unwrap();
-    let anchors = dir.path().join("root.key");
-    std::fs::write(
-        &anchors,
-        format!(". 3600 IN DNSKEY 257 3 15 {}\n", b64(&z.key[4..])),
-    )
-    .unwrap();
-    // Which binary and build made these numbers, on stdout with them (a debug binary, or the wrong
-    // copy, would otherwise show only in the magnitudes).
-    let exe = std::env::current_exe()
-        .map_or_else(|e| format!("unknown ({e})"), |p| p.display().to_string());
-    let build = if cfg!(debug_assertions) {
-        "debug assertions on"
-    } else {
-        "optimized, no debug assertions"
-    };
-    println!("dnssec validated misses: {exe} ({build})");
-    println!(
-        "{samples} timed samples per shape and delay after 1 untimed, query budget {budget:?}, \
-         delays {hops:?} ms per upstream question"
+    let env = BenchEnv::from_env();
+    let bench = &env.bench;
+    env.print_header(
+        "validated misses",
+        &format!("{samples} timed samples per shape and delay after 1 untimed, "),
     );
     let (mut off, mut miscounted) = (Vec::new(), Vec::new());
-    for &ms in &hops {
+    for &ms in &env.hops {
         for &s in &chosen {
-            let (mut took, mut questions) = (Vec::new(), Vec::new());
+            let (mut took, mut questions, mut packets) = (Vec::new(), Vec::new(), Vec::new());
+            let (mut peak, mut depth, mut model) = (Vec::new(), Vec::new(), Vec::new());
+            // The last sample's asked, used, skipped and late of the plan, over its types.
+            let mut prefetch = [0u64; 4];
             let mut other = 0;
             // The first sample isn't timed: a one-time cost in the process (lazy setup, cold
             // caches) is not one of the samples. Its verdict and count are checked like the rest.
             for i in 0..=samples {
-                let (v, g) = connect(addr, &anchors, members_of(s));
-                hop.store(0, Ordering::Relaxed);
+                let (v, g, stats) = connect(env.addr, &env.anchors, members_of(s));
+                bench.start_sample(false);
                 warm_up(&v, &g, s, budget).await;
-                hop.store(ms, Ordering::Relaxed);
-                let before = asked.load(Ordering::Relaxed);
+                bench.hops.uniform.store(ms, Ordering::Relaxed);
+                bench.start_sample(true);
+                let counted = questions_total(&stats);
                 let t0 = std::time::Instant::now();
                 let r = v
                     .resolve(&g, question(s.name, s.qtype), budget, true, false)
@@ -4984,36 +5366,40 @@ async fn dns_011_offline_validated_miss_timing() {
                 if i > 0 {
                     took.push(t0.elapsed());
                 }
-                questions.push(asked.load(Ordering::Relaxed) - before);
+                // Questions of the plan still out are counted once they end (never in the time).
+                let _ = v.wait_prefetch_idle(Duration::from_secs(2)).await;
+                questions.push(questions_total(&stats) - counted);
+                prefetch = prefetch_totals(&stats);
+                packets.push(bench.packets.load(Ordering::Relaxed));
+                peak.push(bench.peak.load(Ordering::Relaxed));
+                depth.push(bench.depth.load(Ordering::Relaxed));
+                model.push(bench.modelled.load(Ordering::Relaxed));
+                bench.armed.store(false, Ordering::Relaxed);
                 if r.ok().map(|r| r.verdict) != Some(s.verdict) {
                     other += 1;
                 }
             }
-            hop.store(0, Ordering::Relaxed);
             took.sort();
-            questions.sort_unstable();
-            let (lo, hi) = (questions[0], questions[questions.len() - 1]);
-            let counted = if lo == hi {
-                lo.to_string()
-            } else {
-                format!("{lo}-{hi}")
-            };
+            let counted = spread(&mut packets.clone());
             let mut notes = Vec::new();
-            if lo != s.questions || hi != s.questions {
+            if !env.loss && packets.iter().any(|&p| p != s.questions) {
                 notes.push(format!("(budget {})", s.questions));
                 miscounted.push(format!(
-                    "{} at {ms} ms: {counted} questions, budget {}",
-                    s.label, s.questions
+                    "{} at {}: {counted} questions, budget {}",
+                    s.label,
+                    env.run_label(ms),
+                    s.questions
                 ));
             }
-            if other > 0 {
+            if other > 0 && !env.loss {
                 notes.push(format!(
                     "({other} with another verdict than {:?})",
                     s.verdict
                 ));
                 off.push(format!(
-                    "{} at {ms} ms: {other} of {}",
+                    "{} at {}: {other} of {}",
                     s.label,
+                    env.run_label(ms),
                     samples + 1
                 ));
             }
@@ -5022,11 +5408,25 @@ async fn dns_011_offline_validated_miss_timing() {
             } else {
                 format!("  {}", notes.join("  "))
             };
+            let modelled = if bench_setting("DNSSEC_BENCH_RECURSOR_MODEL", "0") == "1" {
+                format!("  model {}", spread(&mut model))
+            } else {
+                String::new()
+            };
             println!(
-                "{:<24} hop {ms:>2} ms: {:>4} samples  {counted:>5} questions  p50 {:.1} µs  \
-                 p90 {:.1} µs  p99 {:.1} µs{note}",
+                "{:<24} {}: {:>4} samples  {:>5} questions  {counted:>5} packets  peak {}  depth {}  \
+                 failed {other} of {}  prefetch {}/{}/{}/{}{modelled}  p50 {:.1} µs  p90 {:.1} µs  p99 {:.1} µs{note}",
                 s.label,
+                env.run_label(ms),
                 took.len(),
+                spread(&mut questions),
+                spread(&mut peak),
+                spread(&mut depth),
+                samples + 1,
+                prefetch[0],
+                prefetch[1],
+                prefetch[2],
+                prefetch[3],
                 percentile_us(&took, 50),
                 percentile_us(&took, 90),
                 percentile_us(&took, 99),
@@ -5036,6 +5436,88 @@ async fn dns_011_offline_validated_miss_timing() {
     assert!(
         off.is_empty() && miscounted.is_empty(),
         "rows that differ from the question budget: verdicts {off:?}, question counts {miscounted:?}"
+    );
+}
+
+/// REQ: NFR-001, DNS-011 — the burst row of the timing bench (`DNSSEC_BENCH_BURST` names asked at
+/// once, 100): `nNNN.nx.v.t. A`, distinct names in the unsigned zone `v.t.`, all asked at once of
+/// one cold validator whose `t.` keys are cached, at each delay of `DNSSEC_BENCH_HOPS_MS` (or by
+/// zone, as the timing bench). Prints, per delay, the wall time and the p50 and p99 of one
+/// validation, the validator's questions, the plans started and the keys skipped (`-` until the
+/// plan counts them), the packets and most in flight at the relay, and the process's resident set
+/// before and after. Nothing is checked but that every name ends insecure.
+#[tokio::test]
+#[ignore = "timing: run by bench/run.sh dnssec"]
+async fn dns_011_offline_validated_burst_timing() {
+    let burst: usize = bench_setting("DNSSEC_BENCH_BURST", "100")
+        .parse::<usize>()
+        .unwrap()
+        .max(1);
+    let budget = wayline_upstream::DEFAULT_BUDGET;
+    let env = BenchEnv::from_env();
+    let bench = &env.bench;
+    env.print_header("burst", &format!("{burst} distinct names at once, "));
+    let mut wrong = Vec::new();
+    for &ms in &env.hops {
+        let (v, g, stats) = connect(env.addr, &env.anchors, 1);
+        bench.start_sample(false);
+        warm_tld(&v, &g).await;
+        bench.hops.uniform.store(ms, Ordering::Relaxed);
+        bench.start_sample(true);
+        let (rss_before, counted) = (rss_kib(), questions_total(&stats));
+        let t0 = std::time::Instant::now();
+        let mut done = futures_util::future::join_all((0..burst).map(|i| {
+            let (v, g) = (&v, &g);
+            async move {
+                let started = std::time::Instant::now();
+                let r = v
+                    .resolve(
+                        g,
+                        question(&format!("n{i:03}.nx.v.t"), rtype::A),
+                        budget,
+                        true,
+                        false,
+                    )
+                    .await;
+                (started.elapsed(), r.ok().map(|r| r.verdict))
+            }
+        }))
+        .await;
+        let wall = t0.elapsed();
+        let _ = v.wait_prefetch_idle(Duration::from_secs(5)).await;
+        bench.armed.store(false, Ordering::Relaxed);
+        let failed = done
+            .iter()
+            .filter(|(_, verdict)| *verdict != Some(Verdict::Insecure))
+            .count();
+        if failed > 0 && !env.loss {
+            wrong.push(format!(
+                "{} {}: {failed} of {burst} not insecure",
+                env.run_label(ms),
+                burst
+            ));
+        }
+        let mut took: Vec<Duration> = done.drain(..).map(|(t, _)| t).collect();
+        took.sort();
+        println!(
+            "burst {burst:>5} {}: wall {:.1} ms  p50 {:.1} ms  p99 {:.1} ms  failed {failed}  \
+             questions {}  plans {}  skipped {}  packets {}  peak {}  RSS {} -> {} KiB",
+            env.run_label(ms),
+            wall.as_secs_f64() * 1e3,
+            percentile_us(&took, 50) / 1e3,
+            percentile_us(&took, 99) / 1e3,
+            questions_total(&stats) - counted,
+            stats.prefetch_plans.load(Ordering::Relaxed),
+            prefetch_totals(&stats)[2],
+            bench.packets.load(Ordering::Relaxed),
+            bench.peak.load(Ordering::Relaxed),
+            rss_before,
+            rss_kib(),
+        );
+    }
+    assert!(
+        wrong.is_empty(),
+        "names that didn't end insecure: {wrong:?}"
     );
 }
 
@@ -5140,6 +5622,53 @@ type Lag = Arc<dyn Fn(&Message) -> u64 + Send + Sync>;
 
 /// [`member`], with the hold-back chosen per answer.
 async fn member_lagged(to: std::net::SocketAddr, edit: Edit, lag: Lag) -> Member {
+    member_watched(to, edit, lag, Watch::default()).await
+}
+
+/// What a [`Watch`] is told when a question arrives (its wire form): the ticket that goes with it.
+type Arrived = Arc<dyn Fn(&[u8]) -> u64 + Send + Sync>;
+
+/// NFR-001 — what a relay tells its owner of each round trip, besides `edit` and `lag`: a question
+/// arrived (it returns the ticket that goes with it), and the answer to the question of a ticket was
+/// passed on (`true`) or dropped (`false`: also when it never came).
+#[derive(Default)]
+struct Watch {
+    arrived: Option<Arrived>,
+    left: Option<Arc<dyn Fn(u64, bool) + Send + Sync>>,
+}
+
+/// One round trip of a watched relay: tells how it ended, once.
+struct Round {
+    left: Option<Arc<dyn Fn(u64, bool) + Send + Sync>>,
+    ticket: u64,
+    passed: bool,
+}
+
+impl Round {
+    /// The answer is passed on (told before it is sent, so that a question its receiver asks next
+    /// sees it answered).
+    fn pass(&mut self) {
+        if !self.passed {
+            self.passed = true;
+            if let Some(f) = &self.left {
+                f(self.ticket, true);
+            }
+        }
+    }
+}
+
+impl Drop for Round {
+    fn drop(&mut self) {
+        if !self.passed
+            && let Some(f) = &self.left
+        {
+            f(self.ticket, false);
+        }
+    }
+}
+
+/// [`member_lagged`], telling `watch` of each round trip.
+async fn member_watched(to: std::net::SocketAddr, edit: Edit, lag: Lag, watch: Watch) -> Member {
     let front = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
     let addr = front.local_addr().unwrap();
     let asked = Arc::new(AtomicUsize::new(0));
@@ -5151,6 +5680,12 @@ async fn member_lagged(to: std::net::SocketAddr, edit: Edit, lag: Lag) -> Member
                 return;
             };
             seen.fetch_add(1, Ordering::Relaxed);
+            let ticket = watch.arrived.as_ref().map_or(0, |f| f(&buf[..len]));
+            let mut round = Round {
+                left: watch.left.clone(),
+                ticket,
+                passed: false,
+            };
             let (query, front, edit, lag) = (
                 buf[..len].to_vec(),
                 Arc::clone(&front),
@@ -5177,6 +5712,7 @@ async fn member_lagged(to: std::net::SocketAddr, edit: Edit, lag: Lag) -> Member
                 if !edit(&mut m) {
                     return;
                 }
+                round.pass();
                 let _ = front.send_to(&m.to_vec().unwrap(), from).await;
             });
         }
@@ -5243,7 +5779,9 @@ fn validator_of(z: &Zone) -> (Validator, Arc<Stats>, tempfile::TempDir) {
     )
     .unwrap();
     let stats = Arc::new(Stats::default());
-    let v = Validator::new(&[], Arc::clone(&stats)).with_anchors_file(anchors.to_str());
+    let v = Validator::new(&[], Arc::clone(&stats))
+        .with_anchors_file(anchors.to_str())
+        .with_prefetch(prefetch_on());
     (v, stats, dir)
 }
 

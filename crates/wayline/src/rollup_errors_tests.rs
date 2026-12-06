@@ -126,3 +126,114 @@ fn obs_040_history_unavailable_degrades_never_severe() {
         assert_eq!(h.level, "degraded");
     }
 }
+
+// REQ: OBS-041 — damaged client-set rows and refused sets are counted (and exported on /metrics)
+// and each logs a warning at most once a minute, without marking history unavailable.
+#[test]
+fn obs_041_damaged_and_refused_sets_are_counted_and_logged_once_a_minute() {
+    use std::sync::{Arc, Mutex};
+    use tracing_subscriber::layer::{Context, SubscriberExt};
+
+    #[derive(Clone, Default)]
+    struct Warnings(Arc<Mutex<usize>>);
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Warnings {
+        fn on_event(&self, event: &tracing::Event<'_>, _: Context<'_, S>) {
+            if *event.metadata().level() == tracing::Level::WARN
+                && let Ok(mut n) = self.0.lock()
+            {
+                *n += 1;
+            }
+        }
+    }
+    let count_warnings = |f: &dyn Fn()| -> usize {
+        let seen = Warnings::default();
+        tracing::subscriber::with_default(tracing_subscriber::registry().with(seen.clone()), f);
+        seen.0.lock().map_or(0, |n| *n)
+    };
+
+    let e = RollupErrors::new();
+    let said_damaged = count_warnings(&|| {
+        e.record_damaged_sets(2, 1_000);
+        e.record_damaged_sets(3, 1_030);
+        e.record_damaged_sets(1, 1_059);
+        e.record_damaged_sets(4, 1_060);
+    });
+    assert_eq!(said_damaged, 2, "logged once at t=1000 and once at t=1060");
+    assert_eq!(e.damaged_sets(), 10);
+    assert_eq!(e.count(Op::Read), 10);
+    assert!(e.unavailable(T0).is_none());
+
+    let said_refused = count_warnings(&|| {
+        e.record_refused_sets(1, 2_000);
+        e.record_refused_sets(2, 2_059);
+        e.record_refused_sets(1, 2_060);
+    });
+    assert_eq!(said_refused, 2, "logged once at t=2000 and once at t=2060");
+    assert_eq!(e.refused_sets(), 4);
+    assert_eq!(e.count(Op::Write), 4);
+    assert!(e.unavailable(T0).is_none());
+
+    let mut w = PromWriter::default();
+    e.render(&mut w);
+    let text = w.finish();
+    assert!(
+        text.contains("wayline_client_set_errors_total{kind=\"damaged\"} 10"),
+        "{text}"
+    );
+    assert!(
+        text.contains("wayline_client_set_errors_total{kind=\"refused\"} 4"),
+        "{text}"
+    );
+    assert!(
+        text.contains("reads of damaged rows"),
+        "help text should say reads of damaged rows: {text}"
+    );
+}
+
+// REQ: OBS-041, CLU-004 — peer client sets that fail validation are counted per peer node,
+// exported on /metrics, and logged once per peer.
+#[test]
+fn obs_041_invalid_peer_client_sets_are_counted_by_node_and_logged_once() {
+    use std::sync::{Arc, Mutex};
+    use tracing_subscriber::layer::{Context, SubscriberExt};
+
+    #[derive(Clone, Default)]
+    struct Warnings(Arc<Mutex<usize>>);
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Warnings {
+        fn on_event(&self, event: &tracing::Event<'_>, _: Context<'_, S>) {
+            if *event.metadata().level() == tracing::Level::WARN
+                && let Ok(mut n) = self.0.lock()
+            {
+                *n += 1;
+            }
+        }
+    }
+    let e = RollupErrors::new();
+    let seen = Warnings::default();
+    tracing::subscriber::with_default(tracing_subscriber::registry().with(seen.clone()), || {
+        e.record_invalid_peer_sets("beta", 2);
+        e.record_invalid_peer_sets("beta", 3);
+        e.record_invalid_peer_sets("gamma", 1);
+        e.record_invalid_peer_sets("gamma", 4);
+    });
+    assert_eq!(
+        *seen.0.lock().unwrap(),
+        2,
+        "warn logged once per peer node (beta once, gamma once)"
+    );
+    assert_eq!(e.invalid_peer_sets_for("beta"), 5);
+    assert_eq!(e.invalid_peer_sets_for("gamma"), 5);
+    assert!(e.unavailable(T0).is_none());
+
+    let mut w = PromWriter::default();
+    e.render(&mut w);
+    let text = w.finish();
+    assert!(
+        text.contains("wayline_peer_client_set_invalid_total{node=\"beta\"} 5"),
+        "{text}"
+    );
+    assert!(
+        text.contains("wayline_peer_client_set_invalid_total{node=\"gamma\"} 5"),
+        "{text}"
+    );
+}

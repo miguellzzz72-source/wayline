@@ -20,7 +20,7 @@ use crate::doh::Doh;
 use crate::doh3::Doh3;
 use crate::doq::Doq;
 use crate::endpoint::{Endpoint, Host, Protocol};
-use crate::health::{Health, Outcome};
+use crate::health::{Finished, Health, OpenCause, Opened, Outcome};
 use crate::tls::{TlsOptions, client_config, server_name};
 
 /// The question being forwarded, detached from the client's packet so it can move into
@@ -757,23 +757,70 @@ impl Upstream {
     /// nobody's query reached, such as a node with no clients, stayed benched after it had
     /// recovered, however many checks it answered. Before the backoff has run out, and while
     /// a query's probe is out, the check's outcome counts as it always has.
+    ///
+    /// REQ: UPS-006 (ADR-232) — a check that took the probe settles it alone: the outcomes of
+    /// queries that end meanwhile (a last resort's attempt, a slow name's) count in the
+    /// statistics and settle nothing.
     pub async fn health_check(&self) {
-        // The check runs whatever the admission is: what counts is the transition `admit`
-        // makes, to half-open with this check as the probe once the backoff has run out.
-        let _ = self.health.admit(Instant::now());
+        // The check runs whatever the admission is: what counts is the transition
+        // `begin_check` makes, to half-open with this check as the probe once the backoff has
+        // run out.
         let t0 = Instant::now();
+        let probe = self.health.begin_check(t0);
         if let Some(up) = self.stub_liveness().await {
             let (outcome, latency) = if up {
                 (Outcome::Ok, t0.elapsed())
             } else {
                 (Outcome::Timeout, t0.elapsed().max(self.attempt_timeout()))
             };
-            self.health.record_outcome(outcome, latency, Instant::now());
+            let opened = self.health.record_attempt(Finished {
+                outcome,
+                started: t0,
+                ended: Instant::now(),
+                latency,
+                probe,
+            });
+            self.note_opening(opened, Instant::now());
             return;
         }
         let _ = self
-            .exchange(&self.health_question(), self.attempt_timeout())
+            .attempt(
+                &self.health_question(),
+                self.attempt_timeout(),
+                probe,
+                false,
+            )
             .await;
+    }
+
+    /// REQ: OBS-011 (ADR-232) — one line when this upstream's breaker opens: which upstream,
+    /// why, and for how long it stays open. A breaker that is already open, and one a failed
+    /// probe opens again, add none: a line is an opening from closed.
+    fn note_opening(&self, opened: Option<Opened>, now: Instant) {
+        if let Some(o) = opened {
+            tracing::info!(
+                upstream = %self.name,
+                cause = o.cause.label(),
+                backoff_secs = o.backoff.as_secs(),
+                "upstream benched: its circuit breaker opened"
+            );
+            // REQ: UPS-002, UPS-006, UPS-008 (ADR-235) — when consecutive unexplained failures
+            // bench a DoQ upstream whose connection has shown no sign of life, close it now so
+            // the half-open probe opens a fresh connection instead of reusing the silent one.
+            if o.cause == OpenCause::Consecutive
+                && let Transport::Quic(doq) = &self.transport
+            {
+                doq.on_breaker_open(now);
+            }
+        }
+    }
+
+    /// Test helper: overrides DoQ silence eviction timings so rate-limit tests stay fast.
+    #[doc(hidden)]
+    pub fn set_doq_evict_timings(&self, silence_span: Duration, base_interval: Duration) {
+        if let Transport::Quic(doq) = &self.transport {
+            doq.set_evict_timings(silence_span, base_interval);
+        }
     }
 
     /// REQ: UPS-006, DNS-022 — a stub upstream's liveness: one of its servers answers the zone's
@@ -870,8 +917,35 @@ impl Upstream {
         q: &Question,
         timeout: Duration,
     ) -> Result<Vec<u8>, ExchangeError> {
+        self.attempt(q, timeout, false, false).await
+    }
+
+    /// REQ: UPS-006, DNS-011 (ADR-230) — [`Self::exchange`] for a question asked ahead of the one
+    /// that needs it (`speculative`): its failures are counted but don't count against the member
+    /// ([`Health::record_speculative_attempt`]).
+    pub(crate) async fn exchange_as(
+        &self,
+        q: &Question,
+        timeout: Duration,
+        speculative: bool,
+    ) -> Result<Vec<u8>, ExchangeError> {
+        self.attempt(q, timeout, false, speculative).await
+    }
+
+    /// [`Self::exchange`], for an active check that took the half-open probe (`probe`) or any
+    /// other attempt: when it started goes to the health record with its outcome, so that
+    /// attempts that ran together are counted once (ADR-232). `speculative`: see
+    /// [`Self::exchange_as`].
+    async fn attempt(
+        &self,
+        q: &Question,
+        timeout: Duration,
+        probe: bool,
+        speculative: bool,
+    ) -> Result<Vec<u8>, ExchangeError> {
         let start = Instant::now();
-        let result = self.exchange_inner(q, timeout).await;
+        let mut doq_conn_id = 0u64;
+        let result = self.exchange_inner(q, timeout, &mut doq_conn_id).await;
         // REQ: UPS-006, OBS-011 — what went wrong, not only that something did.
         let outcome = match &result {
             Ok(resp) => match summarize(resp).map_or(rcode::SERVFAIL, |s| s.rcode) {
@@ -892,7 +966,35 @@ impl Upstream {
         } else {
             start.elapsed().max(timeout)
         };
-        self.health.record_outcome(outcome, latency, Instant::now());
+        // REQ: UPS-006, DNS-011 (ADR-230, ADR-232) — one record of what the attempt came to, with
+        // when it ran; a question asked ahead tells it to the health tracker as such.
+        let finished = Finished {
+            outcome,
+            started: start,
+            ended: Instant::now(),
+            latency,
+            probe,
+        };
+        let opened = if speculative {
+            self.health.record_speculative_attempt(finished)
+        } else {
+            self.health.record_attempt(finished)
+        };
+        // REQ: UPS-002, UPS-006, UPS-008 (ADR-235) — only non-speculative timeouts on an
+        // acquired DoQ connection feed transport-silence eviction; success pays no lock or stat.
+        if outcome == Outcome::Timeout
+            && !speculative
+            && doq_conn_id != 0
+            && let Transport::Quic(doq) = &self.transport
+        {
+            doq.on_timeout(
+                doq_conn_id,
+                start,
+                finished.ended,
+                self.health.consecutive_failures(),
+            );
+        }
+        self.note_opening(opened, finished.ended);
         result
     }
 
@@ -903,6 +1005,7 @@ impl Upstream {
         &self,
         q: &Question,
         timeout: Duration,
+        doq_conn_id: &mut u64,
     ) -> Result<Vec<u8>, ExchangeError> {
         // DoH uses ID 0 (RFC 8484 §4.1, cache-friendly) and DoQ must (RFC 9250 §4.2.1); the
         // stream identifies the response.
@@ -935,7 +1038,7 @@ impl Upstream {
             .get()
             .filter(|_| !self.self_probe && !matches!(self.transport, Transport::Recursive(_)));
         let sent = observer.map(|_| std::time::SystemTime::now());
-        let result = self.send(query, id, timeout).await;
+        let result = self.send(query, id, timeout, doq_conn_id).await;
         if let (Some(obs), Some(sent)) = (observer, sent) {
             let addr = match &self.transport {
                 Transport::Plugin(..) => None,
@@ -963,6 +1066,7 @@ impl Upstream {
         query: &[u8],
         id: u16,
         timeout: Duration,
+        doq_conn_id: &mut u64,
     ) -> Result<Vec<u8>, ExchangeError> {
         let resp = match &self.transport {
             Transport::Udp { tcp, relay } => {
@@ -988,9 +1092,9 @@ impl Upstream {
             Transport::Https(doh) => {
                 timed(tokio::time::timeout(timeout, doh.exchange(query)).await)?
             }
-            Transport::Quic(doq) => {
-                timed(tokio::time::timeout(timeout, doq.exchange(query, timeout)).await)?
-            }
+            Transport::Quic(doq) => timed(
+                tokio::time::timeout(timeout, doq.exchange(query, timeout, doq_conn_id)).await,
+            )?,
             Transport::H3(h3) => timed(tokio::time::timeout(timeout, h3.exchange(query)).await)?,
             Transport::DnsCrypt(d) => d.exchange(query, timeout).await?,
             Transport::Recursive(r) => tokio::time::timeout(timeout, r.answer(query))
@@ -1246,5 +1350,145 @@ mod tests {
             got, want,
             "for each query: DO and CD asked, the header's flags, AD, and the OPT record's DO"
         );
+    }
+
+    async fn spawn_test_doq_relay(
+        srv_addr: SocketAddr,
+        down: Arc<std::sync::atomic::AtomicBool>,
+    ) -> SocketAddr {
+        use std::sync::atomic::Ordering;
+
+        let front = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let back = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        back.connect(srv_addr).await.unwrap();
+        let relay_addr = front.local_addr().unwrap();
+        let peer = Arc::new(std::sync::Mutex::new(None::<SocketAddr>));
+        {
+            let (tx, rx, client, drop_flag) = (
+                Arc::clone(&front),
+                Arc::clone(&back),
+                Arc::clone(&peer),
+                Arc::clone(&down),
+            );
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 65_536];
+                while let Ok((len, from)) = tx.recv_from(&mut buf).await {
+                    *client.lock().unwrap() = Some(from);
+                    if !drop_flag.load(Ordering::SeqCst) {
+                        let _ = rx.send(&buf[..len]).await;
+                    }
+                }
+            });
+        }
+        {
+            let (tx, rx, client, drop_flag) = (front, back, peer, down);
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 65_536];
+                while let Ok(len) = rx.recv(&mut buf).await {
+                    let to = *client.lock().unwrap();
+                    if let Some(to) = to
+                        && !drop_flag.load(Ordering::SeqCst)
+                    {
+                        let _ = tx.send_to(&buf[..len], to).await;
+                    }
+                }
+            });
+        }
+        relay_addr
+    }
+
+    /// REQ: UPS-002, UPS-006 (ADR-235) — speculative attempts (DNSSEC prefetch questions) do not
+    /// trigger DoQ transport-silence eviction even when the transport goes silent (negative N6).
+    #[tokio::test]
+    async fn ups_002_doq_speculative_timeouts_do_not_evict() {
+        use std::net::Ipv4Addr;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        use quinn::crypto::rustls::QuicServerConfig;
+        use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
+        use wayline_proto::{ResponseBuilder, parse_query};
+
+        let cert = rcgen::generate_simple_self_signed(vec!["dns.test".into()]).unwrap();
+        let der = cert.cert.der().clone();
+        let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der()));
+        let mut tls = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![der.clone()], key)
+        .unwrap();
+        tls.alpn_protocols = vec![b"doq".to_vec()];
+        let cfg =
+            quinn::ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tls).unwrap()));
+        let ep = quinn::Endpoint::server(cfg, "127.0.0.1:0".parse().unwrap()).unwrap();
+        let srv_addr = ep.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Some(incoming) = ep.accept().await {
+                tokio::spawn(async move {
+                    let Ok(conn) = incoming.await else { return };
+                    while let Ok((mut send, mut recv)) = conn.accept_bi().await {
+                        tokio::spawn(async move {
+                            let Ok(data) = recv.read_to_end(70_000).await else {
+                                return;
+                            };
+                            let req = parse_query(&data[2..]).unwrap();
+                            let mut out = [0u8; 512];
+                            let mut bld =
+                                ResponseBuilder::new(&req, &mut out, rcode::NOERROR).unwrap();
+                            bld.answer_a(300, Ipv4Addr::new(192, 0, 2, 1)).unwrap();
+                            let len = bld.finish(None).unwrap();
+                            let mut framed = u16::try_from(len).unwrap().to_be_bytes().to_vec();
+                            framed.extend_from_slice(&out[..len]);
+                            let _ = send.write_all(&framed).await;
+                            let _ = send.finish();
+                        });
+                    }
+                });
+            }
+        });
+
+        let down = Arc::new(AtomicBool::new(false));
+        let relay_addr = spawn_test_doq_relay(srv_addr, Arc::clone(&down)).await;
+        let endpoint = Endpoint::parse(&format!("quic://{relay_addr}")).unwrap();
+        let opts = UpstreamOptions {
+            timeout: Duration::from_secs(2),
+            tls_server_name: Some("dns.test".into()),
+            ..UpstreamOptions::default()
+        };
+        let tls_opts = TlsOptions {
+            extra_roots: vec![der],
+        };
+        let up = Upstream::build(1, "doq-spec", endpoint, &opts, &tls_opts).unwrap();
+        up.set_doq_evict_timings(Duration::from_millis(100), Duration::from_millis(200));
+
+        let q = Question {
+            name: NameBuf::from_presentation("example.com").unwrap(),
+            qtype: wayline_proto::rtype::A,
+            qclass: 1,
+            dnssec_ok: false,
+            checking_disabled: false,
+            client_subnet: 0,
+        };
+        assert!(up.exchange(&q, Duration::from_secs(2)).await.is_ok());
+
+        down.store(true, Ordering::SeqCst);
+        for _ in 0..4 {
+            let res = up.exchange_as(&q, Duration::from_millis(150), true).await;
+            assert!(matches!(res, Err(ExchangeError::Timeout)), "{res:?}");
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let snap = up.connections().snapshot();
+        assert_eq!(
+            snap.opened, 1,
+            "speculative timeouts must not evict: {snap:?}"
+        );
+        assert_eq!(snap.live, 1, "connection stays live: {snap:?}");
+        let unanswered_idx = crate::conn::Close::ALL
+            .iter()
+            .position(|c| *c == crate::conn::Close::Unanswered)
+            .unwrap();
+        assert_eq!(snap.closed[unanswered_idx], 0, "{snap:?}");
     }
 }

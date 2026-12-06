@@ -275,7 +275,9 @@ fn router_mac_of(
     if !clients.router_macs() {
         return None;
     }
-    let b = crate::devices::router_bindings(own, peers);
+    // REQ: FLT-006, FLT-005 (ADR-220) — as the table is built: inside a network that a group with
+    // `nodes` lists, no router's MAC is offered.
+    let b = crate::devices::router_bindings_for(own, peers, &clients.site_scoped_networks());
     if let Some(mac) = b.own.get(&v4) {
         return Some((*mac, "router", false));
     }
@@ -470,6 +472,288 @@ impl ApiBackend {
                     by.into_iter().collect()
                 })
             }
+        }
+    }
+
+    /// REQ: OBS-041 (ADR-225, ADR-227) — reads distinct-clients counts (and optional base64
+    /// sketches) from the in-memory ring first (short lock) and `rollups.db` only for slots older
+    /// than the ring (or hour counts for 7-day reads). Caller enforces the live privacy serve gate.
+    #[allow(clippy::too_many_lines)] // 5-minute slot path and 7-day hour path side by side
+    fn read_client_sets(
+        &self,
+        q: &wayline_api::health_overview::parts::ClientSetsQuery,
+    ) -> wayline_api::health_overview::parts::PartClients {
+        use std::collections::BTreeMap;
+
+        use wayline_api::health_overview::clients::encode_set;
+        use wayline_api::health_overview::parts::{
+            LastClientSlot, PART_CLIENT_SLOTS, PartClients,
+        };
+        use wayline_telemetry::clients::{
+            MAX_CLIENTS, SetBody, Sketch, encode_section, flags, parse_section, split_section,
+        };
+        use wayline_telemetry::last_hour::SLOT_S;
+
+        struct SlotRow {
+            n: u32,
+            flags: u8,
+            section: Option<Vec<u8>>,
+        }
+
+        let max_clients = u32::try_from(MAX_CLIENTS).unwrap_or(4_096);
+        let is_hour = q.step == Step::Hour;
+        let slot_step = if is_hour { 3600 } else { SLOT_S };
+        let first_slot_s = q.from_s - q.from_s % slot_step;
+        let end_slot_s = q.to_s;
+        let count = usize::try_from(
+            end_slot_s
+                .saturating_sub(first_slot_s)
+                .saturating_add(slot_step - 1)
+                / slot_step,
+        )
+        .unwrap_or(PART_CLIENT_SLOTS)
+        .min(if is_hour { 168 } else { PART_CLIENT_SLOTS });
+
+        // Short lock on the telemetry aggregates: copy only the needed closed slots and flags.
+        let (no_key, oldest_mem_slot, newest_mem, mem_slots) = {
+            let agg = self.src.pipeline.telemetry.aggregates();
+            let cs = agg.client_slots();
+            let no_key = cs.no_key();
+            let oldest = cs.closed().next().map(|c| c.slot.saturating_mul(SLOT_S));
+            let newest = cs.closed().last().cloned();
+            let in_range: Vec<_> = cs
+                .closed()
+                .filter(|c| {
+                    let s = c.slot.saturating_mul(SLOT_S);
+                    s >= first_slot_s && s < end_slot_s
+                })
+                .cloned()
+                .collect();
+            (no_key, oldest, newest, in_range)
+        };
+
+        let last_from_closed = |c: &wayline_telemetry::client_slots::ClosedSlot| {
+            let fl = split_section(&c.section).map_or(0, |(sec, _)| sec.flags);
+            LastClientSlot {
+                slot_s: c.slot.saturating_mul(SLOT_S),
+                n: c.n.min(max_clients),
+                flags: fl,
+                set: if q.last_set {
+                    encode_set(&c.section)
+                } else {
+                    String::new()
+                },
+            }
+        };
+
+        let db = self.src.rollups.as_ref();
+        let why = no_key.then(|| "no_key".to_owned());
+
+        if is_hour {
+            // 7-day plan: hour counts from `rollup_hour`, overlaid with in-memory closed slots for
+            // hours not yet in the database. Never sends per-hour sketches.
+            let mut by_hour: BTreeMap<u64, (u32, u8)> = BTreeMap::new();
+            if let Some(d) = db {
+                match d.client_counts(Level::Hour, first_slot_s, end_slot_s) {
+                    Ok(rows) => {
+                        for (start, set) in rows {
+                            let h = start - start % 3600;
+                            by_hour.insert(h, (set.estimate().min(max_clients), set.flags));
+                        }
+                    }
+                    Err(e) => crate::rollup_errors::client_set_read_failed(&e),
+                }
+            }
+            // Group in-memory closed slots by hour to cover hours not yet flushed or when DB is off.
+            let mut mem_hours: BTreeMap<u64, (BTreeMap<u16, Sketch>, u8)> = BTreeMap::new();
+            for c in &mem_slots {
+                let h = c.slot.saturating_mul(SLOT_S);
+                let h = h - h % 3600;
+                if let Some(parsed) = parse_section(&c.section)
+                    && let SetBody::Sketch(sk) = parsed.body
+                {
+                    let entry = mem_hours.entry(h).or_default();
+                    entry.0.entry(parsed.kid).or_default().union(&sk);
+                    entry.1 |= parsed.flags;
+                }
+            }
+            for (h, (by_kid, mut fl)) in mem_hours {
+                if by_hour.contains_key(&h) {
+                    continue;
+                }
+                if by_kid.len() > 1 {
+                    fl |= flags::OR_MORE;
+                }
+                let best = by_kid
+                    .values()
+                    .map(|sk| sk.estimate().min(max_clients))
+                    .max()
+                    .unwrap_or(0);
+                by_hour.insert(h, (best, fl));
+            }
+
+            let mut n = vec![0u32; count];
+            let mut st = vec![0u8; count];
+            let mut fls = vec![0u8; count];
+            for (i, ((nv, sv), fv)) in n
+                .iter_mut()
+                .zip(st.iter_mut())
+                .zip(fls.iter_mut())
+                .enumerate()
+            {
+                let h = first_slot_s.saturating_add((i as u64).saturating_mul(3600));
+                if let Some(&(est, fl)) = by_hour.get(&h) {
+                    *nv = est;
+                    *fv = fl & flags::KNOWN;
+                    *sv = if (fl & flags::LOWER_BOUND) != 0 { 2 } else { 1 };
+                }
+            }
+
+            let last = newest_mem.as_ref().map(last_from_closed).or_else(|| {
+                let d = db?;
+                match d.client_sets(end_slot_s.saturating_sub(3600), end_slot_s) {
+                    Ok(found) => {
+                        if found.damaged > 0 {
+                            crate::rollup_errors::damaged_sets(
+                                u64::try_from(found.damaged).unwrap_or(u64::MAX),
+                            );
+                        }
+                        found.sets.into_iter().last().map(|(s, stored)| {
+                            let set = if q.last_set
+                                && let SetBody::Sketch(sk) = &stored.body
+                            {
+                                encode_set(&encode_section(stored.kid, stored.flags, sk))
+                            } else {
+                                String::new()
+                            };
+                            LastClientSlot {
+                                slot_s: s - s % SLOT_S,
+                                n: stored.estimate().min(max_clients),
+                                flags: stored.flags & flags::KNOWN,
+                                set,
+                            }
+                        })
+                    }
+                    Err(e) => {
+                        crate::rollup_errors::client_set_read_failed(&e);
+                        None
+                    }
+                }
+            });
+
+            return PartClients {
+                step_s: 3600,
+                first_slot_s,
+                n,
+                st,
+                flags: fls,
+                sets: Vec::new(),
+                thinned: false,
+                last,
+                why,
+            };
+        }
+
+        // 5-minute slot plan (1 h, 6 h, 24 h): memory ring first, then `client_set` only for
+        // slots strictly older than the ring.
+        let mut by_slot: BTreeMap<u64, SlotRow> = BTreeMap::new();
+        let db_to = oldest_mem_slot.map_or(end_slot_s, |m| end_slot_s.min(m));
+        if first_slot_s < db_to
+            && let Some(d) = db
+        {
+            match d.client_sets(first_slot_s, db_to) {
+                Ok(found) => {
+                    if found.damaged > 0 {
+                        crate::rollup_errors::damaged_sets(
+                            u64::try_from(found.damaged).unwrap_or(u64::MAX),
+                        );
+                    }
+                    for (start, stored) in found.sets {
+                        let s = start - start % SLOT_S;
+                        let sec = if (q.series_sets || q.last_set)
+                            && let SetBody::Sketch(sk) = &stored.body
+                        {
+                            Some(encode_section(stored.kid, stored.flags, sk))
+                        } else {
+                            None
+                        };
+                        by_slot.insert(
+                            s,
+                            SlotRow {
+                                n: stored.estimate().min(max_clients),
+                                flags: stored.flags & flags::KNOWN,
+                                section: sec,
+                            },
+                        );
+                    }
+                }
+                Err(e) => crate::rollup_errors::client_set_read_failed(&e),
+            }
+        }
+        for c in &mem_slots {
+            let s = c.slot.saturating_mul(SLOT_S);
+            let fl = split_section(&c.section).map_or(0, |(sec, _)| sec.flags);
+            by_slot.insert(
+                s,
+                SlotRow {
+                    n: c.n.min(max_clients),
+                    flags: fl & flags::KNOWN,
+                    section: (q.series_sets || q.last_set).then(|| c.section.to_vec()),
+                },
+            );
+        }
+
+        let mut n = vec![0u32; count];
+        let mut st = vec![0u8; count];
+        let mut fls = vec![0u8; count];
+        let mut sets = if q.series_sets {
+            vec![String::new(); count]
+        } else {
+            Vec::new()
+        };
+        for i in 0..count {
+            let s = first_slot_s.saturating_add((i as u64).saturating_mul(SLOT_S));
+            if let Some(row) = by_slot.get(&s) {
+                n[i] = row.n;
+                fls[i] = row.flags;
+                st[i] = if (row.flags & flags::LOWER_BOUND) != 0 {
+                    2
+                } else {
+                    1
+                };
+                if q.series_sets
+                    && let Some(sec) = &row.section
+                {
+                    sets[i] = encode_set(sec);
+                }
+            }
+        }
+        if sets.iter().all(String::is_empty) {
+            sets.clear();
+        }
+        let last = newest_mem.as_ref().map(last_from_closed).or_else(|| {
+            by_slot.iter().next_back().map(|(&s, row)| LastClientSlot {
+                slot_s: s,
+                n: row.n,
+                flags: row.flags,
+                set: if q.last_set {
+                    row.section.as_deref().map(encode_set).unwrap_or_default()
+                } else {
+                    String::new()
+                },
+            })
+        });
+
+        PartClients {
+            step_s: SLOT_S,
+            first_slot_s,
+            n,
+            st,
+            flags: fls,
+            sets,
+            thinned: false,
+            last,
+            why,
         }
     }
 
@@ -687,9 +971,9 @@ fn qlog_filter(q: &QueryParams, from_us: u64, to_us: u64) -> Result<qlog::Filter
         None => None,
         Some(c) => Some(mapped(c.parse::<IpAddr>().map_err(|_| {
             Problem::invalid(format!(
-                "`client`: `{c}` is not an IP address or a Kubernetes workload"
+                "`client`: `{c}` is not an IP address, the name of a device, or a Kubernetes workload"
             ))
-            .hint("Give an address, or a workload as namespace/kind/name (GET /api/v1/kubernetes/workloads).")
+            .hint("Give an address, a device's name as the Clients page shows it (GET /api/v1/clients), or a workload as namespace/kind/name (GET /api/v1/kubernetes/workloads).")
         })?)),
     };
     let status = csv(q.status.as_ref())
@@ -803,6 +1087,154 @@ impl ApiBackend {
         Ok(self.src.identify.get(&addr))
     }
 
+    /// REQ: OBS-003, OBS-025, AGT-004 (ADR-229) — the filter of a search whose `client` is not an
+    /// address but names a configured device (see [`ApiBackend::device_search`]), and whether more
+    /// addresses were left out. `None` for any other search. The filter has no address when the
+    /// device has none to search at on this node.
+    fn device_filter(
+        &self,
+        q: &QueryParams,
+        from_us: u64,
+        to_us: u64,
+    ) -> Result<Option<(qlog::Filter, bool)>, Problem> {
+        let Some(name) = q.client.as_deref().filter(|c| c.parse::<IpAddr>().is_err()) else {
+            return Ok(None);
+        };
+        let Some((keys, truncated)) = self.device_search(name, q.group.as_deref())? else {
+            return Ok(None);
+        };
+        let mut plain = q.clone();
+        plain.client = None;
+        let mut filter = qlog_filter(&plain, from_us, to_us)?;
+        filter.client_any = keys;
+        Ok(Some((filter, truncated)))
+    }
+
+    /// REQ: OBS-003, OBS-025, AGT-004 (ADR-229) — a configured device named as the `client` of a
+    /// query-log search (in any case): the addresses it is looked up at ([`DeviceLookup`]), as the
+    /// query log keys them, at most [`MAX_DEVICE_ADDRESSES`] of them, and whether more were left
+    /// out. `None` for a name no device has and, when the search is for a `group`, for a device that
+    /// is not in it (as the device list narrows a restricted token's view): the name is then refused
+    /// as any other, so a token learns of no device outside its group. At query-log privacy level
+    /// 2 and above, which hide clients, a device's name is a 422 (`privacy_level`): a page of no
+    /// rows would read as "no queries". A device with no address to search at on THIS node (a
+    /// network alone, or a MAC this node's table does not give it: the kernel's entries are per
+    /// network segment) has no addresses here, which is not an error of the node: the page says so
+    /// (`client_unresolved`) and the route answers 404 only when no node had one.
+    fn device_search(
+        &self,
+        name: &str,
+        group: Option<&str>,
+    ) -> Result<Option<DeviceSearch>, Problem> {
+        let cfg = self.src.config.load();
+        let Some(c) = cfg
+            .client
+            .iter()
+            .find(|c| c.name.as_str().eq_ignore_ascii_case(name))
+        else {
+            return Ok(None);
+        };
+        if let Some(g) = group
+            && !device_in_group(&self.src.pipeline.current().policy.clients, c, g)
+        {
+            return Ok(None);
+        }
+        let privacy = cfg.telemetry.qlog.privacy_level;
+        if privacy >= 2 {
+            return Err(Problem::new(
+                wayline_api::problem::Code::PrivacyLevel,
+                format!("the query log's privacy level ({privacy}) hides devices"),
+            )
+            .hint("The network's heatmap and flow work at every level."));
+        }
+        let mut keys = DeviceLookup::new(&self.src, [c]).keys(c);
+        let truncated = keys.len() > MAX_DEVICE_ADDRESSES;
+        keys.truncate(MAX_DEVICE_ADDRESSES);
+        Ok(Some((keys, truncated)))
+    }
+
+    /// REQ: OBS-025, FLT-006, CLU-002 (ADR-211, ADR-229) — the configured devices, each looked up
+    /// at its address keys, else (a device named only by its MAC) where the MAC table recognizes it
+    /// now, by ONE pass over the table for the whole read. With `want_lookups`, also, for each
+    /// device named only by its MAC that has no identity at those addresses, the addresses (what
+    /// the cluster's page asks the other nodes about); the map is built only then.
+    fn devices(
+        &self,
+        want_lookups: bool,
+    ) -> (
+        Vec<ClientInfo>,
+        std::collections::HashMap<String, Vec<String>>,
+    ) {
+        let managed = managed_names(&self.src);
+        let state = self.src.pipeline.current();
+        let clients = &state.policy.clients;
+        // REQ: OBS-025 — what each named device looks like (its first address seen).
+        let identities: std::collections::HashMap<String, wayline_api::model::DeviceIdentity> =
+            self.src
+                .identify
+                .list()
+                .into_iter()
+                .map(|i| (i.client.clone(), i))
+                .collect();
+        let cfg = self.src.config.load();
+        let lookup = DeviceLookup::new(&self.src, cfg.client.iter());
+        let mut looked_up = std::collections::HashMap::new();
+        let mut rows = Vec::with_capacity(cfg.client.len());
+        for c in &cfg.client {
+            let mut info = client_info(c, &managed);
+            // ADR-050 — a device without its own groups takes its network's.
+            let (effective, from, by_site) = effective_groups(clients, c);
+            info.effective_groups = effective;
+            from.clone_into(&mut info.groups_from);
+            info.groups_by_site = by_site;
+            // REQ: OBS-025, FLT-006 (ADR-211) — at its address keys, else (a device named only
+            // by its MAC) where the MAC table recognizes it now.
+            let (keys, by_address) = lookup.lookup(c);
+            let addrs: Vec<String> = keys
+                .into_iter()
+                .map(wayline_telemetry::agg::client_text)
+                .collect();
+            info.identity = addrs.iter().find_map(|a| identities.get(a).cloned());
+            // A device with an address key is never looked up by name again: only one named by its
+            // MAC alone has anything to say.
+            if want_lookups && info.identity.is_none() && !by_address && !addrs.is_empty() {
+                looked_up.insert(c.name.to_string(), addrs);
+            }
+            rows.push(info);
+        }
+        (rows, looked_up)
+    }
+
+    /// REQ: FLT-017 — the addresses a Kubernetes workload held in the window, as the filter's
+    /// client set (the newest [`MAX_WORKLOAD_ADDRESSES`]), and whether more were left out. Held
+    /// none: the filter matches no row (no address is a key).
+    fn workload_addresses(
+        &self,
+        text: &str,
+        from_us: u64,
+        to_us: u64,
+        filter: &mut qlog::Filter,
+    ) -> bool {
+        let until_s = if to_us == 0 {
+            u64::MAX
+        } else {
+            to_us / 1_000_000 + 1
+        };
+        let mut ips =
+            self.src
+                .pipeline
+                .workloads
+                .load()
+                .addresses_of(text, from_us / 1_000_000, until_s);
+        let truncated = ips.len() > MAX_WORKLOAD_ADDRESSES;
+        ips.truncate(MAX_WORKLOAD_ADDRESSES);
+        filter.client_any = ips.into_iter().map(mapped).collect();
+        if filter.client_any.is_empty() {
+            filter.client_ip = Some(wayline_telemetry::workload::key(text));
+        }
+        truncated
+    }
+
     /// A page of this node's query logs: `logs` says which (REQ: CLU-007, ADR-055; OBS-028,
     /// ADR-219).
     fn search_logs(
@@ -841,37 +1273,35 @@ impl ApiBackend {
             .client
             .as_deref()
             .and_then(|c| crate::kubernetes::workload_ref(c, &self.src.pipeline.workloads.load()));
-        let mut filter = match &workload {
-            Some(_) => {
+        // REQ: OBS-003, OBS-025, AGT-004 (ADR-229) — `client` may name a configured device: the
+        // search covers every address it is looked up at (up to `MAX_DEVICE_ADDRESSES`).
+        let device = match &workload {
+            None => self.device_filter(q, from_us, to_us)?,
+            Some(_) => None,
+        };
+        let unresolved = device.as_ref().is_some_and(|d| d.0.client_any.is_empty());
+        let (mut filter, mut client_truncated) = match (device, &workload) {
+            (Some(found), _) => found,
+            (None, Some(_)) => {
                 let mut plain = q.clone();
                 plain.client = None;
-                qlog_filter(&plain, from_us, to_us)?
+                (qlog_filter(&plain, from_us, to_us)?, false)
             }
-            None => qlog_filter(q, from_us, to_us)?,
+            (None, None) => (qlog_filter(q, from_us, to_us)?, false),
         };
-        let mut client_truncated = false;
         if let Some(text) = &workload {
-            let until_s = if to_us == 0 {
-                u64::MAX
-            } else {
-                to_us / 1_000_000 + 1
-            };
-            let mut ips =
-                self.src
-                    .pipeline
-                    .workloads
-                    .load()
-                    .addresses_of(text, from_us / 1_000_000, until_s);
-            client_truncated = ips.len() > MAX_WORKLOAD_ADDRESSES;
-            ips.truncate(MAX_WORKLOAD_ADDRESSES);
-            filter.client_any = ips.into_iter().map(mapped).collect();
-            if filter.client_any.is_empty() {
-                // Nothing held by it in the window: match no row (no address is a key).
-                filter.client_ip = Some(wayline_telemetry::workload::key(text));
-            }
+            client_truncated = self.workload_addresses(text, from_us, to_us, &mut filter);
         }
         if let Some(g) = &q.group {
             filter.group = Some(self.group_index(g)?);
+        }
+        // REQ: OBS-003, CLU-002 (ADR-229) — a device with no address to search at here: no rows, and
+        // the page says so (the route answers 404 if no node that answered had one).
+        if unresolved {
+            return Ok(QueryPage {
+                client_unresolved: true,
+                ..QueryPage::default()
+            });
         }
         let plain_cursor = || match &q.cursor {
             None => Ok(None),
@@ -886,10 +1316,11 @@ impl ApiBackend {
                 let Some((_, d)) = one.pop() else {
                     return Ok(QueryPage::default());
                 };
-                self.search_dir(&d, &filter, limit, plain_cursor()?, None)?
+                // Another node's rows: never named by this node's history (ADR-231).
+                self.search_dir(&d, &filter, limit, plain_cursor()?, None, false)?
             }
             _ if shipped.is_empty() => {
-                self.search_dir(&dir, &filter, limit, plain_cursor()?, None)?
+                self.search_dir(&dir, &filter, limit, plain_cursor()?, None, true)?
             }
             _ => self.search_with_shipped(&filter, limit, q.cursor.as_deref(), dir, shipped)?,
         };
@@ -911,7 +1342,9 @@ impl ApiBackend {
         Ok(page)
     }
 
-    /// One query-log directory, as an API page. `node` labels its rows (shipped logs).
+    /// One query-log directory, as an API page. `node` labels its rows (shipped logs). `own`: it is
+    /// this node's own `qlog/`, whose rows this node's history can name (REQ: OBS-001, API-010;
+    /// ADR-231); `node` isn't the signal, a log shipped here is read unlabelled too.
     fn search_dir(
         &self,
         dir: &Path,
@@ -919,6 +1352,7 @@ impl ApiBackend {
         limit: usize,
         cursor: Option<qlog::Cursor>,
         node: Option<&str>,
+        own: bool,
     ) -> Result<QueryPage, Problem> {
         let opts = qlog::Options {
             threads: std::thread::available_parallelism().map_or(1, |n| n.get().min(4)),
@@ -931,18 +1365,37 @@ impl ApiBackend {
         let groups = policy.clients.groups();
         let quick = Arc::clone(&policy.quick);
         let schedules = self.src.pipeline.schedules.load().names.clone();
+        // REQ: OBS-001, OBS-003, API-010 (ADR-231) — a row of this node's own log is named by the device
+        // its `client_ref` was at its time (this node's history), then by that device's current name;
+        // `client` stays the address the query came from. Not for a log shipped here, and not at privacy
+        // level 2 and above.
+        let row_names = if own && !page.rows.is_empty() {
+            crate::client_ids::RowNames::of(
+                &self.src.client_history,
+                &policy.clients,
+                self.src.config.load().telemetry.qlog.privacy_level,
+            )
+        } else {
+            None
+        };
         let items = page
             .rows
             .iter()
             .map(|r| {
                 let (list, rule) = rule_labels(r.rule, &lists, &quick, &schedules);
+                let device = row_names
+                    .as_ref()
+                    .and_then(|n| n.name(r.client_ref, r.ts_us));
                 QueryRow {
                     time: format_us(r.ts_us),
                     ts_unix_micros: r.ts_us,
                     client: wayline_telemetry::agg::client_text(r.client_ip),
                     // REQ: API-010 — names are resolved now, from the address, so naming or
                     // renaming a device relabels its history without rewriting the log.
-                    client_name: device_name_at(&self.src, r.client_ip, r.ts_us / 1_000_000),
+                    client_name: device
+                        .map(str::to_owned)
+                        .or_else(|| device_name_at(&self.src, r.client_ip, r.ts_us / 1_000_000)),
+                    by_client_id: device.is_some(),
                     node: node.map(str::to_owned),
                     group: groups.get(usize::from(r.group)).map(|g| g.name.to_string()),
                     name: r.name.clone(),
@@ -970,6 +1423,7 @@ impl ApiBackend {
             },
             missing_nodes: Vec::new(),
             client_truncated: false,
+            client_unresolved: false,
         })
     }
 
@@ -1000,7 +1454,8 @@ impl ApiBackend {
             };
             let mut f = filter.clone();
             f.to_us = to;
-            let page = self.search_dir(&dir, &f, limit, None, label.as_deref())?;
+            // The first source is this node's own log; the others were shipped here (ADR-231).
+            let page = self.search_dir(&dir, &f, limit, None, label.as_deref(), key == "self")?;
             pages.push(NodePage {
                 node: key,
                 label: self.own_site(),
@@ -1008,7 +1463,7 @@ impl ApiBackend {
                 asked: limit,
             });
         }
-        Ok(federation::merge_queries(pages, limit, &prev))
+        Ok(federation::merge_queries(pages, limit, &prev, filter.to_us))
     }
 
     /// A cluster node's site (else its ID), for labelling shipped rows.
@@ -1093,7 +1548,10 @@ impl Backend for ApiBackend {
             listeners: cfg
                 .listen
                 .iter()
-                .map(|l| format!("{}://{}", label(&l.proto), l.addr))
+                .map(|l| match &l.interface {
+                    Some(iface) => format!("{}://{} ({iface})", label(&l.proto), l.addr),
+                    None => format!("{}://{}", label(&l.proto), l.addr),
+                })
                 .collect(),
             query_log: self.src.qlog.is_some(),
             filter_snapshot: snap.as_ref().map(|s| s.manifest.version),
@@ -1147,6 +1605,11 @@ impl Backend for ApiBackend {
                             "Remove them from this node's file, or mark records that should stay on this node with node_only = true.".to_owned()
                         }),
                     });
+                    v.healthy = v.checks.iter().all(|c| c.ok);
+                }
+                // REQ: FLT-005 (ADR-220) — the sites groups name, and the nodes at them.
+                if let Some(check) = crate::site_scope::check(&cfg, &v.nodes, c.is_primary()) {
+                    v.checks.push(check);
                     v.healthy = v.checks.iter().all(|c| c.ok);
                 }
                 v.conflicts = crate::replication::conflicts(&cfg)
@@ -1524,7 +1987,7 @@ impl Backend for ApiBackend {
                 .collect::<Vec<_>>()
         };
         drop(agg);
-        Ok(self.top_items(kind, tops))
+        Ok(self.top_items_in(kind, tops, Some(group)))
     }
 
     // REQ: OBS-004 (ADR-160) — a top list over a window: the stored hours (`hour_top`) plus
@@ -1688,34 +2151,50 @@ impl Backend for ApiBackend {
             .aggregates()
             .last_hour_counts(now);
         let ids = self.id_names();
+        // The row, and whether the groups it lists are the ones each site gives it.
         let item = |(ip, count): ([u8; 16], u64)| {
             let key = wayline_telemetry::agg::client_text(ip);
-            let (name, groups) = self.client_labels_with(&ids, TopKind::Clients, &key);
+            let (name, groups, by_site) = self.client_labels_site(&ids, TopKind::Clients, &key);
             // REQ: OBS-001, API-010 (ADR-218) — a client-ID device by its name, never its key.
             let (key, by_client_id) = shown_client(&ids, ip)?;
-            Some(TopItem {
-                key,
-                name,
-                groups,
-                count,
-                error_bound: 0,
-                // The rolling hour keeps one count per client, no split by status.
-                by_status: None,
-                by_client_id,
-            })
+            Some((
+                TopItem {
+                    key,
+                    name,
+                    groups,
+                    count,
+                    error_bound: 0,
+                    // The rolling hour keeps one count per client, no split by status.
+                    by_status: None,
+                    by_client_id,
+                },
+                by_site,
+            ))
         };
         Ok(match group {
             // Ranked first, so only the kept ones are labelled.
             None => wayline_telemetry::last_hour::rank(counts, limit)
                 .into_iter()
                 .filter_map(item)
+                .map(|(t, _)| t)
                 .collect(),
             // A client's group needs its labels, so every client is labelled, then ranked.
+            // REQ: FLT-005, AGT-004 (ADR-220) — a row is in the group's list when the group it gets
+            // is that group; a row whose group depends on the site is in it only when every site
+            // gives it that group (the rule the Clients page follows for a token restricted to a
+            // group), never because of the first site's.
             Some(g) => {
                 let mut v: Vec<TopItem> = counts
                     .into_iter()
                     .filter_map(item)
-                    .filter(|t| t.groups.first().is_some_and(|f| f == g))
+                    .filter(|(t, by_site)| {
+                        if *by_site {
+                            !t.groups.is_empty() && t.groups.iter().all(|x| x == g)
+                        } else {
+                            t.groups.first().is_some_and(|f| f == g)
+                        }
+                    })
+                    .map(|(t, _)| t)
                     .collect();
                 v.sort_unstable_by(|a, b| b.count.cmp(&a.count).then(a.key.cmp(&b.key)));
                 v.truncate(limit);
@@ -1789,6 +2268,7 @@ impl Backend for ApiBackend {
                     ts_unix_micros: e.ts_us,
                     client: wayline_telemetry::agg::client_text(e.client_ip),
                     client_name: device_name(&src, e.client_ip),
+                    by_client_id: false,
                     group: groups.get(usize::from(e.group)).cloned(),
                     name: wayline_telemetry::event::dotted(&t.name),
                     qtype: qtype_name(e.qtype),
@@ -1893,6 +2373,7 @@ impl Backend for ApiBackend {
             client,
             mac,
             client_id: None,
+            site: p.site.as_deref().filter(|s| !s.is_empty()),
         };
         let cfg = self.src.config.load();
         let e = self
@@ -1914,6 +2395,8 @@ impl Backend for ApiBackend {
                 device: e.client.device,
                 identified_by: e.client.identified_by.to_owned(),
                 groups: e.client.groups,
+                site: e.client.site,
+                groups_by_site: e.client.groups_by_site,
                 workload: e
                     .client
                     .workload
@@ -2101,6 +2584,7 @@ impl Backend for ApiBackend {
             .enumerate()
             .map(|(i, g)| GroupInfo {
                 networks: g.networks.iter().map(ToString::to_string).collect(),
+                nodes: Vec::new(),
                 color: g
                     .color
                     .as_deref()
@@ -2155,36 +2639,20 @@ impl Backend for ApiBackend {
     }
 
     fn clients(&self) -> Vec<ClientInfo> {
-        let managed = managed_names(&self.src);
-        let state = self.src.pipeline.current();
-        let clients = &state.policy.clients;
-        // REQ: OBS-025 — what each named device looks like (its first address seen).
-        let identities: std::collections::HashMap<String, wayline_api::model::DeviceIdentity> =
-            self.src
-                .identify
-                .list()
-                .into_iter()
-                .map(|i| (i.client.clone(), i))
-                .collect();
-        self.src
-            .config
-            .load()
-            .client
-            .iter()
-            .map(|c| {
-                let mut info = client_info(c, &managed);
-                // ADR-050 — a device without its own groups takes its network's.
-                let (effective, from) = effective_groups(clients, c);
-                info.effective_groups = effective;
-                from.clone_into(&mut info.groups_from);
-                // REQ: OBS-025, FLT-006 (ADR-211) — at its address keys, else (a device named only
-                // by its MAC) where the MAC table recognizes it now.
-                info.identity = device_lookup_addresses(&self.src, c)
-                    .into_iter()
-                    .find_map(|a| identities.get(&a).cloned());
-                info
-            })
-            .collect()
+        self.devices(false).0
+    }
+
+    // REQ: OBS-025, FLT-006, CLU-002 (ADR-211, ADR-229) — the devices, each looked up by one pass
+    // over the MAC table for the whole read; for a device with no identity at the addresses it is
+    // looked up at, those addresses (what the cluster's page asks the other nodes about).
+    fn clients_and_lookups(
+        &self,
+    ) -> (
+        Vec<ClientInfo>,
+        Option<std::collections::HashMap<String, Vec<String>>>,
+    ) {
+        let (rows, looked_up) = self.devices(true);
+        (rows, Some(looked_up))
     }
 
     // REQ: OBS-025 (T13.3)
@@ -2592,6 +3060,19 @@ impl Backend for ApiBackend {
         self.src.probes.results()
     }
 
+    fn network_interfaces(&self) -> Vec<wayline_api::model::NetworkInterface> {
+        wayline_net::interfaces()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|i| wayline_api::model::NetworkInterface {
+                name: i.name,
+                up: i.up,
+                loopback: i.loopback,
+                addrs: i.addrs.into_iter().map(|ip| ip.to_string()).collect(),
+            })
+            .collect()
+    }
+
     // REQ: OBS-018 (ADR-109)
     fn shadow_lists(&self) -> Vec<wayline_api::model::ShadowListStats> {
         self.src
@@ -2660,6 +3141,16 @@ impl Backend for ApiBackend {
             // REQ: OBS-040 (ADR-225) — its history store failing.
             history: crate::rollup_errors::unavailable_now(),
         });
+        // REQ: FLT-005, CLU-002 (ADR-220) — its groups follow another site than `[cluster] site` says.
+        reasons.extend(crate::site_scope::reasons(
+            &self.src.config.load(),
+            &self.src.pipeline.current().policy.clients,
+        ));
+        // REQ: CLU-009 (ADR-233) — an empty `WAYLINE_CLUSTER_SITE`.
+        reasons.extend(crate::site_scope::env_reasons(
+            crate::site_scope::site_env(),
+            &self.src.config.load(),
+        ));
         // REQ: OPS-010 — a standalone node in maintenance leaves its own conditions out (in a
         // cluster, the federated health does it from every node's heartbeats).
         let mut maintenance = Vec::new();
@@ -2701,6 +3192,20 @@ impl Backend for ApiBackend {
         q: &wayline_api::health_overview::parts::PartQuery,
     ) -> Result<wayline_api::health_overview::parts::OverviewPart, Problem> {
         Ok(crate::health_overview::part(&self.src, self, q).0)
+    }
+
+    // REQ: OBS-041 (ADR-225, ADR-227) — this node's distinct-clients counts and (for cluster
+    // merges up to 24 h) keyed sketches, read from memory first (short lock) and `rollups.db`
+    // only for slots older than the memory ring (or hour counts for 7 d). Live serve gate:
+    // returns `None` immediately at privacy level 2 and above without reading memory or disk.
+    fn client_sets(
+        &self,
+        q: &wayline_api::health_overview::parts::ClientSetsQuery,
+    ) -> Option<wayline_api::health_overview::parts::PartClients> {
+        if self.src.config.load().telemetry.qlog.privacy_level >= 2 {
+            return None;
+        }
+        Some(self.read_client_sets(q))
     }
 
     // REQ: OPS-010 (ADR-118) — this node's own maintenance (in a cluster, the federated
@@ -3369,6 +3874,22 @@ impl Backend for ApiBackend {
                 credentials: None,
             });
         }
+        // REQ: DNS-001 (ADR-236) — node-local DNS listening interfaces.
+        if want("listen_interfaces") {
+            let eff = crate::managed::effective_listen_interfaces(&cfg);
+            out.push(wayline_api::model::ConfigEntry {
+                kind: "listen_interfaces".to_owned(),
+                name: "default".to_owned(),
+                source: if e.listen_interfaces.is_some() {
+                    "override"
+                } else {
+                    "file"
+                }
+                .to_owned(),
+                definition: serde_json::to_value(&eff).ok(),
+                credentials: None,
+            });
+        }
         // REQ: OBS-024 (T13.1) — likewise, the simulation settings.
         if want("simulate") {
             out.push(wayline_api::model::ConfigEntry {
@@ -3682,15 +4203,17 @@ impl Backend for ApiBackend {
     }
 
     fn write_managed(&self, w: ManagedWrite) -> BoxFuture<Result<ConfigChange, Problem>> {
-        if let Some(p) = self.replica_read_only() {
-            return Box::pin(async move { Err(p) });
-        }
-        // REQ: CLU-013 — a pinned cluster publishes nothing new: changes wait for the unpin (a
-        // dry run still shows what one would do).
-        if !w.dry_run
-            && let Some(p) = crate::rollout::surface::pinned_problem(&self.src)
-        {
-            return Box::pin(async move { Err(p) });
+        if w.kind != ManagedKind::ListenInterfaces {
+            if let Some(p) = self.replica_read_only() {
+                return Box::pin(async move { Err(p) });
+            }
+            // REQ: CLU-013 — a pinned cluster publishes nothing new: changes wait for the unpin (a
+            // dry run still shows what one would do).
+            if !w.dry_run
+                && let Some(p) = crate::rollout::surface::pinned_problem(&self.src)
+            {
+                return Box::pin(async move { Err(p) });
+            }
         }
         self.do_write_managed(w)
     }
@@ -3884,97 +4407,241 @@ fn client_info(c: &wayline_config::ClientConfig, managed: &[String]) -> ClientIn
         },
         effective_groups: c.groups.iter().map(ToString::to_string).collect(),
         groups_from: "device".to_owned(),
+        groups_by_site: Vec::new(),
         kind: c.kind.map(|k| k.as_str().to_owned()),
         identity: None,
     }
 }
 
-/// REQ: OBS-025 — the single addresses a named device is matched by, as the query log shows
-/// them (`192.168.1.20`, `10.0.0.5/32`; not networks, MACs, or client IDs).
-fn device_addresses(c: &wayline_config::ClientConfig) -> Vec<String> {
-    c.match_keys
-        .iter()
-        .filter_map(|k| {
-            let k = k.as_str().trim();
-            let k = k
-                .strip_suffix("/32")
-                .or_else(|| k.strip_suffix("/128"))
-                .unwrap_or(k);
-            k.parse::<IpAddr>().ok()
-        })
-        .map(|ip| {
-            let o = match ip {
-                IpAddr::V4(v4) => v4.to_ipv6_mapped().octets(),
-                IpAddr::V6(v6) => v6.octets(),
-            };
-            wayline_telemetry::agg::client_text(o)
-        })
-        .collect()
-}
-
-/// REQ: FLT-006, OBS-025, OBS-031, CLU-002 (ADR-211) — the addresses a named device is looked up at
-/// for its identity and rhythm by name and the Clients page's guess. A device with single-address
-/// keys is looked up there alone, as [`device_addresses`] gives them (exactly as before). A device
-/// with none is looked up where the MAC table holds one of its MAC keys now (the kernel's entries,
-/// then the router bindings this node and the members vouch for), and only where the
-/// identification chain gives this very device: a withheld, shared or absent MAC, or a router's MAC
-/// with `router_macs` off, gives no address, and an address another key or source claims is never
-/// this device's. In the table's order (IPv4 first, then by address), as the query log shows them.
-/// No MAC is in the result. At query-log privacy level 2 and above, which hide clients, a device is
-/// never looked up by its MAC (as `recognition` is left out there): it keeps its address keys alone.
-/// For API reads, never the query path.
-fn device_lookup_addresses(src: &Sources, c: &wayline_config::ClientConfig) -> Vec<String> {
-    let addrs = device_addresses(c);
-    // REQ: FLT-006 (ADR-211, ADR-102) — the address a device has now is what level 2 hides.
-    if !addrs.is_empty() || src.config.load().telemetry.qlog.privacy_level >= 2 {
-        return addrs;
-    }
-    let macs: Vec<[u8; 6]> = c
-        .match_keys
-        .iter()
-        .filter_map(|k| match wayline_config::MatchKey::parse(k) {
-            // A MAC that can identify a device: not all zero, and unicast.
-            Ok(wayline_config::MatchKey::Mac(m)) if m != [0; 6] && m[0] & 1 == 0 => Some(m),
-            _ => None,
-        })
-        .collect();
-    if macs.is_empty() {
-        return Vec::new();
-    }
-    let state = src.pipeline.current();
-    let clients = &state.policy.clients;
-    let table = src.pipeline.neighbors.table();
-    let mut out: Vec<String> = Vec::new();
-    for mac in macs {
-        for ip in table.addresses_of(mac) {
-            let id = clients.identify(
-                ip,
-                None,
-                None,
-                &src.pipeline.neighbors,
-                &src.pipeline.workloads,
-            );
-            let this_one = clients
-                .client(id)
-                .is_some_and(|d| &*d.name == c.name.as_str());
-            let text = wayline_telemetry::agg::client_text(mapped(ip));
-            if this_one && !out.contains(&text) {
-                out.push(text);
-            }
+/// REQ: OBS-025 — the single addresses a named device is matched by, as the query log keys them
+/// (`192.168.1.20`, `10.0.0.5/32`; not networks, MACs, or client IDs), in the order of its keys,
+/// each once.
+fn device_address_keys(c: &wayline_config::ClientConfig) -> Vec<[u8; 16]> {
+    let mut out: Vec<[u8; 16]> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for ip in c.match_keys.iter().filter_map(single_address) {
+        let key = mapped(ip);
+        if seen.insert(key) {
+            out.push(key);
         }
     }
     out
 }
 
+/// REQ: FLT-005 (ADR-220) — the names of the groups a device gets at each site (`by_site`, the
+/// groups as numbers of `clients`), in the order of the sites, each name once.
+fn site_group_names(
+    clients: &wayline_policy::ClientTable,
+    by_site: Vec<(Option<&str>, u16)>,
+) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    for (_, g) in by_site {
+        if let Some(n) = clients
+            .groups()
+            .get(usize::from(g))
+            .map(|g| g.name.to_string())
+            && !names.contains(&n)
+        {
+            names.push(n);
+        }
+    }
+    names
+}
+
+/// The single address a match key is (`10.0.0.5`, `10.0.0.5/32`), if it is one.
+fn single_address(k: &wayline_config::SafeString) -> Option<IpAddr> {
+    let k = k.as_str().trim();
+    let k = k
+        .strip_suffix("/32")
+        .or_else(|| k.strip_suffix("/128"))
+        .unwrap_or(k);
+    k.parse::<IpAddr>().ok()
+}
+
+/// The MACs of a device's keys that can identify it: not all zero, and unicast.
+fn device_macs(c: &wayline_config::ClientConfig) -> impl Iterator<Item = [u8; 6]> + '_ {
+    c.match_keys
+        .iter()
+        .filter_map(|k| match wayline_config::MatchKey::parse(k) {
+            Ok(wayline_config::MatchKey::Mac(m)) if m != [0; 6] && m[0] & 1 == 0 => Some(m),
+            _ => None,
+        })
+}
+
+/// REQ: OBS-003 (ADR-229) — the most addresses one device is searched at in the query log. Without a
+/// bound a device with thousands of keys would make the search filter as long (the configuration
+/// does not limit a device's keys). The same bound a Kubernetes workload's addresses have.
+const MAX_DEVICE_ADDRESSES: usize = 64;
+
+/// The addresses a device is searched at in the query log (as it keys them), and whether more were
+/// left out ([`MAX_DEVICE_ADDRESSES`]).
+type DeviceSearch = (Vec<[u8; 16]>, bool);
+
+#[cfg(test)]
+thread_local! {
+    /// How many passes over the MAC table [`DeviceLookup`] made on this thread (a test counts them;
+    /// another code's pass is kept out by a test of the sources' text).
+    pub(crate) static MAC_TABLE_PASSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// REQ: FLT-006, OBS-025, OBS-031, OBS-003 (ADR-211, ADR-229) — the addresses configured devices are
+/// looked up at by name, for one API request. A device with single-address keys is looked up there
+/// alone, as [`device_address_keys`] gives them (exactly as before). A device with none is looked up
+/// where the MAC table holds one of its MAC keys now (the kernel's entries, then the router bindings
+/// this node and the members vouch for), and only where the identification chain gives this very
+/// device: a withheld, shared or absent MAC, or a router's MAC with `router_macs` off, gives no
+/// address, and an address another key or source claims is never this device's. In the table's order
+/// (IPv4 first, then by address), as the query log shows them. No MAC is in the result. At query-log
+/// privacy level 2 and above, which hide clients, a device is never looked up by its MAC (as
+/// `recognition` is left out there): it keeps its address keys alone.
+///
+/// ONE pass over the MAC table serves every device of the request: the state and the table are
+/// loaded once, and only if some device is named by its MAC alone. [`DeviceLookup::new`] takes the
+/// devices the request looks up, and answers for those alone. For API reads, never the query path.
+struct DeviceLookup<'s> {
+    src: &'s Sources,
+    /// REQ: FLT-006 (ADR-211, ADR-102) — the address a device has now is what level 2 hides.
+    hidden: bool,
+    /// What looking a device up by its MAC reads, when a device of the request needs it.
+    by_mac: Option<MacLookup>,
+}
+
+/// The policy in force and each wanted MAC's addresses, as of one request.
+struct MacLookup {
+    state: Arc<crate::pipeline::Dynamic>,
+    addresses: std::collections::HashMap<[u8; 6], Vec<IpAddr>>,
+}
+
+impl<'s> DeviceLookup<'s> {
+    fn new<'c>(
+        src: &'s Sources,
+        devices: impl IntoIterator<Item = &'c wayline_config::ClientConfig>,
+    ) -> Self {
+        let hidden = src.config.load().telemetry.qlog.privacy_level >= 2;
+        let mut wanted: Vec<[u8; 6]> = Vec::new();
+        if !hidden {
+            let mut seen = std::collections::HashSet::new();
+            for c in devices {
+                if c.match_keys.iter().any(|k| single_address(k).is_some()) {
+                    continue;
+                }
+                for mac in device_macs(c) {
+                    if seen.insert(mac) {
+                        wanted.push(mac);
+                    }
+                }
+            }
+        }
+        let by_mac = (!wanted.is_empty()).then(|| {
+            #[cfg(test)]
+            MAC_TABLE_PASSES.with(|n| n.set(n.get() + 1));
+            MacLookup {
+                state: src.pipeline.current(),
+                addresses: src.pipeline.neighbors.table().addresses_of_macs(&wanted),
+            }
+        });
+        Self {
+            src,
+            hidden,
+            by_mac,
+        }
+    }
+
+    /// The addresses `c` is looked up at, as the query log keys them, in order, each once, and
+    /// whether they are its own address keys (a device with one is never looked up by its MAC).
+    fn lookup(&self, c: &wayline_config::ClientConfig) -> (Vec<[u8; 16]>, bool) {
+        let keys = device_address_keys(c);
+        if !keys.is_empty() {
+            return (keys, true);
+        }
+        if self.hidden {
+            return (keys, false);
+        }
+        let Some(by_mac) = &self.by_mac else {
+            return (keys, false);
+        };
+        let clients = &by_mac.state.policy.clients;
+        let mut out: Vec<[u8; 16]> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for mac in device_macs(c) {
+            for ip in by_mac.addresses.get(&mac).into_iter().flatten() {
+                let id = clients.identify(
+                    *ip,
+                    None,
+                    None,
+                    &self.src.pipeline.neighbors,
+                    &self.src.pipeline.workloads,
+                );
+                let this_one = clients
+                    .client(id)
+                    .is_some_and(|d| &*d.name == c.name.as_str());
+                let key = mapped(*ip);
+                if this_one && seen.insert(key) {
+                    out.push(key);
+                }
+            }
+        }
+        (out, false)
+    }
+
+    /// The addresses `c` is looked up at ([`DeviceLookup::lookup`]), as the query log keys them.
+    fn keys(&self, c: &wayline_config::ClientConfig) -> Vec<[u8; 16]> {
+        self.lookup(c).0
+    }
+
+    /// [`DeviceLookup::keys`] as the identity reads and the Clients page name them.
+    fn addresses(&self, c: &wayline_config::ClientConfig) -> Vec<String> {
+        self.keys(c)
+            .into_iter()
+            .map(wayline_telemetry::agg::client_text)
+            .collect()
+    }
+}
+
+/// REQ: FLT-006, OBS-025, OBS-031 (ADR-211) — the addresses one device is looked up at, for a read of
+/// that device alone (see [`DeviceLookup`]).
+fn device_lookup_addresses(src: &Sources, c: &wayline_config::ClientConfig) -> Vec<String> {
+    DeviceLookup::new(src, [c]).addresses(c)
+}
+
+/// REQ: AGT-004, OBS-003 (ADR-229, ADR-231) — whether `c` is in `group` as the device list narrows a
+/// restricted token's view: the group is one of its own, one that applies to it, or (for a device
+/// whose group depends on the site) one every site gives it. It is [`ClientInfo::in_group`], the one
+/// test the Clients page and the restricted reads of the query log and the top lists use, applied to
+/// the device as the Clients page lists it.
+fn device_in_group(
+    clients: &wayline_policy::ClientTable,
+    c: &wayline_config::ClientConfig,
+    group: &str,
+) -> bool {
+    let mut info = client_info(c, &[]);
+    let (effective, _, by_site) = effective_groups(clients, c);
+    info.effective_groups = effective;
+    info.groups_by_site = by_site;
+    info.in_group(group)
+}
+
 /// The groups that apply to a configured device and where they come from (ADR-050): its
 /// own, else the network group of the first address or subnet it's matched by, else the
 /// default. A device known only by MAC or client ID gets its group from wherever it's seen.
+///
+/// REQ: FLT-005, AGT-004 (ADR-220) — when the group an address gives depends on the site (groups with
+/// `nodes`), no one group is the answer: `groups_from` is `site` and the groups of every site come
+/// third, so the answer never depends on the site of the node that was asked.
 fn effective_groups(
     clients: &wayline_policy::ClientTable,
     c: &wayline_config::ClientConfig,
-) -> (Vec<String>, &'static str) {
+) -> (
+    Vec<String>,
+    &'static str,
+    Vec<wayline_api::model::SiteGroups>,
+) {
     if !c.groups.is_empty() {
-        return (c.groups.iter().map(ToString::to_string).collect(), "device");
+        return (
+            c.groups.iter().map(ToString::to_string).collect(),
+            "device",
+            Vec::new(),
+        );
     }
     let names = |g: u16| {
         clients
@@ -3988,8 +4655,19 @@ fn effective_groups(
         let ip = key.split('/').next().and_then(|a| a.parse::<IpAddr>().ok());
         if let Some(ip) = ip {
             addressed = true;
+            if clients.depends_on_site(ip) {
+                let by_site = clients
+                    .address_groups_by_site(ip)
+                    .into_iter()
+                    .map(|(site, g)| wayline_api::model::SiteGroups {
+                        site: site.map(str::to_owned),
+                        groups: names(g),
+                    })
+                    .collect();
+                return (Vec::new(), "site", by_site);
+            }
             if let Some(g) = clients.network_group(ip) {
-                return (names(g), "network");
+                return (names(g), "network", Vec::new());
             }
         }
     }
@@ -4000,9 +4678,9 @@ fn effective_groups(
             .find(|g| g.name.as_ref() == "default")
             .map(|g| vec![g.name.to_string()])
             .unwrap_or_default();
-        return (default, "default");
+        return (default, "default", Vec::new());
     }
-    (Vec::new(), "network")
+    (Vec::new(), "network", Vec::new())
 }
 
 fn version_conflict(current: u64) -> Problem {
@@ -4536,6 +5214,7 @@ fn kind_name(k: ManagedKind) -> &'static str {
         ManagedKind::Rollout => crate::managed::ROLLOUT,
         ManagedKind::KubernetesMap => crate::managed::KUBERNETES_MAP,
         ManagedKind::Router => crate::managed::ROUTER,
+        ManagedKind::ListenInterfaces => crate::managed::LISTEN_INTERFACES,
     }
 }
 
@@ -5147,6 +5826,12 @@ fn managed_impact(src: &Sources, kind: ManagedKind, name: &str, setting: bool) -
         (ManagedKind::Rollout, false) => {
             "The config file's rollout settings (or none: every change reaches every node at once) apply again.".into()
         }
+        (ManagedKind::ListenInterfaces, true) => {
+            "Applies to this node's wildcard DNS listeners right away, with no restart (never replicated across a cluster). The web UI and API listener is unchanged.".into()
+        }
+        (ManagedKind::ListenInterfaces, false) => {
+            "This node's config file [[listen]] settings (or all interfaces by default) apply again right away.".into()
+        }
         (ManagedKind::KubernetesMap, true) => {
             "The workloads it matches use the group from their next query, and on the other nodes within a few seconds (a pod or namespace label still wins).".into()
         }
@@ -5171,6 +5856,7 @@ fn plan_managed(
             | ManagedKind::Exclusions
             | ManagedKind::Simulate
             | ManagedKind::Rollout
+            | ManagedKind::ListenInterfaces
     ) {
         return plan_singleton(src, state, w);
     }
@@ -5360,6 +6046,9 @@ fn singleton_section(kind: ManagedKind, cfg: &wayline_config::Config) -> serde_j
         ManagedKind::Exclusions => serde_json::to_value(&cfg.exclusions),
         ManagedKind::Simulate => serde_json::to_value(&cfg.simulate),
         ManagedKind::Rollout => serde_json::to_value(&cfg.cluster.rollout),
+        ManagedKind::ListenInterfaces => {
+            serde_json::to_value(crate::managed::effective_listen_interfaces(cfg))
+        }
         _ => serde_json::to_value(&cfg.ratelimit),
     }
     .unwrap_or_default()
@@ -5371,6 +6060,7 @@ fn singleton_noun(kind: ManagedKind) -> &'static str {
         ManagedKind::Exclusions => "exclusions",
         ManagedKind::Simulate => "simulation settings",
         ManagedKind::Rollout => "rollout settings",
+        ManagedKind::ListenInterfaces => "listening interfaces",
         _ => "rate limit",
     }
 }
@@ -5397,6 +6087,42 @@ fn singleton_store(
         let x: wayline_config::RolloutConfig = serde_json::from_value(v.clone()).map_err(bad)?;
         let text = serde_json::to_string(&x).unwrap_or_default();
         entries.rollout = Some(x);
+        text
+    } else if kind == ManagedKind::ListenInterfaces {
+        let mut x: crate::managed::ListenInterfaces =
+            serde_json::from_value(v.clone()).map_err(bad)?;
+        let mut unique = Vec::new();
+        for iface in x.interfaces {
+            if !wayline_config::valid_interface_name(iface.as_str()) {
+                return Err(Problem::new(
+                    Code::InvalidConfig,
+                    format!(
+                        "`{iface}` is not a valid network interface name (1–15 ASCII characters, no whitespace, `/` or `:`)"
+                    ),
+                ));
+            }
+            if !unique.contains(&iface) {
+                unique.push(iface);
+            }
+        }
+        if !unique.is_empty()
+            && let Ok(host) = wayline_net::interfaces()
+            && !host.is_empty()
+        {
+            for iface in &unique {
+                if !host.iter().any(|h| h.name == iface.as_str()) {
+                    let known: Vec<&str> = host.iter().map(|h| h.name.as_str()).collect();
+                    return Err(Problem::new(
+                        Code::InvalidConfig,
+                        format!("network interface `{iface}` was not found on this host"),
+                    )
+                    .hint(format!("Available interfaces: {}", known.join(", "))));
+                }
+            }
+        }
+        x.interfaces = unique;
+        let text = serde_json::to_string(&x).unwrap_or_default();
+        entries.listen_interfaces = Some(x);
         text
     } else {
         let r: wayline_config::RateLimitConfig = serde_json::from_value(v.clone()).map_err(bad)?;
@@ -5425,6 +6151,7 @@ fn singleton_change(
             ManagedKind::Exclusions => entries.exclusions.take().is_some(),
             ManagedKind::Simulate => entries.simulate.take().is_some(),
             ManagedKind::Rollout => entries.rollout.take().is_some(),
+            ManagedKind::ListenInterfaces => entries.listen_interfaces.take().is_some(),
             _ => entries.ratelimit.take().is_some(),
         };
         if !had {
@@ -5438,6 +6165,9 @@ fn singleton_change(
                 ManagedKind::Rollout => {
                     "the rollout settings weren't changed through the API or UI: the config file's are in effect"
                 }
+                ManagedKind::ListenInterfaces => {
+                    "listening interfaces weren't changed through the API or UI: the config file's [[listen]] entries are in effect"
+                }
                 _ => {
                     "the rate limit wasn't changed through the API or UI: the config file's is in effect"
                 }
@@ -5445,8 +6175,40 @@ fn singleton_change(
         }
         None
     };
-    let merged = crate::managed::merge(file, entries)
-        .map_err(|errs| Problem::new(Code::InvalidConfig, errs.join("; ")))?;
+    let merged = if kind == ManagedKind::ListenInterfaces {
+        if let Some(ovr) = &entries.listen_interfaces
+            && !ovr.interfaces.is_empty()
+            && !file
+                .listen
+                .iter()
+                .any(|l| l.addr.socket().is_some_and(|sa| sa.ip().is_unspecified()))
+        {
+            return Err(Problem::new(
+                Code::InvalidConfig,
+                "this node has no wildcard [[listen]] entries (0.0.0.0 or [::]) to scope to a network interface",
+            )
+            .hint(
+                "All [[listen]] entries already bind specific IP addresses; edit [[listen]] in wayline.toml to switch to wildcard addresses or set `interface` directly.",
+            ));
+        }
+        let mut cfg = file.clone();
+        if let Some(ovr) = &entries.listen_interfaces {
+            crate::managed::apply_listen_interfaces(&mut cfg, ovr);
+        }
+        wayline_config::validate_config(&cfg).map_err(|errs| {
+            Problem::new(
+                Code::InvalidConfig,
+                errs.iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join("; "),
+            )
+        })?;
+        cfg
+    } else {
+        crate::managed::merge(file, entries)
+            .map_err(|errs| Problem::new(Code::InvalidConfig, errs.join("; ")))?
+    };
     let after = singleton_section(kind, &merged);
     Ok(SingletonChange {
         before,
@@ -5468,10 +6230,25 @@ fn plan_singleton(
             singleton_noun(w.kind)
         )));
     }
-    // REQ: API-002, CLU-003 (ADR-191; GitHub issue #113) — onto what the reload merges the entries
-    // onto, read now.
-    let file = write_base(src).base;
-    let mut entries = crate::managed::entries(state);
+    // REQ: DNS-001 (ADR-236) — `ListenInterfaces` is node-local: plan against this node's own
+    // `[[listen]]` entries (never merging unrelated/stale shared rows from `state.db` on a replica).
+    let file = if w.kind == ManagedKind::ListenInterfaces {
+        let mut base = src.config.load().as_ref().clone();
+        base.listen.clone_from(&write_base(src).own.listen);
+        Arc::new(base)
+    } else {
+        // REQ: API-002, CLU-003 (ADR-191; GitHub issue #113) — onto what the reload merges the
+        // entries onto, read now.
+        write_base(src).base
+    };
+    let mut entries = if w.kind == ManagedKind::ListenInterfaces {
+        crate::managed::Entries {
+            listen_interfaces: crate::managed::entries(state).listen_interfaces,
+            ..Default::default()
+        }
+    } else {
+        crate::managed::entries(state)
+    };
     let change = singleton_change(w.kind, &file, &mut entries, w.body.as_ref())?;
     let warnings = wayline_config::validate_config(&change.merged).unwrap_or_default();
     let (recent_queries, impact) = managed_impact(src, w.kind, "default", change.body.is_some());
@@ -5739,6 +6516,7 @@ fn upstream_group_in_use(
 /// its upstream group.
 fn with_group_config(mut info: GroupInfo, cfg: &wayline_config::Config) -> GroupInfo {
     if let Some(c) = cfg.group.iter().find(|x| x.name.as_str() == info.name) {
+        info.nodes = c.nodes.iter().map(ToString::to_string).collect();
         info.rebinding_protection = c.rebinding_protection;
         info.block_answer_ips = c.block_answer_ips.iter().map(ToString::to_string).collect();
         info.rewrites = c
@@ -5866,14 +6644,24 @@ fn credential_guard(w: &ManagedWrite, current: Option<&serde_json::Value>) -> Re
 /// change that keeps the key included. Checked first, before anything in the body is looked at,
 /// for dry runs and for writes forwarded from another node alike.
 fn router_guard(w: &ManagedWrite) -> Result<(), Problem> {
-    if w.kind != ManagedKind::Router || w.by_admin {
+    if w.by_admin {
         return Ok(());
     }
-    Err(Problem::new(
-        Code::Forbidden,
-        "a router is added, changed or removed only by an administrator",
-    )
-    .hint("Routers hold credentials and say where they're sent: use an administrator's own sign-in or an admin API token (agent tokens can't)."))
+    if w.kind == ManagedKind::Router {
+        return Err(Problem::new(
+            Code::Forbidden,
+            "a router is added, changed or removed only by an administrator",
+        )
+        .hint("Routers hold credentials and say where they're sent: use an administrator's own sign-in or an admin API token (agent tokens can't)."));
+    }
+    if w.kind == ManagedKind::ListenInterfaces {
+        return Err(Problem::new(
+            Code::Forbidden,
+            "listening interfaces are changed only by an administrator",
+        )
+        .hint("Use an administrator's own sign-in or an admin API token (agent tokens can't)."));
+    }
+    Ok(())
 }
 
 /// REQ: OBS-010, API-002 (ADR-179) — a credential file an alert destination made through the API
@@ -6148,7 +6936,30 @@ fn plan_override(
             .map(|r| serde_json::to_value(r).unwrap_or_default()),
         _ => named_json(&merged.group, &name),
     };
-    let warnings = wayline_config::validate_config(&merged).unwrap_or_default();
+    let mut warnings = wayline_config::validate_config(&merged).unwrap_or_default();
+    // REQ: FLT-005, CLU-010 (ADR-220) — a group that sets `nodes` is refused by a member on an
+    // earlier version (it keeps serving its last version): the write says which. It also says when
+    // a site the selectors name has no member now.
+    if w.kind == ManagedKind::Group && w.body.is_some() {
+        let written = merged.group.iter().find(|g| g.name.as_str() == name);
+        if let Some(n) =
+            crate::site_scope::nodes_warning(src, written.is_some_and(|g| !g.nodes.is_empty()))
+        {
+            warnings.push(n);
+        }
+        let sites: Vec<String> = written
+            .map(|g| {
+                g.nodes
+                    .iter()
+                    .filter_map(|n| wayline_config::group_site(n.as_str()))
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        if let Some(n) = crate::site_scope::unknown_sites_warning(src, &sites) {
+            warnings.push(n);
+        }
+    }
     let (recent_queries, impact) = managed_impact(src, w.kind, &name, w.body.is_some());
     let impact = with_cascade(impact, &also_groups);
     Ok(ManagedPlan {
@@ -6176,10 +6987,28 @@ impl ApiBackend {
             Option<wayline_telemetry::agg::ClientStatus>,
         )>,
     ) -> Vec<TopItem> {
+        self.top_items_in(kind, tops, None)
+    }
+
+    /// [`Self::top_items`] for a list of one group's rows. REQ: FLT-005, AGT-004 (ADR-220) — a row
+    /// whose group depends on the site names that group only: its other sites' groups are not what
+    /// the reader of this group's list may see.
+    fn top_items_in(
+        &self,
+        kind: TopKind,
+        tops: Vec<(
+            wayline_telemetry::topk::Top<String>,
+            Option<wayline_telemetry::agg::ClientStatus>,
+        )>,
+        group: Option<&str>,
+    ) -> Vec<TopItem> {
         let ids = self.id_names();
         tops.into_iter()
             .filter_map(|(t, s)| {
-                let (name, groups) = self.client_labels_with(&ids, kind, &t.key);
+                let (name, mut groups, by_site) = self.client_labels_site(&ids, kind, &t.key);
+                if let (true, Some(g)) = (by_site, group) {
+                    groups = vec![g.to_owned()];
+                }
                 // REQ: OBS-001, API-010 (ADR-218) — a client-ID device by its name, never its key.
                 let (key, by_client_id) = client_row(&ids, kind, t.key)?;
                 Some(TopItem {
@@ -6213,53 +7042,89 @@ impl ApiBackend {
         kind: TopKind,
         key: &str,
     ) -> (Option<String>, Vec<String>) {
+        let (name, groups, _) = self.client_labels_site(ids, kind, key);
+        (name, groups)
+    }
+
+    /// [`Self::client_labels_with`], and whether the groups it lists depend on the site: the row's
+    /// device has no group of its own, and what its address (or, for a device that no network
+    /// places, the table's fallback) gives is not the same at every site. Then `groups` lists the
+    /// group of each site, once each.
+    ///
+    /// REQ: FLT-005, AGT-004 (ADR-220) — one answer for the code that must not take one site's group
+    /// for the device's: the lists that filter rows by a group.
+    #[allow(clippy::too_many_lines)] // one answer for each kind of key
+    fn client_labels_site(
+        &self,
+        ids: &crate::client_ids::Names,
+        kind: TopKind,
+        key: &str,
+    ) -> (Option<String>, Vec<String>, bool) {
         use wayline_telemetry::client_id::{Synthetic, synthetic};
         let Some(ip) = (kind == TopKind::Clients)
             .then(|| key.parse::<IpAddr>().ok())
             .flatten()
         else {
-            return (None, Vec::new());
+            return (None, Vec::new(), false);
         };
         let state = self.src.pipeline.current();
         let clients = &state.policy.clients;
         match synthetic(&mapped(ip)) {
-            // REQ: FLT-017 — a workload's key: its name, and its group (else the default's).
+            // REQ: FLT-017 — a workload's key: its name, and its group (else the default's: at a
+            // site that has a default of its own, that one: REQ: FLT-005, AGT-004 (ADR-220)).
             Some(Synthetic::Workload) => {
                 let t = self.src.pipeline.workloads.load();
                 let name = t.key_name(&mapped(ip)).map(str::to_owned);
-                let group = t
+                return match t
                     .by_key(&mapped(ip))
                     .and_then(|w| w.group.as_deref().map(str::to_owned))
-                    .unwrap_or_else(|| "default".to_owned());
-                return (name, vec![group]);
+                {
+                    Some(group) => (name, vec![group], false),
+                    None if clients.unplaced_depends_on_site() => (
+                        name,
+                        site_group_names(clients, clients.unplaced_groups_by_site()),
+                        true,
+                    ),
+                    None => (name, vec!["default".to_owned()], false),
+                };
             }
             // REQ: OBS-001 (ADR-218, condition 8) — a client-ID device's key: its name and its own
             // groups, from the device list; nothing is looked up by the key.
             Some(Synthetic::Device) => {
                 let Some(name) = ids.name(&mapped(ip)) else {
-                    return (None, Vec::new());
+                    return (None, Vec::new(), false);
                 };
-                let groups = clients
+                // The device's place in the list, and whether it has no group of its own.
+                let device = clients
                     .clients()
                     .iter()
-                    .position(|c| &*c.name == name)
-                    .and_then(|i| u16::try_from(i).ok())
-                    .map(|i| {
-                        clients
-                            .group_names(wayline_policy::Identity {
-                                client: Some(i),
-                                source: wayline_policy::IdSource::ClientId,
-                                net: None,
-                            })
-                            .iter()
-                            .map(ToString::to_string)
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                return (Some(name.to_owned()), groups);
+                    .enumerate()
+                    .find(|(_, c)| &*c.name == name)
+                    .and_then(|(i, c)| Some((u16::try_from(i).ok()?, c.inherit)));
+                // No group of its own: the table's fallback, which a site's default can change.
+                let by_site = device.is_some_and(|(_, inherit)| inherit)
+                    && clients.unplaced_depends_on_site();
+                let groups = if by_site {
+                    site_group_names(clients, clients.unplaced_groups_by_site())
+                } else {
+                    device
+                        .map(|(i, _)| {
+                            clients
+                                .group_names(wayline_policy::Identity {
+                                    client: Some(i),
+                                    source: wayline_policy::IdSource::ClientId,
+                                    net: None,
+                                })
+                                .iter()
+                                .map(ToString::to_string)
+                                .collect()
+                        })
+                        .unwrap_or_default()
+                };
+                return (Some(name.to_owned()), groups, by_site);
             }
             // The forged-source value names nothing and is looked up nowhere.
-            Some(Synthetic::Forged) => return (None, Vec::new()),
+            Some(Synthetic::Forged) => return (None, Vec::new(), false),
             None => {}
         }
         let id = clients.identify(
@@ -6269,6 +7134,19 @@ impl ApiBackend {
             &self.src.pipeline.neighbors,
             &self.src.pipeline.workloads,
         );
+        // REQ: FLT-005 (ADR-220) — a row of a top list can come from any site (the cluster's lists
+        // merge by address): where the group an address gives depends on the site, every group it
+        // gets at a site is listed, once each, not the one this node's site gives.
+        let by_site = clients.depends_on_site(ip) && clients.client(id).is_none_or(|c| c.inherit);
+        let groups = if by_site {
+            site_group_names(clients, clients.address_groups_by_site(ip))
+        } else {
+            clients
+                .group_names(id)
+                .iter()
+                .map(ToString::to_string)
+                .collect()
+        };
         (
             // REQ: CLU-002 (T8.2, T8.3) — an unnamed device by the name its router, mDNS, or a
             // peer knows, as the query log names it (`device_name` checks the configured name
@@ -6277,11 +7155,8 @@ impl ApiBackend {
                 .client(id)
                 .map(|c| c.name.to_string())
                 .or_else(|| device_name(&self.src, mapped(ip))),
-            clients
-                .group_names(id)
-                .iter()
-                .map(ToString::to_string)
-                .collect(),
+            groups,
+            by_site,
         )
     }
 
@@ -6483,8 +7358,13 @@ async fn run_managed_write(
         .map_err(|e| Problem::internal(format!("request worker failed: {e}")))??
     };
     // T7.5 — on a Git-managed node, what to add to Git to keep the change.
-    let keep_in_git = (src.config.load().cluster.config_source.as_str() == "gitops")
-        .then(|| keep_in_git(w.kind, &plan.name, w.body.as_ref(), plan.after.as_ref()));
+    let keep_in_git = (src.config.load().cluster.config_source.as_str() == "gitops").then(|| {
+        if w.kind == ManagedKind::ListenInterfaces {
+            listen_interfaces_in_git(w.body.is_some(), &plan.candidate.listen)
+        } else {
+            keep_in_git(w.kind, &plan.name, w.body.as_ref(), plan.after.as_ref())
+        }
+    });
     let change = |applied, version| ConfigChange {
         applied,
         config_version: version,
@@ -6689,6 +7569,25 @@ fn singleton_in_git(
     }
 }
 
+/// REQ: DNS-001, API-002 (ADR-236) — renders the exact planned `[[listen]]` entries as TOML for
+/// `keepInGit`, preserving IPv4, IPv6, encrypted, and custom listeners.
+fn listen_interfaces_in_git(set: bool, listen: &[wayline_config::Listener]) -> String {
+    if !set {
+        return "# Nothing to change in Git: the configuration's own [[listen]] entries apply again.\n"
+            .to_owned();
+    }
+    let mut root = toml::Table::new();
+    let arr: Vec<toml::Value> = listen
+        .iter()
+        .filter_map(|l| toml::Value::try_from(l).ok())
+        .collect();
+    root.insert("listen".into(), toml::Value::Array(arr));
+    format!(
+        "# Set this node's [[listen]] entries in wayline.toml (node-local):\n{}",
+        toml::to_string(&root).unwrap_or_default()
+    )
+}
+
 #[allow(clippy::too_many_lines)] // one branch per kind of entry
 fn keep_in_git(
     kind: ManagedKind,
@@ -6714,6 +7613,7 @@ fn keep_in_git(
         ManagedKind::Rollout => "cluster.rollout",
         ManagedKind::KubernetesMap => "kubernetes.map",
         ManagedKind::Router => "router",
+        ManagedKind::ListenInterfaces => "listen",
     };
     let head = "# Add to the configuration in Git (with the Helm chart: under `config:`).\n";
     // REQ: FLT-017 — a map rule: `[[kubernetes.map]]`, or a label on the namespace or pod.
@@ -6737,6 +7637,34 @@ fn keep_in_git(
             }
         }
         out.push_str("# Or label the namespace: kubectl label namespace <namespace> wayline.io/group=<group>\n");
+        return out;
+    }
+    if kind == ManagedKind::ListenInterfaces {
+        use std::fmt::Write as _;
+        if body.is_none() {
+            return "# Nothing to change in Git: the configuration's own [[listen]] entries apply again.\n"
+                .to_owned();
+        }
+        let ifaces: Vec<&str> = after
+            .and_then(|a| a.get("interfaces"))
+            .and_then(serde_json::Value::as_array)
+            .map(|arr| arr.iter().filter_map(serde_json::Value::as_str).collect())
+            .unwrap_or_default();
+        if ifaces.is_empty() {
+            return "# Remove `interface = ...` from [[listen]] in Git to listen on all interfaces.\n"
+                .to_owned();
+        }
+        let mut out = String::from(
+            "# Add `interface` to this node's [[listen]] entries in wayline.toml (node-local):\n",
+        );
+        for iface in ifaces {
+            let q = toml::Value::String(iface.to_owned());
+            let _ = write!(
+                out,
+                "[[listen]]\nproto = \"udp\"\naddr = \"0.0.0.0:53\"\ninterface = {q}\n\n\
+                 [[listen]]\nproto = \"tcp\"\naddr = \"0.0.0.0:53\"\ninterface = {q}\n\n"
+            );
+        }
         return out;
     }
     if matches!(
@@ -7385,6 +8313,87 @@ mod ratelimit_tests {
             .config
     }
 
+    /// REQ: DNS-001, API-002 (ADR-236) — node-local listening interface override applies to
+    /// wildcard DNS listeners, preserves explicit static-IP listeners, rejects invalid or missing
+    /// interfaces, reverts cleanly to the config file, and generates canonical `[[listen]]` TOML
+    /// for `keep_in_git`.
+    #[test]
+    fn api_002_listen_interfaces_managed_override_and_git_toml() {
+        let f = file(
+            "[[listen]]\nproto = \"udp\"\naddr = \"0.0.0.0:53\"\n\
+             [[listen]]\nproto = \"tcp\"\naddr = \"0.0.0.0:53\"\n\
+             [[listen]]\nproto = \"udp\"\naddr = \"127.0.0.1:5353\"\n",
+        );
+        let mut entries = crate::managed::Entries::default();
+
+        // Nothing stored yet -> DELETE is 404.
+        let err =
+            singleton_change(ManagedKind::ListenInterfaces, &f, &mut entries, None).unwrap_err();
+        assert_eq!(err.code, Code::NotFound);
+
+        // Invalid interface name is rejected.
+        let bad = singleton_change(
+            ManagedKind::ListenInterfaces,
+            &f,
+            &mut entries,
+            Some(&serde_json::json!({ "interfaces": ["bad/name"] })),
+        )
+        .unwrap_err();
+        assert_eq!(bad.code, Code::InvalidConfig);
+
+        // Nonexistent interface is rejected on Linux.
+        #[cfg(target_os = "linux")]
+        {
+            let missing = singleton_change(
+                ManagedKind::ListenInterfaces,
+                &f,
+                &mut entries,
+                Some(&serde_json::json!({ "interfaces": ["tt_no_such_if0"] })),
+            )
+            .unwrap_err();
+            assert_eq!(missing.code, Code::InvalidConfig);
+        }
+
+        // Valid interface (`lo`) binds wildcard listeners and leaves static-IP listener intact.
+        let put = singleton_change(
+            ManagedKind::ListenInterfaces,
+            &f,
+            &mut entries,
+            Some(&serde_json::json!({ "interfaces": ["lo", "lo"] })),
+        )
+        .unwrap();
+        assert_eq!(put.before, serde_json::json!({ "interfaces": [] }));
+        assert_eq!(put.after, serde_json::json!({ "interfaces": ["lo"] }));
+        assert_eq!(put.merged.listen.len(), 3);
+        assert_eq!(put.merged.listen[0].interface.as_deref(), Some("lo"));
+        assert_eq!(put.merged.listen[1].interface.as_deref(), Some("lo"));
+        assert_eq!(put.merged.listen[2].interface.as_deref(), None);
+
+        // `listen_interfaces_in_git` produces valid `[[listen]]` TOML preserving every listener.
+        let toml_text = listen_interfaces_in_git(true, &put.merged.listen);
+        assert!(toml_text.contains("interface = \"lo\""), "{toml_text}");
+        let parsed: toml::Value = toml::from_str(&toml_text).unwrap();
+        assert_eq!(parsed["listen"].as_array().unwrap().len(), 3);
+
+        // Static-only `[[listen]]` rejects non-empty interface override cleanly.
+        let static_only = file("[[listen]]\nproto = \"udp\"\naddr = \"127.0.0.1:5353\"\n");
+        let mut static_entries = crate::managed::Entries::default();
+        let err = singleton_change(
+            ManagedKind::ListenInterfaces,
+            &static_only,
+            &mut static_entries,
+            Some(&serde_json::json!({ "interfaces": ["lo"] })),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, Code::InvalidConfig);
+        assert!(err.detail.contains("no wildcard"), "{}", err.detail);
+
+        // DELETE restores the file's all-interfaces listeners.
+        let back = singleton_change(ManagedKind::ListenInterfaces, &f, &mut entries, None).unwrap();
+        assert_eq!(back.after, serde_json::json!({ "interfaces": [] }));
+        assert!(entries.listen_interfaces.is_none());
+    }
+
     /// REQ: DNS-014 (review 01 q1) — a write replaces the files' `[ratelimit]` as a whole (fields
     /// left out take the defaults), reports before and after, and a DELETE brings the files'
     /// back; there is nothing to delete until something was stored.
@@ -7781,6 +8790,12 @@ mod explain_mac_tests;
 #[path = "api_backend_recognition_tests.rs"]
 mod recognition_tests;
 
+// REQ: OBS-003, OBS-025, FLT-006, AGT-004 (ADR-211, ADR-229) — a named device in the query log,
+// at every address it is looked up at.
+#[cfg(test)]
+#[path = "api_backend_device_queries_tests.rs"]
+mod device_queries_tests;
+
 // REQ: API-002, API-010, CLU-003 (ADR-040, ADR-051; GitHub issue #113) — a change is checked
 // against the configuration the node applies.
 #[cfg(test)]
@@ -7792,3 +8807,25 @@ mod managed_base_tests;
 #[cfg(test)]
 #[path = "api_backend_client_id_tests.rs"]
 mod client_id_tests;
+
+// REQ: FLT-005, FLT-013, AGT-004 (ADR-220) — groups chosen by the site of the node that answers: what
+// the Groups and Clients pages, `explain` and the top lists say about them.
+#[cfg(test)]
+#[path = "api_backend_site_tests.rs"]
+mod site_tests;
+
+// REQ: FLT-005, CLU-002, OBS-015 (ADR-220) — what a node reads and says about the site it announces.
+#[cfg(test)]
+#[path = "api_backend_site_notice_tests.rs"]
+mod site_notice_tests;
+
+// REQ: FLT-005, API-002 (ADR-220) — writing a group with `nodes` through the API.
+#[cfg(test)]
+#[path = "api_backend_site_write_tests.rs"]
+mod site_write_tests;
+
+// REQ: OBS-001, OBS-003, OBS-004, API-010, AGT-004 (ADR-231) — the query log's rows name a device
+// recognized by client ID, from this node's own history, at read time.
+#[cfg(test)]
+#[path = "api_backend_client_rows_tests.rs"]
+mod client_rows_tests;

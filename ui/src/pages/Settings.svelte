@@ -5,6 +5,7 @@
   import { can, session, refreshSession } from '../lib/session.svelte';
   import { ago, dateTime, duration, num } from '../lib/format';
   import { poll } from '../lib/poll';
+  import { appLink } from '../lib/routes';
   import ErrorNote from '../lib/components/ErrorNote.svelte';
   import HelpButton from '../lib/components/HelpButton.svelte';
   import ConfigEditor, { type Field } from '../lib/components/ConfigEditor.svelte';
@@ -15,6 +16,8 @@
   import DomainIcon from '../lib/icons/DomainIcon.svelte';
   import { iconPrefs, setIconPrefs } from '../lib/icons/prefs.svelte';
   import DevPackStub from '../lib/devpack/DevPackStub.svelte';
+  import LanguageSetting from '../lib/components/LanguageSetting.svelte';
+  import ApiExplorerStub from '../lib/components/ApiExplorerStub.svelte';
   import { tr } from '../lib/i18n';
   import T from '../lib/i18n/T.svelte';
   const { t, tn } = tr('settings');
@@ -120,6 +123,37 @@
       ? t('Changes reach {named} (and the primary) first, and the rest after {n} minutes if nothing fails.', { named, n: Math.round(secs / 60) })
       : t('Changes reach {named} (and the primary) first, and the rest after {n} s if nothing fails.', { named, n: secs });
   };
+  // REQ: DNS-001 (ADR-236) — node-local DNS listening interfaces (`[[listen]] interface`).
+  let hostInterfaces = $state<S['NetworkInterface'][]>([]);
+  const listenInterfaceFields = $derived.by((): Field[] => {
+    const options = hostInterfaces.map((i) => i.name);
+    const optionLabels: Record<string, string> = Object.fromEntries(
+      hostInterfaces.map((i) => {
+        const list = i.addrs ?? [];
+        const addrs = list.length ? list.slice(0, 3).join(', ') : t('no address');
+        const state = i.loopback ? t('loopback') : i.up ? t('up') : t('down');
+        return [i.name, `${i.name} — ${addrs} (${state})`];
+      }),
+    );
+    return [
+      {
+        key: 'interfaces',
+        label: t('Interfaces'),
+        type: 'multi',
+        options,
+        optionLabels,
+        help: t('Leave all unchecked to listen on every interface. Picking specific interfaces restricts this node\'s wildcard DNS listeners (0.0.0.0 / [::]) using Linux SO_BINDTODEVICE; the web UI and API listener is unchanged.'),
+      },
+    ];
+  });
+  const listenInterfaceNote = (v: Record<string, unknown>) => {
+    const list = (v.interfaces as string[] | undefined) ?? [];
+    if (!hostInterfaces.length) return t('No host network interfaces detected on this platform.');
+    if (!list.length) return t('All interfaces: DNS listens on every interface on this node.');
+    return t('DNS listens only on {interfaces} on this node (never replicated across a cluster).', {
+      interfaces: list.join(', '),
+    });
+  };
   const tab = $derived(activeTab(tabs));
 
   // ---- account
@@ -180,6 +214,12 @@
 
   // ---- tokens
   let tokens = $state<S['TokenInfo'][]>([]);
+  let explorerToken = $state('');
+  let explorerTokenNonce = $state(0);
+  function testInExplorer(tok: string) {
+    explorerToken = tok;
+    explorerTokenNonce += 1;
+  }
   let tokenName = $state('');
   let tokenScope = $state<S['Scope']>('read');
   let tokenDays = $state('');
@@ -410,7 +450,10 @@
     if (tab === 'tokens') void loadTokens();
     if (tab === 'users' && can('admin')) void loadUsers();
     if (tab === 'audit' && can('admin')) void loadAudit();
-    if (tab === 'system') api.info().then((i) => (info = i)).catch(() => {});
+    if (tab === 'system') {
+      api.info().then((i) => (info = i)).catch(() => {});
+      api.interfaces().then((r) => (hostInterfaces = r.items)).catch(() => {});
+    }
     if (tab === 'cluster') api.cluster().then((v) => (clusterView = v)).catch(() => {});
   });
   $effect(() => {
@@ -527,6 +570,9 @@
         {/if}
       </section>
 
+      <!-- REQ: API-012 (ADR-189) — the language of this browser's pages (shown when a language other than English is offered). -->
+      <LanguageSetting />
+
       <!-- REQ: OBS-039 (ADR-167) — how this browser draws the mark left of a domain name. -->
       <section class="card stack-card" data-testid="icons-card">
         <h2>{t('Domain icons')}<HelpButton id="domain-icons" /></h2>
@@ -603,7 +649,12 @@
       {#if newToken}
         <div class="notice ok new-token">
           <strong>{t('Copy the token now; it won\'t be shown again.')}</strong>
-          <div class="row"><code class="token" translate="no">{newToken}</code><button onclick={() => copy(newToken)}>{t('Copy')}</button><button class="link" onclick={() => (newToken = '')}>{t('Done')}</button></div>
+          <div class="row">
+            <code class="token" translate="no">{newToken}</code>
+            <button onclick={() => copy(newToken)}>{t('Copy')}</button>
+            <button onclick={() => testInExplorer(newToken)} data-testid="test-token-in-explorer">{t('Test in explorer')}</button>
+            <button class="link" onclick={() => (newToken = '')}>{t('Done')}</button>
+          </div>
         </div>
       {/if}
       {#if tokens.length === 0}
@@ -635,6 +686,12 @@
         </div>
       {/if}
     </section>
+    <!-- REQ: API-001, API-005 — interactive OpenAPI 3.1 explorer, collapsed by default and lazy-loaded. -->
+    <ApiExplorerStub
+      initialToken={explorerToken}
+      tokenNonce={explorerTokenNonce}
+      onTokenConsumed={() => (explorerToken = '')}
+    />
   {:else if tab === 'users' && can('admin')}
     <!-- REQ: API-004 (ADR-175) — where password sign-in is allowed, when `disable_local_login` limits it. -->
     {#if passwordLogin?.restricted}
@@ -836,6 +893,28 @@
       {/if}
       <p class="muted small"><T ctx="settings" msg={'API reference: <openapi/> (OpenAPI 3.1).'} {openapi} /></p>
     </section>
+    <!-- REQ: DNS-001 (ADR-236) — node-local DNS listening interfaces (config-as-code + UI). -->
+    <ConfigEditor
+      kind="listen_interfaces"
+      path="listen-interfaces"
+      singleton
+      role="admin"
+      title={t('Network interfaces')}
+      noun={t('listening interfaces')}
+      fields={listenInterfaceFields}
+      note={listenInterfaceNote}
+      onchanged={() => {
+        api.info().then((i) => (info = i)).catch(() => {});
+        void loadProbes();
+      }}
+      summary={(d) => {
+        const list = Array.isArray(d.interfaces) ? (d.interfaces as string[]) : [];
+        return list.length ? list.join(', ') : t('All interfaces');
+      }}
+    />
+    <p class="muted small">
+      {t('Applies to this node\'s wildcard DNS listeners only (never replicated across a cluster). In config files, set interface = "..." on [[listen]].')}
+    </p>
     <!-- REQ: OBS-020 (ADR-107) — can clients reach each listener? -->
     <section class="card" data-testid="probes">
       <h2>{t('Listener checks')}<HelpButton id="probes" /></h2>
@@ -905,10 +984,11 @@
             <thead><tr><th>{t('When')}</th>{#if shownChanges.some((a) => a.node)}<th>{t('Node')}</th>{/if}<th>{t('What')}</th><th>{t('Who')}</th></tr></thead>
             <tbody>
               {#each shownChanges as a, i (i)}
+                {@const link = appLink(a.href)}
                 <tr>
                   <td class="nowrap">{dateTime(a.tUnixMs / 1000)}</td>
                   {#if shownChanges.some((x) => x.node)}<td translate="no">{a.node ?? ''}</td>{/if}
-                  <td translate="no">{#if a.href}<a href={a.href}>{a.summary}</a>{:else}{a.summary}{/if}</td>
+                  <td translate="no">{#if link}<a href={link}>{a.summary}</a>{:else}{a.summary}{/if}</td>
                   <td class="small" translate="no">{a.actor ?? a.source ?? ''}</td>
                 </tr>
               {/each}

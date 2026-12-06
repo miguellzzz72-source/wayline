@@ -1331,11 +1331,15 @@ fn cluster(cfg: &Config, r: &mut Report<'_>) {
         );
         return;
     };
+    // REQ: CLU-009. An ephemeral member that joins with `join_url` never opens the port.
+    let opens = !(cfg.cluster.ephemeral && cfg.cluster.join_url.is_some()) || cfg.cluster.eligible;
     for (i, l) in cfg.listen.iter().enumerate() {
-        if matches!(
-            l.proto,
-            crate::ListenProto::Tcp | crate::ListenProto::Dot | crate::ListenProto::Doh
-        ) && l.addr.port() == addr.port()
+        if opens
+            && matches!(
+                l.proto,
+                crate::ListenProto::Tcp | crate::ListenProto::Dot | crate::ListenProto::Doh
+            )
+            && l.addr.socket().is_some_and(|a| a.port() == addr.port())
         {
             r.warn(format!(
                 "cluster.listen: listen[{i}] also uses TCP port {}; the cluster port opens only after `wayline cluster init|join`, and will then fail to bind",
@@ -1476,20 +1480,97 @@ fn node(cfg: &Config, r: &mut Report<'_>) {
     }
 }
 
+/// REQ: DNS-001 (ADR-236) — Linux `dev_valid_name` (`IFNAMSIZ - 1` = 15 bytes, no whitespace,
+/// `/`, or `:`, and not `.` or `..`).
+pub fn valid_interface_name(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 15
+        && s != "."
+        && s != ".."
+        && s.bytes()
+            .all(|b| b.is_ascii_graphic() && b != b'/' && b != b':')
+}
+
+/// REQ: DNS-001 (ADR-236) — whether `s` names a loopback interface (`lo` or `lo0`, `lo1`, ...),
+/// without misclassifying names like `local0` or `longhorn0`.
+pub fn is_loopback_interface_name(s: &str) -> bool {
+    s == "lo"
+        || s.strip_prefix("lo")
+            .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn listener_interface(
+    l: &crate::schema::Listener,
+    p: &str,
+    any_iface: &mut HashSet<(crate::ListenProto, std::net::SocketAddr)>,
+    bound_iface: &mut HashSet<(crate::ListenProto, std::net::SocketAddr)>,
+    r: &mut Report<'_>,
+) {
+    if let Some(name) = l.interface.as_deref() {
+        if l.addr.is_unix() {
+            r.err(format!("{p}.interface"), "not valid for a unix socket");
+        } else if !valid_interface_name(name) {
+            r.err(
+                format!("{p}.interface"),
+                "must be a valid network interface name (1–15 ASCII characters, no whitespace, `/`, or `:`)",
+            );
+        } else if let Some(sa) = l.addr.socket()
+            && sa.ip().to_canonical().is_loopback()
+            && !is_loopback_interface_name(name)
+        {
+            r.warn(format!(
+                "{p}.interface: loopback address {} paired with non-loopback interface `{name}`",
+                sa.ip()
+            ));
+        }
+        if let Some(sa) = l.addr.socket() {
+            if any_iface.contains(&(l.proto, sa)) {
+                r.err(
+                    format!("{p}.interface"),
+                    format!(
+                        "cannot mix an all-interfaces listener and an interface-bound listener on {:?} {}",
+                        l.proto, l.addr
+                    ),
+                );
+            }
+            bound_iface.insert((l.proto, sa));
+        }
+    } else if let Some(sa) = l.addr.socket() {
+        if bound_iface.contains(&(l.proto, sa)) {
+            r.err(
+                p,
+                format!(
+                    "cannot mix an all-interfaces listener and an interface-bound listener on {:?} {}",
+                    l.proto, l.addr
+                ),
+            );
+        }
+        any_iface.insert((l.proto, sa));
+    }
+}
+
 fn listeners(cfg: &Config, r: &mut Report<'_>) {
     if cfg.listen.is_empty() {
         r.err("listen", "at least one listener is required");
     }
     let mut seen = HashSet::new();
+    let mut any_iface = HashSet::new();
+    let mut bound_iface = HashSet::new();
     for (i, l) in cfg.listen.iter().enumerate() {
         let p = format!("listen[{i}]");
-        if !seen.insert((l.proto, l.addr)) {
+        let iface = l.interface.as_deref();
+        if !seen.insert((l.proto, l.addr.clone(), iface)) {
+            let suffix = iface.map_or_else(String::new, |name| format!(" on interface `{name}`"));
             r.err(
                 &p,
-                format!("duplicate listener {:?} on {}", l.proto, l.addr),
+                format!("duplicate listener {:?} on {}{suffix}", l.proto, l.addr),
             );
         }
-        if l.proto.needs_tls() && l.tls.is_none() {
+        listener_interface(l, &p, &mut any_iface, &mut bound_iface, r);
+        // REQ: DNS-003 (ADR-194) — forgetting `tls` on a `doh` listener still gives today's
+        // message unless `plain_http = true` opts in explicitly.
+        let plain_doh = l.proto == crate::ListenProto::Doh && l.plain_http;
+        if l.proto.needs_tls() && l.tls.is_none() && !plain_doh {
             r.err(
                 format!("{p}.tls"),
                 "required for dot, doh, doh3, and doq listeners",
@@ -1514,6 +1595,7 @@ fn listeners(cfg: &Config, r: &mut Report<'_>) {
                 "only valid for tcp, dot, and doh listeners",
             );
         }
+        plain_http(l, &p, r);
         behind_proxies(l, &p, r);
         if l.proto == crate::ListenProto::Udp {
             if l.max_connections.is_some() {
@@ -1535,10 +1617,70 @@ fn listeners(cfg: &Config, r: &mut Report<'_>) {
     }
 }
 
+/// REQ: DNS-003 (ADR-194) — a plain-HTTP `doh` listener for a TLS-terminating proxy on the same
+/// host: only on loopback or a Unix socket, never with `tls`, and always with a client-address
+/// source (`proxy_protocol` or `x_forwarded_for`).
+fn plain_http(l: &crate::schema::Listener, p: &str, r: &mut Report<'_>) {
+    let doh = l.proto == crate::ListenProto::Doh;
+    if l.plain_http {
+        if doh {
+            if l.tls.is_some() {
+                r.err(
+                    format!("{p}.plain_http"),
+                    "set `tls` or `plain_http`, not both",
+                );
+            }
+            if !l.addr.is_loopback() && !l.addr.is_unix() {
+                r.err(
+                    format!("{p}.addr"),
+                    "a plain_http listener must listen on loopback (127.0.0.0/8 or ::1) or a unix socket, e.g. 127.0.0.1:8053: plain HTTP must not cross a network",
+                );
+            }
+            if !l.proxy_protocol && !l.x_forwarded_for {
+                r.err(
+                    format!("{p}.plain_http"),
+                    "needs the client's address from the proxy: set `proxy_protocol = true` or `x_forwarded_for = true`",
+                );
+            }
+        } else {
+            r.err(format!("{p}.plain_http"), "only valid for doh listeners");
+        }
+    }
+    if let Some(path) = l.addr.unix_path() {
+        if !(doh && l.plain_http) {
+            r.err(
+                format!("{p}.addr"),
+                "a unix socket is only valid for a doh listener with `plain_http`",
+            );
+        } else if !path.is_absolute() {
+            r.err(
+                format!("{p}.addr"),
+                "a unix socket needs an absolute path, e.g. unix:/run/wayline/doh.sock",
+            );
+        }
+    }
+    if let Some(m) = &l.unix_mode {
+        if !l.addr.is_unix() {
+            r.err(format!("{p}.unix_mode"), "only valid for a unix socket");
+        } else if let Some(mode) = crate::parse_octal_mode(m.as_str()) {
+            if mode & 0o002 != 0 {
+                r.warn(format!(
+                    "{p}.unix_mode: `{m}` lets every local user connect and name any client"
+                ));
+            }
+        } else {
+            r.err(
+                format!("{p}.unix_mode"),
+                "must be an octal mode such as 0660",
+            );
+        }
+    }
+}
+
 /// REQ: DNS-003, DNS-020 (ADR-194) — a `doh` listener behind proxies the operator lists:
 /// `trusted_proxies` goes with one source of client addresses (`proxy_protocol` or
-/// `x_forwarded_for`), `x_forwarded_for` needs the list, and the list names proxies, not
-/// everyone.
+/// `x_forwarded_for`), `x_forwarded_for` needs the list on address listeners (optional on a Unix
+/// socket, where it only skips hops), and the list names proxies, not everyone.
 fn behind_proxies(l: &crate::schema::Listener, p: &str, r: &mut Report<'_>) {
     let doh = l.proto == crate::ListenProto::Doh;
     if l.x_forwarded_for {
@@ -1552,12 +1694,12 @@ fn behind_proxies(l: &crate::schema::Listener, p: &str, r: &mut Report<'_>) {
                 format!("{p}.x_forwarded_for"),
                 "set `proxy_protocol` or `x_forwarded_for`, not both",
             );
-        } else if l.trusted_proxies.is_empty() {
+        } else if l.trusted_proxies.is_empty() && !l.addr.is_unix() {
             r.err(
                 format!("{p}.trusted_proxies"),
                 "required with `x_forwarded_for`: list your proxies' addresses, e.g. [\"10.0.5.20/32\"]",
             );
-        } else if l.max_connections_per_address.is_none() {
+        } else if l.max_connections_per_address.is_none() && !l.addr.is_unix() {
             r.warn(format!(
                 "{p}.max_connections_per_address: with `x_forwarded_for` every connection is the proxy's; the default 32 may refuse it: raise it or set 0"
             ));
@@ -1570,6 +1712,11 @@ fn behind_proxies(l: &crate::schema::Listener, p: &str, r: &mut Report<'_>) {
         r.err(
             format!("{p}.trusted_proxies"),
             "only valid on a doh listener with `proxy_protocol` or `x_forwarded_for`",
+        );
+    } else if l.addr.is_unix() && !l.x_forwarded_for {
+        r.err(
+            format!("{p}.trusted_proxies"),
+            "on a unix socket, `trusted_proxies` is only valid with `x_forwarded_for` (use `unix_mode` to restrict who connects)",
         );
     }
     let loopback = |ip: std::net::IpAddr| ip.to_canonical().is_loopback();
@@ -1589,16 +1736,18 @@ fn behind_proxies(l: &crate::schema::Listener, p: &str, r: &mut Report<'_>) {
         }
         // A loopback listener's peers are this host in the listener's own family: `127.0.0.0/8`
         // for an IPv4 one, `::1` for an IPv6 one.
-        let sees_this_host = if l.addr.ip().to_canonical().is_ipv4() {
-            let a = n.addr.to_canonical();
-            (a.is_ipv4() && a.is_loopback()) || n.contains(std::net::Ipv4Addr::LOCALHOST.into())
-        } else {
-            n.contains(std::net::Ipv6Addr::LOCALHOST.into())
-        };
-        if loopback(l.addr.ip()) && !sees_this_host {
-            r.warn(format!(
-                "{p}.trusted_proxies[{j}]: a loopback listener only sees this host; `{n}` never connects"
-            ));
+        if let Some(sa) = l.addr.socket() {
+            let sees_this_host = if sa.ip().to_canonical().is_ipv4() {
+                let a = n.addr.to_canonical();
+                (a.is_ipv4() && a.is_loopback()) || n.contains(std::net::Ipv4Addr::LOCALHOST.into())
+            } else {
+                n.contains(std::net::Ipv6Addr::LOCALHOST.into())
+            };
+            if loopback(sa.ip()) && !sees_this_host {
+                r.warn(format!(
+                    "{p}.trusted_proxies[{j}]: a loopback listener only sees this host; `{n}` never connects"
+                ));
+            }
         }
     }
 }
@@ -1648,7 +1797,11 @@ fn this_node(cfg: &Config, ip: std::net::IpAddr) -> Option<&'static str> {
         Some("a loopback address")
     } else if ip.is_unspecified() {
         Some("the unspecified address")
-    } else if cfg.listen.iter().any(|l| l.addr.ip().to_canonical() == ip) {
+    } else if cfg
+        .listen
+        .iter()
+        .any(|l| l.addr.socket().is_some_and(|a| a.ip().to_canonical() == ip))
+    {
         Some("an address a [[listen]] entry uses")
     } else {
         None
@@ -2210,7 +2363,12 @@ fn clients(cfg: &Config, r: &mut Report<'_>) {
     let lists: HashSet<&str> = cfg.list.iter().map(|l| l.name.as_str()).collect();
     let mut groups = HashSet::from(["default"]);
     let mut declared = HashSet::new();
-    let mut networks: std::collections::HashMap<String, &str> = std::collections::HashMap::new();
+    // REQ: FLT-005 (ADR-220) — each network and the groups that list it, and the sites of every
+    // group's selectors (empty: the group applies at every site).
+    let mut networks: std::collections::HashMap<String, (crate::Cidr, Vec<usize>)> =
+        std::collections::HashMap::new();
+    let mut group_sites: Vec<Vec<&str>> = Vec::new();
+    let mut site_defaults: std::collections::HashMap<&str, &str> = std::collections::HashMap::new();
     for (i, g) in cfg.group.iter().enumerate() {
         let p = format!("group[{i}]");
         if g.name.is_empty() {
@@ -2248,15 +2406,51 @@ fn clients(cfg: &Config, r: &mut Report<'_>) {
         {
             r.err(format!("{p}.color"), "must be a color like #3b82f6");
         }
+        // REQ: FLT-005 (ADR-220) — `nodes`: site selectors.
+        let sites = group_site_selectors(&p, g, r);
+        if !g.nodes.is_empty() && g.name.as_str() == "default" {
+            r.err(
+                format!("{p}.nodes"),
+                "`default` is what no other group places: it can't be limited to a site (a group with `nodes` and no `networks` is the default of its sites)",
+            );
+        }
         for (j, n) in g.networks.iter().enumerate() {
-            if let Some(other) = networks.insert(n.to_string(), g.name.as_str()) {
+            let (_, listed) = networks.entry(n.to_string()).or_insert((*n, Vec::new()));
+            // A network may be listed by more than one group only when each of them has site
+            // selectors, and no site is in two of them (ADR-220).
+            let clash = listed.iter().copied().find(|&o| {
+                o == i
+                    || g.nodes.is_empty()
+                    || cfg.group[o].nodes.is_empty()
+                    || group_sites
+                        .get(o)
+                        .is_some_and(|theirs| theirs.iter().any(|s| sites.contains(s)))
+            });
+            if let Some(o) = clash {
                 r.err(
                     format!("{p}.networks[{j}]"),
-                    format!("{n} is already a network of group `{other}`"),
+                    format!("{n} is already a network of group `{}`", cfg.group[o].name),
                 );
             }
+            listed.push(i);
         }
+        // At most one group is the default of a site: one with `nodes` and no `networks`.
+        if g.networks.is_empty() {
+            for (j, s) in g.nodes.iter().enumerate() {
+                let Some(site) = group_site(s.as_str()) else {
+                    continue;
+                };
+                if let Some(other) = site_defaults.insert(site, g.name.as_str()) {
+                    r.err(
+                        format!("{p}.nodes[{j}]"),
+                        format!("site `{site}` is already the default of group `{other}`"),
+                    );
+                }
+            }
+        }
+        group_sites.push(sites);
     }
+    group_site_warnings(cfg, &networks, r);
     if cfg.group.len() > 63 {
         r.err("group", "at most 63 groups (plus `default`)");
     }
@@ -2319,6 +2513,87 @@ fn clients(cfg: &Config, r: &mut Report<'_>) {
     }
     if cfg.clients.neighbor_refresh_secs < 5 {
         r.err("clients.neighbor_refresh_secs", "must be at least 5");
+    }
+}
+
+/// REQ: FLT-005 (ADR-220) — the site a `[[group]] nodes` selector names: `site:<name>`, the name
+/// not empty and without a space at either end. Nothing else is a selector.
+#[must_use]
+pub fn group_site(selector: &str) -> Option<&str> {
+    let name = selector.strip_prefix("site:")?;
+    (!name.is_empty() && name.trim() == name).then_some(name)
+}
+
+/// REQ: FLT-005 (ADR-220) — checks the selectors of `g` and gives the sites they name.
+fn group_site_selectors<'a>(
+    p: &str,
+    g: &'a crate::GroupConfig,
+    r: &mut Report<'_>,
+) -> Vec<&'a str> {
+    let mut sites: Vec<&str> = Vec::new();
+    for (j, s) in g.nodes.iter().enumerate() {
+        match group_site(s.as_str()) {
+            None => r.err(
+                format!("{p}.nodes[{j}]"),
+                format!("`{s}` isn't a selector: use `site:<name>`, the site's name without spaces at its ends"),
+            ),
+            Some(site) if sites.contains(&site) => {
+                r.err(format!("{p}.nodes[{j}]"), format!("`{s}` is listed twice"));
+            }
+            Some(site) => sites.push(site),
+        }
+    }
+    sites
+}
+
+/// REQ: FLT-005, FLT-006 (ADR-220) — what a set-up with groups for sites does that the person who made it may not
+/// expect, without being invalid: a device keyed by an address in a network that groups list for
+/// different sites is the same device at every site, and a site's default doesn't limit what a
+/// router's MAC list identifies.
+fn group_site_warnings(
+    cfg: &Config,
+    networks: &std::collections::HashMap<String, (crate::Cidr, Vec<usize>)>,
+    r: &mut Report<'_>,
+) {
+    let mut reused: Vec<crate::Cidr> = networks
+        .values()
+        .filter(|(_, listed)| listed.len() > 1)
+        .map(|(n, _)| *n)
+        .collect();
+    reused.sort_by_key(ToString::to_string);
+    if !reused.is_empty() {
+        for (i, c) in cfg.client.iter().enumerate() {
+            for (j, k) in c.match_keys.iter().enumerate() {
+                let inside = match MatchKey::parse(k) {
+                    Ok(MatchKey::Ip(ip)) => reused.iter().find(|n| n.contains(ip)),
+                    Ok(MatchKey::Cidr(x)) => reused
+                        .iter()
+                        .find(|n| n.contains(x.addr) || x.contains(n.addr)),
+                    _ => None,
+                };
+                if let Some(n) = inside {
+                    r.warn(format!(
+                        "client[{i}].match[{j}]: `{k}` is inside {n}, which groups list for different sites: a device keyed by an address is the same device at every site"
+                    ));
+                }
+            }
+        }
+    }
+    // Only a device named by its MAC address is recognized by a router's MAC list.
+    let named_by_mac = cfg.client.iter().any(|c| {
+        c.match_keys
+            .iter()
+            .any(|k| matches!(MatchKey::parse(k), Ok(MatchKey::Mac(_))))
+    });
+    if cfg.clients.router_macs && named_by_mac {
+        for (i, g) in cfg.group.iter().enumerate() {
+            if !g.nodes.is_empty() && g.networks.is_empty() {
+                r.warn(format!(
+                    "group[{i}]: `{}` is a site default, a `[[client]]` is named by a MAC address, and `[clients] router_macs` is on: MAC addresses that routers report identify devices only at the site of the router that listed them; a router's MAC list identifies no device inside a network that a group with `nodes` lists, so list each site's networks in groups with `nodes`, or set `router_macs = false`",
+                    g.name
+                ));
+            }
+        }
     }
 }
 
@@ -2416,7 +2691,7 @@ fn client_id_name(p: &str, c: &crate::ClientConfig, all_ids: &[String], r: &mut 
     }
 }
 
-/// REQ: FLT-006 (ADR-223) — like a proxy's `trusted_proxies`: a listed address can name any
+/// REQ: FLT-006 (ADR-238) — like a proxy's `trusted_proxies`: a listed address can name any
 /// client.
 fn ecs_forwarders(cfg: &Config, r: &mut Report<'_>) {
     for (i, n) in cfg.clients.trust_edns_ecs_from.iter().enumerate() {

@@ -212,6 +212,8 @@
     {#if c.brokenTexts}{tn('{n} text breaks a rule and shows in English.', '{n} texts break a rule and show in English.', c.brokenTexts, { n: num(c.brokenTexts) })}{/if}
     {#if c.leftovers.length}{tn('{n} pair is left over.', '{n} pairs are left over.', c.leftovers.length, { n: num(c.leftovers.length) })}{/if}
   </p>
+  <!-- REQ: API-013 — the count is of the messages of the layer; the in-app help and the server's words are English on purpose. -->
+  <p class="muted small" data-testid="devpack-not-counted">{t("Not in this count: the in-app help, and the server's own messages. They stay in English.")}</p>
 {/snippet}
 
 {#snippet entry(ctx: string, english: Pair[0], translation: string | undefined, lang: string, why: string)}

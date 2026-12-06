@@ -1944,22 +1944,136 @@
       }
     },
     {
+      "type": "timeseries",
+      "title": "DNSSEC validator prefetch",
+      "id": 31,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "description": "Questions the DNSSEC validator asked ahead of its validation library per second, by what became of them: asked (sent upstream), used (taken by the validation that planned them), skipped (planned, not asked), late (answered after their validation ended). Asked minus used is the waste. Questions, not packets: a question to a recursive upstream is several.",
+      "gridPos": {
+        "h": 7,
+        "w": 8,
+        "x": 0,
+        "y": 72
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum by (result) (rate(wayline_dnssec_prefetch_total{job=~\"$job\", instance=~\"$instance\"}[$__rate_interval])) > 0",
+          "legendFormat": "{{result}}",
+          "refId": "A"
+        }
+      ],
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "right",
+          "calcs": [
+            "mean",
+            "max",
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "reqps",
+          "custom": {
+            "fillOpacity": 10,
+            "lineWidth": 1,
+            "showPoints": "never",
+            "stacking": {
+              "mode": "none",
+              "group": "A"
+            }
+          }
+        },
+        "overrides": []
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "DNSSEC validator prefetch in flight",
+      "id": 32,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "description": "Questions of the validators' prefetch plans in flight now, against the pool of 32 a node holds.",
+      "gridPos": {
+        "h": 7,
+        "w": 8,
+        "x": 8,
+        "y": 72
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum(wayline_dnssec_prefetch_in_flight{job=~\"$job\", instance=~\"$instance\"})",
+          "legendFormat": "in flight",
+          "refId": "A"
+        }
+      ],
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "right",
+          "calcs": [
+            "mean",
+            "max",
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {
+            "fillOpacity": 10,
+            "lineWidth": 1,
+            "showPoints": "never",
+            "stacking": {
+              "mode": "none",
+              "group": "A"
+            }
+          }
+        },
+        "overrides": []
+      }
+    },
+    {
       "type": "row",
       "title": "Filtering",
-      "id": 31,
+      "id": 33,
       "collapsed": false,
       "gridPos": {
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 72
+        "y": 79
       },
       "panels": []
     },
     {
       "type": "timeseries",
       "title": "Blocked by list",
-      "id": 32,
+      "id": 34,
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -1969,7 +2083,7 @@
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 73
+        "y": 80
       },
       "targets": [
         {
@@ -2016,7 +2130,7 @@
     {
       "type": "timeseries",
       "title": "Blocked by group",
-      "id": 33,
+      "id": 35,
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -2026,7 +2140,7 @@
         "h": 8,
         "w": 6,
         "x": 12,
-        "y": 73
+        "y": 80
       },
       "targets": [
         {
@@ -2073,7 +2187,7 @@
     {
       "type": "table",
       "title": "Lists",
-      "id": 34,
+      "id": 36,
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -2083,7 +2197,7 @@
         "h": 8,
         "w": 6,
         "x": 18,
-        "y": 73
+        "y": 80
       },
       "targets": [
         {
@@ -2137,20 +2251,20 @@
     {
       "type": "row",
       "title": "Cache",
-      "id": 35,
+      "id": 37,
       "collapsed": false,
       "gridPos": {
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 81
+        "y": 88
       },
       "panels": []
     },
     {
       "type": "timeseries",
       "title": "Answered from cache",
-      "id": 36,
+      "id": 38,
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -2160,7 +2274,7 @@
         "h": 7,
         "w": 8,
         "x": 0,
-        "y": 82
+        "y": 89
       },
       "targets": [
         {
@@ -2216,7 +2330,7 @@
     {
       "type": "timeseries",
       "title": "Cache activity",
-      "id": 37,
+      "id": 39,
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -2226,7 +2340,7 @@
         "h": 7,
         "w": 8,
         "x": 8,
-        "y": 82
+        "y": 89
       },
       "targets": [
         {
@@ -2309,7 +2423,7 @@
     {
       "type": "timeseries",
       "title": "Cache size",
-      "id": 38,
+      "id": 40,
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -2319,7 +2433,7 @@
         "h": 7,
         "w": 8,
         "x": 16,
-        "y": 82
+        "y": 89
       },
       "targets": [
         {
@@ -2366,20 +2480,20 @@
     {
       "type": "row",
       "title": "Clients",
-      "id": 39,
+      "id": 41,
       "collapsed": false,
       "gridPos": {
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 89
+        "y": 96
       },
       "panels": []
     },
     {
       "type": "timeseries",
       "title": "Top clients",
-      "id": 40,
+      "id": 42,
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -2389,7 +2503,7 @@
         "h": 8,
         "w": 24,
         "x": 0,
-        "y": 90
+        "y": 97
       },
       "targets": [
         {
@@ -2436,20 +2550,20 @@
     {
       "type": "row",
       "title": "Transports",
-      "id": 41,
+      "id": 43,
       "collapsed": false,
       "gridPos": {
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 98
+        "y": 105
       },
       "panels": []
     },
     {
       "type": "timeseries",
       "title": "Queries by transport",
-      "id": 42,
+      "id": 44,
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -2459,7 +2573,7 @@
         "h": 7,
         "w": 12,
         "x": 0,
-        "y": 99
+        "y": 106
       },
       "targets": [
         {
@@ -2506,7 +2620,7 @@
     {
       "type": "timeseries",
       "title": "Encrypted DNS problems",
-      "id": 43,
+      "id": 45,
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -2516,7 +2630,7 @@
         "h": 7,
         "w": 12,
         "x": 12,
-        "y": 99
+        "y": 106
       },
       "targets": [
         {
@@ -2599,7 +2713,7 @@
     {
       "type": "timeseries",
       "title": "PROXY headers without a client address",
-      "id": 44,
+      "id": 46,
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -2609,7 +2723,7 @@
         "h": 7,
         "w": 12,
         "x": 0,
-        "y": 106
+        "y": 113
       },
       "targets": [
         {
@@ -2656,7 +2770,7 @@
     {
       "type": "timeseries",
       "title": "DoH refusals behind proxies",
-      "id": 45,
+      "id": 47,
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -2666,7 +2780,7 @@
         "h": 7,
         "w": 12,
         "x": 12,
-        "y": 106
+        "y": 113
       },
       "targets": [
         {
@@ -2713,20 +2827,20 @@
     {
       "type": "row",
       "title": "Nodes",
-      "id": 46,
+      "id": 48,
       "collapsed": false,
       "gridPos": {
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 113
+        "y": 120
       },
       "panels": []
     },
     {
       "type": "timeseries",
       "title": "SERVFAIL share by node",
-      "id": 47,
+      "id": 49,
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -2736,7 +2850,7 @@
         "h": 7,
         "w": 12,
         "x": 0,
-        "y": 114
+        "y": 121
       },
       "targets": [
         {
@@ -2783,7 +2897,7 @@
     {
       "type": "timeseries",
       "title": "Slow share by node",
-      "id": 48,
+      "id": 50,
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -2793,7 +2907,7 @@
         "h": 7,
         "w": 12,
         "x": 12,
-        "y": 114
+        "y": 121
       },
       "targets": [
         {
@@ -2840,7 +2954,7 @@
     {
       "type": "table",
       "title": "Nodes over the range",
-      "id": 49,
+      "id": 51,
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -2850,7 +2964,7 @@
         "h": 6,
         "w": 24,
         "x": 0,
-        "y": 121
+        "y": 128
       },
       "targets": [
         {
@@ -2989,20 +3103,20 @@
     {
       "type": "row",
       "title": "Wayline",
-      "id": 50,
+      "id": 52,
       "collapsed": false,
       "gridPos": {
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 127
+        "y": 134
       },
       "panels": []
     },
     {
       "type": "stat",
       "title": "Uptime",
-      "id": 51,
+      "id": 53,
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -3012,7 +3126,7 @@
         "h": 4,
         "w": 6,
         "x": 0,
-        "y": 128
+        "y": 135
       },
       "targets": [
         {
@@ -3061,7 +3175,7 @@
     {
       "type": "stat",
       "title": "Restarts",
-      "id": 52,
+      "id": 54,
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -3071,7 +3185,7 @@
         "h": 4,
         "w": 6,
         "x": 6,
-        "y": 128
+        "y": 135
       },
       "targets": [
         {
@@ -3125,7 +3239,7 @@
     {
       "type": "stat",
       "title": "After a crash or a kill",
-      "id": 53,
+      "id": 55,
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -3135,7 +3249,7 @@
         "h": 4,
         "w": 6,
         "x": 12,
-        "y": 128
+        "y": 135
       },
       "targets": [
         {
@@ -3189,7 +3303,7 @@
     {
       "type": "stat",
       "title": "OOM kills",
-      "id": 54,
+      "id": 56,
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -3199,7 +3313,7 @@
         "h": 4,
         "w": 6,
         "x": 18,
-        "y": 128
+        "y": 135
       },
       "targets": [
         {
@@ -3253,7 +3367,7 @@
     {
       "type": "timeseries",
       "title": "Telemetry and query log",
-      "id": 55,
+      "id": 57,
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -3263,7 +3377,7 @@
         "h": 7,
         "w": 12,
         "x": 0,
-        "y": 132
+        "y": 139
       },
       "targets": [
         {
@@ -3337,7 +3451,7 @@
     {
       "type": "timeseries",
       "title": "Memory",
-      "id": 56,
+      "id": 58,
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -3347,7 +3461,7 @@
         "h": 7,
         "w": 12,
         "x": 12,
-        "y": 132
+        "y": 139
       },
       "targets": [
         {
@@ -3403,7 +3517,7 @@
     {
       "type": "timeseries",
       "title": "Machine",
-      "id": 57,
+      "id": 59,
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -3413,7 +3527,7 @@
         "h": 7,
         "w": 12,
         "x": 0,
-        "y": 139
+        "y": 146
       },
       "targets": [
         {
@@ -3460,7 +3574,7 @@
     {
       "type": "timeseries",
       "title": "Temperature and disk",
-      "id": 58,
+      "id": 60,
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -3470,7 +3584,7 @@
         "h": 7,
         "w": 12,
         "x": 12,
-        "y": 139
+        "y": 146
       },
       "targets": [
         {
@@ -3526,7 +3640,7 @@
     {
       "type": "state-timeline",
       "title": "Maintenance",
-      "id": 59,
+      "id": 61,
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -3536,7 +3650,7 @@
         "h": 4,
         "w": 24,
         "x": 0,
-        "y": 146
+        "y": 153
       },
       "targets": [
         {

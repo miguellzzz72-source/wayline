@@ -96,7 +96,7 @@
         </ul>
       </div>
       <ol class="guide">
-        <li><b>Prepare the machine.</b> Give it a fixed address (a DHCP reservation in your router). Then free port 53: if Pi-hole or another DNS server runs on it, stop it. Check: <code>sudo ss -Hulpn 'sport = :53'</code> should print nothing. (systemd-resolved is the one exception; see the list below.)</li>
+        <li><b>Prepare the machine.</b> Give it a fixed address (a DHCP reservation in your router). Then free port 53: if Pi-hole or another DNS server runs on it, stop it. Check: <code>sudo ss -Hultpn 'sport = :53'</code> should print nothing. (systemd-resolved is the one exception; see the list below.)</li>
         <li><b>Install it.</b> The installer checks the release's signature and checksum before installing anything, so read it, then run it:
 <pre><code>curl -fsSLO https://raw.githubusercontent.com/miguellzzz72-source/wayline/main/deploy/systemd/install.sh
 less install.sh
@@ -110,14 +110,15 @@ dig @192.168.1.2 doubleclick.net      # 0.0.0.0 or NXDOMAIN: the blocklist works
       </ol>
       <p><b>About the installer</b></p>
       <ul>
-        <li>It asks first: press Enter for the recommended settings, or <b>walk me through the options</b> to pick upstreams (encrypted presets or your own server), starting blocklists (or none), the listen address, the first admin (a setup token, or a password now), and the query log's retention and privacy. Every step shows its default; Enter keeps it. Whichever upstream you pick, its provider sees the names looked up through it, under its own terms, and the free public services have rate limits. Piped or automated runs, <code>--yes</code>, and a re-run over an existing config skip these questions (the next point has the one about systemd-resolved).</li>
-        <li>Its language is English by default. <code>sudo sh install.sh --lang zh-Hans</code> (or <code>sudo WAYLINE_LANG=zh-Hans sh install.sh</code>; the tag is case-insensitive) shows the questions and messages in Simplified Chinese, and the comments of a config the walk-through writes. The machine's locale doesn't choose the language until the web UI offers it. In Chinese, a yes/no question also takes 是 or 否 and asks again for anything it can't read. Other language tags are placeholders for now and print English.</li>
+        <li>It asks first: press Enter for the recommended settings, or <b>walk me through the options</b> to pick upstreams (encrypted presets, plain DNS for networks that block port 853, or your own server), starting blocklists (or none), the listen address, the first admin (a setup token, or a password now), and the query log's retention and privacy. Every step shows its default; Enter keeps it. Whichever upstream you pick, its provider sees the names looked up through it, under its own terms, and the free public services have rate limits. Piped or automated runs, <code>--yes</code>, and a re-run over an existing config skip these questions (the next point has the one about systemd-resolved).</li>
+        <li>Its language is English, except on a machine with a Simplified Chinese locale: with <code>LANG</code> or <code>LC_ALL</code> set to <code>zh_CN</code>, <code>zh_SG</code>, <code>zh_Hans</code> or <code>zh</code> it asks in Chinese by itself, as the web UI does for a browser that asks for it (any other locale, Traditional Chinese included, stays English). <code>sudo sh install.sh --lang zh-Hans</code> (or <code>sudo WAYLINE_LANG=zh-Hans sh install.sh</code>; the tag is case-insensitive) shows the questions and messages in Simplified Chinese on any machine, and the comments of a config the walk-through writes; <code>--lang en</code> or <code>WAYLINE_LANG=en</code> keeps English on a Chinese one. In Chinese, a yes/no question also takes 是 or 否 and asks again for anything it can't read. Other language tags are placeholders for now and print English.</li>
         <li>It creates a <code>wayline</code> user, writes the config to <code>/etc/wayline/wayline.toml</code> (never overwriting yours), and keeps data in <code>/var/lib/wayline</code>.</li>
         <li>If systemd-resolved holds port 53 (Ubuntu, some Debian setups), a new install in a terminal turns the stub listener off with the recommended settings and asks about it in the walk-through (step 5). A re-run, or <code>--yes</code>, in a terminal asks <code>[Y/n]</code>. Without a terminal it is left as it is, unless <code>--interactive</code> feeds the answers of a new install. <code>--disable-resolved-stub</code> turns it off without asking (the walk-through still asks, and its answer wins). After turning it off it waits up to 15 seconds for port 53 to be free before it starts the service. If something still holds the port, it prints what.</li>
         <li>Updates: <code>sudo wayline self-update --restart</code> (add <code>--channel edge</code> if you installed with <code>--edge</code>). The previous binary is kept as <code>wayline.old</code>.</li>
         <li>Logs: <code>journalctl -u wayline -f</code>. Reload after editing the config: <code>sudo systemctl reload wayline</code>.</li>
         <li>Uninstall: <code>sudo sh install.sh --uninstall</code>. It removes the service and binary, offers to give the machine its own resolver back (systemd-resolved, as it was before), and keeps your config and data unless you ask it to delete them (<code>--purge</code>).</li>
       </ul>
+      <p class="muted"><strong>OpenWrt:</strong> routers with <code>x86_64</code>, <code>aarch64</code>, or hard-float <code>armv7</code> CPUs can run the static binary under <code>procd</code> alongside <code>dnsmasq</code> for DHCP (community-supported, manual setup; no package feed or MIPS build). See the <a href="https://github.com/miguellzzz72-source/wayline/blob/main/docs/openwrt.md">OpenWrt manual setup guide</a> and the <a href="faq.html#q-router">FAQ</a>.</p>
     </div>
 
     <div class="panel" id="docker"><h3>Docker</h3>
@@ -129,7 +130,7 @@ dig @192.168.1.2 doubleclick.net      # 0.0.0.0 or NXDOMAIN: the blocklist works
         <li><b>Install Docker</b> (skip this if you have it). On a Raspberry Pi, use Raspberry Pi OS (64-bit recommended) on a Pi 3, 4, 5, or Zero 2 W, and give it a fixed address (a DHCP reservation in your router):
 <pre><code>curl -fsSL https://get.docker.com | sh
 sudo usermod -aG docker $USER    # log out and back in</code></pre></li>
-        <li><b>Free port 53.</b> If Pi-hole or another DNS server runs on the machine, stop it (for systemd-resolved, see <a href="#trouble">troubleshooting</a>). Check: <code>sudo ss -Hulpn 'sport = :53'</code> should print nothing.</li>
+        <li><b>Free port 53.</b> If Pi-hole or another DNS server runs on the machine, stop it (for systemd-resolved, see <a href="#trouble">troubleshooting</a>). Check: <code>sudo ss -Hultpn 'sport = :53'</code> should print nothing.</li>
         <li><b>Download the bundle and start it.</b>
 <pre><code>mkdir ~/wayline && cd ~/wayline
 curl -fsSLO https://raw.githubusercontent.com/miguellzzz72-source/wayline/main/deploy/compose/compose.yaml
@@ -153,6 +154,7 @@ dig @192.168.1.2 doubleclick.net      # 0.0.0.0 or NXDOMAIN: the blocklist works
   ghcr.io/miguellzzz72-source/wayline:latest
 docker exec wayline wayline auth setup-token</code></pre>
       <p class="muted">amd64, arm64, and arm/v7; about 13 MiB compressed, web UI included; runs as a non-root user. Published ports can hide each device's own address behind Docker's (the UI warns if they do): on a home network, <code>--network host</code> (or the Compose bundle above) makes sure each device shows up as itself. A starter config is in <a href="#configure">step 2</a>.</p>
+      <p class="muted"><strong>Unraid:</strong> a Docker template with its own LAN address (<code>br0</code>), appdata folders for the config, data, and secrets, and the same locked-down settings is in <a href="https://github.com/miguellzzz72-source/wayline/tree/main/deploy/unraid"><code>deploy/unraid</code></a>, with install steps.</p>
     </div>
 
     <div class="panel" id="k8s"><h3>Kubernetes with Helm</h3>
