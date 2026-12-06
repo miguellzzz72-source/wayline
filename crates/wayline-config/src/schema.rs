@@ -98,6 +98,8 @@ pub struct Config {
     pub agents: AgentsConfig,
     /// Whether to check for newer builds (OPS-004, ADR-046).
     pub updates: UpdatesConfig,
+    /// REQ: OPS-004, FLT-004 (ADR-240) — outbound HTTP fetches: the update check and URL lists.
+    pub outbound: OutboundConfig,
     /// Telemetry, query log, and metrics.
     pub telemetry: TelemetryConfig,
     /// REQ: OBS-016 (T11.1) — service-level objectives: how reliably and how fast DNS should
@@ -161,6 +163,7 @@ impl Default for Config {
             dnssec: DnssecConfig::default(),
             agents: AgentsConfig::default(),
             updates: UpdatesConfig::default(),
+            outbound: OutboundConfig::default(),
             telemetry: TelemetryConfig::default(),
             slo: SloConfig::default(),
             probe: ProbeConfig::default(),
@@ -2328,6 +2331,22 @@ impl Default for UpdatesConfig {
             index_url: None,
         }
     }
+}
+
+/// `[outbound]` (REQ: OPS-004, FLT-004, ADR-240) — the connections this node makes to fetch
+/// things: its channel's release index and URL blocklists. DNS upstreams have their own proxy
+/// setting (`[[upstream]] proxy`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields, default)]
+pub struct OutboundConfig {
+    /// Send outbound HTTP fetches through this proxy:
+    /// `http://[user:password@]host:port` (HTTP CONNECT) or
+    /// `socks5://[user:password@]host:port` (SOCKS5; `socks5h` is an alias). The host is an IP
+    /// address or a DNS name; the port is required. Credentials are used for the proxy and never
+    /// logged, shown in the UI, or included in a support package. Omitted: a direct connection.
+    /// Covers the update check (and Check now) and URL list downloads, redirects included.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub proxy: Option<SafeString>,
 }
 
 /// `[agents]` (REQ: AGT-009, ADR-064).

@@ -593,7 +593,7 @@
       "summary": "The exact build (version, commit, channel), and whether a newer one exists on your channel, checked once a day against a signed release list.",
       "when": "Before reporting a problem, or to know when to update.",
       "example": "0.1.0-edge.60 · commit abc1234 · edge: Update available 0.1.0-edge.64.",
-      "caution": "Wayline never updates itself from the UI: follow the step shown for your install (self-update, a new image, or a chart upgrade), replicas first in a cluster. Turn the check off with [updates] check = false.",
+      "caution": "Wayline never updates itself from the UI: follow the step shown for your install (self-update, a new image, or a chart upgrade), replicas first in a cluster. Behind an egress proxy, [outbound] proxy (HTTP CONNECT or SOCKS5) carries the check and URL blocklist downloads. Turn the check off with [updates] check = false.",
       "docs": "versions-and-updates"
     },
     {

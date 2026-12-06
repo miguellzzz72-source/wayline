@@ -16,7 +16,7 @@ use std::time::Duration;
 use wayline_config::{Config, Role};
 use wayline_filter::compile::{CompileOptions, CompileReport, ListData, ListInput, compile_live};
 use wayline_filter::fetch::{
-    Client, FetchSettings, Fetcher, ListSpec, Outcome, Resolve, Store, SystemResolver,
+    Client, FetchSettings, Fetcher, ListSpec, Outcome, Proxy, Resolve, Store, SystemResolver,
 };
 use wayline_filter::matcher::{Lookup, Matcher};
 use wayline_filter::parse::{ListOptions, parse_list};
@@ -66,9 +66,19 @@ fn build_fetcher(cfg: &Config) -> Result<Arc<Fetcher>, String> {
     let data_dir = Path::new(cfg.node.data_dir.as_str());
     let store = Store::open(data_dir).map_err(|e| format!("{}/lists: {e}", data_dir.display()))?;
     let listen: Vec<SocketAddr> = cfg.listen.iter().filter_map(|l| l.addr.socket()).collect();
+    // REQ: OPS-004, FLT-004 (ADR-240) — a proxy, when configured, carries every URL list's
+    // download (and the update check: `updates.rs` builds its own client from the same key).
+    let proxy = cfg
+        .outbound
+        .proxy
+        .as_ref()
+        .map(|p| Proxy::parse(p.as_str()))
+        .transpose()
+        .map_err(|e| format!("[outbound] proxy: {e}"))?;
     // REQ: API-002 (review 06 q5) — link-local list URLs only when the operator allows them.
     let client = Client::new(Arc::new(ListResolver::new(&listen)), &[])?
-        .allow_link_local(cfg.filter.allow_link_local_urls);
+        .allow_link_local(cfg.filter.allow_link_local_urls)
+        .with_proxy(proxy);
     Ok(Arc::new(Fetcher::new(
         store,
         client,
@@ -1085,5 +1095,66 @@ mod tests {
         assert!((1..=4).contains(&compile_threads(0)));
         // An explicit setting applies to every compile.
         assert_eq!((compile_threads(3), live_compile_threads(3)), (3, 3));
+    }
+}
+
+#[cfg(test)]
+mod outbound_proxy_tests {
+    use super::*;
+
+    /// REQ: OPS-004, FLT-004 (ADR-240) — a URL list is downloaded through `[outbound] proxy`:
+    /// the fetcher's own client, not a second direct path.
+    #[tokio::test]
+    async fn ops_004_url_lists_are_downloaded_through_the_proxy() {
+        use tokio::io::AsyncWriteExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let head = read_head(&mut s).await;
+            assert!(
+                head.starts_with("CONNECT lists.example:80 HTTP/1.1\r\n"),
+                "{head}"
+            );
+            s.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await.unwrap();
+            let head = read_head(&mut s).await;
+            assert!(head.starts_with("GET /ads.txt HTTP/1.1\r\n"), "{head}");
+            let body = b"||ads.example.com^\n";
+            let resp = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len());
+            s.write_all(resp.as_bytes()).await.unwrap();
+            s.write_all(body).await.unwrap();
+        });
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = Config::default();
+        cfg.node.data_dir =
+            wayline_config::SafeString::new(tmp.path().to_string_lossy()).expect("a temp path");
+        cfg.outbound.proxy =
+            Some(wayline_config::SafeString::new(format!("http://{addr}")).expect("test proxy"));
+        let fetcher = build_fetcher(&cfg).unwrap();
+        let spec = ListSpec {
+            name: "ads".into(),
+            source: wayline_filter::fetch::ListSource::Url("http://lists.example/ads.txt".into()),
+            refresh: Duration::from_hours(24),
+            max_bytes: 1 << 20,
+            enabled: true,
+        };
+        assert_eq!(fetcher.refresh_one(&spec).await, Outcome::Updated);
+        assert_eq!(
+            fetcher.store().read_source("ads").unwrap(),
+            b"||ads.example.com^\n"
+        );
+        server.await.unwrap();
+    }
+
+    /// The request head (up to the blank line) of one connection.
+    async fn read_head(s: &mut tokio::net::TcpStream) -> String {
+        use tokio::io::AsyncReadExt as _;
+        let mut head = Vec::new();
+        let mut b = [0u8; 1];
+        while !head.ends_with(b"\r\n\r\n") {
+            s.read_exact(&mut b).await.unwrap();
+            head.push(b[0]);
+        }
+        String::from_utf8(head).unwrap()
     }
 }
