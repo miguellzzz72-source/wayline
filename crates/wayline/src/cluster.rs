@@ -393,9 +393,11 @@ fn balance_check(nodes: &[wayline_api::model::ClusterNode]) -> wayline_api::mode
         fix: (!problems.is_empty()).then(|| {
             concat!(
                 "With `externalTrafficPolicy: Local`, a node only sends queries to its own pods: ",
-                "spread the pods over nodes (the chart's `resolvers.affinity`, e.g. podAntiAffinity on ",
+                "run one pod on every node (the chart's `resolvers.kind: DaemonSet`), or spread a ",
+                "Deployment's pods over nodes (`resolvers.affinity`, e.g. podAntiAffinity on ",
                 "`app.kubernetes.io/component: resolver`). A few busy clients also stick to one pod; ",
-                "that evens out with more clients."
+                "that evens out with more clients. Where each node answers its own site's devices, ",
+                "the split follows the sites' traffic."
             )
             .to_owned()
         }),

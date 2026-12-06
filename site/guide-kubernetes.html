@@ -36,7 +36,7 @@
   <div class="table-wrap"><table class="std wrap">
     <thead><tr><th></th><th><code>mode: allInOne</code> (the default)</th><th><code>mode: scaled</code></th></tr></thead>
     <tbody>
-      <tr><td>What runs</td><td>One StatefulSet pod with a volume for lists, the query log, and users.</td><td>That pod becomes the <b>controller</b>, plus <b>resolver pods</b> that hold no state and join it by themselves.</td></tr>
+      <tr><td>What runs</td><td>One StatefulSet pod with a volume for lists, the query log, and users.</td><td>That pod becomes the <b>controller</b>, plus <b>resolver pods</b> that hold no state and join it by themselves: a Deployment of <code>resolvers.replicas</code> pods, or a DaemonSet with <a href="#daemonset">one pod on each selected node</a>.</td></tr>
       <tr><td>Good for</td><td>A home network: one pod answers tens of thousands of queries a second.</td><td>Availability: a pod can restart or move while the others keep answering.</td></tr>
       <tr><td>Where you manage it</td><td colspan="2">The controller serves the web UI and API, keeps the volume, and publishes the configuration. Resolver pods take its configuration and compiled lists, and ship their query log to it.</td></tr>
     </tbody>
@@ -139,8 +139,28 @@ resolvers:
     <li><b>Each pod has its own cache and rate limits.</b> A new pod starts cold, and a client spread over three pods can send three times the per-client limit.</li>
     <li><b>Rollouts don't lose lookups:</b> on shutdown a pod reports not ready, then keeps answering for <code>drainDelaySeconds</code> (5) while the Service moves away. A pod that shuts down leaves the cluster's node list at once; one that crashes expires after <code>resolvers.ephemeralTtlSeconds</code>.</li>
     <li><b>Resolver pods are trusted less than the controller:</b> they never get the cluster's signing key, can't be promoted, and can't change anything on other nodes. Make changes on the controller.</li>
-    <li><b>One Kubernetes node is still one machine.</b> For protection against that node going down, run pods on several nodes, or add a Pi as a second DNS server (next).</li>
+    <li><b>One Kubernetes node is still one machine.</b> For protection against that node going down, run pods on several nodes, or add a Pi as a second DNS server (below).</li>
   </ul>
+  <h3 id="daemonset">One resolver pod on every node</h3>
+  <p>Choose <code>resolvers.kind: DaemonSet</code> when each Kubernetes node should answer the devices in front of it: the DNS address is announced from every node, or each site has its own nodes and its own address. A node that joins the cluster gets its resolver pod without a values change.</p>
+<pre><code>mode: scaled
+resolvers:
+  kind: DaemonSet          # Deployment (the default) or DaemonSet
+  nodeSelector:
+    topology.kubernetes.io/region: home
+service:
+  dns:
+    type: LoadBalancer
+    externalTrafficPolicy: Local</code></pre>
+  <ul>
+    <li><b>Which nodes:</b> every node that <code>resolvers.nodeSelector</code>, <code>resolvers.affinity</code> and <code>resolvers.tolerations</code> allow. Control-plane nodes usually need a toleration. <code>resolvers.replicas</code> is not used. Leave out a required podAntiAffinity between resolver pods: it would leave a rollout's new pod pending.</li>
+    <li><b>The same pods:</b> they join the controller and are selected by the DNS Service exactly as a Deployment's pods are. They are not on the host network, so a namespace under the <code>restricted</code> Pod Security Standard can run them.</li>
+    <li><b>An address per site:</b> with <code>externalTrafficPolicy: Local</code>, each node answers with its own pods and devices keep their addresses. For one address per site, add a LoadBalancer Service of your own for each site, with the selector of the chart's DNS Service and <code>externalTrafficPolicy: Local</code>, announced from that site's nodes only.</li>
+    <li><b>Rollouts, the new pod first:</b> a rollout goes one node at a time, and the node's new pod starts and joins before the old one stops, so every node has a ready resolver pod throughout. A node runs two resolver pods for a few seconds.</li>
+    <li><b>Node maintenance:</b> <code>kubectl drain --ignore-daemonsets</code> leaves DaemonSet pods in place; put the node's pod in maintenance, or label the node out of <code>resolvers.nodeSelector</code>, to take its DNS away first.</li>
+    <li><b>Changing the kind of an installed release:</b> Helm deletes the one object and creates the other, so for a moment only the controller answers DNS.</li>
+  </ul>
+  <p class="muted">More in <a href="https://github.com/miguellzzz72-source/wayline/blob/main/docs/running/kubernetes.md#scaling-in-kubernetes">Scaling in Kubernetes</a>.</p>
 </section>
 
 <section id="pi">

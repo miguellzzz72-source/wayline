@@ -1,0 +1,12 @@
+# chart-testing: mode scaled with the resolver pods as a DaemonSet (ADR-239).
+image:
+  tag: edge
+  pullPolicy: Always
+mode: scaled
+resolvers:
+  kind: DaemonSet
+service:
+  dns:
+    type: ClusterIP
+persistence:
+  enabled: false

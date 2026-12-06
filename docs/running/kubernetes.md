@@ -47,7 +47,12 @@ the chart's schema rejects a mistyped value with its path.
     5-minute bake, pinning the cluster back if the pods start failing. See
     [Rolling a change out in stages](../running.md#rolling-a-change-out-in-stages).
   - With Argo CD (which can't keep a generated Secret stable), create the join Secret yourself and set `cluster.bootstrapSecret.existingSecret`. A changed secret applies without restarting the controller.
-  - `daemonSet` (host-network resolvers on every node) comes later.
+  - **One resolver pod on every node:** `resolvers.kind: DaemonSet` runs the resolver pods as a
+    DaemonSet (one on every node that `resolvers.nodeSelector`, `resolvers.affinity` and
+    `resolvers.tolerations` allow) instead of a Deployment with `resolvers.replicas` pods. See
+    [Scaling in Kubernetes](#scaling-in-kubernetes).
+  - `mode: scaled` with `hostNetwork: true` is refused: the controller and a resolver pod on
+    one node would both bind port 53.
   - **Don't raise the replica count of a workload that shares one volume.** Every copy would
     share one node identity, `state.db`, and query log. Each Wayline process locks its data
     directory (`<data_dir>/wayline.lock`) for as long as it runs. A second process pointed at
@@ -62,7 +67,7 @@ the chart's schema rejects a mistyped value with its path.
   `scaled` adds resolver pods for availability: a pod can restart or move while the others keep
   answering. The controller keeps the volume (users, the query log, lists) and the
   configuration. Resolver pods hold no state, so add or remove them freely
-  (`resolvers.replicas`).
+  (`resolvers.replicas`, or one on every node with `resolvers.kind: DaemonSet`, below).
 - **Don't raise `replicas` on a workload with one volume.** The pods would share one node
   identity, `state.db`, and query log. The data-directory lock stops the second pod (see
   above), so use `mode: scaled` instead.
@@ -73,8 +78,72 @@ the chart's schema rejects a mistyped value with its path.
 - **Spread the pods.** With `externalTrafficPolicy: Local` (needed to see real client
   addresses), each Kubernetes node sends queries only to its own pods. Use
   `resolvers.affinity` (for example podAntiAffinity on `app.kubernetes.io/component: resolver`)
-  to put them on different nodes. The Cluster page's **Load balance** check flags a pod that
-  takes more than twice its fair share of its site's queries.
+  to put them on different nodes, or run one on every node with `resolvers.kind: DaemonSet`
+  (next). The Cluster page's **Load balance** check flags a pod that takes more than twice its
+  fair share of its site's queries.
+- **One resolver pod on every node (`resolvers.kind: DaemonSet`).**
+  ```yaml
+  mode: scaled
+  resolvers:
+    kind: DaemonSet          # Deployment (the default) or DaemonSet
+    nodeSelector:
+      topology.kubernetes.io/region: home
+  service:
+    dns:
+      type: LoadBalancer
+      externalTrafficPolicy: Local
+  ```
+  - **When to choose it.** When each Kubernetes node should answer the devices in front of it:
+    the DNS address is announced from every node, each site has its own nodes and its own
+    address, or a Service with `internalTrafficPolicy: Local` sends each node's queries to its
+    own pod. A Deployment gets there only with a replica count kept equal to the node count, a
+    required anti-affinity and a strategy without surge, and a new node gets no pod until you
+    raise the count. With the DaemonSet a node that joins the cluster gets its resolver pod,
+    and one that leaves loses it, without a values change. Stay with the Deployment when a few
+    pods are enough for a cluster of many nodes. The controller accepts 30 joins a minute
+    ([Joins](../running.md#clusters)), so where a DaemonSet starts more than 30 pods at once
+    (an install, a kind switch, a grown node pool), the rest join over the following minutes:
+    stage a large cluster with `resolvers.nodeSelector`.
+  - **Which nodes.** Every node that `resolvers.nodeSelector`, `resolvers.affinity` and
+    `resolvers.tolerations` allow. Control-plane nodes usually carry a taint, so they get a pod
+    only with a toleration for it. `resolvers.replicas` is not used. Leave out a required
+    podAntiAffinity between resolver pods: a DaemonSet runs one pod per node already, and that
+    rule would leave a rollout's new pod pending on the node of the pod it replaces.
+  - **The same pods.** They join the controller, take its configuration and lists, and ship
+    their query log, exactly as the Deployment's pods do, and the DNS Service, the
+    NetworkPolicy, the metrics Service and the alert rules select them the same way. They are
+    not on the host network: they listen on `dnsPort` and the DNS Service maps port 53 to it,
+    so a namespace under the `restricted` Pod Security Standard can run them.
+  - **Rollouts: the new pod first.** A rollout goes one node at a time: the node's new pod
+    starts and joins, then the old one stops, as with the Deployment, so every node has a
+    ready resolver pod throughout. A node runs two resolver pods for a few seconds and needs
+    room for both; where it has none, the new pod stays pending, the old one keeps answering,
+    and the rollout waits there. A pod that is deleted or crashes still leaves its node
+    without one until it's back: give devices a second DNS server (another node's address, or
+    a node outside Kubernetes) if that matters.
+  - **Node maintenance.** `kubectl drain --ignore-daemonsets` leaves DaemonSet pods in place
+    (without the flag drain stops at them), so a drained node keeps its resolver pod and keeps
+    answering until it goes down. To take a node's DNS away first, put its pod in
+    [maintenance](../running.md#taking-a-node-down-for-maintenance), or label the node out of
+    `resolvers.nodeSelector`.
+  - **A LoadBalancer address per site with `externalTrafficPolicy: Local`.** With `Local` a
+    load balancer announces the DNS Service's address only from nodes that have a ready pod of
+    it, and each node answers with its own pods, so devices keep their addresses. With a pod on
+    every node, every node can announce the address and answers what reaches it. For one
+    address per site, add a LoadBalancer Service of your own for each site, with the selector
+    of the chart's DNS Service (`kubectl get svc <release>-dns -o yaml`) and
+    `externalTrafficPolicy: Local`, and have your load balancer announce it from that site's
+    nodes only. The chart doesn't create those Services. With an address per site, the Cluster
+    page's **Load balance** check compares pods of one cluster site, so it can flag the busiest
+    site's pod although nothing is wrong, unless `resolvers.site` (below) gives each site's
+    pods their own site.
+  - **Changing the kind of an installed release.** Helm deletes the one object and creates the
+    other in the same upgrade, and every old pod stops while the new ones start: for a moment
+    (about 3 s on a three-node kind cluster, longer past 30 nodes as above) only the
+    controller answers DNS. The join Secret is kept, so the new pods join the same cluster. Do
+    it when a short interruption is acceptable. A tool that applies the manifests without
+    pruning (Argo CD with pruning off) leaves the old object next to the new one, two resolver
+    pods per node: delete it by hand.
 - **What one Kubernetes node protects against:** a pod crash, an upgrade, or a pod being
   rescheduled. The other pods keep answering. It doesn't protect against the node itself going
   down. For that, run pods on several nodes, or add a node outside Kubernetes (a Pi) as a
@@ -103,8 +172,10 @@ the chart's schema rejects a mistyped value with its path.
     the address (`affinity`); a LoadBalancer Service with its own address for the port
     (`cluster.service.type: LoadBalancer` for the cluster port, with the nodes' `--url` pointing
     at it, and `service.api.type: LoadBalancer` or an ingress for the UI); or no resolver pods
-    (`resolvers.replicas: 0`). The install notes warn when `alsoServe` is combined with
-    `externalTrafficPolicy: Local` and resolver pods.
+    (`resolvers.replicas: 0`, with the Deployment). With `resolvers.kind: DaemonSet` and more
+    than one node, a node that runs only a resolver pod is the normal case, so use the
+    LoadBalancer Service or the ingress. The install notes warn when `alsoServe` is combined
+    with `externalTrafficPolicy: Local` and resolver pods.
 - **The resolver pods' site: `resolvers.site`.** Every pod announces `cluster.site` (default
   `k8s`). `resolvers.site` gives the resolver pods another one, as a container's environment
   variable gives a value: `value` (a fixed site for every pod) or `valueFrom` (any `EnvVarSource`,
@@ -154,13 +225,18 @@ the chart's schema rejects a mistyped value with its path.
   site's groups. It says so in its log at start, in its health (`site_empty`, degraded: the
   health icon and the Service health page) and in `wayline_cluster_site_empty`. With
   `resolvers.site.required: true` (it needs `valueFrom`, or a `WAYLINE_CLUSTER_SITE` in
-  `extraEnv`) such a pod doesn't become ready instead (`/readyz` says `site_missing`; it
-  isn't restarted for it): behind `externalTrafficPolicy: Local`, a site's other ready pods keep
+  `extraEnv`) such a pod doesn't become ready instead (`/readyz` says `site_missing`; it isn't
+  restarted for it): behind `externalTrafficPolicy: Local`, a site's other ready pods keep
   serving, and no device lands in another site's groups. A new pod that never turns ready also
-  holds up a rolling update (the resolver Deployment replaces pods with `maxUnavailable: 0`) until
-  it gets a site or the change is rolled back; `helm upgrade --wait` fails at its `--timeout`.
-  Health stays degraded even when no resolver pod is ready (each still answers what reaches it):
-  alert on the Deployment's ready replicas, or on `wayline_cluster_site_empty`.
+  holds up a rolling update (resolver pods are replaced with `maxUnavailable: 0`, with either
+  `resolvers.kind`) until it gets a site or the change is rolled back; `helm upgrade --wait`
+  fails at its `--timeout`. With a DaemonSet, a node without the label the site comes from
+  keeps the rollout from completing while the other nodes are still updated; if that node's
+  old pod was ready (the upgrade that sets `required`, or a label removed since), the nodes
+  not yet updated wait behind it. Health stays degraded even when no resolver pod is ready
+  (each still answers what reaches it): alert on the resolver pods' ready count (the
+  Deployment's ready replicas, or the DaemonSet's `numberReady` against
+  `desiredNumberScheduled`), or on `wayline_cluster_site_empty`.
 
   `extraEnv` still goes to the controller as well as the pods, so a site set there is the
   controller's too: use `resolvers.site` for the resolver pods alone. A
