@@ -2519,21 +2519,20 @@ what was added in its UI or API. Each node keeps its own `[node]`, `[[listen]]`,
   - the node takes a new *epoch* and continues from the last version it applied;
   - so the shared sections of its own config file (upstreams, lists, local names, groups…) aren't
     used, as on a replica: that version has the cluster's. This holds whenever a node that has been
-    a replica is the primary again, also when it is elected later (ADR-051). Add or change entries
-    through the UI or the API, which apply on top; the entries that version has are read-only there
-    (below). The node logs it once per version, and again after each change of role: `this
-    primary carries on from the cluster version it applied as a replica`, naming the sections of
-    its file that aren't used;
+    a replica is the primary again, also when it is elected later (ADR-051). Add, edit, or remove
+    entries through the UI or the API, which apply on top of that version (ADR-243). The node logs
+    it once per version, and again after each change of role: `this primary carries on from the
+    cluster version it applied as a replica`, naming the sections of its file that aren't used;
   - every node follows it;
   - an old primary that comes back steps down by itself when it sees the newer epoch;
-  - for changes made in the UI or the API, the version it continues from counts as its config
-    files: its devices, local names, forwarded domains and quick rules are read-only there (409),
-    and every change is checked against that version plus what the UI stored, and refused with
-    the reason when the result wouldn't apply (a renamed device that keeps an address the version
-    still gives another device, say). A device stored on this node before (made in the UI while it
-    was primary earlier) that the version also has isn't in effect, the version's is:
-    `DELETE /api/v1/clients/{name}` removes the stored copy, or rename it to a free name and
-    address to keep it as a device of its own.
+  - for changes made in the UI or the API, every change is checked against that inherited version
+    plus what the UI stored, and refused with the reason when the result wouldn't apply (such as a
+    new device using an address another device already holds). Inherited devices, local names,
+    plain forwarded domains, and quick rules can be edited, renamed, or deleted through the UI and
+    API via overrides and tombstones in `state.db` (and expired inherited quick rules are swept
+    automatically); per-group and per-type `[[route]]` entries remain read-only through
+    `/api/v1/forwards`. Entries defined in a standalone node's or first primary's own config files
+    remain read-only (`409`), and GitOps-managed clusters remain read-only as before.
 - **Changes the old primary made in the meantime aren't applied anywhere.** They're listed under
   **Conflicts** on that node's Cluster page, with the settings they touched, so you can make them
   again on the current primary.

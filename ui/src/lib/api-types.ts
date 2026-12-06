@@ -1108,10 +1108,11 @@ export interface paths {
          * Create, rename, or change a device (API-010).
          * @description Names devices across every view: the query log, live tail, charts, and history (names
          *     are resolved when read, so earlier queries are relabelled too). To rename, send the new
-         *     `name` in the body. Devices defined in the config files are read-only here (409), and so,
-         *     on a primary promoted from replica, are those of the cluster version it builds on. The
-         *     change is checked against the configuration the node applies (ADR-040, ADR-191): those
-         *     files or that version, every device and setting made through the API, and the change.
+         *     `name` in the body. Devices defined in the config files are read-only here (409); on a
+         *     primary promoted from replica, devices inherited from the cluster version it builds on can
+         *     be edited or renamed through the API (ADR-243). The change is checked against the
+         *     configuration the node applies (ADR-040, ADR-191): those files or that version, every
+         *     device and setting made through the API, and the change.
          *     Needs the operator role (or a `write` token).
          */
         put: operations["put_client"];
@@ -1119,12 +1120,12 @@ export interface paths {
         /**
          * Delete a device named through the API.
          * @description Its queries, past and future, go back to showing the address, and it leaves its groups
-         *     (the `default` group applies). Devices from the config files can't be deleted here (409),
-         *     nor, on a primary promoted from replica, those of the cluster version it builds on. A device
-         *     stored through the API that isn't in effect (the files or that version have a device of its
-         *     name, or the devices and settings made through the API don't apply) is removed too, even
-         *     while they still don't apply after it (`warnings` then say why, ADR-191). Needs the operator
-         *     role (or a `write` token).
+         *     (the `default` group applies). Devices from the config files can't be deleted here (409);
+         *     on a primary promoted from replica, devices inherited from the cluster version it builds on
+         *     can be deleted through the API (ADR-243). A device stored through the API that isn't in
+         *     effect (the config files have a device of its name, or the devices and settings made
+         *     through the API don't apply) is removed too, even while they still don't apply after it
+         *     (`warnings` then say why, ADR-191). Needs the operator role (or a `write` token).
          */
         delete: operations["delete_client"];
         options?: never;
@@ -11573,7 +11574,7 @@ export interface operations {
                     "application/json": components["schemas"]["ClientChange"];
                 };
             };
-            /** @description Defined in the config files (or in the cluster version a promoted primary builds on), or an Idempotency-Key reused for another request; or the Idempotency-Key's first request is still running (`change_in_progress`, with `Retry-After`: retry shortly for its answer). */
+            /** @description Defined in the config files, or an Idempotency-Key reused for another request; or the Idempotency-Key's first request is still running (`change_in_progress`, with `Retry-After`: retry shortly for its answer). */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -11656,7 +11657,7 @@ export interface operations {
                     "application/json": components["schemas"]["Problem"];
                 };
             };
-            /** @description Defined in the config files (or in the cluster version a promoted primary builds on); or the Idempotency-Key's first request is still running (`change_in_progress`, with `Retry-After`: retry shortly for its answer). */
+            /** @description Defined in the config files; or the Idempotency-Key's first request is still running (`change_in_progress`, with `Retry-After`: retry shortly for its answer). */
             409: {
                 headers: {
                     [name: string]: unknown;

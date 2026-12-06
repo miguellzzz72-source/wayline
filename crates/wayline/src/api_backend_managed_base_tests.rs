@@ -106,6 +106,8 @@ struct Node {
     /// What a reload merges the stored entries onto, built here from what the test wrote: the
     /// files, or the files with the inherited version's shared sections in place of theirs.
     base: Config,
+    /// Whether `base` is an inherited cluster version carried on by a promoted primary (ADR-243).
+    inherited: bool,
     _dir: tempfile::TempDir,
 }
 
@@ -129,6 +131,7 @@ impl Node {
     fn new(mut own: Config, inherited: Option<&Config>, member: bool) -> Self {
         let dir = tempfile::tempdir().unwrap();
         own.node.data_dir = wayline_config::SafeString::new(dir.path().to_str().unwrap()).unwrap();
+        let is_inherited = inherited.is_some();
         let base = if let Some(inherited) = inherited {
             let shared = promote(dir.path(), inherited);
             wayline_config::shared::with_shared(&own, &shared).unwrap()
@@ -167,6 +170,7 @@ impl Node {
             src,
             auth,
             base,
+            inherited: is_inherited,
             _dir: dir,
         }
     }
@@ -204,7 +208,12 @@ impl Node {
     /// Whether a reload sets the stored entries aside now: the reload's merge, over everything
     /// `state.db` holds, onto [`Node::base`].
     fn falls_back(&self) -> bool {
-        crate::managed::merge(&self.base, &crate::managed::entries(self.auth.state())).is_err()
+        crate::managed::merge_with(
+            &self.base,
+            &crate::managed::entries(self.auth.state()),
+            self.inherited,
+        )
+        .is_err()
     }
 
     /// The configuration in effect, as the last reload made it.
@@ -238,7 +247,11 @@ impl Node {
         state
             .put_managed(kind, name, &body.to_string(), None, None, 0, "oracle")
             .unwrap();
-        let out = match crate::managed::merge(&self.base, &crate::managed::entries(state)) {
+        let out = match crate::managed::merge_with(
+            &self.base,
+            &crate::managed::entries(state),
+            self.inherited,
+        ) {
             Err(_) => true,
             Ok(c) => !in_effect(&c),
         };
@@ -390,33 +403,33 @@ fn outcome<T>(r: &Result<T, Problem>, n: &Node) -> String {
     }
 }
 
-/// REQ: API-010, CLU-003 (ADR-040, ADR-051; issue #113) — on a primary promoted from replica,
-/// `Newt` is in the version it builds on, and also stored (it was made in the UI here, while this
-/// node was primary before). Renaming it with the same address would leave the address on two
-/// devices in the merge the reload applies, which then sets every stored device aside (`tablet`'s
-/// client ID would stop working on every node). The rename is refused, saved or dry run, and so is
-/// a new device on `Newt`'s address; what a person is shown names `Newt` and where it comes from,
-/// not only places in a list (an agent that may not read every device is shown less:
-/// `agt_004_a_group_agent_is_not_told_which_device_holds_a_key`). Nothing is stored, the
-/// configuration version doesn't move, and the devices made in the UI stay in effect.
+/// REQ: API-010, CLU-003 (ADR-040, ADR-051, ADR-191, ADR-243; issues #113, #164) — on a primary
+/// promoted from replica, creating a *new* device on an address that an active inherited device
+/// (`Newt`) still holds is refused, saved or dry run, naming `Newt` and where it comes from; while
+/// renaming `Newt` itself to `Newt-pve1` with the same address succeeds (hiding `Newt` and keeping
+/// `tablet` in effect without falling back).
 #[tokio::test]
 async fn api_010_rename_onto_an_address_the_base_still_holds_is_refused() {
     let n = newt_primary();
     let version = n.version();
-    for (what, name, body) in [
+    for (what, name, ip, holder, want_base_phrase) in [
         (
-            "the rename",
-            "Newt",
-            input(Some("Newt-pve1"), &["192.168.0.55"]),
+            "new device on stored Newt's IP",
+            "Newt-pve1",
+            "192.168.0.55",
+            "`Newt`",
+            false,
         ),
         (
-            "a new device on its address",
-            "Newt-pve1",
-            input(None, &["192.168.0.55"]),
+            "new device on inherited tv's IP",
+            "tv-2",
+            "192.168.0.70",
+            "`tv`",
+            true,
         ),
     ] {
         for dry_run in [false, true] {
-            let r = n.device(name, Some(body.clone()), dry_run).await;
+            let r = n.device(name, Some(input(None, &[ip])), dry_run).await;
             match &r {
                 Err(p) => {
                     assert!(
@@ -424,9 +437,10 @@ async fn api_010_rename_onto_an_address_the_base_still_holds_is_refused() {
                         "{what}, dry run {dry_run}: {p:?}"
                     );
                     assert!(
-                        said(p).contains("`Newt`")
-                            && said(p).contains("the cluster version this node builds on"),
-                        "{what}: names the device that holds the address, and where it is: {p:?}"
+                        said(p).contains(holder)
+                            && (!want_base_phrase
+                                || said(p).contains("the cluster version this node builds on")),
+                        "{what}: names the device that holds the address: {p:?}"
                     );
                 }
                 Ok(_) => panic!("{what}, dry run {dry_run}: {}", outcome(&r, &n)),
@@ -445,6 +459,21 @@ async fn api_010_rename_onto_an_address_the_base_still_holds_is_refused() {
     );
     assert!(!n.falls_back());
     assert!(n.has_device("tablet"), "the devices made in the UI apply");
+
+    // Renaming the inherited device `Newt` itself succeeds (ADR-243, #164): hides `Newt`, creates
+    // `Newt-pve1` on `192.168.0.55`, and keeps `tablet` in effect.
+    let renamed = n
+        .device(
+            "Newt",
+            Some(input(Some("Newt-pve1"), &["192.168.0.55"])),
+            false,
+        )
+        .await
+        .unwrap_or_else(|p| panic!("renaming inherited Newt: {p:?}"));
+    assert!(renamed.applied);
+    assert!(!n.falls_back());
+    assert!(!n.has_device("Newt"));
+    assert!(n.has_device("Newt-pve1") && n.has_device("tablet"));
 }
 
 /// REQ: API-010 (ADR-040; issue #113) — the same on a standalone node, with the files: `nas` is
@@ -894,7 +923,7 @@ async fn clu_003_promoted_primary_checks_writes_on_its_inherited_base() {
             accepted: true,
         },
         Inherited {
-            what: "a local name the version already has",
+            what: "a local name the version already has (editable on a promoted primary, ADR-243)",
             kind: ManagedKind::Record,
             name: "printer.lan",
             body: Some(json!({ "records": [{ "type": "A", "value": "192.168.0.8" }] })),
@@ -907,10 +936,10 @@ async fn clu_003_promoted_primary_checks_writes_on_its_inherited_base() {
                     .iter()
                     .any(|r| r.name.as_str() == "printer.lan" && r.value.as_str() == "192.168.0.8")
             },
-            accepted: false,
+            accepted: true,
         },
         Inherited {
-            what: "a forwarded domain the version already routes",
+            what: "a plain forwarded domain the version already routes (editable on a promoted primary, ADR-243)",
             kind: ManagedKind::Forward,
             name: "corp.example",
             body: Some(json!({ "servers": ["192.0.2.1"] })),
@@ -920,7 +949,7 @@ async fn clu_003_promoted_primary_checks_writes_on_its_inherited_base() {
                     .iter()
                     .any(|g| g.name.as_str() == "forward:corp.example")
             },
-            accepted: false,
+            accepted: true,
         },
         Inherited {
             what: "hiding a group a device of that version is in",
@@ -1135,13 +1164,14 @@ async fn api_010_delete_removes_a_stored_device_not_in_effect() {
         "the stored devices apply again"
     );
 
-    // A stored copy of a device of the version this node builds on.
+    // Deleting an inherited device on a promoted primary hides it (ADR-243, #164).
     n.store(client, "Newt", &device_row("Newt", &["192.168.0.55"]));
-    let copy = n.device("Newt", None, false).await;
-    let copy = copy.unwrap_or_else(|p| panic!("deleting the stored copy: {p:?}"));
-    assert!(copy.impact.contains("isn't in effect"), "{copy:?}");
-    assert_eq!(n.stored(client), ["tablet"]);
-    assert!(n.has_device("Newt") && n.has_device("tablet") && !n.falls_back());
+    let del = n.device("Newt", None, false).await;
+    let del = del.unwrap_or_else(|p| panic!("deleting inherited Newt: {p:?}"));
+    assert!(del.applied && !n.has_device("Newt") && n.has_device("tablet") && !n.falls_back());
+    // Restore `Newt` so the fallback test below conflicts with `Newt`'s IP.
+    n.unstore(client, "Newt");
+    assert!(n.has_device("Newt"));
 
     // Two rows that keep the stored devices from applying (`Newt`'s and `homeassistant`'s addresses).
     n.store(client, "a", &device_row("a", &["192.168.0.55"]));
@@ -1178,10 +1208,10 @@ match = ["192.168.1.10"]
     assert!(s.stored(client).is_empty() && s.has_device("nas") && !s.falls_back());
 }
 
-/// REQ: API-010, CLU-003 (ADR-040; issue #113) — a stored device that a device of the base hides
-/// (the files', or one of the version a promoted primary builds on) can be renamed to a free name
-/// with an address no other device has, as it could before: the write is accepted, the stored row
-/// takes the new name, and after the reload both devices are in effect, the base's one unchanged.
+/// REQ: API-010, CLU-003 (ADR-040, ADR-243) — on a standalone node, a stored device that a device
+/// of the config files hides can be renamed to a free name with an address no other device has,
+/// leaving both in effect. On a promoted primary, renaming an inherited device hides the old name
+/// and replaces it with the new one.
 #[tokio::test]
 async fn api_010_renaming_a_hidden_stored_device_to_a_free_name_applies_as_before() {
     let client = crate::managed::CLIENT;
@@ -1193,54 +1223,52 @@ match = ["192.168.1.10"]
 "#,
     ));
     standalone.store(client, "nas", &device_row("nas", &["192.168.1.12"]));
+    assert!(!standalone.falls_back());
+    let version = standalone.version();
+    let done = standalone
+        .device(
+            "nas",
+            Some(input(Some("nas-old"), &["192.168.1.12"])),
+            false,
+        )
+        .await
+        .unwrap_or_else(|p| panic!("standalone: the rename was refused: {p:?}"));
+    assert!(done.applied && done.config_version > version);
+    assert!(standalone.stored(client).iter().any(|s| s == "nas-old"));
+    assert!(!standalone.stored(client).iter().any(|s| s == "nas"));
+    assert!(!standalone.falls_back());
+    let running = standalone.running();
+    let has = |cfg: &Config, name: &str, key: &str| {
+        cfg.client
+            .iter()
+            .any(|c| c.name.as_str() == name && c.match_keys.iter().any(|k| k.as_str() == key))
+    };
+    assert!(
+        has(&running, "nas-old", "192.168.1.12") && has(&running, "nas", "192.168.1.10"),
+        "standalone: both in effect: {:?}",
+        running.client
+    );
+
     let promoted = newt_primary();
     promoted.store(client, "Newt", &device_row("Newt", &["192.168.0.56"]));
-    for (node, n, from, to, address, kept, kept_address) in [
-        (
-            "standalone",
-            &standalone,
-            "nas",
-            "nas-old",
-            "192.168.1.12",
-            "nas",
-            "192.168.1.10",
-        ),
-        (
-            "promoted",
-            &promoted,
+    assert!(!promoted.falls_back());
+    let version = promoted.version();
+    let done = promoted
+        .device(
             "Newt",
-            "Newt-old",
-            "192.168.0.56",
-            "Newt",
-            "192.168.0.55",
-        ),
-    ] {
-        assert!(!n.falls_back(), "{node}");
-        let version = n.version();
-        let r = n
-            .device(from, Some(input(Some(to), &[address])), false)
-            .await;
-        let done = r.unwrap_or_else(|p| panic!("{node}: the rename was refused: {p:?}"));
-        assert!(
-            done.applied && done.config_version > version,
-            "{node}: {done:?}"
-        );
-        assert!(n.stored(client).iter().any(|s| s == to), "{node}");
-        assert!(!n.stored(client).iter().any(|s| s == from), "{node}");
-        assert!(!n.falls_back(), "{node}: the stored devices apply");
-        let running = n.running();
-        let has = |name: &str, key: &str| {
-            running
-                .client
-                .iter()
-                .any(|c| c.name.as_str() == name && c.match_keys.iter().any(|k| k.as_str() == key))
-        };
-        assert!(
-            has(to, address) && has(kept, kept_address),
-            "{node}: both in effect: {:?}",
-            running.client
-        );
-    }
+            Some(input(Some("Newt-old"), &["192.168.0.56"])),
+            false,
+        )
+        .await
+        .unwrap_or_else(|p| panic!("promoted: the rename was refused: {p:?}"));
+    assert!(done.applied && done.config_version > version);
+    assert!(!promoted.falls_back());
+    let running = promoted.running();
+    assert!(
+        has(&running, "Newt-old", "192.168.0.56") && !promoted.has_device("Newt"),
+        "promoted: renamed cleanly: {:?}",
+        running.client
+    );
 }
 
 /// An API token for `user`, with `scope`, and, for an agent, its scopes and group.
@@ -1357,13 +1385,14 @@ match = ["192.168.1.10"]
 
 /// REQ: CLU-003, FLT-005 (ADR-051, ADR-067; issue #113) — on a primary promoted from replica, the
 /// quick rules of the version it builds on are that version's, not this node's API's: listed with
-/// `source` `file`, so the UI doesn't offer them for editing and the expiry sweep (which removes
-/// expired rules whose `source` is `api`) leaves an expired one alone, instead of trying again
-/// every 5 s. Changing one is refused with words that say where it comes from. A rule made here
-/// since the promotion is `api`, and swept once it has expired.
+/// REQ: CLU-003, FLT-005 (ADR-243; issue #164) — on a primary promoted from replica, quick rules
+/// inherited from the cluster version are listed with `source` `api`, so the UI offers them for
+/// editing/deletion and the expiry sweep removes expired inherited rules cleanly (via tombstones).
+/// On a standalone node, config-file quick rules remain `source = "file"`, are left alone by the
+/// sweep, and return `409` on API edits.
 #[tokio::test]
-async fn clu_003_an_inherited_quick_rule_is_not_offered_as_api_and_is_not_swept() {
-    let inherited = config(&format!(
+async fn clu_003_promoted_primary_sweeps_expired_inherited_quick_rules() {
+    let rules_toml = format!(
         r#"{INHERITED}
 [[rule]]
 id = "r-old"
@@ -1376,7 +1405,8 @@ id = "r-inh"
 action = "block"
 domain = "games.example.com"
 "#
-    ));
+    );
+    let inherited = config(&rules_toml);
     let n = Node::promoted(config(OWN), &inherited);
     n.store(
         crate::managed::RULE,
@@ -1395,17 +1425,53 @@ domain = "games.example.com"
     };
     assert_eq!(
         (source("r-old"), source("r-inh"), source("r-mine")),
-        ("file".to_owned(), "file".to_owned(), "api".to_owned()),
+        ("api".to_owned(), "api".to_owned(), "api".to_owned()),
         "{rules:?}"
     );
-    // The sweep's choice (`spawn_rule_sweep`): expired, and made through the API.
-    let swept: Vec<&str> = rules
+    // Both expired rules (inherited `r-old` and locally added `r-mine`) are picked up by the sweep.
+    let mut swept: Vec<&str> = rules
         .iter()
         .filter(|r| r.source == "api" && r.expires_in_seconds == Some(0))
         .map(|r| r.id.as_str())
         .collect();
-    assert_eq!(swept, ["r-mine"]);
-    let p = n
+    swept.sort_unstable();
+    assert_eq!(swept, ["r-mine", "r-old"]);
+    // Deleting the expired inherited rule succeeds and removes it from effect.
+    n.write(ManagedKind::Rule, "r-old", None)
+        .await
+        .unwrap_or_else(|p| panic!("deleting expired inherited rule: {p:?}"));
+    assert!(
+        !n.running().rule.iter().any(|r| r.id.as_str() == "r-old"),
+        "expired inherited rule removed"
+    );
+    // Editing `r-inh` succeeds and updates it in effect.
+    n.write(
+        ManagedKind::Rule,
+        "r-inh",
+        Some(json!({ "action": "allow", "domain": "games.example.com" })),
+    )
+    .await
+    .unwrap_or_else(|p| panic!("editing inherited rule: {p:?}"));
+    assert_eq!(
+        n.running()
+            .rule
+            .iter()
+            .find(|r| r.id.as_str() == "r-inh")
+            .map(|r| r.action),
+        Some(wayline_config::RuleAction::Allow)
+    );
+
+    // On a standalone node, config-file rules stay `file`, are not swept, and return 409.
+    let s = Node::standalone(config(&rules_toml));
+    let s_rules = s.api.rules();
+    assert_eq!(
+        s_rules
+            .iter()
+            .find(|r| r.id == "r-old")
+            .map(|r| r.source.as_str()),
+        Some("file")
+    );
+    let p = s
         .write(
             ManagedKind::Rule,
             "r-inh",
@@ -1415,10 +1481,6 @@ domain = "games.example.com"
         .map(|_| ())
         .unwrap_err();
     assert_eq!(p.status, 409, "{p:?}");
-    assert!(
-        p.detail.contains("the cluster version this node builds on"),
-        "says where the rule comes from: {p:?}"
-    );
 }
 
 /// Runs `test` on a runtime of its own while no other test that may take the node's one simulation
@@ -1539,47 +1601,43 @@ match = ["192.168.1.10"]
 "#;
     let standalone = Node::standalone(config(nas));
     standalone.store(client, "nas", &device_row("nas", &["192.168.1.12"]));
-    let promoted = newt_primary();
-    promoted.store(client, "Newt", &device_row("Newt", &["192.168.0.56"]));
-    for (node, n, name, row, kept) in [
-        (
-            "standalone",
-            &standalone,
-            "nas",
-            "192.168.1.12",
-            "192.168.1.10",
-        ),
-        (
-            "promoted",
-            &promoted,
-            "Newt",
-            "192.168.0.56",
-            "192.168.0.55",
-        ),
-    ] {
-        assert!(!n.falls_back(), "{node}");
-        for dry_run in [true, false] {
-            let r = n.device(name, None, dry_run).await;
-            let r = r.unwrap_or_else(|p| panic!("{node}, dry run {dry_run}: {p:?}"));
-            assert_eq!(
-                r.before
-                    .as_ref()
-                    .map(|b| (b.name.as_str(), b.matches.clone(), b.source.as_str())),
-                Some((name, vec![row.to_owned()], "api")),
-                "{node}, dry run {dry_run}: `before` is the stored row"
-            );
-        }
-        assert!(!n.stored(client).iter().any(|s| s == name), "{node}");
-        let running = n.running();
-        assert!(
-            running
-                .client
-                .iter()
-                .any(|c| c.name.as_str() == name && c.match_keys.iter().any(|k| k.as_str() == kept)),
-            "{node}: the base's device stays: {:?}",
-            running.client
+    assert!(!standalone.falls_back());
+    for dry_run in [true, false] {
+        let r = standalone.device("nas", None, dry_run).await;
+        let r = r.unwrap_or_else(|p| panic!("standalone, dry run {dry_run}: {p:?}"));
+        assert_eq!(
+            r.before
+                .as_ref()
+                .map(|b| (b.name.as_str(), b.matches.clone(), b.source.as_str())),
+            Some(("nas", vec!["192.168.1.12".to_owned()], "api")),
+            "standalone, dry run {dry_run}: `before` is the stored row"
         );
     }
+    assert!(!standalone.stored(client).iter().any(|s| s == "nas"));
+    let running = standalone.running();
+    assert!(
+        running.client.iter().any(|c| c.name.as_str() == "nas"
+            && c.match_keys.iter().any(|k| k.as_str() == "192.168.1.10")),
+        "standalone: the files' device stays: {:?}",
+        running.client
+    );
+
+    // On a promoted primary, the stored row overrides the inherited device and deleting removes it.
+    let promoted = newt_primary();
+    promoted.store(client, "Newt", &device_row("Newt", &["192.168.0.56"]));
+    assert!(!promoted.falls_back());
+    for dry_run in [true, false] {
+        let r = promoted.device("Newt", None, dry_run).await;
+        let r = r.unwrap_or_else(|p| panic!("promoted, dry run {dry_run}: {p:?}"));
+        assert_eq!(
+            r.before
+                .as_ref()
+                .map(|b| (b.name.as_str(), b.matches.clone(), b.source.as_str())),
+            Some(("Newt", vec!["192.168.0.56".to_owned()], "api")),
+            "promoted, dry run {dry_run}: `before` is the effective override"
+        );
+    }
+    assert!(!promoted.has_device("Newt"), "promoted: Newt is removed");
 
     // Through the API: the audit entry of the delete records the row as `before`.
     standalone.store(client, "nas", &device_row("nas", &["192.168.1.12"]));
@@ -1674,6 +1732,26 @@ async fn clu_003_a_write_right_after_promotion_is_checked_on_the_inherited_base(
 
     let n = just_promoted();
     let version = n.version();
+    // Creating a *separate* device on an inherited device's IP right after promotion is still
+    // refused against the inherited base read from disk (`tv` is only in the inherited version).
+    let r = n
+        .device("tv-2", Some(input(None, &["192.168.0.70"])), false)
+        .await;
+    match &r {
+        Err(p)
+            if (400..500).contains(&p.status)
+                && said(p).contains("`tv`")
+                && said(p).contains("the cluster version this node builds on") => {}
+        _ => wrong.push(format!("new device on tv's IP: {}", outcome(&r, &n))),
+    }
+    if n.stored(client) != ["Newt", "tablet"] || n.version() != version {
+        wrong.push(format!(
+            "after the refused write: stored {:?}, version {} (was {version})",
+            n.stored(client),
+            n.version()
+        ));
+    }
+    // Renaming `Newt` itself right after promotion succeeds and applies cleanly on reload.
     let r = n
         .device(
             "Newt",
@@ -1681,27 +1759,19 @@ async fn clu_003_a_write_right_after_promotion_is_checked_on_the_inherited_base(
             false,
         )
         .await;
-    match &r {
-        Err(p)
-            if (400..500).contains(&p.status)
-                && said(p).contains("`Newt`")
-                && said(p).contains("the cluster version this node builds on") => {}
-        _ => wrong.push(format!("the rename of the issue: {}", outcome(&r, &n))),
-    }
-    if n.stored(client) != ["Newt", "tablet"] || n.version() != version {
+    if r.is_err() || n.falls_back() || n.has_device("Newt") || !n.has_device("Newt-pve1") {
         wrong.push(format!(
-            "after the rename: stored {:?}, version {} (was {version})",
-            n.stored(client),
-            n.version()
+            "renaming Newt right after promotion: {}",
+            outcome(&r, &n)
         ));
     }
     reload(&n.src);
-    if n.falls_back() || !n.has_device("tablet") {
+    if n.falls_back() || !n.has_device("tablet") || !n.has_device("Newt-pve1") {
         wrong.push("after the reload, the stored devices don't apply".to_owned());
     }
 
+    // Editing an inherited local name right after promotion succeeds with the inherited `before`.
     let n = just_promoted();
-    let version = n.version();
     let r = n
         .write(
             ManagedKind::Record,
@@ -1710,16 +1780,16 @@ async fn clu_003_a_write_right_after_promotion_is_checked_on_the_inherited_base(
         )
         .await;
     match &r {
-        Err(p)
-            if p.status == 409 && p.detail.contains("the cluster version this node builds on") => {}
-        _ => wrong.push(format!("a local name the version has: {}", outcome(&r, &n))),
-    }
-    if !n.stored(crate::managed::RECORD).is_empty() || n.version() != version {
-        wrong.push(format!(
-            "after the local name: stored {:?}, version {} (was {version})",
-            n.stored(crate::managed::RECORD),
-            n.version()
-        ));
+        Ok(c)
+            if c.applied
+                && c.before
+                    .as_ref()
+                    .and_then(|b| b["records"][0]["value"].as_str())
+                    == Some("192.168.0.7")
+                && n.running().record.iter().any(|rec| {
+                    rec.name.as_str() == "printer.lan" && rec.value.as_str() == "192.168.0.8"
+                }) => {}
+        _ => wrong.push(format!("editing inherited local name: {}", outcome(&r, &n))),
     }
 
     // `plan_override`: `cloudflare` is that version's upstream, not this node's files'.
@@ -1870,7 +1940,7 @@ async fn clu_003_the_write_base_is_what_unpinned_merges_onto_for_every_role() {
         }
         if *applies {
             let onto = base.as_ref().unwrap_or(file);
-            if unpinned != crate::managed::effective(onto) {
+            if unpinned != crate::managed::effective_with(onto, *has_base) {
                 wrong.push(format!(
                     "{role}: the configuration in effect isn't the stored entries merged onto the base"
                 ));
@@ -2623,4 +2693,207 @@ async fn api_010_a_conflict_with_another_stored_device_says_to_use_free_keys() {
         wrong.push(format!("a group agent: {status} {text}"));
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// REQ: API-002, API-010, API-011, FLT-005, CLU-003 (ADR-243; issue #164) — on a primary promoted
+/// from replica, inherited devices, local names, plain forwarded domains (including generated
+/// `forward:<domain>` upstreams), and quick rules are listed with `source = "api"` and can be
+/// edited, renamed, deleted, and re-created without 409 or dropping other configuration. Deleting
+/// a device still referenced by an inherited quick rule is still refused (422) until the rule is
+/// updated or removed.
+#[allow(clippy::too_many_lines)] // exercises all 4 inherited entry kinds end to end
+#[tokio::test]
+async fn clu_003_promoted_primary_can_edit_rename_and_delete_inherited_entries() {
+    let inherited = config(&format!(
+        r#"{INHERITED}
+[[upstream]]
+name = "forward:lab.internal#1"
+url = "udp://192.0.2.54:53"
+
+[[upstream_group]]
+name = "forward:lab.internal"
+members = ["forward:lab.internal#1"]
+
+[[route]]
+match_suffix = ["lab.internal"]
+upstream_group = "forward:lab.internal"
+
+[[rule]]
+id = "r-tv"
+action = "block"
+domain = "ads.example.com"
+devices = ["tv"]
+created_by = "alice"
+created = "2026-06-01T12:00:00Z"
+"#
+    ));
+    let n = Node::promoted(config(OWN), &inherited);
+    assert!(!n.falls_back());
+
+    // All four inherited kinds report `source = "api"` on the promoted primary.
+    assert!(n.api.clients().iter().all(|c| c.source == "api"));
+    assert!(n.api.local_names().iter().all(|r| r.source == "api"));
+    assert!(n.api.forwards().iter().all(|f| f.source == "api"));
+    assert!(n.api.rules().iter().all(|r| r.source == "api"));
+
+    // Deleting `tv` while inherited rule `r-tv` still names it is refused (422).
+    let blocked = n.device("tv", None, false).await.unwrap_err();
+    assert_eq!(blocked.status, 422, "{blocked:?}");
+    assert!(n.has_device("tv"));
+
+    // Edit inherited rule `r-tv` (preserves created_by/created) and then delete it.
+    let edited_rule = n
+        .write(
+            ManagedKind::Rule,
+            "r-tv",
+            Some(json!({ "action": "allow", "domain": "ads.example.com", "devices": ["tv"] })),
+        )
+        .await
+        .unwrap();
+    assert!(edited_rule.applied);
+    let r = n
+        .running()
+        .rule
+        .iter()
+        .find(|r| r.id.as_str() == "r-tv")
+        .unwrap()
+        .clone();
+    assert_eq!(r.action, wayline_config::RuleAction::Allow);
+    assert_eq!(r.created_by.as_deref(), Some("alice"));
+    assert_eq!(r.created.as_deref(), Some("2026-06-01T12:00:00Z"));
+    n.write(ManagedKind::Rule, "r-tv", None).await.unwrap();
+    assert!(!n.running().rule.iter().any(|r| r.id.as_str() == "r-tv"));
+    assert_eq!(
+        n.write(ManagedKind::Rule, "r-tv", None)
+            .await
+            .unwrap_err()
+            .status,
+        404
+    );
+
+    // Now `tv` can be edited in place, renamed, and deleted cleanly.
+    n.device("tv", Some(input(None, &["192.168.0.71"])), false)
+        .await
+        .unwrap();
+    assert!(
+        n.running().client.iter().any(|c| c.name.as_str() == "tv"
+            && c.match_keys.iter().any(|k| k.as_str() == "192.168.0.71"))
+    );
+    n.device(
+        "tv",
+        Some(input(Some("living-tv"), &["192.168.0.71"])),
+        false,
+    )
+    .await
+    .unwrap();
+    assert!(!n.has_device("tv") && n.has_device("living-tv"));
+    n.device("living-tv", None, false).await.unwrap();
+    assert!(!n.has_device("living-tv"));
+    assert_eq!(n.device("tv", None, false).await.unwrap_err().status, 404);
+
+    // Edit, delete, and re-create inherited local name `printer.lan`.
+    n.write(
+        ManagedKind::Record,
+        "printer.lan",
+        Some(json!({ "records": [{ "type": "A", "value": "192.168.0.99" }] })),
+    )
+    .await
+    .unwrap();
+    assert!(
+        n.running()
+            .record
+            .iter()
+            .any(|r| r.name.as_str() == "printer.lan" && r.value.as_str() == "192.168.0.99")
+    );
+    n.write(ManagedKind::Record, "printer.lan", None)
+        .await
+        .unwrap();
+    assert!(
+        !n.running()
+            .record
+            .iter()
+            .any(|r| r.name.as_str() == "printer.lan")
+    );
+    assert_eq!(
+        n.write(ManagedKind::Record, "printer.lan", None)
+            .await
+            .unwrap_err()
+            .status,
+        404
+    );
+    n.write(
+        ManagedKind::Record,
+        "printer.lan",
+        Some(json!({ "records": [{ "type": "A", "value": "192.168.0.100" }] })),
+    )
+    .await
+    .unwrap();
+    assert!(
+        n.running()
+            .record
+            .iter()
+            .any(|r| r.name.as_str() == "printer.lan" && r.value.as_str() == "192.168.0.100")
+    );
+
+    // Edit and delete inherited forward `lab.internal` (cleans up generated upstream & group).
+    n.write(
+        ManagedKind::Forward,
+        "lab.internal",
+        Some(json!({ "servers": ["192.0.2.55"] })),
+    )
+    .await
+    .unwrap();
+    assert!(n.running().upstream.iter().any(
+        |u| u.name.as_str() == "forward:lab.internal#1" && u.url.as_str() == "udp://192.0.2.55"
+    ));
+    n.write(ManagedKind::Forward, "lab.internal", None)
+        .await
+        .unwrap();
+    let cfg = n.running();
+    assert!(
+        !cfg.route
+            .iter()
+            .any(|r| r.match_suffix.iter().any(|s| s.as_str() == "lab.internal"))
+    );
+    assert!(
+        !cfg.upstream_group
+            .iter()
+            .any(|g| g.name.as_str() == "forward:lab.internal")
+    );
+    assert!(
+        !cfg.upstream
+            .iter()
+            .any(|u| u.name.as_str() == "forward:lab.internal#1")
+    );
+    assert!(!n.falls_back());
+}
+
+/// REQ: API-011, CLU-003 (ADR-243; issue #164) — an inherited per-group or per-type `[[route]]`
+/// cannot be overwritten or deleted through `/api/v1/forwards/{domain}` (returns 409).
+#[tokio::test]
+async fn clu_003_promoted_primary_refuses_non_plain_inherited_route_forward() {
+    let inherited = config(&format!(
+        r#"{INHERITED}
+[[route]]
+match_suffix = ["scoped.example"]
+match_group = ["kids"]
+upstream_group = "default"
+"#
+    ));
+    let n = Node::promoted(config(OWN), &inherited);
+    assert!(!n.falls_back());
+    let err = n
+        .write(
+            ManagedKind::Forward,
+            "scoped.example",
+            Some(json!({ "servers": ["192.0.2.9"] })),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.status, 409, "{err:?}");
+    let del = n
+        .write(ManagedKind::Forward, "scoped.example", None)
+        .await
+        .unwrap_err();
+    assert_eq!(del.status, 409, "{del:?}");
 }
