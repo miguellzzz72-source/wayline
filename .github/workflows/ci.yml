@@ -236,6 +236,9 @@ jobs:
       # REQ: OPS-002 (ADR-239) — resolvers.kind renders and refusals.
       - name: Resolver pods as a Deployment or a DaemonSet
         run: bash deploy/helm/resolvers-kind-test.sh
+      # REQ: OPS-002, OPS-003, CLU-009 (ADR-241) — service.dns.includeController renders and refusals.
+      - name: DNS Service without the controller
+        run: bash deploy/helm/include-controller-test.sh
       # REQ: OPS-014 — the upgrade hook renders as a pre-upgrade Job only when asked for.
       - name: Upgrade hook
         run: bash deploy/helm/upgrade-hook-test.sh

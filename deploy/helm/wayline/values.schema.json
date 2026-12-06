@@ -136,6 +136,10 @@
             "clusterIP": {
               "description": "REQ: FLT-017 \u2014 a fixed cluster address for the DNS Service (the kubelet's cluster DNS).",
               "type": "string"
+            },
+            "includeController": {
+              "description": "REQ: OPS-002, OPS-003, CLU-009 (ADR-241) \u2014 in mode: scaled, include the controller pod in the DNS Service (true) or select only the resolver pods (false).",
+              "type": "boolean"
             }
           }
         },

@@ -1,0 +1,13 @@
+# chart-testing: mode scaled with the DNS Service selecting resolver pods only (ADR-241).
+image:
+  tag: edge
+  pullPolicy: Always
+mode: scaled
+resolvers:
+  replicas: 1
+service:
+  dns:
+    type: ClusterIP
+    includeController: false
+persistence:
+  enabled: false
