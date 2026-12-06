@@ -84,7 +84,9 @@ const FEDERATED_OWN_PARTS: &[(&str, &str, usize)] = &[
     ("clients", "identities", 1),
     ("clients", "identity", 1),
     ("clients_and_lookups", "clients", 1),
-    ("config_entries", "config_entries", 1),
+    // REQ: DNS-001 (ADR-236) — `listen_interfaces` stays node-local (`self.local` early return,
+    // merge on unfiltered reads, and local fallback).
+    ("config_entries", "config_entries", 3),
     ("config_version", "config_version", 1),
     ("exemplars", "exemplars", 1),
     ("health", "health", 1),
