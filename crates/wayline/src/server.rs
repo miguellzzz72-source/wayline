@@ -2069,6 +2069,7 @@ pub(crate) async fn serve(files: Vec<PathBuf>, cfg: Config) -> io::Result<()> {
         Arc::clone(&sources.update),
         cfg.updates.check,
         cfg.updates.index_url.as_ref().map(ToString::to_string),
+        cfg.outbound.proxy.as_ref().map(ToString::to_string),
         http_stopped.clone(),
     ));
     start_http(&cfg, &sources, &http_stopped).await?;
