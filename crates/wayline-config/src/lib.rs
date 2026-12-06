@@ -30,7 +30,7 @@ use toml::{Table, Value};
 
 pub use env::{ENV_PREFIX, SITE_VAR, SiteEnv};
 pub use schema::*;
-pub use types::{ByteSize, Cidr, SafeString, parse_rfc3339};
+pub use types::{ByteSize, Cidr, ListenAddr, SafeString, parse_octal_mode, parse_rfc3339};
 pub use validate::{
     MAX_LISTS, MatchKey, UPSTREAM_SCHEMES, client_id_keyable_name, client_id_keyed, group_site,
     probe_target, rule_device_known, valid_list_name,

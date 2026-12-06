@@ -232,11 +232,21 @@ tls = { cert = "/etc/wayline/tls.crt", key = "/etc/wayline/tls.key" }</code></pr
 
 <section id="behind-proxy">
   <h2>DoH behind a reverse proxy</h2>
-  <p>A reverse proxy in front of DoH (to share port 443 with other sites, or to handle certificates) makes every query look like it comes from the proxy. List the proxies on the listener, and it takes each client's address from them. The listener keeps its TLS: the proxy re-encrypts to it, on the same host or across your network.</p>
+  <p>A reverse proxy in front of DoH (to share port 443 with other sites, or to handle certificates) makes every query look like it comes from the proxy. Configure the listener to take each client's address from the proxy: over TLS across your network, or with <code>plain_http = true</code> on loopback or a Unix socket when the proxy runs on the same host.</p>
   <div class="tabs">
     <div role="tablist" aria-label="How the proxy names its clients">
+      <button role="tab" type="button">Same host (plain HTTP)</button>
       <button role="tab" type="button">X-Forwarded-For</button>
-      <button role="tab" type="button">PROXY protocol</button>
+      <button role="tab" type="button">PROXY protocol (TLS)</button>
+    </div>
+    <div class="panel" id="behind-proxy-plain"><h3>A TLS-terminating proxy on the same host</h3>
+<pre><code>[[listen]]
+proto = "doh"
+addr = "unix:/run/wayline/doh.sock"   # or 127.0.0.1:8053 (loopback only)
+plain_http = true
+proxy_protocol = true                  # or x_forwarded_for = true
+unix_mode = "0660"                     # default; group access for the proxy</code></pre>
+      <p>For example Caddy's <code>reverse_proxy /dns-query* unix//run/wayline/doh.sock</code> with <code>transport http { proxy_protocol v2 }</code>. Plain HTTP is allowed only on loopback or a Unix socket (HTTP/1.1 only; one request per connection with PROXY v2). Prefer a Unix socket with <code>0660</code> over loopback, where any local process can connect.</p>
     </div>
     <div class="panel" id="behind-proxy-xff"><h3>A proxy that sends X-Forwarded-For</h3>
 <pre><code>[[listen]]
@@ -255,15 +265,15 @@ addr = "127.0.0.1:8443"
 tls = { cert = "/etc/wayline/tls.crt", key = "/etc/wayline/tls.key" }
 proxy_protocol = true
 trusted_proxies = ["127.0.0.1/32"]</code></pre>
-      <p>For example Caddy's <code>reverse_proxy https://127.0.0.1:8443</code> with <code>transport http { proxy_protocol v2 }</code>, or a balancer that passes TLS through. A proxy that pools connections must keep one per client (Caddy does).</p>
+      <p>For example Caddy's <code>reverse_proxy https://127.0.0.1:8443</code> with <code>transport http { proxy_protocol v2 }</code>, or a balancer that passes TLS through. On a TLS listener, a proxy that pools connections must keep one per client (Caddy does).</p>
     </div>
   </div>
   <ul>
-    <li><b>Only the listed proxies connect.</b> Any other address is closed at once.</li>
+    <li><b>Only the listed proxies connect</b> (on TCP listeners with <code>trusted_proxies</code>); any other address is closed at once. On a Unix socket, <code>unix_mode</code> controls who connects.</li>
     <li><b>Nothing is answered without a client's address:</b> a PROXY header that is <code>LOCAL</code> or has no address, a missing or unreadable <code>X-Forwarded-For</code>, and a loopback or unspecified client are refused (a request gets <code>403</code>; on HTTP/1.1 its connection is closed). A device on the proxy's own host uses the local listeners instead, and a proxy's health check goes to a TCP connect or the web UI's <code>/livez</code>.</li>
     <li><b>The real client is the client everywhere:</b> allowed networks, the rate limit, groups and devices, the query log. Clients outside your allowed networks are refused.</li>
-    <li><b>List only your proxies</b>, never a whole network: each listed address can name any client. <code>config check</code> refuses <code>0.0.0.0/0</code> and warns about wider networks.</li>
-    <li>Behind <code>x_forwarded_for</code>, client IDs come from the URL path (<code>/dns-query/kids-tablet</code>), not the certificate name, and the listener isn't probed: add the proxy's public URL to <code>[probe] targets</code>.</li>
+    <li><b>List only your proxies</b>, never a whole network: each listed address can name any client. <code>config check</code> refuses <code>0.0.0.0/0</code> and warns about wider networks and world-writable socket modes.</li>
+    <li>Behind <code>plain_http</code> or <code>x_forwarded_for</code>, client IDs come from the URL path (<code>/dns-query/kids-tablet</code>), not the certificate name, no <code>Alt-Svc</code> is sent, and the listener isn't probed: add the proxy's public URL to <code>[probe] targets</code>.</li>
     <li>In a cluster, set it on every node: listener settings are never shared. Remove the keys before going back to an older version, which refuses them.</li>
   </ul>
   <p class="muted">Every rule, the metric, and Kubernetes notes: <a href="https://github.com/miguellzzz72-source/wayline/blob/main/docs/running.md#behind-a-reverse-proxy">Behind a reverse proxy in the docs</a>.</p>

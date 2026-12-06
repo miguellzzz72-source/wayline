@@ -23,7 +23,7 @@ pub mod tcp;
 pub mod tls;
 pub mod udp;
 
-pub use doh::{DohConfig, DohServer, DohStats};
+pub use doh::{DEFAULT_UNIX_MODE, DohBind, DohBound, DohConfig, DohServer, DohStats};
 pub use doh3::{Doh3Config, Doh3Server};
 pub use doq::{DoqConfig, DoqServer, DoqStats};
 pub use handler::{ClientId, Deferred, QueryHandler, RequestMeta, Response, Transport};

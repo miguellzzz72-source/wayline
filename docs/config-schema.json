@@ -2448,7 +2448,7 @@
       "type": "object",
       "properties": {
         "addr": {
-          "description": "Address and port to bind.",
+          "description": "Address and port to bind, or (for a `plain_http` DoH listener) `unix:/absolute/path`.",
           "type": "string"
         },
         "max_connections": {
@@ -2477,6 +2477,10 @@
           ],
           "pattern": "^[^\\u0000-\\u001F\\u007F-\\u009F]*$"
         },
+        "plain_http": {
+          "description": "REQ: DNS-003 (ADR-194) — `doh` only, no TLS: plain HTTP/1.1 for a TLS-terminating reverse\nproxy on the same host. Allowed only on loopback (`127.0.0.0/8`, `::1`) or a `unix:` socket,\nand requires `proxy_protocol = true` or `x_forwarded_for = true` (never with `tls`).\nWith `proxy_protocol`, each connection serves one request. Sends no `Alt-Svc` and takes\nclient IDs from the path only. Default: false.",
+          "type": "boolean"
+        },
         "proto": {
           "description": "`udp`, `tcp`, `dot`, `doh`, `doh3`, or `doq`.",
           "$ref": "#/$defs/ListenProto"
@@ -2487,7 +2491,7 @@
           "default": false
         },
         "tls": {
-          "description": "Certificate and key (required for dot/doh/doh3/doq; reloaded on change).",
+          "description": "Certificate and key (required for dot/doh/doh3/doq unless `plain_http = true`; reloaded on change).",
           "anyOf": [
             {
               "$ref": "#/$defs/TlsFiles"
@@ -2505,8 +2509,16 @@
             "type": "string"
           }
         },
+        "unix_mode": {
+          "description": "REQ: DNS-003 (ADR-194) — octal file mode for a `unix:` DoH socket (e.g. `\"0660\"`), set\nafter bind and before listen. Default: `\"0660\"`.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[^\\u0000-\\u001F\\u007F-\\u009F]*$"
+        },
         "x_forwarded_for": {
-          "description": "REQ: DNS-003 (ADR-194) — `doh` only, with `trusted_proxies`, not with `proxy_protocol`: the\nclient's address is the rightmost `X-Forwarded-For` entry that isn't in `trusted_proxies`\n(as for `[api] trusted_proxies`). `X-Real-IP` and `Forwarded` are never read. Such a\nlistener sends no `Alt-Svc` and takes client IDs from the URL path only (the SNI is the\nproxy's). Default: false.",
+          "description": "REQ: DNS-003 (ADR-194) — `doh` only, with `trusted_proxies` (optional on a `unix:` socket,\nwhere it only skips hops), not with `proxy_protocol`: the client's address is the rightmost\n`X-Forwarded-For` entry that isn't in `trusted_proxies` (as for `[api] trusted_proxies`).\n`X-Real-IP` and `Forwarded` are never read. Such a listener sends no `Alt-Svc` and takes\nclient IDs from the URL path only (the SNI is the proxy's). Default: false.",
           "type": "boolean"
         }
       },

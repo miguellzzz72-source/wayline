@@ -580,7 +580,8 @@ struct Listeners {
 enum Stream {
     /// Plain TCP or DoT.
     Tcp(TcpServer, Option<JoinHandle<()>>),
-    Doh(DohServer, JoinHandle<()>),
+    /// TLS DoH (with cert watcher) or plain-HTTP DoH (no cert watcher).
+    Doh(DohServer, Option<JoinHandle<()>>),
     /// REQ: DNS-004 (T7.7) — DNS over QUIC.
     Doq(wayline_net::DoqServer, JoinHandle<()>),
     /// REQ: DNS-004 (T7.8) — DoH over HTTP/3.
@@ -588,13 +589,24 @@ enum Stream {
 }
 
 impl Stream {
-    /// The address it's bound to (the port the OS chose, for port 0).
-    fn local_addr(&self) -> SocketAddr {
+    /// The socket address it's bound to (the port the OS chose, for port 0), or `None` for a
+    /// Unix domain socket.
+    fn socket_addr(&self) -> Option<SocketAddr> {
         match self {
-            Self::Tcp(s, _) => s.local_addr(),
-            Self::Doh(s, _) => s.local_addr(),
-            Self::Doq(s, _) => s.local_addr(),
-            Self::Doh3(s, _) => s.local_addr(),
+            Self::Tcp(s, _) => Some(s.local_addr()),
+            Self::Doh(s, _) => s.socket_addr(),
+            Self::Doq(s, _) => Some(s.local_addr()),
+            Self::Doh3(s, _) => Some(s.local_addr()),
+        }
+    }
+
+    /// Display string of what this listener is bound to (TCP address or `unix:/path`).
+    fn bound_display(&self) -> String {
+        match self {
+            Self::Tcp(s, _) => s.local_addr().to_string(),
+            Self::Doh(s, _) => s.bound().to_string(),
+            Self::Doq(s, _) => s.local_addr().to_string(),
+            Self::Doh3(s, _) => s.local_addr().to_string(),
         }
     }
 
@@ -607,7 +619,9 @@ impl Stream {
                 s.shutdown().await;
             }
             Self::Doh(s, watch) => {
-                watch.abort();
+                if let Some(w) = watch {
+                    w.abort();
+                }
                 s.shutdown().await;
             }
             Self::Doq(s, watch) => {
@@ -662,7 +676,8 @@ fn alt_svc(listen: &[Listener]) -> Option<String> {
     listen
         .iter()
         .find(|l| l.proto == ListenProto::Doh3)
-        .map(|l| format!("h3=\":{}\"; ma=86400", l.addr.port()))
+        .and_then(|l| l.addr.socket())
+        .map(|a| format!("h3=\":{}\"; ma=86400", a.port()))
 }
 
 /// REQ: DNS-002/003 — re-reads the certificate files every 10 s (cert-manager renewals). The
@@ -716,7 +731,8 @@ fn failures(mut errors: Vec<io::Error>) -> io::Result<()> {
 }
 
 fn bind_hint(l: &Listener, kind: io::ErrorKind, own_port: bool) -> Option<String> {
-    let port = l.addr.port();
+    let sa = l.addr.socket()?;
+    let port = sa.port();
     // The way the importers' notes name a docs section.
     let docs = "`docs/running.md`, Port 53 already in use";
     match kind {
@@ -729,8 +745,8 @@ fn bind_hint(l: &Listener, kind: io::ErrorKind, own_port: bool) -> Option<String
             } else {
                 "sudo ss -lunp"
             };
-            Some(if l.addr.ip().is_unspecified() {
-                let any = if l.addr.is_ipv4() { "0.0.0.0" } else { "[::]" };
+            Some(if sa.ip().is_unspecified() {
+                let any = if sa.is_ipv4() { "0.0.0.0" } else { "[::]" };
                 format!(
                     "another program on this machine already uses port {port} (for {any}, one that \
                      listens on a single address of the machine is enough): {ss} 'sport = :{port}' \
@@ -763,14 +779,18 @@ fn bind_hint(l: &Listener, kind: io::ErrorKind, own_port: bool) -> Option<String
 /// overlap (the same one, or either a wildcard). Plain UDP and TCP on IPv6 are V6ONLY, so the
 /// families stay apart for them; DoQ and DoH3 are bound by quinn without it, so on `[::]` (with
 /// the usual `net.ipv6.bindv6only = 0`) either side being one of those takes the IPv4 port too.
-fn takes_port(held: ListenProto, at: SocketAddr, l: &Listener) -> bool {
+/// Unix domain sockets don't hold a TCP/UDP port.
+fn takes_port(held: ListenProto, at: Option<SocketAddr>, l: &Listener) -> bool {
+    let (Some(at), Some(want)) = (at, l.addr.socket()) else {
+        return false;
+    };
     let dual = |p: ListenProto, a: SocketAddr| {
         matches!(p, ListenProto::Doq | ListenProto::Doh3) && a.is_ipv6() && a.ip().is_unspecified()
     };
     held.is_tcp_based() == l.proto.is_tcp_based()
-        && at.port() == l.addr.port()
-        && (at.is_ipv4() == l.addr.is_ipv4() || dual(held, at) || dual(l.proto, l.addr))
-        && (at.ip().is_unspecified() || l.addr.ip().is_unspecified() || at.ip() == l.addr.ip())
+        && at.port() == want.port()
+        && (at.is_ipv4() == want.is_ipv4() || dual(held, at) || dual(l.proto, want))
+        && (at.ip().is_unspecified() || want.ip().is_unspecified() || at.ip() == want.ip())
 }
 
 #[cfg(test)]
@@ -801,22 +821,7 @@ impl Listeners {
         let mut put_back: Vec<Listener> = Vec::new();
         for l in listen {
             match l.proto {
-                ListenProto::Udp if !self.udp.iter().any(|(a, _)| *a == l.addr) => {
-                    match UdpListener::spawn(
-                        &UdpConfig::new(l.addr, self.workers),
-                        &self.handler,
-                        &self.rt,
-                    ) {
-                        Ok(listener) => {
-                            info!(addr = %listener.local_addr(), workers = self.workers, "listening (udp)");
-                            self.udp.push((l.addr, listener));
-                        }
-                        Err(e) => {
-                            let own = self.holds_port_of(l);
-                            failed.push((l, own, bind_error(l, &e, own)));
-                        }
-                    }
-                }
+                ListenProto::Udp => self.apply_udp(l, &mut failed),
                 ListenProto::Tcp
                 | ListenProto::Dot
                 | ListenProto::Doh
@@ -889,8 +894,7 @@ impl Listeners {
                         }
                     }
                 }
-                ListenProto::Udp
-                | ListenProto::Tcp
+                ListenProto::Tcp
                 | ListenProto::Dot
                 | ListenProto::Doh
                 | ListenProto::Doq
@@ -924,7 +928,7 @@ impl Listeners {
     ) {
         // Why a removed listener of `proto` bound on `at` stays: the failure it is kept for (an
         // index into `failed`), and whether it holds that failure's port.
-        let kept_for = |proto: ListenProto, at: SocketAddr| {
+        let kept_for = |proto: ListenProto, at: Option<SocketAddr>| {
             failed
                 .iter()
                 .position(|(f, own, _)| *own && takes_port(proto, at, f))
@@ -936,17 +940,17 @@ impl Listeners {
                         .map(|i| (i, false))
                 })
         };
-        // (failure, protocol, bound address, holds the failure's port)
-        let mut kept: Vec<(usize, ListenProto, SocketAddr, bool)> = Vec::new();
+        // (failure, protocol, bound address display, holds the failure's port)
+        let mut kept: Vec<(usize, ListenProto, String, bool)> = Vec::new();
         let (mut udp, mut udp_gone) = (Vec::new(), Vec::new());
         for (addr, u) in self.udp.drain(..) {
             if listen
                 .iter()
-                .any(|l| l.proto == ListenProto::Udp && l.addr == addr)
+                .any(|l| l.proto == ListenProto::Udp && l.addr.socket() == Some(addr))
             {
                 udp.push((addr, u));
-            } else if let Some((i, holder)) = kept_for(ListenProto::Udp, u.local_addr()) {
-                kept.push((i, ListenProto::Udp, u.local_addr(), holder));
+            } else if let Some((i, holder)) = kept_for(ListenProto::Udp, Some(u.local_addr())) {
+                kept.push((i, ListenProto::Udp, u.local_addr().to_string(), holder));
                 udp.push((addr, u));
             } else {
                 udp_gone.push((addr, u));
@@ -956,8 +960,8 @@ impl Listeners {
         for (c, s) in self.streams.drain(..) {
             if listen.contains(&c) || put_back.contains(&c) {
                 streams.push((c, s));
-            } else if let Some((i, holder)) = kept_for(c.proto, s.local_addr()) {
-                kept.push((i, c.proto, s.local_addr(), holder));
+            } else if let Some((i, holder)) = kept_for(c.proto, s.socket_addr()) {
+                kept.push((i, c.proto, s.bound_display(), holder));
                 streams.push((c, s));
             } else {
                 closing.push((c, s));
@@ -1007,7 +1011,10 @@ impl Listeners {
         after_close: bool,
     ) -> io::Result<Stream> {
         #[cfg(test)]
-        if after_close && FAIL_NEXT_BIND_AFTER_CLOSE.with(|f| f.get() == Some(l.addr)) {
+        if after_close
+            && l.addr.socket().is_some()
+            && FAIL_NEXT_BIND_AFTER_CLOSE.with(|f| f.get() == l.addr.socket())
+        {
             FAIL_NEXT_BIND_AFTER_CLOSE.with(|f| f.set(None));
             return Err(io::Error::new(
                 io::ErrorKind::AddrInUse,
@@ -1042,14 +1049,14 @@ impl Listeners {
         alt_svc: Option<&str>,
         put_back: &mut Vec<Listener>,
     ) -> io::Error {
-        let (proto, addr) = (previous.proto, previous.addr);
+        let (proto, addr) = (previous.proto, previous.addr.clone());
         let bound = match Self::load_tls(&previous) {
             Ok(store) => self.bind_after_close(&previous, store, alt_svc, true).await,
             Err(e) => Err(e),
         };
         let msg = match bound {
             Ok(s) => {
-                warn!(addr = %s.local_addr(), ?proto, "the listener's new settings could not bind: it serves again with its previous ones");
+                warn!(addr = %s.bound_display(), ?proto, "the listener's new settings could not bind: it serves again with its previous ones");
                 self.streams.push((previous.clone(), s));
                 put_back.push(previous);
                 format!("{err}; the previous {proto:?} {addr} listener was bound again and serves")
@@ -1071,7 +1078,7 @@ impl Listeners {
             .chain(
                 self.streams
                     .iter()
-                    .map(|(c, s)| format!("{:?} {}", c.proto, s.local_addr())),
+                    .map(|(c, s)| format!("{:?} {}", c.proto, s.bound_display())),
             )
             .collect();
         if all.is_empty() {
@@ -1089,11 +1096,11 @@ impl Listeners {
     fn holds_port_of(&self, l: &Listener) -> bool {
         self.udp
             .iter()
-            .any(|(_, u)| takes_port(ListenProto::Udp, u.local_addr(), l))
+            .any(|(_, u)| takes_port(ListenProto::Udp, Some(u.local_addr()), l))
             || self
                 .streams
                 .iter()
-                .any(|(c, s)| takes_port(c.proto, s.local_addr(), l))
+                .any(|(c, s)| takes_port(c.proto, s.socket_addr(), l))
     }
 
     /// REQ: OPS-009 (ADR-200) — `l`'s certificate and key, read and checked as its bind will use
@@ -1109,6 +1116,34 @@ impl Listeners {
         }
     }
 
+    fn apply_udp<'a>(
+        &mut self,
+        l: &'a Listener,
+        failed: &mut Vec<(&'a Listener, bool, io::Error)>,
+    ) {
+        let Some(sa) = l.addr.socket() else {
+            let err = io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "udp requires an ip:port address",
+            );
+            failed.push((l, false, bind_error(l, &err, false)));
+            return;
+        };
+        if self.udp.iter().any(|(a, _)| *a == sa) {
+            return;
+        }
+        match UdpListener::spawn(&UdpConfig::new(sa, self.workers), &self.handler, &self.rt) {
+            Ok(listener) => {
+                info!(addr = %listener.local_addr(), workers = self.workers, "listening (udp)");
+                self.udp.push((sa, listener));
+            }
+            Err(e) => {
+                let own = self.holds_port_of(l);
+                failed.push((l, own, bind_error(l, &e, own)));
+            }
+        }
+    }
+
     /// Binds `l` with its TLS files already read (`load_tls`).
     fn bind_stream_with(
         &self,
@@ -1118,46 +1153,18 @@ impl Listeners {
     ) -> io::Result<Stream> {
         let handler = Arc::clone(&self.handler);
         match (l.proto, store) {
-            (ListenProto::Doh, Some(store)) => {
-                let mut cfg = DohConfig::new(l.addr, Arc::clone(&store));
-                if let Some(p) = &l.path {
-                    p.as_str().trim_end_matches('/').clone_into(&mut cfg.path);
-                }
-                cfg.proxy_protocol = l.proxy_protocol;
-                cfg.alt_svc = alt_svc.map(str::to_owned);
-                if let Some(n) = l.max_connections {
-                    cfg.max_connections = n as usize;
-                }
-                if let Some(n) = l.max_connections_per_address {
-                    cfg.max_connections_per_address = n as usize;
-                }
-                // REQ: DNS-003, DNS-020 (ADR-194)
-                cfg.trusted_proxies = l
-                    .trusted_proxies
-                    .iter()
-                    .map(|n| wayline_net::forwarded::Network {
-                        addr: n.addr,
-                        prefix: n.prefix,
-                    })
-                    .collect();
-                cfg.x_forwarded_for = l.x_forwarded_for;
-                let behind = cfg.behind_listed_proxies();
-                let s = DohServer::bind(cfg, handler)?;
-                if behind {
-                    info!(
-                        addr = %s.local_addr(),
-                        proxy_protocol = l.proxy_protocol,
-                        x_forwarded_for = l.x_forwarded_for,
-                        trusted_proxies = l.trusted_proxies.len(),
-                        "listening (doh)"
-                    );
-                } else {
-                    info!(addr = %s.local_addr(), proxy_protocol = l.proxy_protocol, "listening (doh)");
-                }
-                Ok(Stream::Doh(s, watch_cert(store)))
-            }
+            (ListenProto::Doh, Some(store)) => Self::bind_tls_doh(l, store, alt_svc, handler),
+            // REQ: DNS-003 (ADR-194, R20) — plain-HTTP DoH gets its own arm so it can never fall
+            // through to the plain DNS-over-TCP catch-all.
+            (ListenProto::Doh, None) => Self::bind_plain_doh(l, handler),
             (ListenProto::Doh3, Some(store)) => {
-                let mut cfg = wayline_net::Doh3Config::new(l.addr, Arc::clone(&store));
+                let sa = l.addr.socket().ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "doh3 requires an ip:port address",
+                    )
+                })?;
+                let mut cfg = wayline_net::Doh3Config::new(sa, Arc::clone(&store));
                 if let Some(p) = &l.path {
                     p.as_str().trim_end_matches('/').clone_into(&mut cfg.path);
                 }
@@ -1172,7 +1179,13 @@ impl Listeners {
                 Ok(Stream::Doh3(s, watch_cert(store)))
             }
             (ListenProto::Doq, Some(store)) => {
-                let mut cfg = wayline_net::DoqConfig::new(l.addr, Arc::clone(&store));
+                let sa = l.addr.socket().ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "doq requires an ip:port address",
+                    )
+                })?;
+                let mut cfg = wayline_net::DoqConfig::new(sa, Arc::clone(&store));
                 if let Some(n) = l.max_connections {
                     cfg.max_connections = n as usize;
                 }
@@ -1184,7 +1197,13 @@ impl Listeners {
                 Ok(Stream::Doq(s, watch_cert(store)))
             }
             (proto, store) => {
-                let mut cfg = TcpConfig::new(l.addr);
+                let sa = l.addr.socket().ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("{proto:?} requires an ip:port address"),
+                    )
+                })?;
+                let mut cfg = TcpConfig::new(sa);
                 cfg.proxy_protocol = l.proxy_protocol;
                 if let Some(n) = l.max_connections {
                     cfg.max_connections = n as usize;
@@ -1206,6 +1225,103 @@ impl Listeners {
                 Ok(Stream::Tcp(s, store.map(watch_cert)))
             }
         }
+    }
+
+    fn apply_doh_common(cfg: &mut DohConfig, l: &Listener) {
+        if let Some(p) = &l.path {
+            p.as_str().trim_end_matches('/').clone_into(&mut cfg.path);
+        }
+        cfg.proxy_protocol = l.proxy_protocol;
+        if let Some(n) = l.max_connections {
+            cfg.max_connections = n as usize;
+        }
+        if let Some(n) = l.max_connections_per_address {
+            cfg.max_connections_per_address = n as usize;
+        }
+        // REQ: DNS-003, DNS-020 (ADR-194)
+        cfg.trusted_proxies = l
+            .trusted_proxies
+            .iter()
+            .map(|n| wayline_net::forwarded::Network {
+                addr: n.addr,
+                prefix: n.prefix,
+            })
+            .collect();
+        cfg.x_forwarded_for = l.x_forwarded_for;
+    }
+
+    fn bind_tls_doh(
+        l: &Listener,
+        store: Arc<CertStore>,
+        alt_svc: Option<&str>,
+        handler: Arc<Handler>,
+    ) -> io::Result<Stream> {
+        let sa = l.addr.socket().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "a TLS doh listener requires an ip:port address",
+            )
+        })?;
+        let mut cfg = DohConfig::new(sa, Arc::clone(&store));
+        cfg.alt_svc = alt_svc.map(str::to_owned);
+        Self::apply_doh_common(&mut cfg, l);
+        let behind = cfg.behind_listed_proxies();
+        let s = DohServer::bind(cfg, handler)?;
+        if behind {
+            info!(
+                addr = %s.bound(),
+                proxy_protocol = l.proxy_protocol,
+                x_forwarded_for = l.x_forwarded_for,
+                trusted_proxies = l.trusted_proxies.len(),
+                "listening (doh)"
+            );
+        } else {
+            info!(addr = %s.bound(), proxy_protocol = l.proxy_protocol, "listening (doh)");
+        }
+        Ok(Stream::Doh(s, Some(watch_cert(store))))
+    }
+
+    fn bind_plain_doh(l: &Listener, handler: Arc<Handler>) -> io::Result<Stream> {
+        if !l.plain_http {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "doh listener requires tls or plain_http",
+            ));
+        }
+        let mut cfg = match &l.addr {
+            wayline_config::ListenAddr::Socket(sa) => DohConfig::plain_tcp(*sa),
+            #[cfg(unix)]
+            wayline_config::ListenAddr::Unix(path) => {
+                let mode = match l.unix_mode.as_deref() {
+                    Some(m) => wayline_config::parse_octal_mode(m).ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            format!("invalid unix_mode `{m}`: must be an octal mode such as 0660"),
+                        )
+                    })?,
+                    None => wayline_net::DEFAULT_UNIX_MODE,
+                };
+                DohConfig::plain_unix(path.clone(), mode)
+            }
+            #[cfg(not(unix))]
+            wayline_config::ListenAddr::Unix(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "unix socket listeners are only supported on Unix platforms",
+                ));
+            }
+        };
+        Self::apply_doh_common(&mut cfg, l);
+        let s = DohServer::bind(cfg, handler)?;
+        info!(
+            addr = %s.bound(),
+            plain_http = true,
+            proxy_protocol = l.proxy_protocol,
+            x_forwarded_for = l.x_forwarded_for,
+            trusted_proxies = l.trusted_proxies.len(),
+            "listening (doh)"
+        );
+        Ok(Stream::Doh(s, None))
     }
 
     fn stats(&self) -> ListenerStats {
@@ -2799,9 +2915,11 @@ mod tests {
     fn listener(proto: ListenProto, addr: SocketAddr) -> Listener {
         Listener {
             proto,
-            addr,
+            addr: wayline_config::ListenAddr::Socket(addr),
             path: None,
             tls: None,
+            plain_http: false,
+            unix_mode: None,
             proxy_protocol: false,
             trusted_proxies: Vec::new(),
             x_forwarded_for: false,
@@ -3071,7 +3189,7 @@ mod tests {
     fn takes(held: ListenProto, at: &str, want: ListenProto, addr: &str) -> bool {
         takes_port(
             held,
-            at.parse().unwrap(),
+            Some(at.parse().unwrap()),
             &listener(want, addr.parse().unwrap()),
         )
     }
@@ -3310,7 +3428,7 @@ mod tests {
         match &ls.streams[..] {
             [(c, s)] => {
                 assert_eq!(c, &old, "with its previous settings: {e}");
-                assert_eq!(s.local_addr(), at);
+                assert_eq!(s.socket_addr(), Some(at));
             }
             other => panic!("{} listeners: {e}", other.len()),
         }
@@ -3403,7 +3521,7 @@ mod tests {
         .await
         .unwrap();
         let wild = match &ls.streams[..] {
-            [(_, s)] => s.local_addr(),
+            [(_, s)] => s.socket_addr().unwrap(),
             _ => panic!("one TCP listener"),
         };
         let one = SocketAddr::from(([127, 0, 0, 1], wild.port()));
@@ -3413,7 +3531,7 @@ mod tests {
             .unwrap_err();
         assert!(ls.udp.is_empty(), "the UDP listener is closed: {e}");
         match &ls.streams[..] {
-            [(_, s)] => assert_eq!(s.local_addr(), wild, "the wildcard one still serves"),
+            [(_, s)] => assert_eq!(s.socket_addr(), Some(wild), "the wildcard one still serves"),
             other => panic!("{} listeners: {e}", other.len()),
         }
         assert!(e.to_string().starts_with(&format!("Tcp {one}: ")), "{e}");
@@ -3433,7 +3551,10 @@ mod tests {
         ])
         .await
         .unwrap();
-        let (u, t) = (ls.udp[0].1.local_addr(), ls.streams[0].1.local_addr());
+        let (u, t) = (
+            ls.udp[0].1.local_addr(),
+            ls.streams[0].1.socket_addr().unwrap(),
+        );
         assert_ne!(u.port(), 0);
         assert_eq!(ls.bound(), format!("Udp {u}, Tcp {t}"));
         ops_009_close(&mut ls).await;
@@ -3459,7 +3580,10 @@ mod tests {
         ])
         .await
         .unwrap();
-        let (old_u, old_t) = (ls.udp[0].1.local_addr(), ls.streams[0].1.local_addr());
+        let (old_u, old_t) = (
+            ls.udp[0].1.local_addr(),
+            ls.streams[0].1.socket_addr().unwrap(),
+        );
         let e = ls
             .apply(&[listener(ListenProto::Udp, u), listener(ListenProto::Tcp, t)])
             .await
@@ -3468,7 +3592,7 @@ mod tests {
             .udp
             .iter()
             .map(|(_, l)| l.local_addr())
-            .chain(ls.streams.iter().map(|(_, s)| s.local_addr()))
+            .chain(ls.streams.iter().filter_map(|(_, s)| s.socket_addr()))
             .collect();
         assert_eq!(kept, [old_u, old_t], "both old listeners serve: {e}");
         let msg = e.to_string();
@@ -3623,7 +3747,7 @@ mod tests {
             match &ls.streams[..] {
                 [(c, s)] => {
                     assert_eq!(c, &new, "{proto:?}: the new settings: {replaced:?}");
-                    assert_eq!(s.local_addr(), at, "{proto:?}");
+                    assert_eq!(s.socket_addr(), Some(at), "{proto:?}");
                 }
                 other => panic!("{proto:?}: {} listeners: {replaced:?}", other.len()),
             }
@@ -3636,7 +3760,10 @@ mod tests {
     fn ops_009_bound(ls: &Listeners) -> (Vec<SocketAddr>, Vec<SocketAddr>) {
         (
             ls.udp.iter().map(|(_, u)| u.local_addr()).collect(),
-            ls.streams.iter().map(|(_, s)| s.local_addr()).collect(),
+            ls.streams
+                .iter()
+                .filter_map(|(_, s)| s.socket_addr())
+                .collect(),
         )
     }
 
@@ -3822,7 +3949,7 @@ mod tests {
         match &ls.streams[..] {
             [(c, s)] => {
                 assert_eq!(c, &old, "the previous settings: {e}");
-                assert_eq!(s.local_addr(), at);
+                assert_eq!(s.socket_addr(), Some(at));
             }
             other => panic!("{} listeners: {e}", other.len()),
         }

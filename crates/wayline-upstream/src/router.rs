@@ -269,7 +269,7 @@ fn build_upstreams<'c>(
     let mut ups: HashMap<&str, Arc<Upstream>> = HashMap::new();
     let mut upstreams = Vec::new();
     // UPS-009: shared system bootstrap, never pointing at our own listeners.
-    let listen: Vec<_> = cfg.listen.iter().map(|l| l.addr).collect();
+    let listen: Vec<_> = cfg.listen.iter().filter_map(|l| l.addr.socket()).collect();
     let mut system_bootstrap: Option<Arc<Bootstrap>> = None;
     for (i, u) in cfg.upstream.iter().enumerate() {
         let id = u16::try_from(i + 1).unwrap_or(u16::MAX);

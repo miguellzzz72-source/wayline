@@ -15,7 +15,7 @@ proxy_protocol = false
 - UDP: one socket per worker per address (SO_REUSEPORT); `IP_PKTINFO`/`IPV6_RECVPKTINFO` so that, on a wildcard bind, replies come from the address the query arrived on.
 - TCP: RFC 7766 pipelining and out-of-order responses; idle timeout 10 s; max 64 in-flight per connection; global connection cap.
 - DoT: ALPN `dot`. SNI is captured for client ID (`<clientid>.dns.example.com`).
-- DoH: GET `?dns=` (base64url) and POST `application/dns-message`; `Cache-Control: max-age` = min TTL. A JSON API (`application/dns-json`) is P2.
+- DoH: GET `?dns=` (base64url) and POST `application/dns-message`; `Cache-Control: max-age` = min TTL. Supports `plain_http = true` (HTTP/1.1 only) on loopback or a `unix:` socket for a TLS-terminating reverse proxy on the same host (ADR-194). A JSON API (`application/dns-json`) is P2.
 - DoQ: ALPN `doq`; one stream per query.
 - Privileged ports: the container runs non-root with `CAP_NET_BIND_SERVICE` (or binds 5353 with Service port mapping in k8s).
 
