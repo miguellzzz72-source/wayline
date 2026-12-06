@@ -226,6 +226,7 @@ export const api = {
     get<S['SloAttribution']>('/stats/slo/attribution', q),
   queries: (q: Query) => get<S['QueryPage']>('/queries', q),
   explain: (q: { name: string; client?: string; qtype?: string }) => get<S['Explanation']>('/explain', q),
+  listPresets: () => get<S['ListPreset'][]>('/presets/lists'),
   lists: () => get<S['Items_ListInfo']>('/lists'),
   groups: () => get<S['Items_GroupInfo']>('/groups'),
   // REQ: FLT-012 (T7.9) — the blockable services.

@@ -212,6 +212,7 @@ pub fn required(method: &Method, path: &str) -> Need {
                 return Need::Scope("querylog:read");
             }
             "/api/v1/lists"
+            | "/api/v1/presets/lists"
             | "/api/v1/services"
             | "/api/v1/groups"
             | "/api/v1/clients"
