@@ -29,7 +29,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Check suggested blocklist URLs
         run: |
-          jq -er '.[].url' presets/lists.json | while IFS= read -r url; do
+          sed -n 's/^url = "\(.*\)"$/\1/p' presets/lists.toml | while IFS= read -r url; do
             curl --fail --silent --show-error --location --head --retry 2 --max-time 45 "$url" >/dev/null || exit 1
           done
       - name: Download and parse published lists
