@@ -45,7 +45,78 @@ const RESERVED: &[&str] = &[
     "DRILL_RETURN_SECS",
     "DRILL_RETRY_SECS",
     "DRILL_IGNORE_HEALTH",
+    // REQ: CLU-009 (ADR-234) — the Helm chart's `resolvers.site.required`.
+    "CLUSTER_SITE_REQUIRED",
 ];
+
+/// REQ: CLU-009 (ADR-233) — the site variable; it counts as unset when empty.
+pub const SITE_VAR: &str = "WAYLINE_CLUSTER_SITE";
+const SITE_REQUIRED_VAR: &str = "WAYLINE_CLUSTER_SITE_REQUIRED";
+
+/// REQ: CLU-009 (ADR-233) — what the environment says of this node's site.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SiteEnv {
+    /// `WAYLINE_CLUSTER_SITE` is set and not empty: it is the node's site.
+    pub set: bool,
+    /// `WAYLINE_CLUSTER_SITE` is set but empty (or only spaces): ignored.
+    pub empty: bool,
+    /// `WAYLINE_CLUSTER_SITE_REQUIRED` is true (`true`, `1`, `yes` or `on`, as any boolean
+    /// variable): the node is not ready without a site from the variable.
+    pub required: bool,
+}
+
+impl SiteEnv {
+    /// Reads `vars` as [`crate::Loader::env`] takes them.
+    pub fn from_vars<I, K, V>(vars: I) -> Self
+    where
+        I: IntoIterator<Item = (K, V)>,
+        K: AsRef<str>,
+        V: AsRef<str>,
+    {
+        let mut out = Self::default();
+        for (k, v) in vars {
+            let v = v.as_ref().trim();
+            match k.as_ref() {
+                SITE_VAR => {
+                    out.set = !v.is_empty();
+                    out.empty = v.is_empty();
+                }
+                SITE_REQUIRED_VAR => {
+                    out.required = bool_word(v) == Some(true);
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+
+    /// Reads the process environment (non-UTF-8 variables are skipped).
+    pub fn from_process() -> Self {
+        Self::from_vars(
+            std::env::vars_os()
+                .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?))),
+        )
+    }
+
+    /// Required, and the variable gives no site: the node must not become ready.
+    pub fn missing(&self) -> bool {
+        self.required && !self.set
+    }
+
+    /// The node runs with its configured site: the variable is empty, or unset where required.
+    pub fn fell_back(&self) -> bool {
+        self.empty || self.missing()
+    }
+}
+
+/// The words a boolean variable takes, in any case: `None` for anything else.
+fn bool_word(raw: &str) -> Option<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" | "yes" | "on" => Some(true),
+        "false" | "0" | "no" | "off" => Some(false),
+        _ => None,
+    }
+}
 
 /// Applies matching variables onto `root`, using `defaults` for path resolution and types.
 /// Returns warnings; errors are pushed to `errors`.
@@ -63,7 +134,18 @@ pub(crate) fn apply(
     sorted.sort();
     for (name, raw) in sorted {
         let rest = &name[ENV_PREFIX.len()..];
+        if name == SITE_REQUIRED_VAR && bool_word(raw).is_none() {
+            warnings.push(format!(
+                "{SITE_REQUIRED_VAR} is `{raw}`, not a boolean: the site isn't required"
+            ));
+        }
         if RESERVED.contains(&rest) {
+            continue;
+        }
+        if name == SITE_VAR && raw.trim().is_empty() {
+            warnings.push(format!(
+                "{SITE_VAR} is empty: ignoring it, the site is `[cluster] site` from the config files"
+            ));
             continue;
         }
         let parts: Vec<String> = rest
@@ -166,11 +248,9 @@ fn coerce(raw: &str, template: &Value) -> Result<Value, String> {
             .parse::<f64>()
             .map(Value::Float)
             .map_err(|_| format!("expected a number, got `{raw}`")),
-        Value::Boolean(_) => match raw_t.to_ascii_lowercase().as_str() {
-            "true" | "1" | "yes" | "on" => Ok(Value::Boolean(true)),
-            "false" | "0" | "no" | "off" => Ok(Value::Boolean(false)),
-            _ => Err(format!("expected a boolean, got `{raw}`")),
-        },
+        Value::Boolean(_) => bool_word(raw_t)
+            .map(Value::Boolean)
+            .ok_or_else(|| format!("expected a boolean, got `{raw}`")),
         Value::Array(_) => {
             // Accept a TOML inline array (`["a", "b"]`) or a comma-separated list of strings.
             if raw_t.starts_with('[') {

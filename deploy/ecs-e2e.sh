@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# REQ: FLT-006, DNS-014, DNS-015, OBS-001 (ADR-223): a trusted forwarder's EDNS Client Subnet
+# REQ: FLT-006, DNS-014, DNS-015, OBS-001 (ADR-238): a trusted forwarder's EDNS Client Subnet
 # gives the client's address, end to end behind a real CoreDNS, with Docker giving each "device"
 # its own address on one bridge network (172.31.53.0/24, fd00:53:e2e::/64):
 #   1. a client behind CoreDNS (`rewrite edns0 subnet set 32 128`) is recognized: .10 (kids) is

@@ -51,6 +51,9 @@ pub(crate) const ROLLOUT: &str = "rollout";
 pub(crate) const KUBERNETES_MAP: &str = "kubernetes_map";
 /// REQ: T8.2, API-002 (ADR-181) — router integrations (they override the files' too).
 pub(crate) const ROUTER: &str = "router";
+/// REQ: DNS-001 (ADR-236) — node-local DNS listening interfaces: one entry, `default`,
+/// restricting this node's wildcard `[[listen]]` entries to the named interfaces.
+pub(crate) const LISTEN_INTERFACES: &str = "listen_interfaces";
 
 /// An API entry for a kind that can override the files (ADR-069): a definition, or the
 /// files' entry of that name left out.
@@ -135,6 +138,72 @@ pub(crate) struct Forward {
     pub(crate) stub: bool,
 }
 
+/// REQ: DNS-001 (ADR-236) — node-local DNS listening interface override stored in `state.db`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ListenInterfaces {
+    /// Network interface names (e.g. `["eth0", "tailscale0"]`). Empty = all interfaces.
+    #[serde(default)]
+    pub(crate) interfaces: Vec<SafeString>,
+}
+
+/// REQ: DNS-001 (ADR-236) — the unique network interfaces currently configured on `cfg.listen`
+/// (empty when listeners bind all interfaces).
+pub(crate) fn effective_listen_interfaces(cfg: &Config) -> ListenInterfaces {
+    let mut interfaces = Vec::new();
+    for l in &cfg.listen {
+        if let Some(iface) = &l.interface
+            && !interfaces.contains(iface)
+        {
+            interfaces.push(iface.clone());
+        }
+    }
+    ListenInterfaces { interfaces }
+}
+
+/// REQ: DNS-001 (ADR-236) — applies a node-local `ListenInterfaces` override to `cfg.listen`:
+/// wildcard DNS listeners (`0.0.0.0` / `[::]`) are bound to each listed interface (or to all
+/// interfaces when `ovr.interfaces` is empty). Explicit non-wildcard static-IP listeners are left
+/// untouched.
+pub(crate) fn apply_listen_interfaces(cfg: &mut Config, ovr: &ListenInterfaces) {
+    let mut static_listeners = Vec::new();
+    let mut templates: Vec<wayline_config::Listener> = Vec::new();
+    for l in &cfg.listen {
+        if l.addr.socket().is_some_and(|sa| sa.ip().is_unspecified()) {
+            let mut tpl = l.clone();
+            tpl.interface = None;
+            if !templates
+                .iter()
+                .any(|t| t.proto == tpl.proto && t.addr == tpl.addr)
+            {
+                templates.push(tpl);
+            }
+        } else {
+            static_listeners.push(l.clone());
+        }
+    }
+    let mut next = Vec::new();
+    if ovr.interfaces.is_empty() {
+        next.extend(templates);
+    } else {
+        let mut unique = Vec::new();
+        for iface in &ovr.interfaces {
+            if !unique.contains(iface) {
+                unique.push(iface.clone());
+            }
+        }
+        for iface in unique {
+            for tpl in &templates {
+                let mut bound = tpl.clone();
+                bound.interface = Some(iface.clone());
+                next.push(bound);
+            }
+        }
+    }
+    next.extend(static_listeners);
+    cfg.listen = next;
+}
+
 /// Everything stored through the API.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct Entries {
@@ -163,6 +232,8 @@ pub(crate) struct Entries {
     pub(crate) kubernetes_map: Vec<(String, Ovr<wayline_config::KubernetesMapRule>)>,
     /// REQ: T8.2 (ADR-181) — router integrations.
     pub(crate) routers: Vec<(String, Ovr<wayline_config::RouterConfig>)>,
+    /// REQ: DNS-001 (ADR-236) — node-local DNS listening interfaces (`listen_interfaces`).
+    pub(crate) listen_interfaces: Option<ListenInterfaces>,
 }
 
 /// Where the state database lives.
@@ -258,6 +329,10 @@ pub(crate) fn entries(state: &State) -> Entries {
             .map(|(_, x)| x),
         kubernetes_map: decode_ovr(state, KUBERNETES_MAP),
         routers: decode_ovr(state, ROUTER),
+        listen_interfaces: decode::<ListenInterfaces>(state, LISTEN_INTERFACES)
+            .into_iter()
+            .next()
+            .map(|(_, x)| x),
     }
 }
 
@@ -666,6 +741,32 @@ fn safe(s: &str) -> Result<SafeString, String> {
     SafeString::new(s)
 }
 
+/// REQ: DNS-001 (ADR-236) — applies only node-local managed overrides (`listen_interfaces`) onto
+/// `base`, used on cluster replicas whose shared sections come from the primary.
+pub(crate) fn apply_local_only(base: &Config) -> Config {
+    let path = state_path(base);
+    if !path.exists() {
+        return base.clone();
+    }
+    let Ok(state) = State::open(&path) else {
+        return base.clone();
+    };
+    let Some(ovr) = decode::<ListenInterfaces>(&state, LISTEN_INTERFACES)
+        .into_iter()
+        .next()
+        .map(|(_, x)| x)
+    else {
+        return base.clone();
+    };
+    let mut cfg = base.clone();
+    apply_listen_interfaces(&mut cfg, &ovr);
+    if wayline_config::validate_config(&cfg).is_ok() {
+        cfg
+    } else {
+        base.clone()
+    }
+}
+
 /// The one-of sections the API or UI set, each replacing the files' section as a whole.
 fn apply_one_of(cfg: &mut Config, e: &Entries) {
     if let Some(r) = &e.ratelimit {
@@ -679,6 +780,9 @@ fn apply_one_of(cfg: &mut Config, e: &Entries) {
     }
     if let Some(x) = &e.rollout {
         cfg.cluster.rollout = x.clone();
+    }
+    if let Some(x) = &e.listen_interfaces {
+        apply_listen_interfaces(cfg, x);
     }
 }
 

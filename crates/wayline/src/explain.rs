@@ -27,6 +27,9 @@ pub(crate) struct Request<'a> {
     pub(crate) mac: Option<[u8; 6]>,
     /// A DoH/DoT client ID.
     pub(crate) client_id: Option<&'a str>,
+    /// REQ: FLT-005, FLT-013 (ADR-220) — the site of the node that would answer: groups with
+    /// `nodes` apply at their sites only. `None`: this node's own.
+    pub(crate) site: Option<&'a str>,
 }
 
 /// What the server would do with the query, and why.
@@ -84,6 +87,12 @@ pub(crate) struct ClientInfo {
     pub(crate) identified_by: &'static str,
     /// Highest priority first; the first one's settings apply.
     pub(crate) groups: Vec<String>,
+    /// REQ: FLT-005, FLT-013 (ADR-220) — the site `groups` are for, while groups have `nodes`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) site: Option<String>,
+    /// REQ: FLT-005 (ADR-220) — the groups at each site, when they differ.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) groups_by_site: Vec<wayline_api::model::SiteGroups>,
     /// REQ: FLT-017 — the Kubernetes workload a pod address belongs to.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) workload: Option<WorkloadInfo>,
@@ -188,7 +197,18 @@ pub(crate) fn explain(
     let policy = &st.dynamic.policy;
     // The filter's client table is the one its masks were built for (they match after a
     // reload; before the first snapshot only the policy's exists).
-    let clients: &ClientTable = st.filter.map_or(&policy.clients, |f| &f.clients);
+    let own: &ClientTable = st.filter.map_or(&policy.clients, |f| &f.clients);
+    // REQ: FLT-005, FLT-013 (ADR-220) — groups with `nodes` apply at their sites: for another site
+    // than this node's the table is read as that site has it (the group numbers are the same).
+    let sited;
+    let clients: &ClientTable = match req.site {
+        Some(s) if own.site_scoped() && s != own.site() => {
+            sited = own.at_site(s);
+            &sited
+        }
+        _ => own,
+    };
+    let other_site = !std::ptr::eq(clients, own);
     let given;
     let neighbors = match req.mac {
         Some(mac) => {
@@ -198,7 +218,13 @@ pub(crate) fn explain(
         }
         None => st.neighbors,
     };
-    let ident = clients.identify(req.client, req.client_id, None, neighbors, st.workloads);
+    let mut ident = clients.identify(req.client, req.client_id, None, neighbors, st.workloads);
+    if other_site {
+        // What nothing placed is the group that site gives it, in this table's group numbers: the
+        // filter's masks are this node's.
+        ident = clients.pin(ident);
+    }
+    let groups_by_site = site_groups(own, req, neighbors, st.workloads);
     // REQ: FLT-017 — a pod address is named by its workload (and `$client` rules match it).
     let workload = (ident.source == IdSource::Workload)
         .then(|| st.workloads.load())
@@ -243,6 +269,8 @@ pub(crate) fn explain(
                 .iter()
                 .map(ToString::to_string)
                 .collect(),
+            site: own.site_scoped().then(|| clients.site().to_owned()),
+            groups_by_site,
             workload: workload.as_ref().map(|(w, _)| w.clone()),
         },
         outcome: Outcome::Resolved,
@@ -253,6 +281,34 @@ pub(crate) fn explain(
         route: None,
         notes: Vec::new(),
     };
+    // REQ: FLT-005 (ADR-220) — the answer says whose groups it gives.
+    if own.site_scoped() {
+        if other_site {
+            e.notes.push(format!(
+                "groups as a node of site `{}` has them (a group with `nodes` applies at its sites only)",
+                clients.site()
+            ));
+        }
+        if !e.client.groups_by_site.is_empty() && req.site.is_none() {
+            e.notes.push(format!(
+                "the group depends on the site of the node that answers: this is for this node's site `{}`; ask with `site` for another, or read `groups_by_site`",
+                own.site()
+            ));
+        }
+        // REQ: FLT-005, FLT-013 (ADR-220) — a site no group names: its devices get the groups that
+        // have no `nodes`.
+        if let Some(asked) = req.site
+            && !own.selects_site(asked)
+        {
+            e.notes.push(format!(
+                "no group names this site (`{}`): its devices get the groups without `nodes`",
+                asked.trim()
+            ));
+        }
+    } else if req.site.is_some() {
+        e.notes
+            .push("no group has `nodes`, so the site changes nothing".to_owned());
+    }
     if let Some((w, origin)) = &workload {
         let group = clients.primary_group(ident).name.to_string();
         let from = if *origin == wayline_policy::GroupOrigin::None {
@@ -266,7 +322,7 @@ pub(crate) fn explain(
         ));
     }
 
-    // REQ: FLT-006 (ADR-223) — a forwarder's client needn't be allowed to ask itself.
+    // REQ: FLT-006 (ADR-238) — a forwarder's client needn't be allowed to ask itself.
     let forwarded = policy.forwarded_only(req.client);
     if forwarded {
         e.notes.push(format!(
@@ -404,6 +460,39 @@ pub(crate) fn explain(
 
 /// The quick rule deciding `name` for this client, as (allow, a description), or `None`. A
 /// paused group gets no blocks from quick rules (the pipeline's rule).
+/// REQ: FLT-005 (ADR-220) — the groups the request's client gets at each site a group's `nodes`
+/// names, and at any other site, when they aren't the same everywhere (and nothing at all while no
+/// group has `nodes`): what the Clients page, an agent and `explain` list when the site decides.
+fn site_groups(
+    own: &ClientTable,
+    req: &Request<'_>,
+    neighbors: &Neighbors,
+    workloads: &Workloads,
+) -> Vec<wayline_api::model::SiteGroups> {
+    if !own.site_scoped() {
+        return Vec::new();
+    }
+    let at: Vec<(Option<String>, Vec<String>)> = own
+        .sites()
+        .into_iter()
+        .map(|s| Some(s.to_owned()))
+        .chain([None])
+        .map(|site| {
+            // A site no group names is told by the empty one, which no selector matches.
+            let t = own.at_site(site.as_deref().unwrap_or(""));
+            let id = t.identify(req.client, req.client_id, None, neighbors, workloads);
+            let names = t.group_names(id).iter().map(ToString::to_string).collect();
+            (site, names)
+        })
+        .collect();
+    if at.iter().all(|(_, g)| *g == at[0].1) {
+        return Vec::new();
+    }
+    at.into_iter()
+        .map(|(site, groups)| wayline_api::model::SiteGroups { site, groups })
+        .collect()
+}
+
 fn quick_decision(
     policy: &crate::pipeline::Policy,
     name: &[u8],

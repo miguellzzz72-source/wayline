@@ -174,11 +174,11 @@ pub fn tools() -> Vec<Tool> {
         },
         Tool {
             name: "search_queries",
-            description: "Read-only. Search the query log, newest first: who asked for what, the answer, and timings. Filter by client, group, name (substring), status (blocked, cached, forwarded, local, ...), qtype, rcode, minimum latency, and time, or find the one query a trace ID names (from an exemplar or an exported trace). Each of name, client, status, qtype, and rcode can be turned around with its Not flag (name with nameNot: every query whose name does not contain the text; on a long log give a time range too). Pages with `cursor` (from the previous result's nextCursor). Needs the querylog:read scope; subject to the privacy level. The query log keeps the address each query came from: a device recognized by client ID (DoT/DoH), given by its name, is refused with the reason (client_id_device_unsupported) until it names such devices; search by the address its queries came from instead.",
+            description: "Read-only. Search the query log, newest first: who asked for what, the answer, and timings. Filter by client, group, name (substring), status (blocked, cached, forwarded, local, ...), qtype, rcode, minimum latency, and time, or find the one query a trace ID names (from an exemplar or an exported trace). Each of name, client, status, qtype, and rcode can be turned around with its Not flag (name with nameNot: every query whose name does not contain the text; on a long log give a time range too). Pages with `cursor` (from the previous result's nextCursor). Needs the querylog:read scope; subject to the privacy level. A row of a device recognized by client ID (DoT/DoH) shows the device's name in clientName, with byClientId true, and the address the query came from in client (rows this node wrote only, and not at privacy level 2 and above: a row another node shipped here, and a row read at level 2, show the address, and a row written at level 2 holds none). Searching by such a device's name isn't available yet: it is refused with the reason (client_id_device_unsupported); search by the address its queries came from instead.",
             input_schema: || {
                 json!({"type": "object", "properties": {
                 "name": {"type": "string", "description": "Part of the queried name."},
-                "client": {"type": "string", "description": "Client IP or device name."},
+                "client": {"type": "string", "description": "Client IP address, device name (searched at every address the device has, up to 64; `clientTruncated` in the answer says when more were left out), or Kubernetes workload (namespace/kind/name). With `group`, a device is found by its name only if it is in that group. A device with no address to search at (a network alone, or a MAC recognized nowhere now) is a 404 (not_found); at query-log privacy level 2 and above a device's name is refused (privacy_level). A device recognized by client ID can't be given by its name yet (client_id_device_unsupported): its rows show the name in clientName (byClientId true) and the address its queries came from in client."},
                 "group": {"type": "string", "description": "Client group."},
                 "status": {"type": "string", "description": "blocked, cached, forwarded, local, refused, error, ..."},
                 "qtype": {"type": "string", "description": "A, AAAA, HTTPS, ..."},
@@ -233,7 +233,8 @@ pub fn tools() -> Vec<Tool> {
                 json!({"type": "object", "properties": {
                 "name": {"type": "string", "description": "The domain name."},
                 "client": {"type": "string", "description": "Client IP (default: as if from the API caller). A device recognized by client ID (DoT/DoH), given by its name, is refused with the reason (client_id_device_unsupported)."},
-                "qtype": {"type": "string", "description": "Query type (default A)."}
+                "qtype": {"type": "string", "description": "Query type (default A)."},
+                "site": {"type": "string", "description": "The site of the node that would answer (groups with `nodes` apply at their sites only: an address can be in another group at another site). Default: this node's own site; the answer names the site, and lists the groups of every site when they differ."}
             }, "required": ["name"], "additionalProperties": false})
             },
             calls: |a| {
@@ -245,14 +246,19 @@ pub fn tools() -> Vec<Tool> {
                     query(
                         "/api/v1/explain",
                         a,
-                        &[("name", "name"), ("client", "client"), ("qtype", "qtype")],
+                        &[
+                            ("name", "name"),
+                            ("client", "client"),
+                            ("qtype", "qtype"),
+                            ("site", "site"),
+                        ],
                     ),
                 )])
             },
         },
         Tool {
             name: "get_client_profile",
-            description: "Read-only. A device's profile: its identity, groups, top domains this hour, its rhythm (per tracked domain, how regularly it's queried: the dominant period such as 'every 2.5 s' and its share), and its most recent queries (with latency and status). Give a device name or IP. Recent queries need the querylog:read scope; without it that part is reported as not allowed. A device recognized by client ID (DoT/DoH) is given by its name: its rhythm is its own, whatever addresses its queries came from; its recent queries are reported as not available yet (the query log keeps those addresses), and its IDs are never shown.",
+            description: "Read-only. A device's profile: its identity, groups, top domains this hour, its rhythm (per tracked domain, how regularly it's queried: the dominant period such as 'every 2.5 s' and its share), and its most recent and slowest queries (with latency and status), from every address the device has (up to 64; for a device named only by its MAC, where that MAC is recognized now; `clientTruncated` says when more were left out). Give a device name or IP. Recent queries need the querylog:read scope; without it that part is reported as not allowed. A device recognized by client ID (DoT/DoH) is given by its name: its rhythm is its own, whatever addresses its queries came from; its recent queries are reported as not available yet (the query log can't be read by such a name yet), and its IDs are never shown.",
             input_schema: || {
                 json!({"type": "object", "properties": {
                 "client": {"type": "string", "description": "Device name (as in the device list) or IP."},
@@ -637,7 +643,7 @@ pub fn tools() -> Vec<Tool> {
         // REQ: OBS-032 (ADR-132)
         Tool {
             name: "query_flow",
-            description: "Read-only. Where queries went: groups -> decision (status: cached, forwarded, blocked, ...) -> upstream -> response code, as nodes and links. Every link is an exact counter for that pair (no proportional split); a status whose count exceeds what leaves it has deadEnd answers (dropped queries get no response code). Network-wide from the time buckets (partial when some buckets predate the counts), or one device (client, its IP address) from the query log over at most the last 24 hours (truncated when the read stopped early; refused at privacy level 2+; a device recognized by client ID is refused with the reason, as the query log keeps the addresses its queries came from). Use it to see what share of a group's traffic is blocked, which upstream gives the SERVFAILs, or how one device's queries are answered.",
+            description: "Read-only. Where queries went: groups -> decision (status: cached, forwarded, blocked, ...) -> upstream -> response code, as nodes and links. Every link is an exact counter for that pair (no proportional split); a status whose count exceeds what leaves it has deadEnd answers (dropped queries get no response code). Network-wide from the time buckets (partial when some buckets predate the counts), or one device (client, its IP address) from the query log over at most the last 24 hours (truncated when the read stopped early; refused at privacy level 2+; a device recognized by client ID is refused with the reason, as the query log can't be read by such a name yet). Use it to see what share of a group's traffic is blocked, which upstream gives the SERVFAILs, or how one device's queries are answered.",
             input_schema: || {
                 json!({"type": "object", "properties": {
                 "window": {"type": "string", "description": "Start: relative like -6h or RFC 3339 (default -1h; a device -24h)."},
@@ -659,7 +665,7 @@ pub fn tools() -> Vec<Tool> {
         // REQ: OBS-034 (ADR-134)
         Tool {
             name: "device_timeline",
-            description: "Read-only. One device's day (or any window up to 7 days) from the query log: a lane per registrable domain (the top lanes by queries, the rest in 'other') with queries, blocked, and slow answers per bin (24 bins by default here: hours over a day), every query and the p99 answer time (ms) per bin, and events: domains first contacted, anomaly findings, and blocked bursts (10+ blocked in a bin), plus the change markers. Use it to answer 'when did this start, and what else did the device do?'. Needs querylog:read; refused at privacy level 2, no domain names at level 1. A device recognized by client ID (DoT/DoH), given by its name, is refused with the reason (client_id_device_unsupported) until the query log names such devices; its activity_heatmap and rhythm (get_client_profile) are its own.",
+            description: "Read-only. One device's day (or any window up to 7 days) from the query log: a lane per registrable domain (the top lanes by queries, the rest in 'other') with queries, blocked, and slow answers per bin (24 bins by default here: hours over a day), every query and the p99 answer time (ms) per bin, and events: domains first contacted, anomaly findings, and blocked bursts (10+ blocked in a bin), plus the change markers. Use it to answer 'when did this start, and what else did the device do?'. Needs querylog:read; refused at privacy level 2, no domain names at level 1. A device recognized by client ID (DoT/DoH), given by its name, is refused with the reason (client_id_device_unsupported): the query log can't be read by such a name yet; its activity_heatmap and rhythm (get_client_profile) are its own.",
             input_schema: || {
                 json!({"type": "object", "properties": {
                 "client": {"type": "string", "description": "The device's IP address."},
@@ -910,7 +916,7 @@ fn rule(action: &'static str, a: &Value) -> Result<Write, String> {
 fn rule_schema(what: &str) -> Value {
     json!({"type": "object", "properties": {
         "domain": {"type": "string", "description": format!("The domain to {what}; its subdomains are included.")},
-        "devices": {"type": "array", "items": {"type": "string"}, "description": "Only for these devices: names of configured devices, IPs, or CIDRs. A name from a query's clientName that no configured device has (what a router or mDNS calls an address) is refused: use the address. A Kubernetes pod (`namespace/kind/name`) changes address with every restart: use `groups` with the group an operator placed it in instead."},
+        "devices": {"type": "array", "items": {"type": "string"}, "description": "Only for these devices: names of configured devices, IPs, or CIDRs. A name from a query's clientName that no configured device has (what a router or mDNS calls an address) is refused: use the address. A clientName whose row has byClientId true is a configured device that has a client ID: it works here, and is the right choice for it (the row's client is then an address that many devices may share). A Kubernetes pod (`namespace/kind/name`) changes address with every restart: use `groups` with the group an operator placed it in instead."},
         "groups": {"type": "array", "items": {"type": "string"}, "description": "Only for these groups. With neither devices nor groups: everyone."},
         "forMinutes": {"type": "integer", "minimum": 1, "description": "Stop after this many minutes (default: until removed)."},
         "reason": reason_schema()
@@ -1423,6 +1429,7 @@ pub fn write_tools() -> Vec<WriteTool> {
                 json!({"type": "object", "properties": {
                 "name": {"type": "string", "description": "The group."},
                 "networks": {"type": "array", "items": {"type": "string"}, "description": "CIDRs whose devices belong to it."},
+                "nodes": {"type": "array", "items": {"type": "string", "pattern": "^site:.+$"}, "description": "The sites it applies at, each as `site:<name>` (the site a node announced when it joined: see the Cluster page). With networks, only at those sites; with none, it is those sites' default group. Several sites may give one network a group each. Set it only once every node runs a version that has it: an older node refuses it (the plan's warnings name such nodes)."},
                 "lists": {"type": "array", "items": {"type": "string"}, "description": "List names that apply (default: every enabled list)."},
                 "blockMode": {"type": "string", "enum": ["null_ip", "nxdomain", "nodata", "refused", "custom_ip"], "description": "How blocked names are answered."},
                 "priority": {"type": "integer", "description": "Higher wins when a device matches several groups."},
@@ -1439,6 +1446,7 @@ pub fn write_tools() -> Vec<WriteTool> {
                     a,
                     &[
                         ("networks", "networks"),
+                        ("nodes", "nodes"),
                         ("lists", "lists"),
                         ("blockMode", "block_mode"),
                         ("priority", "priority"),
@@ -2807,9 +2815,12 @@ impl Mcp {
                 m.retain(|x| !x.as_str().is_some_and(crate::client_ids::is_id_value));
                 by_client_id = m.len() != before;
             }
-            // The query log filters by address: the IP given, or the device's first one; a
-            // Kubernetes workload (`ns/kind/name`) by its name (FLT-017); a device recognized by
-            // client ID by its name (which the query log refuses, with the reason).
+            // The query log is searched by the IP given; a Kubernetes workload (`ns/kind/name`) by
+            // its name (FLT-017); a device recognized by client ID by its name (which the query log
+            // refuses, with the reason); any other configured device by its name too (REQ: OBS-003,
+            // OBS-025, AGT-005, ADR-229): the query log searches every address it is looked up at,
+            // not the first of its keys alone. A device whose name reads as an address would be
+            // searched as that address: it keeps the first of its address keys, as it had.
             let ip = if by_client_id
                 || c.parse::<std::net::IpAddr>().is_ok()
                 || c.split('/').count() == 3
@@ -2818,15 +2829,23 @@ impl Mcp {
             } else {
                 found
                     .as_ref()
-                    .and_then(|d| d.get("match"))
-                    .and_then(Value::as_array)
-                    .and_then(|m| {
-                        m.iter()
-                            .filter_map(Value::as_str)
-                            // An address, or a single-host network (`/32`, `/128`).
-                            .map(|x| x.trim_end_matches("/32").trim_end_matches("/128"))
-                            .find(|x| x.parse::<std::net::IpAddr>().is_ok())
-                            .map(str::to_owned)
+                    .and_then(|d| d.get("name"))
+                    .and_then(Value::as_str)
+                    .filter(|n| n.parse::<std::net::IpAddr>().is_err())
+                    .map(str::to_owned)
+                    .or_else(|| {
+                        found
+                            .as_ref()
+                            .and_then(|d| d.get("match"))
+                            .and_then(Value::as_array)
+                            .and_then(|m| {
+                                m.iter()
+                                    .filter_map(Value::as_str)
+                                    // An address, or a single-host network (`/32`, `/128`).
+                                    .map(|x| x.trim_end_matches("/32").trim_end_matches("/128"))
+                                    .find(|x| x.parse::<std::net::IpAddr>().is_ok())
+                                    .map(str::to_owned)
+                            })
                     })
             };
             out.insert("device".into(), found.unwrap_or(Value::Null));
@@ -3154,6 +3173,56 @@ mod tests {
         let (text, cut) = capped(&big);
         assert!(cut && text.len() <= MAX_BYTES);
         assert!(!capped(&json!({"a": 1})).1);
+    }
+
+    // REQ: AGT-006, API-010, OBS-003 (ADR-229, ADR-231) — what `search_queries` tells an agent about
+    // `client`: an address, the name of a configured device (searched at every address it has, up to
+    // 64) or a workload; the name of a device recognized by client ID is the one name that can't be
+    // given yet, and its rows carry that name (`clientName`, `byClientId`) beside the address in
+    // `client`.
+    #[test]
+    fn agt_006_search_queries_text_says_where_a_client_id_device_is_named() {
+        let t = tools();
+        let tool = t.iter().find(|x| x.name == "search_queries").unwrap();
+        for word in ["byClientId", "clientName"] {
+            assert!(
+                tool.description.contains(word),
+                "{word}: {}",
+                tool.description
+            );
+        }
+        assert!(
+            !tool.description.contains("until it names"),
+            "{}",
+            tool.description
+        );
+        // A row written at privacy level 2 holds no address: only a row read there shows one.
+        assert!(
+            tool.description
+                .contains("a row written at level 2 holds none"),
+            "{}",
+            tool.description
+        );
+        let client = (tool.input_schema)()["properties"]["client"]["description"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        // A configured device is found by its name, at every address it has.
+        assert!(client.contains("device name"), "{client}");
+        assert!(client.contains("up to 64"), "{client}");
+        assert!(client.contains("workload"), "{client}");
+        assert!(client.contains("address"), "{client}");
+        // The name of a device recognized by client ID is the one that is refused, with the reason,
+        // and the rows say where to find its name.
+        for word in [
+            "recognized by client ID",
+            "can't be given by its name yet",
+            "client_id_device_unsupported",
+            "clientName",
+            "byClientId",
+        ] {
+            assert!(client.contains(word), "{word}: {client}");
+        }
     }
 
     #[test]

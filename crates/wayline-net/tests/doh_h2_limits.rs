@@ -283,7 +283,7 @@ fn goaways(frames: &[Frame]) -> Vec<u32> {
 #[tokio::test]
 async fn dns_003_h2_settings_advertise_the_listeners_own_limits() {
     let server = server();
-    let (mut s, settings) = raw(server.local_addr()).await;
+    let (mut s, settings) = raw(server.socket_addr().unwrap()).await;
     // Absent, a setting has the protocol's initial value (RFC 9113 §6.5.2); the stream limit
     // has none, so it must be there.
     assert_eq!(
@@ -333,7 +333,7 @@ async fn dns_003_h2_settings_advertise_the_listeners_own_limits() {
 #[tokio::test]
 async fn dns_003_h2_resets_past_the_bound_close_only_that_connection() {
     let server = server();
-    let addr = server.local_addr();
+    let addr = server.socket_addr().unwrap();
     let bound = H2_MAX_PENDING_ACCEPT_RESET_STREAMS;
 
     // At the bound: the connection stays, and still answers a PING.
@@ -370,7 +370,7 @@ async fn dns_003_h2_resets_past_the_bound_close_only_that_connection() {
 #[tokio::test]
 async fn dns_003_h2_protocol_error_resets_past_the_bound_close_the_connection() {
     let server = server();
-    let addr = server.local_addr();
+    let addr = server.socket_addr().unwrap();
     let bound = H2_MAX_LOCAL_ERROR_RESET_STREAMS;
     let (mut s, _) = raw(addr).await;
     let mut seen = then_ping(&mut s, malformed(1, bound))
@@ -414,7 +414,7 @@ async fn dns_003_h2_a_burst_of_200_streams_on_one_connection_is_answered() {
     };
     let server = DohServer::bind(cfg, Arc::new(handler)).unwrap();
     let stats = server.stats_handle();
-    let c = client(server.local_addr()).await;
+    let c = client(server.socket_addr().unwrap()).await;
     let mut burst = tokio::task::JoinSet::new();
     for id in 0..BURST as u16 {
         let mut c = c.clone();

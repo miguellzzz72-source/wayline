@@ -44,6 +44,12 @@ pub struct Meta {
     /// How the cluster fails over (ADR-056): `manual` or `auto` (from the primary's manifests).
     #[serde(default = "default_failover")]
     pub failover: String,
+    /// REQ: CLU-005 (ADR-228) — the node ID in the certificate of the node this node joined
+    /// through (`None` for the node that created the cluster, and for a node that joined with a
+    /// build from before this field). While this node has applied no version (it holds no
+    /// `nodes.json`), a vote request from that node is answered ([`crate::failover::answer`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub joined_via: Option<String>,
 }
 
 fn default_authority() -> String {
@@ -152,6 +158,11 @@ pub struct JoinResponse {
     pub cert_pem: String,
     pub ca_pem: String,
     pub primary_urls: Vec<String>,
+    /// The node ID in the certificate of the node that answered, set by the joining side
+    /// ([`crate::net::join`]). It is never sent and never read: an `issuer` in an answer is
+    /// ignored.
+    #[serde(skip)]
+    pub issuer: String,
 }
 
 /// REQ: CLU-001, CLU-005 (ADR-177) — the file beside `ca.crt` that says which manifest this
@@ -186,6 +197,19 @@ pub enum TrustStep {
     Older,
 }
 
+/// REQ: CLU-005 (ADR-056) — what reading the vote record (`ballot.json`) found
+/// ([`Identity::read_ballot`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BallotRead {
+    /// There is no file: a node that never voted (a new one) starts from the empty ballot.
+    Missing,
+    /// The ballot the file holds.
+    Stored(crate::election::Ballot),
+    /// The file is there and can't be used. The text names the file and the error. A voter that
+    /// finds this doesn't vote: it can't tell what it voted before.
+    Unreadable(String),
+}
+
 /// A node's loaded identity.
 #[derive(Debug, Clone)]
 pub struct Identity {
@@ -204,6 +228,102 @@ fn now() -> u64 {
 
 /// Writes `data` to `path` atomically; owner-only when `secret`.
 pub(crate) fn write(path: &Path, data: &[u8], secret: bool) -> std::io::Result<()> {
+    write_with(&RealDisk, path, data, secret, Level::Rename)
+}
+
+/// REQ: CLU-005 (ADR-056) — what a disk write does besides writing the bytes, as three calls the
+/// write makes in this order: sync the temporary file, rename it over the target, sync the
+/// directory; and the read of the vote record. [`RealDisk`] does them; a test passes a double that
+/// records the order, counts the reads, or fails a call (it sets the double with `TEST_DISK`).
+pub(crate) trait Disk {
+    /// Flushes the temporary file's data to the disk.
+    fn sync_file(&self, file: &std::fs::File) -> std::io::Result<()>;
+    /// Renames the temporary file over the target.
+    fn rename(&self, from: &Path, to: &Path) -> std::io::Result<()>;
+    /// Flushes the directory entry the rename made (where the platform lets a directory be
+    /// opened and synced).
+    fn sync_dir(&self, dir: &Path) -> std::io::Result<()>;
+    /// Reads the whole of a file that is a regular file; anything else at that path (a
+    /// directory, a pipe) is an error, and is never opened.
+    fn read_file(&self, path: &Path) -> std::io::Result<Vec<u8>>;
+}
+
+/// The real disk.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct RealDisk;
+
+impl Disk for RealDisk {
+    fn sync_file(&self, file: &std::fs::File) -> std::io::Result<()> {
+        file.sync_all()
+    }
+
+    fn rename(&self, from: &Path, to: &Path) -> std::io::Result<()> {
+        std::fs::rename(from, to)
+    }
+
+    fn sync_dir(&self, dir: &Path) -> std::io::Result<()> {
+        // A directory can be opened and synced on Unix; elsewhere the call is skipped (the write
+        // doesn't fail for it).
+        #[cfg(unix)]
+        {
+            std::fs::File::open(dir)?.sync_all()
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = dir;
+            Ok(())
+        }
+    }
+
+    fn read_file(&self, path: &Path) -> std::io::Result<Vec<u8>> {
+        if !std::fs::metadata(path)?.is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "not a regular file",
+            ));
+        }
+        std::fs::read(path)
+    }
+}
+
+/// How far a write goes to reach the disk before it returns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Level {
+    /// Temporary file, then rename: what every file written by [`write`] gets.
+    Rename,
+    /// The temporary file is synced before the rename.
+    File,
+    /// The temporary file is synced, renamed, and then the directory is synced: when the write
+    /// returns, a power cut can't bring back the file it replaced.
+    Durable,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test seam: the disk this thread's ballot and registry writes go through.
+    static TEST_DISK: std::cell::RefCell<Option<std::rc::Rc<dyn Disk>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Runs `f` with the disk the ballot and the registry are written through: the real one, or in a
+/// test the double set for this thread in `TEST_DISK`.
+fn on_disk<R>(f: impl FnOnce(&dyn Disk) -> R) -> R {
+    #[cfg(test)]
+    if let Some(disk) = TEST_DISK.with(|d| d.borrow().clone()) {
+        return f(&*disk);
+    }
+    f(&RealDisk)
+}
+
+/// [`write`] through `disk`, with the syncs `level` asks for. The temporary file is removed when a
+/// write above [`Level::Rename`] fails.
+pub(crate) fn write_with(
+    disk: &dyn Disk,
+    path: &Path,
+    data: &[u8],
+    secret: bool,
+    level: Level,
+) -> std::io::Result<()> {
     use std::io::Write as _;
     use std::sync::atomic::{AtomicU64, Ordering};
     // A name per write: two streams can store the same thing at once (a key share arrives on
@@ -224,12 +344,60 @@ pub(crate) fn write(path: &Path, data: &[u8], secret: bool) -> std::io::Result<(
     }
     #[cfg(not(unix))]
     let _ = secret;
-    let result = opts.open(&tmp).and_then(|mut f| f.write_all(data));
+    let result = opts.open(&tmp).and_then(|mut f| {
+        f.write_all(data)?;
+        if level != Level::Rename {
+            disk.sync_file(&f).map_err(|e| {
+                failed_step(&e, format_args!("syncing the file for {}", path.display()))
+            })?;
+        }
+        Ok(())
+    });
     if let Err(e) = result {
         let _ = std::fs::remove_file(&tmp);
         return Err(e);
     }
-    std::fs::rename(&tmp, path)
+    if let Err(e) = disk.rename(&tmp, path) {
+        if level == Level::Rename {
+            return Err(e);
+        }
+        let _ = std::fs::remove_file(&tmp);
+        return Err(failed_step(
+            &e,
+            format_args!("renaming the file to {}", path.display()),
+        ));
+    }
+    if level == Level::Durable {
+        // The rename is in the directory, not in the file: until the directory is synced a power
+        // cut can bring back the file the rename replaced.
+        let dir = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        disk.sync_dir(dir).map_err(|e| {
+            failed_step(&e, format_args!("syncing the directory {}", dir.display()))
+        })?;
+    }
+    Ok(())
+}
+
+/// `e` with the step that failed in front of its text (`syncing the directory /data/cluster:
+/// Invalid argument (os error 22)`), so the log line of a store that failed says what to look at.
+/// The error's kind stays. Used for the steps above the rename-only level, which only the vote
+/// record and the member registry take; the other files keep the system's own error.
+fn failed_step(e: &std::io::Error, step: std::fmt::Arguments<'_>) -> std::io::Error {
+    std::io::Error::new(e.kind(), format!("{step}: {e}"))
+}
+
+/// REQ: CLU-005 (ADR-056) — for each cluster directory, the vote (epoch and candidate) this
+/// process last stored durably in `ballot.json`: the file synced, renamed, and the directory
+/// synced. Storing that same vote again with a later lease, as the primary's renewal every 5 s
+/// makes a voter do, skips the directory sync. Any other vote, or the same vote after a write that
+/// failed, takes the whole sequence. It starts empty, so the first write after a start is a full
+/// one. Per directory and not in [`Identity`], for the reason [`key_files_lock`] gives.
+fn durable_votes() -> &'static Mutex<HashMap<PathBuf, (u64, String)>> {
+    static VOTES: OnceLock<Mutex<HashMap<PathBuf, (u64, String)>>> = OnceLock::new();
+    VOTES.get_or_init(Mutex::default)
 }
 
 /// REQ: CLU-001, CLU-005 (ADR-066) — the lock for the CA key files of the cluster directory
@@ -315,6 +483,25 @@ pub fn dir_of(data_dir: &Path) -> PathBuf {
     data_dir.join("cluster")
 }
 
+/// REQ: CLU-002, FLT-005 (ADR-220) — the site `cluster.json` records for this node (`Ok(None)`: it
+/// isn't in a cluster). Reads that one file: the key and the certificates [`Identity::load`] reads
+/// too say nothing of the site, and a node that only wants its site doesn't open them.
+pub fn registered_site(data_dir: &Path) -> Result<Option<String>, String> {
+    #[derive(Deserialize)]
+    struct Recorded {
+        site: String,
+    }
+    let path = dir_of(data_dir).join("cluster.json");
+    let text = match std::fs::read_to_string(&path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    };
+    serde_json::from_str::<Recorded>(&text)
+        .map(|r| Some(r.site))
+        .map_err(|e| format!("{}: {e}", path.display()))
+}
+
 impl Identity {
     /// The identity under `data_dir`, if this node is in a cluster.
     pub fn load(data_dir: &Path) -> Result<Option<Self>, String> {
@@ -380,6 +567,15 @@ impl Identity {
         v
     }
 
+    /// REQ: CLU-005 (ADR-228) — whether this node holds a member list it took from a version it
+    /// applied: `nodes.json` is there, whatever it holds (an empty list, or one that doesn't parse,
+    /// counts). Any answer but "not found" counts as there, so a file that can't be looked at never
+    /// switches off what a member list shuts. A caller that also reads [`Self::registry`] reads
+    /// that first, so a file that appears between the two reads gives a refusal, not a grant.
+    pub fn has_registry(&self) -> bool {
+        !matches!(self.dir.join("nodes.json").try_exists(), Ok(false))
+    }
+
     /// Replaces the registry (a promoted node takes over the one it last received).
     pub fn save_registry(&self, nodes: &[NodeRecord]) -> Result<(), String> {
         let lock = registry_lock(&self.dir);
@@ -405,10 +601,22 @@ impl Identity {
         }
     }
 
-    /// Writes `nodes.json`; the caller holds [`registry_lock`].
+    /// Writes `nodes.json`; the caller holds [`registry_lock`]. REQ: CLU-005 (ADR-056) — every
+    /// write is durable: the file synced, renamed, and the directory synced (the registry decides
+    /// who may vote, and is written when a member joins or leaves or a manifest changes it, not
+    /// on a timer). A failed write is the caller's error, as it always was.
     fn write_registry(&self, nodes: &[NodeRecord]) -> Result<(), String> {
         let b = serde_json::to_vec_pretty(nodes).map_err(|e| e.to_string())?;
-        write(&self.dir.join("nodes.json"), &b, false).map_err(|e| e.to_string())
+        on_disk(|disk| {
+            write_with(
+                disk,
+                &self.dir.join("nodes.json"),
+                &b,
+                false,
+                Level::Durable,
+            )
+        })
+        .map_err(|e| e.to_string())
     }
 
     /// REQ: CLU-001 (ADR-155, GitHub issue #5) — the IDs of nodes removed from the cluster, oldest
@@ -679,27 +887,73 @@ impl Identity {
         write(&self.dir.join("cluster.json"), b.as_bytes(), false).map_err(|e| e.to_string())
     }
 
-    /// This node's election ballot (ADR-056): what it voted, and the lease it granted.
-    pub fn ballot(&self) -> crate::election::Ballot {
-        std::fs::read(self.dir.join("ballot.json"))
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default()
+    /// REQ: CLU-005 (ADR-056) — this node's election ballot as `ballot.json` holds it (what it
+    /// voted, and the lease it granted), told apart from a vote record that can't be used: a node
+    /// that never voted has no file ([`BallotRead::Missing`]); a file that can't be read (a
+    /// permission, an I/O error), isn't a regular file, or isn't a vote record (damaged, cut off)
+    /// is [`BallotRead::Unreadable`] and must not be taken for the empty ballot of a node that
+    /// never voted: such a node would vote again in an epoch it already voted in.
+    pub fn read_ballot(&self) -> BallotRead {
+        let path = self.dir.join("ballot.json");
+        let unreadable = |what: &dyn std::fmt::Display| {
+            BallotRead::Unreadable(format!("{}: {what}", path.display()))
+        };
+        let bytes = match on_disk(|disk| disk.read_file(&path)) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return BallotRead::Missing,
+            Err(e) => return unreadable(&e),
+        };
+        match serde_json::from_slice(&bytes) {
+            Ok(ballot) => BallotRead::Stored(ballot),
+            Err(e) => unreadable(&format_args!("not a vote record: {e}")),
+        }
     }
 
-    /// Stores the ballot durably before any vote is answered (a vote must survive a crash).
+    /// The stored ballot, or the empty one when there is none or it can't be used: for what only
+    /// looks at it (a display, a test). A voter reads with [`Self::read_ballot`].
+    pub fn ballot(&self) -> crate::election::Ballot {
+        match self.read_ballot() {
+            BallotRead::Stored(ballot) => ballot,
+            BallotRead::Missing | BallotRead::Unreadable(_) => crate::election::Ballot::default(),
+        }
+    }
+
+    /// REQ: CLU-005 (ADR-056) — whether this process has stored the vote in `b` (its epoch and
+    /// candidate) durably. When it hasn't (a new vote, or one whose write failed), the vote is
+    /// stored before it is answered, whether or not the ballot changed since the last write.
+    pub fn vote_is_durable(&self, b: &crate::election::Ballot) -> bool {
+        durable_votes()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&self.dir)
+            .is_some_and(|(epoch, candidate)| *epoch == b.epoch && *candidate == b.candidate)
+    }
+
+    /// Stores the ballot before any vote is answered (a vote must survive a crash). REQ: CLU-005
+    /// (ADR-056) — a vote this process hasn't stored yet is stored durably: the file synced,
+    /// renamed, and the directory synced, so a power cut can't bring back the ballot the rename
+    /// replaced and let this node vote again in an epoch it already voted in. A write of the vote
+    /// already stored, only with a later lease (the primary's renewal every 5 s), syncs the file
+    /// and renames it, as it always did: if a power cut loses that rename, the file holds the same
+    /// vote with an earlier lease end, which nothing reads back (a ballot read by a restarted
+    /// process is given a full lease from the restart, [`crate::election::Ballot::adopt`]). When a
+    /// write fails the vote is not known to be stored, so the next write of it is a full one.
     pub fn save_ballot(&self, b: &crate::election::Ballot) -> Result<(), String> {
         let bytes = serde_json::to_vec(b).map_err(|e| e.to_string())?;
-        let path = self.dir.join("ballot.json");
-        let tmp = path.with_extension("tmp");
-        let e = |e: std::io::Error| e.to_string();
-        {
-            use std::io::Write as _;
-            let mut f = std::fs::File::create(&tmp).map_err(e)?;
-            f.write_all(&bytes).map_err(e)?;
-            f.sync_all().map_err(e)?;
+        let level = if self.vote_is_durable(b) {
+            Level::File
+        } else {
+            Level::Durable
+        };
+        on_disk(|disk| write_with(disk, &self.dir.join("ballot.json"), &bytes, false, level))
+            .map_err(|e| e.to_string())?;
+        if level == Level::Durable {
+            durable_votes()
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(self.dir.clone(), (b.epoch, b.candidate.clone()));
         }
-        std::fs::rename(&tmp, &path).map_err(e)
+        Ok(())
     }
 
     /// Persists a new role and epoch (promotion or fencing).
@@ -788,6 +1042,7 @@ impl Identity {
             config_authority: config_authority.to_owned(),
             witness: false,
             failover: default_failover(),
+            joined_via: None,
         };
         let e = |e: std::io::Error| e.to_string();
         // REQ: CLU-001 (ADR-177) — a trust mark left here belongs to an identity before this one.
@@ -1000,6 +1255,7 @@ impl Identity {
             cert_pem,
             ca_pem: self.ca_pem.clone(),
             primary_urls,
+            issuer: String::new(),
         })
     }
 
@@ -1033,6 +1289,8 @@ impl Identity {
             config_authority: default_authority(),
             witness: false,
             failover: default_failover(),
+            // REQ: CLU-005 (ADR-228) — the node that answered the join, when its certificate named one.
+            joined_via: (!r.issuer.is_empty()).then(|| r.issuer.clone()),
         };
         let e = |e: std::io::Error| e.to_string();
         // REQ: CLU-001 (ADR-177) — a trust mark left here belongs to an identity before this one.
@@ -1056,6 +1314,10 @@ impl Identity {
 pub(crate) fn same(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
+
+#[cfg(test)]
+#[path = "durable_tests.rs"]
+mod durable_tests;
 
 #[cfg(test)]
 #[allow(clippy::many_single_char_names)]
@@ -1185,6 +1447,170 @@ mod tests {
             ]),
             ["pi.lan", "fd00::1", "10.0.0.1"]
         );
+    }
+
+    /// A cluster's first node in `a`, and a node that joined it as a plain member in `b` through the
+    /// node whose ID is `issuer` (what `net::join` puts in the response; empty: none).
+    fn joined_through(a: &Path, b: &Path, issuer: &str) -> (Identity, Identity) {
+        let p = Identity::init(a, "home", vec!["https://p:8443".into()], "x").unwrap();
+        let t = p
+            .create_token_for(60, None, TokenGrants::default())
+            .unwrap();
+        let key = pki::new_node_key().unwrap();
+        let mut resp = p
+            .accept_join(
+                &JoinRequest {
+                    witness: false,
+                    ephemeral: false,
+                    secret: t.secret,
+                    csr_pem: key.csr_pem,
+                    advertise: vec![],
+                    site: "r".into(),
+                    eligible: false,
+                    version: "0.1.0".into(),
+                },
+                None,
+            )
+            .unwrap();
+        resp.issuer = issuer.to_owned();
+        let r = Identity::save_joined(b, &key.key_pem, &resp, "r", false, vec![]).unwrap();
+        (p, r)
+    }
+
+    // REQ: CLU-001 (ADR-228) — a node that joined keeps the ID of the node whose certificate it
+    // joined through, in `cluster.json`, from the join on (also after the file is read again). The
+    // node that created the cluster, and a join whose answer names no node, have none, and write no
+    // such key.
+    #[test]
+    fn clu_001_a_joined_node_keeps_the_id_of_the_node_whose_certificate_it_joined_through() {
+        let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (p, r) = joined_through(a.path(), b.path(), "0123456789abcdef");
+        assert_eq!(r.meta.joined_via.as_deref(), Some("0123456789abcdef"));
+        let again = Identity::load(b.path()).unwrap().unwrap();
+        assert_eq!(again.meta.joined_via.as_deref(), Some("0123456789abcdef"));
+        assert_eq!(
+            p.meta.joined_via, None,
+            "the first node joined through no one"
+        );
+        let text = |id: &Identity| std::fs::read_to_string(id.dir.join("cluster.json")).unwrap();
+        assert!(!text(&p).contains("joined_via"), "{}", text(&p));
+
+        let (c, d) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (_, none) = joined_through(c.path(), d.path(), "");
+        assert_eq!(none.meta.joined_via, None, "an answer that names no node");
+        assert!(!text(&none).contains("joined_via"), "{}", text(&none));
+    }
+
+    // REQ: CLU-001 (ADR-228) — a `cluster.json` from before `joined_via` (the key absent, or null)
+    // loads, as a node that joined through no one.
+    #[test]
+    fn clu_001_a_cluster_json_without_joined_via_loads() {
+        let a = tempfile::tempdir().unwrap();
+        let p = Identity::init(a.path(), "home", vec!["https://p:8443".into()], "x").unwrap();
+        let path = p.dir.join("cluster.json");
+        let mut json: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let object = json.as_object_mut().unwrap();
+        assert!(object.remove("joined_via").is_none());
+        std::fs::write(&path, serde_json::to_string_pretty(&json).unwrap()).unwrap();
+        let loaded = Identity::load(a.path()).unwrap().unwrap();
+        assert_eq!(loaded.meta.joined_via, None);
+        assert_eq!(loaded.meta.node_id, p.meta.node_id);
+        let object = json.as_object_mut().unwrap();
+        object.insert("joined_via".into(), serde_json::Value::Null);
+        std::fs::write(&path, serde_json::to_string_pretty(&json).unwrap()).unwrap();
+        assert_eq!(
+            Identity::load(a.path()).unwrap().unwrap().meta.joined_via,
+            None
+        );
+    }
+
+    // REQ: CLU-001 (ADR-228) — the answer to a join carries no `issuer` on the wire: the joining
+    // side reads the node ID from the certificate that answered. The answer of a node without the
+    // field (an older build) parses, with no issuer.
+    #[test]
+    fn clu_001_the_join_response_carries_no_issuer_on_the_wire() {
+        let a = tempfile::tempdir().unwrap();
+        let p = Identity::init(a.path(), "home", vec!["https://p:8443".into()], "x").unwrap();
+        let t = p
+            .create_token_for(60, None, TokenGrants::default())
+            .unwrap();
+        let req = JoinRequest {
+            witness: false,
+            ephemeral: false,
+            secret: t.secret,
+            csr_pem: pki::new_node_key().unwrap().csr_pem,
+            advertise: vec![],
+            site: "r".into(),
+            eligible: false,
+            version: "0.1.0".into(),
+        };
+        let mut resp = p.accept_join(&req, None).unwrap();
+        assert_eq!(resp.issuer, "", "the answering side sets none");
+        resp.issuer = "0123456789abcdef".into();
+        let wire = serde_json::to_string(&resp).unwrap();
+        assert!(!wire.contains("issuer"), "{wire}");
+        assert!(wire.contains("primary_urls"), "the rest is there: {wire}");
+        let parsed: JoinResponse = serde_json::from_str(&wire).unwrap();
+        assert_eq!(parsed.issuer, "", "an answer without the key parses");
+        assert_eq!(parsed.node_id, resp.node_id);
+    }
+
+    // REQ: CLU-001 (ADR-228) — `joined_via` is in `cluster.json` after every rewrite of that file:
+    // a new failover mode, authority, role, and a node marked a witness. The one the join wrote
+    // would otherwise be lost to the next of them.
+    #[test]
+    fn clu_001_joined_via_survives_every_rewrite_of_cluster_json() {
+        let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (_, r) = joined_through(a.path(), b.path(), "0123456789abcdef");
+        let via = |id: &Identity| id.reload().meta.joined_via;
+        let kept = Some("0123456789abcdef".to_owned());
+        r.save_failover("auto").unwrap();
+        assert_eq!(via(&r), kept, "after save_failover");
+        r.save_authority("gitops").unwrap();
+        assert_eq!(via(&r), kept, "after save_authority");
+        let mut r = r.reload();
+        r.save_role(Role::Emergency, 3).unwrap();
+        assert_eq!(via(&r), kept, "after save_role");
+        let mut r = r.reload();
+        r.mark_witness().unwrap();
+        assert_eq!(via(&r), kept, "after mark_witness");
+        assert_eq!(r.reload().meta.failover, "auto", "the other fields stayed");
+    }
+
+    // REQ: CLU-005 (ADR-228) — a node holds a member list when `nodes.json` is there, whatever the
+    // file holds: nothing there is none; a list, an empty list, text that isn't a list and a
+    // directory are each one. Where the file can't be looked at for another reason than being
+    // absent, the answer is that it is there.
+    #[test]
+    fn clu_005_a_member_list_file_of_any_kind_counts_as_a_member_list() {
+        let a = tempfile::tempdir().unwrap();
+        let p = Identity::init(a.path(), "home", vec!["https://p:8443".into()], "x").unwrap();
+        let file = p.dir.join("nodes.json");
+        assert!(!p.has_registry(), "a node that has none");
+        std::fs::write(&file, b"[]").unwrap();
+        assert!(p.has_registry(), "an empty list");
+        std::fs::write(&file, b"{ not json").unwrap();
+        assert!(p.has_registry(), "text that isn't a list");
+        std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        assert!(p.has_registry(), "a directory");
+        std::fs::remove_dir(&file).unwrap();
+        p.save_registry(&p.registry()).unwrap();
+        assert!(p.has_registry(), "a list that was saved");
+        // A directory that can't be searched: the file can't be looked at, and it counts as there.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::remove_file(&file).unwrap();
+            let sealed = std::fs::Permissions::from_mode(0o0);
+            std::fs::set_permissions(&p.dir, sealed).unwrap();
+            let looked_at = file.try_exists();
+            let has = p.has_registry();
+            std::fs::set_permissions(&p.dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+            // A user that isn't stopped by permissions (root) sees that the file isn't there.
+            assert_eq!(has, looked_at.is_err(), "{looked_at:?}");
+        }
     }
 }
 

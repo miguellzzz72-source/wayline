@@ -1,7 +1,23 @@
 {
+  "fr-FR": {
+    "dir": "ltr",
+    "offered": true,
+    "owners": [
+      "gael1980"
+    ],
+    "since": "0.10.0"
+  },
+  "ru-RU": {
+    "dir": "ltr",
+    "offered": true,
+    "owners": [
+      "iteterin"
+    ],
+    "since": "0.10.0"
+  },
   "zh-Hans": {
     "dir": "ltr",
-    "offered": false,
+    "offered": true,
     "owners": [
       "snnh"
     ],

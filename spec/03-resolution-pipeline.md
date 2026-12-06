@@ -15,7 +15,7 @@ proxy_protocol = false
 - UDP: one socket per worker per address (SO_REUSEPORT); `IP_PKTINFO`/`IPV6_RECVPKTINFO` so that, on a wildcard bind, replies come from the address the query arrived on.
 - TCP: RFC 7766 pipelining and out-of-order responses; idle timeout 10 s; max 64 in-flight per connection; global connection cap.
 - DoT: ALPN `dot`. SNI is captured for client ID (`<clientid>.dns.example.com`).
-- DoH: GET `?dns=` (base64url) and POST `application/dns-message`; `Cache-Control: max-age` = min TTL. A JSON API (`application/dns-json`) is P2.
+- DoH: GET `?dns=` (base64url) and POST `application/dns-message`; `Cache-Control: max-age` = min TTL. Supports `plain_http = true` (HTTP/1.1 only) on loopback or a `unix:` socket for a TLS-terminating reverse proxy on the same host (ADR-194). A JSON API (`application/dns-json`) is P2.
 - DoQ: ALPN `doq`; one stream per query.
 - Privileged ports: the container runs non-root with `CAP_NET_BIND_SERVICE` (or binds 5353 with Service port mapping in k8s).
 
@@ -26,7 +26,7 @@ proxy_protocol = false
 
 ## 3. Pipeline order (authoritative)
 1. **Parse** (§2).
-2. **Client identification** (FLT-006). The client's address is the listener's peer, or the whole address in the ECS option of a forwarder in `trust_edns_ecs_from` (ADR-223; access and EDNS MAC trust stay on the peer, and so does the forwarder's shared rate limit). Precedence: client ID (DoH path / SNI) → EDNS MAC → MAC from the neighbor table (IP → MAC, cached and refreshed every 60 s from netlink, Linux only) → IP/CIDR match → default. Resolve to `ClientRef { id, group_ids: SmallVec<[u16; 4]> }`. Lookups use a prefix trie for CIDRs and hash maps for exact keys. They are precompiled in the snapshot.
+2. **Client identification** (FLT-006). The client's address is the listener's peer, or the whole address in the ECS option of a forwarder in `trust_edns_ecs_from` (ADR-238; access and EDNS MAC trust stay on the peer, and so does the forwarder's shared rate limit). Precedence: client ID (DoH path / SNI) → EDNS MAC → MAC from the neighbor table (IP → MAC, cached and refreshed every 60 s from netlink, Linux only) → IP/CIDR match → default. Resolve to `ClientRef { id, group_ids: SmallVec<[u16; 4]> }`. Lookups use a prefix trie for CIDRs and hash maps for exact keys. They are precompiled in the snapshot.
 3. **Rate limit** (DNS-014). A sharded token bucket per client IP (/24 for v4 and /56 for v6 aggregation is optional).
 4. **Special names:** `use-application-dns.net` → NXDOMAIN (disables Firefox canary DoH, configurable); `*.resolver.arpa` DDR (RFC 9462) answers advertising our DoH/DoT/DoQ when configured (P1); `localhost`, RFC 6761 names; `version.bind`/`id.server` → REFUSED by default.
 5. **Local data:** local records → local zones (DNS-010/018) → per-group rewrites (FLT-014) → safe search (FLT-011). Local data is answered authoritatively (AA=1) and never filtered unless `filter_local=true`.

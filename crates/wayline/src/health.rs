@@ -55,7 +55,10 @@ pub(crate) fn reason(level: &str, code: &str, summary: String, link: &str) -> He
 
 /// REQ: OBS-040 (ADR-225) — a reason with the numbers and names its summary is made of, so a
 /// page can say it in the reader's language (at most 4: what a part keeps).
-fn with<const N: usize>(mut r: HealthReason, params: [(&str, CodedParam); N]) -> HealthReason {
+pub(crate) fn with<const N: usize>(
+    mut r: HealthReason,
+    params: [(&str, CodedParam); N],
+) -> HealthReason {
     for (k, v) in params {
         r.params.insert(k.to_owned(), v);
     }
@@ -760,6 +763,10 @@ mod tests {
             host: None,
         };
         all.extend(cluster_reasons(&view));
+        // REQ: FLT-005 (ADR-220) — groups follow another site than `[cluster] site` says.
+        all.push(crate::site_scope::site_differs("home1", "home2"));
+        // REQ: CLU-009 (ADR-233) — an empty site variable.
+        all.push(crate::site_scope::site_empty("k8s", false));
         all
     }
 
@@ -834,6 +841,17 @@ mod tests {
                 ],
             ),
             ("rollout_stuck", vec![("seconds", 900_u64.into())]),
+            (
+                "site_differs",
+                vec![
+                    ("announced", "home1".into()),
+                    ("configured", "home2".into()),
+                ],
+            ),
+            (
+                "site_empty",
+                vec![("required", "false".into()), ("site", "k8s".into())],
+            ),
         ];
         for (code, params) in want {
             let got = all.iter().find(|r| r.code == code).unwrap();
@@ -869,7 +887,7 @@ mod tests {
     }
 
     // REQ: OBS-040, OBS-015, DOC-006 (ADR-225) — the page's author finds every reason's parameters
-    // in one place: `docs/running/web-ui-api-and-agents.md` has a row for each of the 18 codes that
+    // in one place: `docs/running/web-ui-api-and-agents.md` has a row for each of the 20 codes that
     // names each of its parameters (the ones the code really sets, from the fixtures of the other
     // tests).
     #[test]
@@ -925,7 +943,7 @@ mod tests {
         let mut codes: Vec<&str> = all.iter().map(|r| r.code.as_str()).collect();
         codes.sort_unstable();
         codes.dedup();
-        assert_eq!(codes.len(), 18, "every code of OBS-015: {codes:?}");
+        assert_eq!(codes.len(), 20, "every code of OBS-015: {codes:?}");
         for code in codes {
             let row = docs
                 .lines()

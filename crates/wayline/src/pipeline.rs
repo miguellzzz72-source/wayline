@@ -134,8 +134,19 @@ pub(crate) struct Zone {
 }
 
 impl Policy {
+    #[cfg(test)]
     pub(crate) fn from_config(cfg: &wayline_config::Config, local: LocalData) -> Self {
-        let clients = ClientTable::from_config(cfg);
+        Self::from_config_for_site(cfg, local, cfg.cluster.site.as_str())
+    }
+
+    /// REQ: FLT-005 (ADR-220) — the policy of a node of `site` (the one it announces: see
+    /// [`crate::site_scope`]); the groups with `nodes` apply as that site has them.
+    pub(crate) fn from_config_for_site(
+        cfg: &wayline_config::Config,
+        local: LocalData,
+        site: &str,
+    ) -> Self {
+        let clients = ClientTable::for_site(cfg, site);
         let quick = Arc::new(wayline_policy::QuickRules::from_config(cfg, &clients));
         Self {
             allowed: cfg.access.allowed_networks.clone(),
@@ -161,7 +172,7 @@ impl Policy {
         }
     }
 
-    /// REQ: FLT-006 (ADR-223) — whether a query of `client`, which `allowed_networks` refuses, can
+    /// REQ: FLT-006 (ADR-238) — whether a query of `client`, which `allowed_networks` refuses, can
     /// be answered through a forwarder that may ask and may name it.
     pub(crate) fn forwarded_only(&self, client: IpAddr) -> bool {
         !wayline_policy::is_allowed(&self.allowed, client)
@@ -345,7 +356,7 @@ impl Who {
     }
 }
 
-/// REQ: FLT-006 (ADR-223) — the client `sender` names in its ECS option, when `sender` is a
+/// REQ: FLT-006 (ADR-238) — the client `sender` names in its ECS option, when `sender` is a
 /// listed forwarder that may ask at all (the refusal of one that may not is its own), and the
 /// option is one whole host that can be a client ([`can_be_named`]). Otherwise the query is the
 /// sender's own.
@@ -362,7 +373,7 @@ fn ecs_client(
     can_be_named(ip).then_some(ip)
 }
 
-/// REQ: FLT-006 (ADR-223) — whether `ip` (canonical) can be a forwarder's client: not unspecified
+/// REQ: FLT-006 (ADR-238) — whether `ip` (canonical) can be a forwarder's client: not unspecified
 /// or loopback (a program on the forwarder itself), multicast, in `0.0.0.0/8` or `240.0.0.0/4`
 /// (which has the broadcast address), in the deprecated `::/96`, or an address the analytics keep
 /// for keys. Link-local ones can: devices on the forwarder's link ask it from theirs.
@@ -909,7 +920,10 @@ impl Pipeline {
         let validator =
             wayline_upstream::dnssec::Validator::new(&nta, Arc::clone(&self.dnssec_stats))
                 .with_anchors_file(cfg.dnssec.trust_anchors_file.as_deref())
-                .with_aggressive_nsec(cfg.dnssec.aggressive_nsec);
+                .with_aggressive_nsec(cfg.dnssec.aggressive_nsec)
+                // REQ: DNS-011, NFR-001 (ADR-230) — validations that start after a reload ask their
+                // independent questions together, or one after another, as it says.
+                .with_prefetch(cfg.dnssec.prefetch);
         let after = Arc::new(Dnssec {
             validator,
             permissive,
@@ -1804,7 +1818,7 @@ impl Pipeline {
                 meta,
             ));
         }
-        // REQ: DNS-014 — per-client rate limit; FLT-006 (ADR-223) — of the client a forwarder
+        // REQ: DNS-014 — per-client rate limit; FLT-006 (ADR-238) — of the client a forwarder
         // names, with a larger one for all the forwarder names.
         let (client, sender) = (oc.client_ip, meta.peer.ip());
         if let Some(rl) = &st.policy.limiter
@@ -2621,8 +2635,8 @@ impl Pipeline {
     /// queries learns the shorter time (the DNSSEC validator keeps the budget of each group's
     /// first lookup for every later one; an attempt's timeout feeds its upstream's latency
     /// average and breaker; a failed unsigned-zone proof is remembered for a minute). A try cut
-    /// short emits no upstream event, and its queries still out are dropped rather than left to
-    /// finish.
+    /// short emits no upstream event; its queries still out are dropped, except those a validation's
+    /// plan asked ahead (ADR-230), which end within their budgets and drop their answers.
     async fn cut_short(
         &self,
         left: Duration,
@@ -5092,6 +5106,77 @@ groups = ["kids"]
             }
         });
         assert_eq!(info.count_total, 0, "hot paths allocated: {info:?}");
+    }
+
+    /// REQ: NFR-002, NFR-001 (ADR-230) — with DNSSEC validation on and the prefetch on (the default), the
+    /// hot paths still allocate nothing: a cache hit never reaches the validator, so it asks no question,
+    /// makes no plan and moves none of the prefetch's counters. (The allocation counter sees the
+    /// allocations of one thread: that the hit path does nothing else is what the counts of questions and
+    /// plans below say.)
+    #[test]
+    fn nfr_002_pipeline_hot_paths_do_not_allocate_with_dnssec_validation_and_prefetch_on() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let cfg = format!(
+            "{UPSTREAM}[dnssec]\nmode = \"validate\"\n\
+             [[list]]\nname = \"ads\"\nrules = [\"||ads.example^\"]\n\
+             [[group]]\nname = \"default\"\nsafe_search = true\n\
+             [[client]]\nname = \"tablet\"\nmatch = [\"10.0.0.5\"]\n"
+        );
+        let p = pipeline_with(&cfg, "||ads.example^\n");
+        let parsed: wayline_config::Config = wayline_config::Loader::new()
+            .toml_str("t.toml", cfg.as_str())
+            .env(Vec::<(String, String)>::new())
+            .load()
+            .unwrap()
+            .config;
+        p.set_dnssec(&parsed);
+        assert!(
+            p.dnssec
+                .load_full()
+                .is_some_and(|d| d.validator.prefetching()),
+            "validation on, prefetch on"
+        );
+        cache_a(&p, "hit.example.com", Ipv4Addr::new(192, 0, 2, 1));
+        let meta = RequestMeta {
+            peer: "10.0.0.5:1000".parse().unwrap(),
+            local: None,
+            transport: Transport::Udp,
+            client_id: None,
+        };
+        let hit = query("hit.example.com", rtype::A, true);
+        let blocked = query("ads.example", rtype::A, true);
+        let h = Handler(Arc::clone(&p));
+        let mut out = [0u8; 4096];
+        for req in [&hit, &blocked] {
+            assert!(matches!(h.handle(req, &meta, &mut out), Response::Ready(_)));
+        }
+        let info = allocation_counter::measure(|| {
+            for _ in 0..1000 {
+                assert!(matches!(
+                    h.handle(&hit, &meta, &mut out),
+                    Response::Ready(_)
+                ));
+                assert!(matches!(
+                    h.handle(&blocked, &meta, &mut out),
+                    Response::Ready(_)
+                ));
+            }
+        });
+        assert_eq!(info.count_total, 0, "hot paths allocated: {info:?}");
+        let s = &p.dnssec_stats;
+        let questions: u64 = wayline_upstream::dnssec::QuestionKind::ALL
+            .iter()
+            .map(|k| s.questions_of(*k))
+            .sum();
+        assert_eq!(questions, 0, "a hit never entered the validator");
+        assert_eq!(
+            (
+                s.prefetch_plans.load(Relaxed),
+                s.prefetch_in_flight.load(Relaxed)
+            ),
+            (0, 0),
+            "no plan, nothing in flight"
+        );
     }
 
     /// Every answered query leaves an event with its client, status, rule, and name.

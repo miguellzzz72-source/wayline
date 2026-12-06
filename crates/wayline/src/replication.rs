@@ -80,7 +80,7 @@ pub(crate) fn effective(file: &Config) -> Config {
         && let Some(pm) = rollout::pinned_manifest(&node::dir_of(data_dir(file)))
     {
         match merged(file, &pm) {
-            Ok(c) => return c,
+            Ok(c) => return crate::managed::apply_local_only(&c),
             Err(e) => {
                 error!("the pinned cluster version doesn't merge with this node's settings: {e}");
             }
@@ -101,7 +101,7 @@ pub(crate) fn unpinned(file: &Config) -> Config {
     if file.cluster.git.is_some() && matches!(id.meta.role, Some(node::Role::Primary)) {
         if let Some(shared) = crate::gitsource::shared(file) {
             match wayline_config::shared::with_shared(file, &shared) {
-                Ok(c) => return c,
+                Ok(c) => return crate::managed::apply_local_only(&c),
                 Err(e) => {
                     error!("the Git commit in use doesn't merge with this node's settings: {e:?}");
                 }
@@ -110,9 +110,9 @@ pub(crate) fn unpinned(file: &Config) -> Config {
         if let Some(m) = &base
             && let Ok(c) = merged(file, m)
         {
-            return c;
+            return crate::managed::apply_local_only(&c);
         }
-        return file.clone();
+        return crate::managed::apply_local_only(file);
     }
     let gitops_source = id.meta.config_authority == "gitops" && gitops_capable(file);
     let m = match id.meta.role {
@@ -127,14 +127,17 @@ pub(crate) fn unpinned(file: &Config) -> Config {
         note_carried_on_once(
             data_dir(file),
             (m.epoch, m.seq),
-            wayline_config::shared::ignored_on_replica(file),
+            &wayline_config::shared::ignored_on_replica(file),
         );
     } else {
-        warn_ignored_once(wayline_config::shared::ignored_on_replica(file));
+        warn_ignored_once(
+            data_dir(file),
+            &wayline_config::shared::ignored_on_replica(file),
+        );
     }
     match merged(file, &m) {
         Ok(c) if with_managed => crate::managed::effective(&c),
-        Ok(c) => c,
+        Ok(c) => crate::managed::apply_local_only(&c),
         Err(e) => {
             error!(
                 "cluster configuration seq {} unusable ({e}); using this node's own configuration",
@@ -162,43 +165,58 @@ pub(crate) fn managed_base(file: &Config) -> Option<Config> {
     merged(file, &last_applied(file)?).ok()
 }
 
-/// REQ: CLU-006 — says which of this node's own shared settings the primary replaces, once per
-/// set: every replicated change rebuilt the configuration and repeated it (2026-10-14 review).
-fn warn_ignored_once(ignored: Vec<String>) {
-    static LAST: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
-    let mut last = LAST
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if *last == ignored {
-        return;
-    }
-    if !ignored.is_empty() {
-        warn!(
-            sections = ?ignored,
-            "this node's configuration file sets shared settings that the cluster's primary replaces; they're ignored (CLU-006)"
-        );
-    }
-    *last = ignored;
+/// What a node last said about the shared sections of its own configuration file (CLU-006).
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Said {
+    /// As a replica: the sections the cluster's primary replaces.
+    Replica(Vec<String>),
+    /// As a primary that carries on from the cluster version (epoch, seq) it applied as a
+    /// replica: the sections of its file that aren't used (ADR-051, ADR-205).
+    CarriedOn((u64, u64), Vec<String>),
 }
 
-/// REQ: CLU-006 (ADR-051, ADR-205) — says, once per version and set of sections, that the primary
-/// whose data directory is `dir` carries on from the cluster version it applied as a replica
-/// (`version`), so the shared sections of its own configuration file (`ignored`) aren't used: it
-/// was silent, and a node that had been a replica seemed to ignore its own file. A reload (every
-/// change made through the UI or the API is one) would otherwise repeat it. Kept per data
-/// directory: one per node (tests run several).
-fn note_carried_on_once(dir: &Path, version: (u64, u64), ignored: Vec<String>) {
-    type Said = HashMap<PathBuf, ((u64, u64), Vec<String>)>;
-    static LAST: std::sync::LazyLock<std::sync::Mutex<Said>> =
+/// REQ: CLU-006 (ADR-051, ADR-205; GitHub issue #121) — whether the node whose data directory is
+/// `dir` has something new to say: every replicated change and every change made through the UI
+/// or the API rebuilds the configuration, which would repeat it (2026-10-14 review). One memory
+/// for both roles, so a role change says it again: a replica that warned, was promoted and
+/// stepped down warns again, though its sections didn't change. Kept per data directory: one per
+/// node (tests run several).
+fn say_once(dir: &Path, now: Said) -> bool {
+    static LAST: std::sync::LazyLock<std::sync::Mutex<HashMap<PathBuf, Said>>> =
         std::sync::LazyLock::new(std::sync::Mutex::default);
     let mut last = LAST
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let now = (version, ignored);
     if last.get(dir) == Some(&now) {
+        return false;
+    }
+    last.insert(dir.to_path_buf(), now);
+    true
+}
+
+/// REQ: CLU-006 — says which of this node's own shared settings the primary replaces, once per
+/// set and role (see [`say_once`]). An empty set says nothing, but is remembered, so the warning
+/// comes back when a section is set again.
+fn warn_ignored_once(dir: &Path, ignored: &[String]) {
+    if !say_once(dir, Said::Replica(ignored.to_vec())) || ignored.is_empty() {
         return;
     }
-    let ((epoch, seq), ignored) = &now;
+    warn!(
+        sections = ?ignored,
+        "this node's configuration file sets shared settings that the cluster's primary replaces; they're ignored (CLU-006)"
+    );
+}
+
+/// REQ: CLU-006 (ADR-051, ADR-205) — says, once per version, set of sections and role (see
+/// [`say_once`]), that the primary whose data directory is `dir` carries on from the cluster
+/// version it applied as a replica (`version`), so the shared sections of its own configuration
+/// file (`ignored`) aren't used: it was silent, and a node that had been a replica seemed to
+/// ignore its own file.
+fn note_carried_on_once(dir: &Path, version: (u64, u64), ignored: &[String]) {
+    if !say_once(dir, Said::CarriedOn(version, ignored.to_vec())) {
+        return;
+    }
+    let (epoch, seq) = version;
     if ignored.is_empty() {
         info!(
             epoch,
@@ -213,7 +231,6 @@ fn note_carried_on_once(dir: &Path, version: (u64, u64), ignored: Vec<String>) {
             "this primary carries on from the cluster version it applied as a replica: the shared sections of its own configuration file aren't used (ADR-051); add or change entries through the UI or the API (the ones that version has are read-only there)"
         );
     }
-    last.insert(dir.to_path_buf(), now);
 }
 
 fn merged(file: &Config, m: &ClusterManifest) -> Result<Config, String> {
@@ -509,8 +526,10 @@ async fn apply(
         warn!("cluster: can't record orphaned versions: {e}");
     }
     // The registry and the cluster's authority travel in the manifest.
-    if !m.nodes.is_empty() {
-        let _ = cluster.identity.save_registry(&m.nodes);
+    if !m.nodes.is_empty()
+        && let Err(e) = cluster.identity.save_registry(&m.nodes)
+    {
+        wayline_cluster::failover::log_registry_failure(&e);
     }
     // REQ: CLU-001 (ADR-155, GitHub issue #5) — and the nodes removed from the cluster.
     cluster.adopt_removed(&m.removed);
@@ -2506,5 +2525,31 @@ mod tests {
             "it names the version and the sections: {lines:?}"
         );
         assert!(lines[1].1.contains("seq=4206"), "{lines:?}");
+    }
+
+    // REQ: CLU-006 (ADR-051, ADR-205; GitHub issue #121) — what a node says about its file's
+    // shared sections is said once per role, not once per node: a replica that warned, was
+    // promoted and stepped down again warns again, though its sections didn't change; so does a
+    // primary elected again on the version it noted. Each node (data directory) keeps its own.
+    #[test]
+    fn clu_006_a_role_change_says_it_again() {
+        let s = |v: &[&str]| v.iter().map(|x| (*x).to_owned()).collect::<Vec<_>>();
+        let dir = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let (a, b) = (dir.path(), other.path());
+        // A replica with leftovers: said once, not at every replicated change.
+        assert!(say_once(a, Said::Replica(s(&["record"]))));
+        assert!(!say_once(a, Said::Replica(s(&["record"]))));
+        // Promoted: the primary says it carries on; again only for a new version or set.
+        assert!(say_once(a, Said::CarriedOn((1, 31), s(&["record"]))));
+        assert!(!say_once(a, Said::CarriedOn((1, 31), s(&["record"]))));
+        assert!(say_once(a, Said::CarriedOn((1, 32), s(&["record"]))));
+        // Stepped down: the same sections, warned again (the old memory kept it quiet).
+        assert!(say_once(a, Said::Replica(s(&["record"]))));
+        // Elected again on the version it noted before: said again.
+        assert!(say_once(a, Said::CarriedOn((1, 32), s(&["record"]))));
+        // Another node keeps its own memory.
+        assert!(say_once(b, Said::Replica(s(&["record"]))));
+        assert!(!say_once(a, Said::CarriedOn((1, 32), s(&["record"]))));
     }
 }

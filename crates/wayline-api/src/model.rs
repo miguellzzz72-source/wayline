@@ -414,8 +414,7 @@ pub struct TopItem {
     pub by_status: Option<ClientStatusCounts>,
     /// For clients (REQ: OBS-001, API-010; ADR-218): a device recognized by client ID, counted
     /// under its name whatever address its queries came from. `key` is then the device's name
-    /// (give it as `client`); the query log, which keeps those addresses, can't be searched by it
-    /// yet.
+    /// (give it as `client`); the query log can't be searched by that name yet (its rows show it).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub by_client_id: bool,
 }
@@ -504,9 +503,16 @@ pub struct QueryParams {
     /// does not contain, is not, is not under, doesn't match the wildcard or the regex. Needs
     /// `name`. Default: false.
     pub name_not: Option<bool>,
-    /// Client IP address. A device recognized by client ID, given by its name, is refused with
-    /// the reason (`client_id_device_unsupported`: the query log keeps the addresses its queries
-    /// came from); a client ID itself too (`client_id_given`).
+    /// Client IP address, the name of a configured device (every address it is looked up at, up
+    /// to 64: all of its single-address keys, else, for a device named only by its MAC, where that
+    /// MAC is recognized now), or a Kubernetes workload (`namespace/kind/name`). With `group`, only
+    /// a device in that group is found by its name. A device that no node has an address to search
+    /// at (a network alone, or a MAC recognized nowhere now) is a 404; at query-log privacy level 2
+    /// and above every device's name is a 422 (`privacy_level`). A device recognized by client ID
+    /// (keyed: an `id:` key and no wide network) can't be given by its name yet: that is refused
+    /// with the reason (`client_id_device_unsupported`; `privacy_level` at privacy level 2 and
+    /// above), and its rows show its name in `clientName` (`byClientId`) and the address the query
+    /// came from in `client`. A client ID itself is refused too (`client_id_given`).
     pub client: Option<String>,
     /// Keep the rows from every client except `client`. Needs `client`. Default: false.
     pub client_not: Option<bool>,
@@ -572,13 +578,23 @@ pub struct QueryRow {
     /// When the query arrived (RFC 3339, milliseconds).
     pub time: String,
     pub ts_unix_micros: u64,
-    /// Client address.
+    /// The address the query came from (for a device recognized by client ID behind a proxy or a
+    /// tunnel, the proxy's or the tunnel's).
     pub client: String,
     /// The name shown for the client: a configured device's name, else what the router or mDNS
     /// reports for the address (or a Kubernetes workload's `namespace/kind/name`). Only a
     /// configured device's name works in a quick rule's `devices`; use the address for the others.
+    /// With `byClientId`, the device recognized by client ID that the query was recognized as, found
+    /// from this node's history of which device each number was; `client` stays the address.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub client_name: Option<String>,
+    /// REQ: OBS-001, API-010 (ADR-231) — `clientName` is a configured device that has a client ID,
+    /// found from this node's history of which device each number was: only for a row read from this
+    /// node's own query log (not a row another node shipped here), and not at query-log privacy
+    /// level 2 and above. A row older than the history, or from before the device had an ID, is not
+    /// named this way (it shows the address's name, if any). Absent when false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub by_client_id: bool,
     /// The client's primary group.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub group: Option<String>,
@@ -616,10 +632,17 @@ pub struct QueryPage {
     /// Cluster nodes that couldn't be read (CLU-002: partial results, never a hang).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub missing_nodes: Vec<String>,
-    /// REQ: FLT-017 — `client` named a Kubernetes workload that held more than 64 pod
-    /// addresses in the window: only the newest 64 were searched.
+    /// REQ: FLT-017, OBS-003 — `client` named a Kubernetes workload that held more than 64 pod
+    /// addresses in the window (only the newest 64 were searched), or a device looked up at more
+    /// than 64 addresses (only the first 64 were).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub client_truncated: bool,
+    /// REQ: OBS-003, CLU-002 (ADR-229) — `client` named a device that no node that answered has an
+    /// address to search at. The route answers 404 for it (the nodes' flags are merged with AND, so
+    /// one node with an address makes the page its rows); the flag is on a page only when nodes
+    /// are missing too, and the page is then empty.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub client_unresolved: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, ToSchema, Deserialize)]
@@ -644,6 +667,12 @@ pub struct ExplainParams {
     pub qtype: Option<String>,
     /// The client's MAC address (default: from the neighbor table).
     pub mac: Option<String>,
+    /// REQ: FLT-005, FLT-013 (ADR-220) — the site of the node that would answer: a group with
+    /// `nodes` applies at its sites only, so the same address can be in another group at another
+    /// site. Default: this node's own site (the answer says which, and the groups of every site
+    /// when they differ).
+    #[param(example = "home1")]
+    pub site: Option<String>,
 }
 
 /// Why a name is or isn't blocked for a client, and where it would go (FLT-013).
@@ -694,6 +723,15 @@ pub struct ExplainClient {
     pub identified_by: String,
     /// Highest priority first.
     pub groups: Vec<String>,
+    /// REQ: FLT-005, FLT-013 (ADR-220) — the site `groups` are for, when groups have `nodes`: the
+    /// request's `site`, else this node's own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(example = "home1")]
+    pub site: Option<String>,
+    /// REQ: FLT-005 (ADR-220) — when the group depends on the site (and the device has none of its
+    /// own), the groups at each site a group names and at any other, whichever `site` was asked.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub groups_by_site: Vec<SiteGroups>,
     /// REQ: FLT-017 — the Kubernetes workload a pod address belongs to.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workload: Option<ExplainWorkload>,
@@ -841,6 +879,12 @@ pub struct GroupInfo {
     pub paused_until_unix_seconds: Option<u64>,
     /// Networks (CIDRs) whose devices belong to this group (ADR-050).
     pub networks: Vec<String>,
+    /// REQ: FLT-005 (ADR-220) — the sites the group applies at, each as `site:<name>`: with
+    /// `networks`, only at those sites; with none, it is those sites' default group. Empty: every
+    /// site.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schema(example = json!(["site:home1"]))]
+    pub nodes: Vec<String>,
     /// `#rrggbb` for charts and chips (configured, or a stable pick).
     pub color: String,
     /// Queries from the group's devices over the last 24 hours.
@@ -941,10 +985,18 @@ pub struct ClientInfo {
     /// when it depends on the address it's seen at (a device known only by MAC).
     #[serde(default)]
     pub effective_groups: Vec<String>,
-    /// Where `effectiveGroups` comes from: `device`, `network`, or `default`.
+    /// Where `effectiveGroups` comes from: `device`, `network`, `default`, or `site` (it depends
+    /// on the site of the node that answers: see `groupsBySite`).
     #[serde(default)]
     #[schema(example = "network")]
     pub groups_from: String,
+    /// REQ: FLT-005, AGT-004 (ADR-220) — set when the groups that apply depend on the site of the
+    /// node that answers (groups with `nodes`, and the device has no groups of its own): the
+    /// groups at each site a group names, and, without a `site`, at any other. `effectiveGroups`
+    /// is then empty, and a token restricted to a group sees the device only when every one of
+    /// these has that group.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub groups_by_site: Vec<SiteGroups>,
     /// REQ: OBS-025 — what kind of device it is, as set (`[[client]] kind`), if set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schema(example = "camera")]
@@ -955,6 +1007,38 @@ pub struct ClientInfo {
     /// has it).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub identity: Option<DeviceIdentity>,
+}
+
+/// REQ: FLT-005 (ADR-220) — the groups a device gets at one site: the one a node of that site
+/// announces (`[cluster] site` as it was when the node created or joined the cluster).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SiteGroups {
+    /// The site; absent: any other site, one that no group's `nodes` names.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(example = "home1")]
+    pub site: Option<String>,
+    /// Highest priority first.
+    pub groups: Vec<String>,
+}
+
+impl ClientInfo {
+    /// REQ: AGT-004, FLT-005 (ADR-220, ADR-231) — whether `group` is one of the device's `groups`, of
+    /// its `effective_groups`, or, for a device whose group depends on the site of the node that
+    /// answers, of every site's (`groups_by_site`): the one test that decides which devices a
+    /// group-restricted token is shown (`GET /clients`), and so which ones it may know exist, which
+    /// device the reads of the query log and the top lists give it by name, and which the search of a
+    /// `group` finds by name.
+    #[must_use]
+    pub fn in_group(&self, group: &str) -> bool {
+        self.groups.iter().any(|x| x == group)
+            || self.effective_groups.iter().any(|x| x == group)
+            || (!self.groups_by_site.is_empty()
+                && self
+                    .groups_by_site
+                    .iter()
+                    .all(|s| s.groups.iter().any(|x| x == group)))
+    }
 }
 
 /// REQ: OBS-025 (T13.3, ADR-117) — what a device looks like: a guess from its MAC vendor,
@@ -2482,6 +2566,23 @@ pub struct UpstreamDisagreement {
     pub reference_answer: String,
 }
 
+/// REQ: DNS-001 (ADR-236) — one network interface on this host, for selecting which interfaces
+/// DNS listeners bind to.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct NetworkInterface {
+    /// Linux interface name (`eth0`, `br-lan`, `tailscale0`, `lo`).
+    #[schema(example = "eth0")]
+    pub name: String,
+    /// Whether the interface is administratively UP (`IFF_UP`).
+    pub up: bool,
+    /// Whether this is a loopback interface (`IFF_LOOPBACK`).
+    pub loopback: bool,
+    /// IPv4 and IPv6 addresses currently assigned to the interface.
+    #[serde(default)]
+    pub addrs: Vec<String>,
+}
+
 /// REQ: OBS-020 (ADR-107) — one synthetic probe: a DNS listener asked through its own
 /// protocol, or an extra target, from one node, and the listener's certificate.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
@@ -3080,7 +3181,9 @@ pub struct HealthReason {
     /// `sync_lag`, `list_failing`, `list_stale`, `rate_limited`, `servfail_rate`, `disk_full`,
     /// `slo_burn`, `probe_failing`, `cert_expiring`, `cert_expired`, `cluster_pinned`,
     /// `rollout_stuck`, `kubernetes_stale`, `history_unavailable` (a node's history store fails:
-    /// degraded, never severe).
+    /// degraded, never severe), `site_differs` (a node's groups follow the site it announced, not
+    /// the one `[cluster] site` says now), `site_empty` (`WAYLINE_CLUSTER_SITE` is empty, or unset
+    /// where a site is required: the node uses its `[cluster] site`).
     #[schema(example = "upstream_down")]
     pub code: String,
     /// In words, with the numbers.
@@ -3177,7 +3280,7 @@ pub struct RolloutFailure {
 
 /// REQ: CLU-008 (T6.11) — the machine a node runs on: its latest sample, what looks wrong,
 /// and the last hour. Values the node couldn't read are absent (see `unavailable`).
-#[derive(Debug, Clone, Serialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct HostReport {
     pub latest: HostInfo,
@@ -3186,7 +3289,7 @@ pub struct HostReport {
 }
 
 /// One host sample, with sizes in bytes and shares in percent.
-#[derive(Debug, Clone, Default, Serialize, ToSchema)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct HostInfo {
     /// When it was sampled (RFC 3339, the node's clock).
@@ -3241,7 +3344,7 @@ pub struct HostInfo {
 }
 
 /// A point of the last hour, for trend lines.
-#[derive(Debug, Clone, Serialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct HostPoint {
     /// Unix seconds.
@@ -3376,7 +3479,7 @@ pub struct NodeRemoval {
 }
 
 /// One node in [`ClusterView`].
-#[derive(Debug, Clone, Default, Serialize, ToSchema)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
 #[allow(clippy::struct_excessive_bools)] // independent flags of one record
 #[serde(rename_all = "camelCase")]
 pub struct ClusterNode {

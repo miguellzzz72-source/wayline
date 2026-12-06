@@ -356,7 +356,7 @@ async fn closed_answering_pings(s: &mut Raw) -> (Vec<u32>, Duration) {
 #[tokio::test]
 async fn dns_003_a_connection_whose_client_never_makes_room_for_its_answers_is_closed() {
     let (server, handler) = server(100);
-    let addr = server.local_addr();
+    let addr = server.socket_addr().unwrap();
     let owners = Arc::strong_count(&handler);
     let mut s = raw(addr, 0).await;
     let mut gets = Vec::new();
@@ -383,7 +383,7 @@ async fn dns_003_a_connection_whose_client_never_makes_room_for_its_answers_is_c
 #[tokio::test]
 async fn dns_003_large_answers_the_client_never_makes_room_for_close_the_connection() {
     let (server, handler) = server(60_000);
-    let addr = server.local_addr();
+    let addr = server.socket_addr().unwrap();
     let owners = Arc::strong_count(&handler);
     let mut s = raw(addr, 0).await;
     let mut gets = Vec::new();
@@ -407,7 +407,7 @@ async fn dns_003_large_answers_the_client_never_makes_room_for_close_the_connect
 async fn dns_003_a_post_whose_body_never_ends_gets_408_and_its_connection_stays() {
     let (server, _handler) = server(100);
     let stats = server.stats_handle();
-    let mut c = client(server.local_addr()).await;
+    let mut c = client(server.socket_addr().unwrap()).await;
     let t = Instant::now();
     let posts: Vec<_> = (0..4)
         .map(|_| tokio::spawn(unfinished_post(c.clone())))
@@ -438,7 +438,7 @@ async fn dns_003_a_post_whose_body_never_ends_gets_408_and_its_connection_stays(
 #[tokio::test]
 async fn dns_003_an_http1_post_whose_body_never_ends_gets_408() {
     let (server, handler) = server(100);
-    let addr = server.local_addr();
+    let addr = server.socket_addr().unwrap();
     let owners = Arc::strong_count(&handler);
     let mut s = connect(addr, b"http/1.1").await.unwrap();
     let mut req = b"POST /dns-query HTTP/1.1\r\nhost: dns.test\r\ncontent-type: application/dns-message\r\ncontent-length: 65000\r\n\r\n".to_vec();
@@ -479,7 +479,7 @@ async fn dns_003_an_http1_post_whose_body_never_ends_gets_408() {
 #[tokio::test]
 async fn dns_003_an_idle_connection_that_answers_pings_is_closed() {
     let (server, handler) = server(100);
-    let addr = server.local_addr();
+    let addr = server.socket_addr().unwrap();
     let owners = Arc::strong_count(&handler);
     let mut s = raw(addr, 65_535).await;
     s.write_all(&get_frame(1, 7)).await.unwrap();
@@ -508,7 +508,7 @@ async fn dns_003_an_idle_connection_that_answers_pings_is_closed() {
 #[tokio::test]
 async fn dns_003_a_slow_reader_that_keeps_taking_its_answer_gets_all_of_it() {
     let (server, _handler) = server(60_000);
-    let mut s = raw(server.local_addr(), 4096).await;
+    let mut s = raw(server.socket_addr().unwrap(), 4096).await;
     s.write_all(&get_frame(1, 3)).await.unwrap();
     let t = Instant::now();
     let (got, goaways) = timeout(BOUND, async {
@@ -558,7 +558,7 @@ async fn dns_003_a_slow_reader_that_keeps_taking_its_answer_gets_all_of_it() {
 async fn dns_003_a_connection_kept_between_requests_is_used_again() {
     let (server, _handler) = server(100);
     let stats = server.stats_handle();
-    let mut c = client(server.local_addr()).await;
+    let mut c = client(server.socket_addr().unwrap()).await;
     assert_eq!(get(&mut c, 1).await.0, 200);
     tokio::time::sleep(Duration::from_millis(1500)).await;
     assert_eq!(get(&mut c, 2).await.0, 200);
@@ -592,7 +592,7 @@ fn dns_003_the_doh_limits_follow_the_dot_listeners() {
 async fn dns_003_an_answer_whose_next_part_gets_no_room_ends_its_connection() {
     let (server, _handler) = server(60_000);
     let stats = server.stats_handle();
-    let mut s = raw(server.local_addr(), 0).await;
+    let mut s = raw(server.socket_addr().unwrap(), 0).await;
     let mut out = get_frame(1, 5);
     out.extend(frame(WINDOW_UPDATE, 0, 1, &1u32.to_be_bytes()));
     s.write_all(&out).await.unwrap();
@@ -614,7 +614,7 @@ async fn dns_003_an_answer_whose_next_part_gets_no_room_ends_its_connection() {
 #[tokio::test]
 async fn dns_003_a_stopping_listener_gives_its_connections_the_grace() {
     let (server, _handler) = server(100);
-    let mut s = raw(server.local_addr(), 0).await;
+    let mut s = raw(server.socket_addr().unwrap(), 0).await;
     let mut gets = Vec::new();
     for i in 0..5u16 {
         gets.extend(get_frame(1 + 2 * u32::from(i), i));
@@ -640,7 +640,7 @@ async fn dns_003_a_stopping_listener_gives_its_connections_the_grace() {
 async fn dns_003_a_request_open_longer_than_the_idle_limit_keeps_its_connection() {
     let (server, _handler) = server_after(100, Duration::from_secs(4));
     let stats = server.stats_handle();
-    let mut s = raw(server.local_addr(), 65_535).await;
+    let mut s = raw(server.socket_addr().unwrap(), 65_535).await;
     s.write_all(&get_frame(1, 8)).await.unwrap();
     let t = Instant::now();
     timeout(BOUND, async {

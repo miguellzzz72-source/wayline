@@ -9,7 +9,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::types::{ByteSize, Cidr, SafeString};
+use crate::types::{ByteSize, Cidr, ListenAddr, SafeString};
 
 /// Current config schema version. Bump with a migration when the schema changes incompatibly.
 pub const CONFIG_VERSION: u32 = 1;
@@ -228,8 +228,9 @@ pub struct ClusterConfig {
     /// Whether this node may become the cluster primary.
     pub eligible: bool,
     /// The cluster port (mTLS, node-to-node; REQ: CLU-001). Opened only once this node has
-    /// joined or created a cluster (`wayline cluster init|join`). Peers dial the URLs given
-    /// with `--advertise`, so map this port to those.
+    /// joined or created a cluster (`wayline cluster init|join`), and never on an `ephemeral`
+    /// member, which only dials out. Peers dial the URLs given with `--advertise`, so map this
+    /// port to those.
     pub listen: SafeString,
     /// How this node's own configuration is managed (ADR-048): `file` (edited on the node or
     /// in its UI) or `gitops` (rendered from Git, e.g. by the Helm chart under Argo CD). In a
@@ -413,14 +414,32 @@ impl ListenProto {
 pub struct Listener {
     /// `udp`, `tcp`, `dot`, `doh`, `doh3`, or `doq`.
     pub proto: ListenProto,
-    /// Address and port to bind.
-    pub addr: SocketAddr,
+    /// Address and port to bind, or (for a `plain_http` DoH listener) `unix:/absolute/path`.
+    pub addr: ListenAddr,
+    // REQ: DNS-001 (ADR-236)
+    /// Bind this listener to one network interface by name (for example `"eth0"`, `"br-lan"`,
+    /// `"tailscale0"`), using Linux `SO_BINDTODEVICE`. Survives DHCP, SLAAC, and IPv6
+    /// prefix-delegation address changes and restricts traffic to that interface. Node-local.
+    /// Default: none (listen on `addr` across any interface).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interface: Option<SafeString>,
     /// URL path for DoH (default `/dns-query`; `/dns-query/{client-id}` also matches).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<SafeString>,
-    /// Certificate and key (required for dot/doh/doh3/doq; reloaded on change).
+    /// Certificate and key (required for dot/doh/doh3/doq unless `plain_http = true`; reloaded on change).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tls: Option<TlsFiles>,
+    /// REQ: DNS-003 (ADR-194) — `doh` only, no TLS: plain HTTP/1.1 for a TLS-terminating reverse
+    /// proxy on the same host. Allowed only on loopback (`127.0.0.0/8`, `::1`) or a `unix:` socket,
+    /// and requires `proxy_protocol = true` or `x_forwarded_for = true` (never with `tls`).
+    /// With `proxy_protocol`, each connection serves one request. Sends no `Alt-Svc` and takes
+    /// client IDs from the path only. Default: false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub plain_http: bool,
+    /// REQ: DNS-003 (ADR-194) — octal file mode for a `unix:` DoH socket (e.g. `"0660"`), set
+    /// after bind and before listen. Default: `"0660"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unix_mode: Option<SafeString>,
     /// Accept PROXY protocol v2 (TCP-based listeners only).
     #[serde(default)]
     pub proxy_protocol: bool,
@@ -433,11 +452,11 @@ pub struct Listener {
     /// network: each address listed can name any client. Default: none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub trusted_proxies: Vec<Cidr>,
-    /// REQ: DNS-003 (ADR-194) — `doh` only, with `trusted_proxies`, not with `proxy_protocol`: the
-    /// client's address is the rightmost `X-Forwarded-For` entry that isn't in `trusted_proxies`
-    /// (as for `[api] trusted_proxies`). `X-Real-IP` and `Forwarded` are never read. Such a
-    /// listener sends no `Alt-Svc` and takes client IDs from the URL path only (the SNI is the
-    /// proxy's). Default: false.
+    /// REQ: DNS-003 (ADR-194) — `doh` only, with `trusted_proxies` (optional on a `unix:` socket,
+    /// where it only skips hops), not with `proxy_protocol`: the client's address is the rightmost
+    /// `X-Forwarded-For` entry that isn't in `trusted_proxies` (as for `[api] trusted_proxies`).
+    /// `X-Real-IP` and `Forwarded` are never read. Such a listener sends no `Alt-Svc` and takes
+    /// client IDs from the URL path only (the SNI is the proxy's). Default: false.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub x_forwarded_for: bool,
     /// Connections open at once on this listener (default 1,024); more are refused. Not for
@@ -456,9 +475,12 @@ impl Listener {
     fn plain(proto: ListenProto, addr: SocketAddr) -> Self {
         Self {
             proto,
-            addr,
+            addr: ListenAddr::Socket(addr),
+            interface: None,
             path: None,
             tls: None,
+            plain_http: false,
+            unix_mode: None,
             proxy_protocol: false,
             trusted_proxies: Vec::new(),
             x_forwarded_for: false,
@@ -805,6 +827,15 @@ pub struct GroupConfig {
     /// matching network; a `[[client]]` entry with its own `groups` still wins.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub networks: Vec<Cidr>,
+    /// REQ: FLT-005 (ADR-220) — the nodes this group applies at: `site:<name>`, the site a node
+    /// announces to the cluster (`[cluster] site` when it joined). Empty: every node. With
+    /// `networks`, a device gets the group only at a node of one of these sites; with none, the
+    /// group is the default of those sites: what a device nothing else places gets there, in
+    /// place of `default`. The same network may be listed by two groups when their sites differ,
+    /// which is how two sites that reuse one address range each get a group for it. Set it only
+    /// once every node runs this version (an older node refuses the key).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub nodes: Vec<SafeString>,
     /// Color for this group in charts and chips (`#rrggbb`); one is picked when unset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub color: Option<SafeString>,
@@ -1655,7 +1686,7 @@ pub struct ClientsConfig {
     /// Forwarders whose EDNS MAC option (dnsmasq `add-mac`) is trusted. Empty = ignore the
     /// option: any client could send it and claim another device's identity.
     pub trust_edns_mac_from: Vec<Cidr>,
-    /// REQ: FLT-006 (ADR-223) — forwarders (`CoreDNS`: `rewrite edns0 subnet set 32 128`) whose
+    /// REQ: FLT-006 (ADR-238) — forwarders (`CoreDNS`: `rewrite edns0 subnet set 32 128`) whose
     /// EDNS Client Subnet option names the client: one whole address (/32 or /128). Empty (the
     /// default) = ignore the option: any client could send it and claim another device's
     /// identity. List only forwarders that replace the option their own clients send. The
@@ -2246,6 +2277,23 @@ pub struct DnssecConfig {
     /// REQ: DNS-011 (T9.16) — RFC 8198: answer names that validated NSEC records prove don't
     /// exist (or lack the type) from the cache, without asking upstream. On by default.
     pub aggressive_nsec: bool,
+    /// REQ: DNS-011, NFR-001 (ADR-230) — ask the questions of one validation that don't depend on each
+    /// other's answers together, in place of one after another: the walk to the zone cut of each
+    /// unsigned name of an answer, and a zone's DS beside its keys. At most 8 questions at once for a
+    /// validation and 32 for a node; every answer is checked as before, so the verdicts are the same.
+    /// On by default; a reload applies it to the validations that start after it. Not written while
+    /// it is on: the cluster shares it, and an older node refuses an unknown `[dnssec]` key. Set it
+    /// to `false` (to ask one after another, as before) only once every node runs a build that knows
+    /// the key.
+    #[serde(skip_serializing_if = "is_default_prefetch")]
+    pub prefetch: bool,
+}
+
+// REQ: DNS-011, CLU-010 (ADR-230, ADR-187) — not written while it is on, so a node that doesn't know
+// the key (a rolling upgrade; the section refuses unknown fields) still reads the shared config.
+#[allow(clippy::trivially_copy_pass_by_ref)] // serde's `skip_serializing_if` takes a reference
+const fn is_default_prefetch(on: &bool) -> bool {
+    *on
 }
 
 impl Default for DnssecConfig {
@@ -2255,6 +2303,7 @@ impl Default for DnssecConfig {
             negative_trust_anchors: Vec::new(),
             trust_anchors_file: None,
             aggressive_nsec: true,
+            prefetch: true,
         }
     }
 }

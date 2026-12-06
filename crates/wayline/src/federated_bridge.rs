@@ -816,11 +816,18 @@ mod tests {
         gate
     }
 
-    /// A bounded wait for a condition that another thread will make true.
+    /// How long [`wait_until`] waits: far more than a quiet machine needs, so a busy one slows a
+    /// test down instead of failing it. A wait that is met returns at once.
+    const WAIT_BUDGET: Duration = Duration::from_secs(60);
+
+    /// A bounded wait (on the clock) for a condition that another thread will make true.
     fn wait_until(what: &str, mut ok: impl FnMut() -> bool) {
-        let until = Instant::now() + Duration::from_secs(10);
+        let until = Instant::now() + WAIT_BUDGET;
         while !ok() {
-            assert!(Instant::now() < until, "not met in time: {what}");
+            assert!(
+                Instant::now() < until,
+                "not met within {WAIT_BUDGET:?}: {what}"
+            );
             std::thread::sleep(Duration::from_millis(5));
         }
     }

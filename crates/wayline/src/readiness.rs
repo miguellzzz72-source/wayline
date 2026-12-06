@@ -2,7 +2,8 @@
 //!
 //! One answer for balancers and Kubernetes, made of independent reasons: every listener is
 //! bound, an ephemeral resolver pod has the cluster's configuration (CLU-009), the process
-//! isn't shutting down, and the node isn't in maintenance. *Serving* is the DNS side of it
+//! isn't shutting down, the node isn't in maintenance, and a node that must take its site from
+//! the environment has one (ADR-234). *Serving* is the DNS side of it
 //! (bound, synced, not stopping): a node in maintenance still serves every query that
 //! arrives; it only asks balancers to stop sending new ones. Plain atomics: nothing here is
 //! on the query path.
@@ -16,6 +17,7 @@ pub(crate) struct Readiness {
     synced: AtomicBool,
     stopping: AtomicBool,
     maintenance: AtomicBool,
+    site_missing: AtomicBool,
 }
 
 impl Readiness {
@@ -27,6 +29,7 @@ impl Readiness {
             synced: AtomicBool::new(!needs_sync),
             stopping: AtomicBool::new(false),
             maintenance: AtomicBool::new(false),
+            site_missing: AtomicBool::new(false),
         }
     }
 
@@ -58,6 +61,12 @@ impl Readiness {
         self.maintenance.store(on, Ordering::Release);
     }
 
+    /// REQ: CLU-009 (ADR-234) — the site must come from `WAYLINE_CLUSTER_SITE`, and it is unset
+    /// or empty: not ready, though it serves what arrives (as in maintenance).
+    pub(crate) fn set_site_missing(&self, on: bool) {
+        self.site_missing.store(on, Ordering::Release);
+    }
+
     /// Answering DNS: listeners bound, configuration in hand, not shutting down. A node in
     /// maintenance serves.
     pub(crate) fn serving(&self) -> bool {
@@ -66,9 +75,11 @@ impl Readiness {
             && !self.stopping.load(Ordering::Acquire)
     }
 
-    /// Wants new traffic: serving and not in maintenance (`/readyz`).
+    /// Wants new traffic: serving, not in maintenance, and with the site it needs (`/readyz`).
     pub(crate) fn ready(&self) -> bool {
-        self.serving() && !self.maintenance.load(Ordering::Acquire)
+        self.serving()
+            && !self.maintenance.load(Ordering::Acquire)
+            && !self.site_missing.load(Ordering::Acquire)
     }
 
     /// Ready, leaving maintenance out (`/readyz?startup=1`, the Kubernetes startup probe: a
@@ -78,7 +89,8 @@ impl Readiness {
     }
 
     /// Why it isn't ready, most fundamental first: `shutting_down`, `starting` (listeners not
-    /// bound yet), `syncing` (waiting for the cluster's configuration), `maintenance`.
+    /// bound yet), `syncing` (waiting for the cluster's configuration), `site_missing` (no site
+    /// from the environment where one is required), `maintenance`.
     pub(crate) fn reason(&self) -> Option<&'static str> {
         if self.stopping.load(Ordering::Acquire) {
             Some("shutting_down")
@@ -86,6 +98,8 @@ impl Readiness {
             Some("starting")
         } else if !self.synced.load(Ordering::Acquire) {
             Some("syncing")
+        } else if self.site_missing.load(Ordering::Acquire) {
+            Some("site_missing")
         } else if self.maintenance.load(Ordering::Acquire) {
             Some("maintenance")
         } else {
@@ -132,5 +146,27 @@ mod tests {
             plain.ready(),
             "a node that needs no sync is ready once bound"
         );
+    }
+
+    // REQ: CLU-009 (ADR-234) — a node without the site it requires serves but is never ready;
+    // the startup view ignores it, so Kubernetes doesn't restart the pod for it.
+    #[test]
+    fn clu_009_a_missing_required_site_keeps_the_node_unready() {
+        let r = Readiness::new(false);
+        r.set_site_missing(true);
+        r.set_bound();
+        assert_eq!(
+            (r.ready(), r.serving(), r.started(), r.reason()),
+            (false, true, true, Some("site_missing"))
+        );
+        r.set_maintenance(true);
+        assert_eq!(
+            r.reason(),
+            Some("site_missing"),
+            "the more lasting reason first"
+        );
+        r.set_maintenance(false);
+        r.set_site_missing(false);
+        assert!(r.ready());
     }
 }

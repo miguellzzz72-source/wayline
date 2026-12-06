@@ -232,7 +232,7 @@ async fn dns_020_headers_without_an_address_are_counted_and_answered_as_before()
 async fn dns_020_doh_headers_without_an_address_are_counted_and_answered_as_before() {
     use std::sync::atomic::Ordering::Relaxed;
     let (server, seen) = doh_server(true);
-    let addr = server.local_addr();
+    let addr = server.socket_addr().unwrap();
     let stats = server.stats_handle();
     let get = |id: u16| {
         hyper::Request::get(format!(
@@ -317,7 +317,7 @@ async fn send(
 #[tokio::test]
 async fn dns_003_doh_get_post_client_ids_and_errors() {
     let (server, seen) = doh_server(false);
-    let addr = server.local_addr();
+    let addr = server.socket_addr().unwrap();
     let mut c = h2(addr, "phone.dns.test", b"").await;
     let url = |p: &str| format!("https://dns.test{p}");
 
@@ -399,7 +399,7 @@ async fn dns_003_doh_get_post_client_ids_and_errors() {
 #[tokio::test]
 async fn dns_003_doh_http1_and_proxy_protocol() {
     let (server, seen) = doh_server(true);
-    let addr = server.local_addr();
+    let addr = server.socket_addr().unwrap();
     let client: SocketAddr = "[2001:db8::42]:5555".parse().unwrap();
     let preamble = wayline_net::proxy::encode(client, addr);
 
@@ -428,7 +428,7 @@ async fn dns_004_doh_advertises_http3() {
     let mut cfg = DohConfig::new("127.0.0.1:0".parse().unwrap(), store);
     cfg.alt_svc = Some("h3=\":443\"; ma=86400".into());
     let server = DohServer::bind(cfg, Arc::new(handler(Seen::default()))).unwrap();
-    let mut c = h2(server.local_addr(), "dns.test", b"").await;
+    let mut c = h2(server.socket_addr().unwrap(), "dns.test", b"").await;
     let req = hyper::Request::get(format!(
         "https://dns.test/dns-query?dns={}",
         b64url(&query(0))
@@ -448,7 +448,7 @@ async fn dns_004_doh_advertises_http3() {
 async fn dns_003_doh_connection_used_again_after_a_pause() {
     let (server, seen) = doh_server(false);
     let stats = server.stats_handle();
-    let mut c = h2(server.local_addr(), "dns.test", b"").await;
+    let mut c = h2(server.socket_addr().unwrap(), "dns.test", b"").await;
     let get = |id: u16| {
         hyper::Request::get(format!(
             "https://dns.test/dns-query?dns={}",

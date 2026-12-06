@@ -1,19 +1,24 @@
 //! DNS over HTTPS (REQ: DNS-003, RFC 8484; `spec/03` §1).
 //!
-//! HTTP/2 (ALPN `h2`) and HTTP/1.1 over TLS. `GET <path>?dns=<base64url>` and `POST <path>`
-//! with `Content-Type: application/dns-message`, on the configured path and on
-//! `<path>/<client-id>` (FLT-006; the path's ID wins over one from SNI). Answers carry
-//! `Cache-Control: max-age` = the smallest TTL in the answer (RFC 8484 §5.1). PROXY protocol
-//! v2 (DNS-020) is read before the TLS handshake when configured. Behind proxies the operator
-//! lists (`trusted_proxies`, `x_forwarded_for`; ADR-194) only they may connect, and nothing is
-//! answered without the client's address (`crate::forwarded`). As on the DoT listener, a POST
-//! has a deadline for its body (else 408), and an answer that waits past the deadline for room
-//! for its next part, or a connection with no open request for the idle limit, ends its
-//! connection (ADR-215; [`Watch`]).
+//! HTTP/2 (ALPN `h2`) and HTTP/1.1 over TLS, plus plain HTTP/1.1 (`plain_http`) on loopback or a
+//! Unix domain socket for a TLS-terminating reverse proxy on the same host (ADR-194).
+//! `GET <path>?dns=<base64url>` and `POST <path>` with `Content-Type: application/dns-message`, on
+//! the configured path and on `<path>/<client-id>` (FLT-006; the path's ID wins over one from SNI).
+//! Answers carry `Cache-Control: max-age` = the smallest TTL in the answer (RFC 8484 §5.1). PROXY
+//! protocol v2 (DNS-020) is read before the TLS handshake (or before HTTP on a plain listener) when
+//! configured. Behind proxies the operator lists (`trusted_proxies`, `x_forwarded_for`; ADR-194)
+//! only they may connect, and nothing is answered without the client's address (`crate::forwarded`).
+//! On a plain listener with `proxy_protocol`, each connection serves one request. As on the DoT
+//! listener, a POST has a deadline for its body (else 408), and an answer that waits past the
+//! deadline for room for its next part, or a connection with no open request for the idle limit,
+//! ends its connection (ADR-215; [`Watch`]).
 
 use std::convert::Infallible;
+use std::fmt;
 use std::io;
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+#[cfg(unix)]
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -26,6 +31,7 @@ use hyper::body::{Body, Frame, Incoming, SizeHint};
 use hyper::header::{ALLOW, CACHE_CONTROL, CONNECTION, CONTENT_TYPE, HeaderValue};
 use hyper::{Method, Request, StatusCode};
 use hyper_util::rt::{TokioExecutor, TokioIo};
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Notify, Semaphore, watch};
 use tokio::task::JoinHandle;
@@ -127,13 +133,79 @@ const SLOT_COUNT: u64 = DEADLINE_TICKS + 2;
 #[allow(clippy::cast_possible_truncation)] // a few dozen
 const SLOTS: usize = SLOT_COUNT as usize;
 
+/// REQ: DNS-003 (ADR-194) — where a DoH listener binds: a TCP address, or (plain HTTP only, on
+/// Unix) a Unix domain socket with its file mode.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DohBind {
+    Tcp(SocketAddr),
+    #[cfg(unix)]
+    Unix {
+        path: PathBuf,
+        /// Octal file mode set after bind and before listen (default `0o660`).
+        mode: u32,
+    },
+}
+
+impl fmt::Display for DohBind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Tcp(a) => fmt::Display::fmt(a, f),
+            #[cfg(unix)]
+            Self::Unix { path, .. } => write!(f, "unix:{}", path.display()),
+        }
+    }
+}
+
+/// REQ: DNS-003 (ADR-194) — where a running DoH listener is bound (after OS port assignment for
+/// port 0).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DohBound {
+    Tcp(SocketAddr),
+    #[cfg(unix)]
+    Unix(PathBuf),
+}
+
+impl DohBound {
+    pub const fn socket_addr(&self) -> Option<SocketAddr> {
+        match self {
+            Self::Tcp(a) => Some(*a),
+            #[cfg(unix)]
+            Self::Unix(_) => None,
+        }
+    }
+
+    #[cfg(unix)]
+    pub fn unix_path(&self) -> Option<&Path> {
+        match self {
+            Self::Unix(p) => Some(p.as_path()),
+            Self::Tcp(_) => None,
+        }
+    }
+}
+
+impl fmt::Display for DohBound {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Tcp(a) => fmt::Display::fmt(a, f),
+            #[cfg(unix)]
+            Self::Unix(p) => write!(f, "unix:{}", p.display()),
+        }
+    }
+}
+
+/// Default file mode for a plain-HTTP DoH Unix socket (`0660`).
+pub const DEFAULT_UNIX_MODE: u32 = 0o660;
+
 /// DoH listener settings.
 #[derive(Clone, Debug)]
 pub struct DohConfig {
-    pub addr: SocketAddr,
+    pub bind: DohBind,
+    /// REQ: DNS-001 (ADR-236) — optional Linux network interface name (`SO_BINDTODEVICE`, TCP only).
+    pub interface: Option<String>,
     /// URL path (default `/dns-query`); `<path>/<client-id>` also matches.
     pub path: String,
-    pub tls: Arc<CertStore>,
+    /// Certificate store (`None` = plain HTTP/1.1 only, ADR-194).
+    pub tls: Option<Arc<CertStore>>,
     /// Every connection starts with a PROXY protocol v2 header (DNS-020).
     pub proxy_protocol: bool,
     /// Time allowed for the PROXY header and the TLS handshake, and idle keep-alive.
@@ -157,9 +229,10 @@ pub struct DohConfig {
 impl DohConfig {
     pub fn new(addr: SocketAddr, tls: Arc<CertStore>) -> Self {
         Self {
-            addr,
+            bind: DohBind::Tcp(addr),
+            interface: None,
             path: "/dns-query".to_owned(),
-            tls,
+            tls: Some(tls),
             proxy_protocol: false,
             handshake_timeout: Duration::from_secs(10),
             max_connections: 1024,
@@ -170,11 +243,60 @@ impl DohConfig {
         }
     }
 
-    /// REQ: DNS-003, DNS-020 (ADR-194) — the listener is behind proxies the operator lists: only
-    /// they connect, and a connection or request without a usable client address is refused,
-    /// never answered as the socket's peer.
+    /// REQ: DNS-003 (ADR-194) — plain HTTP/1.1 on a loopback TCP address, for a TLS-terminating
+    /// proxy on the same host. Caller must set `proxy_protocol = true` or `x_forwarded_for = true`
+    /// (with `trusted_proxies`).
+    pub fn plain_tcp(addr: SocketAddr) -> Self {
+        Self {
+            bind: DohBind::Tcp(addr),
+            interface: None,
+            path: "/dns-query".to_owned(),
+            tls: None,
+            proxy_protocol: false,
+            handshake_timeout: Duration::from_secs(10),
+            max_connections: 1024,
+            max_connections_per_address: crate::peer_limit::DEFAULT_PER_ADDRESS,
+            alt_svc: None,
+            trusted_proxies: Vec::new(),
+            x_forwarded_for: false,
+        }
+    }
+
+    /// REQ: DNS-003 (ADR-194) — plain HTTP/1.1 on a Unix domain socket, for a TLS-terminating
+    /// proxy on the same host. `mode` is set after bind and before listen. Caller must set
+    /// `proxy_protocol = true` or `x_forwarded_for = true`.
+    #[cfg(unix)]
+    pub fn plain_unix(path: PathBuf, mode: u32) -> Self {
+        Self {
+            bind: DohBind::Unix { path, mode },
+            interface: None,
+            path: "/dns-query".to_owned(),
+            tls: None,
+            proxy_protocol: false,
+            handshake_timeout: Duration::from_secs(10),
+            max_connections: 1024,
+            max_connections_per_address: crate::peer_limit::DEFAULT_PER_ADDRESS,
+            alt_svc: None,
+            trusted_proxies: Vec::new(),
+            x_forwarded_for: false,
+        }
+    }
+
+    /// True when serving plain HTTP/1.1 without TLS (ADR-194).
+    pub const fn is_plain(&self) -> bool {
+        self.tls.is_none()
+    }
+
+    /// REQ: DNS-003, DNS-020 (ADR-194) — true when TCP connections are gated by `trusted_proxies`
+    /// at accept.
     pub fn behind_listed_proxies(&self) -> bool {
         self.x_forwarded_for || !self.trusted_proxies.is_empty()
+    }
+
+    /// REQ: DNS-003, DNS-020 (ADR-194) — true when no request may fall back to the socket peer:
+    /// every plain listener and every listener with `trusted_proxies` or `x_forwarded_for`.
+    pub fn strict_client_address(&self) -> bool {
+        self.is_plain() || self.behind_listed_proxies()
     }
 }
 
@@ -215,10 +337,152 @@ pub struct DohStats {
 /// A running DoH listener.
 #[derive(Debug)]
 pub struct DohServer {
-    local_addr: SocketAddr,
+    bound: DohBound,
     stop: watch::Sender<bool>,
     task: JoinHandle<()>,
     stats: Arc<DohStats>,
+}
+
+/// REQ: DNS-003 (ADR-194) — unlinks the Unix socket path on close if it still refers to the
+/// same inode this listener bound (never deletes another process's file).
+#[cfg(unix)]
+struct UnixSocketGuard {
+    path: PathBuf,
+    dev: u64,
+    ino: u64,
+}
+
+#[cfg(unix)]
+impl Drop for UnixSocketGuard {
+    fn drop(&mut self) {
+        use std::os::unix::fs::MetadataExt;
+        if let Ok(meta) = std::fs::symlink_metadata(&self.path)
+            && meta.dev() == self.dev
+            && meta.ino() == self.ino
+        {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+/// REQ: DNS-003 (ADR-194) — binds a Unix domain socket at `path`, sets its mode before `listen`
+/// (no umask race window), and never removes a regular file, symlink, directory, or live socket.
+#[cfg(unix)]
+fn bind_unix(path: &Path, mode: u32) -> io::Result<(tokio::net::UnixListener, UnixSocketGuard)> {
+    use socket2::{Domain, SockAddr, Socket, Type};
+    use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
+
+    if !path.is_absolute() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{}: unix socket path must be absolute", path.display()),
+        ));
+    }
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if !meta.file_type().is_socket() {
+                return Err(io::Error::new(
+                    io::ErrorKind::AddrInUse,
+                    format!("{}: path exists and is not a socket", path.display()),
+                ));
+            }
+            // Probe non-blocking so a live listener with a full accept queue cannot block startup
+            // or reload on a Tokio worker thread.
+            let probe = Socket::new(Domain::UNIX, Type::STREAM, None)?;
+            probe.set_nonblocking(true)?;
+            let probe_addr = SockAddr::unix(path)?;
+            match probe.connect(&probe_addr) {
+                Ok(()) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::AddrInUse,
+                        format!("{}: socket is already in use", path.display()),
+                    ));
+                }
+                Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => {
+                    std::fs::remove_file(path)?;
+                }
+                Err(e)
+                    if e.kind() == io::ErrorKind::WouldBlock
+                        || e.raw_os_error() == Some(libc::EINPROGRESS) =>
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::AddrInUse,
+                        format!("{}: socket is already in use", path.display()),
+                    ));
+                }
+                Err(e) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::AddrInUse,
+                        format!(
+                            "{}: existing socket could not be checked ({e})",
+                            path.display()
+                        ),
+                    ));
+                }
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+
+    let sock = Socket::new(Domain::UNIX, Type::STREAM, None)?;
+    sock.set_nonblocking(true)?;
+    let addr = SockAddr::unix(path)?;
+    sock.bind(&addr)?;
+    let meta = std::fs::symlink_metadata(path)?;
+    let guard = UnixSocketGuard {
+        path: path.to_path_buf(),
+        dev: meta.dev(),
+        ino: meta.ino(),
+    };
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode & 0o777))?;
+    sock.listen(1024)?;
+    let std_listener: std::os::unix::net::UnixListener = sock.into();
+    let listener = tokio::net::UnixListener::from_std(std_listener)?;
+    Ok((listener, guard))
+}
+
+fn validate_doh_config(cfg: &DohConfig) -> io::Result<()> {
+    if cfg.is_plain() {
+        if cfg.proxy_protocol == cfg.x_forwarded_for {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "plain HTTP DoH requires exactly one of proxy_protocol or x_forwarded_for",
+            ));
+        }
+        if let DohBind::Tcp(addr) = cfg.bind {
+            if !addr.ip().to_canonical().is_loopback() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "plain HTTP DoH must bind loopback or a Unix socket",
+                ));
+            }
+            if cfg.x_forwarded_for && cfg.trusted_proxies.is_empty() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "plain HTTP DoH with x_forwarded_for on TCP requires trusted_proxies",
+                ));
+            }
+        }
+        #[cfg(unix)]
+        if matches!(cfg.bind, DohBind::Unix { .. })
+            && !cfg.x_forwarded_for
+            && !cfg.trusted_proxies.is_empty()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "trusted_proxies on a Unix socket is only valid with x_forwarded_for",
+            ));
+        }
+    }
+    #[cfg(unix)]
+    if matches!(cfg.bind, DohBind::Unix { .. }) && cfg.interface.is_some() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "interface is not valid for a Unix socket DoH listener",
+        ));
+    }
+    Ok(())
 }
 
 impl DohServer {
@@ -226,32 +490,85 @@ impl DohServer {
     pub fn bind<H: QueryHandler>(mut cfg: DohConfig, handler: Arc<H>) -> io::Result<Self> {
         // REQ: DNS-003 (ADR-194) — clients reach the proxy, not this node: an advertised HTTP/3
         // port would point at the proxy's host.
-        if cfg.x_forwarded_for {
+        if cfg.x_forwarded_for || cfg.is_plain() {
             cfg.alt_svc = None;
         }
-        let tls = cfg.tls.server_config(&[b"h2", b"http/1.1"])?;
-        let listener = crate::tcp::listen(cfg.addr)?;
-        let local_addr = listener.local_addr()?;
+        validate_doh_config(&cfg)?;
         let (stop, stop_rx) = watch::channel(false);
         let stats = Arc::new(DohStats::default());
-        let task = tokio::spawn(accept_loop(
-            listener,
-            tokio_rustls::TlsAcceptor::from(tls),
-            Arc::new(cfg),
-            handler,
-            stop_rx,
-            Arc::clone(&stats),
-        ));
-        Ok(Self {
-            local_addr,
-            stop,
-            task,
-            stats,
-        })
+        match (&cfg.bind, cfg.tls.as_ref()) {
+            (DohBind::Tcp(addr), Some(store)) => {
+                let tls = store.server_config(&[b"h2", b"http/1.1"])?;
+                let listener = crate::tcp::listen(*addr, cfg.interface.as_deref())?;
+                let local_addr = listener.local_addr()?;
+                let task = tokio::spawn(accept_tcp_loop(
+                    listener,
+                    Some(tokio_rustls::TlsAcceptor::from(tls)),
+                    Arc::new(cfg),
+                    handler,
+                    stop_rx,
+                    Arc::clone(&stats),
+                ));
+                Ok(Self {
+                    bound: DohBound::Tcp(local_addr),
+                    stop,
+                    task,
+                    stats,
+                })
+            }
+            (DohBind::Tcp(addr), None) => {
+                let listener = crate::tcp::listen(*addr, cfg.interface.as_deref())?;
+                let local_addr = listener.local_addr()?;
+                let task = tokio::spawn(accept_tcp_loop(
+                    listener,
+                    None,
+                    Arc::new(cfg),
+                    handler,
+                    stop_rx,
+                    Arc::clone(&stats),
+                ));
+                Ok(Self {
+                    bound: DohBound::Tcp(local_addr),
+                    stop,
+                    task,
+                    stats,
+                })
+            }
+            #[cfg(unix)]
+            (DohBind::Unix { path, mode }, None) => {
+                let (listener, guard) = bind_unix(path, *mode)?;
+                let bound = DohBound::Unix(path.clone());
+                let task = tokio::spawn(accept_unix_loop(
+                    listener,
+                    guard,
+                    Arc::new(cfg),
+                    handler,
+                    stop_rx,
+                    Arc::clone(&stats),
+                ));
+                Ok(Self {
+                    bound,
+                    stop,
+                    task,
+                    stats,
+                })
+            }
+            #[cfg(unix)]
+            (DohBind::Unix { .. }, Some(_)) => Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "a unix socket DoH listener cannot use TLS",
+            )),
+        }
     }
 
-    pub fn local_addr(&self) -> SocketAddr {
-        self.local_addr
+    /// Where this listener is bound (TCP address or Unix socket path).
+    pub fn bound(&self) -> &DohBound {
+        &self.bound
+    }
+
+    /// The TCP socket address, or `None` for a Unix socket listener.
+    pub const fn socket_addr(&self) -> Option<SocketAddr> {
+        self.bound.socket_addr()
     }
 
     pub fn stats_handle(&self) -> Arc<DohStats> {
@@ -259,15 +576,16 @@ impl DohServer {
     }
 
     /// Stops accepting; open connections finish their requests (graceful HTTP shutdown).
+    /// For a Unix socket listener, the socket file is removed once accepting stops.
     pub async fn shutdown(self) {
         let _ = self.stop.send(true);
         let _ = self.task.await;
     }
 }
 
-async fn accept_loop<H: QueryHandler>(
+async fn accept_tcp_loop<H: QueryHandler>(
     listener: TcpListener,
-    acceptor: tokio_rustls::TlsAcceptor,
+    acceptor: Option<tokio_rustls::TlsAcceptor>,
     cfg: Arc<DohConfig>,
     handler: Arc<H>,
     mut stop: watch::Receiver<bool>,
@@ -293,7 +611,7 @@ async fn accept_loop<H: QueryHandler>(
             if stats.unlisted_peer_line.due(crate::log_line::now_ms()) {
                 // REQ: DNS-003 (ADR-194) — the reason as the counter labels it.
                 warn!(
-                    listener = %cfg.addr,
+                    listener = %cfg.bind,
                     %peer,
                     reason = "unlisted_peer",
                     "doh: closed a connection from an address this listener's trusted_proxies doesn't list (counted in wayline_doh_forwarded_refused_total; logged at most once a minute)"
@@ -317,7 +635,7 @@ async fn accept_loop<H: QueryHandler>(
         );
         let per_address = Arc::clone(&per_address);
         conns.spawn(async move {
-            serve_conn(
+            serve_tcp_conn(
                 stream,
                 peer,
                 acceptor,
@@ -334,10 +652,56 @@ async fn accept_loop<H: QueryHandler>(
     while conns.join_next().await.is_some() {}
 }
 
-async fn serve_conn<H: QueryHandler>(
+#[cfg(unix)]
+async fn accept_unix_loop<H: QueryHandler>(
+    listener: tokio::net::UnixListener,
+    guard: UnixSocketGuard,
+    cfg: Arc<DohConfig>,
+    handler: Arc<H>,
+    mut stop: watch::Receiver<bool>,
+    stats: Arc<DohStats>,
+) {
+    let slots = Arc::new(Semaphore::new(cfg.max_connections));
+    let per_address = crate::peer_limit::PeerLimit::new(cfg.max_connections_per_address);
+    let mut conns = tokio::task::JoinSet::new();
+    loop {
+        let accepted = tokio::select! {
+            _ = stop.changed() => break,
+            r = listener.accept() => r,
+        };
+        let Ok((stream, _)) = accepted else {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            continue;
+        };
+        let Ok(permit) = Arc::clone(&slots).try_acquire_owned() else {
+            stats.rejected.fetch_add(1, Ordering::Relaxed);
+            continue;
+        };
+        stats.accepted.fetch_add(1, Ordering::Relaxed);
+        let (cfg, handler, stop, stats) = (
+            Arc::clone(&cfg),
+            Arc::clone(&handler),
+            stop.clone(),
+            Arc::clone(&stats),
+        );
+        let per_address = Arc::clone(&per_address);
+        conns.spawn(async move {
+            serve_unix_conn(stream, cfg, handler, (stop, stats), &per_address).await;
+            drop(permit);
+        });
+        while conns.try_join_next().is_some() {}
+    }
+    // Close the listening socket and remove its path before draining open connections so a
+    // reload or shutdown frees the path immediately.
+    drop(listener);
+    drop(guard);
+    while conns.join_next().await.is_some() {}
+}
+
+async fn serve_tcp_conn<H: QueryHandler>(
     mut stream: TcpStream,
     mut peer: SocketAddr,
-    acceptor: tokio_rustls::TlsAcceptor,
+    acceptor: Option<tokio_rustls::TlsAcceptor>,
     cfg: Arc<DohConfig>,
     handler: Arc<H>,
     (stop, stats): (watch::Receiver<bool>, Arc<DohStats>),
@@ -354,22 +718,24 @@ async fn serve_conn<H: QueryHandler>(
             return;
         };
         match source {
-            // REQ: DNS-020 (ADR-194) — behind listed proxies the header must name a client:
-            // never an unspecified or a loopback address (source port 0 and an empty destination
-            // are fine).
+            // REQ: DNS-020 (ADR-194) — behind listed proxies or on a plain listener, the header
+            // must name a client: never an unspecified or a loopback address (source port 0 and
+            // an empty destination are fine).
             Source::Client(src)
-                if !cfg.behind_listed_proxies() || crate::forwarded::is_client(src.ip()) =>
+                if !cfg.strict_client_address() || crate::forwarded::is_client(src.ip()) =>
             {
                 peer = src;
             }
             // REQ: DNS-020 (ADR-039) — LOCAL, AF_UNSPEC and AF_UNIX keep the socket's address,
-            // as before; they are only counted (and logged for loopback). Not behind listed
-            // proxies (ADR-194).
-            Source::NoAddress(kind) if !cfg.behind_listed_proxies() => {
-                stats.proxy_no_address.note(kind, peer, cfg.addr);
+            // as before; they are only counted (and logged for loopback). Not on plain or
+            // listed-proxy listeners (ADR-194).
+            Source::NoAddress(kind) if !cfg.strict_client_address() => {
+                if let DohBind::Tcp(addr) = cfg.bind {
+                    stats.proxy_no_address.note(kind, peer, addr);
+                }
             }
-            // REQ: DNS-020 (ADR-194) — behind listed proxies: refused, and counted as a refusal
-            // only; `proxy_no_address` counts the connections that keep the socket's address.
+            // REQ: DNS-020 (ADR-194) — strict mode: refused, and counted as a refusal only;
+            // `proxy_no_address` counts the connections that keep the socket's address.
             refused => {
                 no_client_address(&cfg, &stats, refused_header(refused));
                 return;
@@ -377,48 +743,118 @@ async fn serve_conn<H: QueryHandler>(
         }
     }
     // REQ: DNS-003 (review 01 q2) — one client address can't hold every slot; the address is
-    // the client's, after the PROXY header.
+    // the client's, after the PROXY header (or the proxy's with `x_forwarded_for`).
     let Some(_place) = per_address.acquire(peer.ip()) else {
         stats.rejected_per_address.fetch_add(1, Ordering::Relaxed);
         return;
     };
-    let Ok(Ok(tls)) = timeout(cfg.handshake_timeout, acceptor.accept(stream)).await else {
-        stats.tls_failed.fetch_add(1, Ordering::Relaxed);
-        return;
-    };
-    let (sni_id, h2) = {
-        let conn = tls.get_ref().1;
-        (
-            // REQ: DNS-003 (ADR-194) — behind a proxy that names its clients in
-            // `X-Forwarded-For`, the SNI is the proxy's: client IDs come from the path only.
-            if cfg.x_forwarded_for {
-                None
-            } else {
-                conn.server_name().and_then(|s| cfg.tls.client_id(s))
-            },
-            conn.alpn_protocol() == Some(b"h2"),
+    if let Some(acceptor) = acceptor {
+        let Ok(Ok(tls)) = timeout(cfg.handshake_timeout, acceptor.accept(stream)).await else {
+            stats.tls_failed.fetch_add(1, Ordering::Relaxed);
+            return;
+        };
+        let (sni_id, h2) = {
+            let conn = tls.get_ref().1;
+            (
+                // REQ: DNS-003 (ADR-194) — behind a proxy that names its clients in
+                // `X-Forwarded-For`, the SNI is the proxy's: client IDs come from the path only.
+                if cfg.x_forwarded_for {
+                    None
+                } else {
+                    conn.server_name()
+                        .and_then(|s| cfg.tls.as_deref().and_then(|t| t.client_id(s)))
+                },
+                conn.alpn_protocol() == Some(b"h2"),
+            )
+        };
+        let ctx = Arc::new(Ctx {
+            handler,
+            cfg,
+            peer,
+            sni_id,
+            stats,
+            h2,
+            closing: Notify::new(),
+            watch: Arc::new(Watch::default()),
+        });
+        serve_http(TokioIo::new(tls), ctx, stop).await;
+    } else {
+        // REQ: DNS-003 (ADR-194) — plain HTTP/1.1 only; no TLS, no SNI client IDs, no h2c.
+        let ctx = Arc::new(Ctx {
+            handler,
+            cfg,
+            peer,
+            sni_id: None,
+            stats,
+            h2: false,
+            closing: Notify::new(),
+            watch: Arc::new(Watch::default()),
+        });
+        serve_http(TokioIo::new(stream), ctx, stop).await;
+    }
+}
+
+#[cfg(unix)]
+async fn serve_unix_conn<H: QueryHandler>(
+    mut stream: tokio::net::UnixStream,
+    cfg: Arc<DohConfig>,
+    handler: Arc<H>,
+    (stop, stats): (watch::Receiver<bool>, Arc<DohStats>),
+    per_address: &Arc<crate::peer_limit::PeerLimit>,
+) {
+    // Placeholder peer for `x_forwarded_for` over Unix (never reaches the pipeline: `answer_inner`
+    // always resolves the client from `X-Forwarded-For` or refuses with 403).
+    let mut peer = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
+    let _place = if cfg.proxy_protocol {
+        let Ok(Ok(source)) = timeout(
+            cfg.handshake_timeout,
+            crate::proxy::read_source(&mut stream),
         )
+        .await
+        else {
+            stats.proxy_rejected.fetch_add(1, Ordering::Relaxed);
+            return;
+        };
+        match source {
+            Source::Client(src) if crate::forwarded::is_client(src.ip()) => {
+                peer = src;
+            }
+            refused => {
+                no_client_address(&cfg, &stats, refused_header(refused));
+                return;
+            }
+        }
+        let Some(place) = per_address.acquire(peer.ip()) else {
+            stats.rejected_per_address.fetch_add(1, Ordering::Relaxed);
+            return;
+        };
+        Some(place)
+    } else {
+        // Unix socket with `x_forwarded_for`: there is no TCP peer address; `max_connections`
+        // bounds total proxy connections.
+        None
     };
+    // REQ: DNS-003 (ADR-194) — plain HTTP/1.1 only; no TLS, no SNI client IDs, no h2c.
     let ctx = Arc::new(Ctx {
         handler,
         cfg,
         peer,
-        sni_id,
+        sni_id: None,
         stats,
-        h2,
+        h2: false,
         closing: Notify::new(),
         watch: Arc::new(Watch::default()),
     });
-    serve_http(TokioIo::new(tls), ctx, stop).await;
+    serve_http(TokioIo::new(stream), ctx, stop).await;
 }
 
 /// Serves one connection's requests, over HTTP/2 or HTTP/1.1, until the client closes it, the
 /// listener stops, or the connection's watch ends it.
-async fn serve_http<H: QueryHandler>(
-    io: TokioIo<tokio_rustls::server::TlsStream<TcpStream>>,
-    ctx: Arc<Ctx<H>>,
-    mut stop: watch::Receiver<bool>,
-) {
+async fn serve_http<H, I>(io: TokioIo<I>, ctx: Arc<Ctx<H>>, mut stop: watch::Receiver<bool>)
+where
+    H: QueryHandler,
+    I: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
     let held = Arc::clone(&ctx);
     let cfg = Arc::clone(&ctx.cfg);
     let svc = hyper::service::service_fn(move |req| {
@@ -460,7 +896,11 @@ async fn serve_http<H: QueryHandler>(
             }
         }
     } else {
+        // REQ: DNS-020 (ADR-194) — a plain listener with PROXY v2 serves one request per
+        // connection so a proxy's connection pooling can never mix clients.
+        let one_request = cfg.is_plain() && cfg.proxy_protocol;
         let conn = hyper::server::conn::http1::Builder::new()
+            .keep_alive(!one_request)
             .header_read_timeout(cfg.handshake_timeout)
             .timer(hyper_util::rt::TokioTimer::new())
             .serve_connection(io, svc);
@@ -548,10 +988,10 @@ fn no_client_address(cfg: &DohConfig, stats: &DohStats, refused: Refused) {
     stats.no_client_address.fetch_add(1, Ordering::Relaxed);
     if stats.no_client_address_line.due(crate::log_line::now_ms()) {
         warn!(
-            listener = %cfg.addr,
+            listener = %cfg.bind,
             reason = "no_client_address",
             kind = refused.kind,
-            "doh: refused {}; a listener with trusted_proxies or x_forwarded_for never answers without the client's address (counted in wayline_doh_forwarded_refused_total; logged at most once a minute)",
+            "doh: refused {}; a plain_http, trusted_proxies or x_forwarded_for listener never answers without the client's address (counted in wayline_doh_forwarded_refused_total; logged at most once a minute)",
             refused.what
         );
     }

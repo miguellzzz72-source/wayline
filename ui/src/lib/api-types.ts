@@ -1860,6 +1860,34 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/listen-interfaces/default": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Set which network interfaces this node's DNS listeners bind to.
+         * @description The body holds `{ "interfaces": ["eth0", "tailscale0"] }` (empty = listen on all interfaces).
+         *     Applies to this node's wildcard DNS listeners (`0.0.0.0` / `[::]`) using Linux `SO_BINDTODEVICE`
+         *     and hot-reloads immediately; `[api]` is not changed so you cannot lock yourself out of the UI.
+         *     Node-local (never replicated across a cluster). Admins only.
+         */
+        put: operations["put_listen_interfaces"];
+        post?: never;
+        /**
+         * Go back to the config file's `[[listen]]` interface settings.
+         * @description Removes what the API or UI stored on this node, so `[[listen]]` in the config files (or the
+         *     default: all interfaces) applies again. 404 when nothing was stored.
+         */
+        delete: operations["delete_listen_interfaces"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/lists": {
         parameters: {
             query?: never;
@@ -2203,11 +2231,17 @@ export interface paths {
          * @description Newest first. Filters combine with AND: name (substring by default; `match=exact|suffix|
          *     glob|regex`), client, status, query type, response code, upstream, minimum latency, and
          *     time range. Pass `nextCursor` back as `cursor` for older rows. Example:
-         *     `GET /api/v1/queries?name=doubleclick&status=blocked&from=-1h&limit=50`. To keep what a
+         *     `GET /api/v1/queries?name=doubleclick&status=blocked&from=-1h&limit=50`. `client` is an address,
+         *     or the name of a configured device (the query log is searched at every address the device has,
+         *     up to 64: `?client=living-room-tv`), or a Kubernetes workload. To keep what a
          *     filter does NOT match, add `nameNot`, `clientNot`, `statusNot`, `qtypeNot`, or `rcodeNot`
          *     (`=true`): `?name=doubleclick&nameNot=true&from=-1h` is every query in the last hour whose
          *     name does not contain `doubleclick`. A negated search reads every block the time range and
-         *     the other filters leave, so give a time range or another filter on a long log.
+         *     the other filters leave, so give a time range or another filter on a long log. A row of a
+         *     device recognized by client ID shows the device's name as `clientName`, with `byClientId`
+         *     true, and the address the query came from as `client`: only for a row this node wrote (not
+         *     one another node shipped here), and not at query-log privacy level 2 and above; searching
+         *     by such a device's name isn't available yet.
          */
         get: operations["queries"];
         put?: never;
@@ -2845,6 +2879,27 @@ export interface paths {
          *     snapshot. Cheap; suitable for health dashboards.
          */
         get: operations["system_info"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/system/interfaces": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Network interfaces on this node.
+         * @description Lists this node's network interfaces (`name`, `up`, `loopback`, and assigned IPv4/IPv6
+         *     addresses) so an administrator can pick which interfaces DNS listeners bind to.
+         */
+        get: operations["system_interfaces"];
         put?: never;
         post?: never;
         delete?: never;
@@ -4079,7 +4134,16 @@ export interface components {
             /** @description Highest priority first. */
             groups: string[];
             /**
-             * @description Where `effectiveGroups` comes from: `device`, `network`, or `default`.
+             * @description REQ: FLT-005, AGT-004 (ADR-220) — set when the groups that apply depend on the site of the
+             *     node that answers (groups with `nodes`, and the device has no groups of its own): the
+             *     groups at each site a group names, and, without a `site`, at any other. `effectiveGroups`
+             *     is then empty, and a token restricted to a group sees the device only when every one of
+             *     these has that group.
+             */
+            groupsBySite?: components["schemas"]["SiteGroups"][];
+            /**
+             * @description Where `effectiveGroups` comes from: `device`, `network`, `default`, or `site` (it depends
+             *     on the site of the node that answers: see `groupsBySite`).
              * @example network
              */
             groupsFrom?: string;
@@ -4155,7 +4219,8 @@ export interface components {
             /**
              * Format: int64
              * @description Distinct clients in the last closed 5-minute slot, every node together (null when not
-             *     available).
+             *     available or when the newest recorded slot is older than three 5-minute slots). An
+             *     estimate (standard error at most 3.25 %); present as "about N" past a dozen or so.
              */
             active?: number | null;
             /**
@@ -4170,12 +4235,28 @@ export interface components {
             masked: boolean;
             note?: components["schemas"]["Coded"] | null;
             /**
+             * @description REQ: OBS-041 (ADR-227) — true when `active` or `peak` is a lower bound ("at least N")
+             *     rather than an estimate of the full union (e.g. a capped, partial, or lossy slot, a
+             *     missing node or older peer, thinned sets, count-only summary merge, mixed keys, or 7 days
+             *     with two or more nodes).
+             */
+            orMore?: boolean;
+            /**
              * Format: int64
              * @description The most in any slot of the range.
              */
             peak?: number | null;
-            /** @description A node saw 4,096 clients or more in a slot: show the count as "4,096 or more". */
+            /**
+             * @description A node's per-client table reached its 4,096-client cap and refused a client in a slot of
+             *     the range.
+             */
             saturated: boolean;
+            /**
+             * Format: int64
+             * @description REQ: OBS-041 (ADR-227) — width of each client-count window in seconds: `300` (5-minute
+             *     slots) for 1 h, 6 h, and 24 h; `3600` (hour counts) for 7 d.
+             */
+            windowSeconds?: number;
         };
         /** @description One health check with a plain-language fix when it fails. */
         ClusterCheck: {
@@ -5104,6 +5185,11 @@ export interface components {
             /** @description Highest priority first. */
             groups: string[];
             /**
+             * @description REQ: FLT-005 (ADR-220) — when the group depends on the site (and the device has none of its
+             *     own), the groups at each site a group names and at any other, whichever `site` was asked.
+             */
+            groupsBySite?: components["schemas"]["SiteGroups"][];
+            /**
              * @description `client_id`, `edns_mac`, `neighbor_mac` (a MAC the kernel's table gave, or the request),
              *     `router_mac` (a MAC a router reported, this node's or another full member's),
              *     `kubernetes`, `ip`, `cidr`, or `default`.
@@ -5122,6 +5208,12 @@ export interface components {
              *     member's router). Withheld with `mac`.
              */
             macFrom?: string | null;
+            /**
+             * @description REQ: FLT-005, FLT-013 (ADR-220) — the site `groups` are for, when groups have `nodes`: the
+             *     request's `site`, else this node's own.
+             * @example home1
+             */
+            site?: string | null;
             workload?: components["schemas"]["ExplainWorkload"] | null;
         };
         ExplainFilter: {
@@ -5337,6 +5429,15 @@ export interface components {
             /** @description Networks (CIDRs) whose devices belong to this group (ADR-050). */
             networks: string[];
             /**
+             * @description REQ: FLT-005 (ADR-220) — the sites the group applies at, each as `site:<name>`: with
+             *     `networks`, only at those sites; with none, it is those sites' default group. Empty: every
+             *     site.
+             * @example [
+             *       "site:home1"
+             *     ]
+             */
+            nodes?: string[];
+            /**
              * Format: int64
              * @description Blocking is paused for this group until then (Unix seconds).
              */
@@ -5478,7 +5579,9 @@ export interface components {
              *     `sync_lag`, `list_failing`, `list_stale`, `rate_limited`, `servfail_rate`, `disk_full`,
              *     `slo_burn`, `probe_failing`, `cert_expiring`, `cert_expired`, `cluster_pinned`,
              *     `rollout_stuck`, `kubernetes_stale`, `history_unavailable` (a node's history store fails:
-             *     degraded, never severe).
+             *     degraded, never severe), `site_differs` (a node's groups follow the site it announced, not
+             *     the one `[cluster] site` says now), `site_empty` (`WAYLINE_CLUSTER_SITE` is empty, or unset
+             *     where a site is required: the node uses its `[cluster] site`).
              * @example upstream_down
              */
             code: string;
@@ -5895,7 +5998,16 @@ export interface components {
                 /** @description Highest priority first. */
                 groups: string[];
                 /**
-                 * @description Where `effectiveGroups` comes from: `device`, `network`, or `default`.
+                 * @description REQ: FLT-005, AGT-004 (ADR-220) — set when the groups that apply depend on the site of the
+                 *     node that answers (groups with `nodes`, and the device has no groups of its own): the
+                 *     groups at each site a group names, and, without a `site`, at any other. `effectiveGroups`
+                 *     is then empty, and a token restricted to a group sees the device only when every one of
+                 *     these has that group.
+                 */
+                groupsBySite?: components["schemas"]["SiteGroups"][];
+                /**
+                 * @description Where `effectiveGroups` comes from: `device`, `network`, `default`, or `site` (it depends
+                 *     on the site of the node that answers: see `groupsBySite`).
                  * @example network
                  */
                 groupsFrom?: string;
@@ -6085,6 +6197,15 @@ export interface components {
                 /** @description Networks (CIDRs) whose devices belong to this group (ADR-050). */
                 networks: string[];
                 /**
+                 * @description REQ: FLT-005 (ADR-220) — the sites the group applies at, each as `site:<name>`: with
+                 *     `networks`, only at those sites; with none, it is those sites' default group. Empty: every
+                 *     site.
+                 * @example [
+                 *       "site:home1"
+                 *     ]
+                 */
+                nodes?: string[];
+                /**
                  * Format: int64
                  * @description Blocking is paused for this group until then (Unix seconds).
                  */
@@ -6209,6 +6330,24 @@ export interface components {
                 records: components["schemas"]["RecordInput"][];
                 /** @description `file` (read-only here) or `api`. */
                 source: string;
+            }[];
+            /** @description Cluster nodes that couldn't be read, for federated reads (CLU-002). */
+            missingNodes?: string[];
+        };
+        /** @description A list wrapper used by every collection endpoint. */
+        Items_NetworkInterface: {
+            items: {
+                /** @description IPv4 and IPv6 addresses currently assigned to the interface. */
+                addrs?: string[];
+                /** @description Whether this is a loopback interface (`IFF_LOOPBACK`). */
+                loopback: boolean;
+                /**
+                 * @description Linux interface name (`eth0`, `br-lan`, `tailscale0`, `lo`).
+                 * @example eth0
+                 */
+                name: string;
+                /** @description Whether the interface is administratively UP (`IFF_UP`). */
+                up: boolean;
             }[];
             /** @description Cluster nodes that couldn't be read, for federated reads (CLU-002). */
             missingNodes?: string[];
@@ -6538,8 +6677,7 @@ export interface components {
                 /**
                  * @description For clients (REQ: OBS-001, API-010; ADR-218): a device recognized by client ID, counted
                  *     under its name whatever address its queries came from. `key` is then the device's name
-                 *     (give it as `client`); the query log, which keeps those addresses, can't be searched by it
-                 *     yet.
+                 *     (give it as `client`); the query log can't be searched by that name yet (its rows show it).
                  */
                 byClientId?: boolean;
                 byStatus?: components["schemas"]["ClientStatusCounts"] | null;
@@ -7127,6 +7265,23 @@ export interface components {
          * @enum {string}
          */
         NameMatch: "substring" | "exact" | "suffix" | "glob" | "regex";
+        /**
+         * @description REQ: DNS-001 (ADR-236) — one network interface on this host, for selecting which interfaces
+         *     DNS listeners bind to.
+         */
+        NetworkInterface: {
+            /** @description IPv4 and IPv6 addresses currently assigned to the interface. */
+            addrs?: string[];
+            /** @description Whether this is a loopback interface (`IFF_LOOPBACK`). */
+            loopback: boolean;
+            /**
+             * @description Linux interface name (`eth0`, `br-lan`, `tailscale0`, `lo`).
+             * @example eth0
+             */
+            name: string;
+            /** @description Whether the interface is administratively UP (`IFF_UP`). */
+            up: boolean;
+        };
         /** @description A new display: its link's code, shown only in this response. */
         NewDisplay: {
             /**
@@ -7718,10 +7873,18 @@ export interface components {
              */
             answers: (number | null)[];
             /**
-             * @description REQ: OBS-041 — distinct clients per bucket, every node together without counting a
-             *     device twice; null where nothing is recorded (see `signals.clients`).
+             * @description REQ: OBS-041 (ADR-227) — distinct clients per bucket (an estimate, standard error at most
+             *     3.25 %): merged across nodes without counting a device twice for ranges of 24 hours or
+             *     less (5-minute slots, repeated across the 5 one-minute buckets of a 1-hour view); over
+             *     7 days, hour counts (a lower bound with two or more nodes). Null where nothing is recorded
+             *     or for the open slot (see `signals.clients`).
              */
             clients: (number | null)[];
+            /**
+             * @description REQ: OBS-041 (ADR-227) — parallel to `clients`: true where that bucket's count is a lower
+             *     bound ("at least N") rather than an estimate of the full union.
+             */
+            clientsOrMore?: boolean[];
             /**
              * @description Latency percentiles of the bucket's answers, estimated as in `signals.latency` (null
              *     without answers).
@@ -8030,10 +8193,18 @@ export interface components {
         /** @description A page of query-log rows, newest first. */
         QueryPage: {
             /**
-             * @description REQ: FLT-017 — `client` named a Kubernetes workload that held more than 64 pod
-             *     addresses in the window: only the newest 64 were searched.
+             * @description REQ: FLT-017, OBS-003 — `client` named a Kubernetes workload that held more than 64 pod
+             *     addresses in the window (only the newest 64 were searched), or a device looked up at more
+             *     than 64 addresses (only the first 64 were).
              */
             clientTruncated?: boolean;
+            /**
+             * @description REQ: OBS-003, CLU-002 (ADR-229) — `client` named a device that no node that answered has an
+             *     address to search at. The route answers 404 for it (the nodes' flags are merged with AND, so
+             *     one node with an address makes the page its rows); the flag is on a page only when nodes
+             *     are missing too, and the page is then empty.
+             */
+            clientUnresolved?: boolean;
             items: components["schemas"]["QueryRow"][];
             /** @description Cluster nodes that couldn't be read (CLU-002: partial results, never a hang). */
             missingNodes?: string[];
@@ -8046,12 +8217,25 @@ export interface components {
         QueryRow: {
             /** Format: int32 */
             answers: number;
-            /** @description Client address. */
+            /**
+             * @description REQ: OBS-001, API-010 (ADR-231) — `clientName` is a configured device that has a client ID,
+             *     found from this node's history of which device each number was: only for a row read from this
+             *     node's own query log (not a row another node shipped here), and not at query-log privacy
+             *     level 2 and above. A row older than the history, or from before the device had an ID, is not
+             *     named this way (it shows the address's name, if any). Absent when false.
+             */
+            byClientId?: boolean;
+            /**
+             * @description The address the query came from (for a device recognized by client ID behind a proxy or a
+             *     tunnel, the proxy's or the tunnel's).
+             */
             client: string;
             /**
              * @description The name shown for the client: a configured device's name, else what the router or mDNS
              *     reports for the address (or a Kubernetes workload's `namespace/kind/name`). Only a
              *     configured device's name works in a quick rule's `devices`; use the address for the others.
+             *     With `byClientId`, the device recognized by client ID that the query was recognized as, found
+             *     from this node's history of which device each number was; `client` stays the address.
              */
             clientName?: string | null;
             /** @description The client's primary group. */
@@ -8522,6 +8706,19 @@ export interface components {
              */
             undetermined: number;
         };
+        /**
+         * @description REQ: FLT-005 (ADR-220) — the groups a device gets at one site: the one a node of that site
+         *     announces (`[cluster] site` as it was when the node created or joined the cluster).
+         */
+        SiteGroups: {
+            /** @description Highest priority first. */
+            groups: string[];
+            /**
+             * @description The site; absent: any other site, one that no group's `nodes` names.
+             * @example home1
+             */
+            site?: string | null;
+        };
         /** @description REQ: OBS-027 — who and what spent an objective's error budget. */
         SloAttribution: {
             budget: components["schemas"]["AttributionBudget"];
@@ -8965,8 +9162,7 @@ export interface components {
             /**
              * @description For clients (REQ: OBS-001, API-010; ADR-218): a device recognized by client ID, counted
              *     under its name whatever address its queries came from. `key` is then the device's name
-             *     (give it as `client`); the query log, which keeps those addresses, can't be searched by it
-             *     yet.
+             *     (give it as `client`); the query log can't be searched by that name yet (its rows show it).
              */
             byClientId?: boolean;
             byStatus?: components["schemas"]["ClientStatusCounts"] | null;
@@ -10031,7 +10227,7 @@ export interface operations {
                     "application/json": components["schemas"]["Problem"];
                 };
             };
-            /** @description `client_id_device_unsupported`: a `client` condition names a device recognized by client ID (the query log keeps the addresses its queries came from); `client_id_given`: a client ID was given. */
+            /** @description `client_id_device_unsupported`: a `client` condition names a device recognized by client ID (the query log can't be read by such a name yet); `client_id_given`: a client ID was given. */
             422: {
                 headers: {
                     [name: string]: unknown;
@@ -11271,7 +11467,7 @@ export interface operations {
                     "application/json": components["schemas"]["Problem"];
                 };
             };
-            /** @description `privacy_level`: the query log's privacy level hides devices; `client_id_device_unsupported`: a device recognized by client ID (the query log keeps the addresses its queries came from); `client_id_given`: a client ID was given (a device is given by its name). */
+            /** @description `privacy_level`: the query log's privacy level hides devices; `client_id_device_unsupported`: a device recognized by client ID (the query log can't be read by such a name yet); `client_id_given`: a client ID was given (a device is given by its name). */
             422: {
                 headers: {
                     [name: string]: unknown;
@@ -12422,6 +12618,14 @@ export interface operations {
                 qtype?: string;
                 /** @description The client's MAC address (default: from the neighbor table). */
                 mac?: string;
+                /**
+                 * @description REQ: FLT-005, FLT-013 (ADR-220) — the site of the node that would answer: a group with
+                 *     `nodes` applies at its sites only, so the same address can be in another group at another
+                 *     site. Default: this node's own site (the answer says which, and the groups of every site
+                 *     when they differ).
+                 * @example home1
+                 */
+                site?: string;
             };
             header?: never;
             path?: never;
@@ -13121,6 +13325,143 @@ export interface operations {
             };
             /** @description `kubernetes_disabled`: no node watches the Kubernetes API. */
             409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    put_listen_interfaces: {
+        parameters: {
+            query?: {
+                /** @description Validate and report the change without applying it. */
+                dryRun?: boolean;
+                /**
+                 * @description REQ: OBS-024 — with `dryRun=true`: replay the query log over this window (`24h`,
+                 *     `7d`; at most 7 days; `true` for `[simulate] default_window`) and report what the
+                 *     change would have done to those queries (`simulation`). `auto`: only when
+                 *     `[simulate] plans_by_default` is on.
+                 */
+                simulate?: string;
+                /**
+                 * @description REQ: OBS-024 — where the simulated window ends: RFC 3339 or relative (`-24h`).
+                 *     Default now.
+                 */
+                simulateUntil?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": Record<string, never>;
+            };
+        };
+        responses: {
+            /** @description Applied (or, with dryRun, what would change). */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConfigChange"];
+                };
+            };
+            /** @description The Idempotency-Key was used for another request, or its first request is still running (`change_in_progress`, with `Retry-After`: retry shortly for its answer). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The configuration changed since the If-Match version: re-read it and retry. */
+            412: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description An interface name is invalid or does not exist on this node. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Too many configuration changes are running at once (`Retry-After`: retry shortly). */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    delete_listen_interfaces: {
+        parameters: {
+            query?: {
+                /** @description Validate and report the change without applying it. */
+                dryRun?: boolean;
+                /**
+                 * @description REQ: OBS-024 — with `dryRun=true`: replay the query log over this window (`24h`,
+                 *     `7d`; at most 7 days; `true` for `[simulate] default_window`) and report what the
+                 *     change would have done to those queries (`simulation`). `auto`: only when
+                 *     `[simulate] plans_by_default` is on.
+                 */
+                simulate?: string;
+                /**
+                 * @description REQ: OBS-024 — where the simulated window ends: RFC 3339 or relative (`-24h`).
+                 *     Default now.
+                 */
+                simulateUntil?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The result. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConfigChange"];
+                };
+            };
+            /** @description Nothing was changed through the API: the file's listeners are in effect already. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The Idempotency-Key was used for another request, or its first request is still running (`change_in_progress`, with `Retry-After`: retry shortly for its answer). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Too many configuration changes are running at once (`Retry-After`: retry shortly). */
+            503: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -13898,9 +14239,16 @@ export interface operations {
                  */
                 nameNot?: boolean;
                 /**
-                 * @description Client IP address. A device recognized by client ID, given by its name, is refused with
-                 *     the reason (`client_id_device_unsupported`: the query log keeps the addresses its queries
-                 *     came from); a client ID itself too (`client_id_given`).
+                 * @description Client IP address, the name of a configured device (every address it is looked up at, up
+                 *     to 64: all of its single-address keys, else, for a device named only by its MAC, where that
+                 *     MAC is recognized now), or a Kubernetes workload (`namespace/kind/name`). With `group`, only
+                 *     a device in that group is found by its name. A device that no node has an address to search
+                 *     at (a network alone, or a MAC recognized nowhere now) is a 404; at query-log privacy level 2
+                 *     and above every device's name is a 422 (`privacy_level`). A device recognized by client ID
+                 *     (keyed: an `id:` key and no wide network) can't be given by its name yet: that is refused
+                 *     with the reason (`client_id_device_unsupported`; `privacy_level` at privacy level 2 and
+                 *     above), and its rows show its name in `clientName` (`byClientId`) and the address the query
+                 *     came from in `client`. A client ID itself is refused too (`client_id_given`).
                  */
                 client?: string;
                 /** @description Keep the rows from every client except `client`. Needs `client`. Default: false. */
@@ -13977,7 +14325,16 @@ export interface operations {
                     "application/json": components["schemas"]["Problem"];
                 };
             };
-            /** @description `client_id_device_unsupported`: `client` names a device recognized by client ID (the query log keeps the addresses its queries came from); `client_id_given`: a client ID was given. */
+            /** @description `client` names a device that no node has an address to search at (named by a network alone, or by a MAC recognized nowhere now). */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description `client_id_device_unsupported`: `client` names a device recognized by client ID (the query log can't be read by such a name yet: its rows show the device's name, and the address each query came from); `client_id_given`: a client ID was given; `privacy_level`: `client` names a device and the query log's privacy level (2 and above) hides clients, where no row is named. */
             422: {
                 headers: {
                     [name: string]: unknown;
@@ -14062,7 +14419,7 @@ export interface operations {
                     "application/json": components["schemas"]["Problem"];
                 };
             };
-            /** @description `client_id_device_unsupported`: `client` names a device recognized by client ID (the stream shows the addresses its queries came from); `client_id_given`: a client ID was given. */
+            /** @description `client_id_device_unsupported`: `client` names a device recognized by client ID (the stream shows the addresses its queries came from, not the device's name); `client_id_given`: a client ID was given. */
             422: {
                 headers: {
                     [name: string]: unknown;
@@ -15114,7 +15471,7 @@ export interface operations {
                     "application/json": components["schemas"]["Problem"];
                 };
             };
-            /** @description `privacy_level`: the privacy level hides devices; `client_id_device_unsupported`: a device recognized by client ID (its flow is read from the query log, which keeps the addresses its queries came from); `client_id_given`: a client ID was given. */
+            /** @description `privacy_level`: the privacy level hides devices; `client_id_device_unsupported`: a device recognized by client ID (its flow is read from the query log, which can't be read by such a name yet); `client_id_given`: a client ID was given. */
             422: {
                 headers: {
                     [name: string]: unknown;
@@ -15607,6 +15964,26 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["SystemInfo"];
+                };
+            };
+        };
+    };
+    system_interfaces: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description This node's network interfaces. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Items_NetworkInterface"];
                 };
             };
         };

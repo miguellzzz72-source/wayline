@@ -224,6 +224,10 @@ enum Read {
     MonitoringParts {
         q: wayline_api::health_overview::parts::PartQuery,
     },
+    /// REQ: CLU-008 (GitHub issue #176) — the primary's cluster nodes and newest config sequence
+    /// so a replica can show sibling replicas it does not link to directly (manual failover,
+    /// ephemeral pods).
+    ClusterNodes,
 }
 
 /// The reads that change the answering node: operational actions a user asked for on the
@@ -390,6 +394,10 @@ fn answer(b: &dyn Backend, r: Read) -> Result<Vec<u8>, String> {
             // row is read: a peer's plan isn't trusted to be small.
             q.check(b.now_unix_seconds())?;
             serde_json::to_vec(&b.health_overview_part(&q).map_err(text)?)
+        }
+        Read::ClusterNodes => {
+            let v = b.cluster();
+            serde_json::to_vec(&(v.newest_config_seq, v.nodes))
         }
     }
     .map_err(|e| e.to_string())
@@ -1063,7 +1071,7 @@ impl Federated {
                 Err(_) => missing.push(self.own_label()),
             }
         }
-        let mut page = federation::merge_queries(pages, limit, &prev);
+        let mut page = federation::merge_queries(pages, limit, &prev, to_us);
         name_rows(&mut page.items, |ip| self.local.client_name(ip));
         missing.sort();
         missing.dedup();
@@ -1496,8 +1504,20 @@ impl Backend for Federated {
     ) -> Result<wayline_api::model::PromotePlan, Problem> {
         self.local.promote_plan(req)
     }
+    // REQ: CLU-008 (GitHub issue #176) — a replica merges sibling nodes from the primary's view
+    // so members it doesn't link to directly appear with their real state (`via primary`). Falls
+    // back to this node's own view when the primary is unreachable or older.
     fn cluster(&self) -> ClusterView {
-        self.local.cluster()
+        let mut local = self.local.cluster();
+        if !self.cluster.is_primary()
+            && let Some(primary) = self.cluster.reachable_primary()
+            && let Some(Ok(body)) = self.call_one(&primary, &Read::ClusterNodes, VERSION_DEADLINE)
+            && let Ok((seq, nodes)) =
+                serde_json::from_slice::<(u64, Vec<wayline_api::model::ClusterNode>)>(&body)
+        {
+            crate::cluster::merge_primary_siblings(&mut local, seq, nodes);
+        }
+        local
     }
     fn git_hook(&self, signature: Option<String>, body: Vec<u8>) -> Result<(), Problem> {
         self.local.git_hook(signature, body)
@@ -2000,9 +2020,9 @@ impl Backend for Federated {
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
                     .push(self.own_label());
-                federation::merge_queries(pages, limit, &prev)
+                federation::merge_queries(pages, limit, &prev, to_us)
             }
-            None => federation::merge_queries(pages, limit, &prev),
+            None => federation::merge_queries(pages, limit, &prev, to_us),
         };
         name_rows(&mut page.items, |ip| self.local.client_name(ip));
         Ok(page)
@@ -2027,9 +2047,21 @@ impl Backend for Federated {
     fn groups(&self) -> Vec<GroupInfo> {
         self.local.groups()
     }
+    // REQ: OBS-025, CLU-002, CLU-004 (ADR-229) — the cluster's devices say no more than `clients`
+    // does: this node's own backend gives the lookups, and `clients` takes them. Implemented here
+    // so the trait's default is never what answers a cluster read, and so the guard over federating
+    // calls (derived from what this type implements) sees a call of it that is not in `blocking`.
+    fn clients_and_lookups(
+        &self,
+    ) -> (
+        Vec<ClientInfo>,
+        Option<std::collections::HashMap<String, Vec<String>>>,
+    ) {
+        (self.clients(), None)
+    }
     // REQ: OBS-025 — each named device with the cluster's most confident identity.
     fn clients(&self) -> Vec<ClientInfo> {
-        let mut rows = self.local.clients();
+        let (mut rows, looked_up) = self.local.clients_and_lookups();
         let merged: std::collections::HashMap<String, wayline_api::model::DeviceIdentity> = self
             .identities()
             .into_iter()
@@ -2037,10 +2069,15 @@ impl Backend for Federated {
             .collect();
         for r in &mut rows {
             let better = merged_identity(r, &merged, || {
-                // REQ: FLT-006, OBS-025, CLU-002 (ADR-211) — where this node looks the device up by
-                // name (for a device named only by its MAC: where the MAC table recognizes it now).
-                // `self.local`: this node's own backend, never the federating `identity` (CLU-004).
-                self.local.identity(&r.name).ok().map(|i| i.client)
+                // REQ: FLT-006, OBS-025, CLU-002 (ADR-211, ADR-229) — where this node looks the device
+                // up by name (for a device named only by its MAC: where the MAC table recognizes it
+                // now), as the one read of the devices gave it, which has no identity there: its
+                // first address. A backend that does not say is asked (`self.local`: this node's own
+                // backend, never the federating `identity`, CLU-004).
+                match &looked_up {
+                    Some(at) => at.get(&r.name).and_then(|a| a.first().cloned()),
+                    None => self.local.identity(&r.name).ok().map(|i| i.client),
+                }
             });
             if better.is_some() {
                 r.identity = better;
@@ -2294,6 +2331,13 @@ impl Backend for Federated {
         q: &wayline_api::health_overview::parts::PartQuery,
     ) -> Result<wayline_api::health_overview::parts::OverviewPart, Problem> {
         self.local.health_overview_part(q)
+    }
+    // REQ: OBS-041 (ADR-227) — local node's client sets for its own overview part.
+    fn client_sets(
+        &self,
+        q: &wayline_api::health_overview::parts::ClientSetsQuery,
+    ) -> Option<wayline_api::health_overview::parts::PartClients> {
+        self.local.client_sets(q)
     }
     // REQ: OPS-010 (ADR-118) — maintenance is the node's own state: a request for another
     // node goes to that node over the cluster channel (not to the primary).
@@ -2730,6 +2774,9 @@ impl Backend for Federated {
         }
         rows
     }
+    fn network_interfaces(&self) -> Vec<wayline_api::model::NetworkInterface> {
+        self.local.network_interfaces()
+    }
     // REQ: OBS-033 (ADR-133) — each node keeps its own markers: every node's, labelled,
     // newest first.
     fn annotations(
@@ -2982,7 +3029,11 @@ impl Backend for Federated {
         self.local.rules()
     }
     // REQ: CLU-002 — a replica forwards configuration writes to the primary (T5.7).
+    // REQ: DNS-001 (ADR-236) — `ListenInterfaces` is node-local and always applies to this node.
     fn write_managed(&self, w: ManagedWrite) -> BoxFuture<Result<ConfigChange, Problem>> {
+        if w.kind == wayline_api::ManagedKind::ListenInterfaces {
+            return self.local.write_managed(w);
+        }
         match self.write_route() {
             WriteRoute::Primary(primary) => Box::pin(crate::forward::managed(
                 Arc::clone(&self.cluster),
@@ -3009,6 +3060,9 @@ impl Backend for Federated {
     // answer, this node's own view. (Before: the trait's default, an empty list, so every
     // editor said "None yet" on a cluster node; owner report 2026-10-09.)
     fn config_entries(&self, kind: Option<&str>) -> Vec<wayline_api::model::ConfigEntry> {
+        if kind == Some("listen_interfaces") {
+            return self.local.config_entries(kind);
+        }
         if !self.cluster.is_primary()
             && let Some(primary) = self.cluster.reachable_primary()
             && let Some(Ok(body)) = self.call_one(
@@ -3018,8 +3072,13 @@ impl Backend for Federated {
                 },
                 VERSION_DEADLINE,
             )
-            && let Ok(v) = serde_json::from_slice::<Vec<wayline_api::model::ConfigEntry>>(&body)
+            && let Ok(mut v) =
+                serde_json::from_slice::<Vec<wayline_api::model::ConfigEntry>>(&body)
         {
+            if kind.is_none() {
+                v.retain(|e| e.kind != "listen_interfaces");
+                v.extend(self.local.config_entries(Some("listen_interfaces")));
+            }
             return v;
         }
         self.local.config_entries(kind)
@@ -3313,6 +3372,7 @@ mod mac_only_clients_tests {
             source: "api".into(),
             effective_groups: Vec::new(),
             groups_from: "default".into(),
+            groups_by_site: Vec::new(),
             kind: None,
             identity,
         }
@@ -3380,6 +3440,10 @@ mod mac_only_clients_tests {
         rows: Vec<ClientInfo>,
         ids: Vec<DeviceIdentity>,
         by_name: HashMap<String, String>,
+        /// Whether it says where it looked each device up (`clients_and_lookups`), as the node's own
+        /// backend does; and how many times `identity` was asked.
+        says: bool,
+        asked: std::sync::atomic::AtomicUsize,
     }
 
     impl Backend for Local {
@@ -3413,7 +3477,18 @@ mod mac_only_clients_tests {
         fn identities(&self) -> Vec<DeviceIdentity> {
             self.ids.clone()
         }
+        fn clients_and_lookups(&self) -> (Vec<ClientInfo>, Option<HashMap<String, Vec<String>>>) {
+            let lookups = self.says.then(|| {
+                self.by_name
+                    .iter()
+                    .map(|(name, at)| (name.clone(), vec![at.clone()]))
+                    .collect()
+            });
+            (self.rows.clone(), lookups)
+        }
         fn identity(&self, client: &str) -> Result<DeviceIdentity, Problem> {
+            self.asked
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let at = self.by_name.get(client).map_or(client, String::as_str);
             Ok(crate::identify::unavailable(at, "not_seen"))
         }
@@ -3426,32 +3501,43 @@ mod mac_only_clients_tests {
     }
 
     // Through the cluster's own read: a device named only by its MAC that this node hasn't seen
-    // asking gets the identity worked out at the address this node recognizes it at by name.
+    // asking gets the identity worked out at the address this node recognizes it at by name. A
+    // backend that says where it looked each device up (the node's own does, with the read of the
+    // devices) is never asked again, device by device; one that doesn't is asked, as before.
     #[test]
     fn clu_002_the_federated_clients_page_looks_a_mac_only_device_up_by_name() {
-        let dir = tempfile::tempdir().unwrap();
-        let id = wayline_cluster::node::Identity::init(
-            dir.path(),
-            "home",
-            vec!["https://127.0.0.1:1".into()],
-            "k8s",
-        )
-        .unwrap();
-        let local = Local {
-            rows: vec![row("laptop", &[MAC], None), row("printer", &[MAC], None)],
-            ids: vec![guess("10.0.0.9", "Laptop", 0.8)],
-            by_name: HashMap::from([("laptop".to_owned(), "10.0.0.9".to_owned())]),
-        };
-        let fed = Federated::new(Arc::new(local), Cluster::new(id, "0.1.0"));
-        let rows = fed.clients();
-        let of = |name: &str| {
-            rows.iter()
-                .find(|r| r.name == name)
-                .and_then(|r| r.identity.as_ref())
-                .and_then(|i| i.product.clone())
-        };
-        assert_eq!(of("laptop"), Some("Laptop".into()));
-        assert_eq!(of("printer"), None, "recognized nowhere now");
+        for says in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let id = wayline_cluster::node::Identity::init(
+                dir.path(),
+                "home",
+                vec!["https://127.0.0.1:1".into()],
+                "k8s",
+            )
+            .unwrap();
+            let local = Arc::new(Local {
+                rows: vec![row("laptop", &[MAC], None), row("printer", &[MAC], None)],
+                ids: vec![guess("10.0.0.9", "Laptop", 0.8)],
+                by_name: HashMap::from([("laptop".to_owned(), "10.0.0.9".to_owned())]),
+                says,
+                asked: std::sync::atomic::AtomicUsize::new(0),
+            });
+            let fed = Federated::new(Arc::clone(&local) as Shared, Cluster::new(id, "0.1.0"));
+            let rows = fed.clients();
+            let of = |name: &str| {
+                rows.iter()
+                    .find(|r| r.name == name)
+                    .and_then(|r| r.identity.as_ref())
+                    .and_then(|i| i.product.clone())
+            };
+            assert_eq!(of("laptop"), Some("Laptop".into()), "says {says}");
+            assert_eq!(of("printer"), None, "recognized nowhere now (says {says})");
+            assert_eq!(
+                local.asked.load(std::sync::atomic::Ordering::Relaxed),
+                if says { 0 } else { 2 },
+                "says {says}"
+            );
+        }
     }
 }
 
@@ -4333,6 +4419,7 @@ mod name_tests {
             ts_unix_micros: 1,
             client: client.into(),
             client_name: name.map(str::to_owned),
+            by_client_id: false,
             group: None,
             name: "example.com".into(),
             qtype: "A".into(),
@@ -4375,6 +4462,35 @@ mod name_tests {
             2,
             "each address is looked up once; text that isn't one, never"
         );
+    }
+
+    // REQ: OBS-003, API-010 (ADR-231) — the name a newer peer put on a row of a device recognized
+    // by client ID (found from that node's own history) stays as it came, with `byClientId`: the
+    // entry node's name for the proxy's address never replaces it.
+    #[test]
+    fn obs_003_a_newer_peers_device_name_is_kept_by_the_entry_node() {
+        let mut rows = vec![QueryRow {
+            by_client_id: true,
+            ..row("10.0.0.1", Some("phone-a"))
+        }];
+        name_rows(&mut rows, |_| Some("the-proxy".to_owned()));
+        assert_eq!(rows[0].client_name.as_deref(), Some("phone-a"));
+        assert!(rows[0].by_client_id);
+    }
+
+    // REQ: OBS-003, OBS-001 (ADR-231, ADR-040) — the entry node names a peer's rows by their address
+    // alone. This test can't fail for the history: a row of the API carries no `client_ref`, and the
+    // entry node's history is read in `search_dir`, for its own directory only, so the property is by
+    // construction. What it pins is that `name_rows` takes an address, and nothing else, to name a
+    // row with: the proxy's row from a peer stays unnamed and untagged.
+    #[test]
+    fn obs_003_a_peers_rows_reach_the_entry_node_named_by_address_alone() {
+        let mut rows = vec![row("10.0.0.1", None)];
+        name_rows(&mut rows, |ip| {
+            (ip == IpAddr::from([10, 0, 0, 20])).then(|| "tv".to_owned())
+        });
+        assert_eq!(rows[0].client_name, None);
+        assert!(!rows[0].by_client_id);
     }
 }
 
@@ -4928,6 +5044,7 @@ mod bridge_tests {
                 scanned: wayline_api::model::ScanStats::default(),
                 missing_nodes: Vec::new(),
                 client_truncated: false,
+                client_unresolved: false,
             })
         }
         fn explain(&self, _: &ExplainParams) -> Result<Explanation, Problem> {
@@ -5101,6 +5218,92 @@ mod bridge_tests {
         crate::api_backend::ApiBackend { src: Arc::new(src) }
     }
 
+    /// A node's own backend over `dir` with the query log on, a device `tablet` named only by its
+    /// MAC, and the MAC table holding the device at `entry` (a kernel entry), if any.
+    fn tablet_backend(
+        dir: &std::path::Path,
+        entry: Option<IpAddr>,
+    ) -> crate::api_backend::ApiBackend {
+        let mut cfg: wayline_config::Config = wayline_config::Loader::new()
+            .toml_str(
+                "t.toml",
+                "[[group]]\nname = \"default\"\nlists = []\n\n[[client]]\nname = \"tablet\"\n\
+                 match = [\"00:11:22:33:44:55\"]\ngroups = [\"default\"]\n",
+            )
+            .env(Vec::<(String, String)>::new())
+            .load()
+            .unwrap()
+            .config;
+        cfg.node.data_dir = wayline_config::SafeString::new(dir.to_str().unwrap()).unwrap();
+        let mut src = crate::http::tests::sources_in(dir);
+        src.qlog = Some(Arc::new(wayline_store::qlog::Stats::default()));
+        src.file_config = arc_swap::ArcSwap::from_pointee(cfg.clone());
+        src.config = arc_swap::ArcSwap::from_pointee(cfg.clone());
+        let src = Arc::new(src);
+        src.pipeline.reload(
+            Arc::new(wayline_upstream::Router::default()),
+            crate::pipeline::Policy {
+                allowed: crate::pipeline::Policy::open().allowed,
+                ..crate::pipeline::Policy::from_config(&cfg, wayline_policy::LocalData::default())
+            },
+        );
+        if let Some(ip) = entry {
+            src.pipeline
+                .neighbors
+                .replace([(ip, [0x00, 0x11, 0x22, 0x33, 0x44, 0x55])]);
+        }
+        crate::api_backend::ApiBackend { src }
+    }
+
+    // REQ: OBS-003, CLU-002 (ADR-229) — a search by the name of a device named only by its MAC, in a
+    // cluster. The kernel's MAC entries are per network segment, so a node that does not see the MAC
+    // has not failed: its answer is an empty page that says it had no address, and no node is listed
+    // as missing. The page is the rows of the nodes that did have one; only where no node that
+    // answered had an address does the page say so (`clientUnresolved`: the route's 404).
+    #[test]
+    fn obs_003_a_node_that_does_not_see_the_mac_is_not_missing_from_a_name_search() {
+        let unresolved = |p: &QueryPage| {
+            serde_json::to_value(p).unwrap()["clientUnresolved"]
+                .as_bool()
+                .unwrap_or(false)
+        };
+        let ten7: IpAddr = "10.0.0.7".parse().unwrap();
+        let params = QueryParams {
+            client: Some("tablet".into()),
+            ..QueryParams::default()
+        };
+        for (mine_sees, peer_sees) in [(true, false), (false, true), (false, false)] {
+            let (mine, theirs) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+            write_log(&mine.path().join("qlog"), "mine", 5, 0);
+            write_log(&theirs.path().join("qlog"), "theirs", 7, 1);
+            let peer = Arc::new(tablet_backend(theirs.path(), peer_sees.then_some(ten7)));
+            let handler: RpcHandler = Arc::new(move |_peer, _kind, body| {
+                let b = Arc::clone(&peer);
+                Box::pin(async move {
+                    let r = serde_json::from_slice::<Read>(&body).map_err(|e| e.to_string())?;
+                    tokio::task::spawn_blocking(move || answer(b.as_ref(), r))
+                        .await
+                        .map_err(|e| e.to_string())?
+                })
+            });
+            let n = two_nodes_answering(handler);
+            let _in = n.rt.enter();
+            let local = Arc::new(tablet_backend(mine.path(), mine_sees.then_some(ten7)));
+            let fed = Federated::new(local, Arc::clone(&n.fed.cluster));
+            let page = fed.queries(&params, 0, 0, 100).unwrap();
+            let what = format!("this node sees it: {mine_sees}, the peer: {peer_sees}");
+            let prefix = |p: &str| page.items.iter().filter(|r| r.name.starts_with(p)).count();
+            assert_eq!(
+                (prefix("mine"), prefix("theirs")),
+                (if mine_sees { 5 } else { 0 }, if peer_sees { 7 } else { 0 }),
+                "{what}"
+            );
+            assert!(fed.missing_nodes().is_empty(), "{what}");
+            assert!(page.missing_nodes.is_empty(), "{what}");
+            assert_eq!(unresolved(&page), !(mine_sees || peer_sees), "{what}");
+        }
+    }
+
     // REQ: OBS-028, CLU-007 (ADR-219, GitHub issue #131) — a Compare finding opens the query log
     // with `scope=node:<id>`: that node's rows over the whole window, wherever they are kept, and
     // nobody else's. A node in ship mode keeps only the part it hasn't delivered yet (about five
@@ -5221,9 +5424,16 @@ mod bridge_tests {
     }
 
     fn ship_pair(older: bool) -> ShipPair {
+        ship_pair_with(older, [(5, 0), (6, 1), (7, 2)])
+    }
+
+    /// As [`ship_pair`], with `logs` giving the rows of the buffer, of the primary's own log and of
+    /// what this node shipped: how many, and the second (after midnight two days ago) the first is
+    /// written at (see [`write_log`]).
+    fn ship_pair_with(older: bool, logs: [(u64, u64); 3]) -> ShipPair {
         let (mine, theirs) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-        write_log(&mine.path().join("qlog"), "buffer", 5, 0);
-        write_log(&theirs.path().join("qlog"), "primary", 6, 1);
+        write_log(&mine.path().join("qlog"), "buffer", logs[0].0, logs[0].1);
+        write_log(&theirs.path().join("qlog"), "primary", logs[1].0, logs[1].1);
         let b = Arc::new(backend_in(theirs.path()));
         let handler: RpcHandler = Arc::new(move |_peer, _kind, body| {
             let b = Arc::clone(&b);
@@ -5256,7 +5466,12 @@ mod bridge_tests {
         });
         let n = two_nodes_answering(handler);
         let me = n.fed.cluster.identity.meta.node_id.clone();
-        write_log(&theirs.path().join("qlog-nodes").join(&me), "shipped", 7, 2);
+        write_log(
+            &theirs.path().join("qlog-nodes").join(&me),
+            "shipped",
+            logs[2].0,
+            logs[2].1,
+        );
         let fed = Arc::new(Federated::new(
             Arc::new(backend_in(mine.path())),
             Arc::clone(&n.fed.cluster),
@@ -5266,6 +5481,136 @@ mod bridge_tests {
             fed,
             me,
             _dirs: (mine, theirs),
+        }
+    }
+
+    /// How the rows of three logs (rows, first second: see [`ship_pair_with`]) lie in time: a log's
+    /// rows are 3 s apart and each log starts at its own residue mod 3, so no two rows share a
+    /// time; a log written `FAR` later is wholly newer than the others. The newest rows come from
+    /// every log in turn, or all from one, whichever it is.
+    fn arrangements() -> [(&'static str, [(u64, u64); 3]); 5] {
+        const FAR: u64 = 7_200;
+        [
+            ("interleaved", [(5, 0), (6, 1), (7, 2)]),
+            ("the first log is newest", [(5, FAR), (6, 1), (7, 2)]),
+            ("the second log is newest", [(5, 0), (6, FAR + 1), (7, 2)]),
+            ("the third log is newest", [(5, 0), (6, 1), (7, FAR + 2)]),
+            (
+                "the first log is oldest",
+                [(5, 0), (6, FAR + 1), (7, FAR + 2)],
+            ),
+        ]
+    }
+
+    /// The time of every row of a read, `limit` rows a page, each page after the cursor the one
+    /// before gave: a page is at most `limit` rows and the walk ends.
+    fn walk_times(limit: usize, mut read: impl FnMut(Option<String>) -> QueryPage) -> Vec<u64> {
+        let (mut seen, mut cursor) = (Vec::new(), None::<String>);
+        for _ in 0..100 {
+            let page = read(cursor.take());
+            assert!(page.items.len() <= limit, "{} rows", page.items.len());
+            seen.extend(page.items.iter().map(|r| r.ts_unix_micros));
+            match page.next_cursor {
+                Some(c) => cursor = Some(c),
+                None => return seen,
+            }
+        }
+        panic!("the walk doesn't end: {seen:?}");
+    }
+
+    /// The time of every row of `page` (one page of everything), newest first and all different.
+    fn all_times(page: &QueryPage, rows: usize, what: &str) -> Vec<u64> {
+        let t: Vec<u64> = page.items.iter().map(|r| r.ts_unix_micros).collect();
+        assert_eq!(t.len(), rows, "{what}: every row in one page");
+        assert!(page.next_cursor.is_none(), "{what}: nothing after it");
+        assert!(t.windows(2).all(|w| w[0] > w[1]), "{what}: newest first");
+        t
+    }
+
+    // REQ: CLU-007, CLU-002 (ADR-055) — a node that keeps the logs other nodes shipped to it pages
+    // them with its own log by one cursor, and lists every row once, newest first, whichever log has
+    // the newest rows and however few rows a page holds. Before: a log with no row in the first page
+    // was taken as finished, and its rows were never listed.
+    #[test]
+    fn clu_007_paging_a_nodes_own_and_shipped_logs_lists_every_row_once() {
+        for (what, logs) in arrangements() {
+            let dir = tempfile::tempdir().unwrap();
+            let node = |id: &str| dir.path().join("qlog-nodes").join(id);
+            write_log(&dir.path().join("qlog"), "own", logs[0].0, logs[0].1);
+            write_log(&node("aa11"), "first", logs[1].0, logs[1].1);
+            write_log(&node("bb22"), "second", logs[2].0, logs[2].1);
+            let b = backend_in(dir.path());
+            let read = |limit: usize, cursor: Option<String>| {
+                let q = QueryParams {
+                    cursor,
+                    ..QueryParams::default()
+                };
+                b.queries(&q, 0, 0, limit).unwrap()
+            };
+            let every = all_times(&read(1000, None), 18, what);
+            for limit in [1, 2, 3, 5, 17, 18] {
+                assert_eq!(
+                    walk_times(limit, |c| read(limit, c)),
+                    every,
+                    "{what}: {limit} rows a page"
+                );
+            }
+        }
+    }
+
+    // REQ: CLU-007, CLU-002 — the log of a cluster, paged by one cursor from a node that keeps its
+    // own log, and the primary, which keeps its own and what the first shipped to it: every row
+    // once, newest first, whichever node has the newest rows and however few rows a page holds.
+    #[test]
+    fn clu_007_paging_the_clusters_log_lists_every_row_once() {
+        for (what, logs) in arrangements() {
+            let p = ship_pair_with(false, logs);
+            let _in = p.n.rt.enter();
+            let read = |limit: usize, cursor: Option<String>| {
+                let q = QueryParams {
+                    cursor,
+                    ..QueryParams::default()
+                };
+                p.fed.queries(&q, 0, 0, limit).unwrap()
+            };
+            let every = all_times(&read(1000, None), 18, what);
+            for limit in [1, 2, 4, 18] {
+                assert_eq!(
+                    walk_times(limit, |c| read(limit, c)),
+                    every,
+                    "{what}: {limit} rows a page"
+                );
+            }
+        }
+    }
+
+    // REQ: OBS-028, CLU-007, CLU-002 (ADR-219) — the rows of one node (`node:local`), its buffer and
+    // what it shipped to the primary, paged by one cursor: every row once, newest first, whichever
+    // of the two has the newest rows and however few rows a page holds.
+    #[test]
+    fn clu_007_paging_one_nodes_rows_lists_every_row_once() {
+        for (what, logs) in arrangements() {
+            let p = ship_pair_with(false, logs);
+            let _in = p.n.rt.enter();
+            let read = |limit: usize, cursor: Option<String>| {
+                let q = QueryParams {
+                    scope: Some("node:local".to_owned()),
+                    cursor,
+                    ..QueryParams::default()
+                };
+                p.fed
+                    .node_queries("node:local", &q, 0, 0, limit)
+                    .expect("a cluster reads a node's scope itself")
+                    .unwrap()
+            };
+            let every = all_times(&read(1000, None), 12, what);
+            for limit in [1, 2, 3, 12] {
+                assert_eq!(
+                    walk_times(limit, |c| read(limit, c)),
+                    every,
+                    "{what}: {limit} rows a page"
+                );
+            }
         }
     }
 

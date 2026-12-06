@@ -17,6 +17,11 @@
 pub mod agg;
 pub mod anomaly;
 pub mod client_id;
+pub mod client_key;
+pub mod client_slots;
+#[cfg(test)]
+mod client_slots_tests;
+pub mod clients;
 pub mod dga;
 pub mod event;
 #[cfg(test)]

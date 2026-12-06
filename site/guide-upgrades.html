@@ -83,6 +83,7 @@ sudo wayline self-update --to 0.8.0 --restart    # one version (older ones too)<
       <ul>
         <li>It verifies the signature with the release key built into the binary and checks the binary's SHA-256, test-runs the download, swaps it in atomically, and keeps the previous binary as <code>wayline.old</code>.</li>
         <li><b>Or re-run the installer:</b> <code>sudo sh install.sh</code> upgrades the binary in place. When <code>/etc/wayline/wayline.toml</code> already exists it asks no guided questions and upgrades; your config is kept. One question can still come, in a terminal: if systemd-resolved is running with its stub listener on, it asks whether to turn the stub off (<code>--disable-resolved-stub</code> answers it in advance; without a terminal systemd-resolved is left as it is).</li>
+        <li><b>OpenWrt (manual binary install):</b> avoid <code>wayline self-update</code>—it assumes <code>systemd</code> for <code>--restart</code> and keeps a second copy of the binary on flash. Verify the new binary on a workstation, copy it over, and restart the <code>procd</code> service (<a href="https://github.com/miguellzzz72-source/wayline/blob/main/docs/openwrt.md#updating">OpenWrt upgrade steps</a>).</li>
       </ul>
     </div>
 

@@ -57,6 +57,12 @@ enum Behave {
     /// Reads the n-th stream's query and resets the stream with `DOQ_UNSPECIFIED_ERROR` (5),
     /// RFC 9250 §4.3; answers the others.
     ResetStream(u32),
+    /// Reads every stream's query and resets it with error 5 (sign of life without DNS answer).
+    ResetEveryStream,
+    /// Waits `Duration` after reading each query before answering (live transport, slow answers).
+    SlowAnswer(Duration),
+    /// Reads and ACKs every stream, then never sends a DNS answer (live transport, silent app).
+    AckNeverAnswer,
     /// Stops (`STOP_SENDING`) and resets every stream with error 5 as it arrives; its stream
     /// window is 8 bytes, so the client is still writing the query when the stop comes.
     StopEveryStream,
@@ -156,9 +162,19 @@ fn doq_server(c: &Cert, behave: Behave, hold: Option<Arc<Notify>>) -> Server {
                         let Ok(data) = recv.read_to_end(70_000).await else {
                             return;
                         };
-                        if behave == Behave::ResetStream(nth) {
+                        if behave == Behave::ResetStream(nth) || behave == Behave::ResetEveryStream
+                        {
                             let _ = send.reset(quinn::VarInt::from_u32(5));
                             return;
+                        }
+                        if behave == Behave::AckNeverAnswer {
+                            // Keep the stream alive without answering so QUIC ACKs flow normally.
+                            tokio::time::sleep(Duration::from_secs(30)).await;
+                            let _ = send;
+                            return;
+                        }
+                        if let Behave::SlowAnswer(delay) = behave {
+                            tokio::time::sleep(delay).await;
                         }
                         let msg = &data[2..];
                         if msg[..2] != [0, 0] {
@@ -719,4 +735,327 @@ async fn ups_002_doq_a_longer_timeout_gives_the_handshake_that_long() {
     assert!(r.is_ok(), "{r:?}");
     let s = up.connections().snapshot();
     assert_eq!((s.opened, s.open_failed), (1, 0));
+}
+
+/// REQ: UPS-008 (ADR-235) — a DoQ connection whose idle timer expires while a query went
+/// unanswered is counted as `unanswered`, not `idle`.
+#[tokio::test]
+async fn ups_008_doq_idle_timeout_with_unanswered_query_is_counted_unanswered() {
+    let c = cert();
+    let srv = doq_server(&c, Behave::Answer, None);
+    let down = Arc::new(AtomicBool::new(false));
+    let relay = udp_relay(srv.addr, Arc::clone(&down)).await;
+    let up = upstream_idle(&c, relay, Duration::from_millis(400));
+    assert!(ask(&up).await.is_ok());
+
+    down.store(true, Ordering::SeqCst);
+    let _ = up.exchange(&question(), Duration::from_secs(3)).await;
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            closed(&up, Close::Unanswered) == 1
+        })
+        .await,
+        "silent idle timeout with an unanswered query is counted unanswered: {:?}",
+        up.connections().snapshot()
+    );
+    assert_eq!(closed(&up, Close::Idle), 0);
+}
+
+/// REQ: UPS-008 (ADR-235) — a quiet DoQ connection whose queries were all answered still closes
+/// as `idle`, never `unanswered` (negative test N5).
+#[tokio::test]
+async fn ups_008_doq_quiet_idle_timeout_stays_idle() {
+    let c = cert();
+    let srv = doq_server(&c, Behave::Answer, None);
+    let up = upstream_idle(&c, srv.addr, Duration::from_millis(250));
+    assert!(ask(&up).await.is_ok());
+
+    assert!(
+        wait_until(Duration::from_secs(3), || closed(&up, Close::Idle) == 1).await,
+        "quiet idle timeout stays idle: {:?}",
+        up.connections().snapshot()
+    );
+    assert_eq!(closed(&up, Close::Unanswered), 0);
+
+    // Next query after idle close opens a second connection cleanly.
+    assert!(ask(&up).await.is_ok());
+    assert_eq!(up.connections().snapshot().opened, 2);
+}
+
+/// REQ: UPS-002, UPS-008 (ADR-235) — a blackholed DoQ connection is evicted on transport
+/// silence, replaced for in-flight queries, counted as `unanswered`, and keeps the breaker closed.
+#[tokio::test]
+async fn ups_002_doq_a_silent_connection_is_evicted_and_replaced() {
+    let c = cert();
+    let srv = doq_server(&c, Behave::Answer, None);
+    let down = Arc::new(AtomicBool::new(false));
+    let relay = udp_relay(srv.addr, Arc::clone(&down)).await;
+    let up = Arc::new(upstream(&c, relay));
+    assert!(ask(&up).await.is_ok());
+    assert_eq!(srv.seen.conns.load(Ordering::SeqCst), 1);
+
+    down.store(true, Ordering::SeqCst);
+    let r1 = up.exchange(&question(), Duration::from_millis(300)).await;
+    assert!(matches!(r1, Err(ExchangeError::Timeout)), "{r1:?}");
+    tokio::time::sleep(Duration::from_millis(800)).await;
+
+    let inflight = {
+        let up = Arc::clone(&up);
+        tokio::spawn(async move { up.exchange(&question(), Duration::from_secs(6)).await })
+    };
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let r2 = up.exchange(&question(), Duration::from_millis(300)).await;
+    assert!(matches!(r2, Err(ExchangeError::Timeout)), "{r2:?}");
+    down.store(false, Ordering::SeqCst);
+
+    let inflight_res = inflight.await.unwrap();
+    assert!(
+        inflight_res.is_ok(),
+        "in-flight query retried on replacement: {inflight_res:?}"
+    );
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            closed(&up, Close::Unanswered) == 1
+        })
+        .await,
+        "evicted connection counted as unanswered: {:?}",
+        up.connections().snapshot()
+    );
+    assert_eq!(
+        srv.seen.conns.load(Ordering::SeqCst),
+        2,
+        "replacement connection opened"
+    );
+    assert_eq!(up.connections().snapshot().opened, 2);
+    assert!(up.connections().snapshot().retried >= 1);
+    assert_eq!(
+        up.health.snapshot().breaker,
+        wayline_upstream::health::Breaker::Closed
+    );
+}
+
+/// REQ: UPS-002, UPS-006, UPS-008 (ADR-235) — when the breaker opens with cause `consecutive` on
+/// a silent DoQ connection, the connection is evicted so the half-open probe opens a fresh one.
+#[tokio::test]
+async fn ups_002_doq_breaker_opening_evicts_silent_connection_for_probe() {
+    let c = cert();
+    let srv = doq_server(&c, Behave::Answer, None);
+    let down = Arc::new(AtomicBool::new(false));
+    let relay = udp_relay(srv.addr, Arc::clone(&down)).await;
+    let up = upstream(&c, relay);
+    assert!(ask(&up).await.is_ok());
+
+    down.store(true, Ordering::SeqCst);
+    for _ in 0..3 {
+        let r = up.exchange(&question(), Duration::from_millis(150)).await;
+        assert!(matches!(r, Err(ExchangeError::Timeout)), "{r:?}");
+    }
+    assert_eq!(
+        up.health.snapshot().breaker,
+        wayline_upstream::health::Breaker::Open
+    );
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            closed(&up, Close::Unanswered) == 1
+        })
+        .await,
+        "breaker opening evicted the silent connection: {:?}",
+        up.connections().snapshot()
+    );
+    assert_eq!(up.connections().snapshot().live, 0);
+
+    down.store(false, Ordering::SeqCst);
+    assert!(ask(&up).await.is_ok());
+    assert_eq!(srv.seen.conns.load(Ordering::SeqCst), 2);
+}
+
+/// REQ: UPS-002, UPS-008 (ADR-235) — live transport with slow answers (hedged short timeout)
+/// receives ACKs and keeps the connection open (negative test N1).
+#[tokio::test]
+async fn ups_002_doq_slow_answers_keep_the_connection() {
+    let c = cert();
+    let srv = doq_server(&c, Behave::SlowAnswer(Duration::from_millis(600)), None);
+    let up = upstream(&c, srv.addr);
+    up.set_doq_evict_timings(Duration::from_millis(100), Duration::from_millis(200));
+
+    // Warm the connection first with a patient query.
+    assert!(ask(&up).await.is_ok());
+    assert_eq!(up.connections().snapshot().opened, 1);
+
+    for _ in 0..5 {
+        let r = up.exchange(&question(), Duration::from_millis(100)).await;
+        assert!(matches!(r, Err(ExchangeError::Timeout)), "{r:?}");
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let s = up.connections().snapshot();
+    assert_eq!(s.opened, 1, "slow answers must not evict: {s:?}");
+    assert_eq!(closed(&up, Close::Unanswered), 0, "{s:?}");
+    assert!(up.health.snapshot().failures >= 5);
+}
+
+/// REQ: UPS-002, UPS-008 (ADR-235) — live transport whose server ACKs streams but never answers
+/// keeps the connection open (negative test N2, distinguishes transport silence from app stall).
+#[tokio::test]
+async fn ups_002_doq_acked_unanswered_streams_keep_the_connection() {
+    let c = cert();
+    let srv = doq_server(&c, Behave::AckNeverAnswer, None);
+    let up = upstream(&c, srv.addr);
+    up.set_doq_evict_timings(Duration::from_millis(100), Duration::from_millis(200));
+
+    for _ in 0..5 {
+        let r = up.exchange(&question(), Duration::from_millis(150)).await;
+        assert!(matches!(r, Err(ExchangeError::Timeout)), "{r:?}");
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let s = up.connections().snapshot();
+    assert_eq!(s.opened, 1, "ACKing server must not be evicted: {s:?}");
+    assert_eq!(closed(&up, Close::Unanswered), 0, "{s:?}");
+}
+
+/// REQ: UPS-002, UPS-008 (ADR-235) — overlapping timeouts count once and do not evict a
+/// connection that answers afterwards (negative test N3).
+#[tokio::test]
+async fn ups_002_doq_overlapping_timeouts_do_not_evict() {
+    let c = cert();
+    let srv = doq_server(&c, Behave::Answer, None);
+    let down = Arc::new(AtomicBool::new(false));
+    let relay = udp_relay(srv.addr, Arc::clone(&down)).await;
+    let up = Arc::new(upstream(&c, relay));
+    up.set_doq_evict_timings(Duration::from_millis(50), Duration::from_millis(200));
+    assert!(ask(&up).await.is_ok());
+
+    down.store(true, Ordering::SeqCst);
+    let q = question();
+    let (r1, r2, r3) = tokio::join!(
+        up.exchange(&q, Duration::from_millis(200)),
+        up.exchange(&q, Duration::from_millis(250)),
+        up.exchange(&q, Duration::from_millis(300)),
+    );
+    assert!(matches!(r1, Err(ExchangeError::Timeout)), "{r1:?}");
+    assert!(matches!(r2, Err(ExchangeError::Timeout)), "{r2:?}");
+    assert!(matches!(r3, Err(ExchangeError::Timeout)), "{r3:?}");
+
+    down.store(false, Ordering::SeqCst);
+    assert!(ask(&up).await.is_ok());
+    let s = up.connections().snapshot();
+    assert_eq!(s.opened, 1, "overlapping timeouts must not evict: {s:?}");
+    assert_eq!(closed(&up, Close::Unanswered), 0, "{s:?}");
+}
+
+/// REQ: UPS-002, UPS-008 (ADR-235) — server stream resets are a sign of life, keep the
+/// connection open, and let a subsequent idle close stay `idle` rather than `unanswered` (N4).
+#[tokio::test]
+async fn ups_002_doq_server_stream_resets_keep_the_connection() {
+    let c = cert();
+    let srv = doq_server(&c, Behave::ResetEveryStream, None);
+    let up = upstream_idle(&c, srv.addr, Duration::from_millis(250));
+    up.set_doq_evict_timings(Duration::from_millis(50), Duration::from_millis(200));
+
+    for _ in 0..3 {
+        let r = up.exchange(&question(), Duration::from_millis(300)).await;
+        assert!(matches!(r, Err(ExchangeError::Io(_))), "{r:?}");
+    }
+    let s = up.connections().snapshot();
+    assert_eq!(s.opened, 1, "stream resets keep the connection: {s:?}");
+    assert_eq!(closed(&up, Close::Unanswered), 0, "{s:?}");
+    assert!(
+        wait_until(Duration::from_secs(3), || closed(&up, Close::Idle) == 1).await,
+        "after server resets, idle close stays idle (record_life ran): {:?}",
+        up.connections().snapshot()
+    );
+    assert_eq!(closed(&up, Close::Unanswered), 0);
+}
+
+async fn trigger_silent_evict(
+    up: &Upstream,
+    srv: &Server,
+    down: &Arc<AtomicBool>,
+    target_conns: u32,
+    target_unanswered: u64,
+) -> Instant {
+    down.store(false, Ordering::SeqCst);
+    let waiter = tokio::spawn({
+        let down = Arc::clone(down);
+        let seen = Arc::clone(&srv.seen);
+        async move {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+            while seen.conns.load(Ordering::SeqCst) < target_conns
+                && tokio::time::Instant::now() < deadline
+            {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+            down.store(true, Ordering::SeqCst);
+        }
+    });
+    let _ = up.exchange(&question(), Duration::from_millis(80)).await;
+    let _ = waiter.await;
+    assert_eq!(srv.seen.conns.load(Ordering::SeqCst), target_conns);
+
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while closed(up, Close::Unanswered) < target_unanswered {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for unanswered={target_unanswered}: {:?}",
+            up.connections().snapshot()
+        );
+        let _ = up.exchange(&question(), Duration::from_millis(70)).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    Instant::now()
+}
+
+/// REQ: UPS-002, UPS-008 (ADR-235) — evictions are rate-limited per upstream and double their
+/// cooldown while silent replacements fail to answer, then reset after an answer (test R1).
+#[tokio::test]
+async fn ups_002_doq_eviction_rate_limit_doubles_backoff() {
+    let c = cert();
+    // Server accepts handshakes, then delays answers 500 ms so the test can drop packets right
+    // after each handshake before any DNS answer returns on that connection.
+    let srv = doq_server(&c, Behave::SlowAnswer(Duration::from_millis(500)), None);
+    let down = Arc::new(AtomicBool::new(false));
+    let relay = udp_relay(srv.addr, Arc::clone(&down)).await;
+    let up = upstream(&c, relay);
+    up.set_doq_evict_timings(Duration::from_millis(100), Duration::from_millis(350));
+
+    let t1 = trigger_silent_evict(&up, &srv, &down, 1, 1).await;
+    let t2 = trigger_silent_evict(&up, &srv, &down, 2, 2).await;
+    let t3 = trigger_silent_evict(&up, &srv, &down, 3, 3).await;
+
+    let gap12 = t2.saturating_duration_since(t1);
+    let gap23 = t3.saturating_duration_since(t2);
+    assert!(
+        gap12 >= Duration::from_millis(300),
+        "eviction #2 must wait at least base interval (~350 ms), got {gap12:?}"
+    );
+    assert!(
+        gap23 >= Duration::from_millis(620),
+        "eviction #3 must wait doubled interval (~700 ms), got {gap23:?} (gap12={gap12:?})"
+    );
+
+    // An answer on the replacement connection resets the eviction backoff back to base_interval
+    // (350 ms) instead of the doubled 1,400 ms wait from `t3`: total time from `t3` must stay
+    // well below 1,400 ms (cannot pass if backoff failed to reset).
+    down.store(false, Ordering::SeqCst);
+    assert!(ask(&up).await.is_ok());
+    assert_eq!(srv.seen.conns.load(Ordering::SeqCst), 4);
+    let t_reset_start = Instant::now();
+    down.store(true, Ordering::SeqCst);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while closed(&up, Close::Unanswered) < 4 {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for post-answer eviction: {:?}",
+            up.connections().snapshot()
+        );
+        let _ = up.exchange(&question(), Duration::from_millis(70)).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let t4 = Instant::now();
+    let since_t3 = t4.saturating_duration_since(t3);
+    let since_answer = t4.saturating_duration_since(t_reset_start);
+    assert!(
+        since_t3 < Duration::from_millis(1250) && since_answer < Duration::from_millis(700),
+        "backoff should have reset after an answer (since_t3={since_t3:?}, since_answer={since_answer:?})"
+    );
 }

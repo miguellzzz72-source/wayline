@@ -19,6 +19,11 @@ struct Fake {
     map_taken: std::sync::atomic::AtomicBool,
     /// REQ: OBS-010 (ADR-179) — each managed write's name and whether an admin made it.
     by_admin: Mutex<Vec<(String, bool)>>,
+    /// REQ: AGT-004, FLT-005 (ADR-220, ADR-231) — the configured devices `GET /api/v1/clients` lists
+    /// (one with an `id:` key is a device recognized by client ID), and how many times the list was
+    /// read.
+    devices: Mutex<Vec<ClientInfo>>,
+    client_reads: std::sync::atomic::AtomicUsize,
 }
 
 /// The one finding the fake reports.
@@ -201,6 +206,7 @@ impl Backend for Fake {
             ts_unix_micros: from_us,
             client: "192.168.1.20".into(),
             client_name: None,
+            by_client_id: false,
             group: None,
             name: name.into(),
             qtype: "A".into(),
@@ -226,6 +232,8 @@ impl Backend for Fake {
             scanned: ScanStats::default(),
             missing_nodes: Vec::new(),
             client_truncated: false,
+            // REQ: OBS-003 (ADR-229) — a device no node has an address for.
+            client_unresolved: q.client.as_deref() == Some("ghost"),
         })
     }
     fn tail(
@@ -241,6 +249,7 @@ impl Backend for Fake {
             ts_unix_micros: 1_791_072_000_000_000,
             client: "192.168.1.20".into(),
             client_name: Some("tablet".into()),
+            by_client_id: false,
             group: Some("kids".into()),
             name: "ads.example.com".into(),
             qtype: "A".into(),
@@ -277,6 +286,8 @@ impl Backend for Fake {
                 device: None,
                 identified_by: "default".into(),
                 groups: vec!["default".into()],
+                site: None,
+                groups_by_site: Vec::new(),
                 workload: None,
             },
             outcome: "resolved".into(),
@@ -319,7 +330,23 @@ impl Backend for Fake {
         Vec::new()
     }
     fn clients(&self) -> Vec<ClientInfo> {
-        Vec::new()
+        self.client_reads
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.devices
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+    fn client_id_device(&self, client: &str) -> Option<(IpAddr, String)> {
+        self.devices
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .find(|d| {
+                d.name.eq_ignore_ascii_case(client.trim())
+                    && d.matches.iter().any(|m| m.starts_with("id:"))
+            })
+            .map(|d| (IpAddr::V6(std::net::Ipv6Addr::LOCALHOST), d.name.clone()))
     }
     fn upstreams(&self) -> Vec<UpstreamInfo> {
         Vec::new()
@@ -989,6 +1016,101 @@ async fn obs_016_slo_over_http() {
     assert_eq!(s, StatusCode::BAD_REQUEST);
 }
 
+/// A configured device recognized by client ID (`id:` key), in `groups` and, when it has none of
+/// its own, in the `effective` ones.
+fn id_device(name: &str, groups: &[&str], effective: &[&str]) -> ClientInfo {
+    ClientInfo {
+        name: name.to_owned(),
+        matches: vec![format!("id:fake-{name}")],
+        groups: groups.iter().map(|g| (*g).to_owned()).collect(),
+        source: "file".to_owned(),
+        effective_groups: effective.iter().map(|g| (*g).to_owned()).collect(),
+        groups_from: "device".to_owned(),
+        groups_by_site: Vec::new(),
+        kind: None,
+        identity: None,
+    }
+}
+
+// REQ: AGT-004, API-010 (ADR-231) — what a group-restricted token's `client` costs doesn't say
+// whether it names a device: the device list (a read of every node in a cluster) is read once for a
+// device in its group, a device outside it and a string that is no device alike, and not at all
+// for an address or a client ID (refused first); an unrestricted token never reads it. The status
+// of a device outside the group is the status of a string that is no device, on `/queries` and on
+// `/stats/top`.
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn agt_004_a_restricted_tokens_client_costs_one_device_list_read_whatever_it_names() {
+    let (app, fake) = app();
+    fake.devices.lock().unwrap().extend([
+        id_device("dev-a", &["adults", "kids"], &["adults", "kids"]),
+        id_device("dev-b", &["adults"], &["adults"]),
+        id_device("dev-c", &[], &["kids"]),
+    ]);
+    let (s, _, v) = send(
+        &app,
+        app.signed_in(
+            "POST",
+            "/api/v1/tokens",
+            serde_json::json!({"name": "kids-helper", "kind": "agent",
+                "scopes": ["querylog:read", "analytics:read"], "group": "kids"}),
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    let kids = v["token"].as_str().unwrap().to_owned();
+    let reads = || fake.client_reads.load(std::sync::atomic::Ordering::SeqCst);
+    let ask = |uri: String, bearer: String| {
+        let req = Request::get(uri)
+            .header("authorization", format!("Bearer {bearer}"))
+            .body(Body::empty())
+            .unwrap();
+        send(&app, req)
+    };
+    for route in [
+        "/api/v1/queries?client=",
+        "/api/v1/stats/top?kind=domains&client=",
+    ] {
+        let mut statuses = std::collections::BTreeMap::new();
+        for (name, expect) in [
+            ("dev-a", 1),
+            ("dev-b", 1),
+            ("dev-c", 1),
+            ("no-such-device", 1),
+            ("10.0.0.1", 0),
+            ("id:fake-dev-a", 0),
+        ] {
+            let before = reads();
+            let (s, _, _) = ask(format!("{route}{name}"), kids.clone()).await;
+            assert_eq!(
+                reads() - before,
+                expect,
+                "{route}{name}: reads of the device list"
+            );
+            statuses.insert(name, s);
+        }
+        assert_eq!(
+            statuses["dev-b"], statuses["no-such-device"],
+            "{route}: a device outside the group answers as a string that is no device"
+        );
+        if route.contains("queries") {
+            for visible in ["dev-a", "dev-c"] {
+                assert_eq!(
+                    statuses[visible],
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "{visible}"
+                );
+            }
+            assert_eq!(statuses["dev-b"], StatusCode::OK);
+        }
+        assert_eq!(statuses["id:fake-dev-a"], StatusCode::UNPROCESSABLE_ENTITY);
+        // An unrestricted token (the admin's) never reads the list for this.
+        let before = reads();
+        let (_, _, _) = ask(format!("{route}dev-b"), app.bearer.clone()).await;
+        assert_eq!(reads() - before, 0, "{route}: an unrestricted token");
+    }
+}
+
 // REQ: AGT-004, AGT-005, AGT-009 — an agent token over HTTP: its scopes and nothing else,
 // a reason on every change, the kill switch, and `agent:` attribution.
 #[tokio::test]
@@ -1652,6 +1774,45 @@ async fn obs_017_queries_by_trace_id() {
     }
 }
 
+// REQ: OBS-003, CLU-002 (ADR-229) — a search by the name of a device that no node answering had an
+// address for is a 404 raised here, by the route, from the flag the nodes' pages merge to; the words
+// are the same for every way a device is named (no key type is given away). A page whose nodes did
+// have one is the page, without the flag.
+#[tokio::test]
+async fn obs_003_a_name_search_no_node_could_resolve_is_a_404() {
+    let (app, _) = app();
+    let (status, _, v) = get(&app, "/api/v1/queries?client=ghost").await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{v}");
+    assert_eq!(v["code"], "not_found", "{v}");
+    assert!(v["detail"].as_str().unwrap().contains("`ghost`"), "{v}");
+    assert!(
+        !v.to_string().to_lowercase().contains("mac"),
+        "nothing about how the device is named: {v}"
+    );
+    let (status, _, v) = get(&app, "/api/v1/queries?client=192.168.1.20").await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert!(v.get("clientUnresolved").is_none(), "{v}");
+}
+
+// REQ: OBS-003, API-001 (ADR-229) — the route's documentation lists the 404 that its `client` text
+// says, and the page says (`clientUnresolved`) what the 404 is made from.
+#[tokio::test]
+async fn obs_003_the_queries_route_documents_its_404() {
+    let (app, _) = app();
+    let (_, _, v) = get(&app, "/api/v1/openapi.json").await;
+    let responses = &v["paths"]["/api/v1/queries"]["get"]["responses"];
+    for code in ["200", "400", "404", "422", "503"] {
+        assert!(responses.get(code).is_some(), "{code} in {responses}");
+    }
+    assert!(
+        v["components"]["schemas"]["QueryPage"]["properties"]
+            .get("clientUnresolved")
+            .is_some(),
+        "{}",
+        v["components"]["schemas"]["QueryPage"]
+    );
+}
+
 // REQ: CLU-008 — a standalone node says so (the binary fills in a cluster's view).
 #[tokio::test]
 async fn clu_008_cluster_view_on_a_standalone_node() {
@@ -1688,8 +1849,9 @@ async fn api_001_openapi_is_served_and_documents_every_route() {
     // 114 with OBS-038's /anomaly-mutes/{name}; 116 with OPS-011's /system/support-package and
     // /system/support-package/{id}/map; 117 with T8.2's router routes; 118 with OPS-014's
     // /nodes/{id}/update; 120 with FLT-004's /lists/{name}/check and /lists/{name}/refresh.
-    // 121 with OBS-045's /health/overview.
-    assert_eq!(paths.len(), 121);
+    // 121 with OBS-045's /health/overview; 123 with DNS-001 (ADR-236)'s /system/interfaces and
+    // /listen-interfaces/default.
+    assert_eq!(paths.len(), 123);
     for (path, ops) in paths {
         for (method, op) in ops.as_object().unwrap() {
             // AGT-001: every operation has a summary and a description for agents.
@@ -4800,7 +4962,192 @@ async fn agt_007_a_busy_apply_leaves_the_plan_to_apply_again() {
     assert_eq!(v["result"]["structuredContent"]["state"], "applied", "{v}");
 }
 
+// REQ: API-010, OBS-001 (ADR-231) — a query row's `byClientId` is in the JSON only when true, and a
+// row from a node that doesn't know the field reads as false.
+#[test]
+fn api_001_a_query_row_names_by_client_id_only_when_true() {
+    use crate::model::QueryRow;
+    let row = |by_client_id: bool| QueryRow {
+        time: "2026-10-04T12:00:00.000Z".into(),
+        ts_unix_micros: 1_791_072_000_000_000,
+        client: "10.0.0.1".into(),
+        client_name: Some("phone-a".into()),
+        by_client_id,
+        group: None,
+        name: "example.com".into(),
+        qtype: "A".into(),
+        status: "forwarded".into(),
+        rcode: Some("NOERROR".into()),
+        proto: "doh".into(),
+        list: None,
+        rule: None,
+        total_ms: 1.0,
+        upstream_ms: 0.5,
+        response_bytes: 60,
+        answers: 1,
+        node: None,
+    };
+    let off = serde_json::to_value(row(false)).unwrap();
+    assert!(off.get("byClientId").is_none(), "absent when false: {off}");
+    let on = serde_json::to_value(row(true)).unwrap();
+    assert_eq!(on["byClientId"], true, "{on}");
+    let older: QueryRow = serde_json::from_value(off).unwrap();
+    assert!(!older.by_client_id, "a peer's row without the field");
+    let newer: QueryRow = serde_json::from_value(on).unwrap();
+    assert!(newer.by_client_id);
+}
+
 // REQ: OBS-040, OBS-045 (ADR-225) — the Service health overview's tests, in their own file.
 #[cfg(test)]
 #[path = "health_overview_tests.rs"]
 mod health_overview_tests;
+
+fn device(
+    name: &str,
+    groups: &[&str],
+    from: &str,
+    by_site: &[(Option<&str>, &[&str])],
+) -> ClientInfo {
+    ClientInfo {
+        name: name.to_owned(),
+        matches: vec!["192.168.1.20".to_owned()],
+        groups: Vec::new(),
+        source: "api".to_owned(),
+        effective_groups: groups.iter().map(|g| (*g).to_owned()).collect(),
+        groups_from: from.to_owned(),
+        groups_by_site: by_site
+            .iter()
+            .map(|(site, g)| crate::model::SiteGroups {
+                site: site.map(str::to_owned),
+                groups: g.iter().map(|x| (*x).to_owned()).collect(),
+            })
+            .collect(),
+        kind: None,
+        identity: None,
+    }
+}
+
+// REQ: AGT-004, FLT-005 (ADR-220) — a token restricted to a group sees a device whose group
+// depends on the site of the node that answers only when every site gives it that group (the
+// device is the token's at every node), never because one site does. A device with one group
+// at every site is read as before.
+#[tokio::test]
+async fn agt_004_restricted_token_site_dependent_device_hidden() {
+    let (app, fake) = app();
+    *fake.devices.lock().unwrap() = vec![
+        // the same address in `kids` at home1 and in `guests` at home2 (and in `default` elsewhere)
+        device(
+            "tv-a",
+            &[],
+            "site",
+            &[
+                (Some("home1"), &["kids"]),
+                (Some("home2"), &["guests"]),
+                (None, &["default"]),
+            ],
+        ),
+        // `kids` at every site
+        device(
+            "tv-b",
+            &[],
+            "site",
+            &[
+                (Some("home1"), &["kids"]),
+                (Some("home2"), &["kids"]),
+                (None, &["kids"]),
+            ],
+        ),
+        // one group at every site
+        device("tv-c", &["kids"], "network", &[]),
+        device("tv-d", &["guests"], "network", &[]),
+    ];
+    let (s, _, v) = send(
+        &app,
+        app.signed_in(
+            "POST",
+            "/api/v1/tokens",
+            serde_json::json!({"name": "kids-helper", "kind": "agent", "group": "kids",
+                "scopes": ["config:read"]}),
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    let t = v["token"].as_str().unwrap().to_owned();
+    let (s, _, v) = send(
+        &app,
+        Request::builder()
+            .method("GET")
+            .uri("/api/v1/clients")
+            .header("authorization", format!("Bearer {t}"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let names: Vec<&str> = v["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["tv-b", "tv-c"], "{v}");
+    // An administrator reads every device, and the groups of every site.
+    let (s, _, v) = send(
+        &app,
+        Request::builder()
+            .method("GET")
+            .uri("/api/v1/clients")
+            .header("authorization", format!("Bearer {}", app.bearer))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["items"].as_array().unwrap().len(), 4, "{v}");
+    assert_eq!(v["items"][0]["groupsBySite"][1]["site"], "home2", "{v}");
+    assert_eq!(
+        v["items"][0]["groupsBySite"][1]["groups"][0], "guests",
+        "{v}"
+    );
+    assert!(
+        v["items"][0]["groupsBySite"][2].get("site").is_none(),
+        "{v}"
+    );
+}
+
+// REQ: AGT-001, FLT-005 (ADR-220) — `plan_update_group` takes `nodes` (site selectors), and so does
+// the group's write; `explain_decision` takes a `site`.
+#[test]
+fn agt_001_plan_update_group_takes_nodes_and_explain_a_site() {
+    let writes = crate::mcp::write_tools();
+    let group = writes
+        .iter()
+        .find(|t| t.name == "plan_update_group")
+        .unwrap();
+    let schema = (group.input_schema)();
+    assert_eq!(schema["properties"]["nodes"]["type"], "array");
+    assert_eq!(
+        schema["properties"]["nodes"]["items"]["pattern"],
+        "^site:.+$"
+    );
+    let write = (group.write)(&serde_json::json!({
+        "name": "pop1", "nodes": ["site:home1"], "networks": ["192.168.1.0/24"], "reason": "x"
+    }))
+    .unwrap();
+    assert_eq!(write.path, "/api/v1/groups/pop1");
+    assert_eq!(
+        write.body.as_ref().unwrap()["nodes"],
+        serde_json::json!(["site:home1"])
+    );
+    let tools = crate::mcp::tools();
+    let explain = tools.iter().find(|t| t.name == "explain_decision").unwrap();
+    assert!(
+        (explain.input_schema)()["properties"]["site"]["type"] == "string",
+        "the tool takes a site"
+    );
+    let calls = (explain.calls)(
+        &serde_json::json!({"name": "a.example", "client": "192.168.1.20", "site": "home2"}),
+    )
+    .unwrap();
+    assert!(calls[0].1.contains("site=home2"), "{calls:?}");
+}

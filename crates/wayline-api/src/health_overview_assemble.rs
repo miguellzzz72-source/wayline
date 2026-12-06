@@ -6,11 +6,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use super::links;
 use super::parts::{LAT_BUCKETS, OverviewPart};
 use super::{
-    CauseSeries, ClientsSignal, Coded, Detail, HealthOverview, HealthSummary, LatencySignal,
-    MAX_EVENTS, MAX_NODES, MAX_UPSTREAMS, MissingNode, NodeRow, NodesSignal, OverviewCheck,
-    OverviewEvent, OverviewIncident, OverviewSeries, OverviewSignals, OverviewStatus, Plan, Range,
+    CauseSeries, Coded, Detail, HealthOverview, HealthSummary, LatencySignal, MAX_EVENTS,
+    MAX_NODES, MAX_UPSTREAMS, MissingNode, NodeRow, NodesSignal, OverviewCheck, OverviewEvent,
+    OverviewIncident, OverviewSeries, OverviewSignals, OverviewStatus, Plan, Range,
     ResolutionSignal, SUMMARY_BYTES, SUMMARY_EVENTS, UpstreamRow, UpstreamsSignal,
 };
 use crate::annotations_api::{KINDS, MAX_TEXT};
@@ -189,6 +190,9 @@ pub fn assemble(i: Inputs) -> HealthOverview {
     let first = answers.iter().position(Option::is_some);
     let collecting_since = first.filter(|f| *f > 0).map(|f| times[f]);
     let present = |b: usize, v: u64| answers[b].map(|_| v);
+    // REQ: OBS-041 (ADR-227) — merge distinct-clients sets and counts across parts.
+    let clients_merged =
+        super::clients::assemble_clients(i.range, &i.plan, i.now_s, &parts, &i.missing);
     let series = full.then(|| OverviewSeries {
         answers: answers.clone(),
         servfail: (0..n).map(|b| present(b, servfail[b])).collect(),
@@ -213,7 +217,8 @@ pub fn assemble(i: Inputs) -> HealthOverview {
         p50_ms: hist.iter().map(|h| bound_ms(h, 0.50)).collect(),
         p95_ms: hist.iter().map(|h| bound_ms(h, 0.95)).collect(),
         p99_ms: hist.iter().map(|h| bound_ms(h, 0.99)).collect(),
-        clients: vec![None; n],
+        clients: clients_merged.series,
+        clients_or_more: clients_merged.or_more,
     });
 
     let reasons = &i.health.reasons;
@@ -299,26 +304,7 @@ pub fn assemble(i: Inputs) -> HealthOverview {
     let (upstreams, mut upstreams_signal) = upstream_rows(&parts, n, full);
     upstreams_signal.level = worst(reasons, &["upstream_down", "upstream_group_down"]).into();
 
-    let privacy = parts.iter().map(|p| p.part.privacy).max().unwrap_or(0);
-    let clients = ClientsSignal {
-        available: false,
-        active: None,
-        peak: None,
-        saturated: false,
-        masked: parts.iter().any(|p| p.part.masked),
-        note: Some(if privacy >= 2 {
-            Coded::new(
-                "clients_privacy",
-                "distinct clients aren't kept at this query-log privacy level",
-            )
-            .with("privacyLevel", u64::from(privacy))
-        } else {
-            Coded::new(
-                "clients_not_recorded",
-                "distinct clients over time aren't recorded yet",
-            )
-        }),
-    };
+    let clients = clients_merged.signal;
 
     let markers = checked_markers(&parts);
     let events = events(&markers, if full { MAX_EVENTS } else { SUMMARY_EVENTS });
@@ -812,9 +798,10 @@ fn upstream_rows(
     (rows, signal)
 }
 
-/// REQ: OBS-033 (ADR-225) — every node's markers, checked like this node's own: known kinds
-/// only, a summary no longer than a note may be, and a link only when it stays in the web UI
-/// (`#/…`); labelled with their node, newest first.
+/// REQ: OBS-033 (ADR-225) — every node's markers (this node's part among them), checked the
+/// same way: known kinds only, a summary no longer than a note may be, and a link only when it
+/// opens one of the web UI's own pages ([`links::is_app_link`]; any other link is dropped and
+/// the marker stays); labelled with their node, newest first.
 fn checked_markers(parts: &[&LabelledPart]) -> Vec<Annotation> {
     let mut out: Vec<Annotation> = parts
         .iter()
@@ -825,7 +812,7 @@ fn checked_markers(parts: &[&LabelledPart]) -> Vec<Annotation> {
                 }
                 let mut a = a.clone();
                 a.summary = a.summary.chars().take(MAX_TEXT).collect();
-                a.href = a.href.filter(|h| h.starts_with("#/"));
+                a.href = a.href.filter(|h| links::is_app_link(h));
                 a.node = Some(p.label.clone());
                 Some(a)
             })

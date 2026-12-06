@@ -6,7 +6,7 @@ Checked against `main` at `b19705d7` (paths are relative to the repository root)
 
 Opinionated by design: *decision* means build it this way, and amend ADR-194 if you can't. *Open* means the owner decides (§9).
 
-**Status (2026-11-27):** the owner accepted the recommendations of §9: yes to Q1 (listed peers on other machines), Q4 (refuse a forwarded loopback or unspecified address) and Q5 (the rightmost-untrusted walk); no to Q6 (`X-Real-IP`) and Q7 (h2c). **Part A is built** (T31.1): `trusted_proxies` and `x_forwarded_for` on TLS `doh` listeners. Part B (`plain_http`, the Unix socket, one request per connection under PROXY v2) is not built yet. What building part A settled is in §11.
+**Status (2026-12-04):** the owner accepted the recommendations of §9: yes to Q1 (listed peers on other machines), Q4 (refuse a forwarded loopback or unspecified address) and Q5 (the rightmost-untrusted walk); no to Q6 (`X-Real-IP`) and Q7 (h2c). **Part A is built** (T31.1): `trusted_proxies` and `x_forwarded_for` on TLS `doh` listeners. **Part B is built** (T31.2): `plain_http = true` on loopback or a `unix:` socket (`unix_mode`, HTTP/1.1 only, one request per connection under PROXY v2, strict client-address enforcement, dedicated arm in `bind_stream_with`, skipped by probes). What building part A settled is in §11.
 
 ## 0. The design in eight lines
 1. The issue holds two problems and a third. **(A)** Take the client's address from a proxy the operator lists, on today's TLS `doh` listener. **(B)** A plain-HTTP `doh` listener for a TLS-terminating proxy on the same host. **(C)** Client IDs in device analytics, which goes to its own issue.

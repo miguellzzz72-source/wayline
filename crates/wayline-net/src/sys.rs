@@ -65,6 +65,19 @@ pub(crate) fn idle_thread() -> io::Result<()> {
 /// Dumps the kernel neighbor table over rtnetlink (FLT-006). Parsing is safe code in
 /// `neigh`; this function only owns the socket.
 pub(crate) fn neighbor_dump() -> io::Result<Vec<crate::neigh::Neighbor>> {
+    let mut out = Vec::new();
+    let req = crate::neigh::dump_request(1);
+    netlink_dump(&req, |chunk| crate::neigh::parse(chunk, &mut out))?;
+    Ok(out)
+}
+
+/// Sends one rtnetlink dump request and passes each reply datagram to `on_chunk` until
+/// `Chunk::Done` or EOF. Reused by neighbor-table and network-interface discovery (FLT-006,
+/// DNS-001 / ADR-236).
+pub(crate) fn netlink_dump(
+    req: &[u8],
+    mut on_chunk: impl FnMut(&[u8]) -> io::Result<crate::neigh::Chunk>,
+) -> io::Result<()> {
     use std::os::fd::{FromRawFd, OwnedFd};
 
     // SAFETY: plain socket(2) call with constant arguments; the result is checked below.
@@ -80,7 +93,7 @@ pub(crate) fn neighbor_dump() -> io::Result<Vec<crate::neigh::Neighbor>> {
     }
     // SAFETY: `fd` is a freshly created, valid descriptor that nothing else owns.
     let sock = unsafe { OwnedFd::from_raw_fd(fd) };
-    // A dump never takes long; don't let a wedged kernel reply hang the refresher.
+    // A dump never takes long; don't let a wedged kernel reply hang the caller.
     let tv = libc::timeval {
         tv_sec: 2,
         tv_usec: 0,
@@ -101,7 +114,6 @@ pub(crate) fn neighbor_dump() -> io::Result<Vec<crate::neigh::Neighbor>> {
     // SAFETY: sockaddr_nl is plain old data; all-zero is a valid value (pid 0 = the kernel).
     let mut addr: libc::sockaddr_nl = unsafe { mem::zeroed() };
     addr.nl_family = libc::AF_NETLINK as libc::sa_family_t;
-    let req = crate::neigh::dump_request(1);
     // SAFETY: `req` and `addr` outlive the call; the lengths match the buffers.
     let sent = unsafe {
         libc::sendto(
@@ -116,7 +128,6 @@ pub(crate) fn neighbor_dump() -> io::Result<Vec<crate::neigh::Neighbor>> {
     if sent < 0 {
         return Err(io::Error::last_os_error());
     }
-    let mut out = Vec::new();
     let mut buf = vec![0u8; 32 * 1024];
     loop {
         // SAFETY: `buf` is a valid, writable buffer of the given length.
@@ -125,11 +136,8 @@ pub(crate) fn neighbor_dump() -> io::Result<Vec<crate::neigh::Neighbor>> {
             return Err(io::Error::last_os_error());
         }
         let n = usize::try_from(n).map_err(io::Error::other)?;
-        if n == 0 {
-            return Ok(out);
-        }
-        if crate::neigh::parse(&buf[..n], &mut out)? == crate::neigh::Chunk::Done {
-            return Ok(out);
+        if n == 0 || on_chunk(&buf[..n])? == crate::neigh::Chunk::Done {
+            return Ok(());
         }
     }
 }

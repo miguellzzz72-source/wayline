@@ -40,6 +40,15 @@ pub const PART_NAME: usize = 64;
 /// The most bytes a part takes as JSON, whatever its texts hold (a character can take 4 bytes,
 /// and a control character 6 once escaped): what a node sends, and what is kept of a peer's.
 pub const PART_BYTES: usize = 256 * 1024;
+/// REQ: OBS-041 (ADR-227) — policy cap for base64 client sets inside one part (JSON bytes),
+/// keeping the newest slots first; `PART_BYTES` remains the hard bound and sets thin first.
+pub const PART_CLIENT_BYTES: usize = 48 * 1024;
+/// REQ: OBS-041 — the most client-count entries a part carries (24 h of 5-minute slots = 288;
+/// 7 d of hours = 168).
+pub const PART_CLIENT_SLOTS: usize = 288;
+/// REQ: OBS-041 — maximum base64 length of one valid encoded client set section (773 bytes ->
+/// 1,032 base64 characters).
+pub const MAX_CLIENT_SET_B64: usize = 1_032;
 /// Minutes of SLO counts a part carries (6 hours: the longest burn window read from minutes).
 pub const SLO_MINUTES: usize = 360;
 /// The window the signals judge: OBS-015's last 5 minutes.
@@ -118,6 +127,171 @@ pub struct OverviewPart {
     /// What its heartbeats say about its peers.
     pub peers: Vec<PeerReport>,
     pub checks: PartChecks,
+    /// REQ: OBS-041 (ADR-225, ADR-227) — this node's distinct-clients counts and (for cluster
+    /// merges over ranges up to 24 h) keyed sketches per 5-minute slot, or hour counts for 7 d.
+    /// Absent at privacy level 2 and above, on older builds, and on shipped parts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clients: Option<PartClients>,
+}
+
+/// REQ: OBS-041 (ADR-227) — query parameters for [`crate::Backend::client_sets`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClientSetsQuery {
+    /// `Step::Minute` for 5-minute slots (1 h, 6 h, 24 h); `Step::Hour` for hour counts (7 d).
+    pub step: crate::model::Step,
+    pub from_s: u64,
+    pub to_s: u64,
+    /// Include base64 sketches per slot (true for cluster `detail=full` up to 24 h; false for
+    /// standalone, `detail=summary`, and 7 d).
+    pub series_sets: bool,
+    /// Include a base64 sketch in `last` (true for cluster nodes; false for standalone).
+    pub last_set: bool,
+}
+
+/// REQ: OBS-041 (ADR-227) — one node's distinct-clients data in its overview part.
+///
+/// Parallel arrays keep the JSON compact (~3 KiB for 288 count-only slots). For ranges up to
+/// 24 hours (`step_s = 300`), entry `i` is the 5-minute slot at `first_slot_s + i * 300`; for
+/// 7 days (`step_s = 3600`), entry `i` is the hour count at `first_slot_s + i * 3600` (never a
+/// sketch).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PartClients {
+    /// Entry width in seconds: `300` (5-minute slots) or `3600` (hours).
+    pub step_s: u64,
+    /// Start of entry 0 (Unix seconds, aligned to `step_s`).
+    pub first_slot_s: u64,
+    /// Estimated distinct clients per entry (clamped to 4,096); `0` where `st[i] == 0`.
+    pub n: Vec<u32>,
+    /// Per-entry state: `0` = none recorded, `1` = recorded (not a lower bound), `2` = lower
+    /// bound (`partial`, `capped`, `lossy`, `or_more`).
+    pub st: Vec<u8>,
+    /// Slot flags per entry (bitmask from `wayline_telemetry::clients::flags`; bit 1 = `CAPPED`
+    /// drives `signals.clients.saturated` even when sets are count-only or thinned).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub flags: Vec<u8>,
+    /// Base64-encoded client sections (`ver | kind | kid | flags | body`, at most
+    /// [`MAX_CLIENT_SET_B64`] chars each) for entries that carry a sketch, `""` otherwise. Empty
+    /// for standalone nodes, `detail=summary`, and 7-day reads.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sets: Vec<String>,
+    /// True when sketches were dropped to stay within the part budget (counts stay).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub thinned: bool,
+    /// The newest closed 5-minute slot this node has (for `signals.clients.active`, including on
+    /// 7-day reads and `detail=summary`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last: Option<LastClientSlot>,
+    /// Why this node recorded no sets (e.g. `"no_key"` when no privacy key is available).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
+}
+
+/// REQ: OBS-041 (ADR-227) — the newest closed 5-minute slot on one node, for
+/// `signals.clients.active`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LastClientSlot {
+    /// Start of the 5-minute slot (Unix seconds, multiple of 300).
+    pub slot_s: u64,
+    /// Estimated distinct clients (clamped to 4,096).
+    pub n: u32,
+    /// Slot flags (`wayline_telemetry::clients::flags`).
+    pub flags: u8,
+    /// Base64-encoded section for cross-node union of the newest closed slot (empty on
+    /// standalone nodes or when thinned).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub set: String,
+}
+
+impl PartClients {
+    /// REQ: OBS-041, CLU-004 (ADR-227) — validates alignment, truncates arrays to the plan cap,
+    /// clamps every count to 4,096, masks unknown flag bits, refuses oversized base64 strings,
+    /// drops sketches on 7-day hour reads, and caps remaining sketches at [`PART_CLIENT_BYTES`]
+    /// keeping the newest slots. Returns `None` when `step_s` or `first_slot_s` is invalid.
+    #[must_use]
+    pub fn bounded(self) -> Option<Self> {
+        self.bounded_at(None)
+    }
+
+    /// REQ: OBS-041, CLU-004 (ADR-227) — [`Self::bounded`] with a wall-clock bound: drops
+    /// `last` when `last.slot_s` lies more than one 5-minute slot after `now_s`, preventing a
+    /// peer from steering `signals.clients.active` with a future slot timestamp.
+    #[must_use]
+    pub fn bounded_at(mut self, now_s: Option<u64>) -> Option<Self> {
+        if (self.step_s != 300 && self.step_s != 3600)
+            || !self.first_slot_s.is_multiple_of(self.step_s)
+        {
+            return None;
+        }
+        let max_clients = u32::try_from(wayline_telemetry::clients::MAX_CLIENTS).unwrap_or(4_096);
+        let known_flags = wayline_telemetry::clients::flags::KNOWN;
+        let cap = if self.step_s == 3600 {
+            168
+        } else {
+            PART_CLIENT_SLOTS
+        };
+        self.n.truncate(cap);
+        self.st.truncate(cap);
+        self.flags.truncate(cap);
+        self.sets.truncate(cap);
+        for v in &mut self.n {
+            *v = (*v).min(max_clients);
+        }
+        for (i, st) in self.st.iter_mut().enumerate() {
+            if *st > 2 {
+                *st = if self.n.get(i).copied().unwrap_or(0) > 0 {
+                    2
+                } else {
+                    0
+                };
+            }
+        }
+        for f in &mut self.flags {
+            *f &= known_flags;
+        }
+        if self.step_s == 3600 {
+            self.sets.clear();
+        } else {
+            for s in &mut self.sets {
+                if s.len() > MAX_CLIENT_SET_B64 {
+                    s.clear();
+                    self.thinned = true;
+                }
+            }
+            let mut used = 0usize;
+            for s in self.sets.iter_mut().rev() {
+                if s.is_empty() {
+                    continue;
+                }
+                let cost = s.len() + 3;
+                if used + cost <= PART_CLIENT_BYTES {
+                    used += cost;
+                } else {
+                    s.clear();
+                    self.thinned = true;
+                }
+            }
+            if self.sets.iter().all(String::is_empty) {
+                self.sets.clear();
+            }
+        }
+        if let Some(last) = &mut self.last {
+            let too_future = now_s.is_some_and(|now| last.slot_s > now.saturating_add(300));
+            if last.slot_s % 300 != 0 || too_future {
+                self.last = None;
+            } else {
+                last.n = last.n.min(max_clients);
+                last.flags &= known_flags;
+                if last.set.len() > MAX_CLIENT_SET_B64 {
+                    last.set.clear();
+                    self.thinned = true;
+                }
+            }
+        }
+        self.why = self.why.as_deref().map(name);
+        Some(self)
+    }
 }
 
 /// Counts per bucket of the plan, one entry per bucket.
@@ -248,11 +422,23 @@ fn sentence(s: &str) -> String {
 
 impl OverviewPart {
     /// REQ: CLU-004, CLU-002 (ADR-225) — the part with every list cut to its cap, every series to
-    /// `buckets`, every text to its length in characters, and the change markers to the fields
-    /// the overview uses; then at most [`PART_BYTES`] as JSON. What this node sends, and what it
+    /// `buckets`, every text to its length in characters (a marker's link longer than
+    /// [`super::links::MAX_LINK`] is left out, not cut), and the change markers to the fields the
+    /// overview uses; then at most [`PART_BYTES`] as JSON. What this node sends, and what it
     /// keeps from a peer (never trusted to be small).
     #[must_use]
-    pub fn bounded(mut self, buckets: usize) -> Self {
+    pub fn bounded(self, buckets: usize) -> Self {
+        self.bounded_inner(buckets, None)
+    }
+
+    /// REQ: CLU-004, OBS-041 (ADR-225, ADR-227) — [`Self::bounded`] with the receiver's clock
+    /// `now_s` so peer `clients.last.slot_s` is bounded to at most `now_s + 300`.
+    #[must_use]
+    pub fn bounded_at(self, buckets: usize, now_s: u64) -> Self {
+        self.bounded_inner(buckets, Some(now_s))
+    }
+
+    fn bounded_inner(mut self, buckets: usize, now_s: Option<u64>) -> Self {
         let s = &mut self.series;
         s.answers.truncate(buckets);
         s.queries.truncate(buckets);
@@ -327,7 +513,10 @@ impl OverviewPart {
                 stage: a.stage.as_deref().map(name),
                 upstream: a.upstream.as_deref().map(name),
                 state: a.state.as_deref().map(name),
-                href: a.href.as_deref().map(name),
+                // A link is kept whole or not at all: a cut one would open another page.
+                href: a
+                    .href
+                    .filter(|h| h.chars().count() <= super::links::MAX_LINK),
                 ..Annotation::default()
             })
             .collect();
@@ -337,19 +526,61 @@ impl OverviewPart {
             p.sync_error = p.sync_error.as_deref().map(sentence);
         }
         self.me.sync_error = self.me.sync_error.as_deref().map(sentence);
+        self.clients = self.clients.take().and_then(|c| c.bounded_at(now_s));
         self.within(PART_BYTES);
         self
     }
 
-    /// REQ: CLU-004 (ADR-225) — at most `budget` bytes as JSON: the only byte guard. The caps
-    /// hold a part to about 240 KiB in plain ASCII, but a character can take 4 bytes and a
-    /// control character 6 once escaped: then the oldest markers go first, then the least
-    /// serious reasons (the most serious stays, so the level doesn't change), then the peers,
-    /// then the upstreams' answers per bucket, then the quietest upstreams, each by halves.
-    /// What is left (the counts per bucket, the SLO minutes) is bounded by the plan.
+    /// REQ: OBS-041 (ADR-227) — drops half the remaining client sketches (keeping the newest
+    /// slots), then the `last` sketch, while leaving counts intact. Returns `true` when at least
+    /// one sketch was removed.
+    fn thin_client_sets(&mut self) -> bool {
+        let Some(c) = &mut self.clients else {
+            return false;
+        };
+        let kept = c.sets.iter().filter(|s| !s.is_empty()).count();
+        if kept > 0 {
+            let keep = kept / 2;
+            if keep == 0 {
+                c.sets.clear();
+            } else {
+                let mut seen = 0usize;
+                for s in c.sets.iter_mut().rev() {
+                    if s.is_empty() {
+                        continue;
+                    }
+                    if seen < keep {
+                        seen += 1;
+                    } else {
+                        s.clear();
+                    }
+                }
+            }
+            c.thinned = true;
+            return true;
+        }
+        if let Some(last) = &mut c.last
+            && !last.set.is_empty()
+        {
+            last.set.clear();
+            c.thinned = true;
+            return true;
+        }
+        false
+    }
+
+    /// REQ: CLU-004, OBS-041 (ADR-225, ADR-227) — at most `budget` bytes as JSON (the hard byte
+    /// bound; [`PART_CLIENT_BYTES`] is a 48 KiB policy cap on client sketches applied first in
+    /// [`PartClients::bounded`]). When a part still exceeds `budget`, client sketches thin first
+    /// (keeping the counts), before anything with a health level: then the oldest markers, the
+    /// least serious reasons (the most serious stays, so the level doesn't change), the peers,
+    /// the upstreams' answers per bucket, and the quietest upstreams, each by halves.
     fn within(&mut self, budget: usize) {
         let size = |p: &Self| serde_json::to_vec(p).map_or(usize::MAX, |v| v.len());
         while size(self) > budget {
+            if self.thin_client_sets() {
+                continue;
+            }
             if !self.markers.is_empty() {
                 self.markers.truncate(self.markers.len() / 2);
             } else if self.reasons.len() > 1 {

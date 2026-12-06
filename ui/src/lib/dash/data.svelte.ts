@@ -195,7 +195,7 @@ export class DashData {
   );
 
   /** The share of answers by status over the range, for the proportion bar. */
-  parts = $derived(this.statusSeries.map((s) => ({ label: s.label, color: s.color, value: s.values.reduce((a, v) => a + v, 0) })));
+  parts = $derived(this.statusSeries.map((s) => ({ label: s.label, color: s.color, value: s.values.reduce((a: number, v) => a + (v ?? 0), 0) })));
 
   upstreamP90 = $derived.by(() => {
     const rows = (this.summary?.latency ?? []).filter((r) => r.key.startsWith('upstream'));

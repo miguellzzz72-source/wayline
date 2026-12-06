@@ -65,6 +65,19 @@ impl Key {
             qclass,
         }
     }
+
+    /// REQ: DNS-011 (ADR-230) — the question's name, type and class.
+    pub(crate) fn name(&self) -> &NameBuf {
+        &self.name
+    }
+
+    pub(crate) fn qtype(&self) -> u16 {
+        self.qtype
+    }
+
+    pub(crate) fn qclass(&self) -> u16 {
+        self.qclass
+    }
 }
 
 /// REQ: DNS-011 (ADR-217) — whether a validator question of type `qtype` and class `qclass` may be
@@ -90,7 +103,7 @@ pub(crate) struct Kept {
 
 impl Kept {
     /// `answer`, passed on to the questions waiting for it without being kept: no entry (id 0).
-    fn passing(answer: &Fetched<'_>) -> Self {
+    pub(crate) fn passing(answer: &Fetched<'_>) -> Self {
         Self {
             bytes: Arc::from(answer.bytes),
             upstream_id: answer.by.0,
@@ -242,8 +255,9 @@ impl Slot {
 pub(crate) enum Lookup {
     /// A kept answer.
     Hit(Kept),
-    /// The question is being asked by another validation: wait for its outcome ([`shared`]).
-    Wait(watch::Receiver<Option<Kept>>),
+    /// The question is being asked by another validation: wait for its outcome ([`shared`]); and
+    /// the id of the leader that asks it ([`Leader::id`]).
+    Wait(watch::Receiver<Option<Kept>>, u64),
     /// Nothing: ask, and tell the waiting ones the outcome through the [`Leader`].
     Lead(Leader),
     /// Nothing, and no room to note the question: ask without sharing it.
@@ -386,7 +400,7 @@ impl QuestionCache {
         let mut g = self.inner.lock();
         match g.map.get(key) {
             Some(Slot::Ready(k)) if k.until > now => return Lookup::Hit(k.clone()),
-            Some(Slot::Asking { outcome, .. }) => return Lookup::Wait(outcome.clone()),
+            Some(Slot::Asking { outcome, id }) => return Lookup::Wait(outcome.clone(), *id),
             Some(Slot::Ready(_)) => g.remove(key, &self.stats),
             None => {}
         }
@@ -543,6 +557,12 @@ pub(crate) struct Leader {
 }
 
 impl Leader {
+    /// REQ: DNS-011, NFR-004 (ADR-230) — which asking this is: the id [`Lookup::Wait`] gives the
+    /// questions waiting for it.
+    pub(crate) fn id(&self) -> u64 {
+        self.id
+    }
+
     /// The group's `answer`: kept when it may be, and given to the validations waiting for it. The
     /// entry kept.
     pub(crate) fn finish(mut self, answer: &Fetched<'_>) -> Option<Kept> {
@@ -990,7 +1010,7 @@ mod tests {
         let Lookup::Lead(leader) = c.lookup(&k, t0) else {
             panic!("the first asks");
         };
-        let Lookup::Wait(outcome) = c.lookup(&k, t0) else {
+        let Lookup::Wait(outcome, _) = c.lookup(&k, t0) else {
             panic!("the second waits");
         };
         let waiter = tokio::spawn(shared(outcome, Duration::from_secs(5)));
@@ -1019,7 +1039,7 @@ mod tests {
             let Lookup::Lead(leader) = c.lookup(&k, t0) else {
                 panic!("{outcome}: the first asks");
             };
-            let Lookup::Wait(rx) = c.lookup(&k, t0) else {
+            let Lookup::Wait(rx, _) = c.lookup(&k, t0) else {
                 panic!("{outcome}: the second waits");
             };
             let waiter = tokio::spawn(shared(rx, Duration::from_secs(5)));
@@ -1047,7 +1067,7 @@ mod tests {
         let Lookup::Lead(_leader) = c.lookup(&k, t0) else {
             panic!("the first asks");
         };
-        let Lookup::Wait(rx) = c.lookup(&k, t0) else {
+        let Lookup::Wait(rx, _) = c.lookup(&k, t0) else {
             panic!("the second waits");
         };
         let started = Instant::now();

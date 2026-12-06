@@ -14,7 +14,9 @@ import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import * as lib from '../../scripts/i18n-lib.mjs';
 import { DATA, PSEUDO, jsonStrings, makeCollides, makeRule, readPage } from './i18n-pseudo-rule';
+import { pseudo } from '../../src/lib/i18n/pseudo';
 import { UI } from './i18n-fixture';
+import { coded as healthCoded, event as healthEvent, overview as healthOverview, problem as healthProblem, reasonAnswers, rich, summary as healthSummary } from './health-fixtures';
 import { failOnPageErrors } from './page-errors';
 
 // REQ: API-005 — a page error fails the test, as in 1-ui.spec.ts.
@@ -449,9 +451,16 @@ const HEAT = (by: string, names: string[]) => ({
 const EXEMPLARS = { missingNodes: [], items: [{ latencyUs: 120_000, node: null, path: 'upstream', time: T0, traceId: 'a'.repeat(32), tsUnixMicros: (NOW - 600) * 1e6, upstream: 'quad9' }, { latencyUs: 900, node: null, path: 'cache', time: T0, traceId: 'b'.repeat(32), tsUnixMicros: (NOW - 300) * 1e6, upstream: null }] };
 const burn = (window: string, rate: number | null) => ({ window, rate, bad: 12, total: rate == null ? 0 : 1000 });
 const objective = (o: Record<string, unknown>) => ({ alert: null, budgetRemainingPercent: 62.4, name: 'availability', good: 99_900, goodMeans: "answers that aren't SERVFAIL", latencyMs: null, sliPercent: 99.912, summary: 'x', targetPercent: 99.9, total: 100_000, burnRates: [burn('5m', 0.4), burn('1h', 1.2), burn('3d', null)], ...o });
+// What the server says for an objective it names itself (`custom-slo`) is no message of the UI: the page shows it as it came. The
+// two it knows, `availability` and `latency`, are written by the UI (the sentence is a message, in the page's language).
+const CUSTOM_MEANS = 'counts every answer the custom objective cares about';
 const SLO = {
   enabled: true, windowDays: 30, missingNodes: ['attic'],
-  objectives: [objective({ alert: 'fast', budgetRemainingPercent: 12.5 }), objective({ name: 'latency', alert: 'ticket', budgetRemainingPercent: -3, latencyMs: 50 }), objective({ name: 'custom-slo', alert: 'slow', budgetRemainingPercent: null, sliPercent: null, total: 0 })],
+  objectives: [
+    objective({ alert: 'fast', budgetRemainingPercent: 12.5 }),
+    objective({ name: 'latency', alert: 'ticket', budgetRemainingPercent: -3, latencyMs: 50, goodMeans: 'answers sent within 50 ms' }),
+    objective({ name: 'custom-slo', alert: 'slow', budgetRemainingPercent: null, sliPercent: null, total: 0, goodMeans: CUSTOM_MEANS }),
+  ],
 };
 const SUMMARY = (to: boolean) => ({ activeClients: 12, blocked: 5000, blockedPercent: 20, cacheHitPercent: 62, cached: 12_000, forwarded: 8000, fromUnixSeconds: NOW - 3600, latency: [], missingNodes: [], nxdomain: 300, queries: to ? 10 : 25_000, refreshed: 100, servfail: 40, toUnixSeconds: NOW });
 const ATTRIBUTION = {
@@ -505,6 +514,93 @@ test('api_012 pseudo locale leaves no literal text: service level, latency heatm
     if (p === 'kpi') await expect(page.locator('[data-testid="wall-kpi"] .value').first()).not.toHaveText('–');
     expect(await leftovers(page), `the wall's ${p} panel`).toEqual([]);
   }
+  await clean(page, sent);
+});
+
+// A1e: the words the UI writes itself for what the server names: the service-level sentence and the wall's labels.
+test('api_012 the service-level sentence is written by the ui for the two known objectives and given as it came for any other', async ({ page }) => {
+  const sent = await watch(page);
+  // The server's own words for the two known objectives differ from the UI's here: the page shows the UI's, in its language.
+  const slo = {
+    ...SLO,
+    objectives: [
+      objective({ goodMeans: 'every answer except SERVFAIL' }),
+      objective({ name: 'latency', latencyMs: 50, goodMeans: 'every answer that was quick enough' }),
+      objective({ name: 'custom-slo', goodMeans: CUSTOM_MEANS }),
+    ],
+  };
+  await page.addInitScript(() => localStorage.setItem('wayline.mode.admin', 'advanced'));
+  await page.route(/\/api\/v1\/stats\/slo(\?.*)?$/, (r) => r.fulfill({ json: slo }));
+  await signIn(page);
+  const availability = pseudo("answers that aren't SERVFAIL");
+  const latency = pseudo('answers sent within {ms} ms').replace('{ms}', '50');
+  for (const view of ['legacy', 'new']) {
+    await open(page, `/?view=${view}`, '[data-testid="slo-card"]');
+    const card = page.getByTestId('slo-card');
+    await expect(card.getByTestId('slo-availability'), view).toContainText(availability);
+    await expect(card.getByTestId('slo-availability'), view).not.toContainText('every answer except SERVFAIL');
+    await expect(card.getByTestId('slo-latency'), view).toContainText(latency);
+    await expect(card.getByTestId('slo-latency'), view).not.toContainText('every answer that was quick enough');
+    await expect(card.getByTestId('slo-custom-slo'), view).toContainText(CUSTOM_MEANS);
+    if (view === 'legacy') expect(await leftovers(page), 'the card with the sentence written by the UI').toEqual([]);
+  }
+  await clean(page, sent);
+});
+
+// Several small groups in one stage: the wall's diagram folds them into one node, which the UI names itself.
+const SMALL = ['a', 'b', 'c', 'd', 'e'].map((n) => `kid-${n}`);
+const FLOW_FOLDED = {
+  from: T0, to: T0, total: 1000, missingNodes: [],
+  nodes: [fnode('group', 'default', 955), ...SMALL.map((n) => fnode('group', n, 9)), fnode('status', 'forwarded', 1000), fnode('upstream', 'quad9', 1000), fnode('rcode', 'NOERROR', 1000)],
+  links: [flink('group:default', 'status:forwarded', 955), ...SMALL.map((n) => flink(`group:${n}`, 'status:forwarded', 9)), flink('status:forwarded', 'upstream:quad9', 1000), flink('upstream:quad9', 'rcode:NOERROR', 1000)],
+};
+
+test('api_012 the wall says an objective by its title and a folded flow node in the language of the page', async ({ page }) => {
+  const sent = await watch(page);
+  await page.route(/\/api\/v1\/stats\/slo(\?.*)?$/, (r) => r.fulfill({ json: SLO }));
+  await page.route('**/api/v1/stats/slo/attribution?**', (r) => r.fulfill({ json: ATTRIBUTION }));
+  await page.route('**/api/v1/stats/flow?**', (r) => r.fulfill({ json: FLOW_FOLDED }));
+  await signIn(page);
+  // The ring's label, which a screen reader says, names the objective by its title as the caption under it does; one the UI does
+  // not know, by the name the server gave it.
+  await open(page, '/wall?layout=single&panels=slo', '[data-testid="wall-panel-slo"]');
+  await expect(page.getByTestId('wall-ring')).toHaveCount(3);
+  const labels = await page.locator('[data-testid="wall-ring"] svg').evaluateAll((els) => els.map((e) => e.getAttribute('aria-label') ?? ''));
+  expect(labels.map((l) => l.split(': ')[0])).toEqual([pseudo('Answers that work'), pseudo('Answers that are quick'), 'custom-slo']);
+  expect(labels.join('\n')).not.toMatch(/availability|latency/);
+  expect(await leftovers(page), "the wall's service-level panel").toEqual([]);
+  // The node the diagram folds small ones into is the UI's own word, "other", and says it in the page's language.
+  await open(page, '/wall?layout=single&panels=flow', '[data-testid="wall-panel-flow"]');
+  const texts = () => page.locator('[data-testid="wall-flow"] svg text').evaluateAll((els) => els.map((e) => e.textContent ?? ''));
+  await expect.poll(texts).toContain('default');
+  expect(await texts()).toContain(pseudo('other'));
+  expect(await texts()).not.toContain('other');
+  expect(await leftovers(page), "the wall's flow panel with a folded node").toEqual([]);
+  // English keeps the word.
+  await page.goto('/?lang=en#/wall?layout=single&panels=flow');
+  await expect.poll(texts).toContain('other');
+  await clean(page, sent);
+});
+
+// A group the configuration calls `other` is the server's name, not the node the diagram folds small ones into: it stays as the
+// server gave it beside the diagram's own word (the two are different nodes, `group:other` and `group/other`).
+const FLOW_REAL_OTHER = {
+  ...FLOW_FOLDED,
+  nodes: [fnode('group', 'default', 800), fnode('group', 'other', 155), ...SMALL.map((n) => fnode('group', n, 9)), fnode('status', 'forwarded', 1000), fnode('upstream', 'quad9', 1000), fnode('rcode', 'NOERROR', 1000)],
+  links: [flink('group:default', 'status:forwarded', 800), flink('group:other', 'status:forwarded', 155), ...SMALL.map((n) => flink(`group:${n}`, 'status:forwarded', 9)), flink('status:forwarded', 'upstream:quad9', 1000), flink('upstream:quad9', 'rcode:NOERROR', 1000)],
+};
+
+test("api_012 the wall keeps the name of a group called other and says the folded node's word in the language of the page", async ({ page }) => {
+  const sent = await watch(page);
+  await page.route('**/api/v1/stats/flow?**', (r) => r.fulfill({ json: FLOW_REAL_OTHER }));
+  await signIn(page);
+  await open(page, '/wall?layout=single&panels=flow', '[data-testid="wall-panel-flow"]');
+  const texts = () => page.locator('[data-testid="wall-flow"] svg text').evaluateAll((els) => els.map((e) => e.textContent ?? ''));
+  await expect.poll(texts).toContain('default');
+  const got = await texts();
+  expect(got.filter((x) => x === 'other'), 'the group, as the server named it').toHaveLength(1);
+  expect(got.filter((x) => x === pseudo('other')), "the folded node, in the page's language").toHaveLength(1);
+  expect(await leftovers(page), "the wall's flow panel with a group called other").toEqual([]);
   await clean(page, sent);
 });
 
@@ -666,7 +762,9 @@ test('api_012 pseudo text never reaches a request or storage: the shared forms',
   await open(page, '/queries', 'table.log tbody tr');
   await page.locator('table.log button.chip-button').first().click();
   await page.locator('.chip .menu [role="menuitem"]').first().click();
-  await expect(page.locator('.drawer').first()).toBeVisible();
+  // Wait for the drawer's client fetch to finish: while loading it renders only a status line,
+  // before either the editable form or the file-defined notice mounts.
+  await expect(page.locator('.drawer form.stack, .drawer .notice').first()).toBeVisible();
   const form = page.locator('.drawer form.stack');
   if (await form.count()) {
     await form.locator('select').first().selectOption('phone');
@@ -779,6 +877,8 @@ const QROWS = [
   QROW(1, { name: 'plain.example', status: 'forwarded', list: null, rule: null, group: null, node: null, totalMs: 38.5, upstreamMs: 35, clientName: null, client: '192.168.1.33' }),
   QROW(2, { name: 'refused.example', status: 'refused', rcode: 'REFUSED', list: null, rule: null, qtype: 'AAAA', totalMs: 0.1 }),
   QROW(3, { name: 'servfail.example', status: 'servfail', rcode: 'SERVFAIL', list: 'shadow', rule: 'rule-9', qtype: 'MX', totalMs: 1200, upstreamMs: 1190 }),
+  // REQ: OBS-001, FLT-005 (ADR-231) — a device recognized by client ID: its name, the tag and the address it came from.
+  QROW(4, { name: 'idrow.example', status: 'forwarded', list: null, rule: null, totalMs: 12.5, upstreamMs: 11, clientName: 'work-phone', byClientId: true, client: '10.0.0.1' }),
 ];
 
 test('api_012 pseudo locale leaves no literal text: the query log, filtered, live, empty and failing', async ({ page }) => {
@@ -802,6 +902,17 @@ test('api_012 pseudo locale leaves no literal text: the query log, filtered, liv
   await expect(page.locator('.drawer').first()).toBeVisible();
   await expect(page.getByTestId('explain-flow')).toBeVisible();
   expect(await leftovers(page), 'the why drawer of a logged query').toEqual([]);
+  await page.keyboard.press('Escape');
+  // The row of a device recognized by client ID is on the page above; its drawer has no explanation.
+  await page.locator('table.log tbody tr').filter({ hasText: 'idrow.example' }).locator('td:last-child button').click();
+  await expect(page.getByTestId('why-client-id')).toBeVisible();
+  await expect(page.getByTestId('quick-rule-form')).toBeVisible();
+  await expect(page.getByTestId('quick-rule-not-simulated')).toBeVisible();
+  expect(await leftovers(page), 'the why drawer of a client ID row, with its quick rule form').toEqual([]);
+  // The proxy's address as the device: the warning, and the rule is tried on the log's addresses again.
+  await page.getByTestId('quick-rule-form').locator('input[list]').fill('10.0.0.1');
+  await expect(page.getByTestId('quick-rule-shared-address')).toBeVisible();
+  expect(await leftovers(page), 'the quick rule form of a client ID row, warning that its address is shared').toEqual([]);
   await page.keyboard.press('Escape');
   await open(page, `/queries?${filters}`, 'table.log tbody tr');
   await page.locator('.live-toggle input').check();
@@ -1072,9 +1183,9 @@ const GROUP_CARDS = {
     { blockAnswerIps: [], blockMode: 'null_ip', blockTtlSeconds: 60, blocked24h: 2400, blockedServices: [], color: '#4c9ffe', devicesThisHour: 8, dns64: false, dns64Prefix: null, filterAaaa: false, lists: null, name: 'default', networks: [], pausedUntilUnixSeconds: null, priority: 0, queries24h: 12000, rebindingProtection: false, rewrites: [], safeSearch: false, schedules: [], schedulesOn: [], upstreams: null, youtubeRestrict: null },
     {
       blockAnswerIps: ['203.0.113.0/24'], blockMode: 'nxdomain', blockTtlSeconds: 30, blocked24h: 1500, blockedServices: ['streamco', 'chatapp'], color: '#e8590c', devicesThisHour: 3, dns64: true, dns64Prefix: null, filterAaaa: true, lists: ['ads', 'porn'], name: 'kids',
-      networks: ['192.168.2.0/24'], pausedUntilUnixSeconds: Date.parse(T0) / 1000 + 1800, priority: 10, queries24h: 6000, rebindingProtection: true, rewrites: [{ domain: 'nas.lan', answer: '192.168.1.5' }], safeSearch: true, schedules: ['bedtime', 'homework'], schedulesOn: ['bedtime'], upstreams: 'quad9-only', youtubeRestrict: 'moderate',
+      networks: ['192.168.2.0/24'], nodes: ['site:home1', 'site:home2'], pausedUntilUnixSeconds: Date.parse(T0) / 1000 + 1800, priority: 10, queries24h: 6000, rebindingProtection: true, rewrites: [{ domain: 'nas.lan', answer: '192.168.1.5' }], safeSearch: true, schedules: ['bedtime', 'homework'], schedulesOn: ['bedtime'], upstreams: 'quad9-only', youtubeRestrict: 'moderate',
     },
-    { blockAnswerIps: ['10.0.0.0/8'], blockMode: 'null_ip', blockTtlSeconds: 60, blocked24h: 0, blockedServices: [], color: '#2f9e44', devicesThisHour: 0, dns64: true, dns64Prefix: '64:ff9b:1::/96', filterAaaa: false, lists: [], name: 'guests', networks: [], pausedUntilUnixSeconds: null, priority: 5, queries24h: 0, rebindingProtection: false, rewrites: [], safeSearch: true, schedules: [], schedulesOn: [], upstreams: null, youtubeRestrict: 'off' },
+    { blockAnswerIps: ['10.0.0.0/8'], blockMode: 'null_ip', blockTtlSeconds: 60, blocked24h: 0, blockedServices: [], color: '#2f9e44', devicesThisHour: 0, dns64: true, dns64Prefix: '64:ff9b:1::/96', filterAaaa: false, lists: [], name: 'guests', networks: [], nodes: ['site:home2'], pausedUntilUnixSeconds: null, priority: 5, queries24h: 0, rebindingProtection: false, rewrites: [], safeSearch: true, schedules: [], schedulesOn: [], upstreams: null, youtubeRestrict: 'off' },
   ],
 };
 const WL_MANY = Array.from({ length: 10 }, (_, i) => wload({ key: `work/deploy/app${i}`, name: `work/deploy/app${i}`, namespace: 'work', group: 'kids', pods: [{ name: `app${i}-0`, addresses: [`10.43.0.${i + 1}`] }] }));
@@ -1089,6 +1200,8 @@ test('api_012 pseudo locale leaves no literal text: clients, with workloads, rou
         { name: 'work-pc', match: ['192.168.1.20', 'a4:5e:60:12:34:56'], groups: ['kids'], effectiveGroups: ['kids'], groupsFrom: 'client', source: 'api', identity: null, kind: null },
         { name: 'den-tv', match: ['192.168.1.30'], groups: [], effectiveGroups: [], groupsFrom: 'network', source: 'file', identity: null, kind: null },
         { name: 'hall-cam', match: ['192.168.1.31'], groups: [], effectiveGroups: ['guests'], groupsFrom: 'default', source: 'api', identity: null, kind: null },
+        // REQ: FLT-005 (ADR-220) — an address whose group depends on the site of the node that answers.
+        { name: 'attic-tv', match: ['192.168.1.50'], groups: [], effectiveGroups: [], groupsFrom: 'site', groupsBySite: [{ site: 'home1', groups: ['kids'] }, { site: 'home2', groups: ['guests'] }, { groups: ['default'] }], source: 'api', identity: null, kind: null },
       ]),
     }),
   );
@@ -2151,4 +2264,39 @@ test('api_012 pseudo locale reads the help panel and the drawer it stands in as 
   expect(read.text.sort()).toEqual(['?', 'A drawer with no help', 'Device', 'Groups']);
   expect(read.other.sort()).toEqual(['Device title']);
   expect(read.help.sort()).toEqual(['A panel in no drawer', 'Close help', 'Drawer button', 'Glossary words', 'Help', 'How it works', 'Own drawer', 'Topic title']);
+});
+
+// REQ: OBS-040 (ADR-225) — the Service health page: every state, every sentence. The answers are mocked (their words are data of the
+// test: the server's English that is never the English of a message), and the page, reloaded under the pseudo-locale for each,
+// writes the rest itself.
+test('api_012 pseudo locale leaves no literal text: service health', async ({ page }) => {
+  const sent = await watch(page);
+  type Reply = { status?: number; json: unknown };
+  let reply: Reply = { json: rich() };
+  await page.route('**/api/v1/health/overview**', (r) =>
+    reply.status ? r.fulfill({ status: reply.status, contentType: 'application/problem+json', body: JSON.stringify(reply.json) }) : r.fulfill({ json: reply.json }),
+  );
+  await signIn(page);
+  const show = async (what: string, r: Reply) => {
+    reply = r;
+    await open(page, '/health', '[data-testid="mon-status"]');
+    await expect(page.getByTestId('mon-asof').or(page.getByTestId('mon-error'))).toBeVisible();
+    expect(await leftovers(page), what).toEqual([]);
+  };
+  await show('every state and sentence of the page at once', { json: rich() });
+  // The tables of the charts, the rest of the changes, and the notes of a node.
+  await page.locator('figure.sc .bar button.link').first().click();
+  await expect(page.locator('figure.sc .table-view').first()).toBeVisible();
+  await page.locator('button.more-events').click();
+  expect(await leftovers(page), 'a chart as a table, every change shown').toEqual([]);
+  // Every health reason, three to an answer (the headline and its two detail lines).
+  for (const [i, o] of reasonAnswers().entries()) await show(`reasons, set ${i + 1}`, { json: o });
+  await show('clients recorded, and at their cap', {
+    json: healthOverview({ signals: { clients: { available: true, masked: true, saturated: true, active: 4096, peak: 4096, note: null } }, series: { clients: Array.from({ length: 72 }, (_, i) => 20 + (i % 7)) } }),
+  });
+  await show('a cold start', { json: healthOverview({ nullLeading: 20 }) });
+  await show('no answers recorded, and none for a reason', { json: healthOverview({ noAnswers: true }) });
+  await show('a summary', { json: healthSummary({ level: 'degraded', events: [healthEvent({ kind: 'note', at: 1_790_000_000, text: healthCoded('note', 'a note in the words of a user') })] }) });
+  await show('a refusal', { status: 503, json: healthProblem(503, 'The overview took too long to work out') });
+  await clean(page, sent);
 });

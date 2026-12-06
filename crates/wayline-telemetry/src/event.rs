@@ -196,6 +196,9 @@ pub fn set_privacy_key(key: [u8; 32]) {
     *PRIVACY_KEY
         .write()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(key);
+    // REQ: OBS-041 — the distinct-clients sets hash under a key derived from this one, set
+    // here and nowhere else.
+    crate::client_key::set_master_key(&key);
 }
 
 /// Privacy level 1+: the name is replaced by a one-label hash, so the same name still groups

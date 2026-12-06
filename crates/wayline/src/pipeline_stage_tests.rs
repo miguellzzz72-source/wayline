@@ -365,6 +365,10 @@ async fn obs_001_offline_questions_are_counted_after_the_client_gives_up() {
 async fn dns_013_ede_22_says_when_validation_is_still_running() {
     use wayline_telemetry::event::Record;
     let (p, resp, waited, release) = validation_outlasts_the_wait("running.example").await;
+    assert!(
+        !cached(&p, "running.example"),
+        "the client returned while validation was still held"
+    );
     release.add_permits(1_000);
     assert_eq!(summarize(&resp).unwrap().rcode, rcode::SERVFAIL);
     assert!(
@@ -372,8 +376,10 @@ async fn dns_013_ede_22_says_when_validation_is_still_running() {
         "EDE 22 with the reason: {resp:02x?}"
     );
     let wait = SLOW_BUDGET + Duration::from_millis(100);
+    // Allow up to one full budget of scheduler slack under load while still distinguishing a
+    // single client wait from waiting a second budget.
     assert!(
-        waited >= wait && waited < wait + Duration::from_millis(500),
+        waited >= wait && waited < wait + SLOW_BUDGET,
         "the wait is unchanged: {waited:?}"
     );
     let mut events = Vec::new();
@@ -416,15 +422,24 @@ async fn obs_001_validation_time_leaves_out_the_wait_for_the_answer() {
     );
 }
 
-/// An upstream on 127.0.0.1 that never answers.
-async fn mute_upstream() -> SocketAddr {
+/// An upstream on 127.0.0.1 that never answers. `first` is notified once its first question
+/// arrives, so a test can wait for the leader's flight to be active before joining it.
+async fn mute_upstream() -> (SocketAddr, Arc<tokio::sync::Notify>) {
     let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let addr = sock.local_addr().unwrap();
+    let first = Arc::new(tokio::sync::Notify::new());
+    let first_seen = Arc::clone(&first);
     tokio::spawn(async move {
         let mut buf = [0u8; 512];
-        while sock.recv_from(&mut buf).await.is_ok() {}
+        let mut notified = false;
+        while sock.recv_from(&mut buf).await.is_ok() {
+            if !notified {
+                notified = true;
+                first_seen.notify_one();
+            }
+        }
     });
-    addr
+    (addr, first)
 }
 
 /// REQ: DNS-013, DNS-006 (ADR-202, ADR-197) — with an upstream that never answers, a
@@ -435,14 +450,17 @@ async fn mute_upstream() -> SocketAddr {
 #[tokio::test]
 async fn dns_013_ede_22_keeps_no_upstream_answered_when_a_second_try_runs() {
     use wayline_telemetry::event::Record;
-    let p = validating_pipeline(mute_upstream().await, Duration::from_secs(1));
+    let (up, first_sent) = mute_upstream().await;
+    let p = validating_pipeline(up, Duration::from_secs(1));
     let leader = {
         let p = Arc::clone(&p);
         tokio::spawn(async move { answer(&p, &query("mute.example", 1, false)).await.0 })
     };
-    // Well within the leader's first try (the budget: 1 s), and early enough that the second try,
-    // made for this query's wait (until about 1.3 s), still runs when the leader's wait ends
-    // (1.1 s).
+    tokio::time::timeout(PATIENCE, first_sent.notified())
+        .await
+        .expect("the leader sent its first question");
+    // Past MIN_TRY (100 ms) so the joining query's deadline triggers a second try, while still
+    // well within the leader's 1 s first-try budget.
     tokio::time::sleep(Duration::from_millis(200)).await;
     let (joined, _) = answer(&p, &query("mute.example", 2, false)).await;
     let first = leader.await.unwrap();
@@ -644,6 +662,38 @@ async fn dns_011_reload_starts_the_validator_with_an_empty_question_cache() {
             "{what}: the old validator's answers left the counts"
         );
     }
+}
+
+/// REQ: DNS-011, NFR-001 (ADR-230) — `[dnssec] prefetch` is read at start and on every reload, with no
+/// restart: the validator a reload builds has it as the file says, and a validation that began
+/// before the reload (it holds the old validator) finishes as it was. It isn't a reason to empty the
+/// answer cache: the same answers are cached, only when their questions are asked changes.
+#[tokio::test]
+async fn dns_011_a_reload_sets_the_prefetch_of_the_new_validator() {
+    let (up, _) = recording_upstream().await;
+    let p = validating_pipeline(up, Duration::from_secs(2));
+    let first = p.dnssec.load_full().unwrap();
+    assert!(first.validator.prefetching(), "on by default");
+    let epoch = p.dnssec_epoch.load(std::sync::atomic::Ordering::Acquire);
+    p.set_dnssec(&config(up, Some("permissive"), "prefetch = false\n"));
+    assert!(
+        !p.dnssec.load_full().unwrap().validator.prefetching(),
+        "off"
+    );
+    assert!(
+        first.validator.prefetching(),
+        "a validation that began before the reload finishes as it was"
+    );
+    assert_eq!(
+        p.dnssec_epoch.load(std::sync::atomic::Ordering::Acquire),
+        epoch,
+        "no flush of the cache"
+    );
+    p.set_dnssec(&config(up, Some("permissive"), ""));
+    assert!(
+        p.dnssec.load_full().unwrap().validator.prefetching(),
+        "on again"
+    );
 }
 
 /// REQ: DNS-011 — a negative trust anchor covers its own name and the names below it, label by

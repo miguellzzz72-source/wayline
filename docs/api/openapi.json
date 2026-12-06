@@ -6,7 +6,7 @@
     "license": {
       "name": "Apache-2.0 OR MIT"
     },
-    "version": "0.10.0"
+    "version": "0.11.0"
   },
   "paths": {
     "/api/v1/alerts": {
@@ -856,7 +856,7 @@
             }
           },
           "422": {
-            "description": "`client_id_device_unsupported`: a `client` condition names a device recognized by client ID (the query log keeps the addresses its queries came from); `client_id_given`: a client ID was given.",
+            "description": "`client_id_device_unsupported`: a `client` condition names a device recognized by client ID (the query log can't be read by such a name yet); `client_id_given`: a client ID was given.",
             "content": {
               "application/json": {
                 "schema": {
@@ -2516,7 +2516,7 @@
             }
           },
           "422": {
-            "description": "`privacy_level`: the query log's privacy level hides devices; `client_id_device_unsupported`: a device recognized by client ID (the query log keeps the addresses its queries came from); `client_id_given`: a client ID was given (a device is given by its name).",
+            "description": "`privacy_level`: the query log's privacy level hides devices; `client_id_device_unsupported`: a device recognized by client ID (the query log can't be read by such a name yet); `client_id_given`: a client ID was given (a device is given by its name).",
             "content": {
               "application/json": {
                 "schema": {
@@ -4037,6 +4037,16 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "name": "site",
+            "in": "query",
+            "description": "REQ: FLT-005, FLT-013 (ADR-220) — the site of the node that would answer: a group with\n`nodes` applies at its sites only, so the same address can be in another group at another\nsite. Default: this node's own site (the answer says which, and the groups of every site\nwhen they differ).",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "example": "home1"
           }
         ],
         "responses": {
@@ -4962,6 +4972,186 @@
           },
           "409": {
             "description": "`kubernetes_disabled`: no node watches the Kubernetes API.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/listen-interfaces/default": {
+      "put": {
+        "tags": [
+          "system"
+        ],
+        "summary": "Set which network interfaces this node's DNS listeners bind to.",
+        "description": "The body holds `{ \"interfaces\": [\"eth0\", \"tailscale0\"] }` (empty = listen on all interfaces).\nApplies to this node's wildcard DNS listeners (`0.0.0.0` / `[::]`) using Linux `SO_BINDTODEVICE`\nand hot-reloads immediately; `[api]` is not changed so you cannot lock yourself out of the UI.\nNode-local (never replicated across a cluster). Admins only.",
+        "operationId": "put_listen_interfaces",
+        "parameters": [
+          {
+            "name": "dryRun",
+            "in": "query",
+            "description": "Validate and report the change without applying it.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "name": "simulate",
+            "in": "query",
+            "description": "REQ: OBS-024 — with `dryRun=true`: replay the query log over this window (`24h`,\n`7d`; at most 7 days; `true` for `[simulate] default_window`) and report what the\nchange would have done to those queries (`simulation`). `auto`: only when\n`[simulate] plans_by_default` is on.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "simulateUntil",
+            "in": "query",
+            "description": "REQ: OBS-024 — where the simulated window ends: RFC 3339 or relative (`-24h`).\nDefault now.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Applied (or, with dryRun, what would change).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConfigChange"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The Idempotency-Key was used for another request, or its first request is still running (`change_in_progress`, with `Retry-After`: retry shortly for its answer).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "412": {
+            "description": "The configuration changed since the If-Match version: re-read it and retry.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "An interface name is invalid or does not exist on this node.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Too many configuration changes are running at once (`Retry-After`: retry shortly).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "system"
+        ],
+        "summary": "Go back to the config file's `[[listen]]` interface settings.",
+        "description": "Removes what the API or UI stored on this node, so `[[listen]]` in the config files (or the\ndefault: all interfaces) applies again. 404 when nothing was stored.",
+        "operationId": "delete_listen_interfaces",
+        "parameters": [
+          {
+            "name": "dryRun",
+            "in": "query",
+            "description": "Validate and report the change without applying it.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "name": "simulate",
+            "in": "query",
+            "description": "REQ: OBS-024 — with `dryRun=true`: replay the query log over this window (`24h`,\n`7d`; at most 7 days; `true` for `[simulate] default_window`) and report what the\nchange would have done to those queries (`simulation`). `auto`: only when\n`[simulate] plans_by_default` is on.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "simulateUntil",
+            "in": "query",
+            "description": "REQ: OBS-024 — where the simulated window ends: RFC 3339 or relative (`-24h`).\nDefault now.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The result.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConfigChange"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Nothing was changed through the API: the file's listeners are in effect already.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The Idempotency-Key was used for another request, or its first request is still running (`change_in_progress`, with `Retry-After`: retry shortly for its answer).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Too many configuration changes are running at once (`Retry-After`: retry shortly).",
             "content": {
               "application/json": {
                 "schema": {
@@ -5954,7 +6144,7 @@
           "queries"
         ],
         "summary": "Search the query log.",
-        "description": "Newest first. Filters combine with AND: name (substring by default; `match=exact|suffix|\nglob|regex`), client, status, query type, response code, upstream, minimum latency, and\ntime range. Pass `nextCursor` back as `cursor` for older rows. Example:\n`GET /api/v1/queries?name=doubleclick&status=blocked&from=-1h&limit=50`. To keep what a\nfilter does NOT match, add `nameNot`, `clientNot`, `statusNot`, `qtypeNot`, or `rcodeNot`\n(`=true`): `?name=doubleclick&nameNot=true&from=-1h` is every query in the last hour whose\nname does not contain `doubleclick`. A negated search reads every block the time range and\nthe other filters leave, so give a time range or another filter on a long log.",
+        "description": "Newest first. Filters combine with AND: name (substring by default; `match=exact|suffix|\nglob|regex`), client, status, query type, response code, upstream, minimum latency, and\ntime range. Pass `nextCursor` back as `cursor` for older rows. Example:\n`GET /api/v1/queries?name=doubleclick&status=blocked&from=-1h&limit=50`. `client` is an address,\nor the name of a configured device (the query log is searched at every address the device has,\nup to 64: `?client=living-room-tv`), or a Kubernetes workload. To keep what a\nfilter does NOT match, add `nameNot`, `clientNot`, `statusNot`, `qtypeNot`, or `rcodeNot`\n(`=true`): `?name=doubleclick&nameNot=true&from=-1h` is every query in the last hour whose\nname does not contain `doubleclick`. A negated search reads every block the time range and\nthe other filters leave, so give a time range or another filter on a long log. A row of a\ndevice recognized by client ID shows the device's name as `clientName`, with `byClientId`\ntrue, and the address the query came from as `client`: only for a row this node wrote (not\none another node shipped here), and not at query-log privacy level 2 and above; searching\nby such a device's name isn't available yet.",
         "operationId": "queries",
         "parameters": [
           {
@@ -5987,7 +6177,7 @@
           {
             "name": "client",
             "in": "query",
-            "description": "Client IP address. A device recognized by client ID, given by its name, is refused with\nthe reason (`client_id_device_unsupported`: the query log keeps the addresses its queries\ncame from); a client ID itself too (`client_id_given`).",
+            "description": "Client IP address, the name of a configured device (every address it is looked up at, up\nto 64: all of its single-address keys, else, for a device named only by its MAC, where that\nMAC is recognized now), or a Kubernetes workload (`namespace/kind/name`). With `group`, only\na device in that group is found by its name. A device that no node has an address to search\nat (a network alone, or a MAC recognized nowhere now) is a 404; at query-log privacy level 2\nand above every device's name is a 422 (`privacy_level`). A device recognized by client ID\n(keyed: an `id:` key and no wide network) can't be given by its name yet: that is refused\nwith the reason (`client_id_device_unsupported`; `privacy_level` at privacy level 2 and\nabove), and its rows show its name in `clientName` (`byClientId`) and the address the query\ncame from in `client`. A client ID itself is refused too (`client_id_given`).",
             "required": false,
             "schema": {
               "type": "string"
@@ -6164,8 +6354,18 @@
               }
             }
           },
+          "404": {
+            "description": "`client` names a device that no node has an address to search at (named by a network alone, or by a MAC recognized nowhere now).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
           "422": {
-            "description": "`client_id_device_unsupported`: `client` names a device recognized by client ID (the query log keeps the addresses its queries came from); `client_id_given`: a client ID was given.",
+            "description": "`client_id_device_unsupported`: `client` names a device recognized by client ID (the query log can't be read by such a name yet: its rows show the device's name, and the address each query came from); `client_id_given`: a client ID was given; `privacy_level`: `client` names a device and the query log's privacy level (2 and above) hides clients, where no row is named.",
             "content": {
               "application/json": {
                 "schema": {
@@ -6351,7 +6551,7 @@
             }
           },
           "422": {
-            "description": "`client_id_device_unsupported`: `client` names a device recognized by client ID (the stream shows the addresses its queries came from); `client_id_given`: a client ID was given.",
+            "description": "`client_id_device_unsupported`: `client` names a device recognized by client ID (the stream shows the addresses its queries came from, not the device's name); `client_id_given`: a client ID was given.",
             "content": {
               "application/json": {
                 "schema": {
@@ -7762,7 +7962,7 @@
             }
           },
           "422": {
-            "description": "`privacy_level`: the privacy level hides devices; `client_id_device_unsupported`: a device recognized by client ID (its flow is read from the query log, which keeps the addresses its queries came from); `client_id_given`: a client ID was given.",
+            "description": "`privacy_level`: the privacy level hides devices; `client_id_device_unsupported`: a device recognized by client ID (its flow is read from the query log, which can't be read by such a name yet); `client_id_given`: a client ID was given.",
             "content": {
               "application/json": {
                 "schema": {
@@ -8533,6 +8733,28 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/SystemInfo"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/system/interfaces": {
+      "get": {
+        "tags": [
+          "system"
+        ],
+        "summary": "Network interfaces on this node.",
+        "description": "Lists this node's network interfaces (`name`, `up`, `loopback`, and assigned IPv4/IPv6\naddresses) so an administrator can pick which interfaces DNS listeners bind to.",
+        "operationId": "system_interfaces",
+        "responses": {
+          "200": {
+            "description": "This node's network interfaces.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Items_NetworkInterface"
                 }
               }
             }
@@ -11534,9 +11756,16 @@
             },
             "description": "Highest priority first."
           },
+          "groupsBySite": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SiteGroups"
+            },
+            "description": "REQ: FLT-005, AGT-004 (ADR-220) — set when the groups that apply depend on the site of the\nnode that answers (groups with `nodes`, and the device has no groups of its own): the\ngroups at each site a group names, and, without a `site`, at any other. `effectiveGroups`\nis then empty, and a token restricted to a group sees the device only when every one of\nthese has that group."
+          },
           "groupsFrom": {
             "type": "string",
-            "description": "Where `effectiveGroups` comes from: `device`, `network`, or `default`.",
+            "description": "Where `effectiveGroups` comes from: `device`, `network`, `default`, or `site` (it depends\non the site of the node that answers: see `groupsBySite`).",
             "example": "network"
           },
           "identity": {
@@ -11708,7 +11937,7 @@
               "null"
             ],
             "format": "int64",
-            "description": "Distinct clients in the last closed 5-minute slot, every node together (null when not\navailable).",
+            "description": "Distinct clients in the last closed 5-minute slot, every node together (null when not\navailable or when the newest recorded slot is older than three 5-minute slots). An\nestimate (standard error at most 3.25 %); present as \"about N\" past a dozen or so.",
             "minimum": 0
           },
           "available": {
@@ -11723,12 +11952,16 @@
             "oneOf": [
               {
                 "$ref": "#/components/schemas/Coded",
-                "description": "Why the count is missing, when it is."
+                "description": "Why the count is missing, partial, masked, or a lower bound, when applicable."
               },
               {
                 "type": "null"
               }
             ]
+          },
+          "orMore": {
+            "type": "boolean",
+            "description": "REQ: OBS-041 (ADR-227) — true when `active` or `peak` is a lower bound (\"at least N\")\nrather than an estimate of the full union (e.g. a capped, partial, or lossy slot, a\nmissing node or older peer, thinned sets, count-only summary merge, mixed keys, or 7 days\nwith two or more nodes)."
           },
           "peak": {
             "type": [
@@ -11741,7 +11974,13 @@
           },
           "saturated": {
             "type": "boolean",
-            "description": "A node saw 4,096 clients or more in a slot: show the count as \"4,096 or more\"."
+            "description": "A node's per-client table reached its 4,096-client cap and refused a client in a slot of\nthe range."
+          },
+          "windowSeconds": {
+            "type": "integer",
+            "format": "int64",
+            "description": "REQ: OBS-041 (ADR-227) — width of each client-count window in seconds: `300` (5-minute\nslots) for 1 h, 6 h, and 24 h; `3600` (hour counts) for 7 d.",
+            "minimum": 0
           }
         }
       },
@@ -13990,6 +14229,13 @@
             },
             "description": "Highest priority first."
           },
+          "groupsBySite": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SiteGroups"
+            },
+            "description": "REQ: FLT-005 (ADR-220) — when the group depends on the site (and the device has none of its\nown), the groups at each site a group names and at any other, whichever `site` was asked."
+          },
           "identifiedBy": {
             "type": "string",
             "description": "`client_id`, `edns_mac`, `neighbor_mac` (a MAC the kernel's table gave, or the request),\n`router_mac` (a MAC a router reported, this node's or another full member's),\n`kubernetes`, `ip`, `cidr`, or `default`."
@@ -14010,6 +14256,14 @@
               "null"
             ],
             "description": "REQ: FLT-006 (ADR-183) — where the MAC comes from: `given` (the request's), `neighbor`\n(this host's kernel table), `router` (this node's router) or `peer` (another full cluster\nmember's router). Withheld with `mac`."
+          },
+          "site": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "REQ: FLT-005, FLT-013 (ADR-220) — the site `groups` are for, when groups have `nodes`: the\nrequest's `site`, else this node's own.",
+            "example": "home1"
           },
           "workload": {
             "oneOf": [
@@ -14542,6 +14796,16 @@
             },
             "description": "Networks (CIDRs) whose devices belong to this group (ADR-050)."
           },
+          "nodes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "REQ: FLT-005 (ADR-220) — the sites the group applies at, each as `site:<name>`: with\n`networks`, only at those sites; with none, it is those sites' default group. Empty: every\nsite.",
+            "example": [
+              "site:home1"
+            ]
+          },
           "pausedUntilUnixSeconds": {
             "type": [
               "integer",
@@ -14824,7 +15088,7 @@
         "properties": {
           "code": {
             "type": "string",
-            "description": "Stable: `upstream_down`, `upstream_group_down`, `not_serving`, `node_down`,\n`sync_lag`, `list_failing`, `list_stale`, `rate_limited`, `servfail_rate`, `disk_full`,\n`slo_burn`, `probe_failing`, `cert_expiring`, `cert_expired`, `cluster_pinned`,\n`rollout_stuck`, `kubernetes_stale`, `history_unavailable` (a node's history store fails:\ndegraded, never severe).",
+            "description": "Stable: `upstream_down`, `upstream_group_down`, `not_serving`, `node_down`,\n`sync_lag`, `list_failing`, `list_stale`, `rate_limited`, `servfail_rate`, `disk_full`,\n`slo_burn`, `probe_failing`, `cert_expiring`, `cert_expired`, `cluster_pinned`,\n`rollout_stuck`, `kubernetes_stale`, `history_unavailable` (a node's history store fails:\ndegraded, never severe), `site_differs` (a node's groups follow the site it announced, not\nthe one `[cluster] site` says now), `site_empty` (`WAYLINE_CLUSTER_SITE` is empty, or unset\nwhere a site is required: the node uses its `[cluster] site`).",
             "example": "upstream_down"
           },
           "level": {
@@ -15891,9 +16155,16 @@
                   },
                   "description": "Highest priority first."
                 },
+                "groupsBySite": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/SiteGroups"
+                  },
+                  "description": "REQ: FLT-005, AGT-004 (ADR-220) — set when the groups that apply depend on the site of the\nnode that answers (groups with `nodes`, and the device has no groups of its own): the\ngroups at each site a group names, and, without a `site`, at any other. `effectiveGroups`\nis then empty, and a token restricted to a group sees the device only when every one of\nthese has that group."
+                },
                 "groupsFrom": {
                   "type": "string",
-                  "description": "Where `effectiveGroups` comes from: `device`, `network`, or `default`.",
+                  "description": "Where `effectiveGroups` comes from: `device`, `network`, `default`, or `site` (it depends\non the site of the node that answers: see `groupsBySite`).",
                   "example": "network"
                 },
                 "identity": {
@@ -16364,6 +16635,16 @@
                   },
                   "description": "Networks (CIDRs) whose devices belong to this group (ADR-050)."
                 },
+                "nodes": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  },
+                  "description": "REQ: FLT-005 (ADR-220) — the sites the group applies at, each as `site:<name>`: with\n`networks`, only at those sites; with none, it is those sites' default group. Empty: every\nsite.",
+                  "example": [
+                    "site:home1"
+                  ]
+                },
                 "pausedUntilUnixSeconds": {
                   "type": [
                     "integer",
@@ -16664,6 +16945,56 @@
                 "source": {
                   "type": "string",
                   "description": "`file` (read-only here) or `api`."
+                }
+              }
+            }
+          },
+          "missingNodes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Cluster nodes that couldn't be read, for federated reads (CLU-002)."
+          }
+        }
+      },
+      "Items_NetworkInterface": {
+        "type": "object",
+        "description": "A list wrapper used by every collection endpoint.",
+        "required": [
+          "items"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "description": "REQ: DNS-001 (ADR-236) — one network interface on this host, for selecting which interfaces\nDNS listeners bind to.",
+              "required": [
+                "name",
+                "up",
+                "loopback"
+              ],
+              "properties": {
+                "addrs": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  },
+                  "description": "IPv4 and IPv6 addresses currently assigned to the interface."
+                },
+                "loopback": {
+                  "type": "boolean",
+                  "description": "Whether this is a loopback interface (`IFF_LOOPBACK`)."
+                },
+                "name": {
+                  "type": "string",
+                  "description": "Linux interface name (`eth0`, `br-lan`, `tailscale0`, `lo`).",
+                  "example": "eth0"
+                },
+                "up": {
+                  "type": "boolean",
+                  "description": "Whether the interface is administratively UP (`IFF_UP`)."
                 }
               }
             }
@@ -17505,7 +17836,7 @@
               "properties": {
                 "byClientId": {
                   "type": "boolean",
-                  "description": "For clients (REQ: OBS-001, API-010; ADR-218): a device recognized by client ID, counted\nunder its name whatever address its queries came from. `key` is then the device's name\n(give it as `client`); the query log, which keeps those addresses, can't be searched by it\nyet."
+                  "description": "For clients (REQ: OBS-001, API-010; ADR-218): a device recognized by client ID, counted\nunder its name whatever address its queries came from. `key` is then the device's name\n(give it as `client`); the query log can't be searched by that name yet (its rows show it)."
                 },
                 "byStatus": {
                   "oneOf": [
@@ -18827,6 +19158,37 @@
           "regex"
         ]
       },
+      "NetworkInterface": {
+        "type": "object",
+        "description": "REQ: DNS-001 (ADR-236) — one network interface on this host, for selecting which interfaces\nDNS listeners bind to.",
+        "required": [
+          "name",
+          "up",
+          "loopback"
+        ],
+        "properties": {
+          "addrs": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "IPv4 and IPv6 addresses currently assigned to the interface."
+          },
+          "loopback": {
+            "type": "boolean",
+            "description": "Whether this is a loopback interface (`IFF_LOOPBACK`)."
+          },
+          "name": {
+            "type": "string",
+            "description": "Linux interface name (`eth0`, `br-lan`, `tailscale0`, `lo`).",
+            "example": "eth0"
+          },
+          "up": {
+            "type": "boolean",
+            "description": "Whether the interface is administratively UP (`IFF_UP`)."
+          }
+        }
+      },
       "NewDisplay": {
         "type": "object",
         "description": "A new display: its link's code, shown only in this response.",
@@ -20035,7 +20397,14 @@
               "format": "int64",
               "minimum": 0
             },
-            "description": "REQ: OBS-041 — distinct clients per bucket, every node together without counting a\ndevice twice; null where nothing is recorded (see `signals.clients`)."
+            "description": "REQ: OBS-041 (ADR-227) — distinct clients per bucket (an estimate, standard error at most\n3.25 %): merged across nodes without counting a device twice for ranges of 24 hours or\nless (5-minute slots, repeated across the 5 one-minute buckets of a 1-hour view); over\n7 days, hour counts (a lower bound with two or more nodes). Null where nothing is recorded\nor for the open slot (see `signals.clients`)."
+          },
+          "clientsOrMore": {
+            "type": "array",
+            "items": {
+              "type": "boolean"
+            },
+            "description": "REQ: OBS-041 (ADR-227) — parallel to `clients`: true where that bucket's count is a lower\nbound (\"at least N\") rather than an estimate of the full union."
           },
           "p50Ms": {
             "type": "array",
@@ -20692,7 +21061,11 @@
         "properties": {
           "clientTruncated": {
             "type": "boolean",
-            "description": "REQ: FLT-017 — `client` named a Kubernetes workload that held more than 64 pod\naddresses in the window: only the newest 64 were searched."
+            "description": "REQ: FLT-017, OBS-003 — `client` named a Kubernetes workload that held more than 64 pod\naddresses in the window (only the newest 64 were searched), or a device looked up at more\nthan 64 addresses (only the first 64 were)."
+          },
+          "clientUnresolved": {
+            "type": "boolean",
+            "description": "REQ: OBS-003, CLU-002 (ADR-229) — `client` named a device that no node that answered has an\naddress to search at. The route answers 404 for it (the nodes' flags are merged with AND, so\none node with an address makes the page its rows); the flag is on a page only when nodes\nare missing too, and the page is then empty."
           },
           "items": {
             "type": "array",
@@ -20742,16 +21115,20 @@
             "format": "int32",
             "minimum": 0
           },
+          "byClientId": {
+            "type": "boolean",
+            "description": "REQ: OBS-001, API-010 (ADR-231) — `clientName` is a configured device that has a client ID,\nfound from this node's history of which device each number was: only for a row read from this\nnode's own query log (not a row another node shipped here), and not at query-log privacy\nlevel 2 and above. A row older than the history, or from before the device had an ID, is not\nnamed this way (it shows the address's name, if any). Absent when false."
+          },
           "client": {
             "type": "string",
-            "description": "Client address."
+            "description": "The address the query came from (for a device recognized by client ID behind a proxy or a\ntunnel, the proxy's or the tunnel's)."
           },
           "clientName": {
             "type": [
               "string",
               "null"
             ],
-            "description": "The name shown for the client: a configured device's name, else what the router or mDNS\nreports for the address (or a Kubernetes workload's `namespace/kind/name`). Only a\nconfigured device's name works in a quick rule's `devices`; use the address for the others."
+            "description": "The name shown for the client: a configured device's name, else what the router or mDNS\nreports for the address (or a Kubernetes workload's `namespace/kind/name`). Only a\nconfigured device's name works in a quick rule's `devices`; use the address for the others.\nWith `byClientId`, the device recognized by client ID that the query was recognized as, found\nfrom this node's history of which device each number was; `client` stays the address."
           },
           "group": {
             "type": [
@@ -21849,6 +22226,30 @@
           }
         }
       },
+      "SiteGroups": {
+        "type": "object",
+        "description": "REQ: FLT-005 (ADR-220) — the groups a device gets at one site: the one a node of that site\nannounces (`[cluster] site` as it was when the node created or joined the cluster).",
+        "required": [
+          "groups"
+        ],
+        "properties": {
+          "groups": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Highest priority first."
+          },
+          "site": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The site; absent: any other site, one that no group's `nodes` names.",
+            "example": "home1"
+          }
+        }
+      },
       "SloAttribution": {
         "type": "object",
         "description": "REQ: OBS-027 — who and what spent an objective's error budget.",
@@ -22828,7 +23229,7 @@
         "properties": {
           "byClientId": {
             "type": "boolean",
-            "description": "For clients (REQ: OBS-001, API-010; ADR-218): a device recognized by client ID, counted\nunder its name whatever address its queries came from. `key` is then the device's name\n(give it as `client`); the query log, which keeps those addresses, can't be searched by it\nyet."
+            "description": "For clients (REQ: OBS-001, API-010; ADR-218): a device recognized by client ID, counted\nunder its name whatever address its queries came from. `key` is then the device's name\n(give it as `client`); the query log can't be searched by that name yet (its rows show it)."
           },
           "byStatus": {
             "oneOf": [

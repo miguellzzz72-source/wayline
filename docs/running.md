@@ -85,7 +85,7 @@ sudo -u wayline /usr/local/bin/wayline auth setup-token -c /etc/wayline/wayline.
 ```
 **Guided setup.** Run in a terminal on a new machine, the installer asks one question first: press Enter for the recommended settings (the starter config: encrypted upstreams, one balanced blocklist, a 7-day query log), or choose **Walk me through the options**. Each step shows its default in `[brackets]`; Enter or `skip` keeps it:
 1. **Builds:** releases or edge.
-2. **Upstreams:** Cloudflare and Quad9 (encrypted, the default), one provider (Cloudflare, Quad9, Google, Mullvad, AdGuard), plain DNS for networks that block port 853, your own server, or Alibaba and Tencent together (AliDNS and DNSPod, encrypted, whichever is faster). Whichever you choose, each provider sees the names looked up through it, under its own terms, and the free public services have rate limits.
+2. **Upstreams:** Cloudflare and Quad9 (encrypted, the default), one provider (Cloudflare, Quad9, Google, Mullvad, AdGuard), plain DNS for networks that block port 853, your own server, or Alibaba and Tencent together (AliDNS as plain DNS, which is how its provider documents the free service, and DNSPod encrypted; whichever is faster). Whichever you choose, each provider sees the names looked up through it, under its own terms, and the free public services have rate limits.
 3. **Starting blocklists:** one or more of HaGeZi Pro (the default), Light, Pro++, Threat Intelligence, Steven Black's hosts, and OISD small, or none (add lists later on the Lists page).
 4. **Where DNS listens:** every address, or one.
 5. **systemd-resolved:** turn its stub listener off if it holds port 53.
@@ -95,7 +95,7 @@ sudo -u wayline /usr/local/bin/wayline auth setup-token -c /etc/wayline/wayline.
 A summary comes before anything is installed. The answers become `/etc/wayline/wayline.toml`, checked with `wayline config check` before the service starts.
 - **No guided questions** when stdin isn't a terminal (`curl … | sh`, automation), with `--yes`, or when `/etc/wayline/wayline.toml` already exists (a re-run upgrades the binary and keeps your config). One question can still come, in a terminal, even on a re-run or with `--yes`: when systemd-resolved is running with its stub listener on (Ubuntu and some Debian setups), the installer asks `[Y/n]` whether to turn the stub off. `--disable-resolved-stub` answers it in advance; without a terminal the installer leaves systemd-resolved as it is. To see the guided questions again on a machine that already has Wayline, run `sh install.sh --config-only /tmp/test.toml` (it changes nothing), or uninstall first (below).
 - **Automation:** `--interactive` asks even without a terminal and reads the answers from stdin; `--config-only FILE` writes the config and stops (no root needed), to see what the answers produce. The menu numbers stay the same from one version to the next, so a fixed answer stream keeps its meaning: a new choice takes the next number (for the upstreams, 7 is plain DNS, 8 your own server, and 9 Alibaba and Tencent).
-- **Language:** the installer's questions and messages, and the comments of a config the walk-through writes, are English by default (the starter config, which Enter, `--yes` and a piped run install, is the same in every language). For Simplified Chinese, run `sudo sh install.sh --lang zh-Hans`, or `sudo WAYLINE_LANG=zh-Hans sh install.sh` (a variable set before `sudo` doesn't reach the installer); the tag is case-insensitive. The machine's locale (`LANG`, `LC_ALL`) doesn't choose the language: it will once the web UI offers that language, so that one rule decides when a language is picked for you. In Chinese, a yes/no question also takes `是` or `否` (or a full-width `ｙ` or `ｎ`) and asks again for anything it can't read. Other language tags are accepted as placeholders for now and print English. `--help` follows the same choice, with `--lang` before or after it.
+- **Language:** the installer's questions and messages, and the comments of a config the walk-through writes, are English, except with a Simplified Chinese locale (the starter config, which Enter, `--yes` and a piped run install, is the same in every language). With `LANG` or `LC_ALL` set to `zh_CN`, `zh_SG`, `zh_Hans` or `zh` the installer picks Chinese by itself, as the web UI does for a browser that asks for it (the installer lists the languages the web UI offers that it has a catalog for); any other locale, Traditional Chinese `zh_TW` and `zh_HK` included, stays English. `sudo sh install.sh --lang zh-Hans` (or `sudo WAYLINE_LANG=zh-Hans sh install.sh`: a variable set before `sudo` doesn't reach the installer) asks for Chinese on any machine, and `--lang en` or `WAYLINE_LANG=en` forces English on a Chinese one; the tag is case-insensitive and `--lang` wins. In Chinese, a yes/no question also takes `是` or `否` (or a full-width `ｙ` or `ｎ`) and asks again for anything it can't read. Other language tags are accepted as placeholders for now and print English. `--help` follows the same choice, with `--lang` before or after it.
 - **The first admin "now"** is created on the service's first start from an Argon2id hash in a root-only systemd drop-in, which the installer removes once the service is up. The password itself isn't stored.
 
 Re-running it upgrades the binary in place. `sudo wayline self-update --restart` does the same check-and-swap from the binary itself (`--channel edge` for builds from main, `--check` to only look): it verifies the signature with the release key built into the binary and the binary's SHA-256, test-runs the download, swaps it in atomically, and keeps the previous binary as `wayline.old`. In containers it refuses (pull a new image instead). `--to 0.8.0` installs that version only, from its own release page (older than the running one too: that's how to go back), and `--to 0.8.0-edge.393` an edge build while it is still the newest on the edge channel (edge binaries are replaced on every build, so an older one can't be downloaded); the release's signed `releases.json` must name the version and list the same checksum. To let the cluster upgrade the node for you, see [Upgrading from the cluster](#upgrading-from-the-cluster) (`install.sh --cluster-updates`).
@@ -113,6 +113,8 @@ curl -fsSLO https://raw.githubusercontent.com/miguellzzz72-source/wayline/main/d
 docker compose up -d
 docker compose exec wayline wayline auth setup-token     # then open http://<host>:8053/
 ```
+Check port 53 before the first start: `sudo ss -Hultpn 'sport = :53'` should print nothing. If it shows a program (on Ubuntu, systemd-resolved), the container stops at start with "Address in use" and Docker restarts it in a loop, with the reason only in `docker compose logs`: see **Port 53 already in use**, below.
+
 The container uses the host network, a read-only root filesystem, and only `NET_BIND_SERVICE`, as root inside the container by default. To run it as the image's unprivileged user, set `net.ipv4.ip_unprivileged_port_start=53` on the host (`echo net.ipv4.ip_unprivileged_port_start=53 | sudo tee /etc/sysctl.d/50-wayline.conf && sudo sysctl --system`) and switch `user:` in `compose.yaml`. Updates: `docker compose pull && docker compose up -d`. Reload the config without a restart: see [Reload in Docker](#reload-in-docker).
 
 **Port 53 already in use:** the default listeners are on `0.0.0.0` and `[::]`, and on Linux a program that listens on port 53 on any one address of the machine is enough to block them (always for TCP; for UDP, a program that also sets `SO_REUSEPORT` and runs as the same user doesn't block the bind, and then shares the port with Wayline). The start then stops with, for example, `wayline: Udp 0.0.0.0:53: Address already in use (os error 98)`, followed on the same line by what to do. To see which program holds the port (`sudo` shows the processes of every user):
@@ -130,13 +132,53 @@ addr = "192.168.1.2:53"   # this machine's LAN address
 proto = "tcp"
 addr = "192.168.1.2:53"
 ```
-With Docker Compose this goes into the bundle's `wayline.toml`, which `compose.yaml` mounts as `/etc/wayline/wayline.toml` and which has this example commented out. With `[[listen]]` set, only the listed addresses answer: the machine itself on `127.0.0.1` and a device that reaches the machine on another of its addresses (a second network, a VPN, a virtual machine network) get no answer, so list every address that should answer, IPv6 ones included. Each listed address must exist when Wayline starts (a static address, or a DHCP reservation in the router); if it isn't there yet, the start fails and systemd (`Restart=on-failure`) or Docker (`restart: unless-stopped`) tries again. With published ports (`docker run -p`, as in "Container image") the address doesn't exist inside the container, so leave `[[listen]]` as it is and publish on the one address instead: `-p 192.168.1.2:53:53/udp -p 192.168.1.2:53:53/tcp`. A reload applies listener changes, binding the new listeners before it closes the old ones; a listener other than plain UDP (tcp, dot, doh, doq, doh3) that moves between the wildcard address and one address on the same port therefore needs a restart, because the old listener still holds the port. If a listed address can't be bound on a reload (a typo, or an address that isn't up yet), the reload keeps every listener of that protocol it would have closed, so the old addresses, IPv6 ones included, keep answering until a reload where everything binds (see "Reload without restarting"). After a failed start, a restart is the simplest way anyway (`sudo systemctl restart wayline`, `docker compose restart`).
+To bind by network interface name instead of a static IP (useful with DHCP, SLAAC, IPv6 prefix delegation, VPN tunnels such as `wg0` or `tailscale0`, or multi-homed hosts where you want kernel-level interface isolation), set `interface` on `[[listen]]` (Linux `SO_BINDTODEVICE`; unprivileged on Linux 5.7+ for non-VRF interfaces, zero restart on IP changes):
+```toml
+[[listen]]
+proto = "udp"
+addr = "0.0.0.0:53"
+interface = "eth0"
+
+[[listen]]
+proto = "tcp"
+addr = "0.0.0.0:53"
+interface = "eth0"
+```
+You can also choose which interfaces this node's wildcard DNS listeners bind to in the web UI under **Settings → System → Network interfaces** (node-local, never replicated across a cluster; `[api]` stays unchanged so you cannot lock yourself out of the UI). With Docker Compose this goes into the bundle's `wayline.toml`, which `compose.yaml` mounts as `/etc/wayline/wayline.toml` and which has this example commented out. With `[[listen]]` set, only the listed addresses answer: the machine itself on `127.0.0.1` and a device that reaches the machine on another of its addresses (a second network, a VPN, a virtual machine network) get no answer, so list every address that should answer, IPv6 ones included. Each listed address must exist when Wayline starts (a static address, or a DHCP reservation in the router); if it isn't there yet, the start fails and systemd (`Restart=on-failure`) or Docker (`restart: unless-stopped`) tries again. With published ports (`docker run -p`, as in "Container image") the address doesn't exist inside the container, so leave `[[listen]]` as it is and publish on the one address instead: `-p 192.168.1.2:53:53/udp -p 192.168.1.2:53:53/tcp`. A reload applies listener changes, binding the new listeners before it closes the old ones; a listener other than plain UDP (tcp, dot, doh, doq, doh3) that moves between the wildcard address and one address on the same port therefore needs a restart, because the old listener still holds the port. If a listed address can't be bound on a reload (a typo, or an address that isn't up yet), the reload keeps every listener of that protocol it would have closed, so the old addresses, IPv6 ones included, keep answering until a reload where everything binds (see "Reload without restarting"). After a failed start, a restart is the simplest way anyway (`sudo systemctl restart wayline`, `docker compose restart`).
 
 On Ubuntu and some Debian setups, systemd-resolved's stub listener holds `127.0.0.53:53`. `install.sh` turns it off with the recommended settings of a new install in a terminal, asks in the walk-through (step 5), and asks `[Y/n]` on a re-run or with `--yes` in a terminal; without a terminal it leaves it as it is, unless `--interactive` feeds the answers of a new install; `--disable-resolved-stub` turns it off without asking (the walk-through still asks, and its answer wins). The machine then resolves through Wayline. After turning it off the installer waits up to 15 seconds for port 53 to be free before it starts the service; if something still holds it, the installer prints what (the `ss` line, with the process) and the next step; for Compose, add `DNSStubListener=no` under `[Resolve]` in `/etc/systemd/resolved.conf.d/wayline.conf` and `sudo systemctl restart systemd-resolved`.
 
 **Small Pis and SD cards:** the query log writes continuously; keep `[telemetry.qlog] retention_days` short (the starter config uses 7) or put `/var/lib/wayline` on a USB SSD. On a Pi Zero 2 W (512 MB) also set `[node] workers = 2` and `[cache] max_bytes = "16MiB"`, and prefer smaller blocklists.
 
 Then point your router's DHCP DNS server setting at the Pi's address so every device uses it.
+
+## Unraid
+`deploy/unraid/wayline.xml` is a Docker template for Unraid 6.10 and later, contributed and tested on Unraid by a user. From the Unraid terminal:
+```sh
+curl -fsSL -o /boot/config/plugins/dockerMan/templates-user/my-Wayline.xml \
+  https://raw.githubusercontent.com/miguellzzz72-source/wayline/main/deploy/unraid/wayline.xml
+mkdir -p /mnt/user/appdata/wayline/config      # optional: the starter config from deploy/compose
+curl -fsSL -o /mnt/user/appdata/wayline/config/wayline.toml \
+  https://raw.githubusercontent.com/miguellzzz72-source/wayline/main/deploy/compose/wayline.toml
+mkdir -p /mnt/user/appdata/wayline/data /mnt/user/appdata/wayline/secrets
+chown -R 99:100 /mnt/user/appdata/wayline      # the container runs as nobody:users
+```
+Then **Docker → Add Container**, pick **Wayline**, give it a fixed IP address, and **Apply**. Sign in to the web UI with the setup token in `/mnt/user/appdata/wayline/data/setup-token`, or set the template's bootstrap admin variables.
+- The container uses `br0`, so it has its own LAN address: each device shows up as itself and port 53 doesn't clash with the server. Enable **Settings → Docker → Host access to custom networks** if the Unraid server itself should use it.
+- `appdata/wayline/config` is mounted read-only at `/etc/wayline`, `appdata/wayline/data` at `/var/lib/wayline`, and `appdata/wayline/secrets` read-only at `/run/secrets` for `*_file` settings.
+- Router keys: one pasted in the UI is saved in `appdata/wayline/data/secrets/` (the UI takes the key itself, not a file name). Key files for routers in `wayline.toml` go in `appdata/wayline/config` (`/etc/wayline/...`) or `appdata/wayline/secrets` (`/run/secrets/...`).
+- It runs as `nobody:users` (`--user 99:100`, the owner of Unraid's appdata) with every capability dropped, a read-only root filesystem, and `no-new-privileges`; on `br0` port 53 needs no capability. If the log says "Permission denied" for `/var/lib/wayline`, run `chown -R 99:100 /mnt/user/appdata/wayline` and restart it. The image has no shell, so use `docker exec Wayline wayline ...` from the Unraid terminal instead of the Docker page's Console.
+
+[deploy/unraid/README.md](../deploy/unraid/README.md) has the details.
+
+## OpenWrt
+Wayline can run directly on an OpenWrt router with an `x86_64`, `aarch64`, or hard-float `armv7` CPU as a manual static-binary install managed by `procd` (MIPS and older ARM routers aren't supported, and there is no `.ipk`/`.apk` package feed or LuCI app).
+
+- **Storage and memory:** allow about 30 MB for the static binary and set `[node] data_dir` to persistent flash or USB storage (on OpenWrt `/var` lives in `/tmp`, which is RAM). Bound `[telemetry.qlog]` (2 GiB by default) or turn it off on flash. Leave 256 MiB or more of RAM for compiling large blocklists.
+- **Coexistence and WAN access:** keep `dnsmasq` for DHCP with its DNS port turned off (or forwarding `.lan` only), bind `[[listen]]`, `[api] listen`, and `[telemetry.metrics] listen` to the LAN address only, and keep ports 53, 8053, and 9153 blocked from the WAN zone.
+- **Updates:** replace the verified binary and restart the `procd` service rather than running `wayline self-update` (which assumes `systemd` and keeps a second copy of the binary).
+
+[docs/openwrt.md](openwrt.md) walks through the full manual setup, `procd` script, `dnsmasq` options, and firewall rules.
 
 ## Moving from Pi-hole
 `wayline import pihole PATH -o pihole.toml` turns a Pi-hole setup into Wayline configuration. PATH is a Teleporter export (Settings → Teleporter → Export: a `.zip` from Pi-hole v6, a `.tar.gz` from v5), a `gravity.db`, or a copy of `/etc/pihole`. The output is checked to load before it's written.
@@ -357,11 +399,13 @@ Common causes and fixes:
 ## Upstream presets
 Instead of looking up addresses, start from a preset:
 ```sh
-wayline presets list                                   # Cloudflare, Google, Quad9, AdGuard, Mullvad, Control D, NextDNS, ...
+wayline presets list                                   # Cloudflare, Google, Quad9, AdGuard, Mullvad, Control D, NextDNS, AliDNS, DNSPod, ...
 wayline presets show quad9 --proto tls,https --group default >> wayline.toml
 wayline presets show nextdns --param profile=abc123    # templated presets need your account ID
 ```
 `show` prints explicit `[[upstream]]` entries plus a `fastest` group. Your config always lists exactly what's used and never depends on the catalog, which only helps you write it. The catalog covers every Pi-hole preset plus the common encrypted resolvers; a nightly job checks that every entry still answers. That includes the DoQ (`quic://`) endpoints.
+
+`alidns` (AliDNS, Alibaba Cloud) and `dnspod` (DNSPod Public DNS, Tencent) are free public recursive services. No filtering is documented for either, and the `FILTERS` column of `presets list` reads `none`. `alidns` lists the plain DNS addresses its provider documents for the free service, IPv4 and IPv6, and no encrypted endpoint: queries sent to it are not encrypted, and `wayline presets show alidns --proto tls,https` ends with the error `no usable endpoints for the chosen options` instead of printing plain DNS entries. `dnspod` adds DNS over TLS (`dot.pub`) and DNS over HTTPS (`doh.pub`), and its documentation places its first-level cache nodes in mainland China. `wayline presets show dnspod` without `--proto` puts the plain UDP addresses in the group next to those two; `--proto tls,https` gives only the two encrypted endpoints. Both are free services with limits and no availability commitment: AliDNS limits concurrent requests per source address and per resolver node, and DNSPod limits a single domain to 20 queries per second. A busy network can meet those limits, so give the group a second provider (`strategy = "fastest"` or `"failover"`). The `DNSSEC` and `ECS` columns of `presets list` follow what each provider documents: AliDNS states neither, DNSPod states ECS only.
 
 A group's `strategy` decides which members a query goes to:
 - `failover`: the first healthy member, in the order of `members`.
@@ -400,7 +444,7 @@ tls = { cert = "/etc/wayline/tls.crt", key = "/etc/wayline/tls.key" }
 - **DoH** speaks HTTP/2 and HTTP/1.1, `GET ?dns=` and `POST application/dns-message`, and answers with `Cache-Control: max-age` set to the answer's smallest TTL. DoT uses ALPN `dot` with RFC 7766 pipelining, like plain TCP. With a `doh3` listener, DoH also speaks HTTP/3 (ALPN `h3`, the same paths and client IDs), and HTTP/2 answers carry `Alt-Svc: h3=":443"` so browsers and apps that support it switch. DoQ uses ALPN `doq`: each query has its own QUIC stream, so a slow answer never holds up the others, and an idle connection closes after 30 s. 0-RTT is off (an early query could be replayed).
 - **Devices identify themselves:** with a wildcard certificate (`dns.example.com` and `*.dns.example.com`), a device configured with `kids-tablet.dns.example.com` (Android Private DNS, DoT, DoH, or DoQ) or the URL `https://dns.example.com/dns-query/kids-tablet` gets the client ID `kids-tablet`, which `[[client]] match = ["id:kids-tablet"]` recognizes wherever the device is, even on mobile data. The path wins over the name.
 - **Behind a load balancer:** `proxy_protocol = true` on a `tcp`, `dot`, or `doh` listener makes it read the client's address from a PROXY protocol v2 header (HAProxy, Traefik, AWS NLB, ...). Every connection must then start with one, so only enable it when the balancer sends it, and don't let clients reach the listener directly. `LOCAL` connections (the balancer's health checks) keep the socket address, and so do headers whose address family is `AF_UNSPEC` or `AF_UNIX` (no client address). Those connections are counted in `wayline_proxy_protocol_no_address_total{kind="local"|"unspec"|"unix"}`. When the socket address is loopback (a proxy on the same host), the log also says so, at most once a minute per listener (at info for `AF_UNSPEC` and `AF_UNIX`; for `LOCAL`, the health checks, at debug). Such a connection keeps the socket address, and the settings for that address apply. A `doh` listener with `trusted_proxies` refuses such headers instead (below).
-- **Behind a reverse proxy** (Caddy, nginx, Traefik, HAProxy) in front of a `doh` listener: list the proxies in `trusted_proxies`, and the listener takes each client's address from them, from the PROXY header or from `X-Forwarded-For`. See [Behind a reverse proxy](#behind-a-reverse-proxy).
+- **Behind a reverse proxy** (Caddy, nginx, Traefik, HAProxy) in front of a `doh` listener: list the proxies in `trusted_proxies`, and the listener takes each client's address from them, from the PROXY header or from `X-Forwarded-For`; on the same host, `plain_http = true` also accepts loopback or a `unix:` socket without a second TLS hop. See [Behind a reverse proxy](#behind-a-reverse-proxy).
 - **Slow and silent clients:** on `tcp` and `dot` listeners a connection that sends nothing for the idle timeout (10 s) is closed, and so is one whose client stops reading answers, so a stalled client can't hold one of the 1,024 connection slots. A query longer than 4,096 bytes (the UDP receive buffer's size; real queries are a few dozen bytes) closes the connection. Closures are counted in `wayline_tcp_idle_closed_total` and `wayline_tcp_stalled_closed_total`. On `doh` listeners (HTTP/2 and HTTP/1.1) a POST has 10 s to send its whole body, or it is answered 408 (Request Timeout) and the connection's other requests go on (on HTTP/1.1 the connection then closes). An answer has 10 s to find room for each next part of it (up to 16 KiB) to be handed to the connection. An HTTP/2 connection with no open request (a request is open from its headers until the last part of its answer is handed over) closes after 30 s even if it answers every PING; an HTTP/1.1 one closes after 10 s without a request. When an answer's next part waits past 10 s, or an HTTP/2 connection has had no open request for 30 s, the listener sends GOAWAY, gives the connection's other requests 10 s to finish, and closes it (ADR-215). Those closures are counted in `wayline_doh_stalled_closed_total` and `wayline_doh_idle_closed_total` (HTTP/1.1's 10 s idle close isn't), and a 408 in `wayline_doh_bad_requests_total`.
 - **Connection limits, per listener** (`tcp`, `dot`, `doh`, `doh3`, `doq`): `max_connections` (default 1,024) is how many connections it holds open at once, and `max_connections_per_address` (default 32, `0` = no limit) is how many one client address may hold, so a single host can't take every slot. An IPv6 client counts per /64, and with `proxy_protocol = true` the client's address is the one in the PROXY header. Connections over a limit are refused (counted in `wayline_tcp_rejected_per_address_total`, `wayline_doh_rejected_per_address_total`, `wayline_doq_rejected_per_address_total`, next to the `*_rejected_total` counters for the overall limit). **Behind a load balancer that hides client addresses** (no PROXY protocol, source NAT, or Kubernetes `externalTrafficPolicy: Cluster`), every client looks like the balancer, so raise `max_connections_per_address` or set it to `0`. Changing a limit restarts that listener (open connections finish first; a `doh` listener's get up to 10 s). A `doh` listener sets its main HTTP/2 limits itself rather than leaving them to its HTTP library, and they aren't keys: up to 200 queries at once on one connection, request headers up to 16 KiB (a request with more gets 431), and a connection is closed when it has more than 20 requests at once that it cancelled before they were read, or by the 1,025th of its requests that the listener has to refuse or reset (malformed ones, or ones over the 200 limit; a 431 doesn't count) (ADR-212).
   ```toml
@@ -415,9 +459,35 @@ tls = { cert = "/etc/wayline/tls.crt", key = "/etc/wayline/tls.key" }
 - In Kubernetes, enable `encrypted.dot` / `encrypted.doh` (plus `encrypted.doh.http3`) / `encrypted.doq` in the chart with a certificate from an existing Secret or cert-manager (`encrypted.tls.certManager`); the ports join the DNS LoadBalancer, so client addresses survive (`externalTrafficPolicy: Local`).
 
 ### Behind a reverse proxy
-A reverse proxy in front of a `doh` listener (to share port 443 with other sites, to handle certificates, or to rewrite the path) makes every query look like it comes from the proxy: one client for the access list, the rate limit, groups and device statistics. List the proxies on the listener, and it takes each client's address from them (ADR-194, GitHub issue #91). The listener keeps its TLS: the proxy re-encrypts to it, on this host or across your network.
+A reverse proxy in front of a `doh` listener (to share port 443 with other sites, to handle certificates, or to rewrite the path) makes every query look like it comes from the proxy: one client for the access list, the rate limit, groups and device statistics. Configure the listener to take each client's address from the proxy (ADR-194, GitHub issue #91). Across a network, the listener keeps its TLS (the proxy re-encrypts to it); on the same host, `plain_http = true` skips the second TLS hop over loopback or a Unix domain socket.
 
-**A proxy that sends `X-Forwarded-For`** (nginx, Caddy, Traefik, HAProxy, on this host or on other machines):
+**A proxy on the same host, plain HTTP over a Unix socket or loopback** (Caddy, nginx, HAProxy — no second TLS hop):
+```toml
+# Caddy on the same host with PROXY protocol v2 over a Unix socket (preferred: file mode limits who connects)
+[[listen]]
+proto = "doh"
+addr = "unix:/run/wayline/doh.sock"
+plain_http = true
+proxy_protocol = true
+unix_mode = "0660"                                    # default; set after bind and before listen
+```
+With Caddy: `reverse_proxy /dns-query* unix//run/wayline/doh.sock { transport http { proxy_protocol v2 } }`. Or on loopback: `addr = "127.0.0.1:8053"` with `reverse_proxy /dns-query* 127.0.0.1:8053 { transport http { proxy_protocol v2 } }`. For nginx on the same host using `X-Forwarded-For`:
+```toml
+[[listen]]
+proto = "doh"
+addr = "127.0.0.1:8053"
+plain_http = true
+x_forwarded_for = true
+trusted_proxies = ["127.0.0.1/32"]
+max_connections_per_address = 0
+```
+With `plain_http = true`:
+- Allowed only on loopback (`127.0.0.0/8`, `::1`) or an absolute `unix:` socket path (`config check` refuses any network-reachable address, relative `unix:` paths, or combining `plain_http` with `tls`).
+- Requires `proxy_protocol = true` or `x_forwarded_for = true` (never neither, never both). On a Unix socket with `x_forwarded_for`, `trusted_proxies` is optional (it only skips intermediate hops).
+- Speaks HTTP/1.1 only (no h2c, no upgrade). With `proxy_protocol = true`, each connection serves one request so a proxy's connection pool can never mix clients.
+- On a Unix socket, `unix_mode` (default `0660`) is set after `bind` and before `listen`; an existing path is replaced only if it is a stale socket with no listener (a regular file, symlink, directory, or live socket is a bind error), and the socket file is removed on shutdown. `0666` (or any world-writable mode) is warned about. On loopback, any local process on the host can connect like the proxy — prefer a Unix socket with group permissions (`SupplementaryGroups=` in systemd, or a shared group in Compose).
+
+**A proxy that sends `X-Forwarded-For`** (nginx, Caddy, Traefik, HAProxy, on this host or on other machines, over TLS):
 ```toml
 [[listen]]
 proto = "doh"
@@ -429,7 +499,7 @@ max_connections_per_address = 0                       # every connection is a pr
 ```
 The client is the rightmost `X-Forwarded-For` entry that isn't one of the listed proxies, as for the web UI's `[api] trusted_proxies`; proxies in front of proxies work when each is listed. `X-Real-IP` and `Forwarded` are not read. The proxy must append the address it sees, not pass on what the client sent: in nginx, `proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;`, never `$http_x_forwarded_for`.
 
-**A proxy or balancer that sends a PROXY protocol v2 header** (TLS passed through, or re-encrypted as Caddy's `reverse_proxy https://127.0.0.1:8443` with `transport http { proxy_protocol v2 }` does): keep `proxy_protocol = true` and add `trusted_proxies`, so that only that proxy connects:
+**A proxy or balancer that sends a PROXY protocol v2 header over TLS** (TLS passed through, or re-encrypted as Caddy's `reverse_proxy https://127.0.0.1:8443` with `transport http { proxy_protocol v2 }` does): keep `proxy_protocol = true` and add `trusted_proxies`, so that only that proxy connects:
 ```toml
 [[listen]]
 proto = "doh"
@@ -438,19 +508,19 @@ tls = { cert = "/etc/wayline/tls.crt", key = "/etc/wayline/tls.key" }
 proxy_protocol = true
 trusted_proxies = ["127.0.0.1/32"]
 ```
-A proxy that sends PROXY headers on pooled connections must keep a connection per client (Caddy does), since the header names the connection's client. `X-Forwarded-For` names each request, so pooling and HTTP/2 are fine there.
+On a TLS listener, a proxy that sends PROXY headers on pooled connections must keep a connection per client (Caddy does), since the header names the connection's client. `X-Forwarded-For` names each request, so pooling and HTTP/2 are fine there.
 
-What changes once `trusted_proxies` (or `x_forwarded_for`) is set:
-- **Only the listed proxies connect.** A connection from any other address is closed at once, before anything is read.
+What changes once `plain_http`, `trusted_proxies`, or `x_forwarded_for` is set:
+- **Only the listed proxies connect** (on TCP listeners with `trusted_proxies`). A connection from any other address is closed at once, before anything is read. On a Unix socket, the socket file's mode controls who connects.
 - **Nothing is answered without a client's address.** A PROXY header that is `LOCAL` or carries no address, an `X-Forwarded-For` that is missing or unreadable where the client should be (a port, brackets or a word such as `unknown` in that entry, only listed proxies, more than 16 entries), and an unspecified or loopback client (`0.0.0.0`, `::`, `127.0.0.0/8`, `::1`) are refused: the connection is closed, or the request gets `403` (on HTTP/1.1 its connection is closed; an HTTP/2 connection, which carries the proxy's other clients, stays). So a device on the proxy's own host can't use DoH through the proxy (it can use the local listeners), and a health check that sends `LOCAL` or asks the DoH path fails: point the proxy's health check at a TCP connect, or at the web UI's `/livez`.
 - **The real client is the client everywhere:** `[access] allowed_networks`, the rate limit, groups and devices, the query log, analytics and dnstap. Clients outside your allowed networks are refused (EDE 18), where before they shared the proxy's address.
-- **List only your proxies, never a whole network:** each listed address can name any client, so it chooses whose policy and rate budget a request uses. `config check` refuses a prefix of 0 (`0.0.0.0/0`) and warns about a network wider than one address, about an address a loopback listener can never see, and about `max_connections_per_address` left at 32 with `x_forwarded_for` (every connection is a proxy's; raise it or set 0).
-- **Behind `x_forwarded_for`** the listener sends no `Alt-Svc` (clients reach the proxy, not this node), takes client IDs from the URL path only (the name in the TLS handshake is the proxy's), and isn't probed: add the proxy's public URL to `[probe] targets` instead, which tests the whole path. `https://dns.example.com/dns-query/kids-tablet` still identifies the device through a proxy that keeps the path.
+- **List only your proxies, never a whole network:** each listed address can name any client, so it chooses whose policy and rate budget a request uses. `config check` refuses a prefix of 0 (`0.0.0.0/0`) and warns about a network wider than one address, about an address a loopback listener can never see, and about `max_connections_per_address` left at 32 with `x_forwarded_for` on TCP (every connection is a proxy's; raise it or set 0).
+- **Behind `plain_http` or `x_forwarded_for`** the listener sends no `Alt-Svc` (clients reach the proxy, not this node), takes client IDs from the URL path only (no SNI client IDs), and isn't probed: add the proxy's public URL to `[probe] targets` instead, which tests the whole path. `https://dns.example.com/dns-query/kids-tablet` still identifies the device through a proxy that keeps the path.
 - **Refusals** are counted in `wayline_doh_forwarded_refused_total{reason="unlisted_peer"|"no_client_address"}` and logged at most once a minute per listener and reason, without the header's contents. The line carries the same `reason`, and a `no_client_address` line also its `kind`: `xff_missing`, `xff_unusable` (the entry that counts isn't a bare address: make the proxy write bare addresses), `xff_only_proxies`, `xff_too_many_entries`, `xff_not_a_client` (unspecified or loopback), or for a PROXY header `proxy_local`, `proxy_unspec`, `proxy_unix`, `proxy_not_a_client`. The line names the kind of the first refusal in that minute; the counter counts them all. A refused PROXY header is not counted in `wayline_proxy_protocol_no_address_total`, which counts only the connections that keep the socket address. The Grafana dashboard shows `wayline_doh_forwarded_refused_total` and `wayline_proxy_protocol_no_address_total` in its Transports row.
-- **In a cluster,** listener settings stay on each node and are never shared: set `trusted_proxies` on every node's `[[listen]]`. An older version refuses a configuration file that has these keys (at start it doesn't run; on a reload it keeps the running configuration), so remove them before going back to one, including through the cluster's upgrades.
-- **In Kubernetes,** passing TLS through with PROXY protocol v2 stays the recommended way. An HTTP ingress that re-encrypts needs the ingress controller's addresses in `trusted_proxies`; they change with its pods, so list them only with a NetworkPolicy that lets nothing but the ingress reach the listener.
+- **In a cluster,** listener settings stay on each node and are never shared: set them on every node's `[[listen]]`. An older version refuses a configuration file that has these keys (at start it doesn't run; on a reload it keeps the running configuration), so remove them before going back to one, including through the cluster's upgrades.
+- **In Kubernetes,** passing TLS through with PROXY protocol v2 stays the recommended way. An HTTP ingress that re-encrypts needs the ingress controller's addresses in `trusted_proxies`; they change with its pods, so list them only with a NetworkPolicy that lets nothing but the ingress reach the listener. A TLS-terminating proxy sidecar in the same pod can talk to `plain_http = true` on `127.0.0.1` or a Unix socket on an `emptyDir`.
 
-A listener without these keys behaves exactly as before. Plain HTTP for a proxy on the same host (no second TLS hop, or a Unix socket) is not available yet.
+A listener without these keys behaves exactly as before.
 
 ## Recursive resolution (no forwarder)
 Wayline can resolve names itself, from the root servers down, like `unbound` next to a Pi-hole, so no public resolver sees your lookups:
@@ -507,7 +577,7 @@ tls_server_name = "dns.adguard-dns.com"
 - **Hostname upstreams** are looked up through `bootstrap` servers, or the system resolvers from `/etc/resolv.conf` when `bootstrap` is empty (never through Wayline itself), and the result is cached for its TTL. To skip the lookup, put the IP in the URL and set `tls_server_name`.
 - Connections are kept open and reused: many queries share one DoT connection (`pool_size`, default 4; closed after `idle_timeout_ms`, default 30 s), and DoH multiplexes every query over a single HTTP/2 connection. A new connection finishes its handshake even when the query that started it runs out of time, so the next query finds it ready. A connection that stops answering altogether (queries waiting 3 s with nothing coming back, as when something along the way drops it silently) is closed, and its queries retry at once on a new one. The `wayline_upstream_connections_*` metrics show how often connections open, why they close, and whether TLS sessions resume. DoQ keeps one QUIC connection per upstream with a stream per query, reconnects when it closes, and never uses 0-RTT; DoH over HTTP/3 does the same with a request per query.
 - **DoQ and DoH over HTTP/3 retries:** a query that finds the connection it reused already closed or reset by the server (or timed out) is sent once more on a new connection, within its own time; with `WAYLINE_LOG=debug` that logs one line. A query on a connection it just opened isn't sent again (a server that refuses a handshake isn't asked twice), and neither is one whose stream the server reset or stopped (for example `stream reset by peer: error 5`): that's the server's answer to that query, and the connection stays in use. A connection the server closes for excessive load (DoQ error 4, HTTP/3 `H3_EXCESSIVE_LOAD`) isn't answered with a retry either. A new DoQ connection finishes its handshake even when the query that started it runs out of time, so the next query finds it ready. The handshake gets 3 s, counted after the upstream's address is known (a bootstrap lookup has its own timeouts); one that takes longer is given up and the next query starts a new one. The pre-save check of a draft upstream and the synthetic probes give it their own, longer timeout (5 s, and `probe.timeout_ms`).
-- **DoQ connection metrics:** DoQ connections are counted in the `wayline_upstream_connections_*` metrics like DoT's. `wayline_upstream_connection_retries_total` counts the queries that found the connection they reused gone (closed or reset by the server, or timed out) and were sent once more on a new connection, whether or not that one answered; `wayline_upstream_connections_closed_total{reason="server"}` counts the closes and resets. Neither can show a server that forgets a connection without saying so (no close, no reset): that connection is ended by our own idle timer and counted as `reason="idle"`, and every query sent on it until then times out. Failed or slow new connections show in `wayline_upstream_connections_opened_total{outcome="failed"}` and `wayline_upstream_connect_seconds_total`. In one report, quiet DoQ upstreams to a public resolver failed far less often with `idle_timeout_ms = 600000` than with the default 30000, which keeps a connection open instead of opening new ones; whether that helps depends on the server and the network path, so compare these metrics before and after.
+- **DoQ connection metrics:** DoQ connections are counted in the `wayline_upstream_connections_*` metrics like DoT's. `wayline_upstream_connection_retries_total` counts the queries that found the connection they reused gone (closed or reset by the server, timed out, or closed for silence) and were sent once more on a new connection, whether or not that one answered; `wayline_upstream_connections_closed_total{reason="server"}` counts closes and resets from the server. When a DoQ connection stops receiving anything at all from the server (no answers, no resets, and no QUIC ACKs across two non-overlapping timeouts spanning at least 1 s, or when `consecutive` opens the breaker), it is closed synchronously (at most once every 10 s, backing off up to 300 s while silent replacements do not answer), counted as `reason="unanswered"`, and in-flight queries retry once on a new connection; a QUIC idle timeout while queries went unanswered is counted as `reason="unanswered"` too, while quiet idle closes stay `reason="idle"`. A live connection whose server still acknowledges packets keeps serving even on slow names. With `WAYLINE_LOG=debug`, timeouts and connection closes log the connection's QUIC frame and path counters (never query names). Failed or slow new connections show in `wayline_upstream_connections_opened_total{outcome="failed"}` and `wayline_upstream_connect_seconds_total`. In one report, quiet DoQ upstreams to a public resolver failed far less often with `idle_timeout_ms = 600000` than with the default 30000, which keeps a connection open instead of opening new ones; whether that helps depends on the server and the network path, so compare these metrics before and after.
 - `http_version = "3"` on an `https://` upstream uses HTTP/3 only; `"auto"` (the default) and `"2"` use HTTP/2.
 - `doh_method = "get"` sends DoH queries as `GET /dns-query?dns=…` (RFC 8484 §4.1) instead of POST, for providers or HTTP caches that prefer it. The query ID is 0 either way, so identical questions make identical URLs.
 
@@ -656,7 +726,7 @@ flowchart LR
   U -- all failed --> SF[SERVFAIL + EDE 22]
 ```
 - **Cache:** answers are cached for their TTL (clamped by `[cache] min_ttl`/`max_ttl`). Negative answers are cached when the upstream includes an SOA. SERVFAIL is cached for 5 seconds, and never served stale afterwards: an expired failure is asked again. Hot entries are refreshed in the background just before they expire.
-- **Upstreams:** if an upstream is slow, the next one is tried *in parallel* rather than after a timeout, and the first good answer wins. The last healthy upstream left to try (the only one, in a group of one) may wait for its answer for the rest of the query's 2 s (not just `timeout_ms`, 400 ms by default), so a name the upstream has to look up itself (often several hundred milliseconds) isn't cut short and answered SERVFAIL. With `strategy = "parallel"`, each healthy upstream in the race (`parallel_fanout`, 2 by default) may wait the same way, so the faster one's answer isn't thrown away. The price: one of them that stops answering is benched only after about 2 s (three timeouts) instead of almost at once, and until then a client whose other upstream answered SERVFAIL waits for it, up to the same 2 s (then up to its `timeout_ms`). An upstream that never answers costs each query up to those 2 s until three timeouts in a row bench it (in a group of one: the first three queries when they come one after another; every query started in the 2 s before those timeouts land waits the full 2 s), and then up to its `timeout_ms` for each query for as long as it still doesn't answer. Attempts still running when the client gets its answer finish in the background, each within its own timeout, so that their failures are counted: how many are in flight depends on the cache-miss rate and the 2 s budget. An upstream that fails 3 times in a row (or more than half the time) is benched for 10 seconds, doubling up to 5 minutes, then probed again (by the next query, or on a node without queries by the next health check). A SERVFAIL or REFUSED answer counts toward "more than half the time" but not toward "3 in a row", so a client retrying one broken domain can't bench a healthy upstream. A name an upstream takes longer than the 2 s to answer does count as a timeout, though: three of those in a row, with no other answer from it in between, bench even a healthy upstream for 10 seconds, and while it's benched, names it takes longer than its `timeout_ms` to look up get SERVFAIL until it's probed successfully. (Before 0.8.0 every attempt was cut at the shortest of `timeout_ms`, 3 × the upstream's usual time + 50 ms, and 1 s, often about 70 ms, so slower names counted the same way.) Identical concurrent questions share one upstream request.
+- **Upstreams:** if an upstream is slow, the next one is tried *in parallel* rather than after a timeout, and the first good answer wins. The last healthy upstream left to try (the only one, in a group of one) may wait for its answer for the rest of the query's 2 s (not just `timeout_ms`, 400 ms by default), so a name the upstream has to look up itself (often several hundred milliseconds) isn't cut short and answered SERVFAIL. With `strategy = "parallel"`, each healthy upstream in the race (`parallel_fanout`, 2 by default) may wait the same way, so the faster one's answer isn't thrown away. The price: one of them that stops answering is benched only after three of those waits, one after another, instead of almost at once (attempts that run at the same time count once: about 6 s under a slow steady stream for a group of one or a `parallel` race, about 1.2 s for one of several that others can take over from, and the first three queries when they come one after another; a faster stream, once ten of its attempts have ended, benches it through the "more than half" rule after about 2 s, or about 0.4 s for one of several), and until then a client whose other upstream answered SERVFAIL waits for it, up to the same 2 s (then up to its `timeout_ms`). An upstream that never answers costs each query up to those 2 s until three timeouts one after another bench it (every query started in those windows waits the full 2 s), and then up to its `timeout_ms` for each query for as long as it still doesn't answer. Attempts still running when the client gets its answer finish in the background, each within its own timeout, so that their failures are counted: how many are in flight depends on the cache-miss rate and the 2 s budget. An upstream that fails 3 times in a row that its own answers don't explain (or more than half the time) is benched for 10 seconds, doubling up to 5 minutes, then probed again by the node's own health check, within a quarter of a second of the time running out whether or not queries reach it (a query is the trial only if that check hasn't started within 3 seconds, or if the check was answered with a refusal: see "When an upstream is benched" below). A SERVFAIL or REFUSED answer counts toward "more than half the time" but not toward "3 in a row", so a client retrying one broken domain can't bench a healthy upstream. A name an upstream takes longer than the 2 s to answer does count as a timeout, but only while the upstream answers nothing else in that time: a timeout during which it answered another query doesn't count toward the three, and attempts that ran at the same time count once. Three of them one after another, with no answer from it in any of the three windows (one lookup that is retried window after window, on a node nothing else uses), bench even a healthy upstream for 10 seconds, and while it's benched, names it takes longer than its `timeout_ms` to look up get SERVFAIL until it's probed successfully. The converse holds too: an upstream that times out on up to half of what it is asked and answers the rest is never benched by these rules (the "more than half" rule needs more than half), and a burst of fewer than ten timeouts that ended together, followed by silence, counts as one: the upstream is benched on the third window of later traffic, or after a minute or two through its health checks, when nothing else uses it. Ten or more that ended together are more than half of a fresh window and bench it through the "more than half" rule, as before. (Before 0.8.0 every attempt was cut at the shortest of `timeout_ms`, 3 × the upstream's usual time + 50 ms, and 1 s, often about 70 ms, so slower names counted the same way.) Identical concurrent questions share one upstream request.
 - **When a shared request gets no answer,** every question waiting on it gets what a failure gets (a stale answer where one may be served, otherwise SERVFAIL). If one of them still has at least 100 ms left (its 2 s plus the 100 ms a client waits beyond it, counted from when it arrived), the request is tried once more within that time, and a question that arrives meanwhile gets that try's outcome. A request is never tried a third time.
 - **Serve-stale:** if upstreams don't answer within 1.8 s (`[cache] stale_answer_client_timeout_ms`) and an expired answer is still in the cache (up to a day old by default), it's served with TTL 30 and Extended DNS Error 3 ("Stale Answer"), while the refresh continues in the background.
 - **Answering recently expired names at once:** devices keep answers themselves, so most repeat questions reach the resolver just after the answer expired, and a plain cache misses them. With `stale_answer_client_timeout_ms = 0` an expired answer is given at once (TTL 30, EDE 3) while it's refreshed in the background, the way Pi-hole's cache optimizer works by default. `stale_max_age` bounds how old it may be (an hour matches Pi-hole), and `min_ttl` keeps short-lived answers a little longer (Technitium's default is 10 s):
@@ -1015,14 +1085,15 @@ A device with a client ID in its `match` (`id:…`) is one device in every per-d
 - **Every query of such a device counts under it,** whatever recognized it: its ID, its MAC address, or its address. Its queries recognized by an address no longer count under that address's row. A client ID nobody configured is recognized as before (by MAC, address, network), so made-up IDs add no rows.
 - **A device with a client ID and a network** (a CIDR wider than one address in its `match`) keeps its addresses: each host of the network stays a row of its own, as before, so one ID can't merge a whole network into one row. `wayline config check` says so; to count the ID's queries as one device, give the ID a device entry without the network.
 - **Give it by its name** wherever an address is taken (`client=Kids%20phone` for its top domains, the heatmap's `key`, `/api/v1/clients/{name}/rhythm` and `/identity`, MCP's `top_items`, `activity_heatmap` and `get_client_profile`). A client ID itself (`id:…`) is never accepted there: the answer (`422 client_id_given`) is the same whether or not a device has that ID.
-- **The query log keeps the address each query came from** (the proxy's, for many of these devices), as do the live view, dnstap, the event sinks and the exports: that is where you check what the device row adds up. Until the query log names these devices, the views read from it refuse such a device by name with the reason (`422 client_id_device_unsupported`): its day, the query log's client filter, the live view's, a vqlog `client` condition, a device's query flow, and the profile's recent queries. Explain and drills act on an address and can't take such a device yet: an explanation asked for the address its queries come from describes the device and groups that address is recognized as, and a drill by that address leaves these devices' queries out of its report (they count under the device; a drill is refused when nothing else comes from that address).
+- **The query log names the device on this node's own rows, and keeps the address each query came from** (the proxy's, for many of these devices). A row shows the device's name (`clientName`, with `byClientId` true in the API; a **client ID** tag on the Queries page) and, beside it, the address the query came from; that is where you check what the device row adds up. The name is found when the row is read, from the node's own history of which device each number was (see *After a restart* below), so nothing is stored in the log and nothing is added to a query. The tag says the device has a client ID: a row of such a device that was recognized by its address or its MAC is named too. Not named, so showing addresses as before: rows another node shipped here (the node that wrote a row names it, so a row that is named there shows an address once it has shipped), rows from before the history or from before the device had a client ID, the second around a change of the device list, and every row read at query-log privacy level 2 and above (a row written at a lower level and read at 2 shows its address; a row written at level 2 holds none). A device is its name: after a rename, or when a device is removed, its old rows are unnamed; when two devices swap names, old rows show under the name the other device holds now; and a new device that takes an old device's name shows that device's old rows. A `qlog/` that is restored or copied onto a node is read through that node's own history. A token restricted to a group sees a device's name on its group's old rows after the device has left the group (a row keeps the group it was logged with). The live view, dnstap, the event sinks and the exports keep addresses only. The reads from the log that take a device by name still refuse a device recognized by client ID, with the reason (`422 client_id_device_unsupported`; at privacy level 2 and above `privacy_level`): searching the query log by its name, the live view's client filter, a vqlog `client` condition, its day, a device's query flow, and the profile's recent queries; to search the log, give the address its queries came from, and read the name off the rows. Explain and drills act on an address and can't take such a device yet: an explanation asked for the address its queries come from describes the device and groups that address is recognized as, and a drill by that address leaves these devices' queries out of its report (they count under the device; a drill is refused when nothing else comes from that address).
+- **Why? on such a row** doesn't explain the query: the row says the device has a client ID, not how the query was recognized, and the address in the log may be a proxy's or a tunnel's, so the drawer says that and shows the address the query came from. **Make a quick rule** stays, filled in for the device by its name; it isn't tried on the query log, whose addresses don't say which queries were the device's. A rule for the proxy's address would apply to every query from it, whatever the device is, and an allow beats a block at the same rank; if you type that address as the device (in any spelling of it), the form says so. This covers the rows that are named. The Live view's rows carry no device, and neither does any row that isn't named (shipped to another node, older than the history, in the second around a change, from an older node), so there **Why?** still starts from the address, with the note that a rule for an address applies to every device that connects from it.
 - **Links that end in that refusal for now:** on the Anomalies page, a finding's **Show these queries** and **See the day**, and a new domain's link; the rhythm strip's domain links; and the Clients drawer's **Timeline**. These views don't mark such a device yet.
 - **It is only as sure as the ID is secret:** whoever uses the ID is counted as the device (and gets its group). Keep IDs like passwords, and check the query log's addresses when a row looks wrong.
-- **Privacy:** at query-log privacy level 2 and above no device is kept in the analytics, these included; reads by its name answer `privacy_level`. [Exclusions](running/monitoring.md#keeping-names-and-devices-out-of-the-log) leave queries out by domain or by the address they came from, so they can't leave one such device out yet; privacy level 2 is the way to keep none.
+- **Privacy:** at query-log privacy level 2 and above no device is kept in the analytics, these included, and no row of the query log is named (a row written at level 2 holds no address and no number); reads by its name answer `privacy_level`. [Exclusions](running/monitoring.md#keeping-names-and-devices-out-of-the-log) leave queries out by domain or by the address they came from, so they can't leave one such device out yet; privacy level 2 is the way to keep none.
 - **Renaming such a device** starts its per-device history afresh under the new name; the old name's rows leave the lists (a top list can then return fewer rows than its `limit` for a while). After the upgrade that brings this, and after each rename, each such device is a new device once: expect one new-device finding (and alert) per device.
 - **Groups:** a device with a client ID and no `groups` of its own shows `default` in the last hour, even when its queries get their network's group; the last hour's group filter follows that label.
 - **`wayline_client_queries_total`** names such a device by its name; a renamed device's earlier count is shown in `client="other"`, and its old slot stays taken until a restart. Don't name such a device `other`: it would share that label with the rest.
-- **After a restart** the last two hours come back under these devices too: each node keeps `client-refs.json` in its data directory (which device each of its queries was, by time: numbers, times and keys, no IDs and no names; never copied to other nodes, backups or support packages). Without it, or with a file it can't read (said once in the log), those rows come back under their addresses. So do the rows logged after a start whose clock was behind the time the file last recorded (a board without a real-time clock that starts before NTP), until a start whose clock is past it.
+- **After a restart** the last two hours come back under these devices too: each node keeps `client-refs.json` in its data directory (which device each of its queries was, by time: numbers, times and keys, no IDs and no names; never copied to other nodes, backups or support packages). Without it, or with a file it can't read (said once in the log), those rows come back under their addresses. So do the rows logged after a start whose clock was behind the time the file last recorded (a board without a real-time clock that starts before NTP), until a start whose clock is past it. The node also holds this history in memory, and it is what names the query log's rows: a write that fails (said in the log) leaves the file behind, never the names, and the next change, or the next start, writes the whole history. A restart after a failed write names the rows since the unsaved change by the last saved span, as it does for the top lists, so a device that changed place meanwhile can show under the other device's name for those rows. After a crash, or after a run of a build that doesn't keep this history, the last span stays open over that time, and the rows of the last minutes can be named through the list that was last recorded.
 - **A query whose source address is in `100::/64` or `100:0:0:1::/64`** (the prefixes the analytics use for Kubernetes workloads and for these devices; no real device has such an address) is counted under `100:0:0:ffff::`, never under a workload or a device.
 - **In a cluster** a device's row adds up every node's queries. During a rolling upgrade, a node on an earlier version still counts the device's queries under the address they came from, so both rows show until every node runs this version; a node on an earlier version that serves the page shows the device's row by its name, without the tag. The rhythm and the identity ask the other nodes by the device's name: a node on an earlier version answers for the device's first configured address instead (its identity may then show a classification, and the rhythm adds that address's part) until it is upgraded.
 - **An anomaly mute** that names such a device (or a group it is in) covers its row, even when its `match` has no address.
@@ -1050,7 +1121,8 @@ networks = ["192.168.10.0/24"]
   network are in `default`.
 - **Filtering doesn't change** unless you give the group `lists`: a group without `lists` uses
   every list, like `default`.
-- **A network belongs to one group:** the same CIDR in two groups is a configuration error.
+- **A network belongs to one group:** the same CIDR in two groups is a configuration error,
+  unless both groups apply at different sites (see [Several sites on one cluster](#several-sites-on-one-cluster)).
   Nested networks are fine; the most specific wins.
 - **Where it shows:**
   - the dashboard's **Traffic by group** chart (in the Advanced view), and a group selector for its top lists;
@@ -1062,7 +1134,85 @@ networks = ["192.168.10.0/24"]
   - the metric `wayline_group_queries_total{group,status}`, a series for each group.
 - **At most 63 `[[group]]` entries** (plus the implicit `default`): a configuration with more is refused.
 - **In a cluster**, groups and networks are shared configuration, so every node attributes devices
-  the same way.
+  the same way, except for groups that apply at some sites only (next section).
+
+### Several sites on one cluster
+One cluster can serve several sites (homes, offices) that reuse an address range such as
+`192.168.1.0/24`. Their devices have the same addresses, so one network can't say which group a
+device is in. Give each site its own group for the range, with `nodes`:
+```toml
+[[group]]
+name = "home1"
+nodes = ["site:home1"]
+networks = ["192.168.1.0/24"]
+
+[[group]]
+name = "home2"
+nodes = ["site:home2"]
+networks = ["192.168.1.0/24"]
+
+[[group]]
+name = "home1-rest"               # no networks: the default of the site
+nodes = ["site:home1"]
+```
+- **A selector is `site:<name>`.** A node's site is the one it announced when it created or joined
+  the cluster (its `[cluster] site` then): the one the Cluster page shows, and the one rollouts'
+  `site:<name>` canaries and `scope=site:<name>` reads match. A node that is standalone, or hasn't
+  joined yet, uses its own `[cluster] site`. Changing `[cluster] site` afterwards doesn't change
+  the site: while a group has `nodes`, the node says so in its log, and in its health
+  (`site_differs`). A site is matched without the spaces at its ends.
+- **`nodes` and `networks` both have to match.** A group with `nodes` and no `networks` is the
+  default of those sites: a device that no `[[client]]` entry with groups and no network group
+  places gets it there, in place of `default`. A Kubernetes workload without a group of its own
+  gets it too.
+- **Decided when each node builds its groups**, so it costs nothing per query. No group is ever left
+  out: the numbers the query log and the per-group statistics are kept under are the same on every
+  node.
+- **What is allowed:** the same network in two groups only when both have `nodes` and no site is in
+  both; at most one default group per site; `default` itself can't have `nodes`. A mistake in a
+  site's name shows on the Cluster page (the **group_sites** check): a `site:` no node announces
+  gives its group to nobody (an ephemeral pod that left can make a site vanish until it is
+  replaced), and a node whose site no group names has the groups without `nodes`.
+- **`nodes` says where a network counts, not who may use the group.** A `[[client]]` with `groups`
+  puts its device in them at every site, and a token restricted to a group acts at every site.
+- **The group follows the node that answers.** Devices must reach their site's node with their own
+  address: one LoadBalancer for each site, with `externalTrafficPolicy: Local`, announced from that
+  site's node (with `Cluster` Kubernetes can send a query to a pod on another node, with another
+  source address). A device that is moved to another site's LoadBalancer gets that site's group.
+- **Address identity stays cluster-wide.** A `[[client]]` entry keyed by an address or network is
+  the same device at every site (the configuration check warns about one inside a reused network),
+  and per-device rows (top lists, a device's page) merge the sites' queries of one address. Name
+  such devices by a client ID instead where you can.
+- **MAC addresses that routers report identify devices only at the site of the router that listed
+  them.** Inside a network that a group with `nodes` lists, a router's MAC list identifies no
+  device; the configuration check warns about a site's default group while `[clients]
+  router_macs` is on and a `[[client]]` is named by a MAC address, because the default lists no
+  network.
+- **Reads say which site they are for.** A device with no group of its own, at an address whose
+  group depends on the site, has no one group. A site's default is also what a Kubernetes workload
+  without a group gets, and a device named by client ID with none. Where a read decides who may see
+  a device by its group, the device is in a group only when every site gives it that group:
+  - `GET /api/v1/clients` (the Clients page) lists each site's group for such a device, and shows it
+    to a token restricted to a group only then;
+  - `GET /api/v1/stats/top?kind=clients&hour=rolling&group=` (the last hour's top clients of a
+    group, which a token restricted to a group always reads) keeps such a device only then;
+  - in `GET /api/v1/stats/top?kind=clients&group=` for the current or previous hour, a row is in the
+    group's list because a node counted its query in the group, which each node decides for its own
+    site; such a row names that group only.
+
+  The list of the last hour and the Clients page, without a group, name every group an address
+  gets at a site, once each. `explain` takes a `site` (`GET /api/v1/explain?site=`, and the MCP tool
+  `explain_decision`): without one it answers for this node's site, says so, and lists every site's
+  group; a site no group names is said. The change simulator decides each logged query with the
+  group of the site of the node that logged it. The same routes serve the MCP tools that read them.
+- **Set it only once every node runs a version that has it.** An older node refuses a configuration
+  that sets `nodes` and keeps serving its last version. A write that sets `nodes` (the UI, the API
+  and the MCP plan) warns, naming the members on an earlier version, and the sites it names that no
+  member announces.
+- **In Helm**, `resolvers.site` gives the resolver pods their site: a fixed `value`, or a
+  `valueFrom` read for each pod, such as its node's name or its zone (see
+  [Scaling in Kubernetes](running/kubernetes.md#scaling-in-kubernetes) for the forms, what a site
+  decides for a pod, and what an empty one does): the controller keeps `cluster.site`.
 
 ### Upstream servers per group
 Each group can send its questions to its own `[[upstream_group]]` instead of `default`: a
@@ -1445,7 +1595,7 @@ tls_ca = "/etc/wayline/mikrotik-ca.crt"   # the CA that signed the router's cert
   - **Check the router's certificate.** A router's list is now something that decides which rules a device gets, so `tls_insecure_skip_verify = true` matters more than it did: anything on your network that poses as the console can bind any address to any MAC. The node logs a warning when a router with an unchecked certificate starts to recognize devices. Use `tls_ca` and `tls_server_name`.
   - **Plain `http://` is warned about for every router type.** The configuration check (at start, on reload, in `wayline check`, and in the plan of every change made in the UI or the API) warns about each router whose `url` is `http://`, UniFi and OPNsense as well as FRITZ!Box, as it does for `tls_insecure_skip_verify = true`, and the node logs a warning when such a router starts to recognize devices. Prefer `https://` with `tls_ca`, or keep the route to the router private.
   - **High availability needs the key on two nodes, and the pods hear only the primary.** What the router says reaches the other nodes through the node that reads it, and only the nodes that have a direct stream to it: a replica's router reaches the primary (and, under automatic failover, the other voters), but a resolver pod connects to the primary alone and gets the primary's own router view. So the key belongs on the primary, and, for a failover, on the node that would be promoted. If the reading node goes away, devices named only by MAC fall back to recognition by address 15 minutes later. Put the router's key in `/etc/wayline-secrets/` or `/run/secrets/` on both, with the router defined in the configuration file. A key pasted in the UI stays on the node that saved it. While two nodes read one router they poll out of phase, so a device that has just moved can be withheld on both until both have polled (a MAC then sits at two addresses in their combined view). If one of the two loses its router (a key that stops working, a changed address), its old rows stop counting after 15 minutes of silence and withhold nothing on the other nodes.
-  - **Sites that reuse one private range.** Every full member's router counts, so in a cluster that spans sites using the same range (two homes both on 192.168.1.0/24), a member at another site can bind a local address to a MAC. Keep such clusters on one site's routers, or set `router_macs = false` (after every node is upgraded).
+  - **Sites that reuse one address range.** Every full member's router counts. In a cluster that spans sites using the same range (two homes both on 192.168.1.0/24), MAC addresses that routers report identify devices only at the site of the router that listed them: list each site's networks in groups with `nodes` (the networks listed in a group with `nodes` are covered: no router's MAC list identifies a device inside them), or set `router_macs = false` (after every node is upgraded).
 - Credentials stay in files, out of the configuration (a key pasted in the UI is saved to a file too). Keep them in `/etc/wayline-secrets/<router>/` (mode 0600, owned by the service user; the folder 0700), as above, or in `/run/secrets/` for Docker: in a cluster those are the folders a replica reads a key from (below). Routers in the file apply at start and on reload (`SIGHUP`), within 5 seconds after the reads in progress end, as do ones added or changed in the UI, and a router made in the UI with the name of one in the file replaces it until it's removed (**Revert to the file**).
 - In a cluster, only one node needs to read the router (or hear mDNS) for the names. Every node asks the nodes it has a direct stream to for the device names they know, once a minute, so a resolver pod without the router's key names devices the way the primary does (a pod hears only the primary: for MAC addresses see above).
 - **Which key files a node sends.** A node reads a router with a key file only if, for each of its key files: the file is in `/run/secrets/` (Docker, Compose) or `/etc/wayline-secrets/` (the Helm chart's `secretMounts`), on any node, links followed; or this node's own configuration files define that router with that file at the same address; or this node saved that key itself, through the UI, for that router and address. A key in those folders is read whatever the node's own file says (a replica's older copy of the primary's `[[router]]`, which it ignores anyway, doesn't stop it). A router made or changed in the UI may name only a key pasted there (in the data folder's `secrets/`) or the very key file and address the config file gives that router. So an override made in the UI that kept a key from the config file (in those folders or anywhere else) is used only while the config file gives that router the same key file and address: once the file moves the router to another address or removes it, the node that applies the UI's changes (a standalone node, or the primary) leaves the override out, logs a warning saying why, and the config file's router (if any) is the one in effect; the configuration it shares never carries the override, so no replica sends the key to the old address. (On a primary promoted after a failover, the configuration it was promoted with stands in for the config file.) Edit the router in the UI to save it for the new address, or remove the override (`DELETE /api/v1/routers/{name}`). An entry from the UI that names some other file in the data folder's `secrets/` (restored from a backup or edited in `state.db`, say) isn't left out: it stays in effect in place of the config file's router of that name, but no node reads it unless that node saved that key for that router and address itself; it is held back as below. A router held back is logged once as a warning, with why and what to do (information on a Helm resolver pod, which has no keys by design). On the node that takes configuration changes, its row says **key not used: enter it again** (or, when the file isn't there, **key missing** or **key file missing**). **A replica's Routers page shows the primary's status** (its own only while the primary can't be reached), not what the replica does: that is in the replica's log.
@@ -1539,7 +1689,7 @@ A quick rule allows or blocks a site, and everything under it, for one device, a
 - allow something a list blocks by mistake while you report it.
 
 **Making one:**
-- In the **query log**, press **Why?** on a query and use **Make a quick rule**. The site is filled in, and so is who it's for (see below): the device Wayline recognizes at the address; when it recognizes none, a device you named that the log names, but only if its own IP (or network) holds the address or its MAC address could be this one (when Wayline knows the address's MAC, the device's MAC must be that one, and a device known only by a client ID is never taken this way); otherwise the address itself. Where Wayline can tell, a name that merely matches what a router calls another device doesn't count. For a Kubernetes workload the rule starts for its group, as it is now, only when an operator placed the workload in one (a pod or namespace label, or a rule: the form says which); a workload that falls to its network's group or `default` starts from the pod's address instead, because a rule for that group would cover every device in it. Put the workload in a group first (click its name, then **Add to group…**) to make a rule for all its pods.
+- In the **query log**, press **Why?** on a query and use **Make a quick rule**. The site is filled in, and so is who it's for (see below): the device Wayline recognizes at the address; when it recognizes none, a device you named that the log names, but only if its own IP (or network) holds the address or its MAC address could be this one (when Wayline knows the address's MAC, the device's MAC must be that one, and a device known only by a client ID is never taken this way); otherwise the address itself. Where Wayline can tell, a name that merely matches what a router calls another device doesn't count. For a Kubernetes workload the rule starts for its group, as it is now, only when an operator placed the workload in one (a pod or namespace label, or a rule: the form says which); a workload that falls to its network's group or `default` starts from the pod's address instead, because a rule for that group would cover every device in it. Put the workload in a group first (click its name, then **Add to group…**) to make a rule for all its pods. For a query of a device recognized by client ID (the row shows its name with a **client ID** tag), the rule starts for the device by its name, with no explanation: the address in the log may be a proxy's, which many devices share, and typing that address as the device shows a warning (see [Devices recognized by client ID in the per-device views](#devices-recognized-by-client-id-in-the-per-device-views)).
 - On the **Quick rules** page (Filtering & DNS), which also lists what's in effect with a countdown, who made each rule, and Edit and Remove buttons.
 
 **Who a rule can be for:**
@@ -1753,12 +1903,37 @@ upstream_group = "lan"
 The longest matching suffix wins; routes can also match `match_qtype = ["PTR"]`.
 
 **The health check of a forward.** While no query uses an upstream, the node checks it now and then
-by asking it for the root's NS records (`. NS`); a NOERROR or NXDOMAIN answer passes. A server
+(and a benched one as soon as its time has run out) by asking it for the root's NS records
+(`. NS`); a NOERROR or NXDOMAIN answer passes. A server
 that answers only its own names (many routers, and a zone's authoritative servers) fails that
 check when it answers that question with FORMERR or REFUSED, or not at all. With every member of
 its upstream group failing, the group shows as down and the health level as severe, which also
 holds back a [failover drill](#failover-drills). Make such a server a
 [stub zone](#stub-zones-the-zones-own-servers) instead: its check asks the zone's SOA.
+
+**When an upstream is benched.** Its circuit breaker opens, and it sits out for 10 seconds
+(doubling to 5 minutes while it keeps failing), when more than half of its last 50 attempts
+failed, or after three failures in a row that its own answers don't explain. A timeout during
+which the upstream answered something else (a name it can't resolve in time, asked while it
+answers the rest) is that name's doing and doesn't count toward the three, and attempts that ran
+at the same time count once, so an upstream that is up isn't benched by one slow name asked as
+A, AAAA and HTTPS. An upstream that answers nothing at all is benched after three windows one
+after another: also when the only thing asked is one lookup that is retried window after window.
+The converse holds as well: an upstream that times out on up to half of what it is asked and
+answers the rest is not benched by these rules (the "more than half" rule needs more than half),
+and a burst of fewer than ten timeouts that ended together, followed by silence, counts as one (ten or more that ended together bench it through the "more than half" rule).
+
+Once the 10 seconds (or the doubled time) have run out, the node's own check, the question
+above, decides whether the upstream is used again, within a quarter of a second, whether or not
+queries reach it; a query is the trial only if that check hasn't started within 3 seconds. One
+exception keeps a documented setup working: an upstream whose check was answered, but not with
+NOERROR or NXDOMAIN (REFUSED, FORMERR or SERVFAIL for `. NS`: it is up, and it fails that
+question, which is what a stub zone is for), is tried by the next query once its time has run
+out, as before, so it recovers on a node with traffic; one whose check gets no answer at all
+keeps the check as its trial. Each opening is counted by cause in
+`wayline_upstream_breaker_opens_total{cause}` and written to the log once
+(`upstream benched: its circuit breaker opened`, with the upstream, the cause, and the seconds
+it stays open): see [Monitoring](running/monitoring.md#monitoring).
 
 ### Stub zones (the zone's own servers)
 Forwarding asks a server to look the name up for you (recursion desired). A zone's own
@@ -1937,6 +2112,43 @@ negative_trust_anchors = ["corp.example"]   # internal zones that aren't signed
   them. Every answer it serves is validated again, as a fresh one is; a validation that ends bogus,
   undecided or without an answer drops the answers it used, so the next one asks again; a client's
   own question always goes upstream; and a reload starts it empty (ADR-217).
+- **Questions asked together:** the first lookup of a name used to ask, one after another, the
+  questions of its walk: where each unsigned name of the answer lives in a zone (NS questions at the
+  name and at its parents) and, for each zone, its keys and then its DS. With `[dnssec] prefetch`
+  (on by default), the validator works those that don't depend on each other's answers out from the
+  question's own answer, as soon as it has arrived, and asks them together; the validation then
+  finds them in flight or answered. Every answer is checked as before: for upstreams whose answers
+  depend only on the question no verdict changes, only when its questions are asked; timing and
+  transient faults can make two runs differ, and so can a member that answers wrongly while another is
+  up, or an attempt timeout as long as the query budget (ADR-230).
+  - **Bounds:** at most 8 questions of one validation are out at once, a validation claims at most
+    16 keys, and a node has at most 32 questions of all its validations out at once; with none free
+    a validation asks one after another, as before, and nothing starts in the last 100 ms of the
+    validation's deadline. The bounds count questions, not packets: with `recursive://` upstreams a
+    question for a name several labels below its zone is up to 11 queries (a label at a time, RFC
+    9156) and, after a chain of referrals, up to 96 (the recursor's own cap), and a group that hedges
+    can send a question twice, so one validation sends up to 16 × 96 queries, at most 8 questions at
+    once. These questions sit outside `max_inflight`. Where the library would stop early (a failed
+    question at an unsigned owner), the plan has asked the owner's whole chain of parents: up to 16
+    times the questions of one cold query. A plan's questions that time out are counted in the
+    member's failures but don't open its breaker (the member's next attempt hands over to the next
+    member at once for 10 s, as it does after a failed question).
+  - **What isn't needed:** a question that its validation didn't end up asking ends within its
+    budget, detached from the validation, and its answer is kept for its TTL when the validation
+    ended with a verdict (secure or insecure) and dropped when it ended bogus, undecided or
+    without an answer (so is every answer that plan kept). `wayline_dnssec_prefetch_total{type,result}`
+    counts them (`asked`, `used`, `skipped`, `late`): `asked` minus `used` is the waste.
+  - **Cost:** the sum of `wayline_dnssec_question_seconds_total` can now add up to more than the
+    time of a validation, since questions wait together. Cold validations save the round trips that
+    now overlap; on a warm zone where no round trip can be saved, planning adds about 20 to 30 µs
+    per validation (within 0.2% once upstream hops are 5 ms or more). Link-by-link validation of a
+    CNAME chain (below) stays one link after another, and a cache hit never reaches the validator.
+  - **Switching it off:** `prefetch = false` asks one after another, as before, from the next
+    reload on (validations already running finish as they were; nothing is flushed from the
+    cache), restoring the previous sequential behaviour and timing exactly. It isn't written while
+    it is on, since the cluster shares `[dnssec]` and an older node refuses a key it doesn't know:
+    set `false` only once every node runs a build that knows the key. After a reload the old
+    validator's questions still out run to their end, up to 32 more at once for a moment.
 - **A slow first lookup:** a validated miss waits as any miss does, the query budget plus
   100 ms (2.1 s by default). If its validation is still running then (a cold start with a
   slow upstream, or full recursion to distant servers), the client gets SERVFAIL with EDE 22
@@ -2093,8 +2305,10 @@ up or not.
 **Finding the primary.** A node dials the addresses it joined with and the ones the primary
 advertises; if none answers, it attaches to another eligible node, so it still gets the
 cluster's state. While it is attached to a node that isn't the primary, it looks for the
-primary again every 2 to 30 seconds (jittered, backing off) and moves back as soon as it
-answers, with `cluster: the primary answers again` in the log (`leaving=` is the link it leaves,
+primary again every 2 to 30 seconds (jittered, backing off; the first look comes 1 to 2
+seconds after the link has said Hello, or, if it hasn't within 10 seconds of the node starting
+to connect, 1 to 2 seconds after that) and moves back as soon as it answers, with
+`cluster: the primary answers again` in the log (`leaving=` is the link it leaves,
 `next=` the address that answered, which it tries first). It never moves to an address
 of a node it knows is not the primary. Only the node's own link counts: the primary also opens
 links to eligible nodes, and one of those doesn't stop the search. Configuration and blocklist
@@ -2271,8 +2485,9 @@ what was added in its UI or API. Each node keeps its own `[node]`, `[[listen]]`,
   node's own node-only upstream or group has the same name as a shared one, the node's own is
   used.
 - **Leftovers in a replica's file:** if its file still sets shared sections (upstreams, lists,
-  records, groups…), the primary's replace them. The node logs a warning naming them, and the
-  Cluster page's **node_settings** check fails until they're removed.
+  records, groups…), the primary's replace them. The node logs a warning naming them (once, and
+  again after each change of role), and the Cluster page's **node_settings** check fails until
+  they're removed.
 
 **When the primary is gone: promote another node (manual failover).**
 - **Who can be promoted:** a node joined with `--eligible` using a token made with
@@ -2288,15 +2503,20 @@ what was added in its UI or API. Each node keeps its own `[node]`, `[[listen]]`,
   `password` (and `totp`); an API token with admin scope doesn't need them. It's refused while the primary is up, except
   over an emergency primary: a node that can publish (a Git-managed node, under the `gitops`
   authority) may take over from it while it runs.
+- **Moving the role back (failback):** promotion stays refused until the stopped primary has been
+  silent for about 15 seconds (three missed heartbeats). Stop the current primary, wait until the
+  Cluster page shows it as down, then promote the node you want. The node you stopped steps down
+  by itself when it's back, as below. Under automatic failover, use maintenance instead (see
+  *Moving the primary back*).
 - **What happens:**
   - the node takes a new *epoch* and continues from the last version it applied;
   - so the shared sections of its own config file (upstreams, lists, local names, groups…) aren't
     used, as on a replica: that version has the cluster's. This holds whenever a node that has been
     a replica is the primary again, also when it is elected later (ADR-051). Add or change entries
     through the UI or the API, which apply on top; the entries that version has are read-only there
-    (below). The node logs it once per version: `this primary
-    carries on from the cluster version it applied as a replica`, naming the sections of its file
-    that aren't used;
+    (below). The node logs it once per version, and again after each change of role: `this
+    primary carries on from the cluster version it applied as a replica`, naming the sections of
+    its file that aren't used;
   - every node follows it;
   - an old primary that comes back steps down by itself when it sees the newer epoch;
   - for changes made in the UI or the API, the version it continues from counts as its config
@@ -2417,10 +2637,28 @@ wayline cluster set-failover auto
   means they don't split the vote, short of a lost or badly delayed message, a restart, or a
   disagreement over the epoch; with more voters (two witnesses, say) a split is rarer than it
   used to be but still possible. A split costs one more lease.
-- **Never two primaries writing:** a voter votes once per epoch and won't vote for anyone else
-  while the lease it granted runs. A primary that loses its majority (for example, cut off by a
-  network split) stops taking changes before anyone else can be elected. Proven by a simulator
-  that runs 10,000 random partition, crash, and clock-drift schedules on every CI run.
+- **Never two primaries writing, while the voters' lists agree:** a voter votes once per epoch
+  and won't vote for anyone else while the lease it granted runs. A primary that loses its
+  majority (for example, cut off by a network split) stops taking changes before anyone else
+  can be elected. Proven by a simulator that runs 10,000 random partition, crash, and
+  clock-drift schedules on every CI run, with fixed sets of voters; see "Setting it up in
+  order", below, for adding voters.
+- **A vote survives a power cut.** A voter writes a new vote to disk, and syncs the directory the
+  file is in, before it answers it, so a power cut doesn't make it forget the vote it gave. That
+  holds on storage that honours sync: not `tmpfs`, an `emptyDir`, or a card that acknowledges
+  flushes it hasn't made. A voter that can't store a vote answers none: the log says
+  `can't store this node's ballot`, with the step and the directory, at most once a minute.
+  While that lasts it answers no new vote, and after a restart no renewal either: with two such
+  voters of three the primary loses its lease and stops taking changes, while DNS keeps
+  answering.
+- **A voter whose vote record can't be read doesn't vote.** If `ballot.json` in the cluster
+  directory can't be read (a permission, an I/O error, a directory in its place) or isn't a vote
+  record (damaged, cut off, empty), the voter can't tell what it voted before, so it answers no
+  vote request (a pre-vote either), and doesn't stand itself after a restart. The log says
+  `can't read this node's vote record`, with the file and the error, at most once a minute. It
+  votes again by itself once the file reads. Fix the storage; or, only when no election is under
+  way, remove the damaged file so the voter starts without a vote on record. DNS, and following
+  the primary, are not affected.
 - **Clock changes don't matter.** Leases are timed on a clock that never jumps, so a Pi (no
   battery-backed clock) setting its time from NTP after boot, or a machine resuming from sleep,
   can't cut a lease short. A voter that restarts keeps any lease it granted for a full 15 s.
@@ -2438,6 +2676,22 @@ wayline cluster set-failover auto
 - **Manual promotion is refused while automatic failover runs**; `wayline cluster
   set-failover manual` on the primary switches back. With fewer than three voters, `auto` acts
   as `manual`, and the Cluster page says so.
+- **Setting it up in order.** A node takes its list of members from the first configuration
+  version it applies, and a voter answers vote requests only from the nodes on its list. A node
+  that has joined and applied no version yet has no list, so it grants votes to the node it
+  joined through, and to no other node, until a version arrives. That is what lets `auto` be
+  set, or the primary be restarted into it, before the others have started: the others can join
+  and start before the first version is published. **Add voters one at a time**, and wait
+  until the Cluster page shows the new node synced before adding the next: a voter that has just
+  joined counts toward the primary's majority before the older members' lists have it. A node
+  that joined with an older build needs one version first. **Join voters through the
+  primary**: a replica that answers a join lists the new voter in its own list while the
+  primary doesn't list it as a voter, so the two disagree on who votes.
+- **If the primary never holds a lease.** When the primary shows no lease and changes answer
+  503 although the voters are connected, run `wayline cluster set-failover manual` on the
+  primary, wait until the voters have applied a version, then set `auto` again. A node that
+  refuses a vote request says so in its log, and so does the node that was refused: look for
+  `refused a vote request` (each is logged at most once a minute).
 - **Under a Git config authority,** an elected node that isn't Git-managed becomes an emergency
   primary: it keeps the cluster coordinated on the last version. While a Git-managed node is
   up, the other nodes leave the election to it (they still vote), so the emergency primary
@@ -2538,8 +2792,9 @@ wayline cluster status
 ```
 
 - **The cluster port** is `[cluster] listen` (default `0.0.0.0:8443`). It opens only once the node
-  is in a cluster. Only the first node's port must be reachable: joining nodes connect out
-  to it, so they can sit behind NAT. If you also serve DoH on 8443, change one of them
+  is in a cluster, and never on an ephemeral member (a Helm resolver pod), which only connects
+  out. Only the first node's port must be reachable: joining nodes connect out to it, so they
+  can sit behind NAT. If you also serve DoH on 8443, change one of them
   (`wayline config check` warns about the clash).
 - **Connections on the cluster port:** a new connection has 5 s to send its TLS `ClientHello`
   and 10 s to finish its handshake. Then a connection whose client certificate is a member's (a
@@ -2907,7 +3162,9 @@ publishing; the answer says so. Promote another node first if you're taking it o
 **Promote this node…** doesn't move it: under automatic failover a manual promotion is refused.
 To move the primary back, put the current primary in maintenance (with the handover): another
 eligible node that is online and not in maintenance is elected, and with two eligible nodes that
-is the one you want. End the maintenance once it is elected.
+is the one you want. End the maintenance once it is elected. Under manual failover, stop the
+current primary and promote the node you want instead (see *Moving the role back* under manual
+failover).
 
 **Kubernetes.** One readiness probe serves every Service that selects a pod. A resolver pod in
 maintenance leaves the DNS Service, which is the point. The controller pod in maintenance also
@@ -3167,6 +3424,9 @@ primary kept can't be pinned there.
 ## Monitoring
 Moved to [Monitoring and alerts](running/monitoring.md#monitoring).
 
+### Service health page
+Moved to [Monitoring and alerts](running/monitoring.md#service-health-page).
+
 ### Traffic map
 Moved to [Monitoring and alerts](running/monitoring.md#traffic-map).
 
@@ -3256,6 +3516,9 @@ Moved to [Monitoring and alerts](running/monitoring.md#email).
 <!-- stubs:begin Web UI -->
 ## Web UI
 Moved to [Web UI, API and agents](running/web-ui-api-and-agents.md#web-ui).
+
+### Language
+Moved to [Web UI, API and agents](running/web-ui-api-and-agents.md#language).
 
 ### Domain icons
 Moved to [Web UI, API and agents](running/web-ui-api-and-agents.md#domain-icons).

@@ -648,6 +648,9 @@ struct Decider {
     states: Vec<(ScheduleNow, Vec<FilterState>)>,
     /// Minute → index into `states`.
     minutes: HashMap<i64, usize>,
+    /// REQ: OBS-024, FLT-005 (ADR-220) — the group table as each site that logged rows has it, for
+    /// the sites other than this node's (see [`Decider::prepare_sites`]).
+    sited: HashMap<String, ClientTable>,
 }
 
 /// The configuration's enabled lists (blocked services included), in ID order.
@@ -741,7 +744,22 @@ impl Decider {
             names,
             states: Vec::new(),
             minutes: HashMap::new(),
+            sited: HashMap::new(),
         })
+    }
+
+    /// REQ: OBS-024, FLT-005 (ADR-220) — a table for each of `sites`, the sites the replayed rows
+    /// were logged at, when groups have `nodes` and the site isn't this node's: a row is identified
+    /// as the node that answered it would have, not as this one would. Built once, before the
+    /// replay.
+    fn prepare_sites(&mut self, sites: &BTreeSet<String>) {
+        let clients = &self.policy.clients;
+        if !clients.site_scoped() {
+            return;
+        }
+        for s in sites.iter().filter(|s| s.as_str() != clients.site()) {
+            self.sited.insert(s.clone(), clients.at_site(s));
+        }
     }
 
     /// The schedule state at `ts` (whole minutes) and its filter states.
@@ -801,7 +819,10 @@ impl Decider {
         };
         let state = self.state(row.ts_s);
         let clients: &ClientTable = &self.policy.clients;
-        let mut ident = clients.identify(
+        // REQ: OBS-024, FLT-005 (ADR-220) — a row logged at another site is identified as that site
+        // has the groups (the node that answered it chose its group so), never as this node does.
+        let at_site = row.site.and_then(|s| self.sited.get(s));
+        let mut ident = at_site.unwrap_or(clients).identify(
             row.ip,
             None,
             None,
@@ -809,7 +830,8 @@ impl Decider {
             wayline_policy::Workloads::none(),
         );
         // A device identified by MAC or client ID when it asked can't be identified again by
-        // its address alone: it keeps the group the query was logged with.
+        // its address alone: it keeps the group the query was logged with. (A site's default is not
+        // a network match: such a device has no network group there either, and keeps its group.)
         if ident.source == IdSource::Default
             && ident.net.is_none()
             && let Some(g) = row.group.filter(|g| *g != "default")
@@ -820,6 +842,9 @@ impl Decider {
                 ..ident
             };
             notes.insert("identity_from_event".to_owned());
+        } else if let Some(t) = at_site {
+            // What nothing placed is the group its site gives it, in this table's group numbers.
+            ident = t.pin(ident);
         }
         let special = match crate::explain::answered_early(
             &self.policy,
@@ -998,7 +1023,10 @@ struct RowIn<'a> {
     qtype: u16,
     /// The group it was logged with.
     group: Option<&'a str>,
-    /// REQ: FLT-006 (ADR-223) — a forwarder sent it: it wasn't refused, though its client may not
+    /// REQ: OBS-024, FLT-005 (ADR-220) — the site of the node that logged it, when that isn't this
+    /// node's (a row shipped here from another site's node): `None` for this node's own rows.
+    site: Option<&'a str>,
+    /// REQ: FLT-006 (ADR-238) — a forwarder sent it: it wasn't refused, though its client may not
     /// ask itself.
     forwarded: bool,
 }
@@ -1174,15 +1202,30 @@ impl Drop for SideDir {
 /// Where this node's rows are: its own query log (unless it ships it) and the logs shipped to
 /// it (CLU-007).
 pub(crate) fn log_dirs(cfg: &Config) -> Vec<PathBuf> {
+    log_dirs_sited(cfg, |_| None).0
+}
+
+/// REQ: OBS-024, FLT-005 (ADR-220) — [`log_dirs`], and the site of the node that logged each
+/// directory's rows: `None` for this node's own log, and for a shipped log the site of the node
+/// that shipped it (`site_of_node`: the cluster registry's; empty when that node isn't in it).
+pub(crate) fn log_dirs_sited(
+    cfg: &Config,
+    site_of_node: impl Fn(&str) -> Option<String>,
+) -> (Vec<PathBuf>, Vec<Option<String>>) {
     let data = cfg.node.data_dir.as_str();
     let mut dirs = Vec::new();
+    let mut sites = Vec::new();
     // A shipping node's own log is a buffer of rows its receiver also holds: counting both
     // would count them twice.
     if cfg.telemetry.qlog.enabled && cfg.telemetry.mode != wayline_config::TelemetryMode::Ship {
         dirs.push(Path::new(data).join("qlog"));
+        sites.push(None);
     }
-    dirs.extend(crate::ship::shipped_dirs(data).into_iter().map(|(_, d)| d));
-    dirs
+    for (id, dir) in crate::ship::shipped_dirs(data) {
+        sites.push(Some(site_of_node(&id).unwrap_or_default()));
+        dirs.push(dir);
+    }
+    (dirs, sites)
 }
 
 /// Everything one node needs to run a simulation.
@@ -1196,6 +1239,21 @@ pub(crate) struct Inputs {
     pub(crate) window: Window,
     /// The device names to show, by address (the API's labels).
     pub(crate) label: Box<dyn Fn(IpAddr) -> Option<String> + Send>,
+    /// REQ: OBS-024, FLT-005 (ADR-220) — the site of the node that logged each of `dirs`' rows
+    /// (shorter than `dirs`, or `None`: this node's own site): an unknown site is `Some("")`.
+    pub(crate) dir_sites: Vec<Option<String>>,
+}
+
+impl Inputs {
+    /// The site the rows of `dirs[i]` were logged at, when it isn't this node's.
+    fn site_of(&self, i: usize) -> Option<&str> {
+        self.dir_sites.get(i).and_then(Option::as_deref)
+    }
+
+    /// Every site other than this node's that rows are read from.
+    fn sites(&self) -> BTreeSet<String> {
+        self.dir_sites.iter().flatten().cloned().collect()
+    }
 }
 
 /// Runs a simulation on this node (blocking: call from a background thread), holding the node's
@@ -1262,6 +1320,7 @@ fn run_inner(inputs: Inputs, started: Instant) -> Result<Tally, Problem> {
         .map(|s| s.list.name.to_string())
         .collect();
     tally.side_lists = changed.iter().cloned().collect();
+    let sites = inputs.sites();
     if inputs
         .sources
         .iter()
@@ -1271,17 +1330,25 @@ fn run_inner(inputs: Inputs, started: Instant) -> Result<Tally, Problem> {
     }
     let side = compile_side(&inputs.candidate, inputs.sources).map_err(Problem::internal)?;
     let mut serving: Vec<Arc<Matcher>> = inputs.serving.iter().cloned().collect();
-    let base = Decider::new(Arc::clone(&inputs.current), &serving, &BTreeSet::new())
+    let mut base = Decider::new(Arc::clone(&inputs.current), &serving, &BTreeSet::new())
         .map_err(Problem::internal)?;
     if let Some((m, _)) = &side {
         serving.push(Arc::clone(m));
     }
-    let cand = Decider::new(Arc::clone(&inputs.candidate), &serving, &changed).map_err(|e| {
-        Problem::new(
-            Code::InvalidConfig,
-            format!("the candidate configuration: {e}"),
-        )
-    })?;
+    let mut cand =
+        Decider::new(Arc::clone(&inputs.candidate), &serving, &changed).map_err(|e| {
+            Problem::new(
+                Code::InvalidConfig,
+                format!("the candidate configuration: {e}"),
+            )
+        })?;
+    // REQ: OBS-024, FLT-005 (ADR-220) — rows logged at another site are decided with that site's
+    // groups.
+    base.prepare_sites(&sites);
+    cand.prepare_sites(&sites);
+    if sites.contains("") {
+        tally.notes.insert("site_unknown".to_owned());
+    }
     // The groups the log names, by index (as the configuration in effect orders them).
     let groups: Vec<String> = base
         .policy
@@ -1298,10 +1365,17 @@ fn run_inner(inputs: Inputs, started: Instant) -> Result<Tally, Problem> {
         scratch: Scratch::default(),
         labels: HashMap::new(),
         label: &*inputs.label,
+        sites: &inputs.dir_sites,
     };
-    scan(&inputs.dirs, &inputs.window, started, &mut tally, |r, t| {
-        replay.row(r, t);
-    })?;
+    scan(
+        &inputs.dirs,
+        &inputs.window,
+        started,
+        &mut tally,
+        |dir, r, t| {
+            replay.row(dir, r, t);
+        },
+    )?;
     drop(side);
     Ok(tally)
 }
@@ -1313,7 +1387,7 @@ fn scan(
     w: &Window,
     started: Instant,
     tally: &mut Tally,
-    mut each: impl FnMut(&qlog::Row, &mut Tally),
+    mut each: impl FnMut(usize, &qlog::Row, &mut Tally),
 ) -> Result<(), Problem> {
     let filter = qlog::Filter {
         from_us: w.from_us,
@@ -1325,7 +1399,7 @@ fn scan(
         on_thread_start: Some(wayline_net::background_thread),
     };
     let deadline = Duration::from_secs(u64::from(w.max_secs.max(1)));
-    for dir in dirs {
+    for (at, dir) in dirs.iter().enumerate() {
         let mut cursor = None;
         loop {
             let page = qlog::search_with(dir, &filter, PAGE, cursor, &opts)
@@ -1338,7 +1412,7 @@ fn scan(
                     return Ok(());
                 }
                 tally.rows += 1;
-                each(r, tally);
+                each(at, r, tally);
             }
             match page.next {
                 Some(c) if started.elapsed() < deadline => cursor = Some(c),
@@ -1354,8 +1428,9 @@ fn scan(
 }
 
 /// A remembered pair of decisions: name, type, address, logged group, both schedule states, and
-/// whether a forwarder sent it.
-type MemoKey = (String, u16, IpAddr, u16, usize, usize, bool);
+/// the site the row was logged at (the log directory: an address means one thing at one site and
+/// another at the next), and whether a forwarder sent it.
+type MemoKey = (String, u16, IpAddr, u16, usize, usize, Option<String>, bool);
 
 /// Both configurations' decisions over the replayed rows.
 struct Replay<'a> {
@@ -1366,22 +1441,26 @@ struct Replay<'a> {
     scratch: Scratch,
     labels: HashMap<IpAddr, Option<String>>,
     label: &'a (dyn Fn(IpAddr) -> Option<String> + Send),
+    /// The site of each log directory's rows, when it isn't this node's (`Inputs::dir_sites`).
+    sites: &'a [Option<String>],
 }
 
 impl Replay<'_> {
-    fn row(&mut self, r: &qlog::Row, tally: &mut Tally) {
+    fn row(&mut self, dir: usize, r: &qlog::Row, tally: &mut Tally) {
         if !replayed(r.status) {
             tally.unchanged += 1;
             return;
         }
         let ip = Ipv6Addr::from(r.client_ip).to_canonical();
         let group = self.groups.get(usize::from(r.group)).map(String::as_str);
+        let site = self.sites.get(dir).and_then(Option::as_deref);
         let row = RowIn {
             ts_s: i64::try_from(r.ts_us / 1_000_000).unwrap_or(i64::MAX),
             ip,
             name: &r.name,
             qtype: r.qtype,
             group,
+            site,
             forwarded: r.status != Status::Refused && self.base.policy.forwarded_only(ip),
         };
         let key = (
@@ -1391,6 +1470,7 @@ impl Replay<'_> {
             r.group,
             self.base.state(row.ts_s),
             self.cand.state(row.ts_s),
+            site.map(str::to_owned),
             row.forwarded,
         );
         let (b, c) = if let Some(v) = self.memo.get(&key) {
@@ -1410,7 +1490,7 @@ impl Replay<'_> {
         };
         let device = wayline_telemetry::agg::client_text(r.client_ip);
         let label = self.labels.entry(ip).or_insert_with(|| (self.label)(ip));
-        let gname = cand_group(&self.cand, ip, group);
+        let gname = cand_group(&self.cand, ip, group, site);
         tally.count(
             class,
             &r.name,
@@ -1423,9 +1503,11 @@ impl Replay<'_> {
 }
 
 /// The group a device belongs to under the candidate (for `byGroup`).
-fn cand_group(d: &Decider, ip: IpAddr, logged: Option<&str>) -> String {
+fn cand_group(d: &Decider, ip: IpAddr, logged: Option<&str>, site: Option<&str>) -> String {
     let clients = &d.policy.clients;
-    let ident = clients.identify(
+    // REQ: OBS-024, FLT-005 (ADR-220) — as the site the row was logged at has the groups.
+    let at_site = site.and_then(|s| d.sited.get(s));
+    let ident = at_site.unwrap_or(clients).identify(
         ip,
         None,
         None,
@@ -1438,7 +1520,11 @@ fn cand_group(d: &Decider, ip: IpAddr, logged: Option<&str>) -> String {
     {
         return g.to_owned();
     }
-    clients.primary_group(ident).name.to_string()
+    at_site
+        .unwrap_or(clients)
+        .primary_group(ident)
+        .name
+        .to_string()
 }
 
 /// The kind of difference between the current decision `b` and the candidate's `c`, with what
@@ -1532,49 +1618,85 @@ fn devices_only_inner(inputs: &Inputs, started: Instant) -> Result<Tally, Proble
         tally.no_log = true;
         return Ok(tally);
     }
-    let base = ClientTable::from_config(&inputs.current);
-    let cand = ClientTable::from_config(&inputs.candidate);
+    // REQ: OBS-024, FLT-005 (ADR-220) — the groups as this node's site has them, and as each other
+    // site that logged rows has them.
+    let base = ClientTable::for_site(
+        &inputs.current,
+        &crate::site_scope::announced(&inputs.current),
+    );
+    let cand = ClientTable::for_site(
+        &inputs.candidate,
+        &crate::site_scope::announced(&inputs.candidate),
+    );
+    let sites = inputs.sites();
+    let seen_from = |t: &ClientTable| -> HashMap<String, ClientTable> {
+        sites
+            .iter()
+            .filter(|s| t.site_scoped() && s.as_str() != t.site())
+            .map(|s| (s.clone(), t.at_site(s)))
+            .collect()
+    };
+    let (base_at, cand_at) = (seen_from(&base), seen_from(&cand));
     let settings = |cfg: &Config, name: &str| {
         cfg.group.iter().find(|g| g.name.as_str() == name).map(|g| {
             let mut v = serde_json::to_value(g).unwrap_or_default();
             if let Some(o) = v.as_object_mut() {
-                for k in ["name", "networks", "priority", "description", "color"] {
+                for k in [
+                    "name",
+                    "networks",
+                    "nodes",
+                    "priority",
+                    "description",
+                    "color",
+                ] {
                     o.remove(k);
                 }
             }
             v
         })
     };
-    let mut alike: HashMap<IpAddr, bool> = HashMap::new();
-    scan(&inputs.dirs, &inputs.window, started, &mut tally, |r, t| {
-        let ip = Ipv6Addr::from(r.client_ip).to_canonical();
-        let same = *alike.entry(ip).or_insert_with(|| {
-            let b = base.group_names(base.identify(
-                ip,
-                None,
-                None,
-                empty_neighbors(),
-                wayline_policy::Workloads::none(),
-            ));
-            let c = cand.group_names(cand.identify(
-                ip,
-                None,
-                None,
-                empty_neighbors(),
-                wayline_policy::Workloads::none(),
-            ));
-            b == c
-                || (b.len() == c.len()
-                    && b.iter().zip(c).all(|(x, y)| {
-                        settings(&inputs.current, x) == settings(&inputs.candidate, y)
-                    }))
-        });
-        if same {
-            t.unchanged += 1;
-        } else {
-            t.undetermined += 1;
-        }
-    })?;
+    // Keyed by the site as well as the address: one address is two devices at two sites.
+    let mut alike: HashMap<(Option<&str>, IpAddr), bool> = HashMap::new();
+    scan(
+        &inputs.dirs,
+        &inputs.window,
+        started,
+        &mut tally,
+        |dir, r, t| {
+            let ip = Ipv6Addr::from(r.client_ip).to_canonical();
+            let site = inputs.site_of(dir);
+            let same = *alike.entry((site, ip)).or_insert_with(|| {
+                let (bt, ct) = (
+                    site.and_then(|s| base_at.get(s)).unwrap_or(&base),
+                    site.and_then(|s| cand_at.get(s)).unwrap_or(&cand),
+                );
+                let b = bt.group_names(bt.identify(
+                    ip,
+                    None,
+                    None,
+                    empty_neighbors(),
+                    wayline_policy::Workloads::none(),
+                ));
+                let c = ct.group_names(ct.identify(
+                    ip,
+                    None,
+                    None,
+                    empty_neighbors(),
+                    wayline_policy::Workloads::none(),
+                ));
+                b == c
+                    || (b.len() == c.len()
+                        && b.iter().zip(c).all(|(x, y)| {
+                            settings(&inputs.current, x) == settings(&inputs.candidate, y)
+                        }))
+            });
+            if same {
+                t.unchanged += 1;
+            } else {
+                t.undetermined += 1;
+            }
+        },
+    )?;
     tally
         .notes
         .insert("privacy_level_1_devices_only".to_owned());
@@ -1648,7 +1770,19 @@ async fn local_part(
         .filter
         .load_full()
         .map(|f| Arc::clone(&f.matcher));
-    let dirs = log_dirs(&src.config.load());
+    // REQ: OBS-024, FLT-005 (ADR-220) — each shipped log's rows are decided at the site of the node
+    // that logged them, from the cluster's registry.
+    let registry = src
+        .cluster
+        .as_ref()
+        .map(|c| c.identity.registry())
+        .unwrap_or_default();
+    let (dirs, dir_sites) = log_dirs_sited(&src.config.load(), |id| {
+        registry
+            .iter()
+            .find(|n| n.node_id == id)
+            .map(|n| n.site.clone())
+    });
     let names = Arc::clone(src);
     let inputs = Inputs {
         current,
@@ -1656,6 +1790,7 @@ async fn local_part(
         serving,
         sources,
         dirs,
+        dir_sites,
         window,
         label: Box::new(move |ip| {
             let v6 = match ip {

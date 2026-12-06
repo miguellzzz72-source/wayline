@@ -14,7 +14,7 @@ export const FIXTURE = resolve(UI, 'tests/i18n-fixtures/project');
 export type Finding = { level: 'fail' | 'report'; rule: string; check?: string; file: string; msg: string; values?: string[] };
 export type Result = {
   findings: Finding[];
-  shipped: Record<string, { json: string }>;
+  shipped: Record<string, { json: string; dir: 'ltr' | 'rtl'; offered: boolean; percent: number }>;
   files: { rel: string; usesLayer: boolean; literal: number[]; intl: number; physical: number }[];
   entries: Map<string, unknown>;
 };

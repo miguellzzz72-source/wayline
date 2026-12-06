@@ -1,0 +1,41 @@
+<?xml version="1.0"?>
+<!-- Wayline on Unraid (REQ: OPS-004). Install: see deploy/unraid/README.md or docs/running.md#unraid. -->
+<Container version="2">
+  <Name>Wayline</Name>
+  <Repository>ghcr.io/miguellzzz72-source/wayline:latest</Repository>
+  <Registry>https://github.com/miguellzzz72-source/wayline/pkgs/container/wayline</Registry>
+  <!-- br0 gives the container its own LAN address: devices show up as themselves, and port 53
+       doesn't clash with anything on the Unraid host. Set "Fixed IP address" when installing. -->
+  <Network>br0</Network>
+  <MyIP/>
+  <Privileged>false</Privileged>
+  <Support>https://github.com/miguellzzz72-source/wayline/issues</Support>
+  <Project>https://github.com/miguellzzz72-source/wayline</Project>
+  <ReadMe>https://github.com/miguellzzz72-source/wayline/blob/main/deploy/unraid/README.md</ReadMe>
+  <Overview>Wayline is a filtering, encrypted, observable DNS resolver. It blocks ads and trackers per device, forwards to encrypted upstreams (DoT, DoH, DoQ), and shows who asked what and why it answered the way it did. One static binary in a small image, with the web UI built in.&#xD;
+&#xD;
+Put a wayline.toml in the config folder (a starter is linked in the README) or leave it empty for the built-in defaults. After the first start, open the web UI and sign in with the setup token from data/setup-token (or the container log), or set the bootstrap admin variables below. Then point your router's DHCP DNS server at the container's IP.</Overview>
+  <Category>Network:DNS Network:Other Security:</Category>
+  <WebUI>http://[IP]:[PORT:8053]/</WebUI>
+  <TemplateURL>https://raw.githubusercontent.com/miguellzzz72-source/wayline/main/deploy/unraid/wayline.xml</TemplateURL>
+  <Icon>https://raw.githubusercontent.com/miguellzzz72-source/wayline/main/deploy/unraid/wayline.png</Icon>
+  <!-- The image has no shell. It runs as nobody:users (99:100), the owner of Unraid's appdata
+       shares, with every capability dropped, a read-only root filesystem, and no privilege
+       escalation. Root without capabilities can't write to folders it doesn't own, so 0:0 fails
+       on appdata owned by 99:100. Port 53 needs no capability on br0 or bridge: Docker lets any
+       user bind low ports in the container's own network namespace. -->
+  <ExtraParams>--user 99:100 --read-only --cap-drop ALL --security-opt no-new-privileges --restart unless-stopped</ExtraParams>
+  <PostArgs/>
+  <Requires>A free IP address on your LAN for the container (Network type br0). The appdata folders must be writable by nobody:users (99:100), the Unraid default: chown -R 99:100 /mnt/user/appdata/wayline. Host networking needs extra steps (see the README).</Requires>
+  <Config Name="DNS (UDP)" Target="53" Default="53" Mode="udp" Description="DNS over UDP. Only used with bridge networking; on br0 the container listens on its own IP." Type="Port" Display="always" Required="true" Mask="false">53</Config>
+  <Config Name="DNS (TCP)" Target="53" Default="53" Mode="tcp" Description="DNS over TCP. Only used with bridge networking." Type="Port" Display="always" Required="true" Mask="false">53</Config>
+  <Config Name="Web UI and API" Target="8053" Default="8053" Mode="tcp" Description="The web UI, REST API, and health endpoints." Type="Port" Display="always" Required="true" Mask="false">8053</Config>
+  <Config Name="Metrics" Target="9153" Default="9153" Mode="tcp" Description="Prometheus metrics (/metrics)." Type="Port" Display="advanced" Required="false" Mask="false">9153</Config>
+  <Config Name="Config" Target="/etc/wayline" Default="/mnt/user/appdata/wayline/config" Mode="ro" Description="Holds wayline.toml (read when it exists; otherwise the built-in defaults apply). Mounted read-only." Type="Path" Display="always" Required="true" Mask="false">/mnt/user/appdata/wayline/config</Config>
+  <Config Name="Data" Target="/var/lib/wayline" Default="/mnt/user/appdata/wayline/data" Mode="rw" Description="Lists, the query log, users, and the setup token. The only path Wayline writes to." Type="Path" Display="always" Required="true" Mask="false">/mnt/user/appdata/wayline/data</Config>
+  <Config Name="Secrets" Target="/run/secrets" Default="/mnt/user/appdata/wayline/secrets" Mode="ro" Description="Files for *_file settings in wayline.toml (for example password_file = &quot;/run/secrets/smtp-password&quot;), kept out of the config. Mounted read-only." Type="Path" Display="advanced" Required="false" Mask="false">/mnt/user/appdata/wayline/secrets</Config>
+  <Config Name="Log level" Target="WAYLINE_LOG" Default="info" Description="error, warn, info, debug, or trace." Type="Variable" Display="advanced" Required="false" Mask="false">info</Config>
+  <Config Name="Bootstrap admin user" Target="WAYLINE_BOOTSTRAP_ADMIN_USER" Default="" Description="Optional: creates this admin on first start, instead of signing in with the setup token. Give it a password hash (or a password) in the advanced view. Ignored once any user exists." Type="Variable" Display="always" Required="false" Mask="false"/>
+  <Config Name="Bootstrap admin password" Target="WAYLINE_BOOTSTRAP_ADMIN_PASSWORD" Default="" Description="Password for the bootstrap admin. Unraid keeps it in the saved template, so prefer the hash or the setup token, or clear it after the first start." Type="Variable" Display="advanced" Required="false" Mask="true"/>
+  <Config Name="Bootstrap admin password hash" Target="WAYLINE_BOOTSTRAP_ADMIN_PASSWORD_HASH" Default="" Description="Argon2id hash instead of the password, from: echo 'a long passphrase' | docker run --rm -i ghcr.io/miguellzzz72-source/wayline auth hash-password" Type="Variable" Display="advanced" Required="false" Mask="true"/>
+</Container>

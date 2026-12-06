@@ -1812,7 +1812,14 @@ async fn api_002_a_backend_write_whose_caller_goes_away_runs_to_its_end() {
     caller.abort();
     let _ = caller.await;
     drop(held);
-    wait_until("the change stored and applied", 10, || {
+    // The write holds the lock until its change is applied, and the lock is handed on in the order
+    // it was asked for: the write asked first, so this one is granted once the write is over, however
+    // long that takes on a busy machine (a clock only bounds a write that never ends).
+    let over = tokio::time::timeout(Duration::from_secs(120), n.src.config_writes.lock())
+        .await
+        .expect("the write ended");
+    drop(over);
+    wait_until("the change stored and applied", 60, || {
         n.src
             .config
             .load()

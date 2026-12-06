@@ -214,6 +214,32 @@ test('api_013 prebuild writes the template the url table names', () => {
   expect(JSON.parse(readFileSync(join(dir, 'src/lib/i18n/emitted.gen.json'), 'utf8'))).toContainEqual({ file: name, template: true });
 });
 
+// REQ: API-012, API-013, OBS-016 (ADR-189) — the messages that took the service-level sentence, the wall's folded flow node and the card's
+// line about what its count leaves out into the layer. A pack written before them stays valid: each is "missing" (English shows), none breaks.
+test('api_013 the messages added for the objective sentence, the wall and the card are in the template and a pack without them stays valid', () => {
+  const { tpl } = uiTemplate();
+  const added: [string, string][] = [
+    ['objectives', "answers that aren't SERVFAIL"],
+    ['objectives', 'answers sent within {ms} ms'],
+    ['wallFlow', 'other'],
+    ['devPackCard', "Not in this count: the in-app help, and the server's own messages. They stay in English."],
+  ];
+  for (const [ctx, english] of added) expect(tpl.entries.has(identity(ctx, english)), `${ctx}: ${english}`).toBe(true);
+  // The shipped Chinese pack, as it was before them (pairs of these messages taken out, should a later pack carry them).
+  const pack = JSON.parse(readFileSync(join(UI, 'src/locales/zh-Hans.json'), 'utf8')) as Record<string, unknown[][]>;
+  for (const [ctx, english] of added) if (pack[ctx]) pack[ctx] = pack[ctx].filter((p) => p[0] !== english);
+  const tag = tagInfo('zh-Hans', new Map(Object.entries(PLURALS)));
+  expect(tag.ok).toBe(true);
+  if (!tag.ok) return;
+  const r = checkPack(JSON.stringify(pack, null, 2), false, tpl, tag.value);
+  expect(r.refused).toBeUndefined();
+  const c = r.checked!;
+  // Never a failure: nothing of the pack breaks a rule, and each new message is only reported as not translated.
+  expect(c.broken).toEqual([]);
+  for (const [ctx, english] of added) expect(c.missing, `${ctx}: ${english}`).toContainEqual({ ctx, english, note: undefined });
+  expect(c.translated + c.missing.length).toBe(c.total);
+});
+
 test('api_013 plural categories come from the committed table not the engine', () => {
   const { dir, tpl } = uiTemplate();
   const real = Intl.PluralRules;

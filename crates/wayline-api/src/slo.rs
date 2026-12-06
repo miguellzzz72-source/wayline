@@ -163,6 +163,9 @@ fn objective(
     minutes: &[TimeBucket],
     hours: &[TimeBucket],
 ) -> SloObjective {
+    // The web UI writes these two sentences itself, in the page's language (`objectiveMeans` in
+    // ui/src/lib/objectives.ts), and shows `good_means` only for an objective it does not know: change the
+    // words in both places, so an English page and the API keep saying one thing.
     let (name, target, good_means) = match kind {
         Kind::Availability => (
             "availability",
@@ -364,6 +367,18 @@ mod tests {
         }
         assert_eq!(get(&st, "latency").latency_ms, Some(250));
         assert_eq!(get(&st, "availability").total, 720 * 6000);
+    }
+
+    // REQ: OBS-016, API-012 — the sentence under each objective: the web UI writes the same words for an English page
+    // (`objectiveMeans` in ui/src/lib/objectives.ts), so a change here is a change there.
+    #[test]
+    fn obs_016_good_means_words_match_the_web_ui() {
+        let st = status(&Settings::default(), NOW, &[], &[]);
+        assert_eq!(
+            get(&st, "availability").good_means,
+            "answers that aren't SERVFAIL"
+        );
+        assert_eq!(get(&st, "latency").good_means, "answers sent within 250 ms");
     }
 
     // REQ: OBS-016 — burn = bad share ÷ allowed share; budget left = 1 − burn over the window.
