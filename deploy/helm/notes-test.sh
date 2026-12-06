@@ -80,4 +80,14 @@ text present "Deployment: the warning offers replicas: 0"  "resolvers.replicas: 
 text absent  "DaemonSet: the warning doesn't"              "resolvers.replicas: 0" "${scaled[@]}" --set resolvers.kind=DaemonSet --set service.dns.alsoServe.cluster=true
 text present "DaemonSet: a rollout surges"                 "needs room for two" "${scaled[@]}" --set resolvers.kind=DaemonSet
 
+# REQ: OPS-002, OPS-003, CLU-009 (ADR-241).
+text present "includeController=false: routes exclusively to resolvers"  "DNS queries go exclusively" "${scaled[@]}" --set service.dns.includeController=false
+text present "includeController=false: notes resolvers.kind gap"         "without endpoints while the new resolver pods start and join" "${scaled[@]}" --set service.dns.includeController=false
+text present "includeController=false (DaemonSet): notes both"           "without endpoints while the new resolver pods start and join" "${scaled[@]}" --set resolvers.kind=DaemonSet --set service.dns.includeController=false
+text absent  "includeController=true: no resolver-only paragraph"        "service.dns.includeController: false" "${scaled[@]}"
+text absent  "allInOne: no resolver-only paragraph"                      "service.dns.includeController: false" --set service.dns.includeController=false
+text present "includeController=false + api LB: notes resolver-only"     "selects only the" "${scaled[@]}" --set service.dns.includeController=false --set service.api.type=LoadBalancer
+text absent  "includeController=false + api LB: doesn't advise alsoServe" "For one address, set service.dns.alsoServe.api" "${scaled[@]}" --set service.dns.includeController=false --set service.api.type=LoadBalancer
+text present "includeController=true + api LB: keeps alsoServe hint"     "For one address, set service.dns.alsoServe.api" "${scaled[@]}" --set service.api.type=LoadBalancer
+
 exit "$fail"
