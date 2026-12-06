@@ -3280,7 +3280,7 @@ pub struct RolloutFailure {
 
 /// REQ: CLU-008 (T6.11) — the machine a node runs on: its latest sample, what looks wrong,
 /// and the last hour. Values the node couldn't read are absent (see `unavailable`).
-#[derive(Debug, Clone, Serialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct HostReport {
     pub latest: HostInfo,
@@ -3289,7 +3289,7 @@ pub struct HostReport {
 }
 
 /// One host sample, with sizes in bytes and shares in percent.
-#[derive(Debug, Clone, Default, Serialize, ToSchema)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct HostInfo {
     /// When it was sampled (RFC 3339, the node's clock).
@@ -3344,7 +3344,7 @@ pub struct HostInfo {
 }
 
 /// A point of the last hour, for trend lines.
-#[derive(Debug, Clone, Serialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct HostPoint {
     /// Unix seconds.
@@ -3479,7 +3479,7 @@ pub struct NodeRemoval {
 }
 
 /// One node in [`ClusterView`].
-#[derive(Debug, Clone, Default, Serialize, ToSchema)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
 #[allow(clippy::struct_excessive_bools)] // independent flags of one record
 #[serde(rename_all = "camelCase")]
 pub struct ClusterNode {

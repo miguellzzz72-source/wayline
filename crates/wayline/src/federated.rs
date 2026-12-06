@@ -224,6 +224,10 @@ enum Read {
     MonitoringParts {
         q: wayline_api::health_overview::parts::PartQuery,
     },
+    /// REQ: CLU-008 (GitHub issue #176) — the primary's cluster nodes and newest config sequence
+    /// so a replica can show sibling replicas it does not link to directly (manual failover,
+    /// ephemeral pods).
+    ClusterNodes,
 }
 
 /// The reads that change the answering node: operational actions a user asked for on the
@@ -390,6 +394,10 @@ fn answer(b: &dyn Backend, r: Read) -> Result<Vec<u8>, String> {
             // row is read: a peer's plan isn't trusted to be small.
             q.check(b.now_unix_seconds())?;
             serde_json::to_vec(&b.health_overview_part(&q).map_err(text)?)
+        }
+        Read::ClusterNodes => {
+            let v = b.cluster();
+            serde_json::to_vec(&(v.newest_config_seq, v.nodes))
         }
     }
     .map_err(|e| e.to_string())
@@ -1496,8 +1504,20 @@ impl Backend for Federated {
     ) -> Result<wayline_api::model::PromotePlan, Problem> {
         self.local.promote_plan(req)
     }
+    // REQ: CLU-008 (GitHub issue #176) — a replica merges sibling nodes from the primary's view
+    // so members it doesn't link to directly appear with their real state (`via primary`). Falls
+    // back to this node's own view when the primary is unreachable or older.
     fn cluster(&self) -> ClusterView {
-        self.local.cluster()
+        let mut local = self.local.cluster();
+        if !self.cluster.is_primary()
+            && let Some(primary) = self.cluster.reachable_primary()
+            && let Some(Ok(body)) = self.call_one(&primary, &Read::ClusterNodes, VERSION_DEADLINE)
+            && let Ok((seq, nodes)) =
+                serde_json::from_slice::<(u64, Vec<wayline_api::model::ClusterNode>)>(&body)
+        {
+            crate::cluster::merge_primary_siblings(&mut local, seq, nodes);
+        }
+        local
     }
     fn git_hook(&self, signature: Option<String>, body: Vec<u8>) -> Result<(), Problem> {
         self.local.git_hook(signature, body)

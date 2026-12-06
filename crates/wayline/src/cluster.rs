@@ -523,14 +523,26 @@ pub(crate) fn view(
                 .map(|w| crate::maintenance::api_window(w, now, None)),
         });
     }
-    // REQ: CLU-001 (ADR-155, GitHub issue #5) — members the registry keeps that haven't connected
-    // since this process started (a machine that's gone, or one rejoined under a new ID) are
-    // listed as down, so they can be seen and removed; they still count as voters. Not in the
-    // first minutes after a start, while the members are still reconnecting, and never for
-    // ephemeral members (they expire by themselves).
+    // REQ: CLU-001 (ADR-155, GitHub issue #5, #176) — members the registry keeps that haven't
+    // connected since this process started (a machine that's gone, or one rejoined under a new ID)
+    // are listed as down, so they can be seen and removed; they still count as voters. Only a node
+    // that expects a direct link to `r` does this: the primary (every permanent member links to
+    // it), or a voter while automatic failover's voter mesh is active (for other voters). A
+    // replica under manual failover never links to sibling replicas, so listing them here would
+    // falsely mark healthy peers down. Not in the first minutes after a start, while the members
+    // are still reconnecting, and never for ephemeral members (they expire by themselves).
+    let id_doc = c.identity.reload();
+    let is_primary = c.is_primary();
+    let voter_mesh = wayline_cluster::failover::active(&id_doc)
+        && wayline_cluster::failover::voters(&id_doc)
+            .iter()
+            .any(|v| v == &me.node_id);
     if local.uptime_s >= REGISTRY_ONLY_AFTER_S {
         for r in registry.iter().filter(|r| {
-            !r.ephemeral && r.node_id != me.node_id && !peers.iter().any(|p| p.node_id == r.node_id)
+            !r.ephemeral
+                && r.node_id != me.node_id
+                && !peers.iter().any(|p| p.node_id == r.node_id)
+                && (is_primary || (voter_mesh && r.voter()))
         }) {
             nodes.push(ClusterNode {
                 node_id: r.node_id.clone(),
@@ -613,13 +625,65 @@ fn events_view(c: &Cluster) -> Vec<wayline_api::model::ClusterEvent> {
     events
 }
 
+/// REQ: CLU-008 (GitHub issue #176) — merges sibling nodes from the primary's cluster view
+/// into a replica's local view so a replica's Cluster page shows the real cluster-wide state of
+/// members it doesn't link to directly (under manual failover or for ephemeral resolver pods),
+/// while keeping this replica's own `this_node`, `events`, `certificate`, `sync_errors`, and
+/// `node_settings` checks intact.
+pub(crate) fn merge_primary_siblings(
+    local: &mut wayline_api::model::ClusterView,
+    primary_newest_seq: u64,
+    primary_nodes: Vec<wayline_api::model::ClusterNode>,
+) {
+    let mut added = false;
+    for mut node in primary_nodes {
+        if local.nodes.iter().any(|n| n.node_id == node.node_id) {
+            continue;
+        }
+        node.this_node = false;
+        node.link = "via primary".into();
+        node.rtt_ms = None;
+        node.cert_expires_at = None;
+        local.nodes.push(node);
+        added = true;
+    }
+    if !added {
+        return;
+    }
+    // Keep `this_node` first, then sort peers by (site, node_id) just like `view()`.
+    if local.nodes.len() > 1 {
+        local.nodes[1..].sort_by(|a, b| (&a.site, &a.node_id).cmp(&(&b.site, &b.node_id)));
+    }
+    local.newest_config_seq = local.newest_config_seq.max(primary_newest_seq);
+    query_shares(&mut local.nodes);
+    let refreshed_health = health_checks(&local.nodes, false, local.newest_config_seq, None, 365);
+    let refreshed_versions = versions_check(&local.nodes);
+    let refreshed_host = host_check(&local.nodes);
+    let refreshed_balance = balance_check(&local.nodes);
+    for check in &mut local.checks {
+        match check.id.as_str() {
+            "peers_up" | "primary_present" | "in_sync" | "serving" => {
+                if let Some(updated) = refreshed_health.iter().find(|c| c.id == check.id) {
+                    *check = updated.clone();
+                }
+            }
+            "versions" => *check = refreshed_versions.clone(),
+            "host_resources" => *check = refreshed_host.clone(),
+            "load_balance" => *check = refreshed_balance.clone(),
+            _ => {}
+        }
+    }
+    local.healthy = local.checks.iter().all(|c| c.ok);
+}
+
 /// REQ: CLU-010 — mixed versions work (within one protocol version) but are meant to be
 /// brief: an upgrade in progress.
 fn versions_check(nodes: &[wayline_api::model::ClusterNode]) -> wayline_api::model::ClusterCheck {
-    // REQ: OPS-010 — a node in maintenance may be the one being upgraded.
+    // REQ: OPS-010, CLU-008 (GitHub issue #176) — a node in maintenance may be the one being
+    // upgraded, and a registry-only down node (`link == "none"`) has no known version yet.
     let mut versions: Vec<String> = nodes
         .iter()
-        .filter(|n| n.maintenance.is_none())
+        .filter(|n| n.maintenance.is_none() && n.link != "none")
         .map(|n| format!("{} (protocol {})", n.version, n.protocol))
         .collect();
     versions.sort();
@@ -2080,5 +2144,109 @@ mod tests {
             }
             let _ = stop_tx.send(true);
         }
+    }
+
+    // REQ: CLU-008 (GitHub issue #176) — on a replica under manual failover, sibling replicas in
+    // the registry that this replica never links to are not fabricated as down/version-0 nodes,
+    // and merging the primary's view shows them as live (`via primary`) without disturbing local
+    // checks. Also `versions_check` skips registry-only down nodes (`protocol == 0`).
+    #[test]
+    fn clu_008_replica_cluster_view_skips_unlinked_siblings_and_merges_primary() {
+        use wayline_api::model::{ClusterCheck, ClusterNode, ClusterView};
+
+        let live = |id: &str, site: &str, role: &str, link: &str, qps: f64| ClusterNode {
+            node_id: id.into(),
+            site: site.into(),
+            role: role.into(),
+            this_node: link == "self",
+            protocol: 1,
+            version: "0.10.0".into(),
+            up: true,
+            connected: true,
+            link: link.into(),
+            config_seq: 10,
+            ready: true,
+            qps,
+            ..ClusterNode::default()
+        };
+
+        let mut local = ClusterView {
+            enabled: true,
+            cluster_id: Some("c1".into()),
+            name: Some("home".into()),
+            this_node: Some("proxmox".into()),
+            newest_config_seq: 10,
+            healthy: true,
+            nodes: vec![
+                live("proxmox", "proxmox", "replica", "self", 20.0),
+                live("ctrl", "k8s", "primary", "outbound", 40.0),
+            ],
+            checks: vec![
+                ClusterCheck {
+                    id: "peers_up".into(),
+                    ok: true,
+                    summary: "All 2 nodes are up".into(),
+                    fix: None,
+                },
+                ClusterCheck {
+                    id: "versions".into(),
+                    ok: true,
+                    summary: "Every node runs 0.10.0 (protocol 1)".into(),
+                    fix: None,
+                },
+                ClusterCheck {
+                    id: "node_settings".into(),
+                    ok: true,
+                    summary: "This node's file holds only node-local settings".into(),
+                    fix: None,
+                },
+            ],
+            events: Vec::new(),
+            authority: None,
+            conflicts: Vec::new(),
+            failover: None,
+            source: None,
+            host: None,
+            rollout: None,
+        };
+
+        let mut pi_on_primary = live("pi", "pi", "replica", "inbound", 40.0);
+        pi_on_primary.rtt_ms = Some(3);
+        let primary_nodes = vec![live("ctrl", "k8s", "primary", "self", 40.0), pi_on_primary];
+
+        merge_primary_siblings(&mut local, 10, primary_nodes);
+        assert!(local.healthy);
+        assert_eq!(local.nodes.len(), 3);
+        assert!(local.nodes[0].this_node && local.nodes[0].node_id == "proxmox");
+        let pi = local.nodes.iter().find(|n| n.node_id == "pi").unwrap();
+        assert!(pi.up && pi.ready && !pi.this_node);
+        assert_eq!(pi.link, "via primary");
+        assert_eq!(pi.rtt_ms, None);
+        assert_eq!(pi.version, "0.10.0");
+        assert!(
+            local
+                .checks
+                .iter()
+                .any(|c| c.id == "peers_up" && c.ok && c.summary.contains("3 nodes")),
+            "{:?}",
+            local.checks
+        );
+        assert!(
+            local.checks.iter().any(|c| c.id == "node_settings" && c.ok),
+            "replica-local checks preserved"
+        );
+
+        // A registry-only down node (protocol == 0) must not trigger a mixed-version failure.
+        let mut with_dead = local.nodes.clone();
+        with_dead.push(ClusterNode {
+            node_id: "gone".into(),
+            site: "old".into(),
+            role: "replica".into(),
+            link: "none".into(),
+            protocol: 0,
+            ..ClusterNode::default()
+        });
+        let ver = versions_check(&with_dead);
+        assert!(ver.ok, "unexpected versions failure: {ver:?}");
     }
 }
