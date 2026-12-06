@@ -2423,7 +2423,7 @@
     ["Partial results: {nodes} didn't answer the cluster read, so the charts leave out their numbers. Their DNS state below comes from heartbeats.","Частичные результаты: {nodes} не ответили на запрос к кластеру, поэтому их данные на графиках не учтены. Их состояние DNS ниже взято из сигналов присутствия."],
     [["Per-bucket lines are drawn for the busiest upstreams of each node; {n} is in the table only","Per-bucket lines are drawn for the busiest upstreams of each node; {n} are in the table only"],{"one":"Построчные линии по интервалам рисуются для самых загруженных апстрим-серверов каждого узла; {n} апстрим-сервер есть только в таблице","few":"Построчные линии по интервалам рисуются для самых загруженных апстрим-серверов каждого узла; {n} апстрим-сервера есть только в таблице","many":"Построчные линии по интервалам рисуются для самых загруженных апстрим-серверов каждого узла; {n} апстрим-серверов есть только в таблице","other":"Построчные линии по интервалам рисуются для самых загруженных апстрим-серверов каждого узла; {n} апстрим-сервера есть только в таблице"}],
     ["Quietest upstreams, summed","Самые малозагруженные апстрим-серверы, суммарно"],
-    ["Resolution","Разрешение"],
+    ["Resolution","Разрешение имён"],
     ["Resolver pods ({site})","Поды резолвера ({site})"],
     ["SERVFAIL (cache or not split)","SERVFAIL (кэш или не разделено)"],
     ["SERVFAIL from an upstream","SERVFAIL от апстрим-сервера"],
