@@ -207,6 +207,8 @@ const TABLE: &[(&str, Class)] = &[
     ("telemetry.sink[].token_scheme", Plain),
     ("telemetry.sink[].url", Url),
     ("updates.index_url", Url),
+    // REQ: OPS-004, FLT-004 (ADR-237) — outbound proxy URL; credentials removed, host pseudonymized.
+    ("outbound.proxy", Url),
     ("upstream[].args[]", Secret),
     ("upstream[].bootstrap[]", Scan),
     ("upstream[].ecs", Scan),
