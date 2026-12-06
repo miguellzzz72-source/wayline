@@ -1796,6 +1796,90 @@ pub(crate) async fn delete_listen_interfaces(
     .await
 }
 
+/// REQ: OPS-004, FLT-004 (ADR-240) — `[outbound] proxy`, admin-only (merged with `require_admin`).
+pub(crate) fn outbound_proxy_routes(backend: Arc<dyn Backend>, auth: Arc<Auth>) -> Router {
+    Router::new()
+        .route(
+            "/api/v1/outbound-proxy/default",
+            axum::routing::put(put_outbound_proxy).delete(delete_outbound_proxy),
+        )
+        .with_state((backend, auth))
+}
+
+/// Set the outbound HTTP/SOCKS5 proxy used for update checks and URL blocklist downloads.
+///
+/// The body holds `{ "proxy": "http://proxy.example:3128" }` (or `{}` to connect directly).
+/// Supports `http://` (HTTP CONNECT) and `socks5://` / `socks5h://`, with optional `user:password@`
+/// credentials sent verbatim. Credentials are never logged, shown in the UI, or echoed back in API
+/// responses or diffs. Applies live on every cluster node without a restart. Admins only.
+#[utoipa::path(put, path = "/api/v1/outbound-proxy/default", tag = "system",
+    params(DryRun),
+    request_body = Object,
+    responses(
+        (status = 200, body = ConfigChange, description = "Applied (or, with dryRun, what would change)."),
+        (status = 412, body = Problem, description = "The configuration changed since the If-Match version: re-read it and retry."),
+        (status = 422, body = Problem, description = "The proxy URL is malformed or uses an unsupported scheme."),
+        (status = 409, body = Problem, description = "The Idempotency-Key was used for another request, or its first request is still running (`change_in_progress`, with `Retry-After`: retry shortly for its answer)."),
+        (status = 503, body = Problem, description = "Too many configuration changes are running at once (`Retry-After`: retry shortly)."),
+    ))]
+pub(crate) async fn put_outbound_proxy(
+    State((backend, auth)): State<Ctx>,
+    Query(q): Query<DryRun>,
+    headers: HeaderMap,
+    ext: axum::http::Extensions,
+    b: Result<Json<serde_json::Value>, JsonRejection>,
+) -> Response {
+    let input = match body(b) {
+        Ok(i) => i,
+        Err(p) => return p.into_response(),
+    };
+    let mut redacted = input.clone();
+    crate::redact_outbound_value(&mut redacted);
+    let request = format!("PUT /outbound-proxy/default {}", json_of(&redacted));
+    write(
+        backend,
+        auth,
+        headers,
+        ext,
+        dry(&q),
+        request,
+        "default".to_owned(),
+        Op::Managed(ManagedKind::OutboundProxy, Some(input)),
+    )
+    .await
+}
+
+/// Go back to the config file's `[outbound] proxy` setting.
+///
+/// Removes what the API or UI stored, so `[outbound] proxy` in the config files (or direct
+/// connections by default) applies again. 404 when nothing was stored.
+#[utoipa::path(delete, path = "/api/v1/outbound-proxy/default", tag = "system",
+    params(DryRun),
+    responses(
+        (status = 200, body = ConfigChange, description = "The result."),
+        (status = 404, body = Problem, description = "Nothing was changed through the API: the file's outbound proxy setting is in effect already."),
+        (status = 409, body = Problem, description = "The Idempotency-Key was used for another request, or its first request is still running (`change_in_progress`, with `Retry-After`: retry shortly for its answer)."),
+        (status = 503, body = Problem, description = "Too many configuration changes are running at once (`Retry-After`: retry shortly)."),
+    ))]
+pub(crate) async fn delete_outbound_proxy(
+    State((backend, auth)): State<Ctx>,
+    Query(q): Query<DryRun>,
+    headers: HeaderMap,
+    ext: axum::http::Extensions,
+) -> Response {
+    write(
+        backend,
+        auth,
+        headers,
+        ext,
+        dry(&q),
+        "DELETE /outbound-proxy/default".to_owned(),
+        "default".to_owned(),
+        Op::Managed(ManagedKind::OutboundProxy, None),
+    )
+    .await
+}
+
 /// REQ: CLU-013 — `[cluster.rollout]`, for admins (merged with `require_admin`).
 pub(crate) fn rollout_settings_routes(backend: Arc<dyn Backend>, auth: Arc<Auth>) -> Router {
     Router::new()
@@ -1980,6 +2064,7 @@ impl Op {
             Self::Managed(ManagedKind::KubernetesMap, _) => "kubernetes_map",
             Self::Managed(ManagedKind::Router, _) => "router",
             Self::Managed(ManagedKind::ListenInterfaces, _) => "listen_interfaces",
+            Self::Managed(ManagedKind::OutboundProxy, _) => "outbound_proxy",
         }
     }
     fn deleting(&self) -> bool {
@@ -2626,13 +2711,16 @@ async fn write(
                 }
                 // REQ: API-002, T8.2 (ADR-181) — security F3: the diff of a `409 cluster_pinned`
                 // shows a router's key files and username to an administrator only.
-                if !admin
-                    && let Some(d) = e
-                        .diff
-                        .as_deref_mut()
-                        .and_then(serde_json::Value::as_array_mut)
+                if let Some(d) = e
+                    .diff
+                    .as_deref_mut()
+                    .and_then(serde_json::Value::as_array_mut)
                 {
-                    crate::mask_router_diff(d);
+                    if !admin {
+                        crate::mask_router_diff(d);
+                    }
+                    // REQ: OPS-004, FLT-004 (ADR-240) — proxy credentials are never shown in diffs.
+                    crate::mask_outbound_diff(d);
                 }
                 e
             });

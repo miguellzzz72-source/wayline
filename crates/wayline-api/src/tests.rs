@@ -1825,6 +1825,29 @@ async fn api_002_suggested_lists_cover_the_installer_and_oisd_big() {
     );
 }
 
+#[test]
+fn ops_004_outbound_proxy_url_and_diff_redaction() {
+    assert_eq!(
+        crate::redact_proxy_url("http://alice:s3cret@proxy.example:3128"),
+        "http://***@proxy.example:3128"
+    );
+    assert_eq!(
+        crate::redact_proxy_url("socks5://u:p@ss@[::1]:1080"),
+        "socks5://***@[::1]:1080"
+    );
+    assert_eq!(
+        crate::redact_proxy_url("http://proxy.example:3128"),
+        "http://proxy.example:3128"
+    );
+    let mut ops = vec![
+        serde_json::json!({ "op": "replace", "path": "/outbound/proxy", "value": "http://alice:s3cret@proxy.example:3128" }),
+        serde_json::json!({ "op": "add", "path": "/outbound", "value": { "proxy": "socks5://bob:pw@127.0.0.1:1080" } }),
+    ];
+    crate::mask_outbound_diff(&mut ops);
+    assert_eq!(ops[0]["value"], "http://***@proxy.example:3128");
+    assert_eq!(ops[1]["value"]["proxy"], "socks5://***@127.0.0.1:1080");
+}
+
 // REQ: OBS-003, API-001 (ADR-229) — the route's documentation lists the 404 that its `client` text
 // says, and the page says (`clientUnresolved`) what the 404 is made from.
 #[tokio::test]
@@ -1882,8 +1905,8 @@ async fn api_001_openapi_is_served_and_documents_every_route() {
     // /nodes/{id}/update; 120 with FLT-004's /lists/{name}/check and /lists/{name}/refresh.
     // 121 with OBS-045's /health/overview; 123 with DNS-001 (ADR-236)'s /system/interfaces and
     // /listen-interfaces/default.
-    // 124 with API-002's /presets/lists.
-    assert_eq!(paths.len(), 124);
+    // 124 with API-002's /presets/lists; 125 with OPS-004 (ADR-240)'s /outbound-proxy/default.
+    assert_eq!(paths.len(), 125);
     for (path, ops) in paths {
         for (method, op) in ops.as_object().unwrap() {
             // AGT-001: every operation has a summary and a description for agents.

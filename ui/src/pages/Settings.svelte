@@ -154,6 +154,24 @@
       interfaces: list.join(', '),
     });
   };
+  // REQ: OPS-004, FLT-004 (ADR-240) — `[outbound] proxy` (config-as-code + UI, credentials redacted on read).
+  const outboundProxyFields = $derived<Field[]>([
+    {
+      key: 'proxy',
+      label: t('Proxy URL'),
+      type: 'text',
+      placeholder: 'http://proxy.example:3128 or socks5://127.0.0.1:1080',
+      help: t('HTTP CONNECT (http://) or SOCKS5 (socks5://, socks5h://). Leave empty for direct connections. Credentials go in the URL (user:password@), are sent verbatim, and are never shown back here.'),
+    },
+  ]);
+  const outboundProxyNote = (v: Record<string, unknown>) => {
+    const raw = typeof v.proxy === 'string' ? v.proxy.trim() : '';
+    if (!raw) return t('Direct connections: update checks and URL blocklist downloads connect without a proxy.');
+    if (raw.includes('***@')) {
+      return t('Credentials are hidden; enter the full URL with credentials to replace it, or clear the field for direct connections.');
+    }
+    return t('Update checks and URL blocklist downloads tunnel through this proxy across the cluster, with no restart.');
+  };
   const tab = $derived(activeTab(tabs));
 
   // ---- account
@@ -914,6 +932,21 @@
     />
     <p class="muted small">
       {t('Applies to this node\'s wildcard DNS listeners only (never replicated across a cluster). In config files, set interface = "..." on [[listen]].')}
+    </p>
+    <!-- REQ: OPS-004, FLT-004 (ADR-240) — outbound HTTP/SOCKS5 proxy (config-as-code + UI). -->
+    <ConfigEditor
+      kind="outbound_proxy"
+      path="outbound-proxy"
+      singleton
+      role="admin"
+      title={t('Outbound proxy')}
+      noun={t('outbound proxy')}
+      fields={outboundProxyFields}
+      note={outboundProxyNote}
+      summary={(d) => (d.proxy ? String(d.proxy) : t('Direct (no proxy)'))}
+    />
+    <p class="muted small">
+      {t('Carries update checks and URL blocklist downloads across every node in a cluster, with no restart. DNS queries and wayline self-update keep connecting directly. In config files, set [outbound] proxy = "...".')}
     </p>
     <!-- REQ: OBS-020 (ADR-107) — can clients reach each listener? -->
     <section class="card" data-testid="probes">

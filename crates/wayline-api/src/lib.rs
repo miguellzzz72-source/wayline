@@ -1020,6 +1020,10 @@ pub enum ManagedKind {
     /// restricts this node's wildcard DNS listeners (`0.0.0.0` / `[::]`) to the named network
     /// interfaces (empty = all interfaces). Admins only; never replicated across a cluster.
     ListenInterfaces,
+    /// REQ: OPS-004, FLT-004 (ADR-240) — `[outbound]` (`/outbound-proxy/default`): carries update
+    /// checks and URL blocklist downloads through an HTTP CONNECT or SOCKS5 proxy. Credentials are
+    /// never shown back through the API or UI. Admins only.
+    OutboundProxy,
 }
 
 /// REQ: T8.2, API-002 (ADR-181) — the credentials of a router, as a body pastes them, and the
@@ -1264,6 +1268,12 @@ fn rest_router(backend: Shared, auth: Arc<auth::Auth>) -> Router {
             config_api::listen_interfaces_routes(Arc::clone(&backend), Arc::clone(&auth))
                 .route_layer(from_fn(auth::routes::require_admin)),
         )
+        // REQ: OPS-004, FLT-004 (ADR-240) — `[outbound] proxy` carries update checks and URL
+        // blocklist downloads (and may hold proxy credentials): admin-only, never for agents.
+        .merge(
+            config_api::outbound_proxy_routes(Arc::clone(&backend), Arc::clone(&auth))
+                .route_layer(from_fn(auth::routes::require_admin)),
+        )
         // REQ: CLU-013 — the rollout settings decide what every node serves: admin (agents:
         // cluster:admin).
         .merge(
@@ -1374,7 +1384,7 @@ async fn fallback(
         auth::routes::user_tokens, auth::routes::revoke_user_token,
         auth::routes::audit_log, auth::routes::audit_verify, auth::routes::oidc_start,
         auth::routes::oidc_callback, config_api::put_client, config_api::delete_client,
-        local_names, zones, alerts_status, config_api::put_alert_destination, config_api::delete_alert_destination, config_api::put_alert_rule, config_api::delete_alert_rule, config_api::test_alert_destination, config_api::check_upstream, config_api::check_list, lists_api::check_now, lists_api::refresh_now, config_api::put_schedule, config_api::delete_schedule, config_api::put_router, config_api::delete_router, config_api::put_anomaly_mute, config_api::delete_anomaly_mute, config_api::put_ratelimit, config_api::delete_ratelimit, config_api::put_exclusions, config_api::delete_exclusions, config_api::put_simulate_settings, config_api::delete_simulate_settings, config_api::put_rollout_settings, config_api::delete_rollout_settings, config_api::put_listen_interfaces, config_api::delete_listen_interfaces, rollout_api::rollout_status, rollout_api::cluster_versions, rollout_api::rollout_promote, rollout_api::rollout_abort, rollout_api::pin_version, rollout_api::unpin_cluster, cluster_nodes_api::remove_node, simulate_api::simulate, identify_api::identities, identify_api::identity, kubernetes_api::workloads, kubernetes_api::status, config_api::put_kubernetes_map, config_api::delete_kubernetes_map, forwards, rules, anomalies, annotations_api::list_annotations, annotations_api::add_note, anomaly_api::acknowledge, anomaly_api::unacknowledge, new_domains, vqlog_query, dhcp_leases, cache_api::stats, cache_api::lookup, cache_api::entries, cache_api::flush, blocking_api::state, blocking_api::pause, blocking_api::resume, config_entries, config_api::put_upstream, config_api::delete_upstream, config_api::put_upstream_group, config_api::delete_upstream_group, config_api::put_list, config_api::delete_list, config_api::put_group, config_api::delete_group, config_api::put_records, config_api::delete_records, config_api::put_rule, config_api::delete_rule,
+        local_names, zones, alerts_status, config_api::put_alert_destination, config_api::delete_alert_destination, config_api::put_alert_rule, config_api::delete_alert_rule, config_api::test_alert_destination, config_api::check_upstream, config_api::check_list, lists_api::check_now, lists_api::refresh_now, config_api::put_schedule, config_api::delete_schedule, config_api::put_router, config_api::delete_router, config_api::put_anomaly_mute, config_api::delete_anomaly_mute, config_api::put_ratelimit, config_api::delete_ratelimit, config_api::put_exclusions, config_api::delete_exclusions, config_api::put_simulate_settings, config_api::delete_simulate_settings, config_api::put_rollout_settings, config_api::delete_rollout_settings, config_api::put_listen_interfaces, config_api::delete_listen_interfaces, config_api::put_outbound_proxy, config_api::delete_outbound_proxy, rollout_api::rollout_status, rollout_api::cluster_versions, rollout_api::rollout_promote, rollout_api::rollout_abort, rollout_api::pin_version, rollout_api::unpin_cluster, cluster_nodes_api::remove_node, simulate_api::simulate, identify_api::identities, identify_api::identity, kubernetes_api::workloads, kubernetes_api::status, config_api::put_kubernetes_map, config_api::delete_kubernetes_map, forwards, rules, anomalies, annotations_api::list_annotations, annotations_api::add_note, anomaly_api::acknowledge, anomaly_api::unacknowledge, new_domains, vqlog_query, dhcp_leases, cache_api::stats, cache_api::lookup, cache_api::entries, cache_api::flush, blocking_api::state, blocking_api::pause, blocking_api::resume, config_entries, config_api::put_upstream, config_api::delete_upstream, config_api::put_upstream_group, config_api::delete_upstream_group, config_api::put_list, config_api::delete_list, config_api::put_group, config_api::delete_group, config_api::put_records, config_api::delete_records, config_api::put_rule, config_api::delete_rule,
         config_api::put_forward, config_api::delete_forward
     ),
     components(schemas(
@@ -2604,6 +2614,8 @@ async fn config_entries(
     if !admin {
         items.iter_mut().for_each(redact_router);
     }
+    // REQ: OPS-004, FLT-004 (ADR-240) — proxy credentials are never shown back through the API or UI.
+    items.iter_mut().for_each(redact_outbound_entry);
     Ok(Json(Items {
         missing_nodes: Vec::new(),
         items,
@@ -2659,6 +2671,66 @@ pub(crate) fn mask_router_diff(ops: &mut [serde_json::Value]) {
 /// operator, any agent token, an MCP resource read): without where its keys are (the `*_file`
 /// fields) and who it signs in as (`username`). Its `credentials` status stays. Applied where
 /// the answer leaves the node, so a replica's copy of the primary's entries is redacted too.
+/// REQ: OPS-004, FLT-004 (ADR-240) — strips `user:password@` from a proxy URL so credentials
+/// never appear in API responses, diffs, audit logs, or the UI.
+pub fn redact_proxy_url(url: &str) -> String {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return url.to_owned();
+    };
+    let Some((_, hostport)) = rest.rsplit_once('@') else {
+        return url.to_owned();
+    };
+    format!("{scheme}://***@{hostport}")
+}
+
+/// REQ: OPS-004, FLT-004 (ADR-240) — redacts `proxy` credentials inside an `[outbound]` JSON object.
+pub fn redact_outbound_value(v: &mut serde_json::Value) {
+    if let Some(masked) = v
+        .get("proxy")
+        .and_then(serde_json::Value::as_str)
+        .map(redact_proxy_url)
+        && let Some(slot) = v.get_mut("proxy")
+    {
+        *slot = serde_json::Value::String(masked);
+    }
+}
+
+fn redact_outbound_entry(e: &mut ConfigEntry) {
+    if e.kind == "outbound_proxy"
+        && let Some(def) = e.definition.as_mut()
+    {
+        redact_outbound_value(def);
+    }
+}
+
+/// REQ: OPS-004, FLT-004 (ADR-240) — masks proxy credentials in JSON Patch diffs (rollouts, pins,
+/// `409 cluster_pinned`) regardless of caller role.
+pub(crate) fn mask_outbound_diff(ops: &mut [serde_json::Value]) {
+    for op in ops {
+        let path = op
+            .get("path")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let parts: Vec<&str> = path.trim_start_matches('/').split('/').collect();
+        if parts.first() != Some(&"outbound") {
+            continue;
+        }
+        let Some(value) = op.get_mut("value") else {
+            continue;
+        };
+        match parts.get(1) {
+            None => redact_outbound_value(value),
+            Some(&"proxy") => {
+                if let Some(s) = value.as_str() {
+                    *value = serde_json::Value::String(redact_proxy_url(s));
+                }
+            }
+            Some(_) => {}
+        }
+    }
+}
+
 fn redact_router(e: &mut ConfigEntry) {
     if e.kind != "router" {
         return;

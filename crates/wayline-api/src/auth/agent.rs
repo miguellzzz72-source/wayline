@@ -287,6 +287,10 @@ pub fn required(method: &Method, path: &str) -> Need {
         if under("/api/v1/listen-interfaces") {
             return Need::Forbidden;
         }
+        // REQ: OPS-004, FLT-004 (ADR-240) — outbound proxy carries update/list traffic and credentials: admin-only.
+        if under("/api/v1/outbound-proxy") {
+            return Need::Forbidden;
+        }
         // REQ: CLU-013 (T13.2) — what every node serves.
         if under("/api/v1/cluster/rollout-settings") {
             return Need::Scope("cluster:admin");
@@ -984,6 +988,19 @@ mod tests {
         );
         assert_eq!(
             required(&Method::DELETE, "/api/v1/listen-interfaces/default"),
+            Need::Forbidden
+        );
+    }
+
+    // REQ: OPS-004, FLT-004 (ADR-240) — agents may never change `/outbound-proxy/*`.
+    #[test]
+    fn ops_004_agent_scope_for_outbound_proxy() {
+        assert_eq!(
+            required(&Method::PUT, "/api/v1/outbound-proxy/default"),
+            Need::Forbidden
+        );
+        assert_eq!(
+            required(&Method::DELETE, "/api/v1/outbound-proxy/default"),
             Need::Forbidden
         );
     }

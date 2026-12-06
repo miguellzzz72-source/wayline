@@ -3890,6 +3890,21 @@ impl Backend for ApiBackend {
                 credentials: None,
             });
         }
+        // REQ: OPS-004, FLT-004 (ADR-240) — `[outbound]` proxy (credentials always redacted).
+        if want("outbound_proxy") {
+            out.push(wayline_api::model::ConfigEntry {
+                kind: "outbound_proxy".to_owned(),
+                name: "default".to_owned(),
+                source: if e.outbound_proxy.is_some() {
+                    "override"
+                } else {
+                    "file"
+                }
+                .to_owned(),
+                definition: Some(redacted_outbound_json(&cfg.outbound)),
+                credentials: None,
+            });
+        }
         // REQ: OBS-024 (T13.1) — likewise, the simulation settings.
         if want("simulate") {
             out.push(wayline_api::model::ConfigEntry {
@@ -5216,6 +5231,7 @@ fn kind_name(k: ManagedKind) -> &'static str {
         ManagedKind::KubernetesMap => crate::managed::KUBERNETES_MAP,
         ManagedKind::Router => crate::managed::ROUTER,
         ManagedKind::ListenInterfaces => crate::managed::LISTEN_INTERFACES,
+        ManagedKind::OutboundProxy => crate::managed::OUTBOUND_PROXY,
     }
 }
 
@@ -5833,6 +5849,12 @@ fn managed_impact(src: &Sources, kind: ManagedKind, name: &str, setting: bool) -
         (ManagedKind::ListenInterfaces, false) => {
             "This node's config file [[listen]] settings (or all interfaces by default) apply again right away.".into()
         }
+        (ManagedKind::OutboundProxy, true) => {
+            "Applies to update checks and URL blocklist downloads right away on every node, with no restart. DNS answers aren't affected.".into()
+        }
+        (ManagedKind::OutboundProxy, false) => {
+            "The config file's [outbound] proxy (or direct connections by default) applies again right away.".into()
+        }
         (ManagedKind::KubernetesMap, true) => {
             "The workloads it matches use the group from their next query, and on the other nodes within a few seconds (a pod or namespace label still wins).".into()
         }
@@ -5858,6 +5880,7 @@ fn plan_managed(
             | ManagedKind::Simulate
             | ManagedKind::Rollout
             | ManagedKind::ListenInterfaces
+            | ManagedKind::OutboundProxy
     ) {
         return plan_singleton(src, state, w);
     }
@@ -6041,6 +6064,14 @@ struct SingletonChange {
     merged: wayline_config::Config,
 }
 
+/// REQ: OPS-004, FLT-004 (ADR-240) — `[outbound]` as JSON with any `user:password@` credentials
+/// stripped so secrets never leave the node via API responses, diffs, audit logs, or the UI.
+fn redacted_outbound_json(o: &wayline_config::OutboundConfig) -> serde_json::Value {
+    let mut v = serde_json::to_value(o).unwrap_or_default();
+    wayline_api::redact_outbound_value(&mut v);
+    v
+}
+
 /// The section a one-of kind replaces, as JSON.
 fn singleton_section(kind: ManagedKind, cfg: &wayline_config::Config) -> serde_json::Value {
     match kind {
@@ -6050,6 +6081,7 @@ fn singleton_section(kind: ManagedKind, cfg: &wayline_config::Config) -> serde_j
         ManagedKind::ListenInterfaces => {
             serde_json::to_value(crate::managed::effective_listen_interfaces(cfg))
         }
+        ManagedKind::OutboundProxy => return redacted_outbound_json(&cfg.outbound),
         _ => serde_json::to_value(&cfg.ratelimit),
     }
     .unwrap_or_default()
@@ -6062,6 +6094,7 @@ fn singleton_noun(kind: ManagedKind) -> &'static str {
         ManagedKind::Simulate => "simulation settings",
         ManagedKind::Rollout => "rollout settings",
         ManagedKind::ListenInterfaces => "listening interfaces",
+        ManagedKind::OutboundProxy => "outbound proxy",
         _ => "rate limit",
     }
 }
@@ -6125,6 +6158,19 @@ fn singleton_store(
         let text = serde_json::to_string(&x).unwrap_or_default();
         entries.listen_interfaces = Some(x);
         text
+    } else if kind == ManagedKind::OutboundProxy {
+        let mut normalized = v.clone();
+        if let Some(o) = normalized.as_object_mut()
+            && o.get("proxy")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|s| s.trim().is_empty())
+        {
+            o.remove("proxy");
+        }
+        let x: wayline_config::OutboundConfig = serde_json::from_value(normalized).map_err(bad)?;
+        let text = serde_json::to_string(&x).unwrap_or_default();
+        entries.outbound_proxy = Some(x);
+        text
     } else {
         let r: wayline_config::RateLimitConfig = serde_json::from_value(v.clone()).map_err(bad)?;
         let text = serde_json::to_string(&r).unwrap_or_default();
@@ -6153,6 +6199,7 @@ fn singleton_change(
             ManagedKind::Simulate => entries.simulate.take().is_some(),
             ManagedKind::Rollout => entries.rollout.take().is_some(),
             ManagedKind::ListenInterfaces => entries.listen_interfaces.take().is_some(),
+            ManagedKind::OutboundProxy => entries.outbound_proxy.take().is_some(),
             _ => entries.ratelimit.take().is_some(),
         };
         if !had {
@@ -6168,6 +6215,9 @@ fn singleton_change(
                 }
                 ManagedKind::ListenInterfaces => {
                     "listening interfaces weren't changed through the API or UI: the config file's [[listen]] entries are in effect"
+                }
+                ManagedKind::OutboundProxy => {
+                    "the outbound proxy wasn't changed through the API or UI: the config file's [outbound] setting is in effect"
                 }
                 _ => {
                     "the rate limit wasn't changed through the API or UI: the config file's is in effect"
@@ -7615,6 +7665,7 @@ fn keep_in_git(
         ManagedKind::KubernetesMap => "kubernetes.map",
         ManagedKind::Router => "router",
         ManagedKind::ListenInterfaces => "listen",
+        ManagedKind::OutboundProxy => "outbound",
     };
     let head = "# Add to the configuration in Git (with the Helm chart: under `config:`).\n";
     // REQ: FLT-017 — a map rule: `[[kubernetes.map]]`, or a label on the namespace or pod.
@@ -7674,6 +7725,7 @@ fn keep_in_git(
             | ManagedKind::Exclusions
             | ManagedKind::Simulate
             | ManagedKind::Rollout
+            | ManagedKind::OutboundProxy
     ) {
         return singleton_in_git(head, section, body.is_some(), after);
     }
@@ -8393,6 +8445,81 @@ mod ratelimit_tests {
         let back = singleton_change(ManagedKind::ListenInterfaces, &f, &mut entries, None).unwrap();
         assert_eq!(back.after, serde_json::json!({ "interfaces": [] }));
         assert!(entries.listen_interfaces.is_none());
+    }
+
+    /// REQ: OPS-004, FLT-004, API-002 (ADR-240) — `[outbound] proxy` can be overridden through the
+    /// API/UI, credentials are stored for runtime fetches but redacted in `before`/`after`/TOML,
+    /// submitting the redacted placeholder (`***@`) is rejected, and DELETE reverts to the file.
+    #[test]
+    fn ops_004_outbound_proxy_managed_override_redacts_credentials_and_git_toml() {
+        let f = file("[outbound]\nproxy = \"http://file.example:3128\"\n");
+        let mut entries = crate::managed::Entries::default();
+
+        // Nothing stored yet -> 404 on DELETE.
+        let err = singleton_change(ManagedKind::OutboundProxy, &f, &mut entries, None).unwrap_err();
+        assert_eq!(err.status, 404);
+
+        // PUT with credentials stores real credentials in merged config, but redacts API output.
+        let put = singleton_change(
+            ManagedKind::OutboundProxy,
+            &f,
+            &mut entries,
+            Some(&serde_json::json!({ "proxy": "http://alice:s3cret@proxy.example:3128" })),
+        )
+        .unwrap();
+        assert_eq!(
+            put.merged.outbound.proxy.as_deref(),
+            Some("http://alice:s3cret@proxy.example:3128")
+        );
+        assert_eq!(
+            put.before,
+            serde_json::json!({ "proxy": "http://file.example:3128" })
+        );
+        assert_eq!(
+            put.after,
+            serde_json::json!({ "proxy": "http://***@proxy.example:3128" })
+        );
+        let toml_text = keep_in_git(
+            ManagedKind::OutboundProxy,
+            "default",
+            Some(&serde_json::json!({ "proxy": "http://alice:s3cret@proxy.example:3128" })),
+            Some(&put.after),
+        );
+        assert!(toml_text.contains("[outbound]"), "{toml_text}");
+        assert!(
+            toml_text.contains("http://***@proxy.example:3128"),
+            "{toml_text}"
+        );
+        assert!(!toml_text.contains("s3cret"), "{toml_text}");
+
+        // Submitting the redacted placeholder unchanged fails validation instead of overwriting.
+        let err = singleton_change(
+            ManagedKind::OutboundProxy,
+            &f,
+            &mut entries,
+            Some(&serde_json::json!({ "proxy": "http://***@proxy.example:3128" })),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, Code::InvalidConfig);
+
+        // Clearing proxy (`""` or `{}`) overrides to direct connections (`None`).
+        let cleared = singleton_change(
+            ManagedKind::OutboundProxy,
+            &f,
+            &mut entries,
+            Some(&serde_json::json!({ "proxy": "" })),
+        )
+        .unwrap();
+        assert_eq!(cleared.merged.outbound.proxy, None);
+        assert_eq!(cleared.after, serde_json::json!({}));
+
+        // DELETE restores the file's `[outbound] proxy`.
+        let back = singleton_change(ManagedKind::OutboundProxy, &f, &mut entries, None).unwrap();
+        assert_eq!(
+            back.merged.outbound.proxy.as_deref(),
+            Some("http://file.example:3128")
+        );
+        assert!(entries.outbound_proxy.is_none());
     }
 
     /// REQ: DNS-014 (review 01 q1) — a write replaces the files' `[ratelimit]` as a whole (fields
