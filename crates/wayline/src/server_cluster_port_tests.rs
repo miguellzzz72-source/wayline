@@ -142,7 +142,7 @@ async fn clu_004_dns_answers_while_the_cluster_port_is_busy() {
     };
     ls.apply(&cfg.listen).await.unwrap();
     let udp = ls.udp[0].1.local_addr();
-    let tcp = ls.streams[0].1.local_addr();
+    let tcp = ls.streams[0].1.socket_addr().unwrap();
     assert!(
         ask_udp(udp, 1).await && ask_tcp(tcp, 2).await,
         "answered before the churn"

@@ -144,6 +144,8 @@ const TABLE: &[(&str, Class)] = &[
     ("listen[].tls.key", Scan),
     // REQ: OPS-011, DNS-003 (ADR-194) — the proxies' addresses, like `api.trusted_proxies[]`.
     ("listen[].trusted_proxies[]", Scan),
+    // REQ: OPS-011, DNS-003 (ADR-194) — octal file mode for a Unix DoH socket.
+    ("listen[].unix_mode", Plain),
     ("local.hosts_files[]", Scan),
     ("node.data_dir", Scan),
     ("node.name", Name(C::Node)),

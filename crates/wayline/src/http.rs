@@ -2292,7 +2292,7 @@ fn write_doh_metrics(w: &mut PromWriter, src: &Sources) {
     w.family(
         name,
         "counter",
-        "Refusals by doh listeners with trusted_proxies or x_forwarded_for, by reason: unlisted_peer (a connection from an address trusted_proxies doesn't list, closed at accept), no_client_address (a PROXY header or an X-Forwarded-For that names no usable client).",
+        "Refusals by doh listeners with plain_http, trusted_proxies, or x_forwarded_for, by reason: unlisted_peer (a connection from an address trusted_proxies doesn't list, closed at accept), no_client_address (a PROXY header or an X-Forwarded-For that names no usable client).",
     );
     for (reason, v) in [
         ("unlisted_peer", dsum(|s| s.unlisted_peer.load(Relaxed))),

@@ -523,7 +523,8 @@ pub(crate) fn udp_listener(cfg: &Config) -> Option<SocketAddr> {
     cfg.listen
         .iter()
         .find(|l| l.proto == ListenProto::Udp)
-        .map(|l| crate::probes::reachable(l.addr))
+        .and_then(|l| l.addr.socket())
+        .map(crate::probes::reachable)
 }
 
 /// A DNS query for the probe name (an A question with recursion desired).

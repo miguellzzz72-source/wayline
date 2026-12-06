@@ -9,7 +9,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::types::{ByteSize, Cidr, SafeString};
+use crate::types::{ByteSize, Cidr, ListenAddr, SafeString};
 
 /// Current config schema version. Bump with a migration when the schema changes incompatibly.
 pub const CONFIG_VERSION: u32 = 1;
@@ -414,14 +414,25 @@ impl ListenProto {
 pub struct Listener {
     /// `udp`, `tcp`, `dot`, `doh`, `doh3`, or `doq`.
     pub proto: ListenProto,
-    /// Address and port to bind.
-    pub addr: SocketAddr,
+    /// Address and port to bind, or (for a `plain_http` DoH listener) `unix:/absolute/path`.
+    pub addr: ListenAddr,
     /// URL path for DoH (default `/dns-query`; `/dns-query/{client-id}` also matches).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<SafeString>,
-    /// Certificate and key (required for dot/doh/doh3/doq; reloaded on change).
+    /// Certificate and key (required for dot/doh/doh3/doq unless `plain_http = true`; reloaded on change).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tls: Option<TlsFiles>,
+    /// REQ: DNS-003 (ADR-194) — `doh` only, no TLS: plain HTTP/1.1 for a TLS-terminating reverse
+    /// proxy on the same host. Allowed only on loopback (`127.0.0.0/8`, `::1`) or a `unix:` socket,
+    /// and requires `proxy_protocol = true` or `x_forwarded_for = true` (never with `tls`).
+    /// With `proxy_protocol`, each connection serves one request. Sends no `Alt-Svc` and takes
+    /// client IDs from the path only. Default: false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub plain_http: bool,
+    /// REQ: DNS-003 (ADR-194) — octal file mode for a `unix:` DoH socket (e.g. `"0660"`), set
+    /// after bind and before listen. Default: `"0660"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unix_mode: Option<SafeString>,
     /// Accept PROXY protocol v2 (TCP-based listeners only).
     #[serde(default)]
     pub proxy_protocol: bool,
@@ -434,11 +445,11 @@ pub struct Listener {
     /// network: each address listed can name any client. Default: none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub trusted_proxies: Vec<Cidr>,
-    /// REQ: DNS-003 (ADR-194) — `doh` only, with `trusted_proxies`, not with `proxy_protocol`: the
-    /// client's address is the rightmost `X-Forwarded-For` entry that isn't in `trusted_proxies`
-    /// (as for `[api] trusted_proxies`). `X-Real-IP` and `Forwarded` are never read. Such a
-    /// listener sends no `Alt-Svc` and takes client IDs from the URL path only (the SNI is the
-    /// proxy's). Default: false.
+    /// REQ: DNS-003 (ADR-194) — `doh` only, with `trusted_proxies` (optional on a `unix:` socket,
+    /// where it only skips hops), not with `proxy_protocol`: the client's address is the rightmost
+    /// `X-Forwarded-For` entry that isn't in `trusted_proxies` (as for `[api] trusted_proxies`).
+    /// `X-Real-IP` and `Forwarded` are never read. Such a listener sends no `Alt-Svc` and takes
+    /// client IDs from the URL path only (the SNI is the proxy's). Default: false.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub x_forwarded_for: bool,
     /// Connections open at once on this listener (default 1,024); more are refused. Not for
@@ -457,9 +468,11 @@ impl Listener {
     fn plain(proto: ListenProto, addr: SocketAddr) -> Self {
         Self {
             proto,
-            addr,
+            addr: ListenAddr::Socket(addr),
             path: None,
             tls: None,
+            plain_http: false,
+            unix_mode: None,
             proxy_protocol: false,
             trusted_proxies: Vec::new(),
             x_forwarded_for: false,

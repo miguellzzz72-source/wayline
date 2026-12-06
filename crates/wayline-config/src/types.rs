@@ -310,6 +310,124 @@ impl JsonSchema for Cidr {
     }
 }
 
+/// REQ: DNS-003 (ADR-194) — where a `[[listen]]` entry binds: an `ip:port` socket address, or
+/// (for a `plain_http` DoH listener only) a `unix:/absolute/path` Unix domain socket.
+///
+/// An `ip:port` serializes identically to `std::net::SocketAddr`.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub enum ListenAddr {
+    Socket(std::net::SocketAddr),
+    Unix(std::path::PathBuf),
+}
+
+impl ListenAddr {
+    pub fn parse(s: &str) -> Result<Self, String> {
+        if let Some(rest) = s.strip_prefix("unix:") {
+            if let Some(c) = rest.chars().find(|c| c.is_control()) {
+                return Err(format!(
+                    "control character U+{:04X} is not allowed",
+                    u32::from(c)
+                ));
+            }
+            return Ok(Self::Unix(std::path::PathBuf::from(rest)));
+        }
+        s.parse::<std::net::SocketAddr>()
+            .map(Self::Socket)
+            .map_err(|_| {
+                format!(
+                    "`{s}` is not a socket address (e.g. 127.0.0.1:8053) or unix:/absolute/path"
+                )
+            })
+    }
+
+    /// The `ip:port` address, or `None` for a Unix socket.
+    pub const fn socket(&self) -> Option<std::net::SocketAddr> {
+        match self {
+            Self::Socket(a) => Some(*a),
+            Self::Unix(_) => None,
+        }
+    }
+
+    /// The Unix socket path, or `None` for an `ip:port` address.
+    pub fn unix_path(&self) -> Option<&std::path::Path> {
+        match self {
+            Self::Unix(p) => Some(p.as_path()),
+            Self::Socket(_) => None,
+        }
+    }
+
+    pub const fn is_unix(&self) -> bool {
+        matches!(self, Self::Unix(_))
+    }
+
+    /// True if this is a loopback IP address (`127.0.0.0/8` or `::1`, including IPv4-mapped).
+    pub fn is_loopback(&self) -> bool {
+        matches!(self, Self::Socket(a) if a.ip().to_canonical().is_loopback())
+    }
+}
+
+impl From<std::net::SocketAddr> for ListenAddr {
+    fn from(a: std::net::SocketAddr) -> Self {
+        Self::Socket(a)
+    }
+}
+
+impl fmt::Debug for ListenAddr {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(self, f)
+    }
+}
+
+impl fmt::Display for ListenAddr {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Socket(a) => fmt::Display::fmt(a, f),
+            Self::Unix(p) => write!(f, "unix:{}", p.display()),
+        }
+    }
+}
+
+impl Serialize for ListenAddr {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.collect_str(self)
+    }
+}
+
+impl<'de> Deserialize<'de> for ListenAddr {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(d)?;
+        Self::parse(&s).map_err(de::Error::custom)
+    }
+}
+
+impl JsonSchema for ListenAddr {
+    fn schema_name() -> Cow<'static, str> {
+        "ListenAddr".into()
+    }
+    fn inline_schema() -> bool {
+        true
+    }
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        json_schema!({
+            "type": "string",
+            "description": "Address and port to bind (e.g. \"0.0.0.0:53\", \"[::1]:8053\"), or a Unix socket path for a plain_http DoH listener (\"unix:/run/wayline/doh.sock\")."
+        })
+    }
+}
+
+/// REQ: DNS-003 (ADR-194) — parses an octal Unix file permission mode such as `"0660"` or `"660"`
+/// (permission bits `0000`–`0777` only; no special bits).
+pub fn parse_octal_mode(s: &str) -> Option<u32> {
+    let s = s.trim();
+    if !(3..=4).contains(&s.len()) || !s.bytes().all(|b| (b'0'..=b'7').contains(&b)) {
+        return None;
+    }
+    if s.len() == 4 && !s.starts_with('0') {
+        return None;
+    }
+    u32::from_str_radix(s, 8).ok().filter(|&m| m <= 0o777)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

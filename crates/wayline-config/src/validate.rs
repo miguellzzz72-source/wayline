@@ -1338,7 +1338,7 @@ fn cluster(cfg: &Config, r: &mut Report<'_>) {
                 l.proto,
                 crate::ListenProto::Tcp | crate::ListenProto::Dot | crate::ListenProto::Doh
             )
-            && l.addr.port() == addr.port()
+            && l.addr.socket().is_some_and(|a| a.port() == addr.port())
         {
             r.warn(format!(
                 "cluster.listen: listen[{i}] also uses TCP port {}; the cluster port opens only after `wayline cluster init|join`, and will then fail to bind",
@@ -1486,13 +1486,16 @@ fn listeners(cfg: &Config, r: &mut Report<'_>) {
     let mut seen = HashSet::new();
     for (i, l) in cfg.listen.iter().enumerate() {
         let p = format!("listen[{i}]");
-        if !seen.insert((l.proto, l.addr)) {
+        if !seen.insert((l.proto, l.addr.clone())) {
             r.err(
                 &p,
                 format!("duplicate listener {:?} on {}", l.proto, l.addr),
             );
         }
-        if l.proto.needs_tls() && l.tls.is_none() {
+        // REQ: DNS-003 (ADR-194) — forgetting `tls` on a `doh` listener still gives today's
+        // message unless `plain_http = true` opts in explicitly.
+        let plain_doh = l.proto == crate::ListenProto::Doh && l.plain_http;
+        if l.proto.needs_tls() && l.tls.is_none() && !plain_doh {
             r.err(
                 format!("{p}.tls"),
                 "required for dot, doh, doh3, and doq listeners",
@@ -1517,6 +1520,7 @@ fn listeners(cfg: &Config, r: &mut Report<'_>) {
                 "only valid for tcp, dot, and doh listeners",
             );
         }
+        plain_http(l, &p, r);
         behind_proxies(l, &p, r);
         if l.proto == crate::ListenProto::Udp {
             if l.max_connections.is_some() {
@@ -1538,10 +1542,70 @@ fn listeners(cfg: &Config, r: &mut Report<'_>) {
     }
 }
 
+/// REQ: DNS-003 (ADR-194) — a plain-HTTP `doh` listener for a TLS-terminating proxy on the same
+/// host: only on loopback or a Unix socket, never with `tls`, and always with a client-address
+/// source (`proxy_protocol` or `x_forwarded_for`).
+fn plain_http(l: &crate::schema::Listener, p: &str, r: &mut Report<'_>) {
+    let doh = l.proto == crate::ListenProto::Doh;
+    if l.plain_http {
+        if doh {
+            if l.tls.is_some() {
+                r.err(
+                    format!("{p}.plain_http"),
+                    "set `tls` or `plain_http`, not both",
+                );
+            }
+            if !l.addr.is_loopback() && !l.addr.is_unix() {
+                r.err(
+                    format!("{p}.addr"),
+                    "a plain_http listener must listen on loopback (127.0.0.0/8 or ::1) or a unix socket, e.g. 127.0.0.1:8053: plain HTTP must not cross a network",
+                );
+            }
+            if !l.proxy_protocol && !l.x_forwarded_for {
+                r.err(
+                    format!("{p}.plain_http"),
+                    "needs the client's address from the proxy: set `proxy_protocol = true` or `x_forwarded_for = true`",
+                );
+            }
+        } else {
+            r.err(format!("{p}.plain_http"), "only valid for doh listeners");
+        }
+    }
+    if let Some(path) = l.addr.unix_path() {
+        if !(doh && l.plain_http) {
+            r.err(
+                format!("{p}.addr"),
+                "a unix socket is only valid for a doh listener with `plain_http`",
+            );
+        } else if !path.is_absolute() {
+            r.err(
+                format!("{p}.addr"),
+                "a unix socket needs an absolute path, e.g. unix:/run/wayline/doh.sock",
+            );
+        }
+    }
+    if let Some(m) = &l.unix_mode {
+        if !l.addr.is_unix() {
+            r.err(format!("{p}.unix_mode"), "only valid for a unix socket");
+        } else if let Some(mode) = crate::parse_octal_mode(m.as_str()) {
+            if mode & 0o002 != 0 {
+                r.warn(format!(
+                    "{p}.unix_mode: `{m}` lets every local user connect and name any client"
+                ));
+            }
+        } else {
+            r.err(
+                format!("{p}.unix_mode"),
+                "must be an octal mode such as 0660",
+            );
+        }
+    }
+}
+
 /// REQ: DNS-003, DNS-020 (ADR-194) — a `doh` listener behind proxies the operator lists:
 /// `trusted_proxies` goes with one source of client addresses (`proxy_protocol` or
-/// `x_forwarded_for`), `x_forwarded_for` needs the list, and the list names proxies, not
-/// everyone.
+/// `x_forwarded_for`), `x_forwarded_for` needs the list on address listeners (optional on a Unix
+/// socket, where it only skips hops), and the list names proxies, not everyone.
 fn behind_proxies(l: &crate::schema::Listener, p: &str, r: &mut Report<'_>) {
     let doh = l.proto == crate::ListenProto::Doh;
     if l.x_forwarded_for {
@@ -1555,12 +1619,12 @@ fn behind_proxies(l: &crate::schema::Listener, p: &str, r: &mut Report<'_>) {
                 format!("{p}.x_forwarded_for"),
                 "set `proxy_protocol` or `x_forwarded_for`, not both",
             );
-        } else if l.trusted_proxies.is_empty() {
+        } else if l.trusted_proxies.is_empty() && !l.addr.is_unix() {
             r.err(
                 format!("{p}.trusted_proxies"),
                 "required with `x_forwarded_for`: list your proxies' addresses, e.g. [\"10.0.5.20/32\"]",
             );
-        } else if l.max_connections_per_address.is_none() {
+        } else if l.max_connections_per_address.is_none() && !l.addr.is_unix() {
             r.warn(format!(
                 "{p}.max_connections_per_address: with `x_forwarded_for` every connection is the proxy's; the default 32 may refuse it: raise it or set 0"
             ));
@@ -1573,6 +1637,11 @@ fn behind_proxies(l: &crate::schema::Listener, p: &str, r: &mut Report<'_>) {
         r.err(
             format!("{p}.trusted_proxies"),
             "only valid on a doh listener with `proxy_protocol` or `x_forwarded_for`",
+        );
+    } else if l.addr.is_unix() && !l.x_forwarded_for {
+        r.err(
+            format!("{p}.trusted_proxies"),
+            "on a unix socket, `trusted_proxies` is only valid with `x_forwarded_for` (use `unix_mode` to restrict who connects)",
         );
     }
     let loopback = |ip: std::net::IpAddr| ip.to_canonical().is_loopback();
@@ -1592,16 +1661,18 @@ fn behind_proxies(l: &crate::schema::Listener, p: &str, r: &mut Report<'_>) {
         }
         // A loopback listener's peers are this host in the listener's own family: `127.0.0.0/8`
         // for an IPv4 one, `::1` for an IPv6 one.
-        let sees_this_host = if l.addr.ip().to_canonical().is_ipv4() {
-            let a = n.addr.to_canonical();
-            (a.is_ipv4() && a.is_loopback()) || n.contains(std::net::Ipv4Addr::LOCALHOST.into())
-        } else {
-            n.contains(std::net::Ipv6Addr::LOCALHOST.into())
-        };
-        if loopback(l.addr.ip()) && !sees_this_host {
-            r.warn(format!(
-                "{p}.trusted_proxies[{j}]: a loopback listener only sees this host; `{n}` never connects"
-            ));
+        if let Some(sa) = l.addr.socket() {
+            let sees_this_host = if sa.ip().to_canonical().is_ipv4() {
+                let a = n.addr.to_canonical();
+                (a.is_ipv4() && a.is_loopback()) || n.contains(std::net::Ipv4Addr::LOCALHOST.into())
+            } else {
+                n.contains(std::net::Ipv6Addr::LOCALHOST.into())
+            };
+            if loopback(sa.ip()) && !sees_this_host {
+                r.warn(format!(
+                    "{p}.trusted_proxies[{j}]: a loopback listener only sees this host; `{n}` never connects"
+                ));
+            }
         }
     }
 }
@@ -1651,7 +1722,11 @@ fn this_node(cfg: &Config, ip: std::net::IpAddr) -> Option<&'static str> {
         Some("a loopback address")
     } else if ip.is_unspecified() {
         Some("the unspecified address")
-    } else if cfg.listen.iter().any(|l| l.addr.ip().to_canonical() == ip) {
+    } else if cfg
+        .listen
+        .iter()
+        .any(|l| l.addr.socket().is_some_and(|a| a.ip().to_canonical() == ip))
+    {
         Some("an address a [[listen]] entry uses")
     } else {
         None

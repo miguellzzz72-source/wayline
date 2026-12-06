@@ -2429,7 +2429,7 @@ fn dns_003_new_listener_keys_not_written_at_default() {
         "{written}"
     );
     let defaults = load_str(&format!(
-        "{DOH_TLS}x_forwarded_for = false\ntrusted_proxies = []\n"
+        "{DOH_TLS}plain_http = false\nx_forwarded_for = false\ntrusted_proxies = []\n"
     ))
     .unwrap()
     .config;
@@ -2463,7 +2463,7 @@ fn dns_003_new_listener_keys_not_written_at_default() {
 #[test]
 fn clu_003_listener_keys_never_shared() {
     let with = load_str(&format!(
-        "{DOH_TLS}x_forwarded_for = true\ntrusted_proxies = [\"10.0.5.20/32\"]\nmax_connections_per_address = 0\n"
+        "{DOH_TLS}x_forwarded_for = true\ntrusted_proxies = [\"10.0.5.20/32\"]\nmax_connections_per_address = 0\n\n[[listen]]\nproto = \"doh\"\naddr = \"unix:/run/wayline/doh.sock\"\nplain_http = true\nproxy_protocol = true\nunix_mode = \"0600\"\n"
     ))
     .unwrap()
     .config;
@@ -2472,13 +2472,228 @@ fn clu_003_listener_keys_never_shared() {
     assert!(shared.get("listen").is_none(), "{shared}");
     let text = serde_json::to_string(&shared).unwrap();
     assert!(
-        !text.contains("x_forwarded_for") && !text.contains("trusted_proxies"),
+        !text.contains("x_forwarded_for")
+            && !text.contains("trusted_proxies")
+            && !text.contains("plain_http")
+            && !text.contains("unix_mode"),
         "{text}"
     );
     assert_eq!(
         text,
         serde_json::to_string(&wayline_config::shared::shared_part(&without)).unwrap()
     );
+}
+
+/// REQ: DNS-003 (ADR-194) — a `doh` listener without `tls` and without `plain_http` still fails
+/// with today's message (explicit opt-in; forgetting `tls` is never silently plain HTTP).
+#[test]
+fn dns_003_plain_doh_needs_opt_in() {
+    let errs =
+        load_str("[[listen]]\nproto = \"doh\"\naddr = \"127.0.0.1:8053\"\nproxy_protocol = true\n")
+            .unwrap_err();
+    assert_eq!(
+        errors_at(&errs, "listen[0].tls"),
+        ["required for dot, doh, doh3, and doq listeners"],
+        "{errs:?}"
+    );
+    assert_eq!(errs.len(), 1, "{errs:?}");
+}
+
+/// REQ: DNS-003 (ADR-194) — `plain_http` is allowed only on loopback (`127.0.0.0/8`, `::1`) or an
+/// absolute `unix:` socket path; any network-reachable address or relative Unix path is refused,
+/// and `unix:` is refused without `plain_http` on `doh`.
+#[test]
+fn dns_003_plain_doh_loopback_or_unix_only() {
+    for bad in [
+        "0.0.0.0:8053",
+        "[::]:8053",
+        "192.168.1.5:8053",
+        "203.0.113.9:8053",
+        "[fe80::1]:8053",
+    ] {
+        let errs = load_str(&format!(
+            "[[listen]]\nproto = \"doh\"\naddr = \"{bad}\"\nplain_http = true\nproxy_protocol = true\n"
+        ))
+        .unwrap_err();
+        assert_eq!(
+            errors_at(&errs, "listen[0].addr"),
+            [
+                "a plain_http listener must listen on loopback (127.0.0.0/8 or ::1) or a unix socket, e.g. 127.0.0.1:8053: plain HTTP must not cross a network"
+            ],
+            "{bad}: {errs:?}"
+        );
+    }
+
+    for good in [
+        "127.0.0.1:8053",
+        "127.0.0.2:8053",
+        "[::1]:8053",
+        "unix:/run/wayline/doh.sock",
+    ] {
+        let ok = load_str(&format!(
+            "[[listen]]\nproto = \"doh\"\naddr = \"{good}\"\nplain_http = true\nproxy_protocol = true\n"
+        ))
+        .unwrap();
+        assert!(listen_warnings(&ok).is_empty(), "{good}: {:?}", ok.warnings);
+        assert!(ok.config.listen[0].plain_http, "{good}");
+        let written = serde_json::to_value(&ok.config.listen[0]).unwrap();
+        assert_eq!(written["addr"], good);
+        assert_eq!(written["plain_http"], true);
+    }
+
+    // Relative and empty `unix:` paths are refused.
+    for rel in ["unix:doh.sock", "unix:run/doh.sock", "unix:"] {
+        let errs = load_str(&format!(
+            "[[listen]]\nproto = \"doh\"\naddr = \"{rel}\"\nplain_http = true\nproxy_protocol = true\n"
+        ))
+        .unwrap_err();
+        assert_eq!(
+            errors_at(&errs, "listen[0].addr"),
+            ["a unix socket needs an absolute path, e.g. unix:/run/wayline/doh.sock"],
+            "{rel}: {errs:?}"
+        );
+    }
+
+    // `unix:` on non-plain or non-doh listeners is refused.
+    for (proto, extra) in [
+        ("tcp", ""),
+        ("doh", "tls = { cert = \"/c\", key = \"/k\" }\n"),
+    ] {
+        let errs = load_str(&format!(
+            "[[listen]]\nproto = \"{proto}\"\naddr = \"unix:/run/wayline/doh.sock\"\n{extra}proxy_protocol = true\n"
+        ))
+        .unwrap_err();
+        assert_eq!(
+            errors_at(&errs, "listen[0].addr"),
+            ["a unix socket is only valid for a doh listener with `plain_http`"],
+            "{proto}: {errs:?}"
+        );
+    }
+}
+
+/// REQ: DNS-003 (ADR-194) — `unix_mode` validates octal permission modes, warns on world-writable
+/// modes, and is rejected on non-Unix listeners; `trusted_proxies` is optional with
+/// `x_forwarded_for` on a Unix socket.
+#[test]
+fn dns_003_unix_mode_and_unix_xff_validation() {
+    let ok_mode = load_str(
+        "[[listen]]\nproto = \"doh\"\naddr = \"unix:/run/wayline/doh.sock\"\nplain_http = true\nproxy_protocol = true\nunix_mode = \"0600\"\n",
+    )
+    .unwrap();
+    assert!(
+        listen_warnings(&ok_mode).is_empty(),
+        "{:?}",
+        ok_mode.warnings
+    );
+    let warn_mode = load_str(
+        "[[listen]]\nproto = \"doh\"\naddr = \"unix:/run/wayline/doh.sock\"\nplain_http = true\nproxy_protocol = true\nunix_mode = \"0666\"\n",
+    )
+    .unwrap();
+    assert_eq!(
+        listen_warnings(&warn_mode),
+        ["listen[0].unix_mode: `0666` lets every local user connect and name any client"]
+    );
+    let bad_mode = load_str(
+        "[[listen]]\nproto = \"doh\"\naddr = \"unix:/run/wayline/doh.sock\"\nplain_http = true\nproxy_protocol = true\nunix_mode = \"0888\"\n",
+    )
+    .unwrap_err();
+    assert_eq!(
+        errors_at(&bad_mode, "listen[0].unix_mode"),
+        ["must be an octal mode such as 0660"],
+        "{bad_mode:?}"
+    );
+    let non_unix_mode = load_str(
+        "[[listen]]\nproto = \"doh\"\naddr = \"127.0.0.1:8053\"\nplain_http = true\nproxy_protocol = true\nunix_mode = \"0660\"\n",
+    )
+    .unwrap_err();
+    assert_eq!(
+        errors_at(&non_unix_mode, "listen[0].unix_mode"),
+        ["only valid for a unix socket"],
+        "{non_unix_mode:?}"
+    );
+
+    // On a Unix socket with `x_forwarded_for`, `trusted_proxies` is optional (only skips hops).
+    let unix_xff = load_str(
+        "[[listen]]\nproto = \"doh\"\naddr = \"unix:/run/wayline/doh.sock\"\nplain_http = true\nx_forwarded_for = true\n",
+    )
+    .unwrap();
+    assert!(
+        listen_warnings(&unix_xff).is_empty(),
+        "{:?}",
+        unix_xff.warnings
+    );
+
+    // On a Unix socket with `proxy_protocol`, `trusted_proxies` has no effect and is refused.
+    let unix_proxy_tp = load_str(
+        "[[listen]]\nproto = \"doh\"\naddr = \"unix:/run/wayline/doh.sock\"\nplain_http = true\nproxy_protocol = true\ntrusted_proxies = [\"127.0.0.1/32\"]\n",
+    )
+    .unwrap_err();
+    assert_eq!(
+        errors_at(&unix_proxy_tp, "listen[0].trusted_proxies"),
+        [
+            "on a unix socket, `trusted_proxies` is only valid with `x_forwarded_for` (use `unix_mode` to restrict who connects)"
+        ],
+        "{unix_proxy_tp:?}"
+    );
+}
+
+/// REQ: DNS-003, DNS-020 (ADR-194) — a `plain_http` listener must have `proxy_protocol` or
+/// `x_forwarded_for` (never neither, never both), and `plain_http` is only for `doh`.
+#[test]
+fn dns_003_plain_doh_requires_a_client_address_source() {
+    let errs =
+        load_str("[[listen]]\nproto = \"doh\"\naddr = \"127.0.0.1:8053\"\nplain_http = true\n")
+            .unwrap_err();
+    assert_eq!(
+        errors_at(&errs, "listen[0].plain_http"),
+        [
+            "needs the client's address from the proxy: set `proxy_protocol = true` or `x_forwarded_for = true`"
+        ],
+        "{errs:?}"
+    );
+
+    let both = load_str(
+        "[[listen]]\nproto = \"doh\"\naddr = \"127.0.0.1:8053\"\nplain_http = true\nproxy_protocol = true\nx_forwarded_for = true\ntrusted_proxies = [\"127.0.0.1/32\"]\n",
+    )
+    .unwrap_err();
+    assert_eq!(
+        errors_at(&both, "listen[0].x_forwarded_for"),
+        ["set `proxy_protocol` or `x_forwarded_for`, not both"],
+        "{both:?}"
+    );
+
+    for (proto, extra) in [
+        ("tcp", ""),
+        ("udp", ""),
+        ("dot", "tls = { cert = \"/c\", key = \"/k\" }\n"),
+        ("doh3", "tls = { cert = \"/c\", key = \"/k\" }\n"),
+        ("doq", "tls = { cert = \"/c\", key = \"/k\" }\n"),
+    ] {
+        let errs = load_str(&format!(
+            "[[listen]]\nproto = \"{proto}\"\naddr = \"127.0.0.1:8053\"\n{extra}plain_http = true\n"
+        ))
+        .unwrap_err();
+        assert_eq!(
+            errors_at(&errs, "listen[0].plain_http"),
+            ["only valid for doh listeners"],
+            "{proto}: {errs:?}"
+        );
+    }
+}
+
+/// REQ: DNS-003 (ADR-194) — `plain_http` and `tls` are mutually exclusive.
+#[test]
+fn dns_003_plain_doh_not_with_tls() {
+    let errs = load_str(
+        "[[listen]]\nproto = \"doh\"\naddr = \"127.0.0.1:8053\"\ntls = { cert = \"/c\", key = \"/k\" }\nplain_http = true\nproxy_protocol = true\n",
+    )
+    .unwrap_err();
+    assert_eq!(
+        errors_at(&errs, "listen[0].plain_http"),
+        ["set `tls` or `plain_http`, not both"],
+        "{errs:?}"
+    );
+    assert_eq!(errs.len(), 1, "{errs:?}");
 }
 
 /// REQ: FLT-006, OBS-001 (ADR-218) — a device recognized by client ID is shown by its name in the
