@@ -2241,8 +2241,12 @@ struct ListPreset {
 #[utoipa::path(get, path = "/api/v1/presets/lists", tag = "config",
     responses((status = 200, body = [ListPreset], description = "Suggested lists.")))]
 async fn list_presets() -> Result<Json<Vec<ListPreset>>, Problem> {
-    serde_json::from_str(include_str!("../../../presets/lists.json"))
-        .map(Json)
+    #[derive(serde::Deserialize)]
+    struct Catalog {
+        list: Vec<ListPreset>,
+    }
+    toml::from_str::<Catalog>(include_str!("../../../presets/lists.toml"))
+        .map(|c| Json(c.list))
         .map_err(|e| Problem::internal(format!("invalid built-in list catalog: {e}")))
 }
 

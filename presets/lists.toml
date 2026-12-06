@@ -1,0 +1,50 @@
+# Wayline suggested blocklist catalog (REQ: API-002, issue #180).
+#
+# Data, not code: compiled into the binary and served by GET /api/v1/presets/lists. Adding a list
+# from the UI writes an ordinary, explicit [[list]] entry, so a running config never depends on
+# this file. Keep it aligned with the starter set in deploy/systemd/install.sh; the nightly
+# workflow checks every url below still answers.
+#
+# Fields: name (config key), title, url, description (aggressiveness/focus and download size).
+
+[[list]]
+name = "hagezi-light"
+title = "HaGeZi Light"
+url = "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/adblock/light.txt"
+description = "Conservative ad and tracker blocking. About 2.5 MiB to download."
+
+[[list]]
+name = "hagezi-pro"
+title = "HaGeZi Pro"
+url = "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/adblock/pro.txt"
+description = "Balanced ad and tracker blocking. About 5.2 MiB to download."
+
+[[list]]
+name = "hagezi-pro-plus"
+title = "HaGeZi Pro++"
+url = "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/adblock/pro.plus.txt"
+description = "Stricter blocking. About 5.4 MiB to download."
+
+[[list]]
+name = "hagezi-tif"
+title = "HaGeZi Threat Intelligence Feeds"
+url = "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/adblock/tif.txt"
+description = "Malware and phishing domains. About 17 MiB to download."
+
+[[list]]
+name = "stevenblack"
+title = "StevenBlack hosts"
+url = "https://raw.githubusercontent.com/StevenBlack/hosts/master/hosts"
+description = "General-purpose ads and trackers in hosts format. About 2.3 MiB to download."
+
+[[list]]
+name = "oisd-small"
+title = "OISD small"
+url = "https://small.oisd.nl/"
+description = "Common ads and trackers. About 1.4 MiB to download."
+
+[[list]]
+name = "oisd-big"
+title = "OISD big"
+url = "https://big.oisd.nl/"
+description = "Broader coverage than OISD small, with higher memory use. About 4.6 MiB to download."
