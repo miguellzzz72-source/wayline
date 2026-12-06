@@ -302,6 +302,11 @@
         "workers": 0
       }
     },
+    "outbound": {
+      "description": "REQ: OPS-004, FLT-004 (ADR-240) — outbound HTTP fetches: the update check and URL lists.",
+      "$ref": "#/$defs/OutboundConfig",
+      "default": {}
+    },
     "probe": {
       "description": "REQ: OBS-020 (T11.3) — synthetic probes: each DNS listener asked through its own\nprotocol on a schedule, plus extra targets; TLS certificate expiry.",
       "$ref": "#/$defs/ProbeConfig",
@@ -2905,6 +2910,21 @@
           "format": "uint32",
           "default": 0,
           "minimum": 0
+        }
+      },
+      "additionalProperties": false
+    },
+    "OutboundConfig": {
+      "description": "`[outbound]` (REQ: OPS-004, FLT-004, ADR-240) — the connections this node makes to fetch\nthings: its channel's release index and URL blocklists. DNS upstreams have their own proxy\nsetting (`[[upstream]] proxy`).",
+      "type": "object",
+      "properties": {
+        "proxy": {
+          "description": "Send outbound HTTP fetches through this proxy:\n`http://[user:password@]host:port` (HTTP CONNECT) or\n`socks5://[user:password@]host:port` (SOCKS5; `socks5h` is an alias). The host is an IP\naddress or a DNS name; the port is required. Credentials are used for the proxy and never\nlogged, shown in the UI, or included in a support package. Omitted: a direct connection.\nCovers the update check (and Check now) and URL list downloads, redirects included.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[^\\u0000-\\u001F\\u007F-\\u009F]*$"
         }
       },
       "additionalProperties": false

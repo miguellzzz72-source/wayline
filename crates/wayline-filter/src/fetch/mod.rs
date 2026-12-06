@@ -6,6 +6,7 @@
 //! actually changed. Nothing here touches the query path.
 
 mod http;
+mod proxy;
 mod store;
 
 use std::collections::HashMap;
@@ -21,6 +22,7 @@ use tracing::{debug, info, warn};
 pub use self::http::{
     BodyStream, Client, Conditional, HttpError, Resolve, Response, SystemResolver,
 };
+pub use self::proxy::Proxy;
 pub use self::store::{ListMeta, Store, content_hash, count_lines};
 
 /// Where a list's rules come from.

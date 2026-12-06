@@ -36,6 +36,34 @@ fn ops_005_example_config_is_valid() {
     assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
 }
 
+/// REQ: OPS-004, FLT-004 (ADR-240) — `[outbound] proxy` is config-as-code: HTTP CONNECT or SOCKS5,
+/// with credentials in the URL if needed; a scheme or shape the check can't use is an error at
+/// `outbound.proxy`, not a silent direct connection.
+#[test]
+fn ops_004_outbound_proxy_is_validated() {
+    let loaded = load_str("[outbound]\nproxy = \"http://proxy.example:3128\"\n").unwrap();
+    assert_eq!(
+        loaded.config.outbound.proxy.as_ref().unwrap().as_str(),
+        "http://proxy.example:3128"
+    );
+    let loaded = load_str("[outbound]\nproxy = \"socks5://alice:secret@[::1]:1080\"\n").unwrap();
+    assert_eq!(
+        loaded.config.outbound.proxy.as_ref().unwrap().as_str(),
+        "socks5://alice:secret@[::1]:1080"
+    );
+    for bad in [
+        "https://proxy.example:3128",
+        "http://proxy.example",
+        "http://:3128",
+        "http://proxy.example:0",
+        "http://proxy.example:notaport",
+        "socks5://u@127.0.0.1:1080",
+    ] {
+        let errs = load_str(&format!("[outbound]\nproxy = \"{bad}\"\n")).unwrap_err();
+        assert_eq!(paths(&errs), vec!["outbound.proxy"], "{bad}");
+    }
+}
+
 #[test]
 fn ops_005_unknown_key_errors_with_path() {
     let errs = load_str("[cache]\nmax_ttl = 600\nbogus = 1\n").unwrap_err();

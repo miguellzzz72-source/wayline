@@ -317,7 +317,7 @@ What is **not** available yet:
 
 ## Updating
 
-The web UI never updates the binary itself ([Versions and updates](running.md#versions-and-updates)). It checks the signed `releases.json` for your channel once a day and shows an update badge when a newer build exists (turn this off with `[updates] check = false`).
+The web UI never updates the binary itself ([Versions and updates](running.md#versions-and-updates)). It checks the signed `releases.json` for your channel once a day and shows an update badge when a newer build exists (turn this off with `[updates] check = false`; through an egress proxy, set `[outbound] proxy`).
 
 Because OpenWrt runs the static binary directly, Wayline detects the install type as `native`, so **Settings → System → Version and updates** displays `sudo wayline self-update --restart`. **Do not use `wayline self-update` on OpenWrt:**
 

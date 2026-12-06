@@ -67,6 +67,7 @@ pub(crate) fn validate(cfg: &Config, errors: &mut Vec<ConfigError>) -> Vec<Strin
     }
     upstream_check(cfg, &mut r);
     sinks(cfg, &mut r);
+    outbound(cfg, &mut r);
     routers(cfg, &mut r);
     rewrites(cfg, &mut r);
     zones(cfg, &mut r);
@@ -716,6 +717,74 @@ fn otlp(cfg: &Config, r: &mut Report<'_>) {
     if d.buffer < 100 {
         r.err("telemetry.dnstap.buffer", "at least 100");
     }
+}
+
+/// REQ: OPS-004, FLT-004 (ADR-240) — `[outbound] proxy` is a URL this node can parse: a scheme
+/// it supports, a host, and a port. The full parse (and a connection) happens when a fetch runs.
+fn outbound(cfg: &Config, r: &mut Report<'_>) {
+    if let Some(p) = &cfg.outbound.proxy
+        && let Err(why) = proxy_url(p.as_str())
+    {
+        r.err("outbound.proxy", why);
+    }
+}
+
+/// The shape of a proxy URL (`http://`, `socks5://` or `socks5h://`), without storing it.
+fn proxy_url(s: &str) -> Result<(), &'static str> {
+    let (scheme, rest) = s
+        .split_once("://")
+        .ok_or("a proxy URL looks like http://proxy.example:3128 or socks5://127.0.0.1:1080")?;
+    let scheme = scheme.to_ascii_lowercase();
+    if !matches!(scheme.as_str(), "http" | "socks5" | "socks5h") {
+        return Err("the scheme is http://, socks5:// or socks5h://");
+    }
+    let rest = rest.trim_end_matches('/');
+    let (auth, hostport) = match rest.rsplit_once('@') {
+        Some((a, h)) => (Some(a), h),
+        None => (None, rest),
+    };
+    if matches!(scheme.as_str(), "socks5" | "socks5h")
+        && let Some(a) = auth
+    {
+        let (u, p) = a
+            .split_once(':')
+            .ok_or("SOCKS5 proxy credentials look like user:password")?;
+        if u.is_empty() || p.is_empty() || u.len() > 255 || p.len() > 255 {
+            return Err("SOCKS5 proxy credentials are user:password, 1 to 255 bytes each");
+        }
+    }
+    let (host, port) = if let Some(v6) = hostport.strip_prefix('[') {
+        let (host, tail) = v6
+            .split_once(']')
+            .ok_or("a bracketed IPv6 address needs ]")?;
+        if host.parse::<std::net::Ipv6Addr>().is_err() {
+            return Err("the brackets hold an invalid IPv6 address");
+        }
+        (host, tail.strip_prefix(':').ok_or("a port is required")?)
+    } else {
+        let (host, port) = hostport.rsplit_once(':').ok_or("a port is required")?;
+        if host.contains(':') {
+            return Err("write an IPv6 address in brackets, e.g. [::1]:1080");
+        }
+        (host, port)
+    };
+    if host.is_empty() {
+        return Err("the host is empty");
+    }
+    if host.parse::<std::net::IpAddr>().is_err()
+        && !host
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+    {
+        return Err("the host is an IP address or a DNS name");
+    }
+    let port: u16 = port
+        .parse()
+        .map_err(|_| "the port is a number from 1 to 65535")?;
+    if port == 0 {
+        return Err("the port is a number from 1 to 65535");
+    }
+    Ok(())
 }
 
 fn sinks(cfg: &Config, r: &mut Report<'_>) {
