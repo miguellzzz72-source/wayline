@@ -2534,7 +2534,7 @@
           "config"
         ],
         "summary": "Create, rename, or change a device (API-010).",
-        "description": "Names devices across every view: the query log, live tail, charts, and history (names\nare resolved when read, so earlier queries are relabelled too). To rename, send the new\n`name` in the body. Devices defined in the config files are read-only here (409), and so,\non a primary promoted from replica, are those of the cluster version it builds on. The\nchange is checked against the configuration the node applies (ADR-040, ADR-191): those\nfiles or that version, every device and setting made through the API, and the change.\nNeeds the operator role (or a `write` token).",
+        "description": "Names devices across every view: the query log, live tail, charts, and history (names\nare resolved when read, so earlier queries are relabelled too). To rename, send the new\n`name` in the body. Devices defined in the config files are read-only here (409); on a\nprimary promoted from replica, devices inherited from the cluster version it builds on can\nbe edited or renamed through the API (ADR-243). The change is checked against the\nconfiguration the node applies (ADR-040, ADR-191): those files or that version, every\ndevice and setting made through the API, and the change.\nNeeds the operator role (or a `write` token).",
         "operationId": "put_client",
         "parameters": [
           {
@@ -2596,7 +2596,7 @@
             }
           },
           "409": {
-            "description": "Defined in the config files (or in the cluster version a promoted primary builds on), or an Idempotency-Key reused for another request; or the Idempotency-Key's first request is still running (`change_in_progress`, with `Retry-After`: retry shortly for its answer).",
+            "description": "Defined in the config files, or an Idempotency-Key reused for another request; or the Idempotency-Key's first request is still running (`change_in_progress`, with `Retry-After`: retry shortly for its answer).",
             "content": {
               "application/json": {
                 "schema": {
@@ -2642,7 +2642,7 @@
           "config"
         ],
         "summary": "Delete a device named through the API.",
-        "description": "Its queries, past and future, go back to showing the address, and it leaves its groups\n(the `default` group applies). Devices from the config files can't be deleted here (409),\nnor, on a primary promoted from replica, those of the cluster version it builds on. A device\nstored through the API that isn't in effect (the files or that version have a device of its\nname, or the devices and settings made through the API don't apply) is removed too, even\nwhile they still don't apply after it (`warnings` then say why, ADR-191). Needs the operator\nrole (or a `write` token).",
+        "description": "Its queries, past and future, go back to showing the address, and it leaves its groups\n(the `default` group applies). Devices from the config files can't be deleted here (409);\non a primary promoted from replica, devices inherited from the cluster version it builds on\ncan be deleted through the API (ADR-243). A device stored through the API that isn't in\neffect (the config files have a device of its name, or the devices and settings made\nthrough the API don't apply) is removed too, even while they still don't apply after it\n(`warnings` then say why, ADR-191). Needs the operator role (or a `write` token).",
         "operationId": "delete_client",
         "parameters": [
           {
@@ -2704,7 +2704,7 @@
             }
           },
           "409": {
-            "description": "Defined in the config files (or in the cluster version a promoted primary builds on); or the Idempotency-Key's first request is still running (`change_in_progress`, with `Retry-After`: retry shortly for its answer).",
+            "description": "Defined in the config files; or the Idempotency-Key's first request is still running (`change_in_progress`, with `Retry-After`: retry shortly for its answer).",
             "content": {
               "application/json": {
                 "schema": {

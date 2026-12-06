@@ -136,7 +136,7 @@ pub(crate) fn unpinned(file: &Config) -> Config {
         );
     }
     match merged(file, &m) {
-        Ok(c) if with_managed => crate::managed::effective(&c),
+        Ok(c) if with_managed => crate::managed::effective_with(&c, true),
         Ok(c) => crate::managed::apply_local_only(&c),
         Err(e) => {
             error!(
@@ -228,7 +228,7 @@ fn note_carried_on_once(dir: &Path, version: (u64, u64), ignored: &[String]) {
             epoch,
             seq,
             sections = ?ignored,
-            "this primary carries on from the cluster version it applied as a replica: the shared sections of its own configuration file aren't used (ADR-051); add or change entries through the UI or the API (the ones that version has are read-only there)"
+            "this primary carries on from the cluster version it applied as a replica: the shared sections of its own configuration file aren't used (ADR-051); add, change, or remove entries through the UI or the API"
         );
     }
 }

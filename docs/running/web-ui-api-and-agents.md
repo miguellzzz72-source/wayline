@@ -217,7 +217,7 @@ The default is `analytics:read` and `config:read`: read-only, without the query 
 - Anything not listed above is refused. That covers users, tokens, passwords, backups, and the audit log.
 - With `group`, it sees and changes only that group's devices and queries, and other views are refused.
 - An agent limited to a group, or without `querylog:read`, doesn't get what it couldn't read otherwise:
-  - Deleting a copy stored in the UI that isn't in effect (a device of the config files, or of the cluster version a promoted primary builds on, has its name, or the devices made in the UI don't apply) answers that copy by its name only; the audit log keeps it whole.
+  - Deleting a copy stored in the UI that isn't in effect (a device of the config files has its name, or the devices made in the UI don't apply) answers that copy by its name only; the audit log keeps it whole.
   - A refused device change whose reasons can name devices it can't read says, instead of them, that the change conflicts with another device, which the answer doesn't name (the hint says what to do), or that the devices made through the API don't apply now; an operator sees why when making the change in the UI.
   - A delete it makes while the devices made through the API don't apply says that, without the reasons.
   - On a pinned cluster, a change it sends is refused with the pin and the sections it holds back, without the diff.
