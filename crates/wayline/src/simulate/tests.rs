@@ -298,6 +298,41 @@ fn obs_024_a_block_rule_reports_what_it_would_have_blocked() {
     }
 }
 
+// REQ: OBS-024, FLT-006 (ADR-238) — a query a forwarder sent for a client that may not ask
+// itself is replayed, unless it was refused; without the forwarder it would be refused.
+#[test]
+fn flt_006_a_forwarders_client_is_replayed() {
+    const TRUST: &str = "[clients]\ntrust_edns_ecs_from = [\"10.0.0.53\"]\n";
+    const RULE: &str = "[[rule]]\nid = \"r1\"\naction = \"block\"\ndomain = \"tracker.example\"\n";
+    let _s = serial();
+    for (trust, newly_blocked) in [(TRUST, 1), ("", 0)] {
+        let lab = Lab::new(trust);
+        {
+            let mut b = lab.writer();
+            let wire = NameBuf::from_presentation("tracker.example").unwrap();
+            let mut e = event(t0_s() * 1_000_000, [192, 0, 2, 1], false);
+            b.push(&e, wire.as_wire());
+            // Refused: its own query, whoever it names.
+            e.ts_us -= 1_000_000;
+            e.status = Status::Refused;
+            b.push(&e, wire.as_wire());
+        }
+        let t = lab.simulate(lab.candidate(&format!("{trust}{RULE}")));
+        let s = t.finish(None);
+        assert_eq!(s.rows, 2, "{trust}");
+        assert_eq!(s.newly_blocked.queries, newly_blocked, "{trust}");
+        // The candidate drops the forwarder: refused, whatever its rules say.
+        let s = lab.simulate(lab.candidate(RULE)).finish(None);
+        assert_eq!(s.newly_blocked.queries, 0, "{trust}");
+    }
+    // A device that asked itself isn't a forwarder's client when the candidate shuts it out.
+    let lab = Lab::new(TRUST);
+    lab.log("tracker.example", 7, 1, t0_s(), false);
+    let mut shut = lab.candidate(&format!("{TRUST}{RULE}"));
+    shut.access.allowed_networks = vec![wayline_config::Cidr::parse("10.0.0.53").unwrap()];
+    assert_eq!(lab.simulate(shut).finish(None).newly_blocked.queries, 0);
+}
+
 // REQ: OBS-024 — AC (1): an allow rule for a name that was blocked reports it as newly
 // allowed with the list that had blocked it.
 #[test]
@@ -633,6 +668,7 @@ fn dns_019_private_ptr_pipeline_explain_and_simulation_agree() {
                         qtype: rtype::PTR,
                         group: None,
                         site: None,
+                        forwarded: false,
                     },
                     &mut Scratch::default(),
                     &mut BTreeSet::new(),

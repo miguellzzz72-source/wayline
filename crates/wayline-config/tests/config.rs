@@ -369,6 +369,37 @@ trust_edns_mac_from = ["192.168.1.1/32"]
     assert!(c.clients.neighbor_table);
 }
 
+// REQ: FLT-006 (ADR-238) — off by default, and not written then (an older node refuses the key);
+// every address is refused, a network is warned about.
+#[test]
+fn flt_006_trusted_ecs_forwarders_are_hosts() {
+    let load = |nets: &str| load_str(&format!("[clients]\ntrust_edns_ecs_from = {nets}\n"));
+    let off = load_str("").unwrap().config;
+    assert_eq!(off.clients.trust_edns_ecs_from, Vec::new());
+    let hosts = load(r#"["192.168.1.10", "fd00::53/128"]"#).unwrap();
+    assert_eq!(hosts.config.clients.trust_edns_ecs_from.len(), 2);
+    assert!(
+        !hosts.warnings.iter().any(|w| w.contains("trust_edns_ecs")),
+        "{:?}",
+        hosts.warnings
+    );
+    for net in ["10.42.0.0/16", "fd00::/64"] {
+        let w = load(&format!("[\"192.168.1.10\", \"{net}\"]"))
+            .unwrap()
+            .warnings;
+        assert!(
+            w.iter()
+                .any(|w| w.starts_with("clients.trust_edns_ecs_from[1]:")
+                    && w.contains("list only your forwarders")),
+            "{w:?}"
+        );
+    }
+    for net in ["0.0.0.0/0", "::/0"] {
+        let errs = load(&format!("[\"{net}\"]")).unwrap_err();
+        assert_eq!(paths(&errs), ["clients.trust_edns_ecs_from[0]"], "{net}");
+    }
+}
+
 // REQ: FLT-005 (ADR-050) — a network can belong to one group; colors are #rrggbb.
 #[test]
 fn flt_005_group_networks_validation() {
