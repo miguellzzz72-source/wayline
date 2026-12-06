@@ -27,6 +27,11 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.99.0
       - uses: Swatinem/rust-cache@v2
+      - name: Check suggested blocklist URLs
+        run: |
+          sed -n 's/^url = "\(.*\)"$/\1/p' presets/lists.toml | while IFS= read -r url; do
+            curl --fail --silent --show-error --location --head --retry 2 --max-time 45 "$url" >/dev/null || exit 1
+          done
       - name: Download and parse published lists
         run: cargo test -p wayline-filter --test lists_online -- --ignored --nocapture
 
