@@ -173,6 +173,29 @@ pub(crate) async fn handle(
 /// Applies a forwarded write from `peer` (named `via`: its site, or its ID) on this node, the
 /// primary, through the same planning as a local write (REQ: OBS-010, API-002 — so the
 /// credential-file rule of ADR-179 is the primary's to apply, with the entry node's `by_admin`).
+fn managed_action(kind: ManagedKind) -> &'static str {
+    match kind {
+        ManagedKind::Record => "record",
+        ManagedKind::Forward => "forward",
+        ManagedKind::Rule => "rule",
+        ManagedKind::Upstream => "upstream",
+        ManagedKind::UpstreamGroup => "upstream_group",
+        ManagedKind::List => "list",
+        ManagedKind::Group => "group",
+        ManagedKind::AlertDestination => "alert_destination",
+        ManagedKind::AlertRule => "alert_rule",
+        ManagedKind::Schedule => "schedule",
+        ManagedKind::AnomalyMute => "anomaly_mute",
+        ManagedKind::RateLimit => "ratelimit",
+        ManagedKind::Exclusions => "exclusions",
+        ManagedKind::Simulate => "simulate",
+        ManagedKind::Rollout => "rollout_settings",
+        ManagedKind::KubernetesMap => "kubernetes_map",
+        ManagedKind::Router => "router",
+        ManagedKind::ListenInterfaces => "listen_interfaces",
+    }
+}
+
 pub(crate) async fn apply(
     src: &Sources,
     local: &Shared,
@@ -191,40 +214,33 @@ pub(crate) async fn apply(
             simulate,
             by_admin,
         } => {
-            let action = match kind {
-                ManagedKind::Record => "record",
-                ManagedKind::Forward => "forward",
-                ManagedKind::Rule => "rule",
-                ManagedKind::Upstream => "upstream",
-                ManagedKind::UpstreamGroup => "upstream_group",
-                ManagedKind::List => "list",
-                ManagedKind::Group => "group",
-                ManagedKind::AlertDestination => "alert_destination",
-                ManagedKind::AlertRule => "alert_rule",
-                ManagedKind::Schedule => "schedule",
-                ManagedKind::AnomalyMute => "anomaly_mute",
-                ManagedKind::RateLimit => "ratelimit",
-                ManagedKind::Exclusions => "exclusions",
-                ManagedKind::Simulate => "simulate",
-                ManagedKind::Rollout => "rollout_settings",
-                ManagedKind::KubernetesMap => "kubernetes_map",
-                ManagedKind::Router => "router",
-            };
             let deleting = body.is_none();
-            let r = local
-                .write_managed(ManagedWrite {
-                    kind,
-                    name: name.clone(),
-                    body,
-                    dry_run,
-                    expect,
-                    by: format!("{by} via {via}"),
-                    simulate,
-                    by_admin,
-                })
-                .await
-                .map(|c| serde_json::to_value(c).unwrap_or_default());
-            (verb(action, deleting), (name, by), r)
+            if kind == ManagedKind::ListenInterfaces {
+                (
+                    verb("listen_interfaces", deleting),
+                    (name, by),
+                    Err(Problem::new(
+                        Code::Forbidden,
+                        "listening interfaces are node-local and cannot be forwarded",
+                    )),
+                )
+            } else {
+                let action = managed_action(kind);
+                let r = local
+                    .write_managed(ManagedWrite {
+                        kind,
+                        name: name.clone(),
+                        body,
+                        dry_run,
+                        expect,
+                        by: format!("{by} via {via}"),
+                        simulate,
+                        by_admin,
+                    })
+                    .await
+                    .map(|c| serde_json::to_value(c).unwrap_or_default());
+                (verb(action, deleting), (name, by), r)
+            }
         }
         Write::Client {
             name,

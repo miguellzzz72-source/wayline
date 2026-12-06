@@ -416,6 +416,13 @@ pub struct Listener {
     pub proto: ListenProto,
     /// Address and port to bind, or (for a `plain_http` DoH listener) `unix:/absolute/path`.
     pub addr: ListenAddr,
+    // REQ: DNS-001 (ADR-236)
+    /// Bind this listener to one network interface by name (for example `"eth0"`, `"br-lan"`,
+    /// `"tailscale0"`), using Linux `SO_BINDTODEVICE`. Survives DHCP, SLAAC, and IPv6
+    /// prefix-delegation address changes and restricts traffic to that interface. Node-local.
+    /// Default: none (listen on `addr` across any interface).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interface: Option<SafeString>,
     /// URL path for DoH (default `/dns-query`; `/dns-query/{client-id}` also matches).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<SafeString>,
@@ -469,6 +476,7 @@ impl Listener {
         Self {
             proto,
             addr: ListenAddr::Socket(addr),
+            interface: None,
             path: None,
             tls: None,
             plain_http: false,

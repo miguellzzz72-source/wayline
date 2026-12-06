@@ -190,6 +190,7 @@ pub fn required(method: &Method, path: &str) -> Need {
             "/api/v1/system/info"
             | "/api/v1/system/health"
             | "/api/v1/system/probes"
+            | "/api/v1/system/interfaces"
             | "/api/v1/cluster"
             | "/api/v1/explain"
             | "/api/v1/cache/stats"
@@ -280,6 +281,10 @@ pub fn required(method: &Method, path: &str) -> Need {
         // REQ: OBS-024 (T13.1)
         if under("/api/v1/simulate-settings") {
             return Need::Scope("config:write:simulate");
+        }
+        // REQ: DNS-001 (ADR-236) — binding DNS listeners to host interfaces is admin-only, not for agents.
+        if under("/api/v1/listen-interfaces") {
+            return Need::Forbidden;
         }
         // REQ: CLU-013 (T13.2) — what every node serves.
         if under("/api/v1/cluster/rollout-settings") {
@@ -962,6 +967,24 @@ mod tests {
         );
         assert!(parse_scopes(&["root".into()]).is_err());
         assert!(parse_scopes(&[]).is_err());
+    }
+
+    // REQ: DNS-001 (ADR-236) — agents may read `/system/interfaces` with `analytics:read`, and may
+    // never change `/listen-interfaces/*`.
+    #[test]
+    fn dns_001_agent_scope_for_network_interfaces() {
+        assert_eq!(
+            required(&Method::GET, "/api/v1/system/interfaces"),
+            Need::Scope("analytics:read")
+        );
+        assert_eq!(
+            required(&Method::PUT, "/api/v1/listen-interfaces/default"),
+            Need::Forbidden
+        );
+        assert_eq!(
+            required(&Method::DELETE, "/api/v1/listen-interfaces/default"),
+            Need::Forbidden
+        );
     }
 
     // REQ: AGT-009 — the kill switch, rate limits, required reasons, group restriction.

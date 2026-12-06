@@ -2994,3 +2994,88 @@ fn clu_009_a_required_flag_that_is_not_a_boolean_is_warned() {
         loaded.warnings
     );
 }
+
+/// REQ: DNS-001 (ADR-236) — `[[listen]] interface` validates Linux interface names, allows the
+/// same address on distinct interfaces, refuses mixing all-interfaces with interface-bound on the
+/// same `(proto, addr)`, omits the field at default, and stays node-local.
+#[test]
+fn dns_001_listener_interface_validation_and_serialization() {
+    let ok = load_str(
+        "[[listen]]\nproto = \"udp\"\naddr = \"0.0.0.0:53\"\ninterface = \"eth0\"\n\
+         [[listen]]\nproto = \"udp\"\naddr = \"0.0.0.0:53\"\ninterface = \"wg0\"\n\
+         [[listen]]\nproto = \"tcp\"\naddr = \"[::]:53\"\ninterface = \"br-lan\"\n",
+    )
+    .unwrap();
+    assert_eq!(ok.config.listen[0].interface.as_deref(), Some("eth0"));
+    assert_eq!(ok.config.listen[1].interface.as_deref(), Some("wg0"));
+    assert_eq!(ok.config.listen[2].interface.as_deref(), Some("br-lan"));
+
+    // Node-local: never leaves the node in shared_part.
+    let shared = serde_json::to_string(&wayline_config::shared::shared_part(&ok.config)).unwrap();
+    assert!(!shared.contains("interface"), "{shared}");
+
+    // Omitted when unset.
+    let plain = load_str("[[listen]]\nproto = \"udp\"\naddr = \"0.0.0.0:53\"\n")
+        .unwrap()
+        .config;
+    let json = serde_json::to_value(&plain.listen[0]).unwrap();
+    assert!(json.get("interface").is_none(), "{json}");
+
+    // Duplicate on same interface is rejected.
+    let dup = load_str(
+        "[[listen]]\nproto = \"udp\"\naddr = \"0.0.0.0:53\"\ninterface = \"eth0\"\n\
+         [[listen]]\nproto = \"udp\"\naddr = \"0.0.0.0:53\"\ninterface = \"eth0\"\n",
+    )
+    .unwrap_err();
+    assert!(
+        dup.iter().any(|e| e.message.contains("duplicate listener")),
+        "{dup:?}"
+    );
+
+    // Mixing all-interfaces and interface-bound on the same (proto, addr) is rejected.
+    let mix = load_str(
+        "[[listen]]\nproto = \"udp\"\naddr = \"0.0.0.0:53\"\n\
+         [[listen]]\nproto = \"udp\"\naddr = \"0.0.0.0:53\"\ninterface = \"eth0\"\n",
+    )
+    .unwrap_err();
+    assert!(
+        mix.iter().any(|e| e.message.contains("cannot mix")),
+        "{mix:?}"
+    );
+
+    // Invalid interface names are rejected.
+    for bad in ["", "a/b", "eth0:1", "too-long-iface-name", ".", "..", "a b"] {
+        let errs = load_str(&format!(
+            "[[listen]]\nproto = \"udp\"\naddr = \"0.0.0.0:53\"\ninterface = \"{bad}\"\n"
+        ))
+        .unwrap_err();
+        assert!(
+            errs.iter().any(|e| e.path == "listen[0].interface"),
+            "{bad:?}: {errs:?}"
+        );
+    }
+
+    // Loopback address with a non-loopback interface warns.
+    let warn =
+        load_str("[[listen]]\nproto = \"udp\"\naddr = \"127.0.0.1:53\"\ninterface = \"eth0\"\n")
+            .unwrap();
+    assert!(
+        warn.warnings
+            .iter()
+            .any(|w| w.contains("loopback address 127.0.0.1 paired with non-loopback interface")),
+        "{:?}",
+        warn.warnings
+    );
+
+    // Unix socket listeners cannot set `interface`.
+    let unix_iface = load_str(
+        "[[listen]]\nproto = \"doh\"\naddr = \"unix:/run/wayline/doh.sock\"\nplain_http = true\ninterface = \"eth0\"\n",
+    )
+    .unwrap_err();
+    assert!(
+        unix_iface
+            .iter()
+            .any(|e| e.path == "listen[0].interface" && e.message.contains("unix socket")),
+        "{unix_iface:?}"
+    );
+}

@@ -2451,6 +2451,14 @@
           "description": "Address and port to bind, or (for a `plain_http` DoH listener) `unix:/absolute/path`.",
           "type": "string"
         },
+        "interface": {
+          "description": "Bind this listener to one network interface by name (for example `\"eth0\"`, `\"br-lan\"`,\n`\"tailscale0\"`), using Linux `SO_BINDTODEVICE`. Survives DHCP, SLAAC, and IPv6\nprefix-delegation address changes and restricts traffic to that interface. Node-local.\nDefault: none (listen on `addr` across any interface).",
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[^\\u0000-\\u001F\\u007F-\\u009F]*$"
+        },
         "max_connections": {
           "description": "Connections open at once on this listener (default 1,024); more are refused. Not for\n`udp`.",
           "type": [

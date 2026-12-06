@@ -1548,7 +1548,10 @@ impl Backend for ApiBackend {
             listeners: cfg
                 .listen
                 .iter()
-                .map(|l| format!("{}://{}", label(&l.proto), l.addr))
+                .map(|l| match &l.interface {
+                    Some(iface) => format!("{}://{} ({iface})", label(&l.proto), l.addr),
+                    None => format!("{}://{}", label(&l.proto), l.addr),
+                })
                 .collect(),
             query_log: self.src.qlog.is_some(),
             filter_snapshot: snap.as_ref().map(|s| s.manifest.version),
@@ -3057,6 +3060,19 @@ impl Backend for ApiBackend {
         self.src.probes.results()
     }
 
+    fn network_interfaces(&self) -> Vec<wayline_api::model::NetworkInterface> {
+        wayline_net::interfaces()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|i| wayline_api::model::NetworkInterface {
+                name: i.name,
+                up: i.up,
+                loopback: i.loopback,
+                addrs: i.addrs.into_iter().map(|ip| ip.to_string()).collect(),
+            })
+            .collect()
+    }
+
     // REQ: OBS-018 (ADR-109)
     fn shadow_lists(&self) -> Vec<wayline_api::model::ShadowListStats> {
         self.src
@@ -3858,6 +3874,22 @@ impl Backend for ApiBackend {
                 credentials: None,
             });
         }
+        // REQ: DNS-001 (ADR-236) — node-local DNS listening interfaces.
+        if want("listen_interfaces") {
+            let eff = crate::managed::effective_listen_interfaces(&cfg);
+            out.push(wayline_api::model::ConfigEntry {
+                kind: "listen_interfaces".to_owned(),
+                name: "default".to_owned(),
+                source: if e.listen_interfaces.is_some() {
+                    "override"
+                } else {
+                    "file"
+                }
+                .to_owned(),
+                definition: serde_json::to_value(&eff).ok(),
+                credentials: None,
+            });
+        }
         // REQ: OBS-024 (T13.1) — likewise, the simulation settings.
         if want("simulate") {
             out.push(wayline_api::model::ConfigEntry {
@@ -4171,15 +4203,17 @@ impl Backend for ApiBackend {
     }
 
     fn write_managed(&self, w: ManagedWrite) -> BoxFuture<Result<ConfigChange, Problem>> {
-        if let Some(p) = self.replica_read_only() {
-            return Box::pin(async move { Err(p) });
-        }
-        // REQ: CLU-013 — a pinned cluster publishes nothing new: changes wait for the unpin (a
-        // dry run still shows what one would do).
-        if !w.dry_run
-            && let Some(p) = crate::rollout::surface::pinned_problem(&self.src)
-        {
-            return Box::pin(async move { Err(p) });
+        if w.kind != ManagedKind::ListenInterfaces {
+            if let Some(p) = self.replica_read_only() {
+                return Box::pin(async move { Err(p) });
+            }
+            // REQ: CLU-013 — a pinned cluster publishes nothing new: changes wait for the unpin (a
+            // dry run still shows what one would do).
+            if !w.dry_run
+                && let Some(p) = crate::rollout::surface::pinned_problem(&self.src)
+            {
+                return Box::pin(async move { Err(p) });
+            }
         }
         self.do_write_managed(w)
     }
@@ -5180,6 +5214,7 @@ fn kind_name(k: ManagedKind) -> &'static str {
         ManagedKind::Rollout => crate::managed::ROLLOUT,
         ManagedKind::KubernetesMap => crate::managed::KUBERNETES_MAP,
         ManagedKind::Router => crate::managed::ROUTER,
+        ManagedKind::ListenInterfaces => crate::managed::LISTEN_INTERFACES,
     }
 }
 
@@ -5791,6 +5826,12 @@ fn managed_impact(src: &Sources, kind: ManagedKind, name: &str, setting: bool) -
         (ManagedKind::Rollout, false) => {
             "The config file's rollout settings (or none: every change reaches every node at once) apply again.".into()
         }
+        (ManagedKind::ListenInterfaces, true) => {
+            "Applies to this node's wildcard DNS listeners right away, with no restart (never replicated across a cluster). The web UI and API listener is unchanged.".into()
+        }
+        (ManagedKind::ListenInterfaces, false) => {
+            "This node's config file [[listen]] settings (or all interfaces by default) apply again right away.".into()
+        }
         (ManagedKind::KubernetesMap, true) => {
             "The workloads it matches use the group from their next query, and on the other nodes within a few seconds (a pod or namespace label still wins).".into()
         }
@@ -5815,6 +5856,7 @@ fn plan_managed(
             | ManagedKind::Exclusions
             | ManagedKind::Simulate
             | ManagedKind::Rollout
+            | ManagedKind::ListenInterfaces
     ) {
         return plan_singleton(src, state, w);
     }
@@ -6004,6 +6046,9 @@ fn singleton_section(kind: ManagedKind, cfg: &wayline_config::Config) -> serde_j
         ManagedKind::Exclusions => serde_json::to_value(&cfg.exclusions),
         ManagedKind::Simulate => serde_json::to_value(&cfg.simulate),
         ManagedKind::Rollout => serde_json::to_value(&cfg.cluster.rollout),
+        ManagedKind::ListenInterfaces => {
+            serde_json::to_value(crate::managed::effective_listen_interfaces(cfg))
+        }
         _ => serde_json::to_value(&cfg.ratelimit),
     }
     .unwrap_or_default()
@@ -6015,6 +6060,7 @@ fn singleton_noun(kind: ManagedKind) -> &'static str {
         ManagedKind::Exclusions => "exclusions",
         ManagedKind::Simulate => "simulation settings",
         ManagedKind::Rollout => "rollout settings",
+        ManagedKind::ListenInterfaces => "listening interfaces",
         _ => "rate limit",
     }
 }
@@ -6041,6 +6087,42 @@ fn singleton_store(
         let x: wayline_config::RolloutConfig = serde_json::from_value(v.clone()).map_err(bad)?;
         let text = serde_json::to_string(&x).unwrap_or_default();
         entries.rollout = Some(x);
+        text
+    } else if kind == ManagedKind::ListenInterfaces {
+        let mut x: crate::managed::ListenInterfaces =
+            serde_json::from_value(v.clone()).map_err(bad)?;
+        let mut unique = Vec::new();
+        for iface in x.interfaces {
+            if !wayline_config::valid_interface_name(iface.as_str()) {
+                return Err(Problem::new(
+                    Code::InvalidConfig,
+                    format!(
+                        "`{iface}` is not a valid network interface name (1–15 ASCII characters, no whitespace, `/` or `:`)"
+                    ),
+                ));
+            }
+            if !unique.contains(&iface) {
+                unique.push(iface);
+            }
+        }
+        if !unique.is_empty()
+            && let Ok(host) = wayline_net::interfaces()
+            && !host.is_empty()
+        {
+            for iface in &unique {
+                if !host.iter().any(|h| h.name == iface.as_str()) {
+                    let known: Vec<&str> = host.iter().map(|h| h.name.as_str()).collect();
+                    return Err(Problem::new(
+                        Code::InvalidConfig,
+                        format!("network interface `{iface}` was not found on this host"),
+                    )
+                    .hint(format!("Available interfaces: {}", known.join(", "))));
+                }
+            }
+        }
+        x.interfaces = unique;
+        let text = serde_json::to_string(&x).unwrap_or_default();
+        entries.listen_interfaces = Some(x);
         text
     } else {
         let r: wayline_config::RateLimitConfig = serde_json::from_value(v.clone()).map_err(bad)?;
@@ -6069,6 +6151,7 @@ fn singleton_change(
             ManagedKind::Exclusions => entries.exclusions.take().is_some(),
             ManagedKind::Simulate => entries.simulate.take().is_some(),
             ManagedKind::Rollout => entries.rollout.take().is_some(),
+            ManagedKind::ListenInterfaces => entries.listen_interfaces.take().is_some(),
             _ => entries.ratelimit.take().is_some(),
         };
         if !had {
@@ -6082,6 +6165,9 @@ fn singleton_change(
                 ManagedKind::Rollout => {
                     "the rollout settings weren't changed through the API or UI: the config file's are in effect"
                 }
+                ManagedKind::ListenInterfaces => {
+                    "listening interfaces weren't changed through the API or UI: the config file's [[listen]] entries are in effect"
+                }
                 _ => {
                     "the rate limit wasn't changed through the API or UI: the config file's is in effect"
                 }
@@ -6089,8 +6175,40 @@ fn singleton_change(
         }
         None
     };
-    let merged = crate::managed::merge(file, entries)
-        .map_err(|errs| Problem::new(Code::InvalidConfig, errs.join("; ")))?;
+    let merged = if kind == ManagedKind::ListenInterfaces {
+        if let Some(ovr) = &entries.listen_interfaces
+            && !ovr.interfaces.is_empty()
+            && !file
+                .listen
+                .iter()
+                .any(|l| l.addr.socket().is_some_and(|sa| sa.ip().is_unspecified()))
+        {
+            return Err(Problem::new(
+                Code::InvalidConfig,
+                "this node has no wildcard [[listen]] entries (0.0.0.0 or [::]) to scope to a network interface",
+            )
+            .hint(
+                "All [[listen]] entries already bind specific IP addresses; edit [[listen]] in wayline.toml to switch to wildcard addresses or set `interface` directly.",
+            ));
+        }
+        let mut cfg = file.clone();
+        if let Some(ovr) = &entries.listen_interfaces {
+            crate::managed::apply_listen_interfaces(&mut cfg, ovr);
+        }
+        wayline_config::validate_config(&cfg).map_err(|errs| {
+            Problem::new(
+                Code::InvalidConfig,
+                errs.iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join("; "),
+            )
+        })?;
+        cfg
+    } else {
+        crate::managed::merge(file, entries)
+            .map_err(|errs| Problem::new(Code::InvalidConfig, errs.join("; ")))?
+    };
     let after = singleton_section(kind, &merged);
     Ok(SingletonChange {
         before,
@@ -6112,10 +6230,25 @@ fn plan_singleton(
             singleton_noun(w.kind)
         )));
     }
-    // REQ: API-002, CLU-003 (ADR-191; GitHub issue #113) — onto what the reload merges the entries
-    // onto, read now.
-    let file = write_base(src).base;
-    let mut entries = crate::managed::entries(state);
+    // REQ: DNS-001 (ADR-236) — `ListenInterfaces` is node-local: plan against this node's own
+    // `[[listen]]` entries (never merging unrelated/stale shared rows from `state.db` on a replica).
+    let file = if w.kind == ManagedKind::ListenInterfaces {
+        let mut base = src.config.load().as_ref().clone();
+        base.listen.clone_from(&write_base(src).own.listen);
+        Arc::new(base)
+    } else {
+        // REQ: API-002, CLU-003 (ADR-191; GitHub issue #113) — onto what the reload merges the
+        // entries onto, read now.
+        write_base(src).base
+    };
+    let mut entries = if w.kind == ManagedKind::ListenInterfaces {
+        crate::managed::Entries {
+            listen_interfaces: crate::managed::entries(state).listen_interfaces,
+            ..Default::default()
+        }
+    } else {
+        crate::managed::entries(state)
+    };
     let change = singleton_change(w.kind, &file, &mut entries, w.body.as_ref())?;
     let warnings = wayline_config::validate_config(&change.merged).unwrap_or_default();
     let (recent_queries, impact) = managed_impact(src, w.kind, "default", change.body.is_some());
@@ -6511,14 +6644,24 @@ fn credential_guard(w: &ManagedWrite, current: Option<&serde_json::Value>) -> Re
 /// change that keeps the key included. Checked first, before anything in the body is looked at,
 /// for dry runs and for writes forwarded from another node alike.
 fn router_guard(w: &ManagedWrite) -> Result<(), Problem> {
-    if w.kind != ManagedKind::Router || w.by_admin {
+    if w.by_admin {
         return Ok(());
     }
-    Err(Problem::new(
-        Code::Forbidden,
-        "a router is added, changed or removed only by an administrator",
-    )
-    .hint("Routers hold credentials and say where they're sent: use an administrator's own sign-in or an admin API token (agent tokens can't)."))
+    if w.kind == ManagedKind::Router {
+        return Err(Problem::new(
+            Code::Forbidden,
+            "a router is added, changed or removed only by an administrator",
+        )
+        .hint("Routers hold credentials and say where they're sent: use an administrator's own sign-in or an admin API token (agent tokens can't)."));
+    }
+    if w.kind == ManagedKind::ListenInterfaces {
+        return Err(Problem::new(
+            Code::Forbidden,
+            "listening interfaces are changed only by an administrator",
+        )
+        .hint("Use an administrator's own sign-in or an admin API token (agent tokens can't)."));
+    }
+    Ok(())
 }
 
 /// REQ: OBS-010, API-002 (ADR-179) — a credential file an alert destination made through the API
@@ -7215,8 +7358,13 @@ async fn run_managed_write(
         .map_err(|e| Problem::internal(format!("request worker failed: {e}")))??
     };
     // T7.5 — on a Git-managed node, what to add to Git to keep the change.
-    let keep_in_git = (src.config.load().cluster.config_source.as_str() == "gitops")
-        .then(|| keep_in_git(w.kind, &plan.name, w.body.as_ref(), plan.after.as_ref()));
+    let keep_in_git = (src.config.load().cluster.config_source.as_str() == "gitops").then(|| {
+        if w.kind == ManagedKind::ListenInterfaces {
+            listen_interfaces_in_git(w.body.is_some(), &plan.candidate.listen)
+        } else {
+            keep_in_git(w.kind, &plan.name, w.body.as_ref(), plan.after.as_ref())
+        }
+    });
     let change = |applied, version| ConfigChange {
         applied,
         config_version: version,
@@ -7421,6 +7569,25 @@ fn singleton_in_git(
     }
 }
 
+/// REQ: DNS-001, API-002 (ADR-236) — renders the exact planned `[[listen]]` entries as TOML for
+/// `keepInGit`, preserving IPv4, IPv6, encrypted, and custom listeners.
+fn listen_interfaces_in_git(set: bool, listen: &[wayline_config::Listener]) -> String {
+    if !set {
+        return "# Nothing to change in Git: the configuration's own [[listen]] entries apply again.\n"
+            .to_owned();
+    }
+    let mut root = toml::Table::new();
+    let arr: Vec<toml::Value> = listen
+        .iter()
+        .filter_map(|l| toml::Value::try_from(l).ok())
+        .collect();
+    root.insert("listen".into(), toml::Value::Array(arr));
+    format!(
+        "# Set this node's [[listen]] entries in wayline.toml (node-local):\n{}",
+        toml::to_string(&root).unwrap_or_default()
+    )
+}
+
 #[allow(clippy::too_many_lines)] // one branch per kind of entry
 fn keep_in_git(
     kind: ManagedKind,
@@ -7446,6 +7613,7 @@ fn keep_in_git(
         ManagedKind::Rollout => "cluster.rollout",
         ManagedKind::KubernetesMap => "kubernetes.map",
         ManagedKind::Router => "router",
+        ManagedKind::ListenInterfaces => "listen",
     };
     let head = "# Add to the configuration in Git (with the Helm chart: under `config:`).\n";
     // REQ: FLT-017 — a map rule: `[[kubernetes.map]]`, or a label on the namespace or pod.
@@ -7469,6 +7637,34 @@ fn keep_in_git(
             }
         }
         out.push_str("# Or label the namespace: kubectl label namespace <namespace> wayline.io/group=<group>\n");
+        return out;
+    }
+    if kind == ManagedKind::ListenInterfaces {
+        use std::fmt::Write as _;
+        if body.is_none() {
+            return "# Nothing to change in Git: the configuration's own [[listen]] entries apply again.\n"
+                .to_owned();
+        }
+        let ifaces: Vec<&str> = after
+            .and_then(|a| a.get("interfaces"))
+            .and_then(serde_json::Value::as_array)
+            .map(|arr| arr.iter().filter_map(serde_json::Value::as_str).collect())
+            .unwrap_or_default();
+        if ifaces.is_empty() {
+            return "# Remove `interface = ...` from [[listen]] in Git to listen on all interfaces.\n"
+                .to_owned();
+        }
+        let mut out = String::from(
+            "# Add `interface` to this node's [[listen]] entries in wayline.toml (node-local):\n",
+        );
+        for iface in ifaces {
+            let q = toml::Value::String(iface.to_owned());
+            let _ = write!(
+                out,
+                "[[listen]]\nproto = \"udp\"\naddr = \"0.0.0.0:53\"\ninterface = {q}\n\n\
+                 [[listen]]\nproto = \"tcp\"\naddr = \"0.0.0.0:53\"\ninterface = {q}\n\n"
+            );
+        }
         return out;
     }
     if matches!(
@@ -8115,6 +8311,87 @@ mod ratelimit_tests {
             .map_err(|e| format!("{e:?}"))
             .unwrap()
             .config
+    }
+
+    /// REQ: DNS-001, API-002 (ADR-236) — node-local listening interface override applies to
+    /// wildcard DNS listeners, preserves explicit static-IP listeners, rejects invalid or missing
+    /// interfaces, reverts cleanly to the config file, and generates canonical `[[listen]]` TOML
+    /// for `keep_in_git`.
+    #[test]
+    fn api_002_listen_interfaces_managed_override_and_git_toml() {
+        let f = file(
+            "[[listen]]\nproto = \"udp\"\naddr = \"0.0.0.0:53\"\n\
+             [[listen]]\nproto = \"tcp\"\naddr = \"0.0.0.0:53\"\n\
+             [[listen]]\nproto = \"udp\"\naddr = \"127.0.0.1:5353\"\n",
+        );
+        let mut entries = crate::managed::Entries::default();
+
+        // Nothing stored yet -> DELETE is 404.
+        let err =
+            singleton_change(ManagedKind::ListenInterfaces, &f, &mut entries, None).unwrap_err();
+        assert_eq!(err.code, Code::NotFound);
+
+        // Invalid interface name is rejected.
+        let bad = singleton_change(
+            ManagedKind::ListenInterfaces,
+            &f,
+            &mut entries,
+            Some(&serde_json::json!({ "interfaces": ["bad/name"] })),
+        )
+        .unwrap_err();
+        assert_eq!(bad.code, Code::InvalidConfig);
+
+        // Nonexistent interface is rejected on Linux.
+        #[cfg(target_os = "linux")]
+        {
+            let missing = singleton_change(
+                ManagedKind::ListenInterfaces,
+                &f,
+                &mut entries,
+                Some(&serde_json::json!({ "interfaces": ["tt_no_such_if0"] })),
+            )
+            .unwrap_err();
+            assert_eq!(missing.code, Code::InvalidConfig);
+        }
+
+        // Valid interface (`lo`) binds wildcard listeners and leaves static-IP listener intact.
+        let put = singleton_change(
+            ManagedKind::ListenInterfaces,
+            &f,
+            &mut entries,
+            Some(&serde_json::json!({ "interfaces": ["lo", "lo"] })),
+        )
+        .unwrap();
+        assert_eq!(put.before, serde_json::json!({ "interfaces": [] }));
+        assert_eq!(put.after, serde_json::json!({ "interfaces": ["lo"] }));
+        assert_eq!(put.merged.listen.len(), 3);
+        assert_eq!(put.merged.listen[0].interface.as_deref(), Some("lo"));
+        assert_eq!(put.merged.listen[1].interface.as_deref(), Some("lo"));
+        assert_eq!(put.merged.listen[2].interface.as_deref(), None);
+
+        // `listen_interfaces_in_git` produces valid `[[listen]]` TOML preserving every listener.
+        let toml_text = listen_interfaces_in_git(true, &put.merged.listen);
+        assert!(toml_text.contains("interface = \"lo\""), "{toml_text}");
+        let parsed: toml::Value = toml::from_str(&toml_text).unwrap();
+        assert_eq!(parsed["listen"].as_array().unwrap().len(), 3);
+
+        // Static-only `[[listen]]` rejects non-empty interface override cleanly.
+        let static_only = file("[[listen]]\nproto = \"udp\"\naddr = \"127.0.0.1:5353\"\n");
+        let mut static_entries = crate::managed::Entries::default();
+        let err = singleton_change(
+            ManagedKind::ListenInterfaces,
+            &static_only,
+            &mut static_entries,
+            Some(&serde_json::json!({ "interfaces": ["lo"] })),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, Code::InvalidConfig);
+        assert!(err.detail.contains("no wildcard"), "{}", err.detail);
+
+        // DELETE restores the file's all-interfaces listeners.
+        let back = singleton_change(ManagedKind::ListenInterfaces, &f, &mut entries, None).unwrap();
+        assert_eq!(back.after, serde_json::json!({ "interfaces": [] }));
+        assert!(entries.listen_interfaces.is_none());
     }
 
     /// REQ: DNS-014 (review 01 q1) — a write replaces the files' `[ratelimit]` as a whole (fields

@@ -2754,6 +2754,9 @@ impl Backend for Federated {
         }
         rows
     }
+    fn network_interfaces(&self) -> Vec<wayline_api::model::NetworkInterface> {
+        self.local.network_interfaces()
+    }
     // REQ: OBS-033 (ADR-133) — each node keeps its own markers: every node's, labelled,
     // newest first.
     fn annotations(
@@ -3006,7 +3009,11 @@ impl Backend for Federated {
         self.local.rules()
     }
     // REQ: CLU-002 — a replica forwards configuration writes to the primary (T5.7).
+    // REQ: DNS-001 (ADR-236) — `ListenInterfaces` is node-local and always applies to this node.
     fn write_managed(&self, w: ManagedWrite) -> BoxFuture<Result<ConfigChange, Problem>> {
+        if w.kind == wayline_api::ManagedKind::ListenInterfaces {
+            return self.local.write_managed(w);
+        }
         match self.write_route() {
             WriteRoute::Primary(primary) => Box::pin(crate::forward::managed(
                 Arc::clone(&self.cluster),
@@ -3033,6 +3040,9 @@ impl Backend for Federated {
     // answer, this node's own view. (Before: the trait's default, an empty list, so every
     // editor said "None yet" on a cluster node; owner report 2026-10-09.)
     fn config_entries(&self, kind: Option<&str>) -> Vec<wayline_api::model::ConfigEntry> {
+        if kind == Some("listen_interfaces") {
+            return self.local.config_entries(kind);
+        }
         if !self.cluster.is_primary()
             && let Some(primary) = self.cluster.reachable_primary()
             && let Some(Ok(body)) = self.call_one(
@@ -3042,8 +3052,13 @@ impl Backend for Federated {
                 },
                 VERSION_DEADLINE,
             )
-            && let Ok(v) = serde_json::from_slice::<Vec<wayline_api::model::ConfigEntry>>(&body)
+            && let Ok(mut v) =
+                serde_json::from_slice::<Vec<wayline_api::model::ConfigEntry>>(&body)
         {
+            if kind.is_none() {
+                v.retain(|e| e.kind != "listen_interfaces");
+                v.extend(self.local.config_entries(Some("listen_interfaces")));
+            }
             return v;
         }
         self.local.config_entries(kind)

@@ -43,6 +43,8 @@ fn framed(msg: &[u8]) -> Option<Vec<u8>> {
 #[derive(Clone, Debug)]
 pub struct TcpConfig {
     pub addr: SocketAddr,
+    /// REQ: DNS-001 (ADR-236) — optional Linux network interface name (`SO_BINDTODEVICE`).
+    pub interface: Option<String>,
     /// Close a connection with no complete query for this long (RFC 7766 §6.2.3).
     pub idle_timeout: Duration,
     /// Max responses queued per connection before reading pauses.
@@ -64,6 +66,7 @@ impl TcpConfig {
     pub fn new(addr: SocketAddr) -> Self {
         Self {
             addr,
+            interface: None,
             idle_timeout: IDLE_TIMEOUT,
             max_inflight: 64,
             max_connections: 1024,
@@ -120,7 +123,7 @@ thread_local! {
 }
 
 /// A listening TCP socket (v6-only for IPv6 addresses, so v4 and v6 can bind separately).
-pub(crate) fn listen(addr: SocketAddr) -> io::Result<TcpListener> {
+pub(crate) fn listen(addr: SocketAddr, interface: Option<&str>) -> io::Result<TcpListener> {
     let sock = socket2::Socket::new(
         socket2::Domain::for_address(addr),
         socket2::Type::STREAM,
@@ -131,6 +134,7 @@ pub(crate) fn listen(addr: SocketAddr) -> io::Result<TcpListener> {
     }
     sock.set_reuse_address(true)?;
     sock.set_nonblocking(true)?;
+    crate::ifaces::bind_device(&sock, interface)?;
     sock.bind(&addr.into())?;
     sock.listen(1024)?;
     TcpListener::from_std(sock.into())
@@ -147,7 +151,7 @@ impl TcpServer {
         if let Some(store) = &cfg.tls {
             store.server_config(&[b"dot"])?; // fail at bind, not per connection
         }
-        let listener = listen(cfg.addr)?;
+        let listener = listen(cfg.addr, cfg.interface.as_deref())?;
         let local_addr = listener.local_addr()?;
         let (stop, stop_rx) = watch::channel(false);
         let stats = Arc::new(TcpStats::default());

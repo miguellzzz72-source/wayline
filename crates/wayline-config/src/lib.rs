@@ -33,7 +33,8 @@ pub use schema::*;
 pub use types::{ByteSize, Cidr, ListenAddr, SafeString, parse_octal_mode, parse_rfc3339};
 pub use validate::{
     MAX_LISTS, MatchKey, UPSTREAM_SCHEMES, client_id_keyable_name, client_id_keyed, group_site,
-    probe_target, rule_device_known, valid_list_name,
+    is_loopback_interface_name, probe_target, rule_device_known, valid_interface_name,
+    valid_list_name,
 };
 
 /// A config problem located by its key path (e.g. `upstream[1].url`, `cache.bogus`).
