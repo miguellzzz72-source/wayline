@@ -36,12 +36,22 @@ fn node(toml: &str) -> Node {
     Node { p, events }
 }
 
+/// A node with the default `[clients]`: no forwarder is listed.
+fn default_node(toml: &str) -> Node {
+    let p = pipeline_of(toml);
+    let events = p.telemetry.drainer();
+    Node { p, events }
+}
+
 fn trusting(forwarder: &str, toml: &str) -> Arc<Pipeline> {
+    pipeline_of(&format!(
+        "[clients]\ntrust_edns_ecs_from = [\"{forwarder}/32\"]\n{toml}"
+    ))
+}
+
+fn pipeline_of(toml: &str) -> Arc<Pipeline> {
     let cfg: wayline_config::Config = wayline_config::Loader::new()
-        .toml_str(
-            "t.toml",
-            format!("[clients]\ntrust_edns_ecs_from = [\"{forwarder}/32\"]\n{toml}"),
-        )
+        .toml_str("t.toml", toml)
         .env(Vec::<(String, String)>::new())
         .load()
         .unwrap()
@@ -163,6 +173,51 @@ fn flt_006_trusted_ecs_names_the_client() {
             "{sender} for {client}"
         );
     }
+}
+
+/// REQ: FLT-006, DNS-014 (ADR-238) — with the default `[clients]` (no forwarder listed), a query
+/// that carries an ECS option is identified, limited and logged exactly as without it.
+#[test]
+fn flt_006_without_a_listed_forwarder_ecs_changes_nothing() {
+    let mut n = default_node(&format!(
+        "[ratelimit]\nqueries = 2\nwindow_secs = 3600\nexempt = []\n{GROUPS}"
+    ));
+    for (client, status) in [
+        ("192.168.5.2", Status::Local),
+        ("192.168.5.3", Status::Local),
+        ("192.168.5.4", Status::RateLimited),
+        ("::ffff:192.168.5.5", Status::RateLimited),
+    ] {
+        let e = ask(&mut n, FORWARDER, "argo.example.test", &ecs(client));
+        // The sender is the client: its group, its bucket, its address in the log.
+        assert_eq!(
+            (e.status, logged(&e), &*group(&n, &e)),
+            (status, ip(FORWARDER), "management"),
+            "{client}"
+        );
+    }
+    // And the same with no option at all.
+    let mut m = default_node(&format!(
+        "[ratelimit]\nqueries = 2\nwindow_secs = 3600\nexempt = []\n{GROUPS}"
+    ));
+    let plain: Vec<_> = (0..4)
+        .map(|_| ask(&mut m, FORWARDER, "argo.example.test", &[]).status)
+        .collect();
+    let named: Vec<_> = (0..4)
+        .map(|_| ask(&mut n, FORWARDER, "argo.example.test", &ecs("192.168.5.9")).status)
+        .collect();
+    let limited = [
+        Status::Local,
+        Status::Local,
+        Status::RateLimited,
+        Status::RateLimited,
+    ];
+    assert_eq!(plain, limited);
+    assert_eq!(
+        named,
+        [Status::RateLimited; 4],
+        "its bucket is already used up"
+    );
 }
 
 #[test]

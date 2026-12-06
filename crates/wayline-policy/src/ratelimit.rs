@@ -237,10 +237,10 @@ mod tests {
         // The forwarder's share is ten clients' limits: 20 queries, 2 of them used.
         assert!((2..20).all(|n| rl.check_forwarded(client(n), fwd, t)));
         assert!(!rl.check_forwarded(client(20), fwd, t), "share used up");
-        assert!(
-            rl.check(client(20), t),
-            "and it took nothing of the client's"
-        );
+        // It took nothing of the client's: the full two tokens are still there (a charge, even one,
+        // would leave one).
+        assert!(rl.check(client(20), t) && rl.check(client(20), t));
+        assert!(!rl.check(client(20), t));
         // The client's limit is one, directly or forwarded; the forwarder's own is another.
         assert!(!rl.check(client(1), t));
         assert!(rl.check(fwd, t));

@@ -406,6 +406,7 @@ jobs:
       # REQ: FLT-006, DNS-014, DNS-015 (ADR-238) — clients named by a trusted forwarder's ECS,
       # behind real CoreDNS, dnsmasq, nginx and HAProxy.
       - name: ECS from DNS forwarders
+        timeout-minutes: 10
         run: bash deploy/ecs-e2e.sh target/bench-fast/wayline
       # REQ: T8.2, API-002 (ADR-181) — a router added through the API, its key saved as a file.
       - name: Routers from the UI
