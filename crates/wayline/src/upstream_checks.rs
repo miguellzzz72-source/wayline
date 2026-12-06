@@ -139,24 +139,10 @@ pub(crate) fn compare(a: &Gist, b: &Gist) -> Agreement {
 }
 
 /// The first Extended DNS Error code in a message's OPT record (RFC 8914), if any.
+///
+/// REQ: DNS-013, OBS-019 (ADR-242).
 pub(crate) fn first_ede(msg: &[u8]) -> Option<u16> {
-    let opt = records(msg)
-        .ok()?
-        .flatten()
-        .find(|r| r.section == Section::Additional && r.rtype == rtype::OPT)?;
-    let mut d = opt.rdata(msg);
-    while let [c0, c1, l0, l1, rest @ ..] = d {
-        let (code, len) = (
-            u16::from_be_bytes([*c0, *c1]),
-            usize::from(u16::from_be_bytes([*l0, *l1])),
-        );
-        let body = rest.get(..len)?;
-        if code == wayline_proto::opt::EDE {
-            return body.get(..2).map(|b| u16::from_be_bytes([b[0], b[1]]));
-        }
-        d = &rest[len..];
-    }
-    None
+    wayline_proto::first_ede(msg)
 }
 
 /// The RFC 8914 registry's name for an EDE info code.

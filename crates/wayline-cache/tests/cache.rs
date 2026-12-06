@@ -101,14 +101,21 @@ fn dns_006_hit_rewrites_id_case_and_counts_down_ttls() {
     assert_eq!(answer_ttls(resp), vec![280, 40]);
     let s = summarize(resp).unwrap();
     assert_eq!(s.answers, 2);
-    // Upstream OPT (4096, EDE "from upstream") replaced by ours (1232, no EDE).
+    // Upstream OPT (4096, EDE 0 "from upstream") replaced by ours (1232) carrying only the
+    // upstream's numeric EDE info code with empty extra text (REQ: DNS-013, DNS-005, ADR-242).
     let opt = records(resp)
         .unwrap()
         .map(Result::unwrap)
         .find(wayline_proto::Record::is_opt)
         .unwrap();
     assert_eq!(opt.rclass, 1232);
-    assert_eq!(opt.rdlen, 0);
+    assert_eq!(opt.rdata(resp), &[0, 15, 0, 2, 0, 0]);
+    assert!(
+        !resp
+            .windows(b"from upstream".len())
+            .any(|w| w == b"from upstream"),
+        "upstream EDE extra text must not be forwarded"
+    );
 
     // Non-EDNS client: no OPT at all.
     let msg3 = query_bytes("cdn.example.com", rtype::A, Some(EdnsOut::new(1232)), 3);
@@ -1249,4 +1256,148 @@ fn dns_011_order_cache_hit_stale_and_reload_keep_the_record_order() {
         panic!("expected a hit after the reload");
     };
     assert_eq!(answer_records(&out[..len]), stored, "after a reload");
+}
+
+fn upstream_with_ede(
+    q: &Query<'_>,
+    rc: u16,
+    ip: Option<Ipv4Addr>,
+    code: u16,
+    text: &str,
+) -> Vec<u8> {
+    let mut buf = [0u8; 512];
+    let mut b = ResponseBuilder::new(q, &mut buf, rc).unwrap();
+    if let Some(a) = ip {
+        b.answer_a(60, a).unwrap();
+    }
+    let len = b
+        .finish(Some(EdnsOut {
+            udp_payload: 4096,
+            dnssec_ok: false,
+            ede: Some((code, text)),
+        }))
+        .unwrap();
+    buf[..len].to_vec()
+}
+
+fn opt_rdata(msg: &[u8]) -> Option<Vec<u8>> {
+    records(msg)
+        .unwrap()
+        .map(Result::unwrap)
+        .find(wayline_proto::Record::is_opt)
+        .map(|r| r.rdata(msg).to_vec())
+}
+
+/// REQ: DNS-013, DNS-005, DNS-006, DNS-007 (ADR-242) — cached answers (including RFC 9520
+/// cached SERVFAILs) and rendered answers preserve the upstream's numeric EDE info code without
+/// extra text for EDNS clients, omit OPT/EDE for non-EDNS clients, and let Wayline's own EDE
+/// (such as EDE 3 Stale Answer) override the stored code.
+#[test]
+fn dns_013_cache_preserves_upstream_ede_code_without_text() {
+    let cache = Cache::new(CachePolicy::default());
+    let t0 = Instant::now();
+    let mut out = [0u8; 1500];
+
+    // 1. Positive NOERROR answer with EDE 17 ("filtered by upstream policy").
+    let msg = query_bytes("filtered.example", rtype::A, Some(EdnsOut::new(1232)), 10);
+    let q = parse_query(&msg).unwrap();
+    let upstream_resp = upstream_with_ede(
+        &q,
+        rcode::NOERROR,
+        Some(Ipv4Addr::UNSPECIFIED),
+        ede::FILTERED,
+        "filtered by upstream policy",
+    );
+    cache.insert(&key(&q), &q, &upstream_resp, t0).unwrap();
+
+    let edns_client = Client::from_query(&q, Some(EdnsOut::new(1232)));
+    let Lookup::Hit { len, .. } = cache.get(&key(&q), &q.qname, &edns_client, t0, &mut out) else {
+        panic!("expected cache hit");
+    };
+    assert_eq!(opt_rdata(&out[..len]), Some(vec![0, 15, 0, 2, 0, 17]));
+    assert!(!out[..len].windows(20).any(|w| w == b"filtered by upstream"));
+
+    let no_edns_client = Client::from_query(&q, None);
+    let Lookup::Hit { len, .. } = cache.get(&key(&q), &q.qname, &no_edns_client, t0, &mut out)
+    else {
+        panic!("expected cache hit");
+    };
+    assert_eq!(opt_rdata(&out[..len]), None);
+
+    // Serve-stale overrides the stored upstream EDE 17 with Wayline's own EDE 3.
+    let stale_client = Client::from_query(
+        &q,
+        Some(EdnsOut {
+            udp_payload: 1232,
+            dnssec_ok: false,
+            ede: Some((ede::STALE_ANSWER, "")),
+        }),
+    );
+    let len = cache
+        .get_stale(
+            &key(&q),
+            &q.qname,
+            &stale_client,
+            t0 + Duration::from_secs(90),
+            &mut out,
+        )
+        .unwrap();
+    assert_eq!(
+        opt_rdata(&out[..len]),
+        Some(vec![0, 15, 0, 2, 0, ede::STALE_ANSWER as u8])
+    );
+
+    // 2. RFC 9520 cached SERVFAIL with upstream EDE 6 ("upstream dnssec detail").
+    let sf_msg = query_bytes("bogus.example", rtype::A, Some(EdnsOut::new(1232)), 11);
+    let sf_q = parse_query(&sf_msg).unwrap();
+    let sf_resp = upstream_with_ede(
+        &sf_q,
+        rcode::SERVFAIL,
+        None,
+        ede::DNSSEC_BOGUS,
+        "upstream dnssec detail",
+    );
+    cache.insert(&key(&sf_q), &sf_q, &sf_resp, t0).unwrap();
+    let sf_client = Client::from_query(&sf_q, Some(EdnsOut::new(1232)));
+    let Lookup::Hit { len, .. } = cache.get(&key(&sf_q), &sf_q.qname, &sf_client, t0, &mut out)
+    else {
+        panic!("expected cached SERVFAIL hit");
+    };
+    assert_eq!(summarize(&out[..len]).unwrap().rcode, rcode::SERVFAIL);
+    assert_eq!(
+        opt_rdata(&out[..len]),
+        Some(vec![0, 15, 0, 2, 0, ede::DNSSEC_BOGUS as u8])
+    );
+    assert!(!out[..len].windows(15).any(|w| w == b"upstream dnssec"));
+
+    // 3. Uncacheable REFUSED + EDE 15 rendered directly via `Cache::render` keeps code only.
+    let ref_msg = query_bytes("refused.example", rtype::A, Some(EdnsOut::new(1232)), 12);
+    let ref_q = parse_query(&ref_msg).unwrap();
+    let ref_resp = upstream_with_ede(
+        &ref_q,
+        rcode::REFUSED,
+        None,
+        ede::BLOCKED,
+        "upstream block note",
+    );
+    let len = Cache::render(
+        &ref_q,
+        &ref_resp,
+        &Client::from_query(&ref_q, Some(EdnsOut::new(1232))),
+        &mut out,
+    )
+    .unwrap();
+    assert_eq!(summarize(&out[..len]).unwrap().rcode, rcode::REFUSED);
+    assert_eq!(
+        opt_rdata(&out[..len]),
+        Some(vec![0, 15, 0, 2, 0, ede::BLOCKED as u8])
+    );
+    let len = Cache::render(
+        &ref_q,
+        &ref_resp,
+        &Client::from_query(&ref_q, None),
+        &mut out,
+    )
+    .unwrap();
+    assert_eq!(opt_rdata(&out[..len]), None);
 }

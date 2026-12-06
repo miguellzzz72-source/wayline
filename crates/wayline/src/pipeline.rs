@@ -2491,8 +2491,10 @@ impl Pipeline {
                 ))
             }
             Some((resp, upstream)) => {
-                let client =
-                    Client::from_query(&q, response_edns(&q, self.settings.edns_payload, None));
+                // REQ: DNS-013, DNS-005 (ADR-242) — forward only the upstream's numeric EDE code.
+                let ede = wayline_proto::first_ede(&resp).map(|c| (c, ""));
+                let edns = response_edns(&q, self.settings.edns_payload, ede);
+                let client = Client::from_query(&q, edns);
                 // The answer plus our OPT (with room for an EDE and its text).
                 let mut out = vec![0u8; (resp.len() + 512).min(MAX_RESPONSE)];
                 match Cache::render(&q, &resp, &client, &mut out) {
@@ -5370,6 +5372,366 @@ groups = ["kids"]
         assert!(resp.windows(2).any(|w| w == ede22), "EDE 22");
         let text = b"no upstream answered";
         assert!(resp.windows(text.len()).any(|w| w == text), "the reason");
+    }
+
+    /// Helper: returns the raw OPT RDATA from a wire response, or `None` if there is no OPT.
+    fn response_opt_rdata(msg: &[u8]) -> Option<Vec<u8>> {
+        records(msg)
+            .unwrap()
+            .map(Result::unwrap)
+            .find(|r| r.section == Section::Additional && r.is_opt())
+            .map(|r| r.rdata(msg).to_vec())
+    }
+
+    /// Helper: exact OPT RDATA for a code-only EDE option (RFC 8914, empty extra text).
+    fn code_only_ede_rdata(code: u16) -> Vec<u8> {
+        let [hi, lo] = code.to_be_bytes();
+        vec![0, 15, 0, 2, hi, lo]
+    }
+
+    /// Helper: appends an OPT pseudo-record with arbitrary `rdata` bytes to a message built
+    /// without OPT, incrementing ARCOUNT.
+    fn push_raw_opt(msg: &mut Vec<u8>, rdata: &[u8]) {
+        let arcount = u16::from_be_bytes([msg[10], msg[11]]);
+        msg[10..12].copy_from_slice(&(arcount + 1).to_be_bytes());
+        msg.push(0); // root owner
+        msg.extend_from_slice(&rtype::OPT.to_be_bytes());
+        msg.extend_from_slice(&4096u16.to_be_bytes()); // UDP payload
+        msg.extend_from_slice(&0u32.to_be_bytes()); // ext-rcode/version/flags
+        msg.extend_from_slice(&(u16::try_from(rdata.len()).unwrap()).to_be_bytes());
+        msg.extend_from_slice(rdata);
+    }
+
+    /// REQ: DNS-013, DNS-005 (ADR-242) — an upstream's EDE info code is passed on to EDNS clients
+    /// with empty extra text and without any other upstream EDNS options, on both the initial
+    /// miss and subsequent RFC 9520 cached SERVFAIL hits.
+    #[tokio::test]
+    async fn dns_013_upstream_ede_code_forwarded_without_text_or_other_options() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = sock.local_addr().unwrap();
+        let seen = Arc::new(AtomicUsize::new(0));
+        let seen_bg = Arc::clone(&seen);
+        tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            while let Ok((len, from)) = sock.recv_from(&mut buf).await {
+                seen_bg.fetch_add(1, Ordering::SeqCst);
+                let Ok(q) = parse_query(&buf[..len]) else {
+                    continue;
+                };
+                let mut out = [0u8; 512];
+                let rlen = ResponseBuilder::new(&q, &mut out, rcode::SERVFAIL)
+                    .unwrap()
+                    .finish(None)
+                    .unwrap();
+                let mut wire = out[..rlen].to_vec();
+                // OPT with NSID + EDE 6 ("secret upstream note") + PADDING.
+                let mut rdata = Vec::new();
+                // NSID (code 3) = "up-node-1"
+                rdata.extend_from_slice(&3u16.to_be_bytes());
+                rdata.extend_from_slice(&9u16.to_be_bytes());
+                rdata.extend_from_slice(b"up-node-1");
+                // EDE (code 15) = info-code 6 + "secret upstream note"
+                let note = b"secret upstream note";
+                rdata.extend_from_slice(&15u16.to_be_bytes());
+                rdata.extend_from_slice(&(u16::try_from(2 + note.len()).unwrap()).to_be_bytes());
+                rdata.extend_from_slice(&ede::DNSSEC_BOGUS.to_be_bytes());
+                rdata.extend_from_slice(note);
+                // PADDING (code 12) = 2 zero bytes
+                rdata.extend_from_slice(&12u16.to_be_bytes());
+                rdata.extend_from_slice(&2u16.to_be_bytes());
+                rdata.extend_from_slice(&[0, 0]);
+                push_raw_opt(&mut wire, &rdata);
+                let _ = sock.send_to(&wire, from).await;
+            }
+        });
+
+        let cfg = format!(
+            "[[upstream]]\nname = \"u\"\nurl = \"udp://{addr}\"\n\
+             [[upstream_group]]\nname = \"default\"\nmembers = [\"u\"]\n"
+        );
+        let p = pipeline_with(&cfg, "");
+        let m = meta();
+        let req = query("broken.example", rtype::A, true);
+
+        // First query: cache miss -> forwarded from upstream.
+        let mut out = [0u8; 4096];
+        let Response::Deferred(fut) = Handler(Arc::clone(&p)).handle(&req, &m, &mut out) else {
+            panic!("expected cache miss");
+        };
+        let miss = tokio::time::timeout(std::time::Duration::from_secs(5), fut)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(summarize(&miss).unwrap().rcode, rcode::SERVFAIL);
+        assert_eq!(
+            response_opt_rdata(&miss),
+            Some(vec![0, 15, 0, 2, 0, 6]),
+            "miss carries only EDE 6 with empty extra text and no other options"
+        );
+        assert!(!miss.windows(b"secret".len()).any(|w| w == b"secret"));
+        assert!(!miss.windows(b"up-node-1".len()).any(|w| w == b"up-node-1"));
+        assert_eq!(seen.load(Ordering::SeqCst), 1);
+
+        // Second query: RFC 9520 cached SERVFAIL hit -> still carries code-only EDE 6.
+        let Response::Ready(hit_len) = Handler(Arc::clone(&p)).handle(&req, &m, &mut out) else {
+            panic!("expected RFC 9520 cached SERVFAIL hit");
+        };
+        let hit = &out[..hit_len];
+        assert_eq!(summarize(hit).unwrap().rcode, rcode::SERVFAIL);
+        assert_eq!(
+            response_opt_rdata(hit),
+            Some(vec![0, 15, 0, 2, 0, 6]),
+            "cached SERVFAIL hit preserves code-only EDE 6"
+        );
+        assert_eq!(seen.load(Ordering::SeqCst), 1, "served from cache");
+    }
+
+    /// REQ: DNS-013, DNS-005 (ADR-242) — a client that sent no EDNS OPT receives no OPT and no
+    /// EDE even when the upstream attached one, on both miss and cache hit.
+    #[tokio::test]
+    async fn dns_013_upstream_ede_not_sent_to_non_edns_client() {
+        let sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = sock.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            while let Ok((len, from)) = sock.recv_from(&mut buf).await {
+                let Ok(q) = parse_query(&buf[..len]) else {
+                    continue;
+                };
+                let mut out = [0u8; 512];
+                let rlen = ResponseBuilder::new(&q, &mut out, rcode::SERVFAIL)
+                    .unwrap()
+                    .finish(Some(EdnsOut {
+                        udp_payload: 4096,
+                        dnssec_ok: false,
+                        ede: Some((ede::DNSSEC_BOGUS, "secret upstream note")),
+                    }))
+                    .unwrap();
+                let _ = sock.send_to(&out[..rlen], from).await;
+            }
+        });
+
+        let cfg = format!(
+            "[[upstream]]\nname = \"u\"\nurl = \"udp://{addr}\"\n\
+             [[upstream_group]]\nname = \"default\"\nmembers = [\"u\"]\n"
+        );
+        let p = pipeline_with(&cfg, "");
+        let m = meta();
+        let req = query("no-edns.example", rtype::A, false);
+
+        // Miss: bare SERVFAIL with no OPT.
+        let mut out = [0u8; 4096];
+        let Response::Deferred(fut) = Handler(Arc::clone(&p)).handle(&req, &m, &mut out) else {
+            panic!("expected cache miss");
+        };
+        let miss = tokio::time::timeout(std::time::Duration::from_secs(5), fut)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(summarize(&miss).unwrap().rcode, rcode::SERVFAIL);
+        assert_eq!(response_opt_rdata(&miss), None, "no OPT for non-EDNS miss");
+
+        // Hit: still bare SERVFAIL with no OPT.
+        let Response::Ready(hit_len) = Handler(Arc::clone(&p)).handle(&req, &m, &mut out) else {
+            panic!("expected cache hit");
+        };
+        assert_eq!(summarize(&out[..hit_len]).unwrap().rcode, rcode::SERVFAIL);
+        assert_eq!(
+            response_opt_rdata(&out[..hit_len]),
+            None,
+            "no OPT for non-EDNS cache hit"
+        );
+    }
+
+    /// REQ: DNS-013, DNS-005 (ADR-242) — upstream EDE codes on non-error answers (NXDOMAIN and
+    /// NOERROR, e.g. upstream filtering EDE 17/15) are passed on as code-only on both miss and
+    /// cache hit.
+    #[tokio::test]
+    async fn dns_013_upstream_ede_forwarded_on_non_error_answers() {
+        let sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = sock.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            while let Ok((len, from)) = sock.recv_from(&mut buf).await {
+                let Ok(q) = parse_query(&buf[..len]) else {
+                    continue;
+                };
+                let mut out = [0u8; 512];
+                let name = q.qname.display().to_string();
+                let rlen = if name.starts_with("nx.") {
+                    let mut b = ResponseBuilder::new(&q, &mut out, rcode::NXDOMAIN).unwrap();
+                    b.authority_soa(60).unwrap();
+                    b.finish(Some(EdnsOut {
+                        udp_payload: 4096,
+                        dnssec_ok: false,
+                        ede: Some((ede::FILTERED, "filtered by upstream")),
+                    }))
+                    .unwrap()
+                } else {
+                    let mut b = ResponseBuilder::new(&q, &mut out, rcode::NOERROR).unwrap();
+                    b.answer_a(60, std::net::Ipv4Addr::UNSPECIFIED).unwrap();
+                    b.finish(Some(EdnsOut {
+                        udp_payload: 4096,
+                        dnssec_ok: false,
+                        ede: Some((ede::BLOCKED, "blocked by upstream")),
+                    }))
+                    .unwrap()
+                };
+                let _ = sock.send_to(&out[..rlen], from).await;
+            }
+        });
+
+        let cfg = format!(
+            "[[upstream]]\nname = \"u\"\nurl = \"udp://{addr}\"\n\
+             [[upstream_group]]\nname = \"default\"\nmembers = [\"u\"]\n"
+        );
+        let p = pipeline_with(&cfg, "");
+        let m = meta();
+
+        for (name, want_rcode, want_ede) in [
+            ("nx.example", rcode::NXDOMAIN, ede::FILTERED),
+            ("noerr.example", rcode::NOERROR, ede::BLOCKED),
+        ] {
+            let req = query(name, rtype::A, true);
+            let mut out = [0u8; 4096];
+            let Response::Deferred(fut) = Handler(Arc::clone(&p)).handle(&req, &m, &mut out) else {
+                panic!("{name}: expected miss");
+            };
+            let miss = tokio::time::timeout(std::time::Duration::from_secs(5), fut)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(summarize(&miss).unwrap().rcode, want_rcode);
+            assert_eq!(
+                response_opt_rdata(&miss),
+                Some(code_only_ede_rdata(want_ede)),
+                "{name} miss carries code-only EDE {want_ede}"
+            );
+            assert!(!miss.windows(b"upstream".len()).any(|w| w == b"upstream"));
+
+            let Response::Ready(hit_len) = Handler(Arc::clone(&p)).handle(&req, &m, &mut out)
+            else {
+                panic!("{name}: expected cache hit");
+            };
+            let hit = &out[..hit_len];
+            assert_eq!(summarize(hit).unwrap().rcode, want_rcode);
+            assert_eq!(
+                response_opt_rdata(hit),
+                Some(code_only_ede_rdata(want_ede)),
+                "{name} cache hit carries code-only EDE {want_ede}"
+            );
+        }
+    }
+
+    /// REQ: DNS-013, DNS-007 (ADR-242) — Wayline's own EDE always takes precedence over an
+    /// upstream's: serve-stale emits EDE 3 even when the cached entry carried upstream EDE 17,
+    /// and a local block emits Wayline's own EDE 15 without contacting the upstream.
+    #[tokio::test]
+    async fn dns_013_own_ede_takes_precedence_over_upstream_ede() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = sock.local_addr().unwrap();
+        let answer_on = Arc::new(AtomicBool::new(true));
+        let answer_bg = Arc::clone(&answer_on);
+        let seen = Arc::new(AtomicUsize::new(0));
+        let seen_bg = Arc::clone(&seen);
+        tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            while let Ok((len, from)) = sock.recv_from(&mut buf).await {
+                seen_bg.fetch_add(1, Ordering::SeqCst);
+                if !answer_bg.load(Ordering::SeqCst) {
+                    continue;
+                }
+                let Ok(q) = parse_query(&buf[..len]) else {
+                    continue;
+                };
+                let mut out = [0u8; 512];
+                let mut b = ResponseBuilder::new(&q, &mut out, rcode::NOERROR).unwrap();
+                b.answer_a(1, std::net::Ipv4Addr::new(192, 0, 2, 7))
+                    .unwrap();
+                let rlen = b
+                    .finish(Some(EdnsOut {
+                        udp_payload: 4096,
+                        dnssec_ok: false,
+                        ede: Some((ede::FILTERED, "upstream filter")),
+                    }))
+                    .unwrap();
+                let _ = sock.send_to(&out[..rlen], from).await;
+            }
+        });
+
+        let cfg_toml = format!(
+            "[[upstream]]\nname = \"u\"\nurl = \"udp://{addr}\"\ntimeout_ms = 150\n\
+             [[upstream_group]]\nname = \"default\"\nmembers = [\"u\"]\n"
+        );
+        let cfg: wayline_config::Config = wayline_config::Loader::new()
+            .toml_str("t.toml", &cfg_toml)
+            .env(Vec::<(String, String)>::new())
+            .load()
+            .unwrap()
+            .config;
+        let router = Router::from_config(&cfg).unwrap();
+        let p = Pipeline::new(
+            Settings {
+                stale_answer_timeout: Duration::ZERO,
+                ..Settings::default()
+            },
+            Arc::new(Cache::new(CachePolicy {
+                min_ttl: 1,
+                max_ttl: 1,
+                ..CachePolicy::default()
+            })),
+            Arc::new(router),
+            Policy {
+                clients: Arc::new(ClientTable::from_config(&cfg)),
+                ..Policy::open()
+            },
+        );
+        install_filter(
+            &p,
+            "||blocked.example^\n",
+            wayline_filter::matcher::Lookup::Indexed,
+        );
+        let m = meta();
+
+        // 1. Blocked domain gets Wayline's own EDE 15 and never contacts the upstream.
+        let mut out = [0u8; 4096];
+        let Response::Ready(blen) =
+            Handler(Arc::clone(&p)).handle(&query("blocked.example", rtype::A, true), &m, &mut out)
+        else {
+            panic!("blocked domain must answer synchronously");
+        };
+        assert_eq!(wayline_proto::first_ede(&out[..blen]), Some(ede::BLOCKED));
+        assert_eq!(seen.load(Ordering::SeqCst), 0);
+
+        // 2. Warm the cache with an answer carrying upstream EDE 17.
+        let req = query("stale-test.example", rtype::A, true);
+        let Response::Deferred(fut) = Handler(Arc::clone(&p)).handle(&req, &m, &mut out) else {
+            panic!("expected miss");
+        };
+        let miss = tokio::time::timeout(std::time::Duration::from_secs(5), fut)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            response_opt_rdata(&miss),
+            Some(code_only_ede_rdata(ede::FILTERED))
+        );
+
+        // Let the 1-second TTL expire and silence the upstream; serve-stale must emit EDE 3.
+        answer_on.store(false, Ordering::SeqCst);
+        tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+        let Response::Ready(stale_len) = Handler(Arc::clone(&p)).handle(&req, &m, &mut out) else {
+            panic!("stale_answer_client_timeout_ms = 0 must answer synchronously");
+        };
+        assert_eq!(
+            response_opt_rdata(&out[..stale_len]),
+            Some(code_only_ede_rdata(ede::STALE_ANSWER)),
+            "serve-stale EDE 3 must override stored upstream EDE 17"
+        );
     }
 
     /// REQ: DNS-017 — conditional forwarding of a reverse zone (Pi-hole `rev-server`): reverse
