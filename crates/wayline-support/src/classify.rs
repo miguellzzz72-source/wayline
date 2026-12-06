@@ -80,6 +80,7 @@ const TABLE: &[(&str, Class)] = &[
     ("client[].match[]", NameOrAddress(C::Device)),
     ("client[].name", Name(C::Device)),
     ("clients.infrastructure[]", Scan),
+    ("clients.trust_edns_ecs_from[]", Scan),
     ("clients.trust_edns_mac_from[]", Scan),
     ("cache.max_bytes", Plain),
     ("cluster.bootstrap_secret_file", Scan),
