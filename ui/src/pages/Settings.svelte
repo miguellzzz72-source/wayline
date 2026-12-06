@@ -17,6 +17,7 @@
   import { iconPrefs, setIconPrefs } from '../lib/icons/prefs.svelte';
   import DevPackStub from '../lib/devpack/DevPackStub.svelte';
   import LanguageSetting from '../lib/components/LanguageSetting.svelte';
+  import ApiExplorerStub from '../lib/components/ApiExplorerStub.svelte';
   import { tr } from '../lib/i18n';
   import T from '../lib/i18n/T.svelte';
   const { t, tn } = tr('settings');
@@ -213,6 +214,12 @@
 
   // ---- tokens
   let tokens = $state<S['TokenInfo'][]>([]);
+  let explorerToken = $state('');
+  let explorerTokenNonce = $state(0);
+  function testInExplorer(tok: string) {
+    explorerToken = tok;
+    explorerTokenNonce += 1;
+  }
   let tokenName = $state('');
   let tokenScope = $state<S['Scope']>('read');
   let tokenDays = $state('');
@@ -642,7 +649,12 @@
       {#if newToken}
         <div class="notice ok new-token">
           <strong>{t('Copy the token now; it won\'t be shown again.')}</strong>
-          <div class="row"><code class="token" translate="no">{newToken}</code><button onclick={() => copy(newToken)}>{t('Copy')}</button><button class="link" onclick={() => (newToken = '')}>{t('Done')}</button></div>
+          <div class="row">
+            <code class="token" translate="no">{newToken}</code>
+            <button onclick={() => copy(newToken)}>{t('Copy')}</button>
+            <button onclick={() => testInExplorer(newToken)} data-testid="test-token-in-explorer">{t('Test in explorer')}</button>
+            <button class="link" onclick={() => (newToken = '')}>{t('Done')}</button>
+          </div>
         </div>
       {/if}
       {#if tokens.length === 0}
@@ -674,6 +686,12 @@
         </div>
       {/if}
     </section>
+    <!-- REQ: API-001, API-005 — interactive OpenAPI 3.1 explorer, collapsed by default and lazy-loaded. -->
+    <ApiExplorerStub
+      initialToken={explorerToken}
+      tokenNonce={explorerTokenNonce}
+      onTokenConsumed={() => (explorerToken = '')}
+    />
   {:else if tab === 'users' && can('admin')}
     <!-- REQ: API-004 (ADR-175) — where password sign-in is allowed, when `disable_local_login` limits it. -->
     {#if passwordLogin?.restricted}

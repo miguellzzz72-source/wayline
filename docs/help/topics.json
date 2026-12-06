@@ -406,6 +406,16 @@
       "docs": "web-ui-api-and-agents#api"
     },
     {
+      "id": "api-explorer",
+      "title": "Try API endpoints from the browser",
+      "term": "API explorer",
+      "summary": "Browse endpoints from this node's OpenAPI 3.1 spec, test calls with your session or a pasted API token, and copy curl commands.",
+      "when": "Building a script, checking an endpoint's response shape, or verifying what a newly scoped token can access.",
+      "example": "Paste a read-only token, run GET /api/v1/system/info (200), then confirm a write route returns 403.",
+      "caution": "Tokens pasted here stay in memory only and omit your browser cookie. Mutating routes default to dryRun=true when supported; live changes ask for confirmation first.",
+      "docs": "web-ui-api-and-agents#api"
+    },
+    {
       "id": "token-scope",
       "title": "What a token may do",
       "term": "Token scope",

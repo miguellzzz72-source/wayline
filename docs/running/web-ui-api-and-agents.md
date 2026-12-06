@@ -141,6 +141,7 @@ enabled = true
 listen = "0.0.0.0:8053"
 ```
 - The full description is at `/api/v1/openapi.json` (OpenAPI 3.1), so any OpenAPI tool or AI agent can explore it. The same document is in the repository as `docs/api/openapi.json`.
+- **Built-in API explorer:** under **Settings → API tokens**, expand **API explorer** (or click **Test in explorer** right after creating a token) to search endpoints, inspect parameters and example bodies, run calls with your current sign-in session or a pasted API token, and copy ready-to-use `curl` commands. Tokens pasted into the explorer stay in memory only, omit the browser's session cookie so you test only that token's own permissions, and never sign you out on `401`/`403`. Mutating routes default to `dryRun=true` wherever supported and ask for confirmation before sending a live change.
 - Every endpoint except sign-in, `/auth/status`, the OpenAPI document, and the probes needs a sign-in ([Users and sign-in](users-and-sign-in.md#users-and-sign-in)). The listener also answers only clients inside `[access] allowed_networks`.
 - Times take RFC 3339 (`2026-10-03T12:00:00Z`) or a relative offset (`-24h`, `-15m`). Lists come back as `{"items": [...]}`; the query log pages with `nextCursor` → `cursor`. Errors are `application/problem+json` with a stable `code` and a `hint` saying what to change.
 
