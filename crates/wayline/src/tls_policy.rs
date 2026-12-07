@@ -326,7 +326,7 @@ mod tests {
     // the file's, the process logs one `error`, naming both values, and keeps the fixed value. The
     // same value, or a set that wins, logs no `error`. (Only the `error` call site is read here: the
     // `warn` of an off setting is the other test's, and the real binary's log is read by
-    // `dns_002_the_node_setting_reaches_the_dot_listener_of_the_binary`.)
+    // `dns_002_the_node_setting_reaches_the_dot_listener_and_the_api_port_of_the_binary`.)
     #[test]
     fn dns_002_a_setting_applied_after_a_provider_was_built_is_reported() {
         use tracing::Level;

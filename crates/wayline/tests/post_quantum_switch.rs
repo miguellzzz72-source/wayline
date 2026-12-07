@@ -34,10 +34,11 @@ fn free_udp_port() -> u16 {
     s.local_addr().expect("addr").port()
 }
 
-/// A running node with a DoT listener on `dot`, and its log.
+/// A running node with a DoT listener on `dot`, the API's HTTPS port on `api`, and its log.
 struct Node {
     child: Child,
     dot: u16,
+    api: u16,
     log: PathBuf,
 }
 
@@ -92,6 +93,7 @@ listen = "127.0.0.1:{metrics}"
 
 [api]
 listen = "127.0.0.1:{api}"
+tls = {{ cert = "{cert}", key = "{key}" }}
 "#,
             data = dir.join("data").display(),
             cert = testdata("a.crt").display(),
@@ -112,12 +114,18 @@ listen = "127.0.0.1:{api}"
         .stderr(std::fs::File::create(&log).expect("log file"))
         .spawn()
         .expect("start");
-    Node { child, dot, log }
+    Node {
+        child,
+        dot,
+        api,
+        log,
+    }
 }
 
 /// What a client with the library's own provider (which offers the hybrid group first and lists
-/// P-384 before X25519) agrees with the node's DoT listener: the group, once the listener answers.
-fn negotiated_group(node: &mut Node) -> NamedGroup {
+/// P-384 before X25519) agrees with the listener on `port` (the node's DoT listener, or the API's
+/// HTTPS port): the group, once the listener answers.
+fn negotiated_group(node: &mut Node, port: u16) -> NamedGroup {
     let mut roots = rustls::RootCertStore::empty();
     roots
         .add(rustls::pki_types::CertificateDer::from_pem_file(testdata("ca.crt")).expect("ca"))
@@ -134,7 +142,7 @@ fn negotiated_group(node: &mut Node) -> NamedGroup {
     );
     let started = Instant::now();
     loop {
-        if let Ok(mut tcp) = TcpStream::connect(("127.0.0.1", node.dot)) {
+        if let Ok(mut tcp) = TcpStream::connect(("127.0.0.1", port)) {
             tcp.set_read_timeout(Some(Duration::from_secs(10)))
                 .expect("timeout");
             let mut conn = rustls::ClientConnection::new(
@@ -158,7 +166,7 @@ fn negotiated_group(node: &mut Node) -> NamedGroup {
         );
         assert!(
             started.elapsed() < Duration::from_secs(60),
-            "the DoT listener never came up; log:\n{}",
+            "the listener on {port} never came up; log:\n{}",
             node.log_text()
         );
         std::thread::sleep(Duration::from_millis(50));
@@ -166,11 +174,17 @@ fn negotiated_group(node: &mut Node) -> NamedGroup {
 }
 
 #[test]
-fn dns_002_the_node_setting_reaches_the_dot_listener_of_the_binary() {
+fn dns_002_the_node_setting_reaches_the_dot_listener_and_the_api_port_of_the_binary() {
     // On, by default: the hybrid group, and nothing in the log about it.
     let tmp = tempfile::tempdir().expect("tempdir");
     let mut node = start(tmp.path(), "");
-    assert_eq!(negotiated_group(&mut node), NamedGroup::X25519MLKEM768);
+    let (dot, api) = (node.dot, node.api);
+    assert_eq!(negotiated_group(&mut node, dot), NamedGroup::X25519MLKEM768);
+    assert_eq!(
+        negotiated_group(&mut node, api),
+        NamedGroup::X25519MLKEM768,
+        "the API's HTTPS port too"
+    );
     assert!(
         !node.log_text().contains("post-quantum"),
         "nothing is logged when the exchange is on:\n{}",
@@ -181,17 +195,20 @@ fn dns_002_the_node_setting_reaches_the_dot_listener_of_the_binary() {
     // Off: a classic group with the same client, and one line that says so.
     let tmp = tempfile::tempdir().expect("tempdir");
     let mut node = start(tmp.path(), "post_quantum_key_exchange = false");
-    let group = negotiated_group(&mut node);
-    assert!(
-        [
-            NamedGroup::secp384r1,
-            NamedGroup::X25519,
-            NamedGroup::secp256r1
-        ]
-        .contains(&group),
-        "a classic group, got {group:?}; log:\n{}",
-        node.log_text()
-    );
+    let (dot, api) = (node.dot, node.api);
+    for (surface, port) in [("DoT", dot), ("the API's HTTPS port", api)] {
+        let group = negotiated_group(&mut node, port);
+        assert!(
+            [
+                NamedGroup::secp384r1,
+                NamedGroup::X25519,
+                NamedGroup::secp256r1
+            ]
+            .contains(&group),
+            "{surface}: a classic group, got {group:?}; log:\n{}",
+            node.log_text()
+        );
+    }
     let log = node.log_text();
     assert_eq!(
         log.matches(OFF_LINE).count(),
