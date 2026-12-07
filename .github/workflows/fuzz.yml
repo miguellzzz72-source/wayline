@@ -21,7 +21,7 @@ jobs:
       matrix:
         target: [parse_query, parse_response, cache_response, differential, parse_list, qlog_segment, support_redact, anomaly_observe, forwarded_for, cluster_frames, cache_dump, proxy_header, prefetch_plan, client_sketch]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@nightly
       - uses: Swatinem/rust-cache@v2
         with: { workspaces: fuzz }
