@@ -279,25 +279,37 @@ async fn dns_004_doq_answers_a_client_with_classic_x25519_only() {
     );
 }
 
-/// A client TLS config that offers the hybrid group first, with the library's own group order
-/// (hybrid, P-384, X25519, P-256) or, with `browser_order`, hybrid, X25519, P-256, P-384.
-fn hybrid_tls(alpn: &[u8], browser_order: bool) -> Arc<rustls::ClientConfig> {
+/// A client TLS config that offers the hybrid group first, in the order a browser uses (hybrid,
+/// X25519, P-256, P-384: the order of this program's own providers) or, with `library_order`, in the
+/// library's own default order for a client that is not ours (hybrid, P-384, X25519, P-256).
+fn hybrid_tls(alpn: &[u8], library_order: bool) -> Arc<rustls::ClientConfig> {
     let mut roots = rustls::RootCertStore::empty();
     roots
         .add(CertificateDer::from_pem_file(fixture("ca.crt")).unwrap())
         .unwrap();
-    let mut provider = (*wayline_net::tls::crypto_provider(true)).clone();
-    if browser_order {
-        provider.kx_groups.sort_by_key(|g| match g.name() {
-            NamedGroup::X25519MLKEM768 => 0,
-            NamedGroup::X25519 => 1,
-            NamedGroup::secp256r1 => 2,
-            _ => 3,
-        });
-    }
+    let provider = if library_order {
+        rustls::crypto::aws_lc_rs::default_provider()
+    } else {
+        (*wayline_net::tls::crypto_provider(true)).clone()
+    };
+    let order: Vec<_> = provider.kx_groups.iter().map(|g| g.name()).collect();
     assert_eq!(
-        provider.kx_groups.first().map(|g| g.name()),
-        Some(NamedGroup::X25519MLKEM768)
+        order,
+        if library_order {
+            [
+                NamedGroup::X25519MLKEM768,
+                NamedGroup::secp384r1,
+                NamedGroup::X25519,
+                NamedGroup::secp256r1,
+            ]
+        } else {
+            [
+                NamedGroup::X25519MLKEM768,
+                NamedGroup::X25519,
+                NamedGroup::secp256r1,
+                NamedGroup::secp384r1,
+            ]
+        }
     );
     let mut tls = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
         .with_protocol_versions(&[&rustls::version::TLS13])
@@ -309,12 +321,12 @@ fn hybrid_tls(alpn: &[u8], browser_order: bool) -> Arc<rustls::ClientConfig> {
 }
 
 /// REQ: DNS-004 (ADR-247) — a DoQ listener with the hybrid key exchange switched off still answers
-/// a quinn client that offers it (the library's own order, which is asked for P-384 in a
-/// `HelloRetryRequest`), and, for the two protocols that take their TLS from the store (DoQ and
-/// DoH over HTTP/3), the listener's own server TLS config agrees a classic group with a client
-/// that offers the hybrid one: X25519 in a plain full handshake for a client with X25519 before
-/// P-384, P-384 after one `HelloRetryRequest` for the library's order. quinn reports neither, so
-/// the TLS configs also run in memory against each other.
+/// a quinn client that offers it, and, for the two protocols that take their TLS from the store
+/// (DoQ and DoH over HTTP/3), the listener's own server TLS config agrees a classic group with a
+/// client that offers the hybrid one: X25519 in a plain full handshake for a client with X25519
+/// before P-384 (a browser, and this program's own clients), P-384 after one `HelloRetryRequest`
+/// for a client that is not ours and lists P-384 first (the library's default order). quinn
+/// reports neither, so the TLS configs also run in memory against each other.
 #[tokio::test]
 async fn dns_004_doq_listener_without_post_quantum_negotiates_a_classic_group() {
     let seen: Seen = Arc::default();
@@ -338,7 +350,7 @@ async fn dns_004_doq_listener_without_post_quantum_negotiates_a_classic_group() 
         let server = || store.server_config(&[alpn]).unwrap();
         let what = String::from_utf8_lossy(alpn);
         assert_eq!(
-            support::quic_negotiation(hybrid_tls(alpn, true), server()),
+            support::quic_negotiation(hybrid_tls(alpn, false), server()),
             support::Negotiated {
                 group: Some(NamedGroup::X25519),
                 client_kind: Some(HandshakeKind::Full),
@@ -346,7 +358,7 @@ async fn dns_004_doq_listener_without_post_quantum_negotiates_a_classic_group() 
             },
             "{what}, browser order"
         );
-        let library = support::quic_negotiation(hybrid_tls(alpn, false), server());
+        let library = support::quic_negotiation(hybrid_tls(alpn, true), server());
         assert_eq!(library.group, Some(NamedGroup::secp384r1), "{what}");
         assert_eq!(
             library.client_kind,

@@ -22,11 +22,11 @@ const NEEDLES: [&str; 3] = [
 /// the library's server, or the library's full group list, to test against. A file that is
 /// not here must have none. (Files whose name has `test` in it are test code and are not read.)
 const ALLOWED: [(&str, &str, usize); 4] = [
-    // The helper itself: `crypto_provider`, and the test that gives it the library's whole list.
+    // The helper itself: `crypto_provider`, and the two tests that give it the library's whole list.
     (
         "crates/wayline-net/src/tls.rs",
         "aws_lc_rs::default_provider",
-        2,
+        3,
     ),
     // Unit tests of three crates that need a plain server of the library's own.
     (

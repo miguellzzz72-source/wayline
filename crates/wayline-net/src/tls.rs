@@ -63,22 +63,40 @@ fn is_ml_kem(group: NamedGroup) -> bool {
 /// `dns_002_every_crypto_provider_comes_from_the_one_helper` keeps it so), so the switch
 /// `[node] post_quantum_key_exchange` reaches all of them.
 ///
-/// `post_quantum` on: the library's own list of key-exchange groups, the hybrid `X25519MLKEM768`
-/// first. Off: the same list without every ML-KEM group, so the classic ones stay in the provider's
-/// order (P-384, X25519, P-256: the set and order of the release that used `ring`); a `ClientHello`
-/// then carries no ML-KEM share (and a share for P-384 only) and a listener agrees a classic group
-/// even with a client that offers the hybrid one.
+/// The groups are offered in an order set here, not the library's: `post_quantum` on, the hybrid
+/// `X25519MLKEM768`, then X25519, P-256, P-384; off, the same without every ML-KEM group (X25519,
+/// P-256, P-384). That is what the release that used `ring` offered (rustls 0.23.46: X25519, P-256,
+/// P-384), and the library's default would not be: it lists P-384 before X25519, which costs a
+/// `HelloRetryRequest` against every peer that has X25519 and takes the first group of the client's
+/// list, and P-384 is the slower key exchange. A `ClientHello` carries a key share for the first
+/// group (and X25519 beside the hybrid one): off, X25519 only and no ML-KEM share; a listener agrees
+/// a classic group even with a client that offers the hybrid one.
 pub fn crypto_provider(post_quantum: bool) -> Arc<CryptoProvider> {
     let mut provider = rustls::crypto::aws_lc_rs::default_provider();
-    if !post_quantum {
-        without_ml_kem(&mut provider);
-    }
+    arrange_groups(&mut provider, post_quantum);
     Arc::new(provider)
 }
 
-/// Takes every ML-KEM key-exchange group out of `provider`, in place; the others keep their order.
-fn without_ml_kem(provider: &mut CryptoProvider) {
-    provider.kx_groups.retain(|g| !is_ml_kem(g.name()));
+/// Where a group goes in the offered order: lower first. Matched by the group's TLS identifier,
+/// never by its name; a group not listed here goes after all of these (and keeps its place among
+/// the others, the sort being stable).
+fn rank(group: NamedGroup) -> u8 {
+    match group {
+        NamedGroup::X25519MLKEM768 => 0,
+        NamedGroup::X25519 => 1,
+        NamedGroup::secp256r1 => 2,
+        NamedGroup::secp384r1 => 3,
+        _ => 4,
+    }
+}
+
+/// Sets the key-exchange groups of `provider`, in place: with `post_quantum` off every ML-KEM group
+/// goes, and the ones left are put in the order of [`rank`].
+fn arrange_groups(provider: &mut CryptoProvider, post_quantum: bool) {
+    if !post_quantum {
+        provider.kx_groups.retain(|g| !is_ml_kem(g.name()));
+    }
+    provider.kx_groups.sort_by_key(|g| rank(g.name()));
 }
 
 /// REQ: DNS-002, UPS-001 (ADR-247) — [`crypto_provider`] with the process default
@@ -260,52 +278,48 @@ pub(crate) mod tests {
         assert!(CertStore::load(fixture("a.crt"), fixture("b.key")).is_err());
     }
 
-    // REQ: DNS-002, DNS-003, DNS-004 — DoT, DoH over h2, DoQ and DoH over HTTP/3 all take their
-    // TLS from this one server config. Its first key-exchange group is the hybrid post-quantum
-    // one, and classic X25519 stays offered so a client without ML-KEM still connects.
-    #[test]
-    fn dns_002_listener_tls_prefers_the_hybrid_key_exchange() {
-        let store = CertStore::load(fixture("a.crt"), fixture("a.key")).unwrap();
-        for alpn in [&b"dot"[..], b"h2", b"doq", b"h3"] {
-            let cfg = store.server_config(&[alpn]).unwrap();
-            let groups: Vec<_> = cfg
-                .crypto_provider()
-                .kx_groups
-                .iter()
-                .map(|g| g.name())
-                .collect();
-            assert_eq!(
-                groups.first(),
-                Some(&rustls::NamedGroup::X25519MLKEM768),
-                "{groups:?}"
-            );
-            assert!(groups.contains(&rustls::NamedGroup::X25519), "{groups:?}");
-        }
-    }
-
     /// The groups of a provider, in its order.
     fn groups(p: &CryptoProvider) -> Vec<NamedGroup> {
         p.kx_groups.iter().map(|g| g.name()).collect()
     }
 
-    /// The classic groups of the library's provider, in its order.
+    /// The classic groups, in the order this program offers them (and rustls 0.23.46's `ring`
+    /// provider did): X25519 first, so a peer that has it agrees it from the first flight.
     const CLASSIC: [NamedGroup; 3] = [
-        NamedGroup::secp384r1,
         NamedGroup::X25519,
         NamedGroup::secp256r1,
+        NamedGroup::secp384r1,
     ];
 
+    /// The same with the hybrid group in front, the order with the switch on.
+    const WITH_HYBRID: [NamedGroup; 4] = [
+        NamedGroup::X25519MLKEM768,
+        NamedGroup::X25519,
+        NamedGroup::secp256r1,
+        NamedGroup::secp384r1,
+    ];
+
+    // REQ: DNS-002, DNS-003, DNS-004 — DoT, DoH over h2, DoQ and DoH over HTTP/3 all take their
+    // TLS from this one server config. Its first key-exchange group is the hybrid post-quantum
+    // one, and the classic ones stay offered, X25519 first, so a client without ML-KEM still
+    // connects.
+    #[test]
+    fn dns_002_listener_tls_prefers_the_hybrid_key_exchange() {
+        let store = CertStore::load(fixture("a.crt"), fixture("a.key")).unwrap();
+        for alpn in [&b"dot"[..], b"h2", b"doq", b"h3"] {
+            let cfg = store.server_config(&[alpn]).unwrap();
+            assert_eq!(groups(cfg.crypto_provider()), WITH_HYBRID);
+        }
+    }
+
     // REQ: DNS-002, UPS-001 (ADR-247) — the switch off removes the ML-KEM groups and only those: the
-    // classic ones stay, in the order of the provider.
+    // classic ones stay, in the order this program sets (X25519, P-256, P-384).
     #[test]
     fn dns_002_the_provider_without_post_quantum_keeps_exactly_the_classic_groups() {
         let on = groups(&crypto_provider(true));
-        assert_eq!(on.first(), Some(&NamedGroup::X25519MLKEM768), "{on:?}");
+        assert_eq!(on, WITH_HYBRID, "the order with the switch on");
         let off = groups(&crypto_provider(false));
-        assert_eq!(
-            off, CLASSIC,
-            "the classic groups of the provider, in its order"
-        );
+        assert_eq!(off, CLASSIC, "the classic groups, in the order set here");
         assert_eq!(
             off,
             on.iter()
@@ -314,6 +328,44 @@ pub(crate) mod tests {
                 .collect::<Vec<_>>(),
             "off is on without the ML-KEM groups"
         );
+    }
+
+    // REQ: DNS-002, UPS-001 (ADR-247) — the order is set by the helper, not inherited from the
+    // library (whose default lists P-384 before X25519, and which has changed that order between
+    // releases): the same groups listed in any order come out the same, and a group the helper has
+    // no place for goes last, in the order it came in.
+    #[test]
+    fn dns_002_the_group_order_is_set_by_the_helper_not_by_the_library() {
+        let library = rustls::crypto::aws_lc_rs::ALL_KX_GROUPS.to_vec();
+        let mut reversed = library.clone();
+        reversed.reverse();
+        for (what, groups_in) in [("library order", library), ("reversed", reversed)] {
+            for post_quantum in [true, false] {
+                let mut p = rustls::crypto::aws_lc_rs::default_provider();
+                p.kx_groups = groups_in.clone();
+                let others_before: Vec<_> = groups(&p)
+                    .into_iter()
+                    .filter(|g| rank(*g) == 4 && (post_quantum || !is_ml_kem(*g)))
+                    .collect();
+                arrange_groups(&mut p, post_quantum);
+                let got = groups(&p);
+                let known = if post_quantum {
+                    WITH_HYBRID.to_vec()
+                } else {
+                    CLASSIC.to_vec()
+                };
+                assert_eq!(
+                    got[..known.len()],
+                    known[..],
+                    "{what}, post_quantum={post_quantum}: the known groups, in order"
+                );
+                assert_eq!(
+                    got[known.len()..],
+                    others_before[..],
+                    "{what}, post_quantum={post_quantum}: the others last, in the order they came"
+                );
+            }
+        }
     }
 
     // REQ: DNS-002, UPS-001 (ADR-247) — every key exchange the library has that is built on ML-KEM
@@ -333,7 +385,7 @@ pub(crate) mod tests {
         ] {
             assert!(before.contains(&g), "the library has {g:?}: {before:?}");
         }
-        without_ml_kem(&mut all);
+        arrange_groups(&mut all, false);
         assert_eq!(groups(&all), CLASSIC);
     }
 

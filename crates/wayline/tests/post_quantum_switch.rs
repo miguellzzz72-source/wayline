@@ -115,8 +115,8 @@ listen = "127.0.0.1:{api}"
     Node { child, dot, log }
 }
 
-/// What a client of this program (the library's own provider, which offers the hybrid group first)
-/// agrees with the node's DoT listener: the group, once the listener answers.
+/// What a client with the library's own provider (which offers the hybrid group first and lists
+/// P-384 before X25519) agrees with the node's DoT listener: the group, once the listener answers.
 fn negotiated_group(node: &mut Node) -> NamedGroup {
     let mut roots = rustls::RootCertStore::empty();
     roots
