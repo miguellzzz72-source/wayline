@@ -134,7 +134,10 @@ fn handshake(c: &mut rustls::ClientConnection, s: &mut rustls::ServerConnection)
             return;
         }
     }
-    panic!("the handshake didn't finish");
+    assert!(
+        !c.is_handshaking() && !s.is_handshaking(),
+        "the handshake didn't finish"
+    );
 }
 
 fn name() -> ServerName<'static> {
@@ -148,11 +151,13 @@ fn clu_001_cluster_tls_with_an_earlier_key_negotiates_the_hybrid_group() {
     let mut s = rustls::ServerConnection::new(server_config(&id).unwrap()).unwrap();
     handshake(&mut c, &mut s);
     assert_eq!(
-        c.negotiated_key_exchange_group().map(|g| g.name()),
+        c.negotiated_key_exchange_group()
+            .map(rustls::crypto::SupportedKxGroup::name),
         Some(NamedGroup::X25519MLKEM768)
     );
     assert_eq!(
-        s.negotiated_key_exchange_group().map(|g| g.name()),
+        s.negotiated_key_exchange_group()
+            .map(rustls::crypto::SupportedKxGroup::name),
         Some(NamedGroup::X25519MLKEM768)
     );
 }
@@ -183,7 +188,8 @@ fn clu_001_a_peer_with_only_classic_x25519_still_joins_the_cluster_tls() {
     let mut s = rustls::ServerConnection::new(server_config(&id).unwrap()).unwrap();
     handshake(&mut c, &mut s);
     assert_eq!(
-        c.negotiated_key_exchange_group().map(|g| g.name()),
+        c.negotiated_key_exchange_group()
+            .map(rustls::crypto::SupportedKxGroup::name),
         Some(NamedGroup::X25519)
     );
 }

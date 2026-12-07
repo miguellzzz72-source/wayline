@@ -511,7 +511,8 @@ const KX_CASES: [(bool, NamedGroup); 2] = [
 ];
 
 fn group_of(c: &rustls::ClientConnection) -> Option<NamedGroup> {
-    c.negotiated_key_exchange_group().map(|g| g.name())
+    c.negotiated_key_exchange_group()
+        .map(rustls::crypto::SupportedKxGroup::name)
 }
 
 /// REQ: DNS-002 (ADR-247) — a DoT listener negotiates X25519MLKEM768 with a client that offers it
@@ -621,7 +622,8 @@ fn dns_004_quic_listeners_negotiate_the_hybrid_key_exchange_with_a_classic_fallb
                     .unwrap();
             quic_handshake(&mut c, &mut s);
             assert_eq!(
-                c.negotiated_key_exchange_group().map(|g| g.name()),
+                c.negotiated_key_exchange_group()
+                    .map(rustls::crypto::SupportedKxGroup::name),
                 Some(want),
                 "{} classic_only={classic_only}",
                 String::from_utf8_lossy(alpn)
