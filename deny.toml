@@ -1,15 +1,6 @@
 # REQ: NFR-005 — supply-chain checks. AGENTS.md rule 6: permissive licenses only (no copyleft).
 [graph]
 all-features = true
-# REQ: NFR-005 (ADR-247) — the targets Wayline is built for: the three image targets and the
-# host CI tests on. The ban on `ring` below is about what these link. Crates that only other targets
-# (Windows, wasm, Android) reach are not in the graph, so their licences and advisories are not checked.
-targets = [
-    "x86_64-unknown-linux-musl",
-    "aarch64-unknown-linux-musl",
-    "armv7-unknown-linux-musleabihf",
-    "x86_64-unknown-linux-gnu",
-]
 
 [advisories]
 version = 2
@@ -66,9 +57,10 @@ allow-wildcard-paths = true
 # REQ: NFR-005 (ADR-247) — one crypto library, `aws-lc-rs`. With two providers compiled into rustls
 # there is no default one, and every `ClientConfig::builder()` call panics; `ring` has no hybrid
 # post-quantum key exchange either. Cargo.lock still names `ring` once, for the
-# `wasm32-unknown-unknown` edge of `quinn-proto`, which the targets above leave out.
+# `wasm32-unknown-unknown` edge of `quinn-proto`, which no target we build reaches: that crate alone
+# may name it. The graph covers every target, so none of the licence and advisory checks is narrowed.
 deny = [
-    { crate = "ring", reason = "ADR-247: the TLS, QUIC and DNSSEC code runs on aws-lc-rs only" },
+    { crate = "ring", wrappers = ["quinn-proto"], reason = "ADR-247: the TLS, QUIC and DNSSEC code runs on aws-lc-rs only" },
 ]
 
 [sources]
