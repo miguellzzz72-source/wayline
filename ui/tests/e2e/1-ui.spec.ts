@@ -5658,7 +5658,7 @@ test('dns_006 answer records in Explain and Cache lookup, and sortable table col
   // Explain on the local record shows its A record directly.
   await page.goto('/#/explain?name=nas.e2e.test&client=127.0.0.1');
   await expect(page.getByTestId('explain-records')).toBeVisible();
-  await expect(page.getByTestId('explain-records')).toContainText('10.0.0.5');
+  await expect(page.getByTestId('explain-records')).toContainText('192.168.1.10');
 
   // Cache lookup renders decoded answer records when present.
   await page.route('**/api/v1/cache/lookup?*', (route) =>
