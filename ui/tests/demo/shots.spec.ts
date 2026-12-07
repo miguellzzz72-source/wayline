@@ -70,7 +70,7 @@ for (const theme of ['light', 'dark'] as const) {
     await site.page.waitForTimeout(1500);
     await site.page.screenshot({ path: `${repo}/site/assets/shots/queries-${theme}.jpg`, type: 'jpeg', quality: 80 });
     await site.page.goto('/#/queries?status=blocked');
-    await site.page.getByRole('button', { name: 'Why?' }).first().click();
+    await site.page.getByRole('button', { name: 'Explain & rule' }).first().click();
     await site.page.waitForTimeout(600);
     await site.page.screenshot({ path: `${repo}/site/assets/shots/why-${theme}.jpg`, type: 'jpeg', quality: 80 });
     await site.context.close();

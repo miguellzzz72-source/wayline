@@ -311,7 +311,7 @@
     </header>
     <main class="content">
       {#if info && !info.queryLog}
-        <div class="notice warn banner">{t('The query log is off on this node: the query log and "Why?" from history are unavailable.')}</div>
+        <div class="notice warn banner">{t('The query log is off on this node: the query log and "Explain & rule" from history are unavailable.')}</div>
       {/if}
       {#if info?.clientIpsMasked}
         {@const m = info.clientIpsMasked}
