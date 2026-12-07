@@ -775,19 +775,14 @@ fn dns_002_listener_loads_every_supported_key_format_and_handshakes() {
 // this test binary: no test here flips a global another test reads).
 
 /// A client for the test CA that offers the hybrid group first and then X25519 and P-256, the order
-/// browsers use: its key shares are the hybrid one and X25519.
+/// browsers use and the order of this program's own providers: its key shares are the hybrid one
+/// and X25519.
 fn browser_order_client_config(alpn: &[u8]) -> Arc<rustls::ClientConfig> {
     let mut roots = rustls::RootCertStore::empty();
     roots
         .add(CertificateDer::from_pem_file(fixture("ca.crt")).unwrap())
         .unwrap();
-    let mut provider = (*wayline_net::tls::crypto_provider(true)).clone();
-    provider.kx_groups.sort_by_key(|g| match g.name() {
-        NamedGroup::X25519MLKEM768 => 0,
-        NamedGroup::X25519 => 1,
-        NamedGroup::secp256r1 => 2,
-        _ => 3,
-    });
+    let provider = (*wayline_net::tls::crypto_provider(true)).clone();
     let order: Vec<_> = provider.kx_groups.iter().map(|g| g.name()).collect();
     assert_eq!(
         order,
@@ -807,12 +802,13 @@ fn browser_order_client_config(alpn: &[u8]) -> Arc<rustls::ClientConfig> {
     Arc::new(cfg)
 }
 
-/// The group a client of this program (the library's own order: hybrid, P-384, X25519, P-256) or a
-/// browser-order client gets from a listener with the switch off. A listener takes the first group
-/// of the client's list that it supports; the library's list puts P-384 before X25519, and the
-/// client sent a key share for the hybrid group and X25519 only, so that client is asked for P-384
-/// in a `HelloRetryRequest` (one more round trip, the handshake completes). A browser-order client
-/// gets X25519 from the share it sent, in a plain full handshake.
+/// The group a browser-order client (hybrid, X25519, P-256, P-384: also the order of this program's
+/// own clients) or a client in the library's default order (hybrid, P-384, X25519, P-256) gets from
+/// a listener with the switch off. A listener takes the first group of the client's list that it
+/// supports. The library's list puts P-384 before X25519 and the client sent key shares for the
+/// hybrid group and X25519 only, so that client is asked for P-384 in a `HelloRetryRequest` (one
+/// more round trip, the handshake completes). A browser-order client gets X25519 from the share it
+/// sent, in a plain full handshake.
 fn clients_of_the_switched_off_listener(
     alpn: &[u8],
 ) -> [(
@@ -840,8 +836,8 @@ fn clients_of_the_switched_off_listener(
 /// REQ: DNS-002 (ADR-247) — a DoT listener with the hybrid key exchange switched off agrees a classic
 /// group with a client that offers the hybrid one, completes the handshake and answers. A client
 /// whose list has X25519 before P-384 gets it in a plain full handshake; one in the library's
-/// order takes one `HelloRetryRequest` round trip, as it would from any server that has no hybrid
-/// group.
+/// default order (not ours) takes one `HelloRetryRequest` round trip, as it would from any server
+/// that has no hybrid group.
 #[tokio::test]
 async fn dns_002_dot_listener_without_post_quantum_negotiates_a_classic_group() {
     let store = CertStore::load_with(fixture("a.crt"), fixture("a.key"), false).unwrap();
@@ -902,8 +898,8 @@ async fn dns_003_doh_listener_without_post_quantum_negotiates_a_classic_group() 
 }
 
 /// REQ: DNS-002 (ADR-247) — a `ClientHello` built with the switch off is smaller by about the size of
-/// the ML-KEM share (1,184 bytes of key and 32 of X25519, less the P-384 share the classic
-/// group list sends first): at least 1,000 bytes.
+/// the ML-KEM share (1,184 bytes of key and 32 of X25519; the X25519 share beside it is in both):
+/// at least 1,000 bytes.
 #[test]
 fn dns_002_a_client_hello_without_post_quantum_is_smaller_by_the_ml_kem_share() {
     fn first_flight(post_quantum: bool) -> usize {

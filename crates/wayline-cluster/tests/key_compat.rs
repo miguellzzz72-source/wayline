@@ -288,43 +288,24 @@ fn cluster_negotiation(
     )
 }
 
-/// REQ: CLU-001, DNS-002 (ADR-247) — with the hybrid key exchange switched off, the cluster channel
-/// uses a classic group on either side of the switch. A client with the switch off offers no ML-KEM
-/// share (its first group is P-384 and it sends that share), so a listener with the hybrid group
-/// agrees P-384 in a plain full handshake, and so does a listener with the switch off. A client
-/// that does offer the hybrid group (the library's order: hybrid, P-384, X25519, P-256, shares for
-/// the hybrid group and X25519) meets a listener with the switch off, which takes the first of the
-/// client's groups it has, P-384, and asks for that share in a `HelloRetryRequest`: one more round
-/// trip, and the channel comes up.
+/// REQ: CLU-001, DNS-002 (ADR-247) — the cluster channel comes up in a plain full handshake, with no
+/// `HelloRetryRequest`, in all four combinations of the switch at the two ends. Both ends offer
+/// their groups in the same order (the hybrid group, if on, then X25519, P-256, P-384) and a client
+/// sends a share for its first group (X25519 beside the hybrid one), so the listener always finds
+/// a share it can take: the hybrid group when both ends have it, X25519 otherwise.
 #[test]
 fn clu_001_cluster_tls_without_post_quantum_agrees_a_classic_group() {
-    let both_off = cluster_negotiation(false, false);
-    assert_eq!(
-        both_off,
-        (
-            Some(NamedGroup::secp384r1),
-            Some(HandshakeKind::Full),
-            Some(HandshakeKind::Full)
-        )
-    );
-    let client_off = cluster_negotiation(false, true);
-    assert_eq!(
-        client_off,
-        (
-            Some(NamedGroup::secp384r1),
-            Some(HandshakeKind::Full),
-            Some(HandshakeKind::Full)
-        ),
-        "a client without the switch sends no ML-KEM share, so a listener with it takes P-384"
-    );
-    let server_off = cluster_negotiation(true, false);
-    assert_eq!(
-        server_off,
-        (
-            Some(NamedGroup::secp384r1),
-            Some(HandshakeKind::FullWithHelloRetryRequest),
-            Some(HandshakeKind::FullWithHelloRetryRequest)
-        ),
-        "a listener without the group asks a client that offers it for P-384"
-    );
+    let full = Some(HandshakeKind::Full);
+    for (client_on, server_on, group) in [
+        (true, true, NamedGroup::X25519MLKEM768),
+        (true, false, NamedGroup::X25519),
+        (false, true, NamedGroup::X25519),
+        (false, false, NamedGroup::X25519),
+    ] {
+        assert_eq!(
+            cluster_negotiation(client_on, server_on),
+            (Some(group), full, full),
+            "client on={client_on}, listener on={server_on}"
+        );
+    }
 }

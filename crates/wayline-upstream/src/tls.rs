@@ -343,8 +343,9 @@ WXE6u/9eEkWxdOzAtvbF
     }
 
     /// REQ: UPS-001, UPS-002, UPS-011 (ADR-247) — the config every outbound client (DoT, DoH over
-    /// h2, DoQ, DoH3) is built from offers the hybrid post-quantum key exchange first, and classic
-    /// X25519 after it so a server without ML-KEM still completes the handshake.
+    /// h2, DoQ, DoH3) is built from offers the hybrid post-quantum key exchange first, and the
+    /// classic groups after it, X25519 first, so a server without ML-KEM still completes the
+    /// handshake in the first flight.
     #[test]
     fn ups_001_outbound_tls_prefers_the_hybrid_key_exchange() {
         for (alpn, insecure) in [(&b"dot"[..], false), (b"h2", false), (b"doq", true)] {
@@ -362,11 +363,14 @@ WXE6u/9eEkWxdOzAtvbF
                 .map(|g| g.name())
                 .collect();
             assert_eq!(
-                groups.first(),
-                Some(&rustls::NamedGroup::X25519MLKEM768),
-                "{groups:?}"
+                groups,
+                [
+                    rustls::NamedGroup::X25519MLKEM768,
+                    rustls::NamedGroup::X25519,
+                    rustls::NamedGroup::secp256r1,
+                    rustls::NamedGroup::secp384r1
+                ]
             );
-            assert!(groups.contains(&rustls::NamedGroup::X25519), "{groups:?}");
         }
     }
 
@@ -441,8 +445,8 @@ WXE6u/9eEkWxdOzAtvbF
     }
 
     /// REQ: UPS-001, UPS-002 (ADR-247) — an outbound client made with the hybrid key exchange
-    /// switched off sends no ML-KEM share: its first group is P-384 and it sends that share, so a
-    /// server that has the hybrid group agrees P-384 in a plain full handshake; made with it on, the
+    /// switched off sends no ML-KEM share: its first group is X25519 and it sends that share, so a
+    /// server that has the hybrid group agrees X25519 in a plain full handshake; made with it on, the
     /// same server agrees the hybrid group. (The config is the one every outbound client, DoT, DoH,
     /// DoQ and DoH3, is built from.)
     #[test]
@@ -476,15 +480,15 @@ WXE6u/9eEkWxdOzAtvbF
         assert_eq!(
             groups,
             [
-                rustls::NamedGroup::secp384r1,
                 rustls::NamedGroup::X25519,
-                rustls::NamedGroup::secp256r1
+                rustls::NamedGroup::secp256r1,
+                rustls::NamedGroup::secp384r1
             ]
         );
         assert_eq!(
             negotiate(&off),
             (
-                Some(rustls::NamedGroup::secp384r1),
+                Some(rustls::NamedGroup::X25519),
                 Some(rustls::HandshakeKind::Full),
                 Some(rustls::HandshakeKind::Full)
             )
@@ -492,16 +496,16 @@ WXE6u/9eEkWxdOzAtvbF
     }
 
     /// REQ: UPS-001, UPS-002 (ADR-247) — which of our own outbound connections take a
-    /// `HelloRetryRequest`, pinned. The client's groups are, switch on: hybrid, P-384, X25519,
-    /// P-256, with key shares for the hybrid group and X25519 only; switch off (the order of the
-    /// release that used `ring`): P-384, X25519, P-256, with a share for P-384 only. A server takes
-    /// the first of the client's groups it has. So with the switch on, a server that has P-384 and
-    /// no hybrid group (an earlier node of a cluster, a classic-only server that honours the
-    /// client's order) answers with one retry for P-384, and the connection comes up; a server limited
-    /// to X25519 or P-256 needs none; with the switch off, a server that has P-384 needs none and one
-    /// that has X25519 or P-256 but not P-384 costs one retry. The handshake always completes.
+    /// `HelloRetryRequest`, pinned. The client's groups are, switch on: hybrid, X25519, P-256,
+    /// P-384, with key shares for the hybrid group and X25519 only; switch off (the order of the
+    /// release that used `ring`): X25519, P-256, P-384, with a share for X25519 only. A server takes
+    /// the first of the client's groups it has. So against any peer that has X25519 the connection
+    /// completes in the first flight, with the hybrid group when both ends have it and X25519
+    /// otherwise; a peer that has no X25519 (P-256 only, P-384 only) answers with one retry for
+    /// the group it has, and the connection comes up. The condition for no retry is a peer that has
+    /// a group the client sent a share for.
     #[test]
-    fn ups_001_outbound_clients_take_one_retry_with_a_peer_that_has_p384_and_no_hybrid() {
+    fn ups_001_outbound_clients_take_a_retry_only_from_a_peer_without_x25519() {
         use rustls::HandshakeKind::{Full, FullWithHelloRetryRequest as Retry};
         use rustls::NamedGroup::{X25519, X25519MLKEM768, secp256r1, secp384r1};
         let build = |on: bool| {
@@ -523,22 +527,27 @@ WXE6u/9eEkWxdOzAtvbF
         };
         assert_eq!(
             order(&build(true)),
-            [X25519MLKEM768, secp384r1, X25519, secp256r1],
+            [X25519MLKEM768, X25519, secp256r1, secp384r1],
             "the order with the switch on"
         );
         assert_eq!(
             order(&build(false)),
-            [secp384r1, X25519, secp256r1],
+            [X25519, secp256r1, secp384r1],
             "the order with the switch off"
         );
         // A fresh client config for every case: a config remembers, per server name, the group
         // the server agreed last time and leads with its share the next time (see below).
-        let classic = [secp384r1, X25519, secp256r1];
+        let classic = [X25519, secp256r1, secp384r1];
         // Switch on.
         assert_eq!(
+            negotiate_with(&build(true), None),
+            (Some(X25519MLKEM768), Some(Full), Some(Full)),
+            "a server with the hybrid group: it, and no retry"
+        );
+        assert_eq!(
             negotiate_with(&build(true), Some(&classic)),
-            (Some(secp384r1), Some(Retry), Some(Retry)),
-            "a server that has P-384 and no hybrid group: one retry"
+            (Some(X25519), Some(Full), Some(Full)),
+            "a server that has X25519 and no hybrid group (a node of the earlier release): none"
         );
         assert_eq!(
             negotiate_with(&build(true), Some(&[X25519])),
@@ -550,28 +559,38 @@ WXE6u/9eEkWxdOzAtvbF
             (Some(secp256r1), Some(Retry), Some(Retry)),
             "a server limited to P-256 has no share to take: one retry"
         );
+        assert_eq!(
+            negotiate_with(&build(true), Some(&[secp384r1])),
+            (Some(secp384r1), Some(Retry), Some(Retry)),
+            "a server limited to P-384: one retry"
+        );
         // Switch off.
         assert_eq!(
-            negotiate_with(&build(false), Some(&classic)),
-            (Some(secp384r1), Some(Full), Some(Full)),
-            "a server that has P-384: none"
+            negotiate_with(&build(false), None),
+            (Some(X25519), Some(Full), Some(Full)),
+            "a server with the hybrid group: X25519, and no retry"
         );
         assert_eq!(
-            negotiate_with(&build(false), Some(&[X25519, secp256r1])),
-            (Some(X25519), Some(Retry), Some(Retry)),
-            "a server without P-384 asks for X25519: one retry"
+            negotiate_with(&build(false), Some(&[secp256r1, secp384r1])),
+            (Some(secp256r1), Some(Retry), Some(Retry)),
+            "a server without X25519 takes the first of the client's groups it has: one retry"
+        );
+        assert_eq!(
+            negotiate_with(&build(false), Some(&[secp384r1])),
+            (Some(secp384r1), Some(Retry), Some(Retry)),
+            "a server limited to P-384: one retry"
         );
         // The retry is paid once per config and server name: the in-memory session store of the
         // client config keeps the group the server agreed, and the next connection leads with its
         // share. (The same config against a server that took the other group pays again.)
         let kept = build(true);
         assert_eq!(
-            negotiate_with(&kept, Some(&classic)).1,
+            negotiate_with(&kept, Some(&[secp384r1])).1,
             Some(Retry),
             "the first connection"
         );
         assert_eq!(
-            negotiate_with(&kept, Some(&classic)),
+            negotiate_with(&kept, Some(&[secp384r1])),
             (Some(secp384r1), Some(Full), Some(Full)),
             "the second connection to the same name: no retry"
         );
