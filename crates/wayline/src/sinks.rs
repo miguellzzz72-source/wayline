@@ -378,13 +378,13 @@ fn syslog_tls(c: &SinkConfig) -> Result<Arc<rustls::ClientConfig>, String> {
                 .map_err(|e| format!("{}: {e}", f.as_str()))?;
         }
     }
-    let cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::aws_lc_rs::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .map_err(|e| e.to_string())?
-    .with_root_certificates(roots)
-    .with_no_client_auth();
+    // REQ: DNS-002, UPS-001 (ADR-247) — the provider comes from the one helper (the process
+    // default for the hybrid post-quantum key exchange).
+    let cfg = rustls::ClientConfig::builder_with_provider(wayline_net::tls::process_provider())
+        .with_safe_default_protocol_versions()
+        .map_err(|e| e.to_string())?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
     Ok(Arc::new(cfg))
 }
 
