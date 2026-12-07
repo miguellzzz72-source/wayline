@@ -258,4 +258,32 @@ mod tests {
             "b6fc4c620b67d95f953a5c1c1230aaab5db5a1b0"
         );
     }
+
+    /// REQ: CLU-003, NFR-005 — known answers for the three object kinds, as an independent SHA-1
+    /// computes them over `<kind> <len>\0<data>`: the empty blob, a tree with one entry, and a
+    /// commit of that tree.
+    #[test]
+    fn clu_003_object_ids_known_answers() {
+        assert_eq!(
+            oid(Kind::Blob, b""),
+            "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"
+        );
+        let mut tree = b"100644 f\0".to_vec();
+        for pair in "b6fc4c620b67d95f953a5c1c1230aaab5db5a1b0"
+            .as_bytes()
+            .chunks(2)
+        {
+            let hex = std::str::from_utf8(pair).unwrap_or("00");
+            tree.push(u8::from_str_radix(hex, 16).unwrap_or(0));
+        }
+        assert_eq!(
+            oid(Kind::Tree, &tree),
+            "42bb57d1e79cc0af4c2af35480fd5ca001630afc"
+        );
+        let commit = b"tree 42bb57d1e79cc0af4c2af35480fd5ca001630afc\nauthor A <a@example.com> 1700000000 +0000\ncommitter A <a@example.com> 1700000000 +0000\n\nmsg\n";
+        assert_eq!(
+            oid(Kind::Commit, commit),
+            "de54549ebe9d8a7ff5c8181621f770cadedebd4e"
+        );
+    }
 }

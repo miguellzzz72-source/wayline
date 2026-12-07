@@ -287,4 +287,67 @@ mod tests {
             "truncated: no panic, no key"
         );
     }
+
+    /// A throwaway P-256 certificate (the one the DoT and DoH listener tests serve).
+    const KNOWN_CERT: &str = "-----BEGIN CERTIFICATE-----
+MIIBuzCCAWCgAwIBAgIUdNm6hy/WdnfjrruufrVJuiPCu/cwCgYIKoZIzj0EAwIw
+HjEcMBoGA1UEAwwTVGVsbHRhbGVETlMgdGVzdCBDQTAgFw0yNjEwMDQxNTIwNDda
+GA8yMTI2MDkxMDE1MjA0N1owEzERMA8GA1UEAwwIZG5zLnRlc3QwWTATBgcqhkjO
+PQIBBggqhkjOPQMBBwNCAARIUj5ZnKaFoLT9WaTAuErqM9ReorjxcVi19NT5IY7D
+/JsKxvkkOX97RigW5JQlvZ1w5tfPZjpXHQBDnACGiLw6o4GEMIGBMB8GA1UdEQQY
+MBaCCGRucy50ZXN0ggoqLmRucy50ZXN0MAkGA1UdEwQCMAAwEwYDVR0lBAwwCgYI
+KwYBBQUHAwEwHQYDVR0OBBYEFDTLn2XGLbbZVifCypNG4v8BTH4rMB8GA1UdIwQY
+MBaAFOVp5G80clcyr0xn5UTG6C44w+QlMAoGCCqGSM49BAMCA0kAMEYCIQDuuemX
+wgVL8XwORZJHeKew/0IlymhQIFqegJ012nALNgIhAJjtAx3N9gHGKskon5bWBciV
+WXE6u/9eEkWxdOzAtvbF
+-----END CERTIFICATE-----
+";
+
+    /// REQ: UPS-011, UPS-003 — known answers: the SPKI pin and the TBS hash of a fixed
+    /// certificate, computed outside this project (SHA-256 of the DER parts), so a change of
+    /// hash implementation can't change what an operator's pins mean.
+    #[test]
+    fn ups_011_pin_and_tbs_hash_known_answers() {
+        use rustls::pki_types::pem::PemObject;
+        let der = CertificateDer::from_pem_slice(KNOWN_CERT.as_bytes()).unwrap();
+        assert_eq!(
+            spki_pin(der.as_ref()).as_deref(),
+            Some("BWyx5bcsMmYgLUIe9n/jljErT/ovXd7ZBGbvTicOvNc=")
+        );
+        let want = "bcd4424b9c07e2259e4835506910dcbdc873ae83782a702e9d73516b543a0926";
+        let got: String = tbs_hash(der.as_ref())
+            .unwrap()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        assert_eq!(got, want);
+    }
+
+    /// REQ: UPS-001, UPS-002, UPS-011 (ADR-247) — the config every outbound client (DoT, DoH over
+    /// h2, DoQ, DoH3) is built from offers the hybrid post-quantum key exchange first, and classic
+    /// X25519 after it so a server without ML-KEM still completes the handshake.
+    #[test]
+    fn ups_001_outbound_tls_prefers_the_hybrid_key_exchange() {
+        for (alpn, insecure) in [(&b"dot"[..], false), (b"h2", false), (b"doq", true)] {
+            let cfg = client_config(
+                &TlsOptions::default(),
+                &UpstreamTls::default(),
+                &[alpn],
+                insecure,
+            )
+            .unwrap();
+            let groups: Vec<_> = cfg
+                .crypto_provider()
+                .kx_groups
+                .iter()
+                .map(|g| g.name())
+                .collect();
+            assert_eq!(
+                groups.first(),
+                Some(&rustls::NamedGroup::X25519MLKEM768),
+                "{groups:?}"
+            );
+            assert!(groups.contains(&rustls::NamedGroup::X25519), "{groups:?}");
+        }
+    }
 }

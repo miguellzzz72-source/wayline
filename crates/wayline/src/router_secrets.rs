@@ -1096,6 +1096,21 @@ mod tests {
         serde_json::from_value(v).unwrap()
     }
 
+    /// REQ: API-002, NFR-005 — the names of stored router secrets come from the system's random
+    /// source: 16 lowercase hex digits, and two draws differ.
+    #[test]
+    fn api_002_random_names_are_hex_and_differ() {
+        let (a, b) = (random_hex().unwrap(), random_hex().unwrap());
+        for t in [&a, &b] {
+            assert_eq!(t.len(), 16, "{t}");
+            assert!(
+                t.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f')),
+                "{t}"
+            );
+        }
+        assert_ne!(a, b);
+    }
+
     fn tmp(tag: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("wayline-secrets-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);

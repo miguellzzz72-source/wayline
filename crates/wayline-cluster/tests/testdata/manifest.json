@@ -1,0 +1,1 @@
+{"cluster_id":"kat","epoch":2,"seq":7,"created_ms":1700000000000,"primary":"node-a","config":{"name":"","hash":"","bytes":0},"filter":null,"nodes":[],"authority":"","base":null,"emergency":false,"failover":"","source":null,"schema":0,"ca_bundle":""}

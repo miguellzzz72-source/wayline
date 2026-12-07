@@ -186,3 +186,54 @@ async fn dns_004_doh3_get_post_client_ids_and_errors() {
     );
     server.shutdown().await;
 }
+
+/// REQ: DNS-004 (ADR-247) — a client whose crypto provider offers classic X25519 for the key
+/// exchange and nothing else (a peer without ML-KEM) still connects over HTTP/3 and is answered.
+#[tokio::test]
+async fn dns_004_doh3_answers_a_client_with_classic_x25519_only() {
+    let seen: Seen = Arc::default();
+    let store = CertStore::load(fixture("a.crt"), fixture("a.key")).unwrap();
+    let server = Doh3Server::bind(
+        &Doh3Config::new("127.0.0.1:0".parse().unwrap(), store),
+        Arc::new(handler(Arc::clone(&seen))),
+    )
+    .unwrap();
+    let mut roots = rustls::RootCertStore::empty();
+    roots
+        .add(CertificateDer::from_pem_file(fixture("ca.crt")).unwrap())
+        .unwrap();
+    let usual = rustls::ClientConfig::builder()
+        .with_root_certificates(roots.clone())
+        .with_no_client_auth();
+    let mut provider = (**usual.crypto_provider()).clone();
+    provider
+        .kx_groups
+        .retain(|g| g.name() == rustls::NamedGroup::X25519);
+    assert_eq!(provider.kx_groups.len(), 1);
+    let mut tls = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    tls.alpn_protocols = vec![b"h3".to_vec()];
+    let mut ep = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+    ep.set_default_client_config(quinn::ClientConfig::new(Arc::new(
+        QuicClientConfig::try_from(tls).unwrap(),
+    )));
+    let conn = ep
+        .connect(server.local_addr(), "tablet.dns.test")
+        .unwrap()
+        .await
+        .unwrap();
+    let (mut driver, mut send) = h3::client::new(h3_quinn::Connection::new(conn))
+        .await
+        .unwrap();
+    tokio::spawn(async move {
+        let _ = std::future::poll_fn(|cx| driver.poll_close(cx)).await;
+    });
+    let get = format!("/dns-query?dns={}", b64url(&query()));
+    let (st, body) = request(&mut send, "GET", &get, None, None).await;
+    assert_eq!(st, 200);
+    assert_eq!(&body[body.len() - 4..], &[1, 2, 3, 4]);
+    server.shutdown().await;
+}
