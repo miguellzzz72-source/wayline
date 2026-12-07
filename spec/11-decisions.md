@@ -5111,3 +5111,25 @@ REQ: API-002, API-010, API-011, FLT-005, CLU-003.
 **Verification:** `wayline-upstream`: `obs_011_health_tracks_winning_answers_independently_of_attempts`; `wayline-api`: `obs_003_query_row_upstream_is_omitted_when_none_and_roundtrips`, `api_001_committed_openapi`; `wayline`: `obs_011_metrics_include_upstream_won_total`.
 
 REQ: OBS-001, OBS-003, OBS-011, API-005.
+
+## ADR-245 — Query log one-click Allow and clearer Explain & rule label (Proposed)
+
+**Context:** GitHub issue #151 (follow-up to #121). In the Query log, every row had a single **Why?** button that opens the explanation drawer together with the quick-rule form and cache card. Operators reported two friction points: (1) **Why?** did not indicate that quick-rule creation lives behind it, and (2) unblocking a falsely blocked domain from the Query log required opening the drawer and filling out the quick-rule form.
+
+**Decision:**
+1. **Rename the Query log row action from `Why?` to `Explain & rule`.** Update the Query log row button, drawer heading, and empty-state/banner references on the Rules page and main shell so the label communicates both inspection and quick-rule creation. The separate device-identity evidence button (`IdentityLine.svelte`) remains `Why?`.
+2. **Add a one-click `Allow` button on blocked rows for operators.** On rows with `status === "blocked"` when the signed-in user has the `operator` (or `admin`) role, render a compact **Allow** button right next to **Explain & rule** (keeping **Explain & rule** first). Clicking **Allow** creates a global quick allow rule (`action = "allow"`, `domain = row.name`, `devices = []`, `groups = []`, no expiry, note `"Allowed from query log"`), immediately marks matching blocked rows for that domain as **Allowed**, and displays a confirmation banner with one-click **Undo** (deleting the created rule) and a link to **Quick rules**.
+3. **Why global scope for one-click Allow:** A query-log row's address may be an unconfigured IP, a shared proxy address (`byClientId`), or an ephemeral Kubernetes pod IP, so auto-scoping a one-click rule to the row's address can fail validation or silently apply to the wrong clients. Operators who want a device-scoped, group-scoped, or temporary rule use **Explain & rule** right beside it.
+
+**Alternatives considered:**
+- *Scoping one-click Allow to the row's client IP.* Fails or misbehaves for unconfigured IPs, proxy/client-ID rows, and Kubernetes pods.
+- *Adding a confirmation modal before one-click Allow.* Defeats the one-click goal; an inline **Undo** button makes accidental clicks immediately reversible instead.
+
+**Consequences:**
+- Operators can unblock a domain from the Query log in a single click and undo it in one click if needed.
+- Both new and experienced users immediately see that quick rules live under **Explain & rule**.
+- No DNS hot-path or API schema changes.
+
+**Verification:** `ui` E2E (`flt_005 one-click Allow and Undo on a blocked query log row`, plus updated `Explain & rule` selectors across `1-ui.spec.ts` and `10-quick-rule-mac.spec.ts`), `npm run check`, `npm run check:i18n`, `npm run build`.
+
+REQ: FLT-005, FLT-013, API-005.

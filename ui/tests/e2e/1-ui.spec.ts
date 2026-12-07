@@ -197,7 +197,7 @@ test('query log finds the blocked query and explains it', async () => {
     await expect(page.locator('table.log tbody tr').first()).toContainText('blocked', { timeout: 2000 });
   }).toPass({ timeout: 20_000 });
   await expect(page.locator('table.log tbody tr').first()).toContainText('e2e-block');
-  await page.getByRole('button', { name: 'Why?' }).first().click();
+  await page.getByRole('button', { name: 'Explain & rule' }).first().click();
   const drawer = page.getByRole('dialog');
   await expect(drawer).toContainText('e2e-block');
   await expect(drawer).toContainText('★');
@@ -1646,7 +1646,7 @@ test('api_011 explain says when a group sends its questions to its own upstream 
 test('flt_005 quick rule: allow for 1 hour from the query log', async () => {
   expect(await query('ads.e2e.test')).toBe(0); // blocked: 0.0.0.0
   await page.goto('/#/queries?status=blocked&name=ads.e2e.test&match=exact');
-  await page.getByRole('button', { name: 'Why?' }).first().click();
+  await page.getByRole('button', { name: 'Explain & rule' }).first().click();
   const form = page.getByTestId('quick-rule-form');
   await expect(form.getByRole('textbox', { name: 'Domain' })).toHaveValue('ads.e2e.test');
   await expect(form.getByRole('combobox', { name: 'Duration' })).toHaveValue('60');
@@ -4617,11 +4617,11 @@ async function whyDrawerFor(client: string, shows: string, name = 'ads.e2e.test'
   await page.goto(`/#/queries?client=${client}&name=${name}&match=exact`);
   await expect(async () => {
     await page.reload();
-    await expect(page.getByRole('button', { name: 'Why?' }).first()).toBeVisible({ timeout: 2000 });
+    await expect(page.getByRole('button', { name: 'Explain & rule' }).first()).toBeVisible({ timeout: 2000 });
     await expect(page.locator('table.log tbody')).toContainText(shows, { timeout: 2000 });
   }).toPass({ timeout: 20_000 });
   opts.before?.();
-  await page.getByRole('button', { name: 'Why?' }).first().click();
+  await page.getByRole('button', { name: 'Explain & rule' }).first().click();
   return page.getByTestId('quick-rule-form');
 }
 
@@ -5026,14 +5026,14 @@ test('flt_005_quick_rule_viewer_why_drawer_asks_no_device_list', async ({ browse
     await vp.getByRole('button', { name: 'Sign in' }).click();
     await expect(vp.getByRole('heading', { name: 'Dashboard' })).toBeVisible({ timeout: 30_000 });
     await vp.goto('http://127.0.0.1:18054/#/queries?client=127.0.0.39&name=ads.e2e.test&match=exact');
-    await expect(vp.getByRole('button', { name: 'Why?' }).first()).toBeVisible({ timeout: 20_000 });
+    await expect(vp.getByRole('button', { name: 'Explain & rule' }).first()).toBeVisible({ timeout: 20_000 });
     const lists: string[] = [];
     vp.on('request', (r) => {
       // REQ: FLT-005, FLT-006 (issue #95) — nor for the address's identity, which only the form's MAC hint reads.
       const path = new URL(r.url()).pathname;
       if (path === '/api/v1/clients' || path.endsWith('/identity')) lists.push(r.url());
     });
-    await vp.getByRole('button', { name: 'Why?' }).first().click();
+    await vp.getByRole('button', { name: 'Explain & rule' }).first().click();
     await expect(vp.getByText('Explains how this query would be handled now')).toBeVisible();
     await expect(vp.getByTestId('quick-rule-form')).toHaveCount(0); // a viewer makes no rules
     await vp.waitForTimeout(500); // a request the drawer would still make would have been made
@@ -5476,7 +5476,7 @@ async function idDrawer(p: Page) {
   });
   await p.route('**/api/v1/queries?**', (route) => route.fulfill({ json: idPage([ID_ROW]) }));
   await p.goto('http://127.0.0.1:18054/#/queries');
-  await p.getByRole('button', { name: 'Why?' }).first().click();
+  await p.getByRole('button', { name: 'Explain & rule' }).first().click();
   return asked;
 }
 
@@ -5575,5 +5575,79 @@ test('flt_005 a viewer sees no quick rule form on the Why drawer of a client ID 
     expect(asked, 'a viewer is asked for neither').toEqual([]);
   } finally {
     await ctx.close();
+  }
+});
+
+// REQ: FLT-005 (ADR-245, GitHub issue #151) — one-click Allow on a blocked query log row creates a
+// global allow rule with inline confirmation and one-click Undo.
+test('flt_005 one-click Allow and Undo on a blocked query log row', async () => {
+  await removeRules();
+  await page.goto('/#/queries?status=blocked&name=ads.e2e.test&match=exact');
+  const allowBtn = page.getByTestId('quick-allow').first();
+  await expect(allowBtn).toBeVisible();
+  await allowBtn.click();
+  await expect(page.getByTestId('quick-allowed').first()).toBeVisible();
+  const notice = page.getByTestId('quick-allow-notice');
+  await expect(notice).toBeVisible();
+  expect((await rulesNow()).some((r) => r.action === 'allow' && r.devices.length === 0 && r.groups.length === 0)).toBe(true);
+  await notice.getByRole('button', { name: 'Undo' }).click();
+  await expect(notice).toBeHidden();
+  expect(await rulesNow()).toEqual([]);
+});
+
+// REQ: OBS-003 (ADR-244, GitHub issue #161) — multi-day query log shows day separators, respects
+// the chosen display timezone, and displays the winning upstream.
+test('obs_003 query log day separators, timezone selector, and winning upstream', async () => {
+  await page.route('**/api/v1/queries?*', (route) =>
+    route.fulfill({
+      json: {
+        items: [
+          {
+            time: '2026-12-06T23:30:00.123Z',
+            tsUnixMicros: 1796599800123000,
+            client: '192.168.1.20',
+            name: 'example.com',
+            qtype: 'A',
+            status: 'forwarded',
+            rcode: 'NOERROR',
+            proto: 'udp',
+            upstream: 'quad9',
+            totalMs: 12.3,
+            upstreamMs: 11.8,
+            responseBytes: 64,
+            answers: 1,
+          },
+          {
+            time: '2026-12-05T10:15:00.456Z',
+            tsUnixMicros: 1796465700456000,
+            client: '192.168.1.20',
+            name: 'example.org',
+            qtype: 'A',
+            status: 'forwarded',
+            rcode: 'NOERROR',
+            proto: 'udp',
+            upstream: 'cloudflare',
+            totalMs: 8.1,
+            upstreamMs: 7.5,
+            responseBytes: 64,
+            answers: 1,
+          },
+        ],
+        scanned: { segments: 1, blocksRead: 1, blocksTotal: 1, rowsScanned: 2 },
+      },
+    }),
+  );
+  try {
+    await page.goto('/#/queries');
+    await expect(page.getByTestId('day-sep')).toHaveCount(2);
+    await expect(page.getByTestId('row-upstream').first()).toHaveText('quad9');
+    await page.getByTestId('qlog-tz').selectOption('UTC');
+    await expect(page.locator('table.log tbody tr:not(.day-sep)').first()).toContainText('23:30:00.123');
+    await page.getByTestId('qlog-tz').selectOption('Europe/Amsterdam');
+    // 23:30 UTC in December is 00:30 CET the next day.
+    await expect(page.locator('table.log tbody tr:not(.day-sep)').first()).toContainText('00:30:00.123');
+    await page.getByTestId('qlog-tz').selectOption('');
+  } finally {
+    await page.unroute('**/api/v1/queries?*');
   }
 });

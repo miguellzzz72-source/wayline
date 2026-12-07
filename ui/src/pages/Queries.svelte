@@ -35,7 +35,11 @@
   const liveText = { open: t('streaming'), connecting: t('connecting'), retrying: t('retrying') };
   const nodeTip = t('The cluster node that answered');
   const upstreamTip = t('The upstream whose answer was used');
-  const whyText = t('Why?');
+  // REQ: FLT-005, FLT-013 (ADR-245, GitHub issue #151) — name tells operators both actions behind it.
+  const whyText = t('Explain & rule');
+  const allowText = t('Allow');
+  const allowingText = t('Allowing…');
+  const allowedText = t('Allowed');
   const localTz = browserTz();
   const tzZones = ianaTimeZones();
   const PAGE = 100;
@@ -381,6 +385,49 @@
   }
 
   const maxMs = $derived(Math.max(1, ...rows.map((r) => r.totalMs)));
+  const canOperate = $derived(can('operator'));
+  // REQ: FLT-005 (ADR-245, GitHub issue #151) — one-click global Allow on blocked rows, with inline
+  // status feedback and one-click Undo.
+  let allowBusy = $state<Record<string, boolean>>({});
+  let allowedIds = $state<Record<string, string>>({});
+  let allowNotice = $state<{ domain: string; id: string; text: string } | null>(null);
+  let allowError = $state<unknown>(null);
+
+  async function quickAllow(domain: string) {
+    if (allowBusy[domain] || allowedIds[domain]) return;
+    allowBusy = { ...allowBusy, [domain]: true };
+    allowError = null;
+    const id = `r-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+    try {
+      const c = await api.putRule(id, {
+        action: 'allow',
+        domain,
+        devices: [],
+        groups: [],
+        note: 'Allowed from query log',
+      });
+      allowedIds = { ...allowedIds, [domain]: id };
+      allowNotice = { domain, id, text: c.impact ?? t('Allowed {domain} for everyone.', { domain }) };
+    } catch (e) {
+      allowError = e;
+    } finally {
+      allowBusy = { ...allowBusy, [domain]: false };
+    }
+  }
+
+  async function undoQuickAllow(domain: string, id: string) {
+    allowError = null;
+    try {
+      await api.deleteRule(id);
+      const next = { ...allowedIds };
+      delete next[domain];
+      allowedIds = next;
+      if (allowNotice?.id === id) allowNotice = null;
+    } catch (e) {
+      allowError = e;
+    }
+  }
+
   // REQ: OBS-003 (ADR-244, GitHub issue #161) — day separator rows appear whenever the loaded
   // rows span more than one calendar day in the active display timezone.
   const rowDays = $derived(rows.map((r) => logDayKey(r.time, displayTz.value)));
@@ -515,6 +562,17 @@
   </form>
 
   <ErrorNote {error} />
+  <ErrorNote error={allowError} />
+  {#if allowNotice}
+    <!-- REQ: FLT-005 (ADR-245, GitHub issue #151) — confirmation with Undo and link to Quick rules. -->
+    <div class="notice ok small row" role="status" data-testid="quick-allow-notice">
+      <span>{allowNotice.text}</span>
+      <span class="spacer"></span>
+      <button type="button" class="link" onclick={() => allowNotice && undoQuickAllow(allowNotice.domain, allowNotice.id)}>{t('Undo')}</button>
+      <a href="#/rules">{t('Quick rules')}</a>
+      <button type="button" class="link" onclick={() => (allowNotice = null)}>{t('Dismiss')}</button>
+    </div>
+  {/if}
 
   <section class="card">
     {#if rows.length === 0 && !loading}
@@ -562,7 +620,26 @@
                     <span class="up" style:width={`${(r.upstreamMs / maxMs) * 100}%`}></span>
                   </div>
                 </td>
-                <td><button class="link" onclick={() => explain(r)}>{whyText}</button></td>
+                <td class="nowrap">
+                  <span class="row-actions">
+                    <button class="link" onclick={() => explain(r)}>{whyText}</button>
+                    {#if canOperate && r.status === 'blocked'}
+                      {#if allowedIds[r.name]}
+                        <span class="badge ok" data-testid="quick-allowed">{allowedText}</span>
+                      {:else}
+                        <button
+                          type="button"
+                          class="small"
+                          data-testid="quick-allow"
+                          disabled={!!allowBusy[r.name]}
+                          title={t('Allow {name} for everyone', { name: r.name })}
+                          aria-label={t('Allow {name}', { name: r.name })}
+                          onclick={() => quickAllow(r.name)}
+                        >{allowBusy[r.name] ? allowingText : allowText}</button>
+                      {/if}
+                    {/if}
+                  </span>
+                </td>
               </tr>
             {/each}
           </tbody>
@@ -586,7 +663,7 @@
 </div>
 
 {#if why}
-  <Drawer title={t('Why: {name}', { name: why.name })} onclose={() => (why = null)}>
+  <Drawer title={t('Explain & rule: {name}', { name: why.name })} onclose={() => (why = null)}>
     <ErrorNote error={whyError} />
     {#if why.byClientId}
       <!-- REQ: FLT-005, OBS-001 (ADR-231) — no explanation (the address may be a proxy's: the row says the device has a
@@ -730,6 +807,11 @@
   }
   .nowrap {
     white-space: nowrap;
+  }
+  .row-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
   }
   .name {
     word-break: break-all;
