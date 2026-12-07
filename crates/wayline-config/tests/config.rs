@@ -148,6 +148,38 @@ fn ops_005_env_override_bad_value_names_variable() {
     assert_eq!(errs[0].path, "cache.max_ttl (from WAYLINE_CACHE_MAX_TTL)");
 }
 
+/// REQ: DNS-002, UPS-001, OPS-005 (ADR-247) — `[node] post_quantum_key_exchange` is on unless it is
+/// set to `false`, in the file or in the environment (`WAYLINE_POST_QUANTUM_KEY_EXCHANGE`, as every
+/// `[node]` key); a value that isn't a boolean is an error at the key.
+#[test]
+fn dns_002_post_quantum_key_exchange_defaults_on_and_false_parses() {
+    assert!(Config::default().node.post_quantum_key_exchange);
+    assert!(load_str("").unwrap().config.node.post_quantum_key_exchange);
+    assert!(
+        load_str("[node]\npost_quantum_key_exchange = true\n")
+            .unwrap()
+            .config
+            .node
+            .post_quantum_key_exchange
+    );
+    let off = load_str("[node]\npost_quantum_key_exchange = false\n").unwrap();
+    assert!(!off.config.node.post_quantum_key_exchange);
+    assert!(
+        !off.warnings
+            .iter()
+            .any(|w| w.contains("post_quantum") || w.contains("post-quantum")),
+        "an operator's choice is not a config warning: {:?}",
+        off.warnings
+    );
+    let from_env = Loader::new()
+        .env([("WAYLINE_POST_QUANTUM_KEY_EXCHANGE", "false")])
+        .load()
+        .unwrap();
+    assert!(!from_env.config.node.post_quantum_key_exchange);
+    let errs = load_str("[node]\npost_quantum_key_exchange = \"no\"\n").unwrap_err();
+    assert_eq!(paths(&errs), vec!["node.post_quantum_key_exchange"]);
+}
+
 #[test]
 fn ops_005_env_override_invalid_enum_is_reported() {
     let errs = Loader::new()

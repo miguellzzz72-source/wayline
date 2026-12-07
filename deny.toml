@@ -54,6 +54,14 @@ ignore = true
 multiple-versions = "warn"
 wildcards = "deny"
 allow-wildcard-paths = true
+# REQ: NFR-005 (ADR-247) — one crypto library, `aws-lc-rs`. With two providers compiled into rustls
+# there is no default one, and every `ClientConfig::builder()` call panics; `ring` has no hybrid
+# post-quantum key exchange either. Cargo.lock still names `ring` once, for the
+# `wasm32-unknown-unknown` edge of `quinn-proto`, which no target we build reaches: that crate alone
+# may name it. The graph covers every target, so none of the licence and advisory checks is narrowed.
+deny = [
+    { crate = "ring", wrappers = ["quinn-proto"], reason = "ADR-247: the TLS, QUIC and DNSSEC code runs on aws-lc-rs only" },
+]
 
 [sources]
 unknown-registry = "deny"

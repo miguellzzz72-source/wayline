@@ -203,13 +203,13 @@ fn tls(extra: &[CertificateDer<'static>]) -> Result<tokio_rustls::TlsConnector, 
     for c in extra {
         roots.add(c.clone()).map_err(|e| e.to_string())?;
     }
-    let cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .map_err(|e| e.to_string())?
-    .with_root_certificates(roots)
-    .with_no_client_auth();
+    // REQ: DNS-002, UPS-001 (ADR-247) — the provider comes from the one helper (the process
+    // default for the hybrid post-quantum key exchange).
+    let cfg = rustls::ClientConfig::builder_with_provider(wayline_net::tls::process_provider())
+        .with_safe_default_protocol_versions()
+        .map_err(|e| e.to_string())?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
     Ok(tokio_rustls::TlsConnector::from(Arc::new(cfg)))
 }
 

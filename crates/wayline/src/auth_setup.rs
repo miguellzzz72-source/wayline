@@ -278,9 +278,9 @@ fn request_key(dir: &Path) -> io::Result<[u8; 32]> {
     }
     let mut key = [0u8; 32];
     let mut tag = [0u8; 8];
-    let random = ring::rand::SystemRandom::new();
-    ring::rand::SecureRandom::fill(&random, &mut key)
-        .and_then(|()| ring::rand::SecureRandom::fill(&random, &mut tag))
+    let random = aws_lc_rs::rand::SystemRandom::new();
+    aws_lc_rs::rand::SecureRandom::fill(&random, &mut key)
+        .and_then(|()| aws_lc_rs::rand::SecureRandom::fill(&random, &mut tag))
         .map_err(|_| io::Error::other("the system's random source failed"))?;
     let tmp = file.with_file_name(format!(".request-key.{}.tmp", crypto::hex(&tag)));
     let mut f = std::fs::OpenOptions::new()

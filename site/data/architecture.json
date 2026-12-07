@@ -178,7 +178,7 @@
     { "group": "Runtime and networking", "items": [
       { "name": "tokio", "crate": "tokio", "why": "Async runtime for TCP, TLS, HTTP and upstream work; the UDP fast path runs on its own threads." },
       { "name": "socket2", "crate": "socket2", "why": "SO_REUSEPORT and other socket options for one socket per worker." },
-      { "name": "rustls", "crate": "rustls", "why": "TLS for DoT, DoH, upstreams and the cluster channel, without OpenSSL." },
+      { "name": "rustls", "crate": "rustls", "why": "TLS for DoT, DoH, upstreams and the cluster channel, without OpenSSL; its aws-lc-rs provider adds the hybrid post-quantum key exchange (X25519MLKEM768)." },
       { "name": "hyper / h2", "crate": "hyper", "why": "HTTP/2 for DoH and the cluster channel." },
       { "name": "mimalloc", "crate": "mimalloc", "why": "A fast allocator for the control plane; the hot path barely allocates." },
       { "name": "arc-swap", "crate": "arc-swap", "why": "Readers of the snapshot and policy tables never lock; a swap is one pointer store." }

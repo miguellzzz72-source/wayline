@@ -298,6 +298,7 @@
         "drain_delay_secs": 0,
         "maintenance_default_secs": 3600,
         "name": "",
+        "post_quantum_key_exchange": true,
         "role": "all",
         "workers": 0
       }
@@ -2676,6 +2677,11 @@
           "type": "string",
           "default": "",
           "pattern": "^[^\\u0000-\\u001F\\u007F-\\u009F]*$"
+        },
+        "post_quantum_key_exchange": {
+          "description": "REQ: DNS-002, UPS-001 (ADR-247) — offer the hybrid post-quantum key exchange\n(`X25519MLKEM768`) first in every TLS and QUIC handshake of this node: its DoT, DoH, DoQ\nand DoH3 listeners, the API's HTTPS port, the cluster channel, and everything it dials\n(encrypted upstreams, list downloads, the update check, webhooks, router consoles, mail and\nsyslog over TLS). A peer that doesn't know it still connects with a classic group (X25519,\nP-256 or P-384). The hybrid hello is about 1.2 KiB larger, and a network device that\ncannot take a hello of that size drops such connections: set `false` to take every ML-KEM\ngroup out, so the node uses classic groups only. The cost: the keys of a recorded session\nare not protected against a later decryption by a quantum computer. Node-local (never\nreplicated), read once at start-up: a change takes effect after a restart.",
+          "type": "boolean",
+          "default": true
         },
         "role": {
           "description": "Process role.",

@@ -378,13 +378,13 @@ fn syslog_tls(c: &SinkConfig) -> Result<Arc<rustls::ClientConfig>, String> {
                 .map_err(|e| format!("{}: {e}", f.as_str()))?;
         }
     }
-    let cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .map_err(|e| e.to_string())?
-    .with_root_certificates(roots)
-    .with_no_client_auth();
+    // REQ: DNS-002, UPS-001 (ADR-247) — the provider comes from the one helper (the process
+    // default for the hybrid post-quantum key exchange).
+    let cfg = rustls::ClientConfig::builder_with_provider(wayline_net::tls::process_provider())
+        .with_safe_default_protocol_versions()
+        .map_err(|e| e.to_string())?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
     Ok(Arc::new(cfg))
 }
 
@@ -750,6 +750,29 @@ async fn post(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// REQ: OBS-010 (ADR-247) — a `tls://` syslog collector is dialed with a config whose first
+    /// key-exchange group is the hybrid post-quantum one, with classic X25519 after it.
+    #[test]
+    fn obs_010_syslog_tls_prefers_the_hybrid_key_exchange() {
+        let c: SinkConfig = toml::from_str(
+            "name = \"syslog/1\"\ntype = \"syslog\"\naddress = \"tls://collector.test:6514\"\n",
+        )
+        .unwrap();
+        let cfg = syslog_tls(&c).unwrap();
+        let groups: Vec<_> = cfg
+            .crypto_provider()
+            .kx_groups
+            .iter()
+            .map(|g| g.name())
+            .collect();
+        assert_eq!(
+            groups.first(),
+            Some(&rustls::NamedGroup::X25519MLKEM768),
+            "{groups:?}"
+        );
+        assert!(groups.contains(&rustls::NamedGroup::X25519), "{groups:?}");
+    }
 
     /// REQ: OBS-010 — RFC 5424 framing: PRI from facility and severity, version 1, host,
     /// app name, the event as the message.

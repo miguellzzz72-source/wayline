@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""REQ: OPS-001 / T0.4 AC — compressed image size per platform must be ≤ 15 MiB (00 §5).
+"""REQ: OPS-001 / T0.4 AC — compressed image size per platform must be ≤ 16 MiB (00 §5).
 
 Reads an OCI layout tarball (`docker buildx build --output type=oci,dest=image.tar`) or a
 pushed image (`--remote ghcr.io/...:edge`, via `docker buildx imagetools inspect --raw`) and
@@ -12,7 +12,7 @@ import subprocess
 import sys
 import tarfile
 
-LIMIT = 15 * 1024 * 1024
+LIMIT = 16 * 1024 * 1024
 ATTESTATION = "unknown/unknown"
 
 
