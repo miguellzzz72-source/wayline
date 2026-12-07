@@ -4,13 +4,18 @@
 //! `wayline_net::tls::crypto_provider` (the guard test
 //! `dns_002_every_crypto_provider_comes_from_the_one_helper` keeps it so). The helper's process
 //! default is set here, once, when a command that reads the configuration starts (`run`, and the
-//! `cluster` and `lists fetch` commands, which dial out), before anything binds or connects. The
-//! helper fixes that default at the first provider it builds, so a provider built before `apply`
-//! is reported ([`apply`]), not silently different. The setting is node-local and a change takes a
-//! restart (the reload lists `[node]` among the settings that wait for one,
-//! `restart_only_changes`).
+//! `cluster` and `lists fetch` commands, which dial out), before anything binds or connects;
+//! `self-update` (by hand, and as the root update service) reads the default files best effort
+//! ([`apply_from_files`]). The commands that talk to something else (`ctl`, `mcp`,
+//! `support-package`, `import technitium`) and every process that applies nothing use the built-in
+//! default, hybrid on; the helper fixes that default at the first provider it builds, so a
+//! provider built before `apply` is reported ([`apply`]), not silently different. The setting is
+//! node-local and a change takes a restart (the reload lists `[node]` among the settings that wait
+//! for one, `restart_only_changes`).
 
-use wayline_config::Config;
+use std::path::PathBuf;
+
+use wayline_config::{Config, Loader};
 use tracing::{error, warn};
 
 /// What the configuration says: `true` offers the hybrid post-quantum key exchange (the default),
@@ -28,6 +33,31 @@ pub(crate) fn apply(cfg: &Config) {
         wayline_net::tls::set_process_post_quantum,
         wayline_net::tls::process_post_quantum,
     );
+}
+
+/// [`apply`] for a command that dials out from the node's host and loads no configuration for
+/// itself (`wayline self-update` and the root update service's run of it): reads the files (and
+/// the environment, as `run` does) and applies what they say. Read-only and best effort: a missing
+/// or broken file changes nothing and the command goes on with the built-in default (hybrid on),
+/// so the command never fails on the configuration.
+pub(crate) fn apply_from_files(files: &[PathBuf]) {
+    apply_from_files_with(files, apply);
+}
+
+/// [`apply_from_files`] with what is done with the configuration given; whether the files were read.
+fn apply_from_files_with(files: &[PathBuf], then: impl FnOnce(&Config)) -> bool {
+    match files
+        .iter()
+        .fold(Loader::new(), Loader::file)
+        .process_env()
+        .load()
+    {
+        Ok(loaded) => {
+            then(&loaded.config);
+            true
+        }
+        Err(_) => false,
+    }
 }
 
 /// [`apply`] with the setter and the reader given, so a test can see what the configuration hands
@@ -170,6 +200,114 @@ mod tests {
         assert!(!post_quantum(&config(
             "[node]\npost_quantum_key_exchange = false\n"
         )));
+    }
+
+    /// What `apply_from_files_with` hands over for these file contents, and whether it read them.
+    fn from_files(contents: &[&str]) -> (Option<bool>, bool) {
+        let dir = tempfile::tempdir().unwrap();
+        let files: Vec<PathBuf> = contents
+            .iter()
+            .enumerate()
+            .map(|(i, text)| {
+                let p = dir.path().join(format!("{i}.toml"));
+                std::fs::write(&p, text).unwrap();
+                p
+            })
+            .collect();
+        let got = Cell::new(None);
+        let read = apply_from_files_with(&files, |cfg| got.set(Some(post_quantum(cfg))));
+        (got.get(), read)
+    }
+
+    // REQ: DNS-002, UPS-001 (ADR-247) — `self-update` reads the setting from the default files, and
+    // never fails on them: a file that says off hands over off, one that says nothing hands over on,
+    // and a missing, unparsable or invalid file hands over nothing, so the command keeps the
+    // built-in default.
+    #[test]
+    fn dns_002_the_update_command_reads_the_setting_and_survives_a_broken_file() {
+        assert_eq!(
+            from_files(&["[node]\npost_quantum_key_exchange = false\n"]),
+            (Some(false), true)
+        );
+        assert_eq!(from_files(&["# nothing set\n"]), (Some(true), true));
+        assert_eq!(
+            from_files(&["[node]\npost_quantum_key_exchange = true\n"]),
+            (Some(true), true)
+        );
+        assert_eq!(
+            from_files(&["[node\npost_quantum_key_exchange = false\n"]),
+            (None, false),
+            "not TOML"
+        );
+        assert_eq!(
+            from_files(&["[node]\npost_quantum_key_exchange = \"no\"\n"]),
+            (None, false),
+            "a value of the wrong type"
+        );
+        // No file at all (a host with no configuration): the same as the defaults, on.
+        let got = Cell::new(None);
+        assert!(apply_from_files_with(&[], |cfg| got.set(Some(post_quantum(cfg)))));
+        assert_eq!(got.get(), Some(true));
+        // A path that does not exist: not read, nothing handed over.
+        let got = Cell::new(None);
+        assert!(!apply_from_files_with(
+            &[PathBuf::from("/nonexistent/wayline.toml")],
+            |cfg| got.set(Some(post_quantum(cfg)))
+        ));
+        assert_eq!(got.get(), None);
+    }
+
+    // REQ: DNS-002, UPS-001 (ADR-247) — `self-update`, by hand and as the root update service,
+    // applies the setting before it builds a client, and the other short-lived commands do not read
+    // it (they use the built-in default, which `docs/running.md` and ADR-247 say). A source-order
+    // check on `main.rs`: it shows the call is there, first, in both branches of the command's
+    // arm, and that the commands the docs list as using the default do not call `apply`; it does
+    // not run the command or show what a handshake offers.
+    #[test]
+    fn dns_002_self_update_applies_the_setting_before_it_dials() {
+        let main = include_str!("main.rs");
+        let arm = main.find("Command::SelfUpdate {");
+        assert!(arm.is_some(), "the SelfUpdate arm is in main.rs");
+        let arm = &main[arm.unwrap()..];
+        let arm = &arm[..arm.find("Command::Import {").unwrap_or(arm.len())];
+        // The arm is `if let Some(request) = request { <service> } else { <by hand> }`.
+        let halves = arm.split_once("} else {");
+        assert!(halves.is_some(), "the arm has the two branches");
+        let (service, by_hand) = halves.unwrap();
+        for (text, call, dial) in [
+            (service, "run_update_request(", "root update service"),
+            (by_hand, "run_self_update(", "by hand"),
+        ] {
+            let at = text.find(call);
+            assert!(at.is_some(), "the {dial} branch calls {call}");
+            let before = &text[..at.unwrap()];
+            assert_eq!(
+                before.matches("update_tls_setting()").count(),
+                1,
+                "the {dial} branch applies the setting, once, before {call}"
+            );
+        }
+        let helper = main.find("fn update_tls_setting() {");
+        assert!(helper.is_some(), "the helper exists");
+        let helper = &main[helper.unwrap()..];
+        let helper = &helper[..helper.find("\n}\n").unwrap_or(helper.len())];
+        assert!(
+            helper.contains("tls_policy::apply_from_files(&config_files(Vec::new()))"),
+            "it applies the default files' setting: {helper}"
+        );
+        // The commands documented as using the built-in default do not apply anything.
+        for (start, end) in [
+            ("fn run_ctl(", "fn run_mcp("),
+            ("fn run_import_technitium(", "fn run_import_pihole("),
+        ] {
+            let from = main.find(start).unwrap_or(0);
+            let body = &main[from..];
+            let body = &body[..body.find(end).unwrap_or(body.len())];
+            assert!(
+                !body.contains("tls_policy::"),
+                "`{start}` is documented as using the built-in default"
+            );
+        }
     }
 
     // REQ: DNS-002, UPS-001 (ADR-247) — what the start-up says for each pair of the configured value

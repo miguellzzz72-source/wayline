@@ -807,13 +807,16 @@ fn main() -> ExitCode {
             to,
             request,
             result,
-        } => Ok(match request {
-            Some(request) => {
-                // REQ: OPS-014 (ADR-182) — the root update service's lines go to its journal.
-                init_journal_logging();
-                run_update_request(&request, &result, restart)
-            }
-            None => run_self_update(channel, check, restart, to),
+        } => Ok(if let Some(request) = request {
+            // REQ: OPS-014 (ADR-182) — the root update service's lines go to its journal.
+            init_journal_logging();
+            // REQ: DNS-002, UPS-001 (ADR-247) — both runs of this command dial GitHub, so both
+            // follow the node's setting: see `update_tls_setting`.
+            update_tls_setting();
+            run_update_request(&request, &result, restart)
+        } else {
+            update_tls_setting();
+            run_self_update(channel, check, restart, to)
         }),
         Command::Import { command } => Ok(run_import(command)),
         Command::Backup { command } => Ok(run_backup(command)),
@@ -1341,6 +1344,17 @@ fn health(url: &str) -> Result<(), String> {
         b"200" => Ok(()),
         code => Err(format!("status {}", String::from_utf8_lossy(code))),
     }
+}
+
+/// REQ: DNS-002, UPS-001 (ADR-247) — `self-update` (by hand, and as the root update service) takes
+/// no `--config`, so it reads the files `wayline run` would by default (`WAYLINE_CONFIG`, else
+/// /etc/wayline/wayline.toml; the unit's `-c` is that path), read-only and best effort: a missing
+/// or broken file leaves the built-in default (hybrid on), because an update is what you run when
+/// the configuration is broken. The file is root-owned and the node can't write it
+/// (`install.sh`: 0640 root:wayline), so the root service takes no setting from a less
+/// privileged party; it takes nothing from the request file either.
+fn update_tls_setting() {
+    tls_policy::apply_from_files(&config_files(Vec::new()));
 }
 
 fn run_self_update(
