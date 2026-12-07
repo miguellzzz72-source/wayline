@@ -5,3 +5,7 @@
 # the image ships (crates/wayline-store/tests/sqlite_build.rs checks it).
 [env]
 LIBSQLITE3_FLAGS = "-USQLITE_ENABLE_FTS3 -USQLITE_ENABLE_FTS3_PARENTHESIS -USQLITE_ENABLE_FTS5 -USQLITE_ENABLE_RTREE -USQLITE_ENABLE_DBSTAT_VTAB"
+# REQ: NFR-005 (ADR-247) — `aws-lc-sys` links an AWS-LC it finds installed on the build host unless
+# told not to (`builder/main.rs`, `AWS_LC_SYS_USE_SYSTEM`). `0` makes every build, the image's, CI's
+# and a developer's, compile the version in Cargo.lock.
+AWS_LC_SYS_USE_SYSTEM = "0"

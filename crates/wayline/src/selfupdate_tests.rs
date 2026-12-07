@@ -457,3 +457,17 @@ fn ops_004_only_text_file_busy_is_tried_again() {
     });
     assert_eq!(calls, 3);
 }
+
+/// REQ: OPS-004, NFR-005 — known answers for the checksum a downloaded binary is compared with
+/// (FIPS 180 test inputs, so no build's own hash is the reference).
+#[test]
+fn ops_004_sha256_known_answers() {
+    assert_eq!(
+        sha256_hex(b"abc"),
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
+    assert_eq!(
+        sha256_hex(b""),
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    );
+}

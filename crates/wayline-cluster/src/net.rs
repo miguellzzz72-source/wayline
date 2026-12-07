@@ -83,8 +83,10 @@ const MESH_EVERY: Duration = Duration::from_secs(3);
 #[cfg(test)]
 const MESH_EVERY: Duration = Duration::from_millis(100);
 
+/// REQ: CLU-001, DNS-002 (ADR-247) — the crypto provider of the cluster channel, from the one
+/// helper that applies `[node] post_quantum_key_exchange` (the process default, set at start-up).
 fn provider() -> Arc<CryptoProvider> {
-    Arc::new(rustls::crypto::ring::default_provider())
+    wayline_net::tls::process_provider()
 }
 
 /// REQ: CLU-005 (ADR-154) — the decision behind [`Cluster::defers_to_git_node`], on plain
@@ -198,7 +200,16 @@ fn roots(ca_pem: &str) -> Result<RootCertStore, String> {
 /// The listener's TLS: our chain (node + CA, so joiners can pin the CA), client certificates
 /// from the cluster CA verified when presented (the join route takes none).
 pub fn server_config(id: &Identity) -> Result<Arc<ServerConfig>, String> {
-    let p = provider();
+    server_config_using(id, provider())
+}
+
+/// REQ: CLU-001, DNS-002 (ADR-247) — [`server_config`] with the hybrid post-quantum key exchange
+/// on or off, whatever the process default is.
+pub fn server_config_with(id: &Identity, post_quantum: bool) -> Result<Arc<ServerConfig>, String> {
+    server_config_using(id, wayline_net::tls::crypto_provider(post_quantum))
+}
+
+fn server_config_using(id: &Identity, p: Arc<CryptoProvider>) -> Result<Arc<ServerConfig>, String> {
     let verifier =
         WebPkiClientVerifier::builder_with_provider(Arc::new(roots(&id.ca_pem)?), Arc::clone(&p))
             .allow_unauthenticated()
@@ -218,7 +229,17 @@ pub fn server_config(id: &Identity) -> Result<Arc<ServerConfig>, String> {
 
 /// Our TLS as a member dialing a peer: present our certificate, trust the cluster CA.
 pub fn client_config(id: &Identity) -> Result<Arc<ClientConfig>, String> {
-    let mut cfg = ClientConfig::builder_with_provider(provider())
+    client_config_using(id, provider())
+}
+
+/// REQ: CLU-001, DNS-002 (ADR-247) — [`client_config`] with the hybrid post-quantum key exchange
+/// on or off, whatever the process default is.
+pub fn client_config_with(id: &Identity, post_quantum: bool) -> Result<Arc<ClientConfig>, String> {
+    client_config_using(id, wayline_net::tls::crypto_provider(post_quantum))
+}
+
+fn client_config_using(id: &Identity, p: Arc<CryptoProvider>) -> Result<Arc<ClientConfig>, String> {
+    let mut cfg = ClientConfig::builder_with_provider(p)
         .with_safe_default_protocol_versions()
         .map_err(|e| e.to_string())?
         .with_root_certificates(roots(&id.ca_pem)?)
@@ -246,8 +267,8 @@ struct BootstrapCa {
 }
 
 fn bootstrap_proof(secret: &str, nonce: &str, ca_fp_hex: &str) -> String {
-    let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, secret.as_bytes());
-    let tag = ring::hmac::sign(&key, format!("{nonce}:{ca_fp_hex}").as_bytes());
+    let key = aws_lc_rs::hmac::Key::new(aws_lc_rs::hmac::HMAC_SHA256, secret.as_bytes());
+    let tag = aws_lc_rs::hmac::sign(&key, format!("{nonce}:{ca_fp_hex}").as_bytes());
     crate::pki::hex(tag.as_ref())
 }
 
@@ -373,7 +394,7 @@ impl ServerCertVerifier for PinnedCa {
     ) -> Result<ServerCertVerified, rustls::Error> {
         let ca = intermediates
             .iter()
-            .find(|c| ring::digest::digest(&ring::digest::SHA256, c).as_ref() == self.fp)
+            .find(|c| aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, c).as_ref() == self.fp)
             .ok_or_else(|| {
                 rustls::Error::General("the server's CA doesn't match the join token".into())
             })?;
