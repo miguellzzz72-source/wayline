@@ -315,11 +315,14 @@ WXE6u/9eEkWxdOzAtvbF
             Some("BWyx5bcsMmYgLUIe9n/jljErT/ovXd7ZBGbvTicOvNc=")
         );
         let want = "bcd4424b9c07e2259e4835506910dcbdc873ae83782a702e9d73516b543a0926";
-        let got: String = tbs_hash(der.as_ref())
+        let got = tbs_hash(der.as_ref())
             .unwrap()
             .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect();
+            .fold(String::new(), |mut hex, b| {
+                use std::fmt::Write as _;
+                write!(hex, "{b:02x}").unwrap();
+                hex
+            });
         assert_eq!(got, want);
     }
 
