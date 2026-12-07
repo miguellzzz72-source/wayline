@@ -278,3 +278,80 @@ async fn dns_004_doq_answers_a_client_with_classic_x25519_only() {
         }
     );
 }
+
+/// A client TLS config that offers the hybrid group first, with the library's own group order
+/// (hybrid, P-384, X25519, P-256) or, with `browser_order`, hybrid, X25519, P-256, P-384.
+fn hybrid_tls(alpn: &[u8], browser_order: bool) -> Arc<rustls::ClientConfig> {
+    let mut roots = rustls::RootCertStore::empty();
+    roots
+        .add(CertificateDer::from_pem_file(fixture("ca.crt")).unwrap())
+        .unwrap();
+    let mut provider = (*wayline_net::tls::crypto_provider(true)).clone();
+    if browser_order {
+        provider.kx_groups.sort_by_key(|g| match g.name() {
+            NamedGroup::X25519MLKEM768 => 0,
+            NamedGroup::X25519 => 1,
+            NamedGroup::secp256r1 => 2,
+            _ => 3,
+        });
+    }
+    assert_eq!(
+        provider.kx_groups.first().map(|g| g.name()),
+        Some(NamedGroup::X25519MLKEM768)
+    );
+    let mut tls = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    tls.alpn_protocols = vec![alpn.to_vec()];
+    Arc::new(tls)
+}
+
+/// REQ: DNS-004 (ADR-247) — a DoQ listener with the hybrid key exchange switched off still answers
+/// a quinn client that offers it (the library's own order, which is asked for P-384 in a
+/// `HelloRetryRequest`), and, for the two protocols that take their TLS from the store (DoQ and
+/// DoH over HTTP/3), the listener's own server TLS config agrees a classic group with a client
+/// that offers the hybrid one: X25519 in a plain full handshake for a client with X25519 before
+/// P-384, P-384 after one `HelloRetryRequest` for the library's order. quinn reports neither, so
+/// the TLS configs also run in memory against each other.
+#[tokio::test]
+async fn dns_004_doq_listener_without_post_quantum_negotiates_a_classic_group() {
+    let seen: Seen = Arc::default();
+    let store = CertStore::load_with(fixture("a.crt"), fixture("a.key"), false).unwrap();
+    let s = DoqServer::bind(
+        &DoqConfig::new("127.0.0.1:0".parse().unwrap(), Arc::clone(&store)),
+        Arc::new(handler(Arc::clone(&seen))),
+    )
+    .unwrap();
+    let conn = client()
+        .connect(s.local_addr(), "kids.dns.test")
+        .unwrap()
+        .await
+        .unwrap();
+    let r = ask(&conn, 0).await.unwrap();
+    assert_eq!(&r[r.len() - 4..], &[1, 2, 3, 4]);
+    drop(conn);
+    s.shutdown().await;
+
+    for alpn in [&b"doq"[..], b"h3"] {
+        let server = || store.server_config(&[alpn]).unwrap();
+        let what = String::from_utf8_lossy(alpn);
+        assert_eq!(
+            support::quic_negotiation(hybrid_tls(alpn, true), server()),
+            support::Negotiated {
+                group: Some(NamedGroup::X25519),
+                client_kind: Some(HandshakeKind::Full),
+                server_kind: Some(HandshakeKind::Full),
+            },
+            "{what}, browser order"
+        );
+        let library = support::quic_negotiation(hybrid_tls(alpn, false), server());
+        assert_eq!(library.group, Some(NamedGroup::secp384r1), "{what}");
+        assert_eq!(
+            library.client_kind,
+            Some(HandshakeKind::FullWithHelloRetryRequest),
+            "{what}: the P-384 share the listener asks for"
+        );
+    }
+}

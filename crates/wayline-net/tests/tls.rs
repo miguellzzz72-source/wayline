@@ -767,3 +767,168 @@ fn dns_002_listener_loads_every_supported_key_format_and_handshakes() {
         assert!(!c.is_handshaking(), "{name}");
     }
 }
+
+// ---- The switch that turns the hybrid key exchange off (`[node] post_quantum_key_exchange`). ----
+//
+// The listeners are made from a store loaded with `CertStore::load_with(.., false)`, which is what
+// the process default does for the stores the binary loads (the process default is never set in
+// this test binary: no test here flips a global another test reads).
+
+/// A client for the test CA that offers the hybrid group first and then X25519 and P-256, the order
+/// browsers use: its key shares are the hybrid one and X25519.
+fn browser_order_client_config(alpn: &[u8]) -> Arc<rustls::ClientConfig> {
+    let mut roots = rustls::RootCertStore::empty();
+    roots
+        .add(CertificateDer::from_pem_file(fixture("ca.crt")).unwrap())
+        .unwrap();
+    let mut provider = (*wayline_net::tls::crypto_provider(true)).clone();
+    provider.kx_groups.sort_by_key(|g| match g.name() {
+        NamedGroup::X25519MLKEM768 => 0,
+        NamedGroup::X25519 => 1,
+        NamedGroup::secp256r1 => 2,
+        _ => 3,
+    });
+    let order: Vec<_> = provider.kx_groups.iter().map(|g| g.name()).collect();
+    assert_eq!(
+        order,
+        [
+            NamedGroup::X25519MLKEM768,
+            NamedGroup::X25519,
+            NamedGroup::secp256r1,
+            NamedGroup::secp384r1
+        ]
+    );
+    let mut cfg = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    cfg.alpn_protocols = vec![alpn.to_vec()];
+    Arc::new(cfg)
+}
+
+/// The group a client of this program (the library's own order: hybrid, P-384, X25519, P-256) or a
+/// browser-order client gets from a listener with the switch off. A listener takes the first group
+/// of the client's list that it supports; the library's list puts P-384 before X25519, and the
+/// client sent a key share for the hybrid group and X25519 only, so that client is asked for P-384
+/// in a `HelloRetryRequest` (one more round trip, the handshake completes). A browser-order client
+/// gets X25519 from the share it sent, in a plain full handshake.
+fn clients_of_the_switched_off_listener(
+    alpn: &[u8],
+) -> [(
+    &'static str,
+    Arc<rustls::ClientConfig>,
+    NamedGroup,
+    HandshakeKind,
+); 2] {
+    [
+        (
+            "browser order",
+            browser_order_client_config(alpn),
+            NamedGroup::X25519,
+            HandshakeKind::Full,
+        ),
+        (
+            "library order",
+            pq_client_config(alpn, false),
+            NamedGroup::secp384r1,
+            HandshakeKind::FullWithHelloRetryRequest,
+        ),
+    ]
+}
+
+/// REQ: DNS-002 (ADR-247) — a DoT listener with the hybrid key exchange switched off agrees a classic
+/// group with a client that offers the hybrid one, completes the handshake and answers. A client
+/// whose list has X25519 before P-384 gets it in a plain full handshake; one in the library's
+/// order takes one `HelloRetryRequest` round trip, as it would from any server that has no hybrid
+/// group.
+#[tokio::test]
+async fn dns_002_dot_listener_without_post_quantum_negotiates_a_classic_group() {
+    let store = CertStore::load_with(fixture("a.crt"), fixture("a.key"), false).unwrap();
+    let mut cfg = TcpConfig::new("127.0.0.1:0".parse().unwrap());
+    cfg.transport = Transport::Dot;
+    cfg.tls = Some(store);
+    let server = TcpServer::bind(cfg, Arc::new(handler(Seen::default()))).unwrap();
+    for (what, client, want, kind) in clients_of_the_switched_off_listener(b"dot") {
+        assert_eq!(
+            client.crypto_provider().kx_groups.first().map(|g| g.name()),
+            Some(NamedGroup::X25519MLKEM768),
+            "{what}: the client offers the hybrid group first"
+        );
+        let tcp = TcpStream::connect(server.local_addr()).await.unwrap();
+        let name = ServerName::try_from("kids-tablet.dns.test".to_owned()).unwrap();
+        let mut s = tokio_rustls::TlsConnector::from(client)
+            .connect(name, tcp)
+            .await
+            .unwrap();
+        assert_eq!(group_of(s.get_ref().1), Some(want), "{what}");
+        assert_eq!(s.get_ref().1.handshake_kind(), Some(kind), "{what}");
+        let r = dot_exchange(&mut s, 31).await;
+        assert_eq!(u16::from_be_bytes([r[0], r[1]]), 31, "{what}");
+    }
+    server.shutdown().await;
+}
+
+/// REQ: DNS-003 (ADR-247) — the same for the DoH listener over HTTP/2.
+#[tokio::test]
+async fn dns_003_doh_listener_without_post_quantum_negotiates_a_classic_group() {
+    let store = CertStore::load_with(fixture("a.crt"), fixture("a.key"), false).unwrap();
+    let cfg = DohConfig::new("127.0.0.1:0".parse().unwrap(), store);
+    let server = DohServer::bind(cfg, Arc::new(handler(Seen::default()))).unwrap();
+    let addr = server.socket_addr().unwrap();
+    for (what, client, want, kind) in clients_of_the_switched_off_listener(b"h2") {
+        let tcp = TcpStream::connect(addr).await.unwrap();
+        let name = ServerName::try_from("dns.test".to_owned()).unwrap();
+        let tls = tokio_rustls::TlsConnector::from(client)
+            .connect(name, tcp)
+            .await
+            .unwrap();
+        assert_eq!(group_of(tls.get_ref().1), Some(want), "{what}");
+        assert_eq!(tls.get_ref().1.handshake_kind(), Some(kind), "{what}");
+        let (mut c, conn) =
+            hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(tls))
+                .await
+                .unwrap();
+        tokio::spawn(conn);
+        let req = hyper::Request::get(format!(
+            "https://dns.test/dns-query?dns={}",
+            b64url(&query(32))
+        ))
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+        assert_eq!(send(&mut c, req).await.0, 200, "{what}");
+    }
+    server.shutdown().await;
+}
+
+/// REQ: DNS-002 (ADR-247) — a `ClientHello` built with the switch off is smaller by about the size of
+/// the ML-KEM share (1,184 bytes of key and 32 of X25519, less the P-384 share the classic
+/// group list sends first): at least 1,000 bytes.
+#[test]
+fn dns_002_a_client_hello_without_post_quantum_is_smaller_by_the_ml_kem_share() {
+    fn first_flight(post_quantum: bool) -> usize {
+        let cfg = rustls::ClientConfig::builder_with_provider(wayline_net::tls::crypto_provider(
+            post_quantum,
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(rustls::RootCertStore::empty())
+        .with_no_client_auth();
+        let mut c = rustls::ClientConnection::new(
+            Arc::new(cfg),
+            ServerName::try_from("dns.test".to_owned()).unwrap(),
+        )
+        .unwrap();
+        let mut flight = Vec::new();
+        while c.wants_write() {
+            c.write_tls(&mut flight).unwrap();
+        }
+        flight.len()
+    }
+    let (on, off) = (first_flight(true), first_flight(false));
+    assert!(
+        on >= off + 1000,
+        "the hybrid hello is {on} bytes, the classic-only one {off}"
+    );
+    assert!(on > 1200, "the hybrid hello carries the ML-KEM share: {on}");
+}
