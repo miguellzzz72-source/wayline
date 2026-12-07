@@ -257,3 +257,74 @@ fn clu_001_keys_made_by_this_build_keep_the_ring_layout() {
     // And they are different keys, not a constant.
     assert_ne!(pkcs8_der(&ca.key_pem), pkcs8_der(&node.key_pem));
 }
+
+/// What a handshake between `client_on` and `server_on` agreed: the group and the two kinds.
+fn cluster_negotiation(
+    client_on: bool,
+    server_on: bool,
+) -> (
+    Option<NamedGroup>,
+    Option<HandshakeKind>,
+    Option<HandshakeKind>,
+) {
+    use wayline_cluster::net::{client_config_with, server_config_with};
+    let id = identity();
+    let mut c =
+        rustls::ClientConnection::new(client_config_with(&id, client_on).unwrap(), name()).unwrap();
+    let mut s = rustls::ServerConnection::new(server_config_with(&id, server_on).unwrap()).unwrap();
+    handshake(&mut c, &mut s);
+    let group = |g: Option<&'static dyn rustls::crypto::SupportedKxGroup>| {
+        g.map(rustls::crypto::SupportedKxGroup::name)
+    };
+    assert_eq!(
+        group(c.negotiated_key_exchange_group()),
+        group(s.negotiated_key_exchange_group()),
+        "both ends agree"
+    );
+    (
+        group(c.negotiated_key_exchange_group()),
+        c.handshake_kind(),
+        s.handshake_kind(),
+    )
+}
+
+/// REQ: CLU-001, DNS-002 (ADR-247) — with the hybrid key exchange switched off, the cluster channel
+/// uses a classic group on either side of the switch. A client with the switch off offers no ML-KEM
+/// share (its first group is P-384 and it sends that share), so a listener with the hybrid group
+/// agrees P-384 in a plain full handshake, and so does a listener with the switch off. A client
+/// that does offer the hybrid group (the library's order: hybrid, P-384, X25519, P-256, shares for
+/// the hybrid group and X25519) meets a listener with the switch off, which takes the first of the
+/// client's groups it has, P-384, and asks for that share in a `HelloRetryRequest`: one more round
+/// trip, and the channel comes up.
+#[test]
+fn clu_001_cluster_tls_without_post_quantum_agrees_a_classic_group() {
+    let both_off = cluster_negotiation(false, false);
+    assert_eq!(
+        both_off,
+        (
+            Some(NamedGroup::secp384r1),
+            Some(HandshakeKind::Full),
+            Some(HandshakeKind::Full)
+        )
+    );
+    let client_off = cluster_negotiation(false, true);
+    assert_eq!(
+        client_off,
+        (
+            Some(NamedGroup::secp384r1),
+            Some(HandshakeKind::Full),
+            Some(HandshakeKind::Full)
+        ),
+        "a client without the switch sends no ML-KEM share, so a listener with it takes P-384"
+    );
+    let server_off = cluster_negotiation(true, false);
+    assert_eq!(
+        server_off,
+        (
+            Some(NamedGroup::secp384r1),
+            Some(HandshakeKind::FullWithHelloRetryRequest),
+            Some(HandshakeKind::FullWithHelloRetryRequest)
+        ),
+        "a listener without the group asks a client that offers it for P-384"
+    );
+}
