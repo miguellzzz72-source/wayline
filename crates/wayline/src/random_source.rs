@@ -99,7 +99,20 @@ mod tests {
         let end = run.find("\nfn run_lists");
         assert!(end.is_some(), "run() ends before run_lists");
         let run = &run[..end.unwrap()];
-        let at = |needle: &str| run.find(needle);
+        // Where `needle` is first used in code: a comment that names it (an old one, left behind
+        // when the call moved) is not the call.
+        let at = |needle: &str| {
+            let mut offset = 0;
+            for line in run.split_inclusive('\n') {
+                if !line.trim_start().starts_with("//")
+                    && let Some(i) = line.find(needle)
+                {
+                    return Some(offset + i);
+                }
+                offset += line.len();
+            }
+            None
+        };
         let check = at("random_source::check()");
         assert!(check.is_some(), "run() calls random_source::check()");
         let check = check.unwrap();
