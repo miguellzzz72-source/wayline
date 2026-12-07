@@ -312,7 +312,16 @@ service:
 The controller (or the `allInOne` pod) then gets a service-account token and a ClusterRole that
 can only `get`, `list`, and `watch` pods and namespaces. Resolver pods get no token. The
 controller sends the workload table to every node in the cluster (a Pi included, so it names
-the rows it ships), and the nodes ask for it again every minute. The chart also sends
+the rows it ships), and the nodes ask for it again every minute. A resolver pod that starts
+(a rollout, a restart, a new node) answers queries at once but reports ready only once the
+table is in (`/readyz` says `workloads_pending`, after `syncing`; it asks for the table every 2
+seconds meanwhile): until then a pod's address is no workload, and its queries would land in the
+group of the network or site the pod is in instead of the workload's. After 30 seconds without a
+table (the controller can't watch, or answers with none) it turns ready anyway, says so in its
+log, and its health is degraded (`kubernetes_table_missing`) until the table comes, so a
+controller that can't send one never keeps every resolver pod out of the Service. A
+configuration change that turns `kubernetes.enabled` on doesn't make a ready pod unready: the
+table follows within seconds. The chart also sends
 `cluster.local` (and the reverse zones of `podCidr` and `serviceCidr`) on to CoreDNS, so
 Service names keep working. That route is `node_only` (CLU-006): a Pi in the same cluster
 doesn't get it, since it can't reach CoreDNS, and answers `cluster.local` like any other name.

@@ -446,6 +446,7 @@ mod tests {
                     probes: &[],
                     cert_warn_days: 14,
                     kubernetes_stale_s: None,
+                    kubernetes_missing_s: None,
                     history: None,
                 });
                 reasons.extend(found.iter().cloned().map(|mut r| {

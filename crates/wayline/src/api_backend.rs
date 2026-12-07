@@ -3224,6 +3224,8 @@ impl Backend for ApiBackend {
                 let k = &self.src.pipeline.kube;
                 k.stale(now).then(|| k.age_s(now).unwrap_or(0))
             },
+            // REQ: FLT-017 (ADR-249) — turned ready without the cluster's workload table.
+            kubernetes_missing_s: self.src.pipeline.kube.missing_s(crate::kubernetes::now_s()),
             // REQ: OBS-040 (ADR-225) — its history store failing.
             history: crate::rollup_errors::unavailable_now(),
         });
