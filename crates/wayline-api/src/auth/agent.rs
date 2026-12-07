@@ -702,6 +702,20 @@ mod tests {
         assert_eq!(required(&Method::PUT, "/api/v1/rules"), Forbidden);
     }
 
+    /// REQ: T8.2 (issue 150) — no agent scope names the lease push: it is refused by default.
+    #[test]
+    fn agt_004_dhcp_lease_push_is_never_an_agent_route() {
+        assert_eq!(
+            required(&Method::POST, "/api/v1/dhcp/leases"),
+            Need::Forbidden
+        );
+        // (Reading the leases isn't mapped either, today.)
+        assert_eq!(
+            required(&Method::GET, "/api/v1/dhcp/leases"),
+            Need::Forbidden
+        );
+    }
+
     /// REQ: AGT-004 (T6.13) — looking at the cache is analytics; flushing needs `ops:cache`.
     #[test]
     fn agt_004_cache_routes_need_their_scope() {

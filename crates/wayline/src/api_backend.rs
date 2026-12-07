@@ -9352,3 +9352,8 @@ mod site_write_tests;
 #[cfg(test)]
 #[path = "api_backend_client_rows_tests.rs"]
 mod client_rows_tests;
+
+// REQ: T8.2 (issue 150) — what a node accepts when a DHCP server pushes its leases.
+#[cfg(test)]
+#[path = "api_backend_dhcp_push_tests.rs"]
+mod dhcp_push_tests;
