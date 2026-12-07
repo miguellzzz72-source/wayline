@@ -42,7 +42,7 @@
     </div>
     <div class="card">
       <h3>Query log</h3>
-      <p>Every query on disk for 30 days (up to 2 GiB). Search it on the <b>Query log</b> page, where <b>Why?</b> explains each decision, or from the shell with <code>wayline qlog search</code>.</p>
+      <p>Every query on disk for 30 days (up to 2 GiB). Search it on the <b>Query log</b> page — with a browser-remembered display <b>Timezone</b>, multi-day separators, winning upstream attribution, sortable columns, one-click <b>Allow</b> on blocked rows, and <b>Explain &amp; rule</b> for each decision and its cached/local answer records — or from the shell with <code>wayline qlog search</code>.</p>
     </div>
     <div class="card">
       <h3>Health icon</h3>
@@ -335,7 +335,7 @@ targets = ["udp://192.168.5.112:53"]     # extra: by IP, e.g. a load balancer's 
     <thead><tr><th>Question</th><th>Look here</th></tr></thead>
     <tbody>
       <tr><td>Is anything wrong right now?</td><td>The health icon; click it for reasons</td></tr>
-      <tr><td>Why was this name blocked (or not)?</td><td><b>Query log</b> → <b>Why?</b>, or the <b>Explain</b> page</td></tr>
+      <tr><td>Why was this name blocked (or not)?</td><td><b>Query log</b> → <b>Explain &amp; rule</b>, or the <b>Explain</b> page (also shows local or cached answer records)</td></tr>
       <tr><td>What did one device ask, and when?</td><td><b>Query log</b> filtered by client, or <code>wayline qlog search --client</code></td></tr>
       <tr><td>Are we meeting our promises this month?</td><td>The dashboard's <b>Service level</b> card, or the Grafana <b>Service level</b> row</td></tr>
       <tr><td>Which upstream is slow or failing?</td><td>The <b>Upstreams</b> page, or the Grafana upstream panels</td></tr>

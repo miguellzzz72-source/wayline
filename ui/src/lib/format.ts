@@ -267,3 +267,36 @@ export function logDayLabel(rfc3339: string, tz?: string): string {
 export function endsAt(rfc3339: string | null | undefined): string {
   return f.endsAt(rfc3339);
 }
+
+/** REQ: OBS-003 (ADR-244) — whether `tz` is a valid IANA timezone name recognized by Intl. */
+export function isValidTimeZone(tz: string): boolean {
+  if (!tz) return true;
+  try {
+    new Intl.DateTimeFormat(undefined, { timeZone: tz });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** REQ: OBS-003 (ADR-244) — browser's resolved IANA timezone name (e.g. "America/New_York"). */
+export function browserTz(): string {
+  try {
+    return Intl.DateTimeFormat().resolvedOptions().timeZone || 'local';
+  } catch {
+    return 'local';
+  }
+}
+
+/** REQ: OBS-003 (ADR-244) — IANA timezones supported by the browser (excluding UTC). */
+export function ianaTimeZones(): string[] {
+  try {
+    const fn = (Intl as unknown as { supportedValuesOf?: (k: string) => string[] }).supportedValuesOf;
+    if (typeof fn === 'function') {
+      return fn('timeZone').filter((z) => z !== 'UTC' && z !== 'Etc/UTC');
+    }
+  } catch {
+    // older runtime fallback
+  }
+  return [];
+}

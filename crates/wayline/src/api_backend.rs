@@ -1435,6 +1435,69 @@ impl ApiBackend {
         })
     }
 
+    /// REQ: FLT-013 (ADR-246, GitHub issue #152) — answer records currently known for an
+    /// explained query, from local records/zones or this node's cache (off the hot path).
+    fn explain_records(
+        &self,
+        name: &str,
+        qtype: u16,
+        outcome: crate::explain::Outcome,
+        groups: &[String],
+    ) -> Vec<wayline_api::model::AnswerRecord> {
+        use crate::explain::Outcome;
+        let Ok(n) = wayline_proto::NameBuf::from_presentation(name.trim()) else {
+            return Vec::new();
+        };
+        match outcome {
+            Outcome::Local => {
+                let mut qbuf = [0u8; 512];
+                let Ok(qlen) = wayline_proto::build_query(
+                    &mut qbuf,
+                    0,
+                    &n,
+                    qtype,
+                    wayline_proto::class::IN,
+                    false,
+                    None,
+                ) else {
+                    return Vec::new();
+                };
+                let Ok(q) = wayline_proto::parse_query(&qbuf[..qlen]) else {
+                    return Vec::new();
+                };
+                let cur = self.src.pipeline.current();
+                let mut out = [0u8; 4096];
+                if let Some(len) = cur.policy.local.answer(&q, &mut out, None) {
+                    return crate::records::decode_answers(&out[..len], 0);
+                }
+                if let Some(z) = cur.policy.zones.iter().find(|z| {
+                    q.qname.is_subdomain_of(&z.apex)
+                        && (z.groups.is_empty()
+                            || z.groups
+                                .iter()
+                                .any(|g| groups.iter().any(|cg| cg == g.as_ref())))
+                }) && let Some(len) = z.data.answer(&q, &mut out, None)
+                {
+                    return crate::records::decode_answers(&out[..len], 0);
+                }
+                Vec::new()
+            }
+            Outcome::Resolved | Outcome::Allowed => {
+                let now = std::time::Instant::now();
+                let entries = self.src.cache.inspect_with_wire(&n, now);
+                let chosen = entries
+                    .iter()
+                    .find(|(e, _)| e.qtype == qtype && !e.dnssec_ok && !e.checking_disabled)
+                    .or_else(|| entries.iter().find(|(e, _)| e.qtype == qtype));
+                match chosen {
+                    Some((e, wire)) => crate::records::decode_answers(wire, e.age_secs),
+                    None => Vec::new(),
+                }
+            }
+            Outcome::Refused | Outcome::Special | Outcome::Blocked => Vec::new(),
+        }
+    }
+
     /// This node's query log plus the logs shipped to it, newest first, paged with a
     /// federated cursor (one position per source; CLU-007).
     fn search_with_shipped(
@@ -2404,6 +2467,9 @@ impl Backend for ApiBackend {
         // the node's own knowledge of the client's MAC isn't shown, as the identity's `recognition`
         // isn't; a MAC the caller gave is theirs and comes back.
         let hide_mac = mac.is_none() && cfg.telemetry.qlog.privacy_level >= 2;
+        // REQ: FLT-013 (ADR-246, GitHub issue #152) — live answer records from local data or
+        // this node's cache.
+        let records = self.explain_records(&e.name, e.qtype, e.outcome, &e.client.groups);
         Ok(Explanation {
             name: e.name,
             qtype: qtype_name(e.qtype),
@@ -2469,6 +2535,7 @@ impl Backend for ApiBackend {
                 // REQ: API-011 (ADR-199)
                 source: r.source.to_owned(),
             }),
+            records,
             notes: e.notes,
         })
     }
@@ -4136,9 +4203,9 @@ impl Backend for ApiBackend {
         Ok(self
             .src
             .cache
-            .inspect(&n, now)
+            .inspect_with_wire(&n, now)
             .into_iter()
-            .map(|e| wayline_api::model::CacheEntry {
+            .map(|(e, wire)| wayline_api::model::CacheEntry {
                 node: None,
                 qtype: qtype_name(e.qtype),
                 rcode: rcode_name(e.rcode),
@@ -4150,6 +4217,8 @@ impl Backend for ApiBackend {
                 age_seconds: u64::from(e.age_secs),
                 bytes: e.bytes as u64,
                 hits: e.hits,
+                // REQ: DNS-006 (ADR-246, GitHub issue #152) — decode cached answer RRs off the hot path.
+                records: crate::records::decode_answers(&wire, e.age_secs),
             })
             .collect())
     }

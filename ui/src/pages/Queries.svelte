@@ -13,6 +13,8 @@
   import HelpButton from '../lib/components/HelpButton.svelte';
   import QuickRuleForm from '../lib/components/QuickRuleForm.svelte';
   import CacheCard from '../lib/components/CacheCard.svelte';
+  import SortTh from '../lib/components/SortTh.svelte';
+  import { sortBy, toggleSort, type SortState } from '../lib/sort';
   import { can } from '../lib/session.svelte';
   import { mayBeAt } from '../lib/deviceKeys';
   import { relabelRows } from '../lib/queryRows';
@@ -428,10 +430,29 @@
     }
   }
 
+  // REQ: API-005 (ADR-246, GitHub issue #152) — client-side sort of the loaded query log page.
+  type LogCol = 'time' | 'client' | 'name' | 'qtype' | 'status' | 'rule' | 'totalMs';
+  let logSort = $state<SortState<LogCol>>(null);
+  const numLogCols = new Set<LogCol>(['time', 'totalMs']);
+  const onLogSort = (k: LogCol) => (logSort = toggleSort(logSort, k, numLogCols.has(k) ? 'desc' : 'asc'));
+  const shownRows = $derived(
+    sortBy(rows, logSort, {
+      time: (r) => r.tsUnixMicros,
+      client: (r) => r.clientName ?? r.client,
+      name: (r) => r.name,
+      qtype: (r) => r.qtype,
+      status: (r) => r.status,
+      rule: (r) => r.list ?? '',
+      totalMs: (r) => r.totalMs,
+    }),
+  );
+
   // REQ: OBS-003 (ADR-244, GitHub issue #161) — day separator rows appear whenever the loaded
-  // rows span more than one calendar day in the active display timezone.
-  const rowDays = $derived(rows.map((r) => logDayKey(r.time, displayTz.value)));
-  const multiDay = $derived(rowDays.length > 1 && new Set(rowDays).size > 1);
+  // rows span more than one calendar day in the active display timezone (and rows are in time order).
+  const rowDays = $derived(shownRows.map((r) => logDayKey(r.time, displayTz.value)));
+  const multiDay = $derived(
+    (!logSort || logSort.key === 'time') && rowDays.length > 1 && new Set(rowDays).size > 1,
+  );
 </script>
 
 {#snippet strong(x: string)}<strong translate="no">{x}</strong>{/snippet}
@@ -582,12 +603,18 @@
         <table class="log">
           <thead>
             <tr>
-              <th>{t('Time')}</th><th>{t('Client')}</th><th>{t('Name')}</th><th>{t('Type')}</th><th>{t('Status')}</th><th>{t('Rule')}</th>
-              <th class="num">{t('Time taken')}</th><th></th>
+              <SortTh key="time" label={t('Time')} sort={logSort} onsort={onLogSort} />
+              <SortTh key="client" label={t('Client')} sort={logSort} onsort={onLogSort} />
+              <SortTh key="name" label={t('Name')} sort={logSort} onsort={onLogSort} />
+              <SortTh key="qtype" label={t('Type')} sort={logSort} onsort={onLogSort} />
+              <SortTh key="status" label={t('Status')} sort={logSort} onsort={onLogSort} />
+              <SortTh key="rule" label={t('Rule')} sort={logSort} onsort={onLogSort} />
+              <SortTh key="totalMs" label={t('Time taken')} sort={logSort} onsort={onLogSort} num />
+              <th></th>
             </tr>
           </thead>
           <tbody>
-            {#each rows as r, i (r.tsUnixMicros + ':' + i)}
+            {#each shownRows as r, i (r.tsUnixMicros + ':' + i)}
               {#if multiDay && (i === 0 || rowDays[i] !== rowDays[i - 1])}
                 <tr class="day-sep" data-testid="day-sep">
                   <td colspan="8">{logDayLabel(r.time, displayTz.value)}{#if displayTz.value} <span class="muted" translate="no">· {displayTz.value}</span>{/if}</td>

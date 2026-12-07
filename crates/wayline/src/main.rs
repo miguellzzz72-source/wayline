@@ -49,6 +49,7 @@ mod privacy;
 mod probes;
 mod qlog_cli;
 mod readiness;
+mod records;
 mod replay;
 mod replication;
 mod rollout;

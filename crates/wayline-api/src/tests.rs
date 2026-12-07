@@ -298,6 +298,7 @@ impl Backend for Fake {
             paused_until_unix_seconds: None,
             filter: None,
             route: None,
+            records: Vec::new(),
             notes: Vec::new(),
         })
     }

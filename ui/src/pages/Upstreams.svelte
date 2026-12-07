@@ -7,6 +7,8 @@
   import BreakerBadge from '../lib/components/BreakerBadge.svelte';
   import HelpButton from '../lib/components/HelpButton.svelte';
   import ShareBar from '../lib/components/ShareBar.svelte';
+  import SortTh from '../lib/components/SortTh.svelte';
+  import { sortBy, toggleSort, type SortState } from '../lib/sort';
   import { currentMode } from '../lib/mode.svelte';
   import { href } from '../lib/router.svelte';
   import ConfigEditor, { type Field } from '../lib/components/ConfigEditor.svelte';
@@ -111,6 +113,23 @@
   };
   // REQ: OBS-030 — the upstream whose answer times the heatmap shows.
   let latencyOf = $state('');
+  // REQ: API-005 (ADR-246, GitHub issue #152) — sortable table columns.
+  type UpCol = 'name' | 'groups' | 'breaker' | 'requests' | 'failures' | 'ewma' | 'p50' | 'p99';
+  let upSort = $state<SortState<UpCol>>(null);
+  const numUpCols = new Set<UpCol>(['requests', 'failures', 'ewma', 'p50', 'p99']);
+  const onUpSort = (k: UpCol) => (upSort = toggleSort(upSort, k, numUpCols.has(k) ? 'desc' : 'asc'));
+  const sortedUpstreams = $derived(
+    sortBy(upstreams, upSort, {
+      name: (u) => u.name,
+      groups: (u) => u.groups.join(', '),
+      breaker: (u) => u.breaker,
+      requests: (u) => u.requests,
+      failures: (u) => u.failures,
+      ewma: (u) => u.latencyEwmaMs ?? -1,
+      p50: (u) => byKey.get(u.name)?.p50Ms ?? -1,
+      p99: (u) => byKey.get(u.name)?.p99Ms ?? -1,
+    }),
+  );
 </script>
 
 {#snippet strong(x: string)}<strong>{x}</strong>{/snippet}
@@ -125,12 +144,18 @@
       <table>
         <thead>
           <tr>
-            <th>{t('Upstream')}</th><th>{t('Groups')}</th><th>{t('Health')}<HelpButton id="upstream-health" /></th><th class="num">{t('Requests')}</th><th class="num">{t('Failures')}</th>
-            {#if advanced}<th class="num">{t('Smoothed')}</th>{/if}<th class="num">{t('p50')}</th>{#if advanced}<th class="num">{t('p99')}</th>{/if}
+            <SortTh key="name" label={t('Upstream')} sort={upSort} onsort={onUpSort} />
+            <SortTh key="groups" label={t('Groups')} sort={upSort} onsort={onUpSort} />
+            <SortTh key="breaker" label={t('Health')} sort={upSort} onsort={onUpSort}><HelpButton id="upstream-health" /></SortTh>
+            <SortTh key="requests" label={t('Requests')} sort={upSort} onsort={onUpSort} num />
+            <SortTh key="failures" label={t('Failures')} sort={upSort} onsort={onUpSort} num />
+            {#if advanced}<SortTh key="ewma" label={t('Smoothed')} sort={upSort} onsort={onUpSort} num />{/if}
+            <SortTh key="p50" label={t('p50')} sort={upSort} onsort={onUpSort} num />
+            {#if advanced}<SortTh key="p99" label={t('p99')} sort={upSort} onsort={onUpSort} num />{/if}
           </tr>
         </thead>
         <tbody>
-          {#each upstreams as u (u.id)}
+          {#each sortedUpstreams as u (u.id)}
             {@const l = byKey.get(u.name)}
             <tr>
               <td><strong translate="no">{u.name}</strong>{#if advanced}<div class="muted small mono" translate="no">{u.endpoint}</div>{/if}</td>

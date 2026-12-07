@@ -7,6 +7,8 @@
   import StatusBadge from '../lib/components/StatusBadge.svelte';
   import HelpButton from '../lib/components/HelpButton.svelte';
   import ShareBar from '../lib/components/ShareBar.svelte';
+  import SortTh from '../lib/components/SortTh.svelte';
+  import { sortBy, toggleSort, type SortState } from '../lib/sort';
   import { currentMode } from '../lib/mode.svelte';
   import { can } from '../lib/session.svelte';
   import ConfigEditor, { type Field, type PresetOption } from '../lib/components/ConfigEditor.svelte';
@@ -30,6 +32,25 @@
   ];
 
   let lists = $state<S['ListInfo'][]>([]);
+  // REQ: API-005 (ADR-246, GitHub issue #152) — sortable table columns.
+  type ListCol = 'name' | 'kind' | 'state' | 'entries' | 'unique' | 'hits' | 'lines' | 'bytes' | 'checked' | 'changed';
+  let listSort = $state<SortState<ListCol>>(null);
+  const numListCols = new Set<ListCol>(['entries', 'unique', 'hits', 'lines', 'bytes', 'checked', 'changed']);
+  const onListSort = (k: ListCol) => (listSort = toggleSort(listSort, k, numListCols.has(k) ? 'desc' : 'asc'));
+  const sortedLists = $derived(
+    sortBy(lists, listSort, {
+      name: (l) => l.name,
+      kind: (l) => l.kind,
+      state: (l) => l.state,
+      entries: (l) => l.entries,
+      unique: (l) => l.unique,
+      hits: (l) => l.hits,
+      lines: (l) => l.lines,
+      bytes: (l) => l.bytes,
+      checked: (l) => l.lastCheckedUnixSeconds ?? 0,
+      changed: (l) => l.lastChangedUnixSeconds ?? 0,
+    }),
+  );
   let info = $state<S['SystemInfo'] | null>(null);
   // REQ: OBS-018 — what shadow lists would have blocked, and likely over-blocking.
   let shadow = $state<S['ShadowListStats'][]>([]);
@@ -212,10 +233,23 @@
       <div class="table-wrap">
         <table>
           <thead>
-            <tr><th>{t('List')}</th><th>{t('Kind')}<HelpButton id="list-kind" /></th><th>{t('State')}<HelpButton id="list-refresh" /></th><th class="num">{t('Names used')}</th><th class="num">{t('Unique')}<HelpButton id="list-overlap" /></th><th class="num">{t('Hits')}</th>{#if advanced}<th class="num">{t('Lines')}</th><th class="num">{t('Size')}</th>{/if}<th>{t('Checked')}</th><th>{t('Changed')}</th></tr>
+            <tr>
+              <SortTh key="name" label={t('List')} sort={listSort} onsort={onListSort} />
+              <SortTh key="kind" label={t('Kind')} sort={listSort} onsort={onListSort}><HelpButton id="list-kind" /></SortTh>
+              <SortTh key="state" label={t('State')} sort={listSort} onsort={onListSort}><HelpButton id="list-refresh" /></SortTh>
+              <SortTh key="entries" label={t('Names used')} sort={listSort} onsort={onListSort} num />
+              <SortTh key="unique" label={t('Unique')} sort={listSort} onsort={onListSort} num><HelpButton id="list-overlap" /></SortTh>
+              <SortTh key="hits" label={t('Hits')} sort={listSort} onsort={onListSort} num />
+              {#if advanced}
+                <SortTh key="lines" label={t('Lines')} sort={listSort} onsort={onListSort} num />
+                <SortTh key="bytes" label={t('Size')} sort={listSort} onsort={onListSort} num />
+              {/if}
+              <SortTh key="checked" label={t('Checked')} sort={listSort} onsort={onListSort} />
+              <SortTh key="changed" label={t('Changed')} sort={listSort} onsort={onListSort} />
+            </tr>
           </thead>
           <tbody>
-            {#each lists as l (l.name)}
+            {#each sortedLists as l (l.name)}
               <tr class:off={!l.enabled}>
                 <td>
                   <strong translate="no">{l.name}</strong>{#if !l.enabled} <span class="badge">{words.off}</span>{/if}{#if l.mode === 'shadow'} <span class="badge info" title={words.shadowTip}>{words.shadow}</span>{/if}

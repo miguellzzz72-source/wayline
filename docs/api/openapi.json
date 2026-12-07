@@ -10642,6 +10642,35 @@
           }
         }
       },
+      "AnswerRecord": {
+        "type": "object",
+        "description": "REQ: DNS-006, FLT-013 (ADR-246, GitHub issue #152) — one decoded DNS resource record from a\ncached or local answer.",
+        "required": [
+          "name",
+          "rtype",
+          "ttl",
+          "value"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "example": "example.com"
+          },
+          "rtype": {
+            "type": "string",
+            "example": "A"
+          },
+          "ttl": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "value": {
+            "type": "string",
+            "example": "93.184.216.34"
+          }
+        }
+      },
       "AttributionBudget": {
         "type": "object",
         "description": "REQ: OBS-027 — the budget over the window.",
@@ -11143,6 +11172,13 @@
           "rcode": {
             "type": "string",
             "example": "NOERROR"
+          },
+          "records": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AnswerRecord"
+            },
+            "description": "REQ: DNS-006 (ADR-246, GitHub issue #152) — decoded answer records from the cached\nresponse (absent for negative/NODATA entries or answers from older nodes)."
           },
           "ttlLeftSeconds": {
             "type": "integer",
@@ -14692,6 +14728,13 @@
           },
           "qtype": {
             "type": "string"
+          },
+          "records": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AnswerRecord"
+            },
+            "description": "REQ: FLT-013 (ADR-246, GitHub issue #152) — decoded answer records currently known for\nthis name and type (from local records/zones or this node's cache; absent when blocked,\nrefused, or not cached)."
           },
           "route": {
             "oneOf": [

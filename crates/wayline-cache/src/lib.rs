@@ -522,6 +522,21 @@ impl Cache {
         out
     }
 
+    /// REQ: DNS-006 (ADR-246, GitHub issue #152) — like [`Self::inspect`], also returning a copy
+    /// of each cached wire response so the API can decode answer records off the hot path.
+    pub fn inspect_with_wire(&self, name: &NameBuf, now: Instant) -> Vec<(EntryInfo, Vec<u8>)> {
+        let mut out = Vec::new();
+        for s in &self.shards {
+            s.0.lock().fifo.for_each(|k, e| {
+                if e.name() == name.as_wire() {
+                    out.push((entry_info(k, e, now), e.wire().to_vec()));
+                }
+            });
+        }
+        out.sort_by_key(|(e, _)| (e.qtype, e.view, e.dnssec_ok, e.checking_disabled));
+        out
+    }
+
     /// REQ: DNS-006, OBS-003 (T6.15) — the `limit` entries ranking highest `by`, and what the
     /// cache holds by kind, in one pass. Off the query path (the Cache page): it holds one
     /// shard lock at a time while it walks that shard, allocating only for entries that make
