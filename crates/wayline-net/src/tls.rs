@@ -33,16 +33,19 @@ static PROCESS_POST_QUANTUM: OnceLock<bool> = OnceLock::new();
 /// [`process_post_quantum`]: `false` takes the ML-KEM key-exchange groups out of every TLS and QUIC
 /// surface this process builds afterwards. Meant to be called once, at start-up, before anything
 /// binds or dials; the first call wins and a later one changes nothing (a change of the setting
-/// takes a restart). `true`: it was set by this call.
+/// takes a restart). The default is also fixed by the first read ([`process_post_quantum`]), so a
+/// provider built before this call can't disagree with the ones built after it: once a provider
+/// exists, this returns `false` and the value in use stays. `true`: it was set by this call.
 pub fn set_process_post_quantum(on: bool) -> bool {
     PROCESS_POST_QUANTUM.set(on).is_ok()
 }
 
 /// REQ: DNS-002, UPS-001 (ADR-247) — whether this process offers the hybrid post-quantum key
 /// exchange to the providers it builds with [`process_provider`]: on unless
-/// [`set_process_post_quantum`] said otherwise.
+/// [`set_process_post_quantum`] said otherwise. Reading it before anything set it fixes it at on
+/// (so every provider of the process agrees from the first one built on).
 pub fn process_post_quantum() -> bool {
-    PROCESS_POST_QUANTUM.get().copied().unwrap_or(true)
+    *PROCESS_POST_QUANTUM.get_or_init(|| true)
 }
 
 /// Whether `group` is a key exchange built on ML-KEM (the post-quantum part of a hybrid, or
@@ -366,6 +369,25 @@ pub(crate) mod tests {
                 );
             }
         }
+    }
+
+    // REQ: DNS-002, UPS-001 (ADR-247) — the process default is fixed by its first read: a provider
+    // built before the setting was applied keeps the default (on), a later `set` says it lost, and
+    // the value in use does not change under the providers already built. The test never sets
+    // `false` (the default is the one thing this process's other tests read), so it flips nothing.
+    #[test]
+    fn dns_002_the_process_default_is_fixed_by_its_first_read() {
+        let first = process_post_quantum();
+        assert!(first, "unset means on");
+        assert!(
+            !set_process_post_quantum(false),
+            "a set after the first read loses"
+        );
+        assert!(process_post_quantum(), "and changes nothing");
+        assert!(
+            !set_process_post_quantum(true),
+            "even a set to the same value is not the first"
+        );
     }
 
     // REQ: DNS-002, UPS-001 (ADR-247) — every key exchange the library has that is built on ML-KEM
