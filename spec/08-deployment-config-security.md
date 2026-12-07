@@ -6,7 +6,7 @@
 *Amended by ADR-176 (2026-11-18): on a Raspberry Pi or Linux machine the docs recommend the native install; what is built, tested and released, and the tiers, are unchanged.*
 
 Why this is the right path:
-- **One artifact, one test matrix.** The image is `FROM scratch` + one static musl binary + a compact zoneinfo (ADR-169; no CA bundle: every TLS client uses the compiled-in Mozilla roots, ADR-168), about 10–15 MiB. A container adds roughly no runtime overhead for a network daemon (host networking on the Pi avoids NAT entirely).
+- **One artifact, one test matrix.** The image is `FROM scratch` + one static musl binary + a compact zoneinfo (ADR-169; no CA bundle: every TLS client uses the compiled-in Mozilla roots, ADR-168), about 10–18 MiB. A container adds roughly no runtime overhead for a network daemon (host networking on the Pi avoids NAT entirely).
 - **Pi upgrades become `docker compose pull && up -d`**, with trivial rollback by tag. That avoids distro/glibc drift (the reason Pi-hole needs per-OS install scripts, and Technitium needs a matching .NET runtime).
 - The Pi joins the same cluster as the k8s pods with the same image version, which is required for CLU-010 compatibility.
 - Native install remains possible for people who want it (no Docker on a Pi Zero, or appliance builds), at almost no maintenance cost, because the binary is static.

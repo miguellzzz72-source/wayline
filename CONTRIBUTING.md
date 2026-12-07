@@ -93,7 +93,7 @@ The project turns on clippy's pedantic lints, and CI fails on any warning. A few
   [Size and performance budgets](https://miguellzzz72-source.github.io/wayline/dev-budgets.html#speed).
 - **No `unwrap()` or `expect()` on runtime paths.** Clippy denies them; tests may use them.
 - **A new runtime dependency** needs a one-line justification in the pull request, and it must not
-  push the container image past 15 MiB.
+  push the container image past 18 MiB.
 - **Generated files are never edited by hand**: the OpenAPI document, the UI's API types, the
   configuration schema, and the requirements trace. Change the source and regenerate;
   [the gates page](https://miguellzzz72-source.github.io/wayline/dev-gates.html#generated) lists the
