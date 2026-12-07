@@ -584,12 +584,14 @@ fn quic_handshake(c: &mut rustls::quic::ClientConnection, s: &mut rustls::quic::
         let mut flight = Vec::new();
         c.write_hs(&mut flight);
         if !flight.is_empty() {
-            s.read_hs(&flight).unwrap();
+            s.read_hs_in_space(&flight, rustls::quic::Space::Initial)
+                .unwrap();
         }
         let mut flight = Vec::new();
         s.write_hs(&mut flight);
         if !flight.is_empty() {
-            c.read_hs(&flight).unwrap();
+            c.read_hs_in_space(&flight, rustls::quic::Space::Initial)
+                .unwrap();
         }
         if !c.is_handshaking() && !s.is_handshaking() {
             return;
