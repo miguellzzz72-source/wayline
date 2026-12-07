@@ -1810,3 +1810,52 @@ fn clu_009_the_site_fallback_is_a_metric() {
         "rendered with the rest"
     );
 }
+
+/// REQ: OBS-011 (ADR-244) — `wayline_upstream_won_total` counts winning answers per upstream.
+#[test]
+fn obs_011_metrics_include_upstream_won_total() {
+    let src = sources();
+    let cfg = wayline_config::Loader::new()
+        .toml_str(
+            "t.toml",
+            "[[upstream]]\nname = \"quad9\"\nurl = \"udp://192.0.2.9:53\"\n\
+             [[upstream]]\nname = \"cloudflare\"\nurl = \"udp://192.0.2.1:53\"\n\
+             [[upstream_group]]\nname = \"default\"\nmembers = [\"quad9\", \"cloudflare\"]\n",
+        )
+        .env(Vec::<(String, String)>::new())
+        .load()
+        .unwrap()
+        .config;
+    src.pipeline.reload(
+        Arc::new(Router::from_config(&cfg).unwrap()),
+        crate::pipeline::Policy::from_config(&cfg, wayline_policy::LocalData::default()),
+    );
+    let router = std::sync::Arc::clone(&src.pipeline.current().router);
+    let q9 = router
+        .upstreams()
+        .iter()
+        .find(|u| u.name == "quad9")
+        .unwrap()
+        .id;
+    let cf = router
+        .upstreams()
+        .iter()
+        .find(|u| u.name == "cloudflare")
+        .unwrap()
+        .id;
+    router.record_win(q9);
+    router.record_win(q9);
+    router.record_win(cf);
+    router.record_win(0); // ignored
+    let text = render(&src);
+    assert_eq!(
+        sample_value(&text, "wayline_upstream_won_total{upstream=\"quad9\"}"),
+        Some(2),
+        "{text}"
+    );
+    assert_eq!(
+        sample_value(&text, "wayline_upstream_won_total{upstream=\"cloudflare\"}"),
+        Some(1),
+        "{text}"
+    );
+}

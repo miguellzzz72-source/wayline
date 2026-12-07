@@ -606,6 +606,17 @@ impl Router {
         &self.upstreams
     }
 
+    /// REQ: OBS-011 (ADR-244) — records that upstream `id` produced the winning answer for a
+    /// query or prefetch (excluding lost hedged or raced attempts). Ignores `0` / unknown IDs.
+    pub fn record_win(&self, id: u16) {
+        if id == 0 {
+            return;
+        }
+        if let Some(u) = self.upstreams.iter().find(|u| u.id == id) {
+            u.health.record_win();
+        }
+    }
+
     pub fn is_empty(&self) -> bool {
         self.groups.is_empty()
     }

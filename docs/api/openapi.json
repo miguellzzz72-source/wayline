@@ -21423,6 +21423,13 @@
             "format": "int64",
             "minimum": 0
           },
+          "upstream": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "REQ: OBS-001, OBS-003 (ADR-244) — the upstream whose answer won for this query, resolved\nfrom the logged upstream ID (absent when no upstream answered or the ID is unknown)."
+          },
           "upstreamMs": {
             "type": "number",
             "format": "double"

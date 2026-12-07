@@ -1379,6 +1379,7 @@ impl ApiBackend {
         } else {
             None
         };
+        let upstreams = crate::rollups::upstream_names(&self.src.pipeline);
         let items = page
             .rows
             .iter()
@@ -1387,6 +1388,11 @@ impl ApiBackend {
                 let device = row_names
                     .as_ref()
                     .and_then(|n| n.name(r.client_ref, r.ts_us));
+                // REQ: OBS-001, OBS-003 (ADR-244) — resolve the winning upstream ID to its name.
+                let upstream = upstreams
+                    .get(usize::from(r.upstream))
+                    .filter(|s| !s.is_empty())
+                    .cloned();
                 QueryRow {
                     time: format_us(r.ts_us),
                     ts_unix_micros: r.ts_us,
@@ -1406,6 +1412,7 @@ impl ApiBackend {
                     proto: r.proto.label().to_owned(),
                     list,
                     rule,
+                    upstream,
                     total_ms: ms(u64::from(r.t_total_us)),
                     upstream_ms: ms(u64::from(r.t_upstream_us)),
                     response_bytes: r.resp_size,
@@ -2258,12 +2265,22 @@ impl Backend for ApiBackend {
             filter,
             move |t| {
                 let e = &t.ev;
+                let cur = src.pipeline.current();
                 let (list, rule) = rule_labels(
                     e.rule,
                     &lists,
-                    &src.pipeline.current().policy.quick,
+                    &cur.policy.quick,
                     &src.pipeline.schedules.load().names,
                 );
+                let upstream = (e.upstream != 0)
+                    .then(|| {
+                        cur.router
+                            .upstreams()
+                            .iter()
+                            .find(|u| u.id == e.upstream)
+                            .map(|u| u.name.clone())
+                    })
+                    .flatten();
                 QueryRow {
                     time: format_us(e.ts_us),
                     ts_unix_micros: e.ts_us,
@@ -2278,6 +2295,7 @@ impl Backend for ApiBackend {
                     proto: e.proto.label().to_owned(),
                     list,
                     rule,
+                    upstream,
                     total_ms: ms(u64::from(e.t_total_us)),
                     upstream_ms: ms(u64::from(e.t_upstream_us)),
                     response_bytes: e.resp_size,

@@ -853,8 +853,9 @@ impl Pipeline {
             .store(crate::upstream_checks::Checker::from_config(cfg).map(Arc::new));
     }
 
-    /// REQ: OBS-019 (T11.4) — after an upstream answered: its EDE code (if any) is counted,
-    /// and now and then the same question goes to a second upstream in the background.
+    /// REQ: OBS-019 (T11.4), OBS-011 (ADR-244) — after an upstream answered: its win and EDE
+    /// code (if any) are counted, and now and then the same question goes to a second upstream in
+    /// the background.
     fn after_upstream(
         &self,
         st: &Arc<Dynamic>,
@@ -863,6 +864,7 @@ impl Pipeline {
         answer: &[u8],
         upstream: u16,
     ) {
+        st.router.record_win(upstream);
         self.quality.note_answer(upstream, answer);
         let Some(c) = self.checker.load_full() else {
             return;

@@ -174,6 +174,16 @@ impl EventSinks {
         let schedules = self.pipeline.schedules.load();
         let (list, rule) =
             crate::api_backend::rule_labels(ev.rule, &self.lists, &policy.quick, &schedules.names);
+        let upstream = (ev.upstream != 0)
+            .then(|| {
+                state
+                    .router
+                    .upstreams()
+                    .iter()
+                    .find(|u| u.id == ev.upstream)
+                    .map(|u| u.name.clone())
+            })
+            .flatten();
         QueryRow {
             time: wayline_api::time::format_us(ev.ts_us),
             ts_unix_micros: ev.ts_us,
@@ -192,6 +202,7 @@ impl EventSinks {
             proto: ev.proto.label().to_owned(),
             list,
             rule,
+            upstream,
             total_ms: crate::api_backend::ms(u64::from(ev.t_total_us)),
             upstream_ms: crate::api_backend::ms(u64::from(ev.t_upstream_us)),
             response_bytes: ev.resp_size,

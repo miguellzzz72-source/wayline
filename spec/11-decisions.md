@@ -5088,3 +5088,26 @@ REQ: DNS-013, DNS-005, DNS-006, DNS-007.
 **Verification:** `clu_003_promoted_primary_can_edit_rename_and_delete_inherited_entries`, `clu_003_promoted_primary_refuses_non_plain_inherited_route_forward`, `clu_003_promoted_primary_sweeps_expired_inherited_quick_rules`, `clu_003_promoted_primary_checks_writes_on_its_inherited_base`, `api_010_rename_onto_an_address_the_base_still_holds_is_refused`, `api_010_rename_shadowed_by_a_file_device_is_refused`, `clu_003_a_write_right_after_promotion_is_checked_on_the_inherited_base`, `clu_003_the_write_base_is_what_unpinned_merges_onto_for_every_role`.
 
 REQ: API-002, API-010, API-011, FLT-005, CLU-003.
+
+## ADR-244 — Query log display timezone, day separators, and winning upstream attribution (Proposed)
+
+**Context:** GitHub issue #161 (Parts 1 & 2). The Query log shows `HH:MM:SS.mmm` in the browser's local timezone with a date-only tooltip and no day boundaries, making multi-day windows ("Since: 7 days", "All") hard to read and offering no way to view timestamps in UTC or a chosen IANA timezone (such as `Europe/Amsterdam`). In addition, `QueryRow` omitted the winning upstream that answered a forwarded query even though `QueryEvent.upstream` and the query-log segment already record the 16-bit upstream ID, and `wayline_upstream_requests_total` counts every attempt (including lost hedged or parallel-raced attempts) rather than which upstream won.
+
+**Decision:**
+1. **Browser-persisted display timezone and multi-day separators.** Add a display timezone preference (`localStorage` key `wayline.tz`: empty for browser local, `UTC`, or any browser-supported IANA timezone validated with `Intl.DateTimeFormat`) directly in the Query log filter bar. Format each row's clock time in that timezone, include the full date, 24-hour time, and timezone abbreviation in every row's tooltip (`logDateTimeTz`), and insert a calendar-day separator row (`<tr class="day-sep">`) whenever the loaded rows span more than one day in the selected timezone (keeping single-day views compact).
+2. **Surface the winning upstream on `QueryRow`.** Add an optional `upstream: Option<String>` field (`#[serde(default, skip_serializing_if = "Option::is_none")]`) to `wayline_api::model::QueryRow`, resolved from the logged 16-bit upstream ID via the node's upstream name table in query-log searches, live tail (`SSE`), and JSON event sinks. Absent when no upstream answered or the ID is unknown (preserving wire compatibility across mixed-version clusters). Display the upstream name on forwarded rows and in the Query log detail drawer.
+3. **Count winning answers per upstream in Prometheus (`wayline_upstream_won_total`).** Add a lock-free `AtomicU64` win counter on `wayline_upstream::Health` (`Health::record_win`, exposed on `HealthSnapshot.won` and incremented via `Router::record_win` in `Pipeline::after_upstream` once per resolved upstream answer — excluding lost hedged/raced attempts and internal DNSSEC key lookups). Export it as `wayline_upstream_won_total{upstream="<name>"}` alongside `wayline_upstream_requests_total`.
+
+**Alternatives considered:**
+- *Storing a server-side query-log timezone in `wayline.toml`.* Operators often work across timezones or share a cluster; a browser-persisted display preference needs zero config schema change and lets each viewer choose Local, UTC, or an IANA zone immediately.
+- *Adding a new query-log segment column for upstream names.* Unnecessary: `qlog::Row.upstream: u16` is already written on every row; resolving IDs to names on read keeps the log format and write path untouched.
+- *Counting wins inside `Group::resolve_without`.* Would double-count internal DNSSEC DS/DNSKEY lookups during validation rather than counting the winning answer per query/miss.
+
+**Consequences:**
+- Multi-day query logs clearly delimit calendar days and support arbitrary IANA timezones with zero server overhead.
+- Operators using `parallel` or hedged upstream groups can see both per-query winning upstreams and cumulative win shares via `wayline_upstream_won_total`.
+- Zero hot-path allocation or lock contention (`record_win` is a single relaxed `AtomicU64::fetch_add` on upstream misses only).
+
+**Verification:** `wayline-upstream`: `obs_011_health_tracks_winning_answers_independently_of_attempts`; `wayline-api`: `obs_003_query_row_upstream_is_omitted_when_none_and_roundtrips`, `api_001_committed_openapi`; `wayline`: `obs_011_metrics_include_upstream_won_total`.
+
+REQ: OBS-001, OBS-003, OBS-011, API-005.
