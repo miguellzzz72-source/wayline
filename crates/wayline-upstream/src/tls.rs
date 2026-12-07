@@ -50,23 +50,39 @@ pub(crate) fn client_config(
     alpn: &[&[u8]],
     insecure: bool,
 ) -> Result<Arc<ClientConfig>, rustls::Error> {
-    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    // REQ: UPS-001 (ADR-247) — the provider comes from the one helper, with the process default
+    // for the hybrid post-quantum key exchange (`[node] post_quantum_key_exchange`).
+    client_config_using(
+        opts,
+        up,
+        alpn,
+        insecure,
+        wayline_net::tls::process_provider(),
+    )
+}
+
+/// [`client_config`] with an explicit provider (the tests say whether the hybrid key exchange is
+/// on, whatever the process default is).
+pub(crate) fn client_config_using(
+    opts: &TlsOptions,
+    up: &UpstreamTls,
+    alpn: &[&[u8]],
+    insecure: bool,
+    provider: Arc<rustls::crypto::CryptoProvider>,
+) -> Result<Arc<ClientConfig>, rustls::Error> {
     let builder = ClientConfig::builder_with_provider(Arc::clone(&provider))
         .with_safe_default_protocol_versions()?;
     let verifier: Arc<dyn ServerCertVerifier> = if insecure {
-        Arc::new(NoVerify(Arc::clone(&provider)))
+        Arc::new(NoVerify(provider))
     } else {
         let mut roots = RootCertStore::empty();
         roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
         for der in opts.extra_roots.iter().chain(&up.ca) {
             roots.add(der.clone())?;
         }
-        rustls::client::WebPkiServerVerifier::builder_with_provider(
-            Arc::new(roots),
-            Arc::clone(&provider),
-        )
-        .build()
-        .map_err(|e| rustls::Error::General(e.to_string()))?
+        rustls::client::WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider)
+            .build()
+            .map_err(|e| rustls::Error::General(e.to_string()))?
     };
     let verifier: Arc<dyn ServerCertVerifier> = if up.pins.is_empty() && up.tbs_hashes.is_empty() {
         verifier
@@ -352,5 +368,212 @@ WXE6u/9eEkWxdOzAtvbF
             );
             assert!(groups.contains(&rustls::NamedGroup::X25519), "{groups:?}");
         }
+    }
+
+    /// What a handshake reported: the group the client agreed, and the kind each end reports.
+    type Outcome = (
+        Option<rustls::NamedGroup>,
+        Option<rustls::HandshakeKind>,
+        Option<rustls::HandshakeKind>,
+    );
+
+    /// Runs a TLS handshake between `client` and a server with the library's usual provider
+    /// (the hybrid group on), in memory.
+    fn negotiate(client: &Arc<ClientConfig>) -> Outcome {
+        negotiate_with(client, None)
+    }
+
+    /// [`negotiate`] with a server that has only the key-exchange groups in `only` (in the library's
+    /// order), or the usual ones for `None`.
+    fn negotiate_with(client: &Arc<ClientConfig>, only: Option<&[rustls::NamedGroup]>) -> Outcome {
+        let g = rcgen::generate_simple_self_signed(vec!["dns.test".into()]).unwrap();
+        let key = rustls::pki_types::PrivateKeyDer::Pkcs8(g.signing_key.serialize_der().into());
+        let mut provider = (*wayline_net::tls::crypto_provider(true)).clone();
+        if let Some(only) = only {
+            provider.kx_groups.retain(|g| only.contains(&g.name()));
+            assert_eq!(provider.kx_groups.len(), only.len(), "the server's groups");
+        }
+        let server = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![g.cert.der().clone()], key)
+            .unwrap();
+        let mut c = rustls::ClientConnection::new(
+            Arc::clone(client),
+            ServerName::try_from("dns.test").unwrap(),
+        )
+        .unwrap();
+        let mut s = rustls::ServerConnection::new(Arc::new(server)).unwrap();
+        for _ in 0..16 {
+            let mut flight = Vec::new();
+            while c.wants_write() {
+                c.write_tls(&mut flight).unwrap();
+            }
+            let mut rd = flight.as_slice();
+            while !rd.is_empty() {
+                s.read_tls(&mut rd).unwrap();
+                s.process_new_packets().unwrap();
+            }
+            let mut flight = Vec::new();
+            while s.wants_write() {
+                s.write_tls(&mut flight).unwrap();
+            }
+            let mut rd = flight.as_slice();
+            while !rd.is_empty() {
+                c.read_tls(&mut rd).unwrap();
+                c.process_new_packets().unwrap();
+            }
+            if !c.is_handshaking() && !s.is_handshaking() {
+                break;
+            }
+        }
+        assert!(
+            !c.is_handshaking() && !s.is_handshaking(),
+            "the handshake finished"
+        );
+        (
+            c.negotiated_key_exchange_group()
+                .map(rustls::crypto::SupportedKxGroup::name),
+            c.handshake_kind(),
+            s.handshake_kind(),
+        )
+    }
+
+    /// REQ: UPS-001, UPS-002 (ADR-247) — an outbound client made with the hybrid key exchange
+    /// switched off sends no ML-KEM share: its first group is P-384 and it sends that share, so a
+    /// server that has the hybrid group agrees P-384 in a plain full handshake; made with it on, the
+    /// same server agrees the hybrid group. (The config is the one every outbound client, DoT, DoH,
+    /// DoQ and DoH3, is built from.)
+    #[test]
+    fn ups_001_outbound_tls_without_post_quantum_agrees_a_classic_group() {
+        let build = |on: bool| {
+            client_config_using(
+                &TlsOptions::default(),
+                &UpstreamTls::default(),
+                &[b"dot"],
+                true,
+                wayline_net::tls::crypto_provider(on),
+            )
+            .unwrap()
+        };
+        let on = build(true);
+        assert_eq!(
+            negotiate(&on),
+            (
+                Some(rustls::NamedGroup::X25519MLKEM768),
+                Some(rustls::HandshakeKind::Full),
+                Some(rustls::HandshakeKind::Full)
+            )
+        );
+        let off = build(false);
+        let groups: Vec<_> = off
+            .crypto_provider()
+            .kx_groups
+            .iter()
+            .map(|g| g.name())
+            .collect();
+        assert_eq!(
+            groups,
+            [
+                rustls::NamedGroup::secp384r1,
+                rustls::NamedGroup::X25519,
+                rustls::NamedGroup::secp256r1
+            ]
+        );
+        assert_eq!(
+            negotiate(&off),
+            (
+                Some(rustls::NamedGroup::secp384r1),
+                Some(rustls::HandshakeKind::Full),
+                Some(rustls::HandshakeKind::Full)
+            )
+        );
+    }
+
+    /// REQ: UPS-001, UPS-002 (ADR-247) — which of our own outbound connections take a
+    /// `HelloRetryRequest`, pinned. The client's groups are, switch on: hybrid, P-384, X25519,
+    /// P-256, with key shares for the hybrid group and X25519 only; switch off (the order of the
+    /// release that used `ring`): P-384, X25519, P-256, with a share for P-384 only. A server takes
+    /// the first of the client's groups it has. So with the switch on, a server that has P-384 and
+    /// no hybrid group (an earlier node of a cluster, a classic-only server that honours the
+    /// client's order) answers with one retry for P-384, and the connection comes up; a server limited
+    /// to X25519 or P-256 needs none; with the switch off, a server that has P-384 needs none and one
+    /// that has X25519 or P-256 but not P-384 costs one retry. The handshake always completes.
+    #[test]
+    fn ups_001_outbound_clients_take_one_retry_with_a_peer_that_has_p384_and_no_hybrid() {
+        use rustls::HandshakeKind::{Full, FullWithHelloRetryRequest as Retry};
+        use rustls::NamedGroup::{X25519, X25519MLKEM768, secp256r1, secp384r1};
+        let build = |on: bool| {
+            client_config_using(
+                &TlsOptions::default(),
+                &UpstreamTls::default(),
+                &[b"dot"],
+                true,
+                wayline_net::tls::crypto_provider(on),
+            )
+            .unwrap()
+        };
+        let order = |c: &Arc<ClientConfig>| -> Vec<_> {
+            c.crypto_provider()
+                .kx_groups
+                .iter()
+                .map(|g| g.name())
+                .collect()
+        };
+        assert_eq!(
+            order(&build(true)),
+            [X25519MLKEM768, secp384r1, X25519, secp256r1],
+            "the order with the switch on"
+        );
+        assert_eq!(
+            order(&build(false)),
+            [secp384r1, X25519, secp256r1],
+            "the order with the switch off"
+        );
+        // A fresh client config for every case: a config remembers, per server name, the group
+        // the server agreed last time and leads with its share the next time (see below).
+        let classic = [secp384r1, X25519, secp256r1];
+        // Switch on.
+        assert_eq!(
+            negotiate_with(&build(true), Some(&classic)),
+            (Some(secp384r1), Some(Retry), Some(Retry)),
+            "a server that has P-384 and no hybrid group: one retry"
+        );
+        assert_eq!(
+            negotiate_with(&build(true), Some(&[X25519])),
+            (Some(X25519), Some(Full), Some(Full)),
+            "a server limited to X25519: none"
+        );
+        assert_eq!(
+            negotiate_with(&build(true), Some(&[secp256r1])),
+            (Some(secp256r1), Some(Retry), Some(Retry)),
+            "a server limited to P-256 has no share to take: one retry"
+        );
+        // Switch off.
+        assert_eq!(
+            negotiate_with(&build(false), Some(&classic)),
+            (Some(secp384r1), Some(Full), Some(Full)),
+            "a server that has P-384: none"
+        );
+        assert_eq!(
+            negotiate_with(&build(false), Some(&[X25519, secp256r1])),
+            (Some(X25519), Some(Retry), Some(Retry)),
+            "a server without P-384 asks for X25519: one retry"
+        );
+        // The retry is paid once per config and server name: the in-memory session store of the
+        // client config keeps the group the server agreed, and the next connection leads with its
+        // share. (The same config against a server that took the other group pays again.)
+        let kept = build(true);
+        assert_eq!(
+            negotiate_with(&kept, Some(&classic)).1,
+            Some(Retry),
+            "the first connection"
+        );
+        assert_eq!(
+            negotiate_with(&kept, Some(&classic)),
+            (Some(secp384r1), Some(Full), Some(Full)),
+            "the second connection to the same name: no retry"
+        );
     }
 }

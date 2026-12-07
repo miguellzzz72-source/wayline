@@ -38,6 +38,9 @@ ed25519-dalek = "3.0.0"
 aws-lc-rs = "1.19"
 # REQ: UPS-012 (T7.15) — `recursive://` upstreams.
 wayline-recursor = { version = "0.11.0", path = "../wayline-recursor" }
+# REQ: UPS-001, DNS-002 (ADR-247) — the one TLS crypto-provider helper (`[node]
+# post_quantum_key_exchange`); a path dependency, no new third-party crate.
+wayline-net = { version = "0.11.0", path = "../wayline-net" }
 thiserror = "2.0.21"
 tokio = { version = "1.53.1", features = ["net", "time", "rt", "macros", "io-util", "sync", "process"] }
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_lc_rs", "tls12", "logging"] }
@@ -45,8 +48,8 @@ toml = "1.1.6"
 webpki-roots = "1.0.9"
 
 [dev-dependencies]
-# T7.8: the HTTP/3 upstream is tested against the real DoH3 listener.
-wayline-net = { version = "0.11.0", path = "../wayline-net" }
+# T7.8: the HTTP/3 upstream is tested against the real DoH3 listener (`wayline-net`, a normal
+# dependency now, see above).
 rcgen = { version = "0.14.10", default-features = false, features = ["pem", "aws_lc_rs"] }
 # T9.24: the offline signed-zone DNSSEC test (RRSIG inception) and its anchors file.
 time = "0.3.55"
