@@ -2044,3 +2044,25 @@ async fn flt_004_https_negotiates_the_hybrid_key_exchange_with_a_classic_fallbac
         );
     }
 }
+
+/// REQ: FLT-004, UPS-001 (ADR-247) — a list downloader made with the hybrid post-quantum key exchange
+/// switched off sends no ML-KEM share: its first group is P-384 and it sends that share, so a server
+/// that has the hybrid group agrees P-384 in a plain full handshake, and the list is fetched.
+#[tokio::test]
+async fn flt_004_https_without_post_quantum_negotiates_a_classic_group() {
+    use rustls::{HandshakeKind, NamedGroup};
+    let (addr, cert, groups) = recording_https(false).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let client = Client::new_with(Arc::new(Loopback), &[cert], false).unwrap();
+    let f = Arc::new(Fetcher::new(
+        Store::open(tmp.path()).unwrap(),
+        client,
+        settings(),
+    ));
+    let url = format!("https://lists.test:{}/l.txt", addr.port());
+    assert_eq!(f.refresh_one(&spec("l", url)).await, Outcome::Updated);
+    assert_eq!(
+        *groups.lock().unwrap(),
+        vec![(NamedGroup::secp384r1, Some(HandshakeKind::Full))]
+    );
+}
