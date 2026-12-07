@@ -35,6 +35,7 @@ const REASONS: [string, Record<string, number | string>, string][] = [
   ['list_failing', { list: 'ads-one' }, 'List ads-one fails to download'],
   ['list_stale', { list: 'ads-one', days: 9 }, "List ads-one hasn't changed in 9 days"],
   ['kubernetes_stale', { seconds: 600 }, "The Kubernetes workload table hasn't updated for 10m"],
+  ['kubernetes_table_missing', { seconds: 125 }, 'No Kubernetes workload table has come from the cluster for 2m'],
   ['node_down', { node: 'beta', seconds: 125 }, "beta hasn't been heard from for 2m"],
   ['sync_lag', { node: 'beta', versions: 3, seconds: 3700 }, 'beta is 3 configuration versions behind, for 1h 1m'],
   ['sync_lag', { node: 'beta', versions: 1, seconds: 60 }, 'beta is 1 configuration version behind, for 1m'],

@@ -2097,13 +2097,19 @@ pub(crate) async fn serve(files: Vec<PathBuf>, cfg: Config) -> io::Result<()> {
     if let Some(c) = &sources.cluster
         && cfg.cluster.ephemeral
     {
-        let (c, readiness) = (Arc::clone(c), Arc::clone(&readiness));
+        let (c, readiness, sources) = (Arc::clone(c), Arc::clone(&readiness), Arc::clone(&sources));
         tokio::spawn(async move {
             while c.sync_status().applied_ms == 0 {
                 tokio::time::sleep(Duration::from_millis(200)).await;
             }
-            info!("cluster configuration applied: ready");
+            info!("cluster configuration applied");
+            // REQ: FLT-017 (ADR-249) — with `[kubernetes]` on (the configuration applied says),
+            // ready once the workload table is in too, or after a bounded wait.
+            let waits = crate::kubernetes::hold_for_table(&sources);
             readiness.set_synced();
+            if waits {
+                crate::kubernetes::await_table(&sources).await;
+            }
         });
     }
 

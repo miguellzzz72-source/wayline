@@ -106,6 +106,7 @@ What it can't see: answers a client rejects while the server reports success; a 
 | `list_failing` | degraded | `list` (its name; the error is in `summary` only) |
 | `list_stale` | degraded | `list`, `days` (since its content last changed) |
 | `kubernetes_stale` | degraded | `seconds` (how old the workload table is) |
+| `kubernetes_table_missing` | degraded | `seconds` (how long a resolver pod that stopped waiting for the cluster's workload table has gone without it) |
 | `node_down` | degraded | `seconds` (since the node was last heard) |
 | `sync_lag` | degraded | `versions` (how many configuration versions behind), `seconds` (for how long) |
 | `rollout_stuck` | degraded | `seconds` (how long no canary node has been online) |
