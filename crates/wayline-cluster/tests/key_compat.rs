@@ -201,3 +201,59 @@ fn clu_001_a_peer_with_only_classic_x25519_still_joins_the_cluster_tls() {
     assert_eq!(c.handshake_kind(), Some(HandshakeKind::Full), "client");
     assert_eq!(s.handshake_kind(), Some(HandshakeKind::Full), "server");
 }
+
+/// The start of an Ed25519 key as PKCS#8 version 2: SEQUENCE (81 bytes), INTEGER 1, the
+/// algorithm identifier with the OID 1.3.101.112, then OCTET STRING { OCTET STRING (32 bytes) },
+/// which is the seed.
+const ED25519_PKCS8_V2_HEAD: [u8; 16] = [
+    0x30, 0x51, 0x02, 0x01, 0x01, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20,
+];
+/// What follows the seed: the public key, as an implicit `[1]` BIT STRING (0 unused bits, 32 bytes).
+const ED25519_PKCS8_V2_PUBLIC: [u8; 3] = [0x81, 0x21, 0x00];
+
+/// The DER of the PKCS#8 private key in `pem`.
+fn pkcs8_der(pem: &str) -> Vec<u8> {
+    let key = PrivateKeyDer::from_pem_slice(pem.as_bytes()).unwrap();
+    assert!(matches!(key, PrivateKeyDer::Pkcs8(_)), "a PKCS#8 key");
+    key.secret_der().to_vec()
+}
+
+/// The layout every Ed25519 key of this cluster has had since the earlier build: 83 bytes, the
+/// head above, the seed, `81 21 00`, and then the key's own public key.
+fn assert_earlier_ed25519_layout(what: &str, pem: &str) {
+    let der = pkcs8_der(pem);
+    let public = rcgen::KeyPair::from_pem(pem)
+        .unwrap()
+        .public_key_raw()
+        .to_vec();
+    assert_eq!(public.len(), 32, "{what}: public key length");
+    assert_eq!(der.len(), 83, "{what}: length");
+    assert_eq!(der[..16], ED25519_PKCS8_V2_HEAD, "{what}: version 2 head");
+    assert_eq!(
+        der[48..51],
+        ED25519_PKCS8_V2_PUBLIC,
+        "{what}: the public key is attached after the seed"
+    );
+    assert_eq!(
+        &der[51..],
+        public.as_slice(),
+        "{what}: the attached key is the key's own"
+    );
+}
+
+/// REQ: CLU-001, NFR-005 (ADR-247) — a node that goes back to the earlier version reads the keys
+/// this build wrote. The CA key and the node key made now have the layout of the keys the earlier
+/// build made (the fixtures): the same 83 bytes, with the public key attached after the seed.
+#[test]
+fn clu_001_keys_made_by_this_build_keep_the_ring_layout() {
+    // The earlier build's own keys set the layout.
+    assert_earlier_ed25519_layout("the earlier CA key", CA_KEY);
+    assert_earlier_ed25519_layout("the earlier node key", NODE_KEY);
+    // The keys made now have it too.
+    let ca = pki::new_ca("layout").unwrap();
+    let node = pki::new_node_key().unwrap();
+    assert_earlier_ed25519_layout("a new CA key", &ca.key_pem);
+    assert_earlier_ed25519_layout("a new node key", &node.key_pem);
+    // And they are different keys, not a constant.
+    assert_ne!(pkcs8_der(&ca.key_pem), pkcs8_der(&node.key_pem));
+}
