@@ -206,6 +206,17 @@ pub struct NodeConfig {
     /// seconds: 60 to 86400 (a day). Maintenance itself is started from the Cluster page,
     /// `wayline ctl maintenance start`, or the API; it's the node's state, not configuration.
     pub maintenance_default_secs: u32,
+    /// REQ: DNS-002, UPS-001 (ADR-247) — offer the hybrid post-quantum key exchange
+    /// (`X25519MLKEM768`) first in every TLS and QUIC handshake of this node: its DoT, DoH, DoQ
+    /// and DoH3 listeners, the API's HTTPS port, the cluster channel, and everything it dials
+    /// (encrypted upstreams, list downloads, the update check, webhooks, router consoles, mail and
+    /// syslog over TLS). A peer that doesn't know it still connects with a classic group (X25519,
+    /// P-256 or P-384). The hybrid hello is about 1.2 KiB larger, and a network device that
+    /// cannot take a hello of that size drops such connections: set `false` to take every ML-KEM
+    /// group out, so the node uses classic groups only. The cost: the keys of a recorded session
+    /// are not protected against a later decryption by a quantum computer. Node-local (never
+    /// replicated), read once at start-up: a change takes effect after a restart.
+    pub post_quantum_key_exchange: bool,
 }
 
 impl Default for NodeConfig {
@@ -217,6 +228,7 @@ impl Default for NodeConfig {
             data_dir: SafeString::from("/var/lib/wayline"),
             drain_delay_secs: 0,
             maintenance_default_secs: 3600,
+            post_quantum_key_exchange: true,
         }
     }
 }
