@@ -2098,6 +2098,7 @@ dependencies = [
  "rustls-pki-types",
  "serde",
  "serde_json",
+ "wayline-net",
  "thiserror",
  "time",
  "tokio",

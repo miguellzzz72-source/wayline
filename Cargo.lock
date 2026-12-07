@@ -3673,6 +3673,7 @@ dependencies = [
  "rustls-pki-types",
  "serde",
  "serde_json",
+ "wayline-net",
  "tempfile",
  "thiserror 2.0.21",
  "time",

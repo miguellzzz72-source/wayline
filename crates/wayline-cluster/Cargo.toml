@@ -25,6 +25,9 @@ rand = "0.10.3"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.151"
 thiserror = "2.0.21"
+# REQ: CLU-001, DNS-002 (ADR-247) — the one place that builds the TLS crypto provider, so the switch
+# for the hybrid post-quantum key exchange reaches the cluster channel too (a path dependency).
+wayline-net = { version = "0.11.0", path = "../wayline-net" }
 rustls = { version = "0.23.48", default-features = false, features = ["aws_lc_rs", "std", "tls12", "logging"] }
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_lc_rs", "tls12", "logging"] }
 rustls-pki-types = "1.15"
