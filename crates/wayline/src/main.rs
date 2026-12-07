@@ -48,6 +48,7 @@ mod pipeline;
 mod privacy;
 mod probes;
 mod qlog_cli;
+mod random_source;
 mod readiness;
 mod records;
 mod replay;
@@ -1633,6 +1634,14 @@ fn run(config: Vec<PathBuf>) -> io::Result<ExitCode> {
     // REQ: NFR-001 (T10.2) — freed memory goes back to the OS at once.
     wayline_net::allocator_purge_at_once();
     init_logging();
+    // REQ: OPS-001, NFR-005 (ADR-247) — the operating system's random source first: the library
+    // behind TLS and the tokens aborts the process at the draw when it is unavailable, so a node
+    // that can't draw says so here, before it loads its configuration, takes the data-directory
+    // lock, opens a file or binds a listener.
+    if let Err(message) = random_source::check() {
+        error!("{message}");
+        return Ok(ExitCode::FAILURE);
+    }
     let files = config_files(config);
     let Some(cfg) = server::load(&files) else {
         return Ok(ExitCode::FAILURE);
