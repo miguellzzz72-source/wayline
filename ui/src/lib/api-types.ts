@@ -8316,6 +8316,11 @@ export interface components {
             totalMs: number;
             /** Format: int64 */
             tsUnixMicros: number;
+            /**
+             * @description REQ: OBS-001, OBS-003 (ADR-244) — the upstream whose answer won for this query, resolved
+             *     from the logged upstream ID (absent when no upstream answered or the ID is unknown).
+             */
+            upstream?: string | null;
             /** Format: double */
             upstreamMs: number;
         };

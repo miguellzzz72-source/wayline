@@ -1745,6 +1745,15 @@ fn render_upstreams(w: &mut PromWriter, router: &Router) {
             s.failures,
         );
     }
+    // REQ: OBS-011 (ADR-244) — queries whose winning answer came from each upstream.
+    w.family(
+        "wayline_upstream_won_total",
+        "counter",
+        "Queries whose winning answer came from this upstream (excluding lost hedged/raced attempts).",
+    );
+    for (name, s) in &snaps {
+        w.sample("wayline_upstream_won_total", &[("upstream", name)], s.won);
+    }
     // REQ: UPS-006, OBS-011 — the failures by kind, so a failure rate can be read.
     w.family(
         "wayline_upstream_failures_total",

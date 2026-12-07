@@ -215,6 +215,7 @@ impl Backend for Fake {
             proto: "udp".into(),
             list: None,
             rule: None,
+            upstream: None,
             total_ms: 30.0,
             upstream_ms: 29.0,
             response_bytes: 60,
@@ -258,6 +259,7 @@ impl Backend for Fake {
             proto: "udp".into(),
             list: Some("ads".into()),
             rule: Some("domain".into()),
+            upstream: None,
             total_ms: 0.1,
             upstream_ms: 0.0,
             response_bytes: 60,
@@ -5036,6 +5038,7 @@ fn api_001_a_query_row_names_by_client_id_only_when_true() {
         proto: "doh".into(),
         list: None,
         rule: None,
+        upstream: None,
         total_ms: 1.0,
         upstream_ms: 0.5,
         response_bytes: 60,
@@ -5050,6 +5053,43 @@ fn api_001_a_query_row_names_by_client_id_only_when_true() {
     assert!(!older.by_client_id, "a peer's row without the field");
     let newer: QueryRow = serde_json::from_value(on).unwrap();
     assert!(newer.by_client_id);
+}
+
+// REQ: OBS-001, OBS-003 (ADR-244) — `upstream` is omitted when absent and roundtrips across nodes.
+#[test]
+fn obs_003_query_row_upstream_is_omitted_when_none_and_roundtrips() {
+    use crate::model::QueryRow;
+    let mut row = QueryRow {
+        time: "2026-10-04T12:00:00.000Z".into(),
+        ts_unix_micros: 1_791_072_000_000_000,
+        client: "10.0.0.1".into(),
+        client_name: None,
+        by_client_id: false,
+        group: None,
+        name: "example.com".into(),
+        qtype: "A".into(),
+        status: "forwarded".into(),
+        rcode: Some("NOERROR".into()),
+        proto: "udp".into(),
+        list: None,
+        rule: None,
+        upstream: None,
+        total_ms: 1.0,
+        upstream_ms: 0.5,
+        response_bytes: 60,
+        answers: 1,
+        node: None,
+    };
+    let absent = serde_json::to_value(&row).unwrap();
+    assert!(absent.get("upstream").is_none(), "{absent}");
+    let back: QueryRow = serde_json::from_value(absent).unwrap();
+    assert_eq!(back.upstream, None);
+
+    row.upstream = Some("cloudflare".into());
+    let present = serde_json::to_value(&row).unwrap();
+    assert_eq!(present["upstream"], "cloudflare", "{present}");
+    let back: QueryRow = serde_json::from_value(present).unwrap();
+    assert_eq!(back.upstream.as_deref(), Some("cloudflare"));
 }
 
 // REQ: OBS-040, OBS-045 (ADR-225) — the Service health overview's tests, in their own file.

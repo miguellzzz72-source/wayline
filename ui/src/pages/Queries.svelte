@@ -3,7 +3,8 @@
   // cursor, a stage-timing bar per row, and "Why?" (explain, FLT-013) in a drawer.
   import { api, type S } from '../lib/api';
   import { route, navigate } from '../lib/router.svelte';
-  import { logDate, logTime, ms, num } from '../lib/format';
+  import { logDate, logDateTimeTz, logDayKey, logDayLabel, logTime, ms, num } from '../lib/format';
+  import { browserTz, displayTz, ianaTimeZones, setDisplayTz } from '../lib/tz.svelte';
   import Drawer from '../lib/components/Drawer.svelte';
   import ErrorNote from '../lib/components/ErrorNote.svelte';
   import ExplainView from '../lib/components/ExplainView.svelte';
@@ -30,10 +31,13 @@
     { v: '-168h', l: t('7 days') },
     { v: '', l: t('All') },
   ];
-  // The live badge's words and the two constant texts of every row, read once for the page's life.
+  // The live badge's words and the constant texts of every row, read once for the page's life.
   const liveText = { open: t('streaming'), connecting: t('connecting'), retrying: t('retrying') };
   const nodeTip = t('The cluster node that answered');
+  const upstreamTip = t('The upstream whose answer was used');
   const whyText = t('Why?');
+  const localTz = browserTz();
+  const tzZones = ianaTimeZones();
   const PAGE = 100;
 
   // The form mirrors the URL; "Search" writes it, and the URL drives loading.
@@ -377,6 +381,10 @@
   }
 
   const maxMs = $derived(Math.max(1, ...rows.map((r) => r.totalMs)));
+  // REQ: OBS-003 (ADR-244, GitHub issue #161) — day separator rows appear whenever the loaded
+  // rows span more than one calendar day in the active display timezone.
+  const rowDays = $derived(rows.map((r) => logDayKey(r.time, displayTz.value)));
+  const multiDay = $derived(rowDays.length > 1 && new Set(rowDays).size > 1);
 </script>
 
 {#snippet strong(x: string)}<strong translate="no">{x}</strong>{/snippet}
@@ -481,9 +489,17 @@
         <select name="from" bind:value={from} onchange={() => search()}>
           <!-- REQ: OBS-028 (ADR-219) — a start from a link (an RFC 3339 time) is one of the choices. -->
           {#if from && !RANGES.some((r) => r.v === from)}
-            <option value={from}>{t('from {time}', { time: Number.isNaN(Date.parse(from)) ? from : logDate(from) })}</option>
+            <option value={from}>{t('from {time}', { time: Number.isNaN(Date.parse(from)) ? from : logDate(from, displayTz.value) })}</option>
           {/if}
           {#each RANGES as r (r.v)}<option value={r.v}>{r.l}</option>{/each}
+        </select>
+      </label>
+      <!-- REQ: OBS-003 (ADR-244, GitHub issue #161) — display timezone for the query log, persisted in this browser. -->
+      <label class="field">{t('Timezone')}
+        <select name="tz" data-testid="qlog-tz" value={displayTz.value} onchange={(e) => setDisplayTz((e.currentTarget as HTMLSelectElement).value)}>
+          <option value="">{t('Local ({tz})', { tz: localTz })}</option>
+          <option value="UTC" translate="no">UTC</option>
+          {#each tzZones as z (z)}<option value={z} translate="no">{z}</option>{/each}
         </select>
       </label>
     </div>
@@ -514,9 +530,14 @@
           </thead>
           <tbody>
             {#each rows as r, i (r.tsUnixMicros + ':' + i)}
+              {#if multiDay && (i === 0 || rowDays[i] !== rowDays[i - 1])}
+                <tr class="day-sep" data-testid="day-sep">
+                  <td colspan="8">{logDayLabel(r.time, displayTz.value)}{#if displayTz.value} <span class="muted" translate="no">· {displayTz.value}</span>{/if}</td>
+                </tr>
+              {/if}
               <tr>
-                <td class="nowrap" title={logDate(r.time)}>
-                  {logTime(r.time)}
+                <td class="nowrap" title={logDateTimeTz(r.time, displayTz.value)}>
+                  {logTime(r.time, displayTz.value)}
                   {#if r.node}<div class="muted small" title={nodeTip}><span translate="no">{r.node}</span></div>{/if}
                 </td>
                 <td class="nowrap">
@@ -530,6 +551,8 @@
                 <td translate="no">
                   <StatusBadge value={r.status} />
                   {#if r.rcode && r.rcode !== 'NOERROR'}<div><StatusBadge value={r.rcode} /></div>{/if}
+                  <!-- REQ: OBS-001, OBS-003 (ADR-244) — the winning upstream whose answer was used. -->
+                  {#if r.upstream}<div class="muted small" data-testid="row-upstream" title={upstreamTip}>{r.upstream}</div>{/if}
                 </td>
                 <td class="small" translate="no">{#if r.list}{r.list}<div class="muted">{r.rule}</div>{:else}<span class="muted">–</span>{/if}</td>
                 <td class="num">
@@ -590,9 +613,11 @@
     {:else if explained}
       <p class="muted small">
         {#if why.list}
-          <T ctx="queries" msg={'Explains how this query would be handled now; lists or settings may have changed since {time}. Logged as <strong>{status}</strong> by {list}.'} params={{ time: logTime(why.time), status: why.status, list: why.list }} {strong} />
+          <T ctx="queries" msg={'Explains how this query would be handled now; lists or settings may have changed since {time}. Logged as <strong>{status}</strong> by {list}.'} params={{ time: logDateTimeTz(why.time, displayTz.value), status: why.status, list: why.list }} {strong} />
+        {:else if why.upstream}
+          <T ctx="queries" msg={'Explains how this query would be handled now; lists or settings may have changed since {time}. Logged as <strong>{status}</strong> via {upstream}.'} params={{ time: logDateTimeTz(why.time, displayTz.value), status: why.status, upstream: why.upstream }} {strong} />
         {:else}
-          <T ctx="queries" msg={'Explains how this query would be handled now; lists or settings may have changed since {time}. Logged as <strong>{status}</strong>.'} params={{ time: logTime(why.time), status: why.status }} {strong} />
+          <T ctx="queries" msg={'Explains how this query would be handled now; lists or settings may have changed since {time}. Logged as <strong>{status}</strong>.'} params={{ time: logDateTimeTz(why.time, displayTz.value), status: why.status }} {strong} />
         {/if}
       </p>
       <ExplainView x={explained} />
@@ -695,6 +720,13 @@
   }
   .log td {
     font-size: 13px;
+  }
+  .log tr.day-sep td {
+    background: var(--bg-soft, var(--surface-2, rgba(128, 128, 128, 0.08)));
+    font-size: 12px;
+    font-weight: 600;
+    padding: 6px 10px;
+    color: var(--text);
   }
   .nowrap {
     white-space: nowrap;

@@ -610,6 +610,10 @@ pub struct QueryRow {
     /// `domain`, `modifier`, `regex`, `cname`, or `allow`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rule: Option<String>,
+    /// REQ: OBS-001, OBS-003 (ADR-244) — the upstream whose answer won for this query, resolved
+    /// from the logged upstream ID (absent when no upstream answered or the ID is unknown).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream: Option<String>,
     pub total_ms: f64,
     pub upstream_ms: f64,
     pub response_bytes: u16,
