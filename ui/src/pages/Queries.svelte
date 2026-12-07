@@ -660,7 +660,6 @@
                           data-testid="quick-allow"
                           disabled={!!allowBusy[r.name]}
                           title={t('Allow {name} for everyone', { name: r.name })}
-                          aria-label={t('Allow {name}', { name: r.name })}
                           onclick={() => quickAllow(r.name)}
                         >{allowBusy[r.name] ? allowingText : allowText}</button>
                       {/if}
