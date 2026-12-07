@@ -1,4 +1,4 @@
-//! TLS client configuration for DoT and DoH upstreams (rustls, ring backend).
+//! TLS client configuration for DoT and DoH upstreams (rustls, aws-lc-rs backend).
 //!
 //! Trust roots: the Mozilla set compiled in via `webpki-roots`, so the binary verifies
 //! certificates in a `FROM scratch` image with no CA files (OPS-001). Extra roots can be added
@@ -50,7 +50,7 @@ pub(crate) fn client_config(
     alpn: &[&[u8]],
     insecure: bool,
 ) -> Result<Arc<ClientConfig>, rustls::Error> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let builder = ClientConfig::builder_with_provider(Arc::clone(&provider))
         .with_safe_default_protocol_versions()?;
     let verifier: Arc<dyn ServerCertVerifier> = if insecure {
@@ -128,7 +128,7 @@ pub(crate) fn tbs_der(cert: &[u8]) -> Option<&[u8]> {
 
 /// REQ: UPS-003 (T9.17) — SHA-256 of a certificate's `tbsCertificate`, as DNS stamps pin it.
 pub fn tbs_hash(cert: &[u8]) -> Option<[u8; 32]> {
-    let d = ring::digest::digest(&ring::digest::SHA256, tbs_der(cert)?);
+    let d = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, tbs_der(cert)?);
     d.as_ref().try_into().ok()
 }
 
@@ -149,7 +149,7 @@ pub(crate) fn spki(cert: &[u8]) -> Option<&[u8]> {
 
 /// The pin of a certificate: base64 SHA-256 of its `SubjectPublicKeyInfo`.
 pub fn spki_pin(cert: &[u8]) -> Option<String> {
-    let d = ring::digest::digest(&ring::digest::SHA256, spki(cert)?);
+    let d = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, spki(cert)?);
     Some(crate::proxy::base64(d.as_ref()))
 }
 

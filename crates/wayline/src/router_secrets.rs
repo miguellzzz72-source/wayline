@@ -141,7 +141,7 @@ pub(crate) fn slug(name: &str) -> String {
 /// 16 random hex digits; `None` if the system's random source fails.
 pub(crate) fn random_hex() -> Option<String> {
     let mut r = [0u8; 8];
-    ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut r).ok()?;
+    aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut r).ok()?;
     Some(r.iter().fold(String::new(), |mut t, b| {
         let _ = std::fmt::Write::write_fmt(&mut t, format_args!("{b:02x}"));
         t

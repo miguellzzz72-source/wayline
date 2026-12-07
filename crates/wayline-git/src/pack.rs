@@ -35,7 +35,7 @@ pub struct Object {
 
 /// The object ID (SHA-1 hex) of `kind` + `data`.
 pub fn oid(kind: Kind, data: &[u8]) -> String {
-    let mut ctx = ring::digest::Context::new(&ring::digest::SHA1_FOR_LEGACY_USE_ONLY);
+    let mut ctx = aws_lc_rs::digest::Context::new(&aws_lc_rs::digest::SHA1_FOR_LEGACY_USE_ONLY);
     ctx.update(format!("{} {}\0", kind.name(), data.len()).as_bytes());
     ctx.update(data);
     hex(ctx.finish().as_ref())

@@ -69,7 +69,7 @@ async fn ask_tcp(to: SocketAddr, id: u16) -> bool {
 /// What a TLS client sends first (a `ClientHello`), made once and sent as is.
 fn client_hello() -> Vec<u8> {
     let cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
+        rustls::crypto::aws_lc_rs::default_provider(),
     ))
     .with_safe_default_protocol_versions()
     .unwrap()

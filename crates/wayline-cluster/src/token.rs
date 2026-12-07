@@ -48,7 +48,7 @@ impl Token {
 
     /// The hash the primary stores and compares (SHA-256 of the secret, hex).
     pub fn secret_hash(secret_hex: &str) -> String {
-        hex(ring::digest::digest(&ring::digest::SHA256, secret_hex.as_bytes()).as_ref())
+        hex(aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, secret_hex.as_bytes()).as_ref())
     }
 }
 

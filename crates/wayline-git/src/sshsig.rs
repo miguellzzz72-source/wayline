@@ -91,8 +91,8 @@ impl AllowedSigners {
         }
         let sig = take_string(&mut sig)?;
         let digest = match hash_alg {
-            b"sha512" => ring::digest::digest(&ring::digest::SHA512, payload),
-            b"sha256" => ring::digest::digest(&ring::digest::SHA256, payload),
+            b"sha512" => aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA512, payload),
+            b"sha256" => aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, payload),
             _ => return Err("unsupported signature hash".into()),
         };
         let mut signed = b"SSHSIG".to_vec();
@@ -100,7 +100,7 @@ impl AllowedSigners {
         put_string(&mut signed, reserved);
         put_string(&mut signed, hash_alg);
         put_string(&mut signed, digest.as_ref());
-        ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, pk)
+        aws_lc_rs::signature::UnparsedPublicKey::new(&aws_lc_rs::signature::ED25519, pk)
             .verify(&signed, sig)
             .map_err(|_| "the signature doesn't verify".to_owned())?;
         Ok(who)

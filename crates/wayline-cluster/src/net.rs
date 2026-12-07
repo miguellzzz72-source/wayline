@@ -84,7 +84,7 @@ const MESH_EVERY: Duration = Duration::from_secs(3);
 const MESH_EVERY: Duration = Duration::from_millis(100);
 
 fn provider() -> Arc<CryptoProvider> {
-    Arc::new(rustls::crypto::ring::default_provider())
+    Arc::new(rustls::crypto::aws_lc_rs::default_provider())
 }
 
 /// REQ: CLU-005 (ADR-154) — the decision behind [`Cluster::defers_to_git_node`], on plain
@@ -246,8 +246,8 @@ struct BootstrapCa {
 }
 
 fn bootstrap_proof(secret: &str, nonce: &str, ca_fp_hex: &str) -> String {
-    let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, secret.as_bytes());
-    let tag = ring::hmac::sign(&key, format!("{nonce}:{ca_fp_hex}").as_bytes());
+    let key = aws_lc_rs::hmac::Key::new(aws_lc_rs::hmac::HMAC_SHA256, secret.as_bytes());
+    let tag = aws_lc_rs::hmac::sign(&key, format!("{nonce}:{ca_fp_hex}").as_bytes());
     crate::pki::hex(tag.as_ref())
 }
 
@@ -373,7 +373,7 @@ impl ServerCertVerifier for PinnedCa {
     ) -> Result<ServerCertVerified, rustls::Error> {
         let ca = intermediates
             .iter()
-            .find(|c| ring::digest::digest(&ring::digest::SHA256, c).as_ref() == self.fp)
+            .find(|c| aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, c).as_ref() == self.fp)
             .ok_or_else(|| {
                 rustls::Error::General("the server's CA doesn't match the join token".into())
             })?;

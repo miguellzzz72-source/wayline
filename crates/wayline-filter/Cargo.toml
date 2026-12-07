@@ -27,7 +27,7 @@ idna = "1.1.0"
 rand = "0.10.3"
 regex-automata = "0.4.18"
 regex-syntax = "0.8.11"
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+rustls = { version = "0.23.48", default-features = false, features = ["aws_lc_rs", "std", "tls12", "logging"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.151"
 wayline-config.workspace = true
@@ -35,7 +35,7 @@ wayline-net = { version = "0.11.0", path = "../wayline-net" }
 wayline-proto = { version = "0.11.0", path = "../wayline-proto" }
 thiserror = "2.0.21"
 tokio = { version = "1.53.1", features = ["net", "time", "rt", "macros", "io-util", "sync", "fs"] }
-tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12", "logging"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_lc_rs", "tls12", "logging"] }
 tracing = "0.1.44"
 webpki-roots = "1.0.9"
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
@@ -44,6 +44,6 @@ zstd = { version = "0.14.0", default-features = false }
 [dev-dependencies]
 allocation-counter = "0.8.1"
 insta = "1.49.0"
-rcgen = "0.14.10"
+rcgen = { version = "0.14.10", default-features = false, features = ["pem", "aws_lc_rs"] }
 tempfile = "3.27.0"
 tokio = { version = "1.53.1", features = ["rt-multi-thread", "macros"] }
