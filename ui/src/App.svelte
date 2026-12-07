@@ -228,7 +228,8 @@
       <button type="button" class="scrim" aria-label={t('Close the menu')} data-testid="menu-scrim" onclick={closeMenu}></button>
     {/if}
     <nav class="side" aria-label={t('Main')}>
-      <a class="brand" href="#/" onclick={closeMenu}><Logo /> <span translate="no">Wayline</span></a>
+      <!-- REQ: API-005 (GitHub issue #181) — brand logo opens the project repository in a new tab; Dashboard remains in the nav below. -->
+      <a class="brand" href="https://github.com/miguellzzz72-source/wayline" target="_blank" rel="noopener noreferrer" title={t('Open Wayline on GitHub')} onclick={closeMenu}><Logo /> <span translate="no">Wayline</span></a>
       {#each sections as sec (sec)}
         <div class="section">{sectionName[sec]}</div>
         {#each pages.filter((p) => p.section === sec) as p (p.path)}
