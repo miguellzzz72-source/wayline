@@ -1951,15 +1951,19 @@ async fn flt_004_disabled_list_is_not_fetched_but_keeps_its_copy() {
 
 // ---------------------------------------------------------------- key exchange (ADR-247)
 
+/// What a server saw of one handshake: the key-exchange group and its kind.
+type Negotiated = (rustls::NamedGroup, Option<rustls::HandshakeKind>);
+
 /// A one-shot HTTPS server for `lists.test` whose TLS comes from the crypto provider the build
 /// selects (with `classic_only`, offering X25519 and nothing else). It records the key-exchange
-/// group of the handshake and serves `a.com`.
+/// group and the kind of the handshake (a plain full one, or one with a `HelloRetryRequest`) and
+/// serves `a.com`.
 async fn recording_https(
     classic_only: bool,
 ) -> (
     SocketAddr,
     CertificateDer<'static>,
-    Arc<Mutex<Vec<rustls::NamedGroup>>>,
+    Arc<Mutex<Vec<Negotiated>>>,
 ) {
     let ck = rcgen::generate_simple_self_signed(vec!["lists.test".to_owned()]).unwrap();
     let cert = CertificateDer::from(ck.cert.der().to_vec());
@@ -1996,7 +2000,9 @@ async fn recording_https(
                     return;
                 };
                 if let Some(g) = s.get_ref().1.negotiated_key_exchange_group() {
-                    seen.lock().unwrap().push(g.name());
+                    seen.lock()
+                        .unwrap()
+                        .push((g.name(), s.get_ref().1.handshake_kind()));
                 }
                 let mut buf = [0u8; 1024];
                 let _ = s.read(&mut buf).await;
@@ -2013,10 +2019,11 @@ async fn recording_https(
 }
 
 /// REQ: FLT-004 (ADR-247) — a list download over HTTPS offers X25519MLKEM768 first and, from a
-/// server without it, completes with classic X25519: the list is fetched either way.
+/// server without it, completes with classic X25519 and no `HelloRetryRequest` (the server reports a
+/// plain full handshake): the list is fetched either way.
 #[tokio::test]
 async fn flt_004_https_negotiates_the_hybrid_key_exchange_with_a_classic_fallback() {
-    use rustls::NamedGroup;
+    use rustls::{HandshakeKind, NamedGroup};
     for (classic_only, want) in [
         (false, NamedGroup::X25519MLKEM768),
         (true, NamedGroup::X25519),
@@ -2032,7 +2039,7 @@ async fn flt_004_https_negotiates_the_hybrid_key_exchange_with_a_classic_fallbac
         );
         assert_eq!(
             *groups.lock().unwrap(),
-            vec![want],
+            vec![(want, Some(HandshakeKind::Full))],
             "classic_only={classic_only}"
         );
     }

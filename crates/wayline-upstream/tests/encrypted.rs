@@ -638,11 +638,15 @@ fn default_acceptor(c: &Cert, classic_only: bool) -> tokio_rustls::TlsAcceptor {
     tokio_rustls::TlsAcceptor::from(Arc::new(cfg))
 }
 
-/// A DoT server that records the key-exchange group of each handshake and answers one query per
-/// connection.
+/// What a server saw of one handshake: the key-exchange group and whether it took a
+/// `HelloRetryRequest` round trip.
+type Negotiated = (rustls::NamedGroup, Option<rustls::HandshakeKind>);
+
+/// A DoT server that records the key-exchange group and handshake kind of each handshake and
+/// answers one query per connection.
 async fn dot_server_recording(
     tls: tokio_rustls::TlsAcceptor,
-    groups: Arc<std::sync::Mutex<Vec<rustls::NamedGroup>>>,
+    groups: Arc<std::sync::Mutex<Vec<Negotiated>>>,
 ) -> SocketAddr {
     let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = l.local_addr().unwrap();
@@ -654,7 +658,10 @@ async fn dot_server_recording(
                     return;
                 };
                 if let Some(g) = s.get_ref().1.negotiated_key_exchange_group() {
-                    groups.lock().unwrap().push(g.name());
+                    groups
+                        .lock()
+                        .unwrap()
+                        .push((g.name(), s.get_ref().1.handshake_kind()));
                 }
                 let mut len = [0u8; 2];
                 if s.read_exact(&mut len).await.is_err() {
@@ -676,11 +683,12 @@ async fn dot_server_recording(
 }
 
 /// REQ: UPS-001 (ADR-247) — the outbound DoT client offers X25519MLKEM768 first and, with a
-/// server that doesn't have it, falls back to classic X25519 on the same handshake: the query is
-/// answered either way.
+/// server that doesn't have it, falls back to classic X25519 on the same handshake, with no
+/// `HelloRetryRequest` (the server reports a plain full handshake): the query is answered either
+/// way.
 #[tokio::test]
 async fn ups_001_dot_negotiates_the_hybrid_key_exchange_with_a_classic_fallback() {
-    use rustls::NamedGroup;
+    use rustls::{HandshakeKind, NamedGroup};
     let c = cert();
     for (classic_only, want) in [
         (false, NamedGroup::X25519MLKEM768),
@@ -705,7 +713,7 @@ async fn ups_001_dot_negotiates_the_hybrid_key_exchange_with_a_classic_fallback(
         );
         assert_eq!(
             *groups.lock().unwrap(),
-            vec![want],
+            vec![(want, Some(HandshakeKind::Full))],
             "classic_only={classic_only}"
         );
     }
