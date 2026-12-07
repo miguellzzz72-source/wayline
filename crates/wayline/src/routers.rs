@@ -47,6 +47,60 @@ pub(crate) type Seen = Vec<Device>;
 /// One device a router reported: (MAC, IPv4 address, name).
 pub(crate) type Device = (String, Ipv4Addr, Option<String>);
 
+/// REQ: T8.2 (issue 150) — how long a pushed set lives without a new push.
+pub(crate) const PUSH_TTL: Duration = Duration::from_secs(3600);
+
+/// The key prefix a pushed set has among the routers' parts (kept off the routers' names).
+const PUSH_PREFIX: &str = "push/";
+
+/// REQ: T8.2 (issue 150) — what DHCP servers pushed (`POST /api/v1/dhcp/leases`): each source's
+/// last set and when it came. The router task folds it into the view (a push shows within 5 s).
+#[derive(Debug, Default)]
+pub(crate) struct PushedLeases {
+    sets: HashMap<String, (std::time::Instant, Seen)>,
+    /// Bumped by every change, so the task knows to rebuild.
+    pub(crate) generation: u64,
+}
+
+impl PushedLeases {
+    /// Replaces a source's set (an empty one removes it).
+    pub(crate) fn replace(&mut self, source: &str, seen: Seen, at: std::time::Instant) {
+        if seen.is_empty() {
+            self.sets.remove(source);
+        } else {
+            self.sets.insert(source.to_owned(), (at, seen));
+        }
+        self.generation += 1;
+    }
+
+    /// The live sets as parts, dropping the ones not refreshed within [`PUSH_TTL`].
+    fn live(&mut self, now: std::time::Instant) -> Vec<(String, Polled)> {
+        let before = self.sets.len();
+        self.sets
+            .retain(|_, (at, _)| now.saturating_duration_since(*at) <= PUSH_TTL);
+        if self.sets.len() != before {
+            self.generation += 1;
+        }
+        self.sets
+            .iter()
+            .map(|(k, (_, seen))| (format!("{PUSH_PREFIX}{k}"), Polled::now(seen.clone())))
+            .collect()
+    }
+}
+
+/// Puts the live pushed sets among the routers' parts (replacing the last ones); returns the
+/// generation they were taken at.
+fn fold_pushed(sources: &crate::http::Sources, parts: &mut HashMap<String, Polled>) -> u64 {
+    parts.retain(|n, _| !n.starts_with(PUSH_PREFIX));
+    let mut p = sources
+        .pipeline
+        .pushed_leases
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    parts.extend(p.live(std::time::Instant::now()));
+    p.generation
+}
+
 /// REQ: T8.2 (ADR-166) — most offline clients one UniFi poll keeps (most recently seen first),
 /// whatever `offline_days` says: they ride in every node's answer to `devices.names` (about
 /// 130 bytes each, against the cluster channel's 1 MiB frame) and sit in memory on every node.
@@ -1502,6 +1556,7 @@ pub(crate) async fn run(
                 }
             }
         }
+        let mut pushed_gen = fold_pushed(&sources, &mut parts);
         rebuild(&parts, &view, &stale_routers(&last_ok, mono()));
         // A router that failed (it may still be booting) is asked again soon.
         let any_failing = failing.values().any(|f| *f);
@@ -1534,6 +1589,12 @@ pub(crate) async fn run(
             if routers_now() != read_with {
                 break;
             }
+            // REQ: T8.2 (issue 150) — a push (or a pushed set running out) shows within a check.
+            let was = pushed_gen;
+            pushed_gen = fold_pushed(&sources, &mut parts);
+            if pushed_gen != was {
+                rebuild(&parts, &view, &stale_routers(&last_ok, mono()));
+            }
         }
     }
 }
@@ -1545,6 +1606,39 @@ mod mikrotik_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// REQ: T8.2 (issue 150) — a pushed set replaces the source's last one, sits under a router's
+    /// row for the same address, and is dropped once it isn't refreshed within the TTL.
+    #[test]
+    fn pushed_sets_replace_and_expire() {
+        let ip = |n: u8| Ipv4Addr::new(10, 0, 0, n);
+        let dev = |m: &str, n: u8, h: &str| (m.to_owned(), ip(n), Some(h.to_owned()));
+        let t0 = std::time::Instant::now();
+        let mut p = PushedLeases::default();
+        p.replace(
+            "a",
+            vec![
+                dev("aa:bb:cc:00:00:01", 1, "old"),
+                dev("aa:bb:cc:00:00:02", 2, "two"),
+            ],
+            t0,
+        );
+        p.replace("a", vec![dev("aa:bb:cc:00:00:01", 1, "new")], t0);
+        let view = ArcSwap::from_pointee(Leases::new());
+        let mut parts: HashMap<String, Polled> = p.live(t0).into_iter().collect();
+        parts.insert(
+            "r".into(),
+            Polled::now(vec![dev("aa:bb:cc:00:00:09", 1, "router")]),
+        );
+        rebuild(&parts, &view, &HashSet::new());
+        let v = view.load();
+        assert_eq!(v.len(), 1, "the second lease went with the replaced set");
+        // "push/a" sorts after "r"? No: 'p' < 'r', so the router's row (later) wins the address.
+        assert_eq!(v[&ip(1)].hostname.as_deref(), Some("router"));
+        let before = p.generation;
+        assert!(p.live(t0 + PUSH_TTL + Duration::from_secs(1)).is_empty());
+        assert!(p.generation > before, "expiry is a change");
+    }
 
     /// REQ: T8.2 — UniFi's client list: the alias wins over the host name; clients without
     /// an IPv4 address are skipped.
