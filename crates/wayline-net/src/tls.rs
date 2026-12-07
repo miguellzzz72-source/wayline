@@ -11,9 +11,10 @@
 
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, PoisonError, RwLock};
+use std::sync::{Arc, OnceLock, PoisonError, RwLock};
 use std::time::SystemTime;
 
+use rustls::NamedGroup;
 use rustls::ServerConfig;
 use rustls::crypto::CryptoProvider;
 use rustls::server::{ClientHello, ResolvesServerCert};
@@ -22,6 +23,69 @@ use rustls_pki_types::pem::PemObject;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer};
 
 use crate::handler::ClientId;
+
+/// REQ: DNS-002, UPS-001 (ADR-247) — what the process does when a caller doesn't say: set once at
+/// start-up from `[node] post_quantum_key_exchange` ([`set_process_post_quantum`]) and read when a
+/// provider is built (a listener, a client, a connection), never per packet. Unset means on.
+static PROCESS_POST_QUANTUM: OnceLock<bool> = OnceLock::new();
+
+/// REQ: DNS-002, UPS-001 (ADR-247) — sets the process default for [`process_provider`] and
+/// [`process_post_quantum`]: `false` takes the ML-KEM key-exchange groups out of every TLS and QUIC
+/// surface this process builds afterwards. Meant to be called once, at start-up, before anything
+/// binds or dials; the first call wins and a later one changes nothing (a change of the setting
+/// takes a restart). `true`: it was set by this call.
+pub fn set_process_post_quantum(on: bool) -> bool {
+    PROCESS_POST_QUANTUM.set(on).is_ok()
+}
+
+/// REQ: DNS-002, UPS-001 (ADR-247) — whether this process offers the hybrid post-quantum key
+/// exchange to the providers it builds with [`process_provider`]: on unless
+/// [`set_process_post_quantum`] said otherwise.
+pub fn process_post_quantum() -> bool {
+    PROCESS_POST_QUANTUM.get().copied().unwrap_or(true)
+}
+
+/// Whether `group` is a key exchange built on ML-KEM (the post-quantum part of a hybrid, or
+/// ML-KEM alone). Matched by the group's TLS identifier, never by its name.
+fn is_ml_kem(group: NamedGroup) -> bool {
+    matches!(
+        group,
+        NamedGroup::MLKEM512
+            | NamedGroup::MLKEM768
+            | NamedGroup::MLKEM1024
+            | NamedGroup::secp256r1MLKEM768
+            | NamedGroup::X25519MLKEM768
+    )
+}
+
+/// REQ: DNS-002, UPS-001 (ADR-247) — the one place a TLS crypto provider is made. Every listener
+/// and every client of this program takes its provider from here (the guard test
+/// `dns_002_every_crypto_provider_comes_from_the_one_helper` keeps it so), so the switch
+/// `[node] post_quantum_key_exchange` reaches all of them.
+///
+/// `post_quantum` on: the library's own list of key-exchange groups, the hybrid `X25519MLKEM768`
+/// first. Off: the same list without every ML-KEM group, so the classic ones stay in the provider's
+/// order (P-384, X25519, P-256: the set and order of the release that used `ring`); a `ClientHello`
+/// then carries no ML-KEM share (and a share for P-384 only) and a listener agrees a classic group
+/// even with a client that offers the hybrid one.
+pub fn crypto_provider(post_quantum: bool) -> Arc<CryptoProvider> {
+    let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+    if !post_quantum {
+        without_ml_kem(&mut provider);
+    }
+    Arc::new(provider)
+}
+
+/// Takes every ML-KEM key-exchange group out of `provider`, in place; the others keep their order.
+fn without_ml_kem(provider: &mut CryptoProvider) {
+    provider.kx_groups.retain(|g| !is_ml_kem(g.name()));
+}
+
+/// REQ: DNS-002, UPS-001 (ADR-247) — [`crypto_provider`] with the process default
+/// ([`process_post_quantum`]): for the places that have no configuration in reach.
+pub fn process_provider() -> Arc<CryptoProvider> {
+    crypto_provider(process_post_quantum())
+}
 
 /// File identity used to notice changes: (modified time, length) of each file.
 type Stamp = [(Option<SystemTime>, u64); 2];
@@ -56,10 +120,21 @@ fn stamp(cert: &Path, key: &Path) -> Stamp {
 }
 
 impl CertStore {
-    /// Loads `cert` (a PEM chain, leaf first) and `key` (PEM PKCS#8, PKCS#1, or SEC1).
+    /// Loads `cert` (a PEM chain, leaf first) and `key` (PEM PKCS#8, PKCS#1, or SEC1), with the
+    /// process default for the key exchange ([`process_provider`]).
     pub fn load(cert: impl Into<PathBuf>, key: impl Into<PathBuf>) -> io::Result<Arc<Self>> {
+        Self::load_with(cert, key, process_post_quantum())
+    }
+
+    /// [`CertStore::load`] with the hybrid post-quantum key exchange on or off for the listeners
+    /// made from this store, whatever the process default is.
+    pub fn load_with(
+        cert: impl Into<PathBuf>,
+        key: impl Into<PathBuf>,
+        post_quantum: bool,
+    ) -> io::Result<Arc<Self>> {
         let (cert, key) = (cert.into(), key.into());
-        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let provider = crypto_provider(post_quantum);
         let loaded = read(&cert, &key, &provider)?;
         Ok(Arc::new(Self {
             cert,
@@ -205,6 +280,71 @@ pub(crate) mod tests {
                 "{groups:?}"
             );
             assert!(groups.contains(&rustls::NamedGroup::X25519), "{groups:?}");
+        }
+    }
+
+    /// The groups of a provider, in its order.
+    fn groups(p: &CryptoProvider) -> Vec<NamedGroup> {
+        p.kx_groups.iter().map(|g| g.name()).collect()
+    }
+
+    /// The classic groups of the library's provider, in its order.
+    const CLASSIC: [NamedGroup; 3] = [
+        NamedGroup::secp384r1,
+        NamedGroup::X25519,
+        NamedGroup::secp256r1,
+    ];
+
+    // REQ: DNS-002, UPS-001 (ADR-247) — the switch off removes the ML-KEM groups and only those: the
+    // classic ones stay, in the order of the provider.
+    #[test]
+    fn dns_002_the_provider_without_post_quantum_keeps_exactly_the_classic_groups() {
+        let on = groups(&crypto_provider(true));
+        assert_eq!(on.first(), Some(&NamedGroup::X25519MLKEM768), "{on:?}");
+        let off = groups(&crypto_provider(false));
+        assert_eq!(
+            off, CLASSIC,
+            "the classic groups of the provider, in its order"
+        );
+        assert_eq!(
+            off,
+            on.iter()
+                .copied()
+                .filter(|g| !is_ml_kem(*g))
+                .collect::<Vec<_>>(),
+            "off is on without the ML-KEM groups"
+        );
+    }
+
+    // REQ: DNS-002, UPS-001 (ADR-247) — every key exchange the library has that is built on ML-KEM
+    // goes, not only the one it offers by default: a provider with all of the library's groups is
+    // left with the classic three. A group the library adds later and `is_ml_kem` doesn't know
+    // fails here.
+    #[test]
+    fn dns_002_every_ml_kem_group_of_the_library_is_removed() {
+        let mut all = rustls::crypto::aws_lc_rs::default_provider();
+        all.kx_groups = rustls::crypto::aws_lc_rs::ALL_KX_GROUPS.to_vec();
+        let before = groups(&all);
+        for g in [
+            NamedGroup::X25519MLKEM768,
+            NamedGroup::secp256r1MLKEM768,
+            NamedGroup::MLKEM768,
+            NamedGroup::MLKEM1024,
+        ] {
+            assert!(before.contains(&g), "the library has {g:?}: {before:?}");
+        }
+        without_ml_kem(&mut all);
+        assert_eq!(groups(&all), CLASSIC);
+    }
+
+    // REQ: DNS-002, DNS-003, DNS-004 (ADR-247) — a listener made with the switch off lists the
+    // classic groups only, for every protocol that takes its TLS from the store.
+    #[test]
+    fn dns_002_listener_tls_without_post_quantum_offers_classic_groups_only() {
+        let store = CertStore::load_with(fixture("a.crt"), fixture("a.key"), false).unwrap();
+        for alpn in [&b"dot"[..], b"h2", b"doq", b"h3"] {
+            let cfg = store.server_config(&[alpn]).unwrap();
+            assert_eq!(groups(cfg.crypto_provider()), CLASSIC);
         }
     }
 
