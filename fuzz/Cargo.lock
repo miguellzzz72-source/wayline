@@ -2271,6 +2271,7 @@ dependencies = [
  "rustls",
  "serde",
  "wayline-config",
+ "wayline-net",
  "wayline-proto",
  "wayline-recursor",
  "thiserror",
