@@ -185,6 +185,29 @@ pub(crate) mod tests {
         assert!(CertStore::load(fixture("a.crt"), fixture("b.key")).is_err());
     }
 
+    // REQ: DNS-002, DNS-003, DNS-004 — DoT, DoH over h2, DoQ and DoH over HTTP/3 all take their
+    // TLS from this one server config. Its first key-exchange group is the hybrid post-quantum
+    // one, and classic X25519 stays offered so a client without ML-KEM still connects.
+    #[test]
+    fn dns_002_listener_tls_prefers_the_hybrid_key_exchange() {
+        let store = CertStore::load(fixture("a.crt"), fixture("a.key")).unwrap();
+        for alpn in [&b"dot"[..], b"h2", b"doq", b"h3"] {
+            let cfg = store.server_config(&[alpn]).unwrap();
+            let groups: Vec<_> = cfg
+                .crypto_provider()
+                .kx_groups
+                .iter()
+                .map(|g| g.name())
+                .collect();
+            assert_eq!(
+                groups.first(),
+                Some(&rustls::NamedGroup::X25519MLKEM768),
+                "{groups:?}"
+            );
+            assert!(groups.contains(&rustls::NamedGroup::X25519), "{groups:?}");
+        }
+    }
+
     #[test]
     fn flt_006_client_id_from_sni() {
         // a.crt: dns.test and *.dns.test.

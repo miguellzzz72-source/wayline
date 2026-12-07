@@ -1948,3 +1948,92 @@ async fn flt_004_disabled_list_is_not_fetched_but_keeps_its_copy() {
     assert_eq!(names, ["on"], "only the enabled list is fetched");
     assert_eq!(f.store().read_source("off").unwrap(), b"a.com\nb.com\n");
 }
+
+// ---------------------------------------------------------------- key exchange (ADR-247)
+
+/// A one-shot HTTPS server for `lists.test` whose TLS comes from the crypto provider the build
+/// selects (with `classic_only`, offering X25519 and nothing else). It records the key-exchange
+/// group of the handshake and serves `a.com`.
+async fn recording_https(
+    classic_only: bool,
+) -> (
+    SocketAddr,
+    CertificateDer<'static>,
+    Arc<Mutex<Vec<rustls::NamedGroup>>>,
+) {
+    let ck = rcgen::generate_simple_self_signed(vec!["lists.test".to_owned()]).unwrap();
+    let cert = CertificateDer::from(ck.cert.der().to_vec());
+    let key = || PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(ck.signing_key.serialize_der()));
+    let usual = rustls::ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert.clone()], key())
+        .unwrap();
+    let cfg = if classic_only {
+        let mut provider = (**usual.crypto_provider()).clone();
+        provider
+            .kx_groups
+            .retain(|g| g.name() == rustls::NamedGroup::X25519);
+        assert_eq!(provider.kx_groups.len(), 1);
+        rustls::ServerConfig::builder_with_provider(Arc::new(provider))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert.clone()], key())
+            .unwrap()
+    } else {
+        usual
+    };
+    let tls = tokio_rustls::TlsAcceptor::from(Arc::new(cfg));
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    let groups = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&groups);
+    tokio::spawn(async move {
+        while let Ok((tcp, _)) = l.accept().await {
+            let (tls, seen) = (tls.clone(), Arc::clone(&seen));
+            tokio::spawn(async move {
+                let Ok(mut s) = tls.accept(tcp).await else {
+                    return;
+                };
+                if let Some(g) = s.get_ref().1.negotiated_key_exchange_group() {
+                    seen.lock().unwrap().push(g.name());
+                }
+                let mut buf = [0u8; 1024];
+                let _ = s.read(&mut buf).await;
+                let _ = s
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\na.com\n",
+                    )
+                    .await;
+                let _ = s.shutdown().await;
+            });
+        }
+    });
+    (addr, cert, groups)
+}
+
+/// REQ: FLT-004 (ADR-247) — a list download over HTTPS offers X25519MLKEM768 first and, from a
+/// server without it, completes with classic X25519: the list is fetched either way.
+#[tokio::test]
+async fn flt_004_https_negotiates_the_hybrid_key_exchange_with_a_classic_fallback() {
+    use rustls::NamedGroup;
+    for (classic_only, want) in [
+        (false, NamedGroup::X25519MLKEM768),
+        (true, NamedGroup::X25519),
+    ] {
+        let (addr, cert, groups) = recording_https(classic_only).await;
+        let tmp = tempfile::tempdir().unwrap();
+        let f = fetcher(tmp.path(), settings(), &[cert]);
+        let url = format!("https://lists.test:{}/l.txt", addr.port());
+        assert_eq!(
+            f.refresh_one(&spec("l", url)).await,
+            Outcome::Updated,
+            "classic_only={classic_only}"
+        );
+        assert_eq!(
+            *groups.lock().unwrap(),
+            vec![want],
+            "classic_only={classic_only}"
+        );
+    }
+}

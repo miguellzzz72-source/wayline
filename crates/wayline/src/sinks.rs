@@ -751,6 +751,29 @@ async fn post(
 mod tests {
     use super::*;
 
+    /// REQ: OBS-010 (ADR-247) — a `tls://` syslog collector is dialed with a config whose first
+    /// key-exchange group is the hybrid post-quantum one, with classic X25519 after it.
+    #[test]
+    fn obs_010_syslog_tls_prefers_the_hybrid_key_exchange() {
+        let c: SinkConfig = toml::from_str(
+            "name = \"syslog/1\"\ntype = \"syslog\"\naddress = \"tls://collector.test:6514\"\n",
+        )
+        .unwrap();
+        let cfg = syslog_tls(&c).unwrap();
+        let groups: Vec<_> = cfg
+            .crypto_provider()
+            .kx_groups
+            .iter()
+            .map(|g| g.name())
+            .collect();
+        assert_eq!(
+            groups.first(),
+            Some(&rustls::NamedGroup::X25519MLKEM768),
+            "{groups:?}"
+        );
+        assert!(groups.contains(&rustls::NamedGroup::X25519), "{groups:?}");
+    }
+
     /// REQ: OBS-010 — RFC 5424 framing: PRI from facility and severity, version 1, host,
     /// app name, the event as the message.
     #[test]

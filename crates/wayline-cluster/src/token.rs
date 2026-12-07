@@ -104,6 +104,16 @@ fn b64url_decode(s: &str) -> Option<Vec<u8>> {
 mod tests {
     use super::*;
 
+    /// REQ: CLU-001, NFR-005 — known answer: the hash the primary stores for a token's secret is
+    /// the SHA-256 of the secret's hex text, as an independent implementation computes it.
+    #[test]
+    fn clu_001_token_secret_hash_known_answer() {
+        assert_eq!(
+            Token::secret_hash("00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"),
+            "2a8abfa8cb9906290437854193ca6bca41d4d4e26d1d454bd66a35158095e737"
+        );
+    }
+
     #[test]
     fn clu_001_tokens_round_trip_and_reject_garbage() {
         let t = Token {

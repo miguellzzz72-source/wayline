@@ -468,3 +468,225 @@ async fn dns_003_doh_connection_used_again_after_a_pause() {
     );
     server.shutdown().await;
 }
+
+// ---- Key exchange: the hybrid post-quantum group, with a classic fallback (ADR-247). ----
+//
+// These clients take the crypto provider the build selects (`ClientConfig::builder`), not a
+// named one, so they say what a client built the usual way gets from the listeners.
+
+use rustls::NamedGroup;
+
+/// A client for the test CA; with `classic_only` its provider offers X25519 and nothing else, as a
+/// peer without ML-KEM does.
+fn pq_client_config(alpn: &[u8], classic_only: bool) -> Arc<rustls::ClientConfig> {
+    let mut roots = rustls::RootCertStore::empty();
+    roots
+        .add(CertificateDer::from_pem_file(fixture("ca.crt")).unwrap())
+        .unwrap();
+    let usual = rustls::ClientConfig::builder()
+        .with_root_certificates(roots.clone())
+        .with_no_client_auth();
+    let mut cfg = if classic_only {
+        let mut provider = (**usual.crypto_provider()).clone();
+        provider
+            .kx_groups
+            .retain(|g| g.name() == NamedGroup::X25519);
+        assert_eq!(provider.kx_groups.len(), 1);
+        rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth()
+    } else {
+        usual
+    };
+    cfg.alpn_protocols = vec![alpn.to_vec()];
+    Arc::new(cfg)
+}
+
+/// The two cases: a usual client, and one with classic X25519 only, with the group each gets.
+const KX_CASES: [(bool, NamedGroup); 2] = [
+    (false, NamedGroup::X25519MLKEM768),
+    (true, NamedGroup::X25519),
+];
+
+fn group_of(c: &rustls::ClientConnection) -> Option<NamedGroup> {
+    c.negotiated_key_exchange_group().map(|g| g.name())
+}
+
+/// REQ: DNS-002 (ADR-247) — a DoT listener negotiates X25519MLKEM768 with a client that offers it
+/// and classic X25519 with one that doesn't; both are answered.
+#[tokio::test]
+async fn dns_002_dot_negotiates_the_hybrid_key_exchange_with_a_classic_fallback() {
+    let store = CertStore::load(fixture("a.crt"), fixture("a.key")).unwrap();
+    let mut cfg = TcpConfig::new("127.0.0.1:0".parse().unwrap());
+    cfg.transport = Transport::Dot;
+    cfg.tls = Some(store);
+    let server = TcpServer::bind(cfg, Arc::new(handler(Seen::default()))).unwrap();
+    for (classic_only, want) in KX_CASES {
+        let tcp = TcpStream::connect(server.local_addr()).await.unwrap();
+        let name = ServerName::try_from("kids-tablet.dns.test".to_owned()).unwrap();
+        let mut s = tokio_rustls::TlsConnector::from(pq_client_config(b"dot", classic_only))
+            .connect(name, tcp)
+            .await
+            .unwrap();
+        assert_eq!(
+            group_of(s.get_ref().1),
+            Some(want),
+            "classic_only={classic_only}"
+        );
+        let r = dot_exchange(&mut s, 21).await;
+        assert_eq!(u16::from_be_bytes([r[0], r[1]]), 21);
+    }
+    server.shutdown().await;
+}
+
+/// REQ: DNS-003 (ADR-247) — the same for DoH over HTTP/2.
+#[tokio::test]
+async fn dns_003_doh_negotiates_the_hybrid_key_exchange_with_a_classic_fallback() {
+    let (server, _seen) = doh_server(false);
+    let addr = server.socket_addr().unwrap();
+    for (classic_only, want) in KX_CASES {
+        let tcp = TcpStream::connect(addr).await.unwrap();
+        let name = ServerName::try_from("dns.test".to_owned()).unwrap();
+        let tls = tokio_rustls::TlsConnector::from(pq_client_config(b"h2", classic_only))
+            .connect(name, tcp)
+            .await
+            .unwrap();
+        assert_eq!(
+            group_of(tls.get_ref().1),
+            Some(want),
+            "classic_only={classic_only}"
+        );
+        let (mut c, conn) =
+            hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(tls))
+                .await
+                .unwrap();
+        tokio::spawn(conn);
+        let req = hyper::Request::get(format!(
+            "https://dns.test/dns-query?dns={}",
+            b64url(&query(22))
+        ))
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+        assert_eq!(
+            send(&mut c, req).await.0,
+            200,
+            "classic_only={classic_only}"
+        );
+    }
+    server.shutdown().await;
+}
+
+/// Runs a QUIC handshake between two in-memory ends.
+fn quic_handshake(c: &mut rustls::quic::ClientConnection, s: &mut rustls::quic::ServerConnection) {
+    for _ in 0..16 {
+        let mut flight = Vec::new();
+        c.write_hs(&mut flight);
+        if !flight.is_empty() {
+            s.read_hs(&flight).unwrap();
+        }
+        let mut flight = Vec::new();
+        s.write_hs(&mut flight);
+        if !flight.is_empty() {
+            c.read_hs(&flight).unwrap();
+        }
+        if !c.is_handshaking() && !s.is_handshaking() {
+            return;
+        }
+    }
+    panic!("the handshake didn't finish");
+}
+
+/// REQ: DNS-004 (ADR-247) — DoQ and DoH over HTTP/3 take the TLS of the same server config. Over
+/// QUIC's TLS handshake it negotiates X25519MLKEM768, and classic X25519 for a client without it.
+#[test]
+fn dns_004_quic_listeners_negotiate_the_hybrid_key_exchange_with_a_classic_fallback() {
+    let store = CertStore::load(fixture("a.crt"), fixture("a.key")).unwrap();
+    for alpn in [&b"doq"[..], b"h3"] {
+        for (classic_only, want) in KX_CASES {
+            let server = store.server_config(&[alpn]).unwrap();
+            let name = ServerName::try_from("kids.dns.test".to_owned()).unwrap();
+            let mut c = rustls::quic::ClientConnection::new(
+                pq_client_config(alpn, classic_only),
+                rustls::quic::Version::V1,
+                name,
+                vec![1, 2, 3],
+            )
+            .unwrap();
+            let mut s =
+                rustls::quic::ServerConnection::new(server, rustls::quic::Version::V1, vec![4, 5])
+                    .unwrap();
+            quic_handshake(&mut c, &mut s);
+            assert_eq!(
+                c.negotiated_key_exchange_group().map(|g| g.name()),
+                Some(want),
+                "{} classic_only={classic_only}",
+                String::from_utf8_lossy(alpn)
+            );
+            assert_eq!(s.alpn_protocol(), Some(alpn));
+        }
+    }
+}
+
+/// Runs a TLS handshake between two in-memory ends.
+fn tls_handshake(c: &mut rustls::ClientConnection, s: &mut rustls::ServerConnection) {
+    for _ in 0..16 {
+        let mut flight = Vec::new();
+        while c.wants_write() {
+            c.write_tls(&mut flight).unwrap();
+        }
+        let mut rd = flight.as_slice();
+        while !rd.is_empty() {
+            s.read_tls(&mut rd).unwrap();
+            s.process_new_packets().unwrap();
+        }
+        let mut flight = Vec::new();
+        while s.wants_write() {
+            s.write_tls(&mut flight).unwrap();
+        }
+        let mut rd = flight.as_slice();
+        while !rd.is_empty() {
+            c.read_tls(&mut rd).unwrap();
+            c.process_new_packets().unwrap();
+        }
+        if !c.is_handshaking() && !s.is_handshaking() {
+            return;
+        }
+    }
+    panic!("the handshake didn't finish");
+}
+
+/// REQ: DNS-002, DNS-003 (ADR-247) — a certificate and key an operator already runs keep working
+/// whichever format the key file is in: RSA as PKCS#1 or PKCS#8, EC as SEC1 or PKCS#8 (P-256 and
+/// P-384), and Ed25519. The listener loads each, and a handshake signed with it verifies.
+#[test]
+fn dns_002_listener_loads_every_supported_key_format_and_handshakes() {
+    for name in [
+        "rsa-pkcs1",
+        "rsa-pkcs8",
+        "ec256-sec1",
+        "ec384-pkcs8",
+        "ed25519-pkcs8",
+    ] {
+        let cert = fixture(&format!("formats/{name}.crt"));
+        let store = CertStore::load(&cert, fixture(&format!("formats/{name}.key")))
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        let mut roots = rustls::RootCertStore::empty();
+        roots
+            .add(CertificateDer::from_pem_file(&cert).unwrap())
+            .unwrap();
+        let client = rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let server = store.server_config(&[b"dot"]).unwrap();
+        let mut c = rustls::ClientConnection::new(
+            Arc::new(client),
+            ServerName::try_from("kids.dns.test".to_owned()).unwrap(),
+        )
+        .unwrap();
+        let mut s = rustls::ServerConnection::new(server).unwrap();
+        tls_handshake(&mut c, &mut s);
+        assert!(!c.is_handshaking(), "{name}");
+    }
+}

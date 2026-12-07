@@ -208,3 +208,47 @@ async fn dns_004_doq_nonzero_id_closes_the_connection() {
     );
     s.shutdown().await;
 }
+
+/// A client whose crypto provider offers classic X25519 for the key exchange and nothing else, as
+/// a peer without ML-KEM does.
+fn classic_only_client() -> quinn::Endpoint {
+    let mut roots = rustls::RootCertStore::empty();
+    roots
+        .add(CertificateDer::from_pem_file(fixture("ca.crt")).unwrap())
+        .unwrap();
+    let usual = rustls::ClientConfig::builder()
+        .with_root_certificates(roots.clone())
+        .with_no_client_auth();
+    let mut provider = (**usual.crypto_provider()).clone();
+    provider
+        .kx_groups
+        .retain(|g| g.name() == rustls::NamedGroup::X25519);
+    assert_eq!(provider.kx_groups.len(), 1);
+    let mut tls = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    tls.alpn_protocols = vec![b"doq".to_vec()];
+    let mut ep = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+    ep.set_default_client_config(quinn::ClientConfig::new(Arc::new(
+        QuicClientConfig::try_from(tls).unwrap(),
+    )));
+    ep
+}
+
+/// REQ: DNS-004 (ADR-247) — the listener prefers the hybrid post-quantum key exchange, and a
+/// client that only has classic X25519 still connects and is answered.
+#[tokio::test]
+async fn dns_004_doq_answers_a_client_with_classic_x25519_only() {
+    let (s, _seen, addr) = server();
+    let conn = classic_only_client()
+        .connect(addr, "kids.dns.test")
+        .unwrap()
+        .await
+        .unwrap();
+    let r = ask(&conn, 0).await.unwrap();
+    assert_eq!(&r[r.len() - 4..], &[1, 2, 3, 4]);
+    drop(conn);
+    s.shutdown().await;
+}
