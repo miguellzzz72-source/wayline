@@ -241,7 +241,7 @@
                 <!-- REQ: OBS-009 (T7.14) — unique contribution, overlap, hits. -->
                 <td class="num" data-testid="list-unique">
                   {num(l.unique)}
-                  {#if l.entries > 0 && l.overlap.length && l.overlap[0].names / l.entries >= 0.95}
+                  {#if l.entries > 0 && l.overlap?.length && l.overlap[0].names / l.entries >= 0.95}
                     <div class="small warn-text">{t('{pct}% also in {list}', { pct: Math.round((l.overlap[0].names / l.entries) * 100), list: l.overlap[0].list })}</div>
                   {/if}
                 </td>

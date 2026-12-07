@@ -45,7 +45,7 @@ test('api_002 suggested lists: pick from Add list drawer and Customize button', 
   const url = 'https://example.org/starter.txt';
   const preset = { name: 'starter', title: 'Starter', url, description: 'Balanced' };
   const second = { name: 'second', title: 'Second', url: url + '2', description: 'Stricter' };
-  const items = [{ name: 'renamed', source: url, enabled: true, state: 'ok', entries: 100 }];
+  const items = [{ name: 'renamed', source: url, enabled: true, state: 'ok', entries: 100, unique: 100, hits: 0, overlap: [] }];
   await page.route('**/api/v1/**', async route => {
     const path = new URL(route.request().url()).pathname.slice('/api/v1'.length);
     let json: unknown = { items: [] };
