@@ -5582,6 +5582,8 @@ test('flt_005 a viewer sees no quick rule form on the Why drawer of a client ID 
 // global allow rule with inline confirmation and one-click Undo.
 test('flt_005 one-click Allow and Undo on a blocked query log row', async () => {
   await removeRules();
+  // Leave /queries first so the drawer left open by the preceding client-ID test unmounts.
+  await page.goto('/#/');
   await page.goto('/#/queries?status=blocked&name=ads.e2e.test&match=exact');
   const allowBtn = page.getByTestId('quick-allow').first();
   await expect(allowBtn).toBeVisible();
