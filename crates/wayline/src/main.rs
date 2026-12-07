@@ -71,6 +71,7 @@ mod support_cli;
 mod support_log;
 mod tail;
 mod technitium;
+mod tls_policy;
 mod traces;
 mod updates;
 mod upstream_checks;
@@ -895,6 +896,9 @@ fn run_cluster(command: ClusterCommand, config: Vec<PathBuf>) -> ExitCode {
     let Some(cfg) = server::load(&config_files(config)) else {
         return ExitCode::FAILURE;
     };
+    // REQ: DNS-002, UPS-001 (ADR-247) — a join and a witness dial the cluster port: the setting
+    // applies to them as to the server.
+    tls_policy::apply(&cfg);
     match command {
         ClusterCommand::Init {
             name,
@@ -1633,6 +1637,9 @@ fn run(config: Vec<PathBuf>) -> io::Result<ExitCode> {
     let Some(cfg) = server::load(&files) else {
         return Ok(ExitCode::FAILURE);
     };
+    // REQ: DNS-002, UPS-001 (ADR-247) — `[node] post_quantum_key_exchange`, before anything binds or
+    // dials: every TLS provider this process builds takes it from the one helper.
+    tls_policy::apply(&cfg);
     // REQ: CLU-008 (T6.14) — one process per data directory, held until exit.
     let data_dir = Path::new(cfg.node.data_dir.as_str());
     let lock = match datadir::lock(data_dir, std::time::Duration::from_secs(10)) {
@@ -1703,6 +1710,8 @@ fn run_lists(cmd: ListsCommand) -> io::Result<ExitCode> {
             let Some(cfg) = server::load(&config_files(config)) else {
                 return Ok(ExitCode::FAILURE);
             };
+            // REQ: DNS-002, UPS-001 (ADR-247) — the downloads dial out: the setting applies.
+            tls_policy::apply(&cfg);
             let rt = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()?;
