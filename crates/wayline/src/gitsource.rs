@@ -428,8 +428,8 @@ pub(crate) fn webhook_ok(cfg: &Config, signature: Option<&str>, body: &[u8]) -> 
         *b = u8::from_str_radix(sig.get(i * 2..i * 2 + 2).unwrap_or("zz"), 16)
             .map_err(|_| "bad signature")?;
     }
-    let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, secret.trim().as_bytes());
-    ring::hmac::verify(&key, body, &want).map_err(|_| "the signature doesn't match".to_owned())
+    let key = aws_lc_rs::hmac::Key::new(aws_lc_rs::hmac::HMAC_SHA256, secret.trim().as_bytes());
+    aws_lc_rs::hmac::verify(&key, body, &want).map_err(|_| "the signature doesn't match".to_owned())
 }
 
 #[cfg(test)]
@@ -485,8 +485,8 @@ mod tests {
                 wayline_config::SafeString::new(secret.to_string_lossy().into_owned()).unwrap(),
             ),
         });
-        let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, b"s3cret");
-        let tag = ring::hmac::sign(&key, b"{}");
+        let key = aws_lc_rs::hmac::Key::new(aws_lc_rs::hmac::HMAC_SHA256, b"s3cret");
+        let tag = aws_lc_rs::hmac::sign(&key, b"{}");
         let hex = tag.as_ref().iter().fold(String::new(), |mut s, b| {
             use std::fmt::Write as _;
             let _ = write!(s, "{b:02x}");
