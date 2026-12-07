@@ -2653,6 +2653,13 @@ impl Backend for Federated {
     fn dhcp_leases(&self) -> Vec<wayline_api::model::DhcpLease> {
         self.local.dhcp_leases()
     }
+    // REQ: T8.2 (issue 150) — held on the node that gets the push (not copied to the others).
+    fn dhcp_leases_push(
+        &self,
+        push: wayline_api::model::DhcpLeasePush,
+    ) -> Result<wayline_api::model::DhcpLeasePushed, Problem> {
+        self.local.dhcp_leases_push(push)
+    }
     fn new_domains(
         &self,
         since_s: u64,
