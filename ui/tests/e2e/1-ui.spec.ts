@@ -291,6 +291,9 @@ test('explain page', async () => {
 
 test('the menu links to the project on GitHub and its site', async () => {
   await page.goto('/#/');
+  const brand = page.locator('nav.side a.brand');
+  await expect(brand).toHaveAttribute('href', 'https://github.com/miguellzzz72-source/wayline');
+  await expect(brand).toHaveAttribute('target', '_blank');
   const gh = page.getByRole('link', { name: 'Wayline on GitHub' });
   await expect(gh).toHaveAttribute('href', 'https://github.com/miguellzzz72-source/wayline');
   await expect(gh).toHaveAttribute('target', '_blank');
