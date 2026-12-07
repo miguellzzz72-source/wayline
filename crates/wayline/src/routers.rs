@@ -63,6 +63,12 @@ pub(crate) struct PushedLeases {
 }
 
 impl PushedLeases {
+    /// What `source` pushed last (tests).
+    #[cfg(test)]
+    pub(crate) fn get(&self, source: &str) -> Option<&Seen> {
+        self.sets.get(source).map(|(_, seen)| seen)
+    }
+
     /// Replaces a source's set (an empty one removes it).
     pub(crate) fn replace(&mut self, source: &str, seen: Seen, at: std::time::Instant) {
         if seen.is_empty() {
