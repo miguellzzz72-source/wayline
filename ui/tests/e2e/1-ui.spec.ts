@@ -5651,3 +5651,61 @@ test('obs_003 query log day separators, timezone selector, and winning upstream'
     await page.unroute('**/api/v1/queries?*');
   }
 });
+
+// REQ: DNS-006, FLT-013, API-005 (ADR-246, GitHub issue #152) — Explain shows decoded local/cached
+// answer records, Cache lookup shows decoded cached records, and tables sort by column headers.
+test('dns_006 answer records in Explain and Cache lookup, and sortable table columns', async () => {
+  // Explain on the local record shows its A record directly.
+  await page.goto('/#/explain?name=nas.e2e.test&client=127.0.0.1');
+  await expect(page.getByTestId('explain-records')).toBeVisible();
+  await expect(page.getByTestId('explain-records')).toContainText('10.0.0.5');
+
+  // Cache lookup renders decoded answer records when present.
+  await page.route('**/api/v1/cache/lookup?*', (route) =>
+    route.fulfill({
+      json: {
+        name: 'www.example.com',
+        entries: [
+          {
+            node: null,
+            qtype: 'A',
+            rcode: 'NOERROR',
+            answers: 2,
+            authentic: false,
+            dnssecOk: false,
+            checkingDisabled: false,
+            ttlLeftSeconds: 120,
+            ageSeconds: 30,
+            bytes: 128,
+            hits: 5,
+            records: [
+              { name: 'www.example.com', rtype: 'CNAME', ttl: 120, value: 'cdn.example.net' },
+              { name: 'cdn.example.net', rtype: 'A', ttl: 120, value: '93.184.216.34' },
+            ],
+          },
+        ],
+      },
+    }),
+  );
+  try {
+    await page.goto('/#/cache');
+    const card = page.getByTestId('cache-card');
+    await card.locator('form input').fill('www.example.com');
+    await card.locator('form button').click();
+    const recs = page.getByTestId('cache-records');
+    await expect(recs).toBeVisible();
+    await expect(recs).toContainText('cdn.example.net');
+    await expect(recs).toContainText('93.184.216.34');
+  } finally {
+    await page.unroute('**/api/v1/cache/lookup?*');
+  }
+
+  // Sortable columns toggle aria-sort ascending/descending on Lists.
+  await page.goto('/#/lists');
+  const listHeader = page.locator('table th', { hasText: 'List' }).first();
+  await expect(listHeader).toHaveAttribute('aria-sort', 'none');
+  await listHeader.getByRole('button').click();
+  await expect(listHeader).toHaveAttribute('aria-sort', 'ascending');
+  await listHeader.getByRole('button').click();
+  await expect(listHeader).toHaveAttribute('aria-sort', 'descending');
+});

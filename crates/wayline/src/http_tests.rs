@@ -1854,7 +1854,10 @@ fn obs_011_metrics_include_upstream_won_total() {
         "{text}"
     );
     assert_eq!(
-        sample_value(&text, "wayline_upstream_won_total{upstream=\"cloudflare\"}"),
+        sample_value(
+            &text,
+            "wayline_upstream_won_total{upstream=\"cloudflare\"}"
+        ),
         Some(1),
         "{text}"
     );

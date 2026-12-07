@@ -122,7 +122,17 @@
               <tr>
                 <td>{e.node ?? t('this node')}</td>
                 <td translate="no">{e.qtype}{#if e.dnssecOk}<span class="muted small" translate="no"> (DO)</span>{/if}</td>
-                <td>{tn('{rcode} · {n} answer', '{rcode} · {n} answers', e.answers, { rcode: e.rcode, n: e.answers })}{#if e.authentic}<span class="badge ok">{t('validated')}</span>{/if}</td>
+                <td>
+                  {tn('{rcode} · {n} answer', '{rcode} · {n} answers', e.answers, { rcode: e.rcode, n: e.answers })}{#if e.authentic}<span class="badge ok">{t('validated')}</span>{/if}
+                  {#if e.records?.length}
+                    <!-- REQ: DNS-006 (ADR-246, GitHub issue #152) — decoded cached answer records. -->
+                    <ul class="rr-list mono small" data-testid="cache-records" translate="no">
+                      {#each e.records as r, j (j)}
+                        <li>{#if r.name && r.name.toLowerCase() !== found.name.toLowerCase()}<span class="muted">{r.name} </span>{/if}<span class="muted">{r.rtype}</span> {r.value}</li>
+                      {/each}
+                    </ul>
+                  {/if}
+                </td>
                 <td class="small">{ttl(e.ttlLeftSeconds)}</td>
                 <td class="num">{num(e.hits)}</td>
               </tr>
@@ -174,6 +184,14 @@
     flex: 1 1 220px;
   }
   .badge {
-    margin-left: 6px;
+    margin-inline-start: 6px;
+  }
+  .rr-list {
+    list-style: none;
+    margin: 4px 0 0;
+    padding: 0;
+    display: grid;
+    gap: 2px;
+    word-break: break-all;
   }
 </style>

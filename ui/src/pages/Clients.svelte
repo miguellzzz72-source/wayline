@@ -14,6 +14,8 @@
   import Drawer from '../lib/components/Drawer.svelte';
   import RhythmStrip from '../lib/components/RhythmStrip.svelte';
   import DeviceTimeline from '../lib/components/DeviceTimeline.svelte';
+  import SortTh from '../lib/components/SortTh.svelte';
+  import { sortBy, toggleSort, type SortState } from '../lib/sort';
   import { groupFromText, loadWorkloads, workloadOf, workloads } from '../lib/workloads.svelte';
   import { mode } from '../lib/mode.svelte';
   import ConfigEditor, { type Field } from '../lib/components/ConfigEditor.svelte';
@@ -220,6 +222,59 @@
       error = e;
     }
   }
+
+  // REQ: API-005 (ADR-246, GitHub issue #152) — sortable table columns across Clients tabs.
+  type SeenCol = 'key' | 'name' | 'groups' | 'count';
+  let seenSort = $state<SortState<SeenCol>>(null);
+  const onSeenSort = (k: SeenCol) => (seenSort = toggleSort(seenSort, k, k === 'count' ? 'desc' : 'asc'));
+  const sortedSeen = $derived(
+    sortBy(seen, seenSort, {
+      key: (c) => c.key,
+      name: (c) => c.name ?? '',
+      groups: (c) => (c.groups ?? []).join(', '),
+      count: (c) => c.count,
+    }),
+  );
+
+  type DevCol = 'name' | 'match' | 'groups' | 'source';
+  let devSort = $state<SortState<DevCol>>(null);
+  const onDevSort = (k: DevCol) => (devSort = toggleSort(devSort, k, 'asc'));
+  const sortedConfigured = $derived(
+    sortBy(configured, devSort, {
+      name: (c) => c.name,
+      match: (c) => c.match.join(', '),
+      groups: (c) => (c.effectiveGroups ?? []).join(', '),
+      source: (c) => c.source,
+    }),
+  );
+
+  type WlCol = 'name' | 'group' | 'pods' | 'queries' | 'blocked' | 'lastSeen';
+  let wlSort = $state<SortState<WlCol>>(null);
+  const numWlCols = new Set<WlCol>(['pods', 'queries', 'blocked', 'lastSeen']);
+  const onWlSort = (k: WlCol) => (wlSort = toggleSort(wlSort, k, numWlCols.has(k) ? 'desc' : 'asc'));
+  const sortedWorkloads = $derived(
+    sortBy(shownWorkloads, wlSort, {
+      name: (w) => w.name,
+      group: (w) => w.group ?? '',
+      pods: (w) => w.pods.filter((p) => !p.terminating).length,
+      queries: (w) => w.queries24h,
+      blocked: (w) => w.blocked24h,
+      lastSeen: (w) => (w.lastSeen ? Date.parse(w.lastSeen) : 0),
+    }),
+  );
+
+  type DiscCol = 'ip' | 'hostname' | 'source' | 'mac' | 'clientName';
+  let discSort = $state<SortState<DiscCol>>(null);
+  const onDiscSort = (k: DiscCol) => (discSort = toggleSort(discSort, k, 'asc'));
+  const sortedFound = $derived(
+    sortBy(found, discSort, {
+      ip: (l) => l.ip,
+      hostname: (l) => l.hostname ?? '',
+      source: (l) => l.source,
+      mac: (l) => l.mac,
+      clientName: (l) => l.clientName ?? '',
+    }),
+  );
 </script>
 
 {#snippet strong(x: string)}<strong>{x}</strong>{/snippet}
@@ -246,9 +301,18 @@
       {:else}
         <div class="table-wrap">
           <table>
-            <thead><tr><th>{t('Client')}</th><th>{t('Device')}</th><th>{t('Groups')}</th>{#if showAffinity}<th data-testid="affinity-head">{t('Servers')}<HelpButton id="affinity" /></th>{/if}<th class="num">{t('Queries')}</th><th></th></tr></thead>
+            <thead>
+              <tr>
+                <SortTh key="key" label={t('Client')} sort={seenSort} onsort={onSeenSort} />
+                <SortTh key="name" label={t('Device')} sort={seenSort} onsort={onSeenSort} />
+                <SortTh key="groups" label={t('Groups')} sort={seenSort} onsort={onSeenSort} />
+                {#if showAffinity}<th data-testid="affinity-head">{t('Servers')}<HelpButton id="affinity" /></th>{/if}
+                <SortTh key="count" label={t('Queries')} sort={seenSort} onsort={onSeenSort} num />
+                <th></th>
+              </tr>
+            </thead>
             <tbody>
-              {#each seen as c (c.key)}
+              {#each sortedSeen as c (c.key)}
                 <tr>
                   <!-- REQ: OBS-001, API-010 (ADR-218) — a device recognized by client ID: its name, a tag, no address to name. -->
                   <td class="mono"><ClientChip ip={c.key} name={c.byClientId ? c.name : null} byClientId={!!c.byClientId} onchanged={load} /></td>
@@ -282,9 +346,17 @@
       {:else}
         <div class="table-wrap">
           <table>
-            <thead><tr><th>{t('Name')}</th><th>{t('Recognized by')}</th><th>{t('Groups')}</th><th>{t('Defined in')}</th><th></th></tr></thead>
+            <thead>
+              <tr>
+                <SortTh key="name" label={t('Name')} sort={devSort} onsort={onDevSort} />
+                <SortTh key="match" label={t('Recognized by')} sort={devSort} onsort={onDevSort} />
+                <SortTh key="groups" label={t('Groups')} sort={devSort} onsort={onDevSort} />
+                <SortTh key="source" label={t('Defined in')} sort={devSort} onsort={onDevSort} />
+                <th></th>
+              </tr>
+            </thead>
             <tbody>
-              {#each configured as c (c.name)}
+              {#each sortedConfigured as c (c.name)}
                 <tr>
                   <td><strong translate="no">{c.name}</strong><IdentityLine identity={c.identity} /></td>
                   <td class="mono small" translate="no">{c.match.join(', ')}</td>
@@ -335,13 +407,19 @@
       </p>
       <div class="table-wrap">
         <table>
-          <thead
-            ><tr
-              ><th>{t('Workload')}</th><th>{t('Group')}</th><th class="num">{t('Pods')}</th><th class="num" title={t('In the last 24 hours')}>{t('Queries')}</th><th class="num" title={t('In the last 24 hours')}>{t('Blocked')}</th><th>{t('Last seen')}</th><th></th></tr
-            ></thead
-          >
+          <thead>
+            <tr>
+              <SortTh key="name" label={t('Workload')} sort={wlSort} onsort={onWlSort} />
+              <SortTh key="group" label={t('Group')} sort={wlSort} onsort={onWlSort} />
+              <SortTh key="pods" label={t('Pods')} sort={wlSort} onsort={onWlSort} num />
+              <SortTh key="queries" label={t('Queries')} sort={wlSort} onsort={onWlSort} num title={t('In the last 24 hours')} />
+              <SortTh key="blocked" label={t('Blocked')} sort={wlSort} onsort={onWlSort} num title={t('In the last 24 hours')} />
+              <SortTh key="lastSeen" label={t('Last seen')} sort={wlSort} onsort={onWlSort} />
+              <th></th>
+            </tr>
+          </thead>
           <tbody>
-            {#each shownWorkloads as w (w.name)}
+            {#each sortedWorkloads as w (w.name)}
               <tr data-testid="workload-row">
                 <td class="mono nowrap" title={own(kindText, w.kind) ?? w.kind}><ClientChip ip={w.key} name={w.name} onchanged={load} /></td>
                 <td class="small nowrap">
@@ -370,9 +448,17 @@
       {:else}
         <div class="table-wrap">
           <table>
-            <thead><tr><th>{t('Address')}</th><th>{t('Name it gave')}</th><th>{t('From')}</th><th>{t('MAC')}</th><th>{t('In Wayline')}</th></tr></thead>
+            <thead>
+              <tr>
+                <SortTh key="ip" label={t('Address')} sort={discSort} onsort={onDiscSort} />
+                <SortTh key="hostname" label={t('Name it gave')} sort={discSort} onsort={onDiscSort} />
+                <SortTh key="source" label={t('From')} sort={discSort} onsort={onDiscSort} />
+                <SortTh key="mac" label={t('MAC')} sort={discSort} onsort={onDiscSort} />
+                <SortTh key="clientName" label={t('In Wayline')} sort={discSort} onsort={onDiscSort} />
+              </tr>
+            </thead>
             <tbody>
-              {#each found as l (l.ip)}
+              {#each sortedFound as l (l.ip)}
                 <tr>
                   <td class="mono"><ClientChip ip={l.ip} onchanged={load} /></td>
                   <td translate="no">{l.hostname ?? ''}</td>

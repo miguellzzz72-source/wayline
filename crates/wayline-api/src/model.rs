@@ -701,6 +701,11 @@ pub struct Explanation {
     /// Where a forwarded query goes.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub route: Option<ExplainRoute>,
+    /// REQ: FLT-013 (ADR-246, GitHub issue #152) — decoded answer records currently known for
+    /// this name and type (from local records/zones or this node's cache; absent when blocked,
+    /// refused, or not cached).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub records: Vec<AnswerRecord>,
     pub notes: Vec<String>,
 }
 
@@ -1858,6 +1863,20 @@ pub struct BlockingNode {
     pub error: Option<String>,
 }
 
+/// REQ: DNS-006, FLT-013 (ADR-246, GitHub issue #152) — one decoded DNS resource record from a
+/// cached or local answer.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AnswerRecord {
+    #[schema(example = "example.com")]
+    pub name: String,
+    #[schema(example = "A")]
+    pub rtype: String,
+    pub ttl: u32,
+    #[schema(example = "93.184.216.34")]
+    pub value: String,
+}
+
 /// One cached answer for a name.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
@@ -1880,6 +1899,10 @@ pub struct CacheEntry {
     pub age_seconds: u64,
     pub bytes: u64,
     pub hits: u32,
+    /// REQ: DNS-006 (ADR-246, GitHub issue #152) — decoded answer records from the cached
+    /// response (absent for negative/NODATA entries or answers from older nodes).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub records: Vec<AnswerRecord>,
 }
 
 /// What the cache holds for a name.

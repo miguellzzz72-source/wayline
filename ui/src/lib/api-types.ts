@@ -3601,6 +3601,20 @@ export interface components {
             /** @description The window examined (RFC 3339 start, and length in seconds). */
             windowStart: string;
         };
+        /**
+         * @description REQ: DNS-006, FLT-013 (ADR-246, GitHub issue #152) — one decoded DNS resource record from a
+         *     cached or local answer.
+         */
+        AnswerRecord: {
+            /** @example example.com */
+            name: string;
+            /** @example A */
+            rtype: string;
+            /** Format: int32 */
+            ttl: number;
+            /** @example 93.184.216.34 */
+            value: string;
+        };
         /** @description REQ: OBS-027 — the budget over the window. */
         AttributionBudget: {
             /**
@@ -3829,6 +3843,11 @@ export interface components {
             qtype: string;
             /** @example NOERROR */
             rcode: string;
+            /**
+             * @description REQ: DNS-006 (ADR-246, GitHub issue #152) — decoded answer records from the cached
+             *     response (absent for negative/NODATA entries or answers from older nodes).
+             */
+            records?: components["schemas"]["AnswerRecord"][];
             /**
              * Format: int64
              * @description Seconds until it goes stale; negative: how long it has been stale.
@@ -5340,6 +5359,12 @@ export interface components {
              */
             pausedUntilUnixSeconds?: number | null;
             qtype: string;
+            /**
+             * @description REQ: FLT-013 (ADR-246, GitHub issue #152) — decoded answer records currently known for
+             *     this name and type (from local records/zones or this node's cache; absent when blocked,
+             *     refused, or not cached).
+             */
+            records?: components["schemas"]["AnswerRecord"][];
             route?: components["schemas"]["ExplainRoute"] | null;
             /** @description One sentence for people. */
             summary: string;

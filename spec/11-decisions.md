@@ -5133,3 +5133,28 @@ REQ: OBS-001, OBS-003, OBS-011, API-005.
 **Verification:** `ui` E2E (`flt_005 one-click Allow and Undo on a blocked query log row`, plus updated `Explain & rule` selectors across `1-ui.spec.ts` and `10-quick-rule-mac.spec.ts`), `npm run check`, `npm run check:i18n`, `npm run build`.
 
 REQ: FLT-005, FLT-013, API-005.
+
+## ADR-246 — Decoded answer records in Cache lookup and Explain, and sortable UI tables (Proposed)
+
+**Context:** GitHub issue #152 (follow-up to #121). The Cache lookup API (`GET /api/v1/cache/lookup`) and Explain API (`GET /api/v1/explain`) reported only response codes and answer counts, requiring operators to run `dig` against the node to see what IP addresses, CNAMEs, or TXT/MX/SRV records a name resolved to. Separately, data tables across the web UI (Lists, Upstreams, Clients, Cache, Query log) had fixed row orders without clickable column sorting.
+
+**Decision:**
+1. **Off-hot-path wire RR decoding (`AnswerRecord`) on `CacheEntry` and `Explanation`.** Add `AnswerRecord { name, rtype, ttl, value }` and an optional `records: Vec<AnswerRecord>` (`#[serde(default, skip_serializing_if = "Vec::is_empty")]`) to `wayline_api::model::CacheEntry` and `wayline_api::model::Explanation`.
+   - `wayline-cache` gains `Cache::inspect_with_wire`, which clones the stored wire response only when called by the cold API endpoints — leaving `Entry` (`size_of::<Entry>() == 40`), `Cache::get`, `Cache::insert`, `Cache::top`, and the query-log segment format completely unchanged.
+   - `wayline::records::decode_answers` decodes Answer-section RRs (A, AAAA, CNAME, NS, PTR, DNAME, MX, TXT, SRV, SOA, CAA, SVCB/HTTPS, and RFC 3597 generic hex fallback capped for opaque RRs, up to 64 records per response) using `wayline-proto`'s record walker, subtracting entry age from cached TTLs.
+   - `GET /api/v1/explain` populates `records` from local records/authoritative zones for `local` outcomes and from this node's matching cached entry for `resolved`/`allowed` outcomes (omitted when blocked, refused, or not cached).
+2. **Display answer records in the UI.** Render `records` in `CacheCard.svelte` (used on the Cache page and inside the Query log drawer) and as an **Answer records** card in `ExplainView.svelte` (used on the Explain page and inside the Query log drawer).
+3. **Reusable accessible column sorting (`sort.ts` + `SortTh.svelte`).** Add a lightweight client-side sorting helper and `<SortTh>` header component with `aria-sort` and keyboard-accessible sort toggles across the main tables on **Lists**, **Upstreams**, **Clients** (Last hour, Devices, Workloads, Discovered), **Cache** (What's cached), and **Query log** (loaded page; day separators stay active when sorted by time and hide automatically when sorted by another column).
+
+**Alternatives considered:**
+- *Storing answer records on every query-log row.* Widens on-disk query-log segments and touches the hot telemetry write path; live decoding from local data and the existing wire cache answers the operational question with zero hot-path or storage cost (optional query-log record storage remains tracked in #161 Part 3).
+- *Adding an external table library to the Svelte UI.* Unnecessary for the 400 KiB gzipped bundle budget; `sort.ts` + `SortTh.svelte` add < 1 KiB gzipped.
+
+**Consequences:**
+- Operators can inspect actual resolved addresses, CNAME chains, and records directly in the Cache lookup, Explain, and Query log drawer views without leaving the browser.
+- Key UI tables can be sorted ascending or descending by any column.
+- Zero hot-path allocation, zero `Entry` size growth, and full wire compatibility across mixed-version clusters (`#[serde(default)]`).
+
+**Verification:** `wayline`: `dns_006_decode_answers_formats_common_record_types`, `dns_006_decode_answers_handles_svcb_and_truncates_opaque`; `wayline-api`: `api_001_committed_openapi`; `make bench-smoke`; `ui` E2E (`dns_006 answer records in Explain and Cache lookup, and sortable table columns`), `npm run check`, `npm run check:i18n`, `npm run build`.
+
+REQ: DNS-006, FLT-013, API-005.
