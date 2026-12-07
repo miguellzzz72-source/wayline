@@ -39,7 +39,7 @@ image:
 	docker buildx build --load -t wayline:dev .
 	deploy/image/smoke.sh wayline:dev
 
-# All three platforms into an OCI tarball, then the 15 MiB-per-arch size gate.
+# All three platforms into an OCI tarball, then the 18 MiB-per-arch size gate.
 image-all:
 	docker buildx build --platform linux/amd64,linux/arm64,linux/arm/v7 --output type=oci,dest=target/wayline-oci.tar .
 	python3 deploy/image/size.py --oci target/wayline-oci.tar
