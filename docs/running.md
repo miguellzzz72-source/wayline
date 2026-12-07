@@ -36,6 +36,8 @@ dig @127.0.0.1 -p 5300 example.com
 ```
 Defaults without `[[listen]]`: UDP and TCP port 53 on `0.0.0.0` and `[::]`, with one worker thread per available CPU (container CPU limits are respected). Ports below 1024 need root or `CAP_NET_BIND_SERVICE`. DoT, DoH, DoQ, and DoH3 listeners are described in "[Encrypted DNS for your devices](#encrypted-dns-for-your-devices-dot-doh-and-doq)".
 
+The first thing `wayline run` does is draw a few bytes from the operating system's random source, before it reads the configuration, locks its data directory or binds a port. If that source is not available (a sandbox that blocks `getrandom` or `/dev/urandom`, for example) the node stops there and not at its first TLS connection; where the cryptography library reports the error it is logged as "the operating system's random source is not available: ...; refusing to start", and the library may instead print its own `getrandom` line and abort the process. A source that fails only later can still stop the process at that point.
+
 <!-- index:begin -->
 ## Where to find things
 Some topics have a page of their own, listed here; the rest is on this page, below. The headings of a topic that moved stay on this page and point to its new place.
