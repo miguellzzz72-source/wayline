@@ -8,9 +8,9 @@
 
 use std::sync::Arc;
 
-use rustls::NamedGroup;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
+use rustls::{HandshakeKind, NamedGroup};
 use wayline_cluster::net::{client_config, server_config};
 use wayline_cluster::node::{Identity, Meta, Role};
 use wayline_cluster::pki::{self, Ca};
@@ -160,6 +160,10 @@ fn clu_001_cluster_tls_with_an_earlier_key_negotiates_the_hybrid_group() {
             .map(rustls::crypto::SupportedKxGroup::name),
         Some(NamedGroup::X25519MLKEM768)
     );
+    // Both ends report a plain full handshake: the key share the client sent is taken, with no
+    // HelloRetryRequest round trip.
+    assert_eq!(c.handshake_kind(), Some(HandshakeKind::Full), "client");
+    assert_eq!(s.handshake_kind(), Some(HandshakeKind::Full), "server");
 }
 
 #[test]
@@ -192,4 +196,8 @@ fn clu_001_a_peer_with_only_classic_x25519_still_joins_the_cluster_tls() {
             .map(rustls::crypto::SupportedKxGroup::name),
         Some(NamedGroup::X25519)
     );
+    // The classic share rides in the same ClientHello as the hybrid one, so this peer is served
+    // in one round trip too.
+    assert_eq!(c.handshake_kind(), Some(HandshakeKind::Full), "client");
+    assert_eq!(s.handshake_kind(), Some(HandshakeKind::Full), "server");
 }

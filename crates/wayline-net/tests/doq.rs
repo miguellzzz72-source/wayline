@@ -8,9 +8,12 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use quinn::crypto::rustls::QuicClientConfig;
+use rustls::{HandshakeKind, NamedGroup};
 use rustls_pki_types::CertificateDer;
 use rustls_pki_types::pem::PemObject;
 use wayline_net::{CertStore, DoqConfig, DoqServer, RequestMeta, Response, Transport};
+
+mod support;
 
 fn fixture(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -209,9 +212,9 @@ async fn dns_004_doq_nonzero_id_closes_the_connection() {
     s.shutdown().await;
 }
 
-/// A client whose crypto provider offers classic X25519 for the key exchange and nothing else, as
-/// a peer without ML-KEM does.
-fn classic_only_client() -> quinn::Endpoint {
+/// The TLS config of a client whose crypto provider offers classic X25519 for the key exchange and
+/// nothing else, as a peer without ML-KEM does.
+fn classic_only_tls() -> Arc<rustls::ClientConfig> {
     let mut roots = rustls::RootCertStore::empty();
     roots
         .add(CertificateDer::from_pem_file(fixture("ca.crt")).unwrap())
@@ -230,15 +233,22 @@ fn classic_only_client() -> quinn::Endpoint {
         .with_root_certificates(roots)
         .with_no_client_auth();
     tls.alpn_protocols = vec![b"doq".to_vec()];
+    Arc::new(tls)
+}
+
+fn classic_only_client() -> quinn::Endpoint {
     let mut ep = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
     ep.set_default_client_config(quinn::ClientConfig::new(Arc::new(
-        QuicClientConfig::try_from(tls).unwrap(),
+        QuicClientConfig::try_from(classic_only_tls()).unwrap(),
     )));
     ep
 }
 
 /// REQ: DNS-004 (ADR-247) — the listener prefers the hybrid post-quantum key exchange, and a
-/// client that only has classic X25519 still connects and is answered.
+/// client that only has classic X25519 still connects and is answered. quinn doesn't report the
+/// key-exchange group or the handshake kind, so the same client TLS config also runs against the
+/// listener's own server TLS config in memory: X25519, in a plain full handshake on both ends (no
+/// `HelloRetryRequest`). What quinn does report is the protocol the connection agreed: `doq`.
 #[tokio::test]
 async fn dns_004_doq_answers_a_client_with_classic_x25519_only() {
     let (s, _seen, addr) = server();
@@ -249,6 +259,22 @@ async fn dns_004_doq_answers_a_client_with_classic_x25519_only() {
         .unwrap();
     let r = ask(&conn, 0).await.unwrap();
     assert_eq!(&r[r.len() - 4..], &[1, 2, 3, 4]);
+    let agreed = conn
+        .handshake_data()
+        .unwrap()
+        .downcast::<quinn::crypto::rustls::HandshakeData>()
+        .unwrap();
+    assert_eq!(agreed.protocol.as_deref(), Some(&b"doq"[..]));
     drop(conn);
     s.shutdown().await;
+
+    let store = CertStore::load(fixture("a.crt"), fixture("a.key")).unwrap();
+    assert_eq!(
+        support::quic_negotiation(classic_only_tls(), store.server_config(&[b"doq"]).unwrap()),
+        support::Negotiated {
+            group: Some(NamedGroup::X25519),
+            client_kind: Some(HandshakeKind::Full),
+            server_kind: Some(HandshakeKind::Full),
+        }
+    );
 }
