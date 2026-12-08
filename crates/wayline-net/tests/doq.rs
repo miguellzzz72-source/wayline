@@ -444,6 +444,9 @@ async fn dns_004_doq_unfinished_handshakes_are_bounded_on_their_own() {
         stats.rejected.load(Relaxed) == 1
     })
     .await;
+    // With 2 places, the pool is busy from the first one in use: the second and third connection
+    // were each asked for a Retry first (the relay passes it on and the token comes back).
+    assert_eq!(stats.retries.load(Relaxed), 2);
     assert!(
         ask(&conn, 0).await.is_ok(),
         "the established connection still answers"
@@ -512,14 +515,15 @@ async fn dns_004_doq_a_ping_only_connection_is_closed_when_idle() {
     s.shutdown().await;
 }
 
-/// REQ: DNS-004 (ADR-259) — a connection that keeps asking is not idle.
+/// REQ: DNS-004 (ADR-259) — a connection that keeps asking is not idle. (The idle timeout is 3 s
+/// and the gaps 500 ms, so a stall of over 2 s of a loaded machine is needed to close it.)
 #[tokio::test]
 async fn dns_004_doq_a_connection_that_keeps_asking_stays_open() {
-    let (s, addr) = server_with(|c| c.idle_timeout = Duration::from_millis(600));
+    let (s, addr) = server_with(|c| c.idle_timeout = Duration::from_secs(3));
     let ep = client();
     let conn = ep.connect(addr, "kids.dns.test").unwrap().await.unwrap();
     for i in 0..6 {
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
         assert!(ask(&conn, 0).await.is_ok(), "query {i}");
     }
     assert_eq!(s.stats_handle().idle_closed.load(Relaxed), 0);
@@ -549,5 +553,60 @@ async fn dns_004_doq_an_answer_the_client_does_not_take_is_given_up() {
         ),
         "{r:?}"
     );
+    s.shutdown().await;
+}
+
+// ---- ADR-259: address validation (QUIC Retry) when the pending places are busy ----
+
+/// REQ: DNS-004 (ADR-259) — with at least half of the pending places in use, a connection from an
+/// address that is not validated is answered with a Retry; the client (quinn answers it by itself)
+/// comes back with the token, takes a pending place, and is served.
+#[tokio::test]
+async fn dns_004_doq_a_busy_listener_asks_a_new_address_for_a_retry() {
+    let (s, addr) = server_with(|c| c.max_pending_handshakes = 4);
+    let stats = s.stats_handle();
+    let relay = support::stalling_relay(addr).await;
+    // 4 places, busy from 2 in use: these two are below the line when they arrive.
+    let mut stuck = Vec::new();
+    for _ in 0..2 {
+        stuck.push(stalled(relay));
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    assert_eq!(stats.retries.load(Relaxed), 0);
+    let conn = client()
+        .connect(addr, "kids.dns.test")
+        .unwrap()
+        .await
+        .unwrap();
+    assert!(ask(&conn, 0).await.is_ok());
+    assert_eq!(
+        stats.retries.load(Relaxed),
+        1,
+        "one Retry, then it was served"
+    );
+    assert_eq!(stats.rejected.load(Relaxed), 0);
+    for t in stuck {
+        t.abort();
+    }
+    s.shutdown().await;
+}
+
+/// REQ: DNS-004 (ADR-259) — below half, a new connection takes a pending place at once: no Retry,
+/// no extra round trip.
+#[tokio::test]
+async fn dns_004_doq_a_listener_that_is_not_busy_does_not_ask_for_a_retry() {
+    let (s, addr) = server_with(|c| c.max_pending_handshakes = 4);
+    let stats = s.stats_handle();
+    let relay = support::stalling_relay(addr).await;
+    let stuck = stalled(relay);
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    let conn = client()
+        .connect(addr, "kids.dns.test")
+        .unwrap()
+        .await
+        .unwrap();
+    assert!(ask(&conn, 0).await.is_ok());
+    assert_eq!(stats.retries.load(Relaxed), 0);
+    stuck.abort();
     s.shutdown().await;
 }

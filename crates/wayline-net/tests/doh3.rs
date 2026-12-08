@@ -413,6 +413,77 @@ async fn dns_004_doh3_request_headers_are_bounded() {
     s.shutdown().await;
 }
 
+/// REQ: DNS-004 (ADR-259) — the header list is counted as on the `doh` listener (each field's name
+/// and value plus 32 bytes, as RFC 9114 §4.2.2 and h3 count): a list of exactly 16 KiB reaches the
+/// resolver and one byte more is answered 431 without reaching it.
+#[tokio::test]
+async fn dns_004_doh3_the_header_list_limit_is_16_kib_exactly() {
+    let seen: Seen = Arc::default();
+    let (s, addr, _stats) = server_with(|_| {}, handler(Arc::clone(&seen)));
+    let (_ep, conn, _control) = raw(addr, |_| {}).await;
+    let path = get_path();
+    // :method GET (7 + 3), :scheme https (7 + 5), :authority dns.test (10 + 8), :path (5 + its
+    // length) and the one more header `x` (1 + its value), each with 32 bytes of overhead.
+    let others = (7 + 3 + 32) + (7 + 5 + 32) + (10 + 8 + 32) + (5 + path.len() + 32) + (1 + 32);
+    let at = 16 * 1024 - others;
+    for (filler, reaches) in [(at, true), (at + 1, false)] {
+        let (mut send, mut recv) = conn.open_bi().await.unwrap();
+        send.write_all(&raw_get(&path, filler)).await.unwrap();
+        send.finish().unwrap();
+        let r = tokio::time::timeout(Duration::from_secs(3), recv.read_to_end(100_000))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(r.first(), Some(&0x01), "a HEADERS frame first");
+        // The first field of the response's header block (after its two prefix bytes) is the
+        // static-table entry `:status 200` (0xD9) for an answer; a 431 is a literal.
+        assert_eq!(
+            r.get(4) == Some(&0xD9),
+            reaches,
+            "filler {filler}: 200 only for a list within the limit (response {:02x?})",
+            &r[..r.len().min(24)]
+        );
+        assert_eq!(seen.lock().unwrap().len(), usize::from(reaches));
+        seen.lock().unwrap().clear();
+    }
+    s.shutdown().await;
+}
+
+/// REQ: DNS-004 (ADR-259) — the stream window of a request is large enough for the largest POST
+/// (a 64 KiB message): it is answered 200.
+#[tokio::test]
+async fn dns_004_doh3_a_post_of_the_largest_message_is_answered() {
+    let lens = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&lens);
+    let (s, addr, _stats) = server_with(
+        |_| {},
+        move |req: &[u8], _: &RequestMeta, out: &mut [u8]| {
+            seen.lock().unwrap().push(req.len());
+            out[..12].copy_from_slice(&[req[0], req[1], 0x81, 0x80, 0, 0, 0, 0, 0, 0, 0, 0]);
+            Response::Ready(12)
+        },
+    );
+    let mut send = connect(addr, "dns.test").await;
+    let mut body = vec![0u8; 65_535];
+    body[2] = 1; // a query's flags
+    let (st, answer) = tokio::time::timeout(
+        Duration::from_secs(5),
+        request(
+            &mut send,
+            "POST",
+            "/dns-query",
+            Some("application/dns-message"),
+            Some(body),
+        ),
+    )
+    .await
+    .expect("the answer within 5 s");
+    assert_eq!(st, 200);
+    assert_eq!(answer.len(), 12);
+    assert_eq!(*lens.lock().unwrap(), vec![65_535]);
+    s.shutdown().await;
+}
+
 /// REQ: DNS-004 (ADR-259) — a request whose headers never finish is given up after the deadline.
 #[tokio::test]
 async fn dns_004_doh3_a_request_whose_headers_never_finish_is_given_up() {
@@ -455,11 +526,12 @@ async fn dns_004_doh3_a_post_body_that_does_not_come_is_answered_408() {
 }
 
 /// REQ: DNS-004 (ADR-259) — a request stream that is reset in the middle of its body is an error,
-/// not the end of the body: the cut message isn't answered.
+/// not the end of the body: the cut message is not resolved (the request is answered 400, counted
+/// with the bad requests, and its stream is stopped).
 #[tokio::test]
-async fn dns_004_doh3_a_request_reset_midway_is_not_answered() {
+async fn dns_004_doh3_a_request_reset_midway_is_not_resolved() {
     let seen: Seen = Arc::default();
-    let (s, addr, _stats) = server_with(|_| {}, handler(Arc::clone(&seen)));
+    let (s, addr, stats) = server_with(|_| {}, handler(Arc::clone(&seen)));
     let mut send = connect(addr, "dns.test").await;
     let req = hyper::Request::builder()
         .method("POST")
@@ -475,7 +547,10 @@ async fn dns_004_doh3_a_request_reset_midway_is_not_answered() {
     // not been delivered).
     tokio::time::sleep(Duration::from_millis(200)).await;
     st.stop_stream(h3::error::Code::H3_REQUEST_CANCELLED);
-    tokio::time::sleep(Duration::from_millis(700)).await;
+    until("the cut request to be answered as a bad request", || {
+        stats.bad_requests.load(Relaxed) == 1
+    })
+    .await;
     assert!(
         seen.lock().unwrap().is_empty(),
         "the cut message reached the resolver"
@@ -574,6 +649,9 @@ async fn dns_004_doh3_unfinished_handshakes_are_bounded_and_given_up() {
         stats.rejected.load(Relaxed) == 1
     })
     .await;
+    // With one place, the pool is busy from the first one in use: the second connection was asked
+    // for a Retry first (the relay passes it on and the token comes back).
+    assert_eq!(stats.retries.load(Relaxed), 1);
     let (st, _) = request(&mut send, "GET", &get_path(), None, None).await;
     assert_eq!(st, 200, "the established connection still answers");
     until("the first handshake to be given up", || {
@@ -615,5 +693,39 @@ async fn dns_004_doh3_a_ping_only_connection_is_closed_when_idle() {
     let mut send = connect(addr, "dns.test").await;
     let (st, _) = request(&mut send, "GET", &get_path(), None, None).await;
     assert_eq!(st, 200, "the place is free again");
+    s.shutdown().await;
+}
+
+// ---- ADR-259: address validation (QUIC Retry) when the pending places are busy ----
+
+/// REQ: DNS-004 (ADR-259) — with at least half of the pending places in use, a connection from an
+/// address that is not validated is answered with a Retry; the client comes back with the token and
+/// is served. Below half there is no Retry.
+#[tokio::test]
+async fn dns_004_doh3_a_busy_listener_asks_a_new_address_for_a_retry() {
+    let (s, addr, stats) = server_with(|c| c.max_pending_handshakes = 4, handler(Arc::default()));
+    let relay = support::stalling_relay(addr).await;
+    // One unfinished handshake of 4 places: not busy, so a client is served with no Retry.
+    let first = stalled(relay);
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    let mut send = connect(addr, "dns.test").await;
+    let (st, _) = request(&mut send, "GET", &get_path(), None, None).await;
+    assert_eq!(st, 200);
+    assert_eq!(stats.retries.load(Relaxed), 0, "not busy: no Retry");
+    // A second one: 2 of 4 in use, busy.
+    let second = stalled(relay);
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert_eq!(stats.retries.load(Relaxed), 0, "it took a place on arrival");
+    let mut send2 = connect(addr, "dns.test").await;
+    let (st, _) = request(&mut send2, "GET", &get_path(), None, None).await;
+    assert_eq!(st, 200);
+    assert_eq!(
+        stats.retries.load(Relaxed),
+        1,
+        "busy: one Retry, then served"
+    );
+    assert_eq!(stats.rejected.load(Relaxed), 0);
+    first.abort();
+    second.abort();
     s.shutdown().await;
 }
