@@ -235,6 +235,9 @@ async fn fetch(
             _ => {}
         }
     }
+    // REQ: CLU-003 (ADR-253) — the response is not needed once its pack is gathered: it is let go
+    // before the pack is read, so a poll does not hold the response, the pack and the objects.
+    drop(raw);
     if pack.is_empty() {
         return Ok(HashMap::new());
     }
@@ -395,4 +398,204 @@ pub async fn fetch_file(t: &dyn Transport, req: &Request) -> Result<Outcome, Err
         signed_by,
         content,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A repository that answers every `fetch` with one fixed pack, and every `ls-refs` with
+    /// one fixed list.
+    struct Stub {
+        refs: Vec<u8>,
+        pack: Vec<u8>,
+    }
+
+    impl Transport for Stub {
+        fn advertise(&self) -> BoxFut<'_, Result<Vec<u8>, String>> {
+            let mut out = line(b"version 2\n");
+            out.extend_from_slice(FLUSH);
+            Box::pin(async move { Ok(out) })
+        }
+        fn upload_pack(&self, body: Vec<u8>) -> BoxFut<'_, Result<Vec<u8>, String>> {
+            let fetch = body.windows(13).any(|w| w == b"command=fetch");
+            let out = if fetch {
+                let mut o = line(b"packfile\n");
+                let mut band = vec![1u8];
+                band.extend_from_slice(&self.pack);
+                o.extend(line(&band));
+                o.extend_from_slice(FLUSH);
+                o
+            } else {
+                self.refs.clone()
+            };
+            Box::pin(async move { Ok(out) })
+        }
+    }
+
+    /// One pack entry: the type and size header, then the zlib stream of `data`.
+    fn entry(ty: u8, data: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut size = data.len();
+        let mut first = (ty << 4) | u8::try_from(size & 0x0f).unwrap();
+        size >>= 4;
+        while size > 0 {
+            out.push(first | 0x80);
+            first = u8::try_from(size & 0x7f).unwrap();
+            size >>= 7;
+        }
+        out.push(first);
+        out.extend(miniz_oxide::deflate::compress_to_vec_zlib(data, 6));
+        out
+    }
+
+    fn pack_of(entries: &[Vec<u8>]) -> Vec<u8> {
+        let mut out = b"PACK".to_vec();
+        out.extend(2u32.to_be_bytes());
+        out.extend(u32::try_from(entries.len()).unwrap().to_be_bytes());
+        for e in entries {
+            out.extend(e);
+        }
+        out.extend([0u8; 20]);
+        out
+    }
+
+    fn unhex(s: &str) -> Vec<u8> {
+        s.as_bytes()
+            .chunks(2)
+            .map(|p| u8::from_str_radix(std::str::from_utf8(p).unwrap(), 16).unwrap())
+            .collect()
+    }
+
+    fn refs_of(id: &str) -> Vec<u8> {
+        let mut out = line(format!("{id} refs/heads/main\n").as_bytes());
+        out.extend_from_slice(FLUSH);
+        out
+    }
+
+    /// A repository with one commit, whose tree holds `shared.toml` as `mode`, whose object is
+    /// `file` (its kind and bytes). Returns the stub and the commit's ID.
+    fn repo_with(mode: &str, file: (Kind, &[u8])) -> (Stub, String) {
+        let file_id = pack::oid(file.0, file.1);
+        let mut tree = format!("{mode} shared.toml\0").into_bytes();
+        tree.extend(unhex(&file_id));
+        let tree_id = pack::oid(Kind::Tree, &tree);
+        let commit = format!(
+            "tree {tree_id}\nauthor A <a@example.com> 1700000000 +0000\ncommitter A <a@example.com> 1700000000 +0000\n\nmsg\n"
+        );
+        let commit_id = pack::oid(Kind::Commit, commit.as_bytes());
+        let file_ty = match file.0 {
+            Kind::Commit => 1,
+            Kind::Tree => 2,
+            Kind::Blob => 3,
+            Kind::Tag => 4,
+        };
+        let pack = pack_of(&[
+            entry(1, commit.as_bytes()),
+            entry(2, &tree),
+            entry(file_ty, file.1),
+        ]);
+        (
+            Stub {
+                refs: refs_of(&commit_id),
+                pack,
+            },
+            commit_id,
+        )
+    }
+
+    fn request(git_ref: &str) -> Request {
+        Request {
+            git_ref: git_ref.into(),
+            path: "shared.toml".into(),
+            last: None,
+            allow_rewind: false,
+            signers: None,
+            max_file: 1 << 20,
+        }
+    }
+
+    /// REQ: CLU-003 (ADR-253) — an object ID the server names for a ref is 40 hex digits, and is
+    /// not used as one otherwise (a short one, a long one, one with another character).
+    #[tokio::test]
+    async fn clu_003_an_id_from_the_server_is_forty_hex_digits() {
+        let good = "ABCDEF0123456789abcdef0123456789ABCDEF01";
+        let t = Stub {
+            refs: refs_of(good),
+            pack: Vec::new(),
+        };
+        assert_eq!(
+            resolve(&t, "main").await.unwrap(),
+            good.to_ascii_lowercase()
+        );
+        for bad in [
+            "abc",
+            "abcdef0123456789abcdef0123456789abcdef0",
+            "abcdef0123456789abcdef0123456789abcdef012",
+            "abcdef0123456789abcdef0123456789abcdef0g",
+            // 40 bytes, but not 40 hex digits.
+            "abcdef0123456789abcdef0123456789abcdef\u{e9}",
+        ] {
+            let t = Stub {
+                refs: refs_of(bad),
+                pack: Vec::new(),
+            };
+            let e = resolve(&t, "main").await.unwrap_err();
+            assert!(
+                !e.refused && e.message.contains("the server sent"),
+                "{bad}: {e:?}"
+            );
+        }
+        // A peeled ID is held to the same rule.
+        let mut peeled = line(format!("{good} refs/heads/main peeled:nothex\n").as_bytes());
+        peeled.extend_from_slice(FLUSH);
+        let t = Stub {
+            refs: peeled,
+            pack: Vec::new(),
+        };
+        assert!(resolve(&t, "main").await.is_err());
+    }
+
+    /// REQ: CLU-003 (ADR-253) — the commit is looked up as a commit and the file as a blob: an
+    /// object of another kind under the wanted ID is not taken for it.
+    #[tokio::test]
+    async fn clu_003_an_object_of_the_wrong_kind_is_not_taken_for_the_commit_or_the_file() {
+        // A control: the same repository with a blob file is read.
+        let (t, id) = repo_with("100644", (Kind::Blob, b"x = 1\n"));
+        match fetch_file(&t, &request(&id)).await.unwrap() {
+            Outcome::Changed(f) => assert_eq!(f.content, b"x = 1\n"),
+            Outcome::Unchanged(c) => panic!("unexpectedly unchanged at {c}"),
+        }
+        // The wanted ID is a blob, not a commit.
+        let blob_id = pack::oid(Kind::Blob, b"x = 1\n");
+        let t = Stub {
+            refs: refs_of(&blob_id),
+            pack: pack_of(&[entry(3, b"x = 1\n")]),
+        };
+        let e = fetch_file(&t, &request(&blob_id)).await.unwrap_err();
+        assert!(e.message.contains("didn't send the commit"), "{e:?}");
+        // The file's ID names a tree, not a blob (the server sends the same pack again for the
+        // fetch of that one object).
+        let (t, id) = repo_with("100644", (Kind::Tree, b""));
+        let e = fetch_file(&t, &request(&id)).await.unwrap_err();
+        assert!(e.message.contains("didn't send the file"), "{e:?}");
+    }
+
+    /// REQ: CLU-003 (ADR-253) — the file's mode is `100644` or `100755`: a link (`120000`), a
+    /// submodule (`160000`) or any other mode is refused, and the refusal is permanent.
+    #[tokio::test]
+    async fn clu_003_the_file_mode_is_a_regular_file_mode() {
+        for ok in ["100644", "100755"] {
+            let (t, id) = repo_with(ok, (Kind::Blob, b"x = 1\n"));
+            assert!(fetch_file(&t, &request(&id)).await.is_ok(), "{ok}");
+        }
+        for bad in ["120000", "160000", "100664", "100600", "644"] {
+            let (t, id) = repo_with(bad, (Kind::Blob, b"x = 1\n"));
+            let e = fetch_file(&t, &request(&id)).await.unwrap_err();
+            assert!(
+                e.refused && e.message.contains("isn't a regular file"),
+                "{bad}: {e:?}"
+            );
+        }
+    }
 }
