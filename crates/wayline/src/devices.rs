@@ -109,14 +109,24 @@ pub(crate) const MAX_OWN_FRAME: usize = wayline_cluster::wire::MAX_FRAME - 4096;
 /// marked `vetted`: its router bindings follow the rules of ADR-183. Bounded to [`MAX_OWN_FRAME`]
 /// so several routers at their caps cannot exceed the cluster channel's frame (ADR-207).
 pub(crate) fn own(pipeline: &crate::pipeline::Pipeline) -> Result<Vec<u8>, String> {
+    // REQ: CLU-002, T8.2 (ADR-248) — the rows that came from a DHCP server's push are in this
+    // answer like a router's, and rank below every router's when the answer has to be trimmed.
+    let pushed = pipeline
+        .pushed_leases
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .won();
     encode_own(
         (**pipeline.router_leases.load()).clone(),
         (**pipeline.mdns_names.load()).clone(),
+        &pushed,
         MAX_OWN_FRAME,
     )
 }
 
 struct RouterCandidate {
+    /// REQ: T8.2 (ADR-248) — the row came from a DHCP server's push: it ranks below every router's.
+    pushed: bool,
     ip: Ipv4Addr,
     bare: Lease,
     bare_len: usize,
@@ -130,7 +140,10 @@ fn entry_json_len(ip: Ipv4Addr, lease: &Lease) -> Result<usize, String> {
     Ok(key.len() + 1 + val.len())
 }
 
-fn router_rank(c: &RouterCandidate, unsure_first: bool) -> (u8, std::cmp::Reverse<u64>, Ipv4Addr) {
+fn router_rank(
+    c: &RouterCandidate,
+    unsure_first: bool,
+) -> (bool, u8, std::cmp::Reverse<u64>, Ipv4Addr) {
     let l = &c.bare;
     let tier = if !l.offline && !l.stale {
         if unsure_first {
@@ -144,11 +157,12 @@ fn router_rank(c: &RouterCandidate, unsure_first: bool) -> (u8, std::cmp::Revers
         3
     };
     let recency = if l.offline { l.expires } else { 0 };
-    (tier, std::cmp::Reverse(recency), c.ip)
+    (c.pushed, tier, std::cmp::Reverse(recency), c.ip)
 }
 
 fn pack_routers(
     routers: Leases,
+    pushed: &HashSet<Ipv4Addr>,
     mut budget: usize,
 ) -> Result<(Leases, usize, usize, usize), String> {
     let mut candidates: Vec<RouterCandidate> = Vec::with_capacity(routers.len());
@@ -161,6 +175,7 @@ fn pack_routers(
             None => 0,
         };
         candidates.push(RouterCandidate {
+            pushed: pushed.contains(&ip),
             ip,
             bare: lease,
             bare_len,
@@ -205,7 +220,12 @@ fn pack_routers(
 /// then restores host names in active-first order while bytes remain, reserving up to a quarter
 /// of the frame (plus any unused router bytes) for mDNS names. Local router tables are never
 /// modified.
-pub(crate) fn encode_own(routers: Leases, mdns: Leases, limit: usize) -> Result<Vec<u8>, String> {
+pub(crate) fn encode_own(
+    routers: Leases,
+    mdns: Leases,
+    pushed: &HashSet<Ipv4Addr>,
+    limit: usize,
+) -> Result<Vec<u8>, String> {
     let full = Names {
         routers,
         mdns,
@@ -240,7 +260,7 @@ pub(crate) fn encode_own(routers: Leases, mdns: Leases, limit: usize) -> Result<
     let rem = limit.saturating_sub(envelope);
     let mdns_reserve = mdns_full.min(rem / 4);
     let (kept_routers, router_rem, routers_dropped, names_dropped) =
-        pack_routers(routers, rem.saturating_sub(mdns_reserve))?;
+        pack_routers(routers, pushed, rem.saturating_sub(mdns_reserve))?;
 
     let mut mdns_rem = mdns_reserve + router_rem;
     let mut kept_mdns = Leases::new();
@@ -1837,7 +1857,13 @@ mod tests {
                 stale: false,
             },
         );
-        let raw = encode_own(routers.clone(), mdns.clone(), MAX_OWN_FRAME).unwrap();
+        let raw = encode_own(
+            routers.clone(),
+            mdns.clone(),
+            &HashSet::new(),
+            MAX_OWN_FRAME,
+        )
+        .unwrap();
         assert!(raw.len() <= MAX_OWN_FRAME);
         let decoded: Names = serde_json::from_slice(&raw).unwrap();
         assert!(decoded.vetted);
@@ -1899,7 +1925,7 @@ mod tests {
         .unwrap();
         assert!(untrimmed.len() > MAX_OWN_FRAME);
 
-        let raw = encode_own(routers, mdns.clone(), MAX_OWN_FRAME).unwrap();
+        let raw = encode_own(routers, mdns.clone(), &HashSet::new(), MAX_OWN_FRAME).unwrap();
         assert!(raw.len() <= MAX_OWN_FRAME);
         let decoded: Names = serde_json::from_slice(&raw).unwrap();
         assert!(decoded.vetted);
@@ -1966,7 +1992,7 @@ mod tests {
         })
         .unwrap()
         .len();
-        let raw = encode_own(routers.clone(), Leases::new(), bare_two).unwrap();
+        let raw = encode_own(routers.clone(), Leases::new(), &HashSet::new(), bare_two).unwrap();
         assert!(raw.len() <= bare_two);
         let decoded: Names = serde_json::from_slice(&raw).unwrap();
         assert_eq!(decoded.routers.len(), 2);
@@ -2001,7 +2027,13 @@ mod tests {
         })
         .unwrap()
         .len();
-        let raw = encode_own(routers, Leases::new(), four_bare_plus_active_name).unwrap();
+        let raw = encode_own(
+            routers,
+            Leases::new(),
+            &HashSet::new(),
+            four_bare_plus_active_name,
+        )
+        .unwrap();
         assert!(raw.len() <= four_bare_plus_active_name);
         let decoded: Names = serde_json::from_slice(&raw).unwrap();
         assert!(decoded.routers.contains_key(&at(2)));
@@ -2041,7 +2073,7 @@ mod tests {
             );
         }
         let limit = 600;
-        let raw = encode_own(routers.clone(), mdns, limit).unwrap();
+        let raw = encode_own(routers.clone(), mdns, &HashSet::new(), limit).unwrap();
         assert!(raw.len() <= limit);
         let decoded: Names = serde_json::from_slice(&raw).unwrap();
         assert_eq!(decoded.routers, routers, "router binding preserved");
