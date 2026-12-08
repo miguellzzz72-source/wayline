@@ -446,7 +446,9 @@ pub(crate) fn rpc_handler(
             }
             if kind == wayline_cluster::failover::KIND {
                 // REQ: CLU-005 — a vote request (ADR-056); the ballot is written to disk first.
-                return tokio::task::spawn_blocking(move || {
+                // REQ: CLU-005 (ADR-252) — on the election's own threads, not the pool the
+                // reads fill.
+                return wayline_cluster::net::run_control(move || {
                     wayline_cluster::failover::answer(&cluster, &peer, &body)
                 })
                 .await
@@ -455,7 +457,7 @@ pub(crate) fn rpc_handler(
             if kind == wayline_cluster::failover::HANDOVER_KIND {
                 // REQ: CLU-005 (ADR-154) — a Git-managed node asks this emergency primary to hand
                 // over; refused unless the asker is an eligible, Git-managed node that is up.
-                return tokio::task::spawn_blocking(move || {
+                return wayline_cluster::net::run_control(move || {
                     wayline_cluster::failover::answer_handover(&cluster, &peer)
                 })
                 .await
@@ -463,7 +465,7 @@ pub(crate) fn rpc_handler(
             }
             if kind == wayline_cluster::renew::KIND {
                 // REQ: CLU-001 — a peer renewing its node certificate (T5.4c).
-                return tokio::task::spawn_blocking(move || {
+                return wayline_cluster::net::run_control(move || {
                     wayline_cluster::renew::answer(&cluster, &peer, &body)
                 })
                 .await
@@ -497,6 +499,11 @@ pub(crate) fn rpc_handler(
             if kind == crate::drill::KIND {
                 // REQ: CLU-014 — a drill started or ended here (a user acted elsewhere; never
                 // through an ephemeral member), a drill's window to record, or a read.
+                // REQ: CLU-009 (ADR-252) — a peer the registry doesn't list is answered none of
+                // it (a listed pod still relays through the primary).
+                if !listed {
+                    return Err(NOT_LISTED.into());
+                }
                 return crate::drill::handle(src, cluster, peer, body, ephemeral).await;
             }
             if kind == crate::rollout::surface::KIND {
@@ -4465,12 +4472,14 @@ mod ephemeral_tests {
 
     /// REQ: CLU-002, CLU-009, CLU-005 (ADR-252) — a peer the registry doesn't list (a certificate
     /// that outlived its entry, or a node the registry hasn't been told of yet) is answered none of
-    /// the reads: not `api.read`, not the device names, not the workload table. A pod that is
-    /// listed still gets the device names and may pull the workload table, which its start waits
-    /// for.
+    /// the reads: not `api.read`, not the device names, not the workload table, and none of the
+    /// drill calls (a list, a report, the seen table, a window, a relay). A pod that is listed
+    /// still gets the device names, may pull the workload table, which its start waits for, and
+    /// relays drill calls through the primary.
     #[tokio::test]
-    async fn clu_009_a_peer_the_registry_does_not_list_reads_nothing() {
+    async fn clu_009_a_peer_the_registry_does_not_list_is_answered_no_read_or_drill_call() {
         let (handler, _dir, _data) = handler_with_a_pod();
+        let drill = |op: &crate::drill::Op| serde_json::to_vec(op).unwrap();
         let read = serde_json::to_vec(&Read::Top {
             kind: TopKind::Domains,
             hour: Hour::Current,
@@ -4482,6 +4491,23 @@ mod ephemeral_tests {
             (KIND, read.clone()),
             (crate::devices::KIND, Vec::new()),
             (crate::kubernetes::KIND, Vec::new()),
+            (crate::drill::KIND, drill(&crate::drill::Op::List)),
+            (crate::drill::KIND, drill(&crate::drill::Op::Active)),
+            (
+                crate::drill::KIND,
+                drill(&crate::drill::Op::Seen { days: 1 }),
+            ),
+            (
+                crate::drill::KIND,
+                drill(&crate::drill::Op::Report { id: "d1".into() }),
+            ),
+            (
+                crate::drill::KIND,
+                drill(&crate::drill::Op::Relay {
+                    call: Box::new(crate::drill::Op::List),
+                    skip: Vec::new(),
+                }),
+            ),
         ] {
             let e = handler("a-stranger".into(), kind.into(), body.clone())
                 .await

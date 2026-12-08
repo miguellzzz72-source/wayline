@@ -1530,9 +1530,8 @@ pub(crate) fn witness(cfg: &wayline_config::Config) -> ExitCode {
                 if kind != wayline_cluster::failover::KIND {
                     return Err("a witness only votes".to_owned());
                 }
-                tokio::task::spawn_blocking(move || wayline_cluster::failover::answer(&c, &peer, &body))
-                    .await
-                    .map_err(|e| e.to_string())?
+                wayline_cluster::net::run_control(move || wayline_cluster::failover::answer(&c, &peer, &body))
+                    .await?
             })
         }));
         if let Ok(addr) = cfg.cluster.listen.as_str().parse::<SocketAddr>() {
