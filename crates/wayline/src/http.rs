@@ -59,6 +59,11 @@ pub(crate) struct Sources {
     pub(crate) qlog: Option<Arc<wayline_store::qlog::Stats>>,
     /// The running configuration (replaced on reload), for the API.
     pub(crate) config: ArcSwap<wayline_config::Config>,
+    /// REQ: UPS-011, CLU-003 (ADR-251) — the shared part of the configuration as this node received
+    /// it, when it runs less of it (it leaves out plugin upstreams its own configuration doesn't
+    /// allow); `None`: what runs is what the node holds. A primary publishes this one, so a
+    /// replica promoted to primary keeps publishing what it inherited.
+    pub(crate) received_shared: ArcSwapOption<serde_json::Value>,
     /// The config files alone (what the API's entries are merged onto; ADR-040).
     pub(crate) file_config: ArcSwap<wayline_config::Config>,
     /// REQ: API-002, API-010, CLU-003 (ADR-040, ADR-051, ADR-191; GitHub issue #113) — what the
