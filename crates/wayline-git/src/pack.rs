@@ -203,6 +203,48 @@ fn apply_delta(base: &[u8], delta: &[u8], limit: usize, left: usize) -> Result<V
     Ok(out)
 }
 
+/// Reads an object's header at `*p`: its type, and its size as a varint (4 bits in the first
+/// byte, then 7 a byte). A size that does not fit is an error, not a wrapped value.
+fn object_header(pack: &[u8], p: &mut usize) -> Result<(u8, usize), String> {
+    let mut b = *pack.get(*p).ok_or("truncated pack")?;
+    *p += 1;
+    let ty = (b >> 4) & 7;
+    let mut size = usize::from(b & 0x0f);
+    let mut shift = 4u32;
+    while b & 0x80 != 0 {
+        b = *pack.get(*p).ok_or("truncated pack")?;
+        *p += 1;
+        let part = usize::from(b & 0x7f);
+        size |= part
+            .checked_shl(shift)
+            .filter(|s| s >> shift == part)
+            .ok_or("object size too large")?;
+        shift += 7;
+        if shift > 60 {
+            return Err("object size too large".into());
+        }
+    }
+    Ok((ty, size))
+}
+
+/// Reads an `ofs-delta` offset at `*p`: a big-endian base-128 varint, each continuation adding
+/// one. An offset that does not fit is an error.
+fn ofs_offset(pack: &[u8], p: &mut usize) -> Result<usize, String> {
+    let mut c = *pack.get(*p).ok_or("truncated pack")?;
+    *p += 1;
+    let mut off = usize::from(c & 0x7f);
+    while c & 0x80 != 0 {
+        c = *pack.get(*p).ok_or("truncated pack")?;
+        *p += 1;
+        off = off
+            .checked_add(1)
+            .and_then(|v| v.checked_mul(128))
+            .ok_or("bad delta offset")?
+            | usize::from(c & 0x7f);
+    }
+    Ok(off)
+}
+
 /// Reads every object in a pack, resolving deltas. Each object is at most `limit` bytes, and the
 /// pack as a whole within [`Budget::for_object_limit`].
 pub fn read(pack: &[u8], limit: usize) -> Result<HashMap<String, Object>, String> {
@@ -248,24 +290,7 @@ pub fn read_within(pack: &[u8], budget: Budget) -> Result<HashMap<String, Object
     let mut by_id: HashMap<String, Object> = HashMap::new();
     for _ in 0..count {
         let start = p;
-        let mut b = *pack.get(p).ok_or("truncated pack")?;
-        p += 1;
-        let ty = (b >> 4) & 7;
-        let mut size = usize::from(b & 0x0f);
-        let mut shift = 4u32;
-        while b & 0x80 != 0 {
-            b = *pack.get(p).ok_or("truncated pack")?;
-            p += 1;
-            let part = usize::from(b & 0x7f);
-            size |= part
-                .checked_shl(shift)
-                .filter(|s| s >> shift == part)
-                .ok_or("object size too large")?;
-            shift += 7;
-            if shift > 60 {
-                return Err("object size too large".into());
-            }
-        }
+        let (ty, size) = object_header(pack, &mut p)?;
         // What this object may still use of the budget, and of its own limit.
         let left = budget.total.saturating_sub(spent);
         if size > left {
@@ -285,18 +310,7 @@ pub fn read_within(pack: &[u8], budget: Budget) -> Result<HashMap<String, Object
             }
             6 => {
                 // ofs-delta: base at (start - offset), offset in a big-endian base-128 varint.
-                let mut c = *pack.get(p).ok_or("truncated pack")?;
-                p += 1;
-                let mut off = usize::from(c & 0x7f);
-                while c & 0x80 != 0 {
-                    c = *pack.get(p).ok_or("truncated pack")?;
-                    p += 1;
-                    off = off
-                        .checked_add(1)
-                        .and_then(|v| v.checked_mul(128))
-                        .ok_or("bad delta offset")?
-                        | usize::from(c & 0x7f);
-                }
+                let off = ofs_offset(pack, &mut p)?;
                 let base_at = start.checked_sub(off).ok_or("bad delta offset")?;
                 let base = at
                     .get(&base_at)
