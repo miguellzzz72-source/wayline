@@ -566,10 +566,7 @@ fn clu_004_rpc_busy_answers_are_exported_by_lane() {
     src.cluster = Some(cluster);
     let text = render(&src);
     assert!(
-        text.contains(
-            "# TYPE wayline_cluster_rpc_busy_total counter
-"
-        ),
+        text.contains("# TYPE wayline_cluster_rpc_busy_total counter\n"),
         "{text}"
     );
     for lane in ["reads", "control", "leave"] {
