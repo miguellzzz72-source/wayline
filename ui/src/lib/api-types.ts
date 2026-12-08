@@ -1474,7 +1474,11 @@ export interface paths {
          *     Wayline reads itself. At most 8 sources hold a set at once, at most 2,048 leases across all
          *     of them, and a body is at most 1 MiB. A host name always names a device; the MAC addresses of a
          *     source may identify devices (as a router's do) only when `[clients] dhcp_push_sources` lists it:
-         *     the answer says which (`identifies`). A lease stops naming its address when it ends; a set not
+         *     the answer says which (`identifies`, also `false` while `router_macs` is off). The list names
+         *     sources; it does not tie a token to one: any token that may push can push under any source name,
+         *     replace or clear that source's set, and take up the 8 source slots, so give each DHCP host its
+         *     own token and trust it as much as that host. A listed source can bind any IPv4 address, as a
+         *     `[[router]]` can. A lease stops naming its address when it ends; a set not
          *     pushed again within 15 minutes stops identifying devices, and one not pushed within an hour is
          *     forgotten, as is every set when the node restarts: push on every lease event and at least every
          *     5 to 10 minutes. The set is held on the node that gets the push; the other cluster members learn
