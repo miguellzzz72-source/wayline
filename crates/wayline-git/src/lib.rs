@@ -32,6 +32,16 @@ pub trait Transport: Send + Sync {
     fn advertise(&self) -> BoxFut<'_, Result<Vec<u8>, String>>;
     /// One stateless request (`POST …/git-upload-pack`); returns the whole response.
     fn upload_pack(&self, body: Vec<u8>) -> BoxFut<'_, Result<Vec<u8>, String>>;
+    /// Reads a pack within `budget` (REQ: CLU-003; ADR-253). The work is CPU-bound: a transport
+    /// that runs on an async runtime overrides this to do it on a thread for blocking work. The
+    /// default reads it where it is called.
+    fn read_pack(
+        &self,
+        pack: Vec<u8>,
+        budget: pack::Budget,
+    ) -> BoxFut<'_, Result<HashMap<String, Object>, String>> {
+        Box::pin(async move { pack::read_within(&pack, budget) })
+    }
 }
 
 /// What to read.
@@ -168,7 +178,12 @@ async fn resolve(t: &dyn Transport, git_ref: &str) -> Result<String, Error> {
         if names.iter().any(|n| n == name) {
             // An annotated tag points at its commit through `peeled:`.
             let peeled = it.find_map(|x| x.strip_prefix("peeled:"));
-            return Ok(peeled.unwrap_or(oid).to_owned());
+            // REQ: CLU-003 (ADR-253) — an object ID is 40 hex digits, wherever it came from.
+            let id = peeled.unwrap_or(oid);
+            if !is_oid(id) {
+                return Err(io(format!("the server sent `{id}` as the ID of `{name}`")));
+            }
+            return Ok(id.to_ascii_lowercase());
         }
     }
     Err(refuse(format!(
@@ -223,7 +238,11 @@ async fn fetch(
     if pack.is_empty() {
         return Ok(HashMap::new());
     }
-    pack::read(&pack, limit).map_err(io)
+    // REQ: CLU-003 (ADR-253) — the pack is read within a budget for the whole of it, before
+    // anything in it (a signature included) is looked at.
+    t.read_pack(pack, pack::Budget::for_object_limit(limit))
+        .await
+        .map_err(io)
 }
 
 /// Whether `old` is an ancestor of `new` among the commits in `objs`.
@@ -269,7 +288,16 @@ fn find_file(
             if entry.is_tree() {
                 return Err(refuse(format!("{path} is a directory")));
             }
+            // REQ: CLU-003 (ADR-253) — a file is a regular file: not a link or a submodule.
+            if !matches!(entry.mode.as_str(), "100644" | "100755") {
+                return Err(refuse(format!("{path} isn't a regular file in {head}")));
+            }
             return Ok(entry.oid);
+        }
+        if !entry.is_tree() {
+            return Err(refuse(format!(
+                "{part} in {path} isn't a directory in {head}"
+            )));
         }
         tree_id = entry.oid;
     }
@@ -326,6 +354,7 @@ pub async fn fetch_file(t: &dyn Transport, req: &Request) -> Result<Outcome, Err
     .await?;
     let commit_obj = objs
         .get(&head)
+        .filter(|o| o.kind == Kind::Commit)
         .ok_or_else(|| io("the server didn't send the commit"))?;
     let commit = object::commit(&commit_obj.data).map_err(io)?;
     let signed_by = match &req.signers {
@@ -343,7 +372,7 @@ pub async fn fetch_file(t: &dyn Transport, req: &Request) -> Result<Outcome, Err
         }
     };
     let blob_id = find_file(&objs, &commit.tree, &req.path, &head)?;
-    let content = if let Some(o) = objs.get(&blob_id) {
+    let content = if let Some(o) = objs.get(&blob_id).filter(|o| o.kind == Kind::Blob) {
         o.data.clone()
     } else {
         let more = fetch(t, &blob_id, None, None, None, req.max_file).await?;
