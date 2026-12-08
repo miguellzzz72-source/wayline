@@ -123,6 +123,8 @@ path = "wayline/shared.toml"
       <ul>
         <li>A commit is used only if it validates and descends from the one in use; anything else is refused, and the cluster stays on the last good commit.</li>
         <li>If the repository is unreachable, every node keeps serving the last commit. DNS never waits for Git.</li>
+        <li>The repository URL is <code>https://</code>; plain <code>http://</code> is accepted only for <code>127.0.0.1</code>, <code>localhost</code> and <code>[::1]</code>, for testing.</li>
+        <li>A fetch is read within a size budget (each object up to <code>max_bytes</code>, all of them together up to 16 times that, at most 16,384 objects). A repository over it fails the poll with a message that names the budget, and the cluster stays on the last good commit.</li>
       </ul>
       <p><b>Option 2: only Git-managed nodes may publish.</b> On the primary: <code>wayline cluster set-authority gitops</code> (or <code>wayline cluster init --config-authority gitops</code>), then restart. Only nodes with <code>[cluster] config_source = "gitops"</code> may publish the cluster's configuration. Any other node can only take over as an <i>emergency</i> primary, which keeps the last version until a Git-managed node is back. When one is back it takes the role again by itself after about a minute: with automatic failover it asks the emergency primary to hand over and is elected, with manual failover it promotes itself.</p>
       <div class="callout warn"><p>In both cases the UI and API stop changing shared settings: they answer <b>409 <code>gitops_managed</code></b>, and every change goes through your repository.</p></div>

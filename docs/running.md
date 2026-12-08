@@ -2750,6 +2750,17 @@ path = "wayline/shared.toml"             # the shared settings, in Wayline's for
   refuses to fetch, since the cluster is pinned to its source.
 - No `git` program is needed: Wayline speaks Git's protocol over HTTPS and fetches only
   that one file.
+- **Plain `http://` is for this machine only:** `repo` must be `https://`, except that
+  `http://127.0.0.1`, `http://localhost` and `http://[::1]` (each with an optional `:port`, then
+  `/` or the end of the URL, and no user information such as `user@`) are accepted for testing.
+  A URL such as `http://localhost.example/` or `http://localhost@git.example/` names another
+  host, so it needs `https://` and `wayline config check` says so.
+- **What one fetch may cost:** a pack is read within a budget: each object up to `max_bytes`
+  (at least 1 MiB for the history check and 4 MiB for the commit's own fetch), all of them
+  together up to 16 times that, and at most 16,384 objects. A repository that goes past it fails
+  the poll with a message that names the budget (on the Cluster page and in the event log, like any failed poll), and the
+  cluster stays on the last good commit. Raise `max_bytes` for a repository whose files are
+  larger. Only a regular file (a mode of `100644` or `100755`) is read, not a link or a submodule.
 
 **Where configuration comes from (config authority).**
 - **Choosing it:** `wayline cluster init --config-authority gitops` (or `wayline cluster
