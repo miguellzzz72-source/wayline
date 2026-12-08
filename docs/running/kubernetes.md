@@ -419,7 +419,8 @@ works as `client` in the query log, the timeline, rhythm, identity, and explain.
 **When the API server can't be reached**, DNS answers as always. Pods keep the names they had,
 and new pods are plain addresses until the watch is back. After 15 minutes the health level
 turns **degraded** (`kubernetes_stale`), and the `WaylineKubernetesWatchStale` alert
-fires. Metrics: `wayline_kubernetes_pods`, `wayline_kubernetes_workloads`,
+fires. A resolver pod that went ready without the table (see above) is degraded with
+`kubernetes_table_missing` until it has one. Metrics: `wayline_kubernetes_pods`, `wayline_kubernetes_workloads`,
 `wayline_kubernetes_table_age_seconds`, `wayline_kubernetes_watch_errors_total`,
 `wayline_kubernetes_sync_total{result}`, and `wayline_kubernetes_watching`.
 
