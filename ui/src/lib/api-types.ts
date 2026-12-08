@@ -79,8 +79,10 @@ export interface paths {
          * Send a test alert to one destination (OBS-010, T9.6).
          * @description Sends a message marked as a test, from this node, and answers with what happened: `ok`, or
          *     the destination's error (a wrong password, an unreachable server). Nothing is stored, but
-         *     the test is audited. Needs the operator role. When the private CA file (`tls_ca`) can't be
-         *     used, only an administrator is told why; anyone else gets that it couldn't be (ADR-180).
+         *     the test is audited. Needs the operator role (agents: `config:write:alerts`). An agent is
+         *     told only that the message wasn't delivered, not why (ADR-255); the audit log keeps the
+         *     reason. When the private CA file (`tls_ca`) can't be used, only an administrator is told why;
+         *     anyone else gets that it couldn't be (ADR-180).
          */
         post: operations["test_alert_destination"];
         delete?: never;

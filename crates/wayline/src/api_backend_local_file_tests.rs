@@ -348,8 +348,15 @@ async fn obs_010_a_tls_file_error_in_a_test_send_is_generic_below_admin() {
                     && !text.contains("No such file"),
                 "{who}: {v}"
             );
+            // REQ: AGT-009 (ADR-255) — an agent gets the reason every failed test gets; an
+            // operator's names the file's role.
+            let want = if who == "operator" {
+                "administrator"
+            } else {
+                "an operator can see why"
+            };
             assert!(
-                v["error"].as_str().unwrap_or("").contains("administrator"),
+                v["error"].as_str().unwrap_or("").contains(want),
                 "{who}: a generic reason: {v}"
             );
         }
@@ -375,6 +382,117 @@ async fn obs_010_a_tls_file_error_in_a_test_send_is_generic_below_admin() {
             "{who}: {v}"
         );
     }
+}
+
+/// REQ: AGT-009, OBS-010 (ADR-255) — a test send to a destination that can't be reached tells an
+/// agent only that it wasn't delivered, whatever the kind (a refused connection, a server that
+/// isn't an SMTP server, an HTTP destination); an operator and an administrator see why, and the
+/// audit log keeps the full reason of the agent's test.
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // one walk over three kinds of destination and every caller
+async fn agt_009_an_agent_gets_a_generic_reason_from_the_alert_test() {
+    let n = Node::new(wayline_config::Config::default());
+    // A server that isn't an SMTP server.
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let banner_port = l.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        use tokio::io::AsyncWriteExt as _;
+        while let Ok((mut s, _)) = l.accept().await {
+            let _ = s
+                .write_all(b"SSH-2.0-OpenSSH_9.6 private-banner-text\r\n")
+                .await;
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        }
+    });
+    let dests = [
+        (
+            "refused",
+            serde_json::json!({
+                "type": "email", "url": "smtp+insecure://127.0.0.1:9", "from": "dns@example.com",
+                "to": ["me@example.com"],
+            }),
+        ),
+        (
+            "banner",
+            serde_json::json!({
+                "type": "email", "url": format!("smtp+insecure://127.0.0.1:{banner_port}"),
+                "from": "dns@example.com", "to": ["me@example.com"],
+            }),
+        ),
+        (
+            "hook",
+            serde_json::json!({ "type": "webhook", "url": "http://127.0.0.1:9/hook" }),
+        ),
+    ];
+    for (name, body) in dests {
+        let (s, v) = n
+            .put(
+                &format!("/api/v1/alerts/destinations/{name}"),
+                &n.operator,
+                false,
+                body,
+            )
+            .await;
+        assert_eq!(s, StatusCode::OK, "{name}: {v}");
+    }
+    let send_test = |name: &str| format!("/api/v1/alerts/destinations/{name}/test");
+    for name in ["refused", "banner", "hook"] {
+        for (who, creds) in [
+            ("operator's agent", &n.operator_agent),
+            ("admin's agent", &n.admin_agent),
+        ] {
+            let (s, v) = n.send("POST", &send_test(name), creds, None).await;
+            assert_eq!(s, StatusCode::OK, "{who} {name}: {v}");
+            assert_eq!(v["ok"], false, "{who} {name}: {v}");
+            let text = v.to_string();
+            assert!(
+                v["error"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("an operator can see why"),
+                "{who} {name}: {v}"
+            );
+            for leak in [
+                "127.0.0.1",
+                "refused",
+                "os error",
+                "OpenSSH",
+                "banner",
+                "HTTP",
+            ] {
+                assert!(!text.contains(leak), "{who} {name}: `{leak}` in {v}");
+            }
+        }
+        for (who, creds) in [
+            ("operator", &n.operator),
+            ("admin token", &n.admin),
+            ("admin session", &n.admin_session),
+        ] {
+            let (_, v) = n.send("POST", &send_test(name), creds, None).await;
+            let e = v["error"].as_str().unwrap_or("");
+            assert!(
+                !e.is_empty() && !e.contains("an operator can see why"),
+                "{who} {name}: the full reason: {v}"
+            );
+        }
+    }
+    let (_, v) = n
+        .send("POST", &send_test("refused"), &n.operator_agent, None)
+        .await;
+    assert_eq!(v["ok"], false, "{v}");
+    let audit = n
+        .auth
+        .state()
+        .audit_page(None, 1000, None, None)
+        .unwrap()
+        .iter()
+        .map(|e| [e.action.as_str(), e.target.as_str(), e.detail.as_str()].join(" "))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        audit.contains("alert.test") && audit.contains("127.0.0.1:9"),
+        "the audit log keeps why: {audit}"
+    );
 }
 
 /// `POST /api/v1/simulate` with `config` as the candidate. Every test here that can take the
