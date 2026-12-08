@@ -3335,8 +3335,11 @@ async fn write_frames(
         } else {
             tokio::select! {
                 biased;
-                Some(f) = control.recv() => f,
+                // The heartbeat is polled first: it is ready once an interval, so it cannot hold
+                // the control channel back, and a peer that keeps the upkeep lane busy cannot
+                // delay this node's heartbeat to it.
                 _ = tick.tick() => cluster.heartbeat(&echo),
+                Some(f) = control.recv() => f,
                 r = changed.changed() => {
                     if r.is_err() { return; }
                     cluster.heartbeat(&echo)
