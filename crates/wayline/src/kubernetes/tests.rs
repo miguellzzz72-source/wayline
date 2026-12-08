@@ -1179,3 +1179,31 @@ async fn flt_017_a_wait_that_ends_with_kubernetes_off_leaves_no_table_missing() 
     assert!(src.readiness.ready());
     assert_eq!(src.pipeline.kube.missing_s(now_s()), None);
 }
+
+// REQ: FLT-017, CLU-009 (ADR-249) — turning `[kubernetes]` off by a reload ends a resolver
+// pod's wait and clears every mark of it (the wait, the missing-table condition, the table
+// flag), through the task that follows the configuration.
+#[tokio::test(start_paused = true)]
+async fn flt_017_turning_kubernetes_off_by_a_reload_clears_the_wait_and_its_marks() {
+    let src = peer_sources(true);
+    assert!(hold_for_table(&src));
+    let kube = Arc::clone(&src.pipeline.kube);
+    kube.missing_since_s.store(5, Ordering::SeqCst);
+    kube.has_table.store(true, Ordering::SeqCst);
+    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let task = tokio::spawn(run(Arc::clone(&src), stop_rx));
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(kube.state().role, Role::Peer, "following the configuration");
+    assert!(src.readiness.workloads_pending(), "still waiting");
+    let mut cfg = Config::default();
+    cfg.kubernetes.enabled = false;
+    src.config.store(Arc::new(cfg));
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(kube.state().role, Role::Off);
+    assert!(!src.readiness.workloads_pending(), "no table to wait for");
+    assert_eq!(kube.missing_since_s.load(Ordering::SeqCst), 0);
+    assert!(!kube.has_table.load(Ordering::SeqCst));
+    assert!(src.readiness.ready());
+    stop_tx.send(true).unwrap();
+    task.await.unwrap();
+}
