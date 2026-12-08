@@ -1412,7 +1412,8 @@ pub enum TailItem {
 #[serde(rename_all = "camelCase")]
 pub struct AlertTest {
     pub ok: bool,
-    /// Why it wasn't delivered (the destination's own message where there is one).
+    /// Why it wasn't delivered (the destination's own message where there is one). An agent is
+    /// told only that it wasn't delivered (ADR-255).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
@@ -1522,6 +1523,8 @@ pub struct AlertDelivery {
     pub destination: String,
     pub unix_seconds: u64,
     pub ok: bool,
+    /// Why it failed (the destination's own message where there is one). An agent is told only
+    /// that it wasn't delivered (ADR-255).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }

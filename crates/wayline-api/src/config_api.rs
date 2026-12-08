@@ -951,6 +951,10 @@ pub(crate) async fn delete_alert_rule(
 const AGENT_ALERT_TEST_ERROR: &str =
     "the test message wasn't delivered (an operator can see why in the UI)";
 
+/// What an agent is told of a failed delivery in `GET /api/v1/alerts` (ADR-255): not why.
+pub(crate) const AGENT_ALERT_DELIVERY_ERROR: &str =
+    "the last message wasn't delivered (an operator can see why in the UI)";
+
 /// Send a test alert to one destination (OBS-010, T9.6).
 ///
 /// Sends a message marked as a test, from this node, and answers with what happened: `ok`, or
