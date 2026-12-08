@@ -313,29 +313,92 @@ What Wayline can use for device names on an OpenWrt router today:
 
 What is **not** available yet:
 
-- **Wayline does not read `dnsmasq`'s lease file itself.** It does not do reverse-DNS (PTR) lookups to name devices or accept RFC 2136 dynamic DNS updates. When `dnsmasq` runs on another host, push its leases instead ([Pushing leases from another host](#pushing-leases-from-another-host)).
+- **Wayline does not read `dnsmasq`'s lease file itself yet** (a local lease-file source is tracked in [issue #150](https://github.com/miguellzzz72-source/wayline/issues/150)). It does not do reverse-DNS (PTR) lookups to name devices or accept RFC 2136 dynamic DNS updates. When `dnsmasq` runs on **another host**, that host can push its leases instead ([Pushing leases from another host](#pushing-leases-from-another-host)).
 
 ## Pushing leases from another host
 
-`POST /api/v1/dhcp/leases` takes the full lease list of one DHCP server and names those devices in the query log and the clients list. Each push replaces what the same `source` pushed before, so ended leases drop out; an empty list clears the source. A source silent for an hour is forgotten, so push on every lease event and at least every 15 minutes. Leases of a `[[router]]` win over pushed ones for the same address. The set is held on the node that gets the push (it is not copied to other nodes). The token needs the operator role; agents are refused.
+This section is for a DHCP server that runs on **another host** than Wayline: a `dnsmasq` on an access point, a second router, or a plain Linux box. If `dnsmasq` runs on the same router as Wayline, as in the rest of this guide, reading its lease file directly is the better answer; that source is not there yet and is tracked in [issue #150](https://github.com/miguellzzz72-source/wayline/issues/150).
 
-On the host that runs `dnsmasq` (`/etc/hotplug.d/dhcp/99-wayline`, plus a cron line every 10 minutes that runs it):
+`POST /api/v1/dhcp/leases` takes the full lease list of one DHCP server and names those devices in the query log and the clients list. What it does:
+
+- **Each push replaces what the same `source` pushed before**, so ended leases drop out; an empty list clears the source. A lease that carries an end (`expiresUnixSeconds`) stops naming its address when it ends. A source not pushed again within 15 minutes stops identifying devices (it still names them), and within an hour it is forgotten. **A restart forgets every pushed set** until the next push, so push on every lease event and at least every 5 to 10 minutes.
+- **A `[[router]]` wins an address from a pushed lease**, whatever the router is called.
+- **Bounds:** at most 8 sources at once, at most 2,048 leases across all of them (and in one push), a body of at most 1 MiB. A push over a bound is a 400 that names it and changes nothing. Leases that have ended, and rows no device can have (a loopback, unspecified, multicast or broadcast address; a MAC that is all zero or multicast), are left out and counted in the answer (`skippedExpired`, `skippedUnusable`).
+- **A host name always names a device. A MAC address identifies one only for a source you list.** Pushed MACs can recognize a device named by its MAC (a `[[client]]` with `match = ["aa:bb:cc:dd:ee:ff"]`), the way a router's do, but only when the `source` is listed in `[clients] dhcp_push_sources` (and `router_macs` is on, the default):
+
+  ```toml
+  [clients]
+  dhcp_push_sources = ["dnsmasq-main"]
+  ```
+
+  A push from a source that is not listed is accepted and names devices; the answer says `"identifies": false`, and nothing of its MACs is used. A cluster shares the list: set it only once every node runs a version that knows the key (an older node refuses it).
+- **In a cluster**, the set is held on the node that gets the push. The other members learn its names through the device-name exchange within about a minute, and a full member (not a resolver pod) also takes the MAC addresses of a listed source, for up to 15 minutes after the node that holds the set last answers. A node that never got the push does not hold the set: push to **one full member**, such as the primary's address (or an address that follows it), not to a load balancer that spreads pushes over several nodes: each node would hold the set of the last push it got, and an ended lease could stay named on another node for up to an hour.
+
+### The token
+
+Do not put an operator's token on the DHCP host. Make an **agent token** with the `dhcp:push` scope: it can push leases and do nothing else (**Settings → API tokens → for an AI agent**, scope "Push DHCP leases"; or `POST /api/v1/tokens` from a signed-in session):
+
+```json
+{"name": "dnsmasq-main", "kind": "agent", "scopes": ["dhcp:push"], "ratePerMinute": 30}
+```
+
+The owner needs the operator role. A push with this token must carry a reason (`X-Wayline-Reason`, the script below sends one); the audit log names the token (`agent:dnsmasq-main`) and the reason, and records a push only when it changed the set. As for every agent token, `[agents] enabled = false` switches it off. An operator's own token or session can push too.
+
+### The script
+
+On the host that runs `dnsmasq`. `/usr/bin/wayline-dhcp-push` (mode `700`), with the token alone in `/etc/wayline-dhcp-push.token` (mode `600`):
 
 ```sh
 #!/bin/sh
-# Pushes dnsmasq's whole lease file ("expiry mac ip name clientid" per line).
-URL="http://wayline.lan:8053/api/v1/dhcp/leases"
-TOKEN="your_api_token"
+# Pushes dnsmasq's lease file ("expiry mac ip name clientid" per line) to Wayline.
+URL="https://wayline.lan:8053/api/v1/dhcp/leases"   # one full node: the primary's address
+SOURCE="dnsmasq-main"
 FILE=/tmp/dhcp.leases
-BODY=$(awk 'BEGIN{printf "{\"source\":\"dnsmasq-main\",\"leases\":["}
-  {gsub(/[^A-Za-z0-9._-]/,"",$4); printf "%s{\"mac\":\"%s\",\"ip\":\"%s\",\"hostname\":\"%s\",\"expiresUnixSeconds\":%d}", (n++?",":""), $2,$3,$4,$1}
-  END{print "]}"}' "$FILE")
-curl -s -m 5 -X POST "$URL" -H "Authorization: Bearer $TOKEN" \
-  -H "Content-Type: application/json" -d "$BODY" >/dev/null ||
-  logger -t wayline-sync "lease push failed"
+TOKEN=$(cat /etc/wayline-dhcp-push.token) || exit 1
+LOCK=/tmp/wayline-dhcp-push.lock
+BODY=$(mktemp) || exit 1
+OUT=$(mktemp) || exit 1
+mkdir "$LOCK" 2>/dev/null || exit 0          # a push is running: the next event or cron run pushes
+trap 'rmdir "$LOCK"; rm -f "$BODY" "$OUT"' EXIT
+
+# IPv4 lines only (a DHCPv6 file also has "duid" and IPv6 lines); the host name is cut down to
+# characters that need no JSON quoting.
+awk -v src="$SOURCE" 'BEGIN { printf "{\"source\":\"%s\",\"leases\":[", src }
+  $3 ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/ && $2 ~ /^[0-9A-Fa-f:-]+$/ {
+    gsub(/[^A-Za-z0-9._*-]/, "", $4)
+    printf "%s{\"mac\":\"%s\",\"ip\":\"%s\",\"hostname\":\"%s\",\"expiresUnixSeconds\":%d}", (n++ ? "," : ""), $2, $3, $4, $1
+  }
+  END { print "]}" }' "$FILE" > "$BODY"
+
+if command -v curl >/dev/null 2>&1; then
+  CODE=$(curl -sS -m 15 -o "$OUT" -w '%{http_code}' -X POST "$URL" \
+    -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+    -H "X-Wayline-Reason: dnsmasq lease push" --data-binary @"$BODY") || CODE=000
+  [ "$CODE" = 200 ] && exit 0
+else
+  uclient-fetch -q -T 15 -O "$OUT" \
+    --header="Authorization: Bearer $TOKEN" --header="Content-Type: application/json" \
+    --header="X-Wayline-Reason: dnsmasq lease push" --post-file="$BODY" "$URL" && exit 0
+  CODE=failed
+fi
+logger -t wayline-dhcp-push "lease push failed ($CODE): $(head -c 300 "$OUT" 2>/dev/null)"
+exit 1
 ```
 
-`*` (dnsmasq's "no name") and empty names are taken as no name. Up to 4,096 leases per push.
+Run it when a lease changes, and every 5 minutes as the backstop (a missed event or a restart of Wayline heals at the next run). On OpenWrt, `/etc/hotplug.d/dhcp/99-wayline`:
+
+```sh
+case "$ACTION" in add|update|remove) sleep 1; /usr/bin/wayline-dhcp-push & ;; esac
+```
+
+and a line in `/etc/crontabs/root` (`/etc/init.d/cron enable && /etc/init.d/cron start`): `*/5 * * * * /usr/bin/wayline-dhcp-push`.
+
+Things to know:
+
+- A failed push is written to the system log (`logread -e wayline-dhcp-push`) with the answer's reason. A 400 says which lease or bound it is about.
+- **`curl` is not in the default OpenWrt image**; `uclient-fetch` is, and the script uses it when `curl` is missing. For `https://` it needs a TLS library and the certificate bundle (`ca-bundle` and `libustream-mbedtls` or `libustream-openssl`; `opkg install curl ca-bundle` for `curl`). Use `https://` when the way from the DHCP host to the node is not a wired network you control: the token can only push leases, but a push of MAC addresses from a listed source decides which devices are recognized. The body goes through a file, so a long lease list is not held back by the limit on a command line's length.
+- A whole-set push needs no `Idempotency-Key`: sending the same list twice is the same as once (and the answer says `"changed": false`).
+- `*` (dnsmasq's "no name") and empty names mean no name. Names are plain text: control characters and invisible format characters are refused.
 
 
 ## Updating
