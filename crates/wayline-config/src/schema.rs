@@ -1733,6 +1733,30 @@ pub struct ClientsConfig {
     /// identifies nothing.
     #[serde(skip_serializing_if = "is_default_router_macs")]
     pub router_macs: bool,
+    /// REQ: FLT-006, API-010, T8.2 (ADR-248) — the names of the DHCP servers on other hosts
+    /// (`POST /api/v1/dhcp/leases`, its `source`) whose MAC addresses may identify devices, like
+    /// the MACs a `[[router]]` reports (`router_macs` must be on too). A pushed host name always
+    /// names a device; a source not listed here never identifies one by its MACs (the push says
+    /// so: `identifies: false`). Each name is 1 to 64 of letters, digits, `.`, `_` and `-`; at
+    /// most 8 names. Empty (the default) = no pushed MAC identifies anything. The cluster shares
+    /// it, and it is not written while it is empty: set it only once every node runs this
+    /// version (an older node refuses the key).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub dhcp_push_sources: Vec<String>,
+}
+
+/// REQ: API-010, T8.2 (ADR-248) — most DHCP servers on other hosts that may hold pushed leases at
+/// once (and so most names `[clients] dhcp_push_sources` may list).
+pub const MAX_PUSH_SOURCES: usize = 8;
+
+/// REQ: API-010, T8.2 (ADR-248) — whether `s` is a name a DHCP server on another host may push
+/// under (`source`): 1 to 64 of letters, digits, `.`, `_` and `-`.
+#[must_use]
+pub fn valid_push_source(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 64
+        && s.bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-'))
 }
 
 // REQ: FLT-006, CLU-010 (ADR-183) — not written while it is on, so a node that doesn't know the
@@ -1753,6 +1777,7 @@ impl Default for ClientsConfig {
             mdns: false,
             mdns_port: 5353,
             router_macs: true,
+            dhcp_push_sources: Vec::new(),
         }
     }
 }
