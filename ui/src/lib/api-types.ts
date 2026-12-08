@@ -1466,7 +1466,15 @@ export interface paths {
          */
         get: operations["dhcp_leases"];
         put?: never;
-        post?: never;
+        /**
+         * Push a DHCP server's leases.
+         * @description Replaces everything `source` pushed before with `leases` (so ended leases drop out; an empty
+         *     list clears the source) and names those devices in the query log and the clients list, below
+         *     the routers Wayline reads itself. A source that stays silent for an hour is forgotten, so
+         *     push on every lease event and at least every 15 minutes. Held on the node that gets the push
+         *     (not copied to other nodes). Needs the operator role; audit-logged as `dhcp.push`.
+         */
+        post: operations["push"];
         delete?: never;
         options?: never;
         head?: never;
@@ -4983,6 +4991,38 @@ export interface components {
              * @description `router` (read from a `[[router]]`) or `mdns` (the name the device announces,
              *     `[clients] mdns`; no MAC).
              */
+            source: string;
+        };
+        /** @description One lease of a pushed set (`POST /api/v1/dhcp/leases`). */
+        DhcpLeaseIn: {
+            /**
+             * Format: int64
+             * @description When the lease ends (Unix seconds; 0 or left out when unknown). An ended one is skipped.
+             */
+            expiresUnixSeconds?: number;
+            /** @description Its host name; empty or `*` (dnsmasq's "none") means it has none. */
+            hostname?: string | null;
+            /** @description Its IPv4 address. */
+            ip: string;
+            /** @description The device's MAC (`aa:bb:cc:dd:ee:ff` or `aa-bb-..`). */
+            mac: string;
+        };
+        /** @description The leases one DHCP server holds, pushed from another host (REQ: T8.2, issue 150). */
+        DhcpLeasePush: {
+            /** @description All the server's current leases (at most 4,096); an empty list clears the source. */
+            leases: components["schemas"]["DhcpLeaseIn"][];
+            /**
+             * @description Who pushes: 1 to 64 of letters, digits, `.`, `_`, `-` (for example `dnsmasq-main`). Each
+             *     push replaces everything this source pushed before.
+             */
+            source: string;
+        };
+        /** @description What a lease push kept. */
+        DhcpLeasePushed: {
+            /** @description Leases now held for the source. */
+            accepted: number;
+            /** @description Leases left out because they had already ended. */
+            skippedExpired: number;
             source: string;
         };
         /** @description REQ: OBS-035 (T14.13) — a wall display token, as an admin sees it (never its secret). */
@@ -12373,6 +12413,39 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["Items_DhcpLease"];
+                };
+            };
+        };
+    };
+    push: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DhcpLeasePush"];
+            };
+        };
+        responses: {
+            /** @description What was kept. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DhcpLeasePushed"];
+                };
+            };
+            /** @description A bad source name, MAC, address, or host name, or too many leases. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
                 };
             };
         };
