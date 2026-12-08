@@ -440,6 +440,8 @@ impl DnsCrypt {
             Err(e) => {
                 let old = usable(&self.cert.lock());
                 if old.is_some() {
+                    // Once per retry window: the certificate in hand still answers.
+                    tracing::debug!(error = ?e, upstream = %self.addr, "certificate refresh failed; keeping the current one");
                     *self.retry_after.lock() = Some(Instant::now() + REFRESH_RETRY);
                 }
                 old.ok_or(e)
