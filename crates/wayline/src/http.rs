@@ -59,11 +59,11 @@ pub(crate) struct Sources {
     pub(crate) qlog: Option<Arc<wayline_store::qlog::Stats>>,
     /// The running configuration (replaced on reload), for the API.
     pub(crate) config: ArcSwap<wayline_config::Config>,
-    /// REQ: UPS-011, CLU-003 (ADR-251) — the shared part of the configuration as this node received
-    /// it, when it runs less of it (it leaves out plugin upstreams its own configuration doesn't
-    /// allow); `None`: what runs is what the node holds. A primary publishes this one, so a
-    /// replica promoted to primary keeps publishing what it inherited.
-    pub(crate) received_shared: ArcSwapOption<serde_json::Value>,
+    /// REQ: UPS-011, CLU-003 (ADR-251) — the running configuration together with the shared part
+    /// of it as this node received it (see [`Running`]): one value, so whoever reads it reads a
+    /// consistent pair. Written only by [`Sources::set_running`]; `None` until then (a `Sources`
+    /// built by hand), when [`Sources::running`] answers with `config` alone.
+    pub(crate) running: ArcSwapOption<Running>,
     /// The config files alone (what the API's entries are merged onto; ADR-040).
     pub(crate) file_config: ArcSwap<wayline_config::Config>,
     /// REQ: API-002, API-010, CLU-003 (ADR-040, ADR-051, ADR-191; GitHub issue #113) — what the
@@ -122,7 +122,44 @@ pub(crate) struct Sources {
     pub(crate) client_history: Arc<crate::client_ids::History>,
 }
 
+/// REQ: UPS-011, CLU-003 (ADR-251) — what a node runs and what it publishes, as one value: the
+/// configuration in effect, and the shared part of the configuration as the node received it when
+/// it runs less of it (it leaves out plugin upstreams its own configuration doesn't allow; `None`:
+/// what runs is what the node holds). A primary publishes the received one, so a replica promoted
+/// to primary keeps publishing what it inherited. The two are replaced together, so a reader never
+/// sees the new configuration with the old shared part, or the other way round.
+#[derive(Debug)]
+pub(crate) struct Running {
+    pub(crate) config: Arc<wayline_config::Config>,
+    pub(crate) received_shared: Option<serde_json::Value>,
+}
+
 impl Sources {
+    /// REQ: UPS-011, CLU-003 (ADR-251) — puts `config` into effect with the shared part `received`
+    /// (see [`Running`]): the pair first, then the plain configuration that the other readers load.
+    pub(crate) fn set_running(
+        &self,
+        config: Arc<wayline_config::Config>,
+        received: Option<serde_json::Value>,
+    ) {
+        self.running.store(Some(Arc::new(Running {
+            config: Arc::clone(&config),
+            received_shared: received,
+        })));
+        self.config.store(config);
+    }
+
+    /// REQ: UPS-011, CLU-003 (ADR-251) — the configuration in effect and its shared part as
+    /// received, from one load: what the primary's publisher reads.
+    pub(crate) fn running(&self) -> Arc<Running> {
+        self.running.load_full().unwrap_or_else(|| {
+            Arc::new(Running {
+                config: self.config.load_full(),
+                received_shared: None,
+            })
+        })
+    }
+
     /// REQ: OBS-010 (ADR-179), API-002, API-010, CLU-003 (ADR-040, ADR-051; GitHub issue #113) —
     /// keeps the config files a reload read, and what it merged the API's entries onto with them
     /// ([`crate::replication::managed_base`]).

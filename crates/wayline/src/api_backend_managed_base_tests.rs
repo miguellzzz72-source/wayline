@@ -51,12 +51,13 @@ fn store_files(src: &Sources, file: Config) {
 
 /// A reload as the main loop runs one (`server::reload`), without listeners and lists: the files
 /// (here, the ones kept), and the configuration in effect for this node's role
-/// (`replication::effective`).
+/// (`replication::effective_and_received`), stored as the reload stores them
+/// (`Sources::set_running`).
 fn reload(src: &Sources) {
     let file = (*src.file_config.load_full()).clone();
-    let new = crate::replication::effective(&file);
+    let (new, received) = crate::replication::effective_and_received(&file);
     store_files(src, file);
-    src.config.store(Arc::new(new));
+    src.set_running(Arc::new(new), received);
 }
 
 /// Makes `dir` a primary promoted from replica: a cluster member that was a replica in epoch 1 and
