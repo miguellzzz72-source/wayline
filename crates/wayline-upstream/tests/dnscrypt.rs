@@ -398,9 +398,9 @@ async fn ups_003_dnscrypt_cert_fetch_over_tcp_still_works() {
 async fn ups_003_dnscrypt_cert_fetch_over_tcp_gets_the_configured_timeout() {
     let r = Arc::new(TestResolver::new(true));
     let pk = r.provider.verifying_key().to_bytes();
-    let addr = serve_truncated(Arc::clone(&r), Tcp::Cert(Duration::from_millis(400))).await;
+    let addr = serve_truncated(Arc::clone(&r), Tcp::Cert(Duration::from_millis(600))).await;
     let up = upstream_with(addr, pk, None, Duration::from_secs(2));
-    let short = Duration::from_millis(150);
+    let short = Duration::from_millis(250);
     let done = tokio::time::timeout(Duration::from_secs(6), up.exchange(&question(), short)).await;
     let Ok(res) = done else {
         panic!("the exchange did not end within 6 s");
@@ -409,4 +409,92 @@ async fn ups_003_dnscrypt_cert_fetch_over_tcp_gets_the_configured_timeout() {
     assert!(resp.ends_with(&[10, 9, 9, 9]));
     let again = up.exchange(&question(), short).await.unwrap();
     assert!(again.ends_with(&[10, 9, 9, 9]));
+}
+
+/// A resolver that answers every encrypted query over UDP with a sealed, truncated answer, and
+/// over TCP (framed) with a sealed full answer after `delay`; the certificate goes over UDP.
+/// Returns the address and the number of encrypted queries it saw over TCP.
+async fn serve_sealed_truncated(
+    r: Arc<TestResolver>,
+    delay: Duration,
+) -> (std::net::SocketAddr, Arc<std::sync::atomic::AtomicUsize>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = tcp.local_addr().unwrap();
+    let udp = UdpSocket::bind(addr).await.unwrap();
+    let seen = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (rt, counted) = (Arc::clone(&r), Arc::clone(&seen));
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut s, _)) = tcp.accept().await else {
+                return;
+            };
+            let (r, counted) = (Arc::clone(&rt), Arc::clone(&counted));
+            tokio::spawn(async move {
+                let mut lb = [0u8; 2];
+                if s.read_exact(&mut lb).await.is_err() {
+                    return;
+                }
+                let mut pkt = vec![0u8; usize::from(u16::from_be_bytes(lb))];
+                if s.read_exact(&mut pkt).await.is_err() {
+                    return;
+                }
+                let Some((q, pk, half)) = r.open(&pkt) else {
+                    return;
+                };
+                counted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                tokio::time::sleep(delay).await;
+                let Some(sealed) = r.seal(&answer(&q), &pk, &half) else {
+                    return;
+                };
+                let mut out = u16::try_from(sealed.len()).unwrap().to_be_bytes().to_vec();
+                out.extend_from_slice(&sealed);
+                let _ = s.write_all(&out).await;
+                std::future::pending::<()>().await;
+            });
+        }
+    });
+    let cert = r.cert.clone();
+    tokio::spawn(async move {
+        let mut buf = vec![0u8; 4096];
+        loop {
+            let Ok((n, from)) = udp.recv_from(&mut buf).await else {
+                return;
+            };
+            let pkt = &buf[..n];
+            let reply = if let Some((q, pk, half)) = r.open(pkt) {
+                // The answer, sealed, with the truncated flag set.
+                let mut a = answer(&q);
+                a[2] |= 0x02;
+                r.seal(&a, &pk, &half)
+            } else if parse_query(pkt).is_ok() {
+                Some(cert_answer(pkt, &cert))
+            } else {
+                None
+            };
+            if let Some(reply) = reply {
+                let _ = udp.send_to(&reply, from).await;
+            }
+        }
+    });
+    (addr, seen)
+}
+
+/// REQ: UPS-003 (T39.4, ADR-260) — the adaptive timeout bounds the first (UDP) round only: the
+/// retry over TCP that a truncated encrypted answer asks for gets the configured timeout, so
+/// an answer that arrives after the short timeout and within the configured one is returned.
+#[tokio::test]
+async fn ups_003_dnscrypt_truncated_answer_tcp_retry_gets_the_configured_timeout() {
+    let r = Arc::new(TestResolver::new(true));
+    let pk = r.provider.verifying_key().to_bytes();
+    let (addr, seen) = serve_sealed_truncated(Arc::clone(&r), Duration::from_millis(600)).await;
+    let up = upstream_with(addr, pk, None, Duration::from_secs(2));
+    let short = Duration::from_millis(250);
+    let done = tokio::time::timeout(Duration::from_secs(6), up.exchange(&question(), short)).await;
+    let Ok(res) = done else {
+        panic!("the exchange did not end within 6 s");
+    };
+    let resp = res.unwrap();
+    assert!(resp.ends_with(&[10, 9, 9, 9]));
+    assert_eq!(seen.load(std::sync::atomic::Ordering::Relaxed), 1);
 }
