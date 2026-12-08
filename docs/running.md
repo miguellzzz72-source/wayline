@@ -2413,8 +2413,8 @@ their links (reads for the dashboard and query log, configuration writes forward
 primary, shipped query logs, votes) within a bound: each link may have 512 requests being
 answered at once, and the node 2,048 over all its links. The most one read sends a node at once
 is a request for each window of a range of time (at most 256; 43 for 7 days of minutes), and the
-dashboard refresh makes two such reads, so a link's 512 is six refreshes of 7 days of minutes at
-once and the node's 2,048 is 24 nodes with a dashboard open on that range at the same moment:
+dashboard refresh makes two such reads, so a link's 512 is five refreshes of 7 days of minutes at
+once and the node's 2,048 is 23 nodes with a dashboard open on that range at the same moment:
 the limit assumes that a cluster has a handful of nodes that serve a UI (a resolver pod serves
 none). A request over the bound is answered `this node is busy answering other requests; try
 again shortly`, and the dashboard lists that node as one that didn't answer for that read, with
@@ -2426,8 +2426,9 @@ node is asked for more than it answers at once. The cluster's own upkeep has pla
 resolver pod leaving (8 a link, 64 a node; a leave told busy only means the pod shows as down
 until `ephemeral_ttl_secs` has passed). The places isolate admission: a node whose reads fill
 them still takes a vote or a renewal at once. The election's work also runs on threads of its
-own and its frames on a channel of their own on a link, so they don't wait behind the answers of
-reads. A link whose peer reads nothing still delays everything sent to that peer. A resolver
+own and its frames on a channel of their own on a link, which the link's writer looks at first:
+a vote's frame goes out next, after the frame being written, and doesn't wait behind the answers
+of reads queued before it. A link whose peer reads nothing still delays everything sent to that peer. A resolver
 pod is answered the top domains of the cluster, which its cache warm-up asks for at start, the
 device names (every node names a client the same way) and the Kubernetes workload table, and
 is refused every other read (the query log, devices, anomalies, configuration entries). A peer
