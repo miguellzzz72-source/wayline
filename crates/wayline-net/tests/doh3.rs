@@ -265,3 +265,355 @@ async fn dns_004_doh3_answers_a_client_with_classic_x25519_only() {
         }
     );
 }
+
+// ---- ADR-259: pending handshakes, idle connections, request deadlines, header size ----
+
+use std::net::SocketAddr;
+use std::sync::atomic::Ordering::Relaxed;
+use std::time::Duration;
+
+use wayline_net::DohStats;
+
+fn server_with(
+    tweak: impl FnOnce(&mut Doh3Config),
+    handler: impl Fn(&[u8], &RequestMeta, &mut [u8]) -> Response + Send + Sync + 'static,
+) -> (Doh3Server, SocketAddr, Arc<DohStats>) {
+    let store = CertStore::load(fixture("a.crt"), fixture("a.key")).unwrap();
+    let mut cfg = Doh3Config::new("127.0.0.1:0".parse().unwrap(), store);
+    tweak(&mut cfg);
+    let s = Doh3Server::bind(&cfg, Arc::new(handler)).unwrap();
+    let (addr, stats) = (s.local_addr(), s.stats_handle());
+    (s, addr, stats)
+}
+
+/// A QUIC endpoint speaking `h3`, with its transport settings changed by `tweak`.
+fn endpoint_with(tweak: impl FnOnce(&mut quinn::TransportConfig)) -> quinn::Endpoint {
+    let mut roots = rustls::RootCertStore::empty();
+    roots
+        .add(CertificateDer::from_pem_file(fixture("ca.crt")).unwrap())
+        .unwrap();
+    let mut tls = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_protocol_versions(&[&rustls::version::TLS13])
+    .unwrap()
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+    tls.alpn_protocols = vec![b"h3".to_vec()];
+    let mut ep = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+    let mut cc = quinn::ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls).unwrap()));
+    let mut transport = quinn::TransportConfig::default();
+    tweak(&mut transport);
+    cc.transport_config(Arc::new(transport));
+    ep.set_default_client_config(cc);
+    ep
+}
+
+/// A raw HTTP/3 connection: the QUIC connection and its control stream (an empty SETTINGS), kept
+/// so it stays open.
+async fn raw(
+    addr: SocketAddr,
+    tweak: impl FnOnce(&mut quinn::TransportConfig),
+) -> (quinn::Endpoint, quinn::Connection, quinn::SendStream) {
+    let ep = endpoint_with(tweak);
+    let conn = ep.connect(addr, "dns.test").unwrap().await.unwrap();
+    let mut control = conn.open_uni().await.unwrap();
+    control.write_all(&[0x00, 0x04, 0x00]).await.unwrap();
+    (ep, conn, control)
+}
+
+/// An integer with an `n`-bit prefix (RFC 7541 §5.1, as QPACK uses it), the first byte's other bits
+/// being `first`.
+fn prefixed(first: u8, n: u8, mut v: usize) -> Vec<u8> {
+    let max = (1usize << n) - 1;
+    if v < max {
+        return vec![first | u8::try_from(v).unwrap()];
+    }
+    let mut out = vec![first | u8::try_from(max).unwrap()];
+    v -= max;
+    while v >= 128 {
+        out.push(u8::try_from(v % 128).unwrap() | 0x80);
+        v /= 128;
+    }
+    out.push(u8::try_from(v).unwrap());
+    out
+}
+
+fn quic_varint(v: usize) -> Vec<u8> {
+    if v < 64 {
+        vec![u8::try_from(v).unwrap()]
+    } else if v < 16_384 {
+        (0x4000u16 | u16::try_from(v).unwrap())
+            .to_be_bytes()
+            .to_vec()
+    } else {
+        (0x8000_0000u32 | u32::try_from(v).unwrap())
+            .to_be_bytes()
+            .to_vec()
+    }
+}
+
+/// The HEADERS frame of `GET path`, with one more header of `filler` bytes when `filler > 0`.
+fn raw_get(path: &str, filler: usize) -> Vec<u8> {
+    let mut b = vec![0, 0, 0xD1, 0xD7]; // required insert count 0, base 0; GET; https
+    b.extend(prefixed(0x50, 4, 0)); // :authority
+    b.extend(prefixed(0, 7, 8));
+    b.extend_from_slice(b"dns.test");
+    b.extend(prefixed(0x50, 4, 1)); // :path
+    b.extend(prefixed(0, 7, path.len()));
+    b.extend_from_slice(path.as_bytes());
+    if filler > 0 {
+        b.extend(prefixed(0x20, 3, 1)); // a literal name, 1 byte
+        b.push(b'x');
+        b.extend(prefixed(0, 7, filler));
+        b.extend(std::iter::repeat_n(b'a', filler));
+    }
+    let mut f = vec![0x01];
+    f.extend(quic_varint(b.len()));
+    f.extend(b);
+    f
+}
+
+fn get_path() -> String {
+    format!("/dns-query?dns={}", b64url(&query()))
+}
+
+/// REQ: DNS-004 (ADR-259) — request headers are bounded like the `doh` listener's: past 16 KiB the
+/// request is answered 431 and never reaches the resolver.
+#[tokio::test]
+async fn dns_004_doh3_request_headers_are_bounded() {
+    let seen: Seen = Arc::default();
+    let (s, addr, stats) = server_with(|_| {}, handler(Arc::clone(&seen)));
+    let (_ep, conn, _control) = raw(addr, |_| {}).await;
+    // A request of the same shape with small headers is answered (the frame builder is right).
+    let (mut send, mut recv) = conn.open_bi().await.unwrap();
+    send.write_all(&raw_get(&get_path(), 0)).await.unwrap();
+    send.finish().unwrap();
+    let ok = tokio::time::timeout(Duration::from_secs(3), recv.read_to_end(100_000))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_ne!(ok.len(), 0);
+    assert_eq!(seen.lock().unwrap().len(), 1);
+    // The same with 40,000 bytes of one more header is not.
+    let (mut send, mut recv) = conn.open_bi().await.unwrap();
+    send.write_all(&raw_get(&get_path(), 40_000)).await.unwrap();
+    send.finish().unwrap();
+    let r = tokio::time::timeout(Duration::from_secs(3), recv.read_to_end(100_000))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(r.first(), Some(&0x01), "a HEADERS frame (the 431)");
+    assert_eq!(
+        seen.lock().unwrap().len(),
+        1,
+        "it never reached the resolver"
+    );
+    assert_eq!(stats.requests.load(Relaxed), 1);
+    s.shutdown().await;
+}
+
+/// REQ: DNS-004 (ADR-259) — a request whose headers never finish is given up after the deadline.
+#[tokio::test]
+async fn dns_004_doh3_a_request_whose_headers_never_finish_is_given_up() {
+    let (s, addr, _stats) = server_with(
+        |c| c.request_deadline = Duration::from_millis(500),
+        handler(Arc::default()),
+    );
+    let (_ep, conn, _control) = raw(addr, |_| {}).await;
+    let (mut send, mut recv) = conn.open_bi().await.unwrap();
+    // A HEADERS frame that says 32 bytes follow, and 3 do.
+    send.write_all(&[0x01, 0x20, 0, 0, 0xD1]).await.unwrap();
+    let r = tokio::time::timeout(Duration::from_secs(3), recv.read_to_end(1000)).await;
+    assert!(r.is_ok(), "the server should end the stream");
+    s.shutdown().await;
+}
+
+/// REQ: DNS-004 (ADR-259) — a POST whose body doesn't come in time is answered 408, as on `doh`.
+#[tokio::test]
+async fn dns_004_doh3_a_post_body_that_does_not_come_is_answered_408() {
+    let (s, addr, stats) = server_with(
+        |c| c.request_deadline = Duration::from_millis(500),
+        handler(Arc::default()),
+    );
+    let mut send = connect(addr, "dns.test").await;
+    let req = hyper::Request::builder()
+        .method("POST")
+        .uri("https://dns.test/dns-query")
+        .header("content-type", "application/dns-message")
+        .body(())
+        .unwrap();
+    let mut st = send.send_request(req).await.unwrap();
+    st.send_data(Bytes::from(vec![0u8; 5])).await.unwrap();
+    let resp = tokio::time::timeout(Duration::from_secs(3), st.recv_response())
+        .await
+        .expect("an answer within the deadline")
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 408);
+    assert_eq!(stats.bad_requests.load(Relaxed), 1);
+    s.shutdown().await;
+}
+
+/// REQ: DNS-004 (ADR-259) — a request stream that is reset in the middle of its body is an error,
+/// not the end of the body: the cut message isn't answered.
+#[tokio::test]
+async fn dns_004_doh3_a_request_reset_midway_is_not_answered() {
+    let seen: Seen = Arc::default();
+    let (s, addr, _stats) = server_with(|_| {}, handler(Arc::clone(&seen)));
+    let mut send = connect(addr, "dns.test").await;
+    let req = hyper::Request::builder()
+        .method("POST")
+        .uri("https://dns.test/dns-query")
+        .header("content-type", "application/dns-message")
+        .body(())
+        .unwrap();
+    let mut st = send.send_request(req).await.unwrap();
+    st.send_data(Bytes::from(query()[..20].to_vec()))
+        .await
+        .unwrap();
+    // Let the headers and the part of the body arrive before the reset (a reset drops what has
+    // not been delivered).
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    st.stop_stream(h3::error::Code::H3_REQUEST_CANCELLED);
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert!(
+        seen.lock().unwrap().is_empty(),
+        "the cut message reached the resolver"
+    );
+    s.shutdown().await;
+}
+
+/// REQ: DNS-004 (ADR-259) — an answer the client doesn't take is given up after the deadline, and
+/// its stream is reset.
+#[tokio::test]
+async fn dns_004_doh3_an_answer_the_client_does_not_take_is_given_up() {
+    // An answer of 5,000 bytes: more than the client has room for.
+    let big = |req: &[u8], _: &RequestMeta, out: &mut [u8]| {
+        let mut r = vec![req[0], req[1], 0x81, 0x80, 0, 0, 0, 0, 0, 0, 0, 0];
+        r.resize(5000, 0);
+        out[..r.len()].copy_from_slice(&r);
+        Response::Ready(r.len())
+    };
+    let (s, addr, _stats) = server_with(|c| c.request_deadline = Duration::from_millis(500), big);
+    let (_ep, conn, _control) = raw(addr, |t| {
+        t.stream_receive_window(1500u32.into());
+    })
+    .await;
+    let (mut send, mut recv) = conn.open_bi().await.unwrap();
+    send.write_all(&raw_get(&get_path(), 0)).await.unwrap();
+    send.finish().unwrap();
+    // The client reads nothing (reading would give the server room) until the deadline is past.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let r = tokio::time::timeout(Duration::from_secs(4), recv.read_to_end(100_000))
+        .await
+        .expect("the server should give the answer up and end the stream");
+    assert!(
+        matches!(
+            r,
+            Err(quinn::ReadToEndError::Read(quinn::ReadError::Reset(_)))
+        ),
+        "{r:?}"
+    );
+    s.shutdown().await;
+}
+
+/// A connection through `relay` whose handshake never finishes; the task keeps it open.
+fn stalled(relay: SocketAddr) -> tokio::task::JoinHandle<()> {
+    let ep = endpoint_with(|_| {});
+    tokio::spawn(async move {
+        let _ = ep.connect(relay, "dns.test").unwrap().await;
+    })
+}
+
+async fn until(what: &str, done: impl Fn() -> bool) {
+    for _ in 0..100 {
+        if done() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("gave up waiting for {what}");
+}
+
+/// REQ: DNS-004 (ADR-259) — an unfinished handshake holds no place of `max_connections`: with one
+/// place, a client can still connect and ask while another one's handshake is stuck.
+#[tokio::test]
+async fn dns_004_doh3_an_unfinished_handshake_holds_no_connection_place() {
+    let (s, addr, stats) = server_with(|c| c.max_connections = 1, handler(Arc::default()));
+    let relay = support::stalling_relay(addr).await;
+    let stuck = stalled(relay);
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let mut send = connect(addr, "dns.test").await;
+    let (st, _) = request(&mut send, "GET", &get_path(), None, None).await;
+    assert_eq!(st, 200);
+    assert_eq!(stats.rejected.load(Relaxed), 0);
+    stuck.abort();
+    s.shutdown().await;
+}
+
+/// REQ: DNS-004 (ADR-259) — unfinished handshakes are bounded on their own (one more is refused),
+/// an established connection is not affected, and a handshake that isn't done after
+/// `handshake_timeout` is given up and gives its place back.
+#[tokio::test]
+async fn dns_004_doh3_unfinished_handshakes_are_bounded_and_given_up() {
+    let (s, addr, stats) = server_with(
+        |c| {
+            c.max_connections = 2;
+            c.max_pending_handshakes = 1;
+            c.handshake_timeout = Duration::from_millis(800);
+        },
+        handler(Arc::default()),
+    );
+    let relay = support::stalling_relay(addr).await;
+    let mut send = connect(addr, "dns.test").await;
+    let first = stalled(relay);
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    // The one pending place is taken: a second handshake is refused, at once.
+    let second = stalled(relay);
+    until("the second handshake to be refused", || {
+        stats.rejected.load(Relaxed) == 1
+    })
+    .await;
+    let (st, _) = request(&mut send, "GET", &get_path(), None, None).await;
+    assert_eq!(st, 200, "the established connection still answers");
+    until("the first handshake to be given up", || {
+        stats.tls_failed.load(Relaxed) == 1
+    })
+    .await;
+    // Its place is free again: another connection is taken up.
+    let mut send2 = connect(addr, "dns.test").await;
+    let (st, _) = request(&mut send2, "GET", &get_path(), None, None).await;
+    assert_eq!(st, 200);
+    first.abort();
+    second.abort();
+    s.shutdown().await;
+}
+
+/// REQ: DNS-004 (ADR-259) — an established connection with no request open is closed after the idle
+/// timeout even though its client keeps sending PINGs, and gives its place back.
+#[tokio::test]
+async fn dns_004_doh3_a_ping_only_connection_is_closed_when_idle() {
+    let (s, addr, stats) = server_with(
+        |c| {
+            c.idle_timeout = Duration::from_millis(600);
+            c.max_connections = 1;
+        },
+        handler(Arc::default()),
+    );
+    let (_ep, conn, _control) = raw(addr, |t| {
+        t.keep_alive_interval(Some(Duration::from_millis(100)));
+    })
+    .await;
+    let reason = tokio::time::timeout(Duration::from_secs(4), conn.closed())
+        .await
+        .expect("the idle connection should be closed by the listener");
+    assert!(
+        matches!(&reason, quinn::ConnectionError::ApplicationClosed(_)),
+        "{reason:?}"
+    );
+    assert_eq!(stats.idle_closed.load(Relaxed), 1);
+    let mut send = connect(addr, "dns.test").await;
+    let (st, _) = request(&mut send, "GET", &get_path(), None, None).await;
+    assert_eq!(st, 200, "the place is free again");
+    s.shutdown().await;
+}

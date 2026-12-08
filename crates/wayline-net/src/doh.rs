@@ -119,7 +119,7 @@ const LIMITS: Limits = REAL;
 const LIMITS: Limits = SCALED;
 /// Largest part of an answer handed to hyper at a time (one frame of the default size): the
 /// wait for room starts again with each part, so a slow reader that keeps reading isn't cut.
-const ANSWER_PART: usize = 16 * 1024;
+pub(crate) const ANSWER_PART: usize = 16 * 1024;
 /// `d` in watch ticks.
 #[allow(clippy::cast_possible_truncation)] // a few hundred at most
 const fn ticks(d: Duration) -> u64 {
