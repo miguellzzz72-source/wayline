@@ -730,8 +730,8 @@ const MAX_RPC: usize = crate::wire::MAX_FRAME - 1024;
 /// for each window of it on each peer, all at once on the peer's one stream (`start_calls`): at
 /// most `TIMESERIES_MAX_WINDOWS` (256) windows a read, 88 for the longest range any step documents
 /// (ADR-174), and a dashboard refresh makes two such reads. So one stream may have 512 requests in
-/// flight: two reads of the most windows one may ask for, or six refreshes of 7 days of minutes (43
-/// windows, 86 calls) at once. Over all streams, 2,048 is 24 such refreshes at once: it assumes a
+/// flight: two reads of the most windows one may ask for, or five refreshes of 7 days of minutes (43
+/// windows, 86 calls) at once. Over all streams, 2,048 is 23 such refreshes at once: it assumes a
 /// handful of nodes that serve a UI. It isn't raised without evidence (a place holds an answer of
 /// up to 1 MiB until it is written; the busy counter shows when it is reached). A peer that asks
 /// for more is told the node is busy for the rest.
@@ -849,7 +849,13 @@ impl RpcBusy {
 /// certificate renewal's answer (a few small file reads and writes), on threads that only the
 /// election uses, so a node whose blocking pool is full of reads (up to 512 threads, each held for
 /// a read, with more queued) answers a vote and renews a lease on the same schedule. A pool that
-/// can't be built leaves the work on the shared one.
+/// can't be built leaves the work on the shared one (and is logged, once).
+///
+/// The closure runs on a thread of a runtime that nothing drives: only that runtime's blocking pool
+/// is used. So `work` must be plain blocking work (files, `std` locks, a `watch` send): it must not
+/// call `tokio::spawn`, `Handle::current` or `block_on`, or use a tokio timer or socket, because a
+/// task started there would never run. (The same closure has to be right on the shared pool, which
+/// is what a pool that can't be built falls back to.)
 pub async fn run_control<T: Send + 'static>(
     work: impl FnOnce() -> T + Send + 'static,
 ) -> Result<T, String> {
@@ -860,6 +866,11 @@ pub async fn run_control<T: Send + 'static>(
             .max_blocking_threads(CONTROL_THREADS)
             .thread_name("wayline-control")
             .build()
+            .map_err(|e| {
+                warn!(
+                    "cluster: the election's own threads couldn't be started ({e}); its work runs on the shared pool"
+                );
+            })
             .ok()
     });
     let job = match pool {
@@ -1045,8 +1056,9 @@ const FETCH_PARALLEL: usize = 8;
 
 /// One live stream's RPC senders in [`Cluster::outbox`]: `(stream_id, sender, control sender)`.
 /// REQ: CLU-002, CLU-005 (ADR-252) — the control sender is a second channel to the stream's
-/// writer, for the election's requests and answers, which the writer takes ahead of the first
-/// channel's frames (a read's answers); `None` for a stream with one channel only.
+/// writer, for the election's requests and answers: the writer looks at it before the first
+/// channel (a read's answers), so a frame on it goes out next, after the one being written (that
+/// one isn't interrupted); `None` for a stream with one channel only.
 type OutboxEntry = (
     u64,
     tokio::sync::mpsc::Sender<Frame>,
@@ -2108,7 +2120,13 @@ impl Cluster {
         tokio::spawn(async move {
             let result = if req.kind == LEAVE {
                 // The peer's ID comes from its certificate: a member can only remove itself.
-                me.remove_ephemeral(&peer).map(|()| Vec::new())
+                // REQ: CLU-009 (ADR-252) — on a blocking thread: it takes the registry's lock and
+                // writes the file, which a runtime worker never waits for. A job that fails or
+                // panics is an error answer, and the places below are given back all the same.
+                tokio::task::spawn_blocking(move || me.remove_ephemeral(&peer))
+                    .await
+                    .unwrap_or_else(|e| Err(format!("the leave couldn't be handled: {e}")))
+                    .map(|()| Vec::new())
             } else {
                 match handler {
                     Some(h) => h(peer, req.kind, req.body).await,
@@ -3267,8 +3285,11 @@ async fn write_frames(
     // Remove only this stream's sender if the writer exits before the reader notices.
     let _unregister = UnregisterOnDrop(Arc::clone(&cluster), stream_id);
     let (out_tx, mut outbox) = tokio::sync::mpsc::channel::<Frame>(64);
-    // REQ: CLU-002, CLU-005 (ADR-252) — a second channel for the election's frames, taken by the
-    // select below as soon as it has one, whatever the first holds.
+    // REQ: CLU-002, CLU-005 (ADR-252) — a second channel for the election's frames. The select
+    // below is `biased` and looks at it first, so its frame is the next one written (after the one
+    // being written), whatever the first channel holds. It holds few frames (the stream's 16
+    // upkeep requests at once and this node's own asks, 32 in all), so the first channel and the
+    // heartbeat go on whenever it is empty.
     let (control_tx, mut control) = tokio::sync::mpsc::channel::<Frame>(RPC_CONTROL_OUTBOX);
     if let Some(p) = &peer {
         cluster.register_outbox(p, stream_id, out_tx, Some(control_tx));
@@ -3313,6 +3334,8 @@ async fn write_frames(
             f
         } else {
             tokio::select! {
+                biased;
+                Some(f) = control.recv() => f,
                 _ = tick.tick() => cluster.heartbeat(&echo),
                 r = changed.changed() => {
                     if r.is_err() { return; }
@@ -3338,7 +3361,6 @@ async fn write_frames(
                     announced = now;
                     cluster.hello()
                 }
-                Some(f) = control.recv() => f,
                 Some(f) = outbox.recv() => f,
             }
         };

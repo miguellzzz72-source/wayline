@@ -3157,6 +3157,26 @@ impl Frames {
         }
     }
 
+    /// The next frame of any kind within `bound`, or `None` if none came.
+    async fn next_frame(&mut self, bound: Duration) -> Option<Frame> {
+        let (body, buf, ready) = (&mut self.body, &mut self.buf, &mut self.ready);
+        tokio::time::timeout(bound, async move {
+            loop {
+                if let Some(f) = ready.pop_front() {
+                    return Some(f);
+                }
+                let frame = body.frame().await?.ok()?;
+                if let Ok(data) = frame.into_data() {
+                    buf.extend_from_slice(&data);
+                    ready.extend(wire::decode_all(buf).unwrap());
+                }
+            }
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+
     /// The next Hello within `bound` (other frames are passed over), or `None` if none came.
     async fn next_hello(&mut self, bound: Duration) -> Option<Hello> {
         let (body, buf, ready) = (&mut self.body, &mut self.buf, &mut self.ready);
@@ -4538,13 +4558,62 @@ async fn clu_004_the_nodes_room_is_shared_by_streams_and_the_lanes_do_not_hold_e
     drop(held);
     assert_eq!(ask!(11, vote), "");
 
-    // A pod leaving is the upkeep's too: it is answered while every read place is taken. (Last:
+    // A pod leaving has a lane of its own: it is answered while every read place is taken. (Last:
     // a leave removes the peer's stream from the outbox, so nothing more is asked after it.)
     let held = Arc::clone(&c.rpc_node.reads)
         .try_acquire_many_owned(all_reads)
         .unwrap();
     assert!(!ask!(12, LEAVE).contains("busy"));
     drop(held);
+}
+
+// REQ: CLU-009 (ADR-252) — a pod's leave does its registry work (the registry's lock and a synced
+// write) on a blocking thread: while it waits for the lock, the runtime's worker goes on with
+// other tasks, and its answer and its places come back once it is done.
+#[tokio::test]
+async fn clu_009_a_leave_does_its_registry_work_off_the_runtime_worker() {
+    let (c, _dir, mut rx) = stream_from("peer", 8);
+    let (held_tx, held_rx) = std::sync::mpsc::channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let released = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    // Another thread holds the registry's lock until told, or 3 s.
+    let holder = {
+        let (c, released) = (Arc::clone(&c), Arc::clone(&released));
+        std::thread::spawn(move || {
+            c.identity
+                .update_registry(|_| {
+                    held_tx.send(()).unwrap();
+                    let _ = release_rx.recv_timeout(Duration::from_secs(3));
+                    released.store(true, Ordering::SeqCst);
+                    false
+                })
+                .unwrap();
+        })
+    };
+    held_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    let mut peer = Some("peer".to_owned());
+    c.on_frame(
+        &mut peer,
+        request(1, LEAVE),
+        "inbound",
+        &EchoSlot::default(),
+    )
+    .unwrap();
+    // This test's runtime has one worker: a leave that waited for the lock on it would hold this
+    // sleep up until the lock was given up.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        !released.load(Ordering::SeqCst),
+        "the worker was held by a leave waiting for the registry's lock"
+    );
+    release_tx.send(()).unwrap();
+    assert_eq!(answer_to(&mut rx, 1).await, "", "the leave is answered");
+    holder.join().unwrap();
+    assert_eq!(
+        c.rpc_node.lane(RpcLane::Leave).available_permits(),
+        RPC_NODE_LEAVE,
+        "the node's place came back"
+    );
 }
 
 // REQ: CLU-002, CLU-004 (ADR-252) — the cluster's upkeep has room on a stream of its own: a stream
@@ -4747,6 +4816,75 @@ async fn clu_005_a_vote_does_not_wait_behind_the_answers_of_reads_on_a_stream() 
         .expect("the read's answer reached the first channel once it had room")
         .unwrap();
     assert_eq!(answered(late), (10, String::new()));
+}
+
+// REQ: CLU-002, CLU-005 (ADR-252) — the stream's real writer takes the election's frames before
+// the frames waiting on the first channel: with 40 answers of reads queued first and 24 of the
+// election's after them, the 24 go out first (the frame being written when they arrived is the
+// only one ahead of them). Not a draw of the writer's `select!`: all 24, every time (a `select!`
+// without `biased` gets this right in about one run in forty).
+#[tokio::test(flavor = "multi_thread")]
+async fn clu_005_the_writer_sends_the_elections_frames_before_the_queued_answers_of_reads() {
+    let dir = tempfile::tempdir().unwrap();
+    let id = Identity::init(
+        dir.path(),
+        "home",
+        vec!["https://127.0.0.1:1".into()],
+        "k8s",
+    )
+    .unwrap();
+    let c = Cluster::new(id, "0.1.0");
+    // One frame of room and nobody reading: the writer is parked in its first sends, after it has
+    // registered its channels, while both are filled.
+    let (tx, body) = Channel::<Bytes>::new(1);
+    let writer = tokio::spawn(write_frames(
+        Arc::clone(&c),
+        tx,
+        EchoSlot::default(),
+        Some("peer".into()),
+        c.next_stream_id(),
+    ));
+    let (data, control) = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let (Some(d), Some(v)) = (c.outbox_lane("peer", false), c.outbox_lane("peer", true))
+            {
+                return (d, v);
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the writer registered its channels");
+    let response = |id: u64| Frame {
+        body: Some(Body::RpcResponse(RpcResponse {
+            id,
+            error: String::new(),
+            body: Vec::new(),
+        })),
+    };
+    for id in 1..=40 {
+        data.try_send(response(id)).unwrap();
+    }
+    for id in 101..=124 {
+        control.try_send(response(id)).unwrap();
+    }
+    let mut frames = Frames::new(body);
+    let mut order = Vec::new();
+    while order.len() < 64 {
+        let f = frames
+            .next_frame(Duration::from_secs(5))
+            .await
+            .expect("every queued frame is written");
+        if let Some(Body::RpcResponse(r)) = f.body {
+            order.push(r.id);
+        }
+    }
+    writer.abort();
+    let expected: Vec<u64> = (101..=124).chain(1..=40).collect();
+    assert_eq!(
+        order, expected,
+        "the election's frames first, each channel in its own order"
+    );
 }
 
 // REQ: CLU-005 (ADR-252) — the election's work (`run_control`) runs on threads of its own: it is
