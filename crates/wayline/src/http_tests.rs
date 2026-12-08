@@ -355,6 +355,10 @@ fn obs_005_render_includes_core_families() {
         "wayline_tcp_stalled_closed_total",
         "wayline_doh_stalled_closed_total",
         "wayline_doh_idle_closed_total",
+        "wayline_doh_retries_total",
+        "wayline_doq_handshake_timeouts_total",
+        "wayline_doq_idle_closed_total",
+        "wayline_doq_retries_total",
     ] {
         assert!(
             text.contains(&format!("# TYPE {family} ")),
