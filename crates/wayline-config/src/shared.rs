@@ -241,7 +241,10 @@ fn defined_in_own_file(u: &Value, own: &Config) -> bool {
         !o.node_only
             && o.name.as_str() == name
             && o.url.as_str() == url
-            && o.args.iter().map(|a| a.as_str()).eq(args.iter().copied())
+            && o.args
+                .iter()
+                .map(crate::SafeString::as_str)
+                .eq(args.iter().copied())
     })
 }
 
