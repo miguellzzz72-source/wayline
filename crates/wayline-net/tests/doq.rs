@@ -438,7 +438,7 @@ async fn dns_004_doq_unfinished_handshakes_are_bounded_on_their_own() {
     let mut stuck = Vec::new();
     for _ in 0..3 {
         stuck.push(stalled(relay));
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
     }
     until("the third handshake to be refused", || {
         stats.rejected.load(Relaxed) == 1
@@ -570,7 +570,7 @@ async fn dns_004_doq_a_busy_listener_asks_a_new_address_for_a_retry() {
     let mut stuck = Vec::new();
     for _ in 0..2 {
         stuck.push(stalled(relay));
-        tokio::time::sleep(Duration::from_millis(250)).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
     }
     assert_eq!(stats.retries.load(Relaxed), 0);
     let conn = client()
@@ -599,7 +599,7 @@ async fn dns_004_doq_a_listener_that_is_not_busy_does_not_ask_for_a_retry() {
     let stats = s.stats_handle();
     let relay = support::stalling_relay(addr).await;
     let stuck = stalled(relay);
-    tokio::time::sleep(Duration::from_millis(250)).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
     let conn = client()
         .connect(addr, "kids.dns.test")
         .unwrap()
