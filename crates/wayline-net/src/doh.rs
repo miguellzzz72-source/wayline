@@ -330,6 +330,9 @@ pub struct DohStats {
     pub stalled_closed: AtomicU64,
     /// REQ: DNS-003 (ADR-215) — connections ended after the idle limit with no request on them.
     pub idle_closed: AtomicU64,
+    /// REQ: DNS-004 (ADR-259) — `doh3` only: connections from an address not yet validated that
+    /// were answered with a QUIC Retry (while at least half of the pending places were in use).
+    pub retries: AtomicU64,
     unlisted_peer_line: OncePerMinute,
     no_client_address_line: OncePerMinute,
 }

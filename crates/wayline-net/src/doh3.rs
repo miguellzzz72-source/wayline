@@ -30,9 +30,14 @@ use crate::tls::CertStore;
 
 /// HTTP/3 `H3_NO_ERROR`, the code of a connection the listener closes without a fault.
 const NO_ERROR: quinn::VarInt = quinn::VarInt::from_u32(0x100);
-/// What the client may send on one request stream before the listener has read it: a request's
-/// headers (at most `H2_MAX_HEADER_LIST_SIZE`) and a POST body (at most `MAX_MSG`) with their
-/// framing fit, and no request holds more than this.
+/// HTTP/3 `H3_EXCESSIVE_LOAD`, the code of a connection the listener has no place for: clients are
+/// asked not to send again at once.
+const EXCESSIVE_LOAD: quinn::VarInt = quinn::VarInt::from_u32(0x107);
+/// The flow-control window of one request stream: room for the largest POST (`MAX_MSG`) and a
+/// header block of the size the listener allows (`H2_MAX_HEADER_LIST_SIZE`) with their framing, so
+/// a request streams without waiting. It is not a bound on a header block: h3 reads a HEADERS
+/// frame to its end before it checks the list's size, and quinn hands credit back as h3 reads, so
+/// what bounds a header block is `request_deadline`.
 const REQUEST_STREAM_WINDOW: u32 = 128 * 1024;
 
 /// Listener settings.
@@ -151,9 +156,8 @@ async fn accept_loop<H: QueryHandler>(
     // pending handshakes have places of their own, and an established connection takes one of the
     // `max_connections` places when its handshake is done.
     let slots = Arc::new(tokio::sync::Semaphore::new(cfg.max_connections.max(1)));
-    let pending = Arc::new(tokio::sync::Semaphore::new(
-        cfg.max_pending_handshakes.max(1),
-    ));
+    let pending_capacity = cfg.max_pending_handshakes.max(1);
+    let pending = Arc::new(tokio::sync::Semaphore::new(pending_capacity));
     let per_address = crate::peer_limit::PeerLimit::new(cfg.max_connections_per_address);
     loop {
         let incoming = tokio::select! {
@@ -168,6 +172,15 @@ async fn accept_loop<H: QueryHandler>(
             incoming.refuse();
             continue;
         }
+        // REQ: DNS-004 (ADR-259) — with the pending places at least half in use, an address not
+        // yet validated is sent a Retry (stateless: no place, no handshake work) and takes a
+        // pending place only when it comes back with the token.
+        let Some(incoming) =
+            quic_limits::admit(incoming, pending_capacity, pending.available_permits())
+        else {
+            stats.retries.fetch_add(1, Ordering::Relaxed);
+            continue;
+        };
         let Ok(pending_place) = Arc::clone(&pending).try_acquire_owned() else {
             stats.rejected.fetch_add(1, Ordering::Relaxed);
             incoming.refuse();
@@ -193,13 +206,13 @@ async fn accept_loop<H: QueryHandler>(
             drop(pending_place);
             let Ok(permit) = slots.try_acquire_owned() else {
                 stats.rejected.fetch_add(1, Ordering::Relaxed);
-                conn.close(NO_ERROR, b"too many connections");
+                conn.close(EXCESSIVE_LOAD, b"too many connections");
                 return;
             };
             // The handshake proved the address (it is the client's now).
             let Some(_place) = per_address.acquire(conn.remote_address().ip()) else {
                 stats.rejected_per_address.fetch_add(1, Ordering::Relaxed);
-                conn.close(NO_ERROR, b"too many connections");
+                conn.close(EXCESSIVE_LOAD, b"too many connections");
                 return;
             };
             stats.accepted.fetch_add(1, Ordering::Relaxed);
@@ -255,6 +268,7 @@ async fn serve_requests<H: QueryHandler>(
                 // REQ: DNS-004 (ADR-259) — quinn's own idle timer restarts on every packet, a
                 // PING included, so a connection with nothing open is closed here.
                 () = &mut idle => {
+                    while requests.try_join_next().is_some() {}
                     if requests.is_empty() {
                         stats.idle_closed.fetch_add(1, Ordering::Relaxed);
                         conn.close(NO_ERROR, b"idle");
@@ -267,6 +281,9 @@ async fn serve_requests<H: QueryHandler>(
                 }
             }
         };
+        // Finished request tasks are taken out of the set before another one is added, so it holds
+        // the requests that are open and no more.
+        while requests.try_join_next().is_some() {}
         let (cfg, handler, stats) = (Arc::clone(cfg), Arc::clone(handler), Arc::clone(stats));
         requests.spawn(async move {
             // REQ: DNS-004 (ADR-259) — the request's headers have the request deadline.

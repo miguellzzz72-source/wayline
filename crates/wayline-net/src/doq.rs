@@ -25,6 +25,8 @@ use crate::tls::CertStore;
 /// RFC 9250 §4.3 error codes.
 const DOQ_NO_ERROR: u32 = 0x0;
 const DOQ_PROTOCOL_ERROR: u32 = 0x2;
+/// A connection the listener has no place for: clients are asked not to send again at once.
+const DOQ_EXCESSIVE_LOAD: u32 = 0x4;
 /// A query is at most a 2-byte length and 65,535 bytes.
 const MAX_STREAM: usize = 2 + 65_535;
 
@@ -82,6 +84,9 @@ pub struct DoqStats {
     pub handshake_timeouts: AtomicU64,
     /// Connections closed because no stream was open on them for `idle_timeout`.
     pub idle_closed: AtomicU64,
+    /// Connections from an address not yet validated that were answered with a QUIC Retry
+    /// (while at least half of the pending places were in use).
+    pub retries: AtomicU64,
 }
 
 /// A running DoQ listener.
@@ -163,7 +168,8 @@ async fn accept_loop<H: QueryHandler>(
     // `quic_limits`): pending handshakes have places of their own, and an established connection
     // takes one of the `max_connections` places when its handshake is done.
     let slots = Arc::new(Semaphore::new(cfg.max_connections.max(1)));
-    let pending = Arc::new(Semaphore::new(cfg.max_pending_handshakes.max(1)));
+    let pending_capacity = cfg.max_pending_handshakes.max(1);
+    let pending = Arc::new(Semaphore::new(pending_capacity));
     let per_address = crate::peer_limit::PeerLimit::new(cfg.max_connections_per_address);
     loop {
         let incoming = tokio::select! {
@@ -178,6 +184,15 @@ async fn accept_loop<H: QueryHandler>(
             incoming.refuse();
             continue;
         }
+        // REQ: DNS-004 (ADR-259) — with the pending places at least half in use, an address not
+        // yet validated is sent a Retry (stateless: no place, no handshake work) and takes a
+        // pending place only when it comes back with the token.
+        let Some(incoming) =
+            quic_limits::admit(incoming, pending_capacity, pending.available_permits())
+        else {
+            stats.retries.fetch_add(1, Ordering::Relaxed);
+            continue;
+        };
         let Ok(pending_place) = Arc::clone(&pending).try_acquire_owned() else {
             stats.rejected.fetch_add(1, Ordering::Relaxed);
             incoming.refuse();
@@ -203,7 +218,7 @@ async fn accept_loop<H: QueryHandler>(
             let Ok(permit) = slots.try_acquire_owned() else {
                 stats.rejected.fetch_add(1, Ordering::Relaxed);
                 conn.close(
-                    quinn::VarInt::from_u32(DOQ_NO_ERROR),
+                    quinn::VarInt::from_u32(DOQ_EXCESSIVE_LOAD),
                     b"too many connections",
                 );
                 return;
@@ -212,7 +227,7 @@ async fn accept_loop<H: QueryHandler>(
             let Some(_place) = per_address.acquire(conn.remote_address().ip()) else {
                 stats.rejected_per_address.fetch_add(1, Ordering::Relaxed);
                 conn.close(
-                    quinn::VarInt::from_u32(DOQ_NO_ERROR),
+                    quinn::VarInt::from_u32(DOQ_EXCESSIVE_LOAD),
                     b"too many connections",
                 );
                 return;
@@ -260,6 +275,7 @@ async fn serve_conn<H: QueryHandler>(
                 // REQ: DNS-004 (ADR-259) — quinn's own idle timer restarts on every packet, a
                 // PING included, so a connection with nothing open is closed here.
                 () = &mut idle => {
+                    while streams.try_join_next().is_some() {}
                     if streams.is_empty() {
                         stats.idle_closed.fetch_add(1, Ordering::Relaxed);
                         conn.close(quinn::VarInt::from_u32(DOQ_NO_ERROR), b"idle");
@@ -272,6 +288,9 @@ async fn serve_conn<H: QueryHandler>(
                 }
             }
         };
+        // Finished stream tasks are taken out of the set before another one is added, so it holds
+        // the streams that are open and no more.
+        while streams.try_join_next().is_some() {}
         let (conn, handler, stats) = (conn.clone(), Arc::clone(&handler), Arc::clone(&stats));
         streams.spawn(async move {
             if serve_stream(send, recv, &meta, handler.as_ref(), &stats, limit)
