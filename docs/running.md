@@ -2408,6 +2408,23 @@ groups, query log, and live query stream cover every node:
 - Settings and Explain are always this node's own.
 - Nodes answer each other's reads whether or not their own API is on.
 
+**What a node answers, and how much at once.** A node answers the requests its peers send on
+their links (reads for the dashboard and query log, configuration writes forwarded to the
+primary, shipped query logs, votes) within a bound: each link may have 512 requests being
+answered at once, and the node 2,048 over all its links. A cluster of fifty nodes doesn't reach
+that: the most one read sends a node at once is a request for each window of a range of time
+(at most 256), and the dashboard refresh makes two such reads. A request over the bound is
+answered `this node is busy answering other requests; try again shortly`, and the dashboard
+lists that node as one that didn't answer for that read. The cluster's own upkeep has places of
+its own (16 a link, 128 a node: votes and lease renewals, handovers, certificate renewals, a pod
+leaving), so a node busy with reads still answers a vote and still renews its lease. A resolver
+pod is answered the top domains of the cluster, which its cache warm-up asks for at start, the
+device names (every node names a client the same way) and the Kubernetes workload table, and
+is refused every other read (the query log, devices, anomalies, configuration entries). A peer
+the registry doesn't list is answered none of those three: a node that has just joined sees
+every peer that way until its first version arrives with the cluster's member list, and its
+reads show the others as nodes that didn't answer for those seconds.
+
 **Keeping a node's query log on another node (ship mode).** A node with little or
 wear-sensitive storage, such as a Pi on an SD card or a pod without a volume, can hand its
 query log to another node:
@@ -2673,6 +2690,15 @@ wayline cluster set-failover auto
   votes again by itself once the file reads. Fix the storage; or, only when no election is under
   way, remove the damaged file so the voter starts without a vote on record. DNS, and following
   the primary, are not affected.
+- **A node that wins but can't store its role steps down.** The role is written to
+  `cluster.json` in the cluster directory. If that write fails (a read-only or failing disk),
+  the node isn't the primary: it stops renewing its lease and doesn't stand for election
+  again for 30 seconds, then 60, 120 and so on up to 8 minutes while it keeps failing, so
+  another eligible node is elected once the lease it was granted has run out (at most 15
+  seconds) and the first node doesn't win the cluster back every few seconds. The log says
+  `cluster: elected but can't store the new role (<error>): stepping down, and not standing
+  again for <n> s`, once for each failure. It votes as before, and DNS is not affected. A node
+  that stores its role is the primary and starts the waits over.
 - **Clock changes don't matter.** Leases are timed on a clock that never jumps, so a Pi (no
   battery-backed clock) setting its time from NTP after boot, or a machine resuming from sleep,
   can't cut a lease short. A voter that restarts keeps any lease it granted for a full 15 s.
