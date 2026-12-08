@@ -24,7 +24,7 @@ Check your router's architecture with `uname -m` before downloading.
 
 ### Storage and flash wear
 
-- **Binary size:** about 30 MB uncompressed on disk (the compressed multi-arch container image is about 13 MiB, but the standalone binary written to router storage is about 30 MB). Routers with small flash need USB storage or overlay expansion.
+- **Binary size:** 29 to 35 MB on disk, depending on the architecture (v0.11.0: 28.8 MiB for `aarch64`, 29.6 MiB for `armv7`, 34.8 MiB for `x86_64`). The compressed multi-arch container image is much smaller (about 15 MiB), but the standalone binary written to router storage is not compressed. Plan for about 40 MB of free overlay for one copy, and about twice that for an upgrade, which puts a second copy beside the first (see [Updating](#updating)). A router with less free flash than that needs USB storage or overlay expansion: one family of access points checked for this guide had 35.6 MB free of a 56.6 MB overlay, which holds no copy with room to spare.
 - **Data directory:** `[node] data_dir` defaults to `/var/lib/wayline`. On OpenWrt, `/var` is a symlink into `/tmp` (RAM), so leaving the default loses everything on reboot—users, the setup token, devices named in the web UI, compiled filter snapshots, and the query log. Set `[node] data_dir` explicitly to persistent flash or a mounted USB drive.
 - **Query log:** `[telemetry.qlog]` is enabled by default with `retention_days = 30` and `retention_bytes = "2GiB"`, and writes continuously. On internal flash, bound its size and age (for example `retention_bytes = "64MiB"` and `retention_days = 7`), turn it off (`enabled = false`), or place `[node] data_dir` on a USB drive. In a cluster, `[telemetry] mode = "ship"` can also send the query log to another node.
 
@@ -32,7 +32,8 @@ Check your router's architecture with `uname -m` before downloading.
 
 Figures measured in this repository ([`docs/v1-gate.md`](v1-gate.md) and the project FAQ):
 
-- **Idle (no blocklists):** about 14 MiB RSS.
+- **Idle (no blocklists):** about 14 MiB RSS in the project's own container measurement. A user measured more with the static binary on OpenWrt (0.9.0, `x86_64`, no blocklists, no upstream traffic): 30.6 MB RSS with `workers = 1`, 39 MB with `workers = 2`, and 60 to 65 MB with this guide's example configuration (query log, metrics, two DoH upstreams). Until it has been measured on a router, plan for the larger figures.
+- **Workers:** `[node] workers` defaults to one per core, and the same user saw 189 MB RSS on a 24-core machine, so cap it on a router with many cores or little RAM.
 - **Serving blocklists:** about 60 MiB RSS with 1,000,000 blocked names, 100,000 cache entries, and telemetry.
 - **Compiling blocklists (peak):** compiling lists briefly needs more memory than serving them—about 110 MiB for three common lists (430,000 names), and leave 256 MiB or more of free RAM for a million names. If the router runs out of RAM mid-compile, the kernel can kill the process and DNS stops until it restarts.
 
@@ -204,7 +205,7 @@ chmod 0755 /etc/init.d/wayline
 Notes on the `procd` unit:
 
 - **Multiple config files:** `wayline run` accepts more than one `-c` flag (later files override earlier ones). To keep static `[[client]]` definitions in a second file such as `/etc/wayline/clients.toml`, pass `-c /etc/wayline/clients.toml` after `-c "$CONF"` and add that path to `procd_set_param file`.
-- **Reloading vs. restarting:** `/etc/init.d/wayline reload` sends `SIGHUP` to hot-reload upstreams, routes, lists, groups, local records, `[access]`, `[ratelimit]`, and compatible listener changes without dropping queries ([Reload without restarting](running.md#reload-without-restarting)). Changes to `[node]`, `[cache]`, `[telemetry]`, or moving TCP listeners between wildcard and specific addresses require `/etc/init.d/wayline restart`.
+- **Reloading vs. restarting:** copying a changed file onto the router does not reload anything by itself, even with `procd_set_param file`: run `/etc/init.d/wayline reload` after each change (checked on OpenWrt 25.12.6: the process keeps its PID, logs `reloading configuration` and `configuration reloaded`, and a record added to the file answers afterwards). `/etc/init.d/wayline reload` sends `SIGHUP` to hot-reload upstreams, routes, lists, groups, local records, `[access]`, `[ratelimit]`, and compatible listener changes without dropping queries ([Reload without restarting](running.md#reload-without-restarting)). Changes to `[node]`, `[cache]`, `[telemetry]`, or moving TCP listeners between wildcard and specific addresses require `/etc/init.d/wayline restart`.
 - **Graceful stop and respawn:** `SIGTERM` drains in-flight queries cleanly ([Stop](running.md#stop)). `procd_set_param respawn` restarts the service if the process or the built-in watchdog exits.
 - **USB storage at boot:** `START=95` starts late in boot, after networking and mounts. Because Wayline creates `[node] data_dir` if it does not exist, make sure any USB mount is ready before `wayline` starts (for example by checking the mountpoint in `start_service()` before `procd_open_instance`).
 - **Logs:** Wayline writes logs to stderr (`procd_set_param stderr 1` forwards them to OpenWrt's system log, viewable with `logread -e wayline`). Add `procd_set_param env WAYLINE_LOG=warn` to reduce log volume.
@@ -301,6 +302,10 @@ On a router, `0.0.0.0` and `[::]` include the WAN interface. Even though `[acces
    	option target 'DROP'
    ```
    Apply the firewall change (`/etc/init.d/firewall reload`) and verify with `ss -tulnp` (or `netstat -tulnp`) on the router that Wayline is bound only to LAN and loopback addresses, and never to `0.0.0.0`, `[::]`, or the WAN address.
+
+This rule covers the `wan` zone only. A zone whose input policy is `ACCEPT`, or that has its own rule for port 53 (a WireGuard zone, for example), still reaches the listeners: that is what you want if tunnel clients should use the resolver, but do not assume the `wan` rule closed it. Check each zone's `input` policy and port 53 rules in `/etc/config/firewall`.
+
+If Wayline replaces another resolver that listened on a different port, look for `redirect` sections in `/etc/config/firewall` that send port 53 to that port (one per LAN, tunnel or single client is common) and remove them, or they point at a port nothing listens on.
 
 ## Device names
 
@@ -455,8 +460,8 @@ The web UI never updates the binary itself ([Versions and updates](running.md#ve
 Because OpenWrt runs the static binary directly, Wayline detects the install type as `native`, so **Settings → System → Version and updates** displays `sudo wayline self-update --restart`. **Do not use `wayline self-update` on OpenWrt:**
 
 - `wayline self-update --restart` calls `/usr/bin/systemctl` (or `/bin/systemctl`) to restart `wayline`, which does not exist on OpenWrt (`procd` uses `/etc/init.d/wayline`).
-- `self-update` stages `.wayline.new` in the binary's directory and keeps the previous binary alongside it as `wayline.old`, doubling flash usage for the ~30 MB binary.
-- `self-update` reads the existing binary into memory and downloads the new binary into memory before writing it out, briefly holding two ~30 MB binaries in RAM alongside the running resolver.
+- `self-update` stages `.wayline.new` in the binary's directory and keeps the previous binary alongside it as `wayline.old`, doubling flash usage for the 29 to 35 MB binary.
+- `self-update` reads the existing binary into memory and downloads the new binary into memory before writing it out, briefly holding two binaries of that size in RAM alongside the running resolver.
 
 To upgrade safely on OpenWrt:
 
@@ -487,4 +492,4 @@ To upgrade safely on OpenWrt:
 
 ## Status and feedback
 
-This guide reflects the project's own checks against the release binaries, configuration schema, and update code, along with a community report from a user running `wayline-aarch64-linux` on OpenWrt on a Raspberry Pi 3B+. It has not been tested across all OpenWrt releases or router hardware. If you run Wayline on OpenWrt—especially on another architecture, OpenWrt version, or `dnsmasq` / firewall setup—please share what worked or what needed adjustment in [issue #12](https://github.com/miguellzzz72-source/wayline/issues/12).
+This guide reflects the project's own checks against the release binaries, configuration schema, and update code, along with a community report from a user running `wayline-aarch64-linux` on OpenWrt on a Raspberry Pi 3B+. Community checks on OpenWrt 25.12.6 (an `x86_64` image in a container, and `aarch64` devices that were only read) confirmed that `/var` is in RAM on every release, that `port='0'` with DHCP option 6 hands DNS to Wayline while `dnsmasq` keeps DHCP, and that the `SIGHUP` reload works; the `fw4` rule above has not been run on a device. It has not been tested across all OpenWrt releases or router hardware. If you run Wayline on OpenWrt—especially on another architecture, OpenWrt version, or `dnsmasq` / firewall setup—please share what worked or what needed adjustment in [issue #12](https://github.com/miguellzzz72-source/wayline/issues/12).
