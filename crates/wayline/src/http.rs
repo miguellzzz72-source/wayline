@@ -16,7 +16,6 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use wayline_cache::Cache;
-use wayline_config::Cidr;
 use wayline_filter::fetch::{Fetcher, ListMeta};
 
 use crate::lists::ListsShared;
@@ -52,7 +51,6 @@ pub(crate) struct Sources {
     /// it last reported.
     pub(crate) rollout: Arc<crate::rollout::Hub>,
     pub(crate) started: Instant,
-    pub(crate) allowed: Vec<Cidr>,
     /// The list fetcher and compiler, when this node handles lists.
     pub(crate) lists: ArcSwapOption<ListsShared>,
     /// Query-log write counters, when the query log is on.
@@ -252,7 +250,9 @@ async fn only_allowed(
     req: axum::extract::Request,
     next: Next,
 ) -> Response {
-    if wayline_policy::is_allowed(&src.allowed, peer.ip()) {
+    // REQ: OPS-009 — the running configuration's list, read on every request, so a reload of
+    // `[access]` reaches this listener as it reaches DNS (one atomic load; no copy kept here).
+    if wayline_policy::is_allowed(&src.config.load().access.allowed_networks, peer.ip()) {
         next.run(req).await
     } else {
         StatusCode::FORBIDDEN.into_response()

@@ -18,6 +18,17 @@ pub(crate) fn sources() -> Sources {
     s
 }
 
+/// The running configuration with `[access] allowed_networks` set to `nets` (what a reload of
+/// `[access]` stores).
+fn allow_only(src: &Sources, nets: &[&str]) {
+    let mut cfg = wayline_config::Config::clone(&src.config.load());
+    cfg.access.allowed_networks = nets
+        .iter()
+        .map(|n| wayline_config::Cidr::parse(n).unwrap())
+        .collect();
+    src.config.store(Arc::new(cfg));
+}
+
 /// REQ: CLU-014 — sources whose data directory (and configuration's) is `dir`: a second call
 /// with the same directory is the node after a restart.
 pub(crate) fn sources_in(dir: &std::path::Path) -> Sources {
@@ -86,7 +97,6 @@ pub(crate) fn sources_in(dir: &std::path::Path) -> Sources {
         git_poke: Arc::default(),
         reload: tokio::sync::mpsc::channel(1).0,
         config_writes: tokio::sync::Mutex::new(()),
-        allowed: Vec::new(),
         probes: Arc::default(),
         shadow: Arc::new(crate::shadow::Shadow::new(0, 0)),
         traces: Arc::default(),
@@ -103,7 +113,7 @@ async fn ops_006_health_endpoints() {
     let mut src = sources();
     src.readiness = Arc::new(crate::readiness::Readiness::new(true));
     // The listener answers only `allowed_networks`; the test asks from loopback.
-    src.allowed = vec![wayline_config::Cidr::parse("127.0.0.0/8").unwrap()];
+    allow_only(&src, &["127.0.0.0/8"]);
     let src = Arc::new(src);
     let get = |path: &'static str| {
         let app = router(Arc::clone(&src));
@@ -204,7 +214,7 @@ async fn flt_017_readyz_says_workloads_pending_and_the_startup_view_ignores_it()
     use tower::ServiceExt as _;
     let mut src = sources();
     src.readiness = Arc::new(crate::readiness::Readiness::new(true));
-    src.allowed = vec![wayline_config::Cidr::parse("127.0.0.0/8").unwrap()];
+    allow_only(&src, &["127.0.0.0/8"]);
     let src = Arc::new(src);
     let get = |path: &'static str| {
         let app = router(Arc::clone(&src));
@@ -242,6 +252,54 @@ async fn flt_017_readyz_says_workloads_pending_and_the_startup_view_ignores_it()
     );
     assert!(src.readiness.clear_workloads_pending());
     assert_eq!(get("/readyz").await, (200, "{\"ready\":true}\n".into()));
+}
+
+/// REQ: OPS-009, API-003 (ADR-029) — the metrics listener and the API listener answer the
+/// networks of the running `[access] allowed_networks`: a reload that narrows or widens the
+/// list changes who they answer from the next request on, as it does for DNS.
+#[tokio::test]
+async fn ops_009_http_allowed_networks_follows_a_reload() {
+    use tower::ServiceExt as _;
+    let src = Arc::new(sources());
+    let state = Arc::new(wayline_store::state::State::in_memory().unwrap());
+    let auth = Arc::new(wayline_api::auth::Auth::new(
+        state,
+        wayline_api::auth::Settings::default(),
+    ));
+    // The status of `/livez` on the metrics listener and on the API listener, from `peer`.
+    let ask = |peer: [u8; 4]| {
+        let metrics = router(Arc::clone(&src));
+        let api = api_router(Arc::clone(&src), Arc::clone(&auth));
+        async move {
+            let mut out = Vec::new();
+            for app in [metrics, api] {
+                let req = axum::http::Request::builder()
+                    .uri("/livez")
+                    .extension(axum::extract::ConnectInfo(std::net::SocketAddr::from((
+                        peer, 40000,
+                    ))))
+                    .body(axum::body::Body::empty())
+                    .unwrap();
+                out.push(app.oneshot(req).await.unwrap().status().as_u16());
+            }
+            out
+        }
+    };
+    let (here, there) = ([127, 0, 0, 1], [10, 1, 2, 3]);
+
+    allow_only(&src, &["127.0.0.0/8"]);
+    assert_eq!(ask(here).await, [200, 200], "the loopback client is listed");
+    assert_eq!(ask(there).await, [403, 403], "the other network is not");
+
+    // Reload to a list without the loopback client: refused from the next request on.
+    allow_only(&src, &["10.0.0.0/8"]);
+    assert_eq!(ask(here).await, [403, 403], "removed from the list");
+    assert_eq!(ask(there).await, [200, 200], "added to the list");
+
+    // And back.
+    allow_only(&src, &["127.0.0.0/8"]);
+    assert_eq!(ask(here).await, [200, 200]);
+    assert_eq!(ask(there).await, [403, 403]);
 }
 
 /// REQ: OBS-017 (T11.6) — `/metrics` answers OpenMetrics (ending in `# EOF`) to a scraper

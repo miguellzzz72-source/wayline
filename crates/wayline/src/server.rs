@@ -1914,7 +1914,6 @@ pub(crate) async fn serve(files: Vec<PathBuf>, cfg: Config) -> io::Result<()> {
         ))),
         rollout: Arc::default(),
         started: std::time::Instant::now(),
-        allowed: cfg.access.allowed_networks.clone(),
         lists: ArcSwapOption::empty(),
         qlog: qlog_stats,
         config: ArcSwap::new(Arc::clone(&running_config)),
