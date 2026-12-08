@@ -1271,6 +1271,31 @@ async fn flt_017_a_wait_that_ends_with_kubernetes_off_leaves_no_table_missing() 
     assert_eq!(src.pipeline.kube.missing_s(now_s()), None);
 }
 
+// REQ: FLT-017, CLU-009 (ADR-249) — `[kubernetes]` turned off by a reload ends the wait when it
+// happens, not when the 30 s are up: the pod is ready and nothing is missing.
+#[tokio::test(start_paused = true)]
+async fn flt_017_turning_kubernetes_off_ends_the_wait_at_once() {
+    let src = peer_sources(true);
+    assert!(hold_for_table(&src));
+    let s = Arc::clone(&src);
+    let started = tokio::time::Instant::now();
+    let wait = tokio::spawn(async move { await_table(&s).await });
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert!(!wait.is_finished(), "waiting for the table");
+    assert!(src.readiness.workloads_pending());
+    let mut cfg = Config::default();
+    cfg.kubernetes.enabled = false;
+    src.config.store(Arc::new(cfg));
+    wait.await.unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "ended at the reload, not after {TABLE_WAIT:?}: {:?}",
+        started.elapsed()
+    );
+    assert!(src.readiness.ready());
+    assert_eq!(src.pipeline.kube.missing_s(now_s()), None);
+}
+
 // REQ: FLT-017, CLU-009 (ADR-249) — turning `[kubernetes]` off by a reload ends a resolver
 // pod's wait and clears every mark of it (the wait, the missing-table condition, the table
 // flag), through the task that follows the configuration.
