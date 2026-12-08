@@ -39,7 +39,7 @@ An HTTP listener (default `0.0.0.0:9153`, set with `[telemetry.metrics] listen`)
 | `/metrics` | Prometheus scrape |
 | `/livez` | the process is alive (Kubernetes liveness) |
 | `/healthz` | the process is healthy |
-| `/readyz` | 200 once every DNS listener is bound, 503 while starting, shutting down, or in [maintenance](../running.md#taking-a-node-down-for-maintenance), or without the site it requires (`site_missing`: `WAYLINE_CLUSTER_SITE_REQUIRED=true` and `WAYLINE_CLUSTER_SITE` unset or empty; the startup view ignores it), with the reason as JSON (Kubernetes readiness); `?startup=1` leaves maintenance out (the startup probe) |
+| `/readyz` | 200 once every DNS listener is bound, 503 while starting, shutting down, or in [maintenance](../running.md#taking-a-node-down-for-maintenance), or without the site it requires (`site_missing`: `WAYLINE_CLUSTER_SITE_REQUIRED=true` and `WAYLINE_CLUSTER_SITE` unset or empty; the startup view ignores it), or, on a Kubernetes resolver pod with `kubernetes.enabled`, until the workload table arrives from the cluster (`workloads_pending`, 30 seconds at most: see [Kubernetes workloads as devices](kubernetes.md#kubernetes-workloads-as-devices); the startup view ignores it), with the reason as JSON (Kubernetes readiness); `?startup=1` leaves maintenance out (the startup probe) |
 
 This listener needs no sign-in and answers only clients inside `[access] allowed_networks`. The same `/metrics` is on the API port for signed-in users (a viewer token, or HTTP Basic for scrapers that can't send one).
 

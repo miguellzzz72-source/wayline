@@ -982,3 +982,93 @@ async fn flt_017_a_deployment_is_one_device() {
     .items;
     assert_eq!(new.len(), 300);
 }
+
+/// A peer's table as the watcher sends it: the fixture's pods, built at `built_s`.
+fn table_body(built_s: u64) -> Vec<u8> {
+    let mut m = Model::default();
+    let t = if built_s == 0 {
+        WorkloadTable::default()
+    } else {
+        m.pod_list(None, &fixture(), built_s);
+        m.build(
+            &KubernetesConfig::default(),
+            &|_: &str| true,
+            &mut HashSet::new(),
+            built_s,
+        )
+        .table
+    };
+    serde_json::to_vec(&to_wire(&t, built_s, "ctrl")).unwrap()
+}
+
+/// A node with `[kubernetes]` on that takes the table from the cluster, listeners bound and
+/// configuration applied.
+fn peer_sources(enabled: bool) -> Arc<crate::http::Sources> {
+    let src = Arc::new(crate::http::tests::sources());
+    let mut cfg = Config::default();
+    cfg.kubernetes.enabled = enabled;
+    src.config.store(Arc::new(cfg));
+    src.pipeline.kube.update(|s| s.role = Role::Peer);
+    src
+}
+
+// REQ: FLT-017, CLU-009 (ADR-249) — a resolver pod with `[kubernetes]` on isn't ready until a
+// table that names the pods arrives: a watcher's empty table (not listed yet) keeps it waiting,
+// the first real one ends the wait; a node that has one already, or has `[kubernetes]` off,
+// doesn't wait.
+#[test]
+fn flt_017_a_resolver_pod_is_ready_once_the_workload_table_arrives() {
+    let src = peer_sources(true);
+    assert!(hold_for_table(&src), "waits");
+    assert_eq!(
+        (
+            src.readiness.ready(),
+            src.readiness.serving(),
+            src.readiness.reason()
+        ),
+        (false, true, Some("workloads_pending"))
+    );
+    handle(&src, &table_body(0), true).unwrap();
+    assert_eq!(
+        src.readiness.reason(),
+        Some("workloads_pending"),
+        "an empty table names nothing"
+    );
+    handle(&src, &table_body(2_000), true).unwrap();
+    assert!(src.readiness.ready(), "the table is in");
+    assert!(src.pipeline.workloads.is_active());
+    assert!(!hold_for_table(&src), "a table in use: nothing to wait for");
+    assert!(src.readiness.ready());
+    let off = peer_sources(false);
+    assert!(
+        !hold_for_table(&off),
+        "[kubernetes] off: no table to wait for"
+    );
+    assert!(off.readiness.ready());
+}
+
+// REQ: FLT-017, CLU-009 (ADR-249) — the wait is bounded: after `TABLE_WAIT` without a table the
+// pod turns ready, with `table_missing` for health until a table comes.
+#[tokio::test(start_paused = true)]
+async fn flt_017_the_wait_for_the_workload_table_is_bounded() {
+    let src = peer_sources(true);
+    assert!(hold_for_table(&src));
+    let started = tokio::time::Instant::now();
+    await_table(&src).await;
+    assert!(started.elapsed() >= TABLE_WAIT);
+    assert!(src.readiness.ready(), "ready without the table");
+    let kube = &src.pipeline.kube;
+    assert!(kube.missing_s(now_s()).is_some());
+    handle(&src, &table_body(2_000), true).unwrap();
+    assert_eq!(kube.missing_s(now_s()), None, "the table came");
+    // A table before the deadline ends the wait at once, with nothing missing.
+    let src = peer_sources(true);
+    assert!(hold_for_table(&src));
+    let s = Arc::clone(&src);
+    let wait = tokio::spawn(async move { await_table(&s).await });
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    handle(&src, &table_body(2_000), true).unwrap();
+    wait.await.unwrap();
+    assert!(src.readiness.ready());
+    assert_eq!(src.pipeline.kube.missing_s(now_s()), None);
+}
