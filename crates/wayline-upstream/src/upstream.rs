@@ -1096,10 +1096,17 @@ impl Upstream {
                 tokio::time::timeout(timeout, doq.exchange(query, timeout, doq_conn_id)).await,
             )?,
             Transport::H3(h3) => timed(tokio::time::timeout(timeout, h3.exchange(query)).await)?,
-            // REQ: UPS-003 (T39.4) — like the other transports, the whole exchange (the
-            // certificate fetch included) ends at the query's deadline, as a timeout.
+            // REQ: UPS-003 (T39.4) — like the other transports, the whole exchange ends at a
+            // deadline, as a timeout. As over UDP, the adaptive timeout bounds the first
+            // round only; the certificate fetch (a set too large for UDP goes over TCP) and
+            // a truncated answer's TCP retry get the configured timeout (or the query's,
+            // when longer): the phases' bounds, added, are the bound of the whole.
             Transport::DnsCrypt(d) => {
-                timed(tokio::time::timeout(timeout, d.exchange(query, timeout)).await)?
+                let budget = self.timeout.max(timeout);
+                timed(
+                    tokio::time::timeout(budget * 2 + timeout, d.exchange(query, timeout, budget))
+                        .await,
+                )?
             }
             Transport::Recursive(r) => tokio::time::timeout(timeout, r.answer(query))
                 .await

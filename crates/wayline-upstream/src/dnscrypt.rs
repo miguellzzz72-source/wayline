@@ -27,6 +27,9 @@ use crate::upstream::ExchangeError;
 
 const RESOLVER_MAGIC: &[u8; 8] = b"r6fnvWj8";
 const CERT_MAGIC: &[u8; 4] = b"DNSC";
+/// After a refresh of a still-valid certificate fails, queries use it for this long before the
+/// next refresh is tried (REQ: UPS-003, ADR-260).
+const REFRESH_RETRY: Duration = Duration::from_secs(30);
 const TAG: usize = 16;
 
 /// A parsed `sdns://` stamp.
@@ -348,6 +351,9 @@ pub(crate) struct DnsCrypt {
     /// How old a certificate may get before a query refreshes it (an hour; tests make it
     /// shorter).
     refresh_after: Duration,
+    /// Set when a refresh failed while the certificate was still good: no other refresh is
+    /// tried before this time.
+    retry_after: Mutex<Option<Instant>>,
 }
 
 impl std::fmt::Debug for DnsCrypt {
@@ -382,21 +388,29 @@ impl DnsCrypt {
             cert: Mutex::new(None),
             fetching: tokio::sync::Mutex::new(()),
             refresh_after: Duration::from_secs(3600),
+            retry_after: Mutex::new(None),
         })
     }
 
     /// The current certificate (fetched when missing, older than an hour, or expired).
     ///
     /// REQ: UPS-003 (T39.4, ADR-260) — the whole call, the wait for another query's fetch
-    /// included, ends within `timeout`. While a fetch is under way, a certificate that has
-    /// not yet expired is used as it is; with none, the wait for the fetch is bounded.
-    async fn cert(&self, timeout: Duration) -> Result<Cert, ExchangeError> {
+    /// included, ends within `budget`. While a fetch is under way, a certificate that has
+    /// not yet expired is used as it is; with none, the wait for the fetch is bounded. A
+    /// refresh that fails while the certificate has not expired ends with that certificate,
+    /// and the next refresh is not tried before [`REFRESH_RETRY`] has passed.
+    async fn cert(&self, budget: Duration) -> Result<Cert, ExchangeError> {
         let started = Instant::now();
         let usable = |c: &Option<Cert>| c.as_ref().filter(|c| c.valid_until > unix_now()).cloned();
-        let fresh = |c: &Option<Cert>| {
-            usable(c).filter(|c| c.fetched.elapsed() < self.refresh_after)
+        // Fresh enough, or a refresh failed lately and the certificate still holds.
+        let in_hand = || {
+            let c = self.cert.lock();
+            usable(&c).filter(|c| {
+                c.fetched.elapsed() < self.refresh_after
+                    || self.retry_after.lock().is_some_and(|t| Instant::now() < t)
+            })
         };
-        if let Some(c) = fresh(&self.cert.lock()) {
+        if let Some(c) = in_hand() {
             return Ok(c);
         }
         let _one = if let Ok(g) = self.fetching.try_lock() {
@@ -405,46 +419,70 @@ impl DnsCrypt {
             if let Some(c) = usable(&self.cert.lock()) {
                 return Ok(c);
             }
-            tokio::time::timeout(timeout, self.fetching.lock())
+            tokio::time::timeout(budget, self.fetching.lock())
                 .await
                 .map_err(|_| ExchangeError::Timeout)?
         };
-        if let Some(c) = fresh(&self.cert.lock()) {
+        if let Some(c) = in_hand() {
             return Ok(c);
         }
+        let left = budget.saturating_sub(started.elapsed());
+        if left.is_zero() {
+            // No time to ask: nothing is sent.
+            return usable(&self.cert.lock()).ok_or(ExchangeError::Timeout);
+        }
+        match self.fetch(left).await {
+            Ok(best) => {
+                *self.cert.lock() = Some(best.clone());
+                *self.retry_after.lock() = None;
+                Ok(best)
+            }
+            Err(e) => {
+                let old = usable(&self.cert.lock());
+                if old.is_some() {
+                    *self.retry_after.lock() = Some(Instant::now() + REFRESH_RETRY);
+                }
+                old.ok_or(e)
+            }
+        }
+    }
+
+    /// The certificate the server offers, asked for within `timeout`.
+    async fn fetch(&self, timeout: Duration) -> Result<Cert, ExchangeError> {
         let resp = plain_query(
             self.addr,
             self.relay,
             &self.provider_name,
             rtype::TXT,
-            timeout.saturating_sub(started.elapsed()),
+            timeout,
         )
         .await?;
         let now = unix_now();
-        let best = txt_records(&resp)
+        txt_records(&resp)
             .iter()
             .filter_map(|t| parse_cert(t, &self.provider, now))
             .max_by_key(|c| (c.construction, c.serial))
-            .ok_or(ExchangeError::BadResponse)?;
-        *self.cert.lock() = Some(best.clone());
-        Ok(best)
+            .ok_or(ExchangeError::BadResponse)
     }
 
-    /// One encrypted exchange of `query` (a whole DNS message).
+    /// One encrypted exchange of `query` (a whole DNS message): the certificate (when it
+    /// has to be fetched) within `budget`, the first round within `timeout`, and a truncated
+    /// answer's TCP retry within `budget`.
+    ///
+    /// REQ: UPS-003 (T39.4, ADR-260) — like the UDP transport, `timeout` is the query's
+    /// (possibly adaptive) one, calibrated on small UDP answers; what needs TCP gets
+    /// `budget`, the upstream's configured timeout or the query's if that is longer.
     pub(crate) async fn exchange(
         &self,
         query: &[u8],
         timeout: Duration,
+        budget: Duration,
     ) -> Result<Vec<u8>, ExchangeError> {
-        let started = Instant::now();
-        let cert = self.cert(timeout).await?;
-        let left = timeout
-            .saturating_sub(started.elapsed())
-            .max(Duration::from_millis(200));
+        let cert = self.cert(budget).await?;
         let b = Box2::new(cert.construction, &cert.resolver_pk, &self.secret);
-        let resp = self.round(&b, &cert, query, false, left).await?;
+        let resp = self.round(&b, &cert, query, false, timeout).await?;
         if wayline_proto::Header::parse(&resp).is_some_and(|h| h.flags.tc()) {
-            return self.round(&b, &cert, query, true, left).await;
+            return self.round(&b, &cert, query, true, budget).await;
         }
         Ok(resp)
     }
@@ -878,7 +916,9 @@ mod tests {
         stale(&mut d);
         let _fetching = d.fetching.lock().await;
         let started = Instant::now();
-        let c = cert_within_5s(&d, Duration::from_millis(500)).await.unwrap();
+        let c = cert_within_5s(&d, Duration::from_millis(500))
+            .await
+            .unwrap();
         assert_eq!(c.serial, 5);
         assert!(started.elapsed() < Duration::from_millis(250));
     }
@@ -905,12 +945,19 @@ mod tests {
         silent.set_nonblocking(true).unwrap();
         let mut d = test_upstream_at(silent.local_addr().unwrap());
         stale(&mut d);
-        let c = cert_within_5s(&d, Duration::from_millis(200)).await.unwrap();
+        let c = cert_within_5s(&d, Duration::from_millis(200))
+            .await
+            .unwrap();
         assert_eq!(c.serial, 5);
         let started = Instant::now();
-        let c = cert_within_5s(&d, Duration::from_millis(200)).await.unwrap();
+        let c = cert_within_5s(&d, Duration::from_millis(200))
+            .await
+            .unwrap();
         assert_eq!(c.serial, 5);
-        assert!(started.elapsed() < Duration::from_millis(100), "asked again");
+        assert!(
+            started.elapsed() < Duration::from_millis(100),
+            "asked again"
+        );
         let mut buf = [0u8; 512];
         let mut asked = 0;
         while silent.recv_from(&mut buf).is_ok() {
