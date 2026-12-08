@@ -9,7 +9,7 @@ use std::time::Duration;
 use wayline_proto::{NameBuf, ResponseBuilder, parse_query, rcode, rtype, summarize};
 use wayline_upstream::dnscrypt::server::TestResolver;
 use wayline_upstream::{
-    Endpoint, Host, Protocol, Question, TlsOptions, Upstream, UpstreamOptions,
+    Endpoint, ExchangeError, Host, Protocol, Question, TlsOptions, Upstream, UpstreamOptions,
 };
 use tokio::net::UdpSocket;
 
@@ -78,6 +78,16 @@ fn upstream_via(
     provider: [u8; 32],
     relay: Option<std::net::SocketAddr>,
 ) -> Upstream {
+    upstream_with(addr, provider, relay, Duration::from_secs(2))
+}
+
+/// The upstream with its configured `timeout`.
+fn upstream_with(
+    addr: std::net::SocketAddr,
+    provider: [u8; 32],
+    relay: Option<std::net::SocketAddr>,
+    timeout: Duration,
+) -> Upstream {
     let ep = Endpoint {
         protocol: Protocol::DnsCrypt,
         host: Host::Ip(addr.ip()),
@@ -85,7 +95,7 @@ fn upstream_via(
         path: String::new(),
     };
     let opts = UpstreamOptions {
-        timeout: Duration::from_secs(2),
+        timeout,
         dnscrypt: Some((provider, PROVIDER.to_owned())),
         dnscrypt_relay: relay,
         ..UpstreamOptions::default()
@@ -210,8 +220,8 @@ enum Tcp {
     Silent,
     /// Announces a long answer and sends one byte every 100 ms.
     Drip,
-    /// Answers with the certificate, framed.
-    Cert,
+    /// Answers with the certificate, framed, after the given time.
+    Cert(Duration),
 }
 
 /// A resolver whose UDP side answers the certificate query "truncated" and whose TCP side
@@ -248,7 +258,8 @@ async fn serve_truncated(r: Arc<TestResolver>, mode: Tcp) -> std::net::SocketAdd
                             tokio::time::sleep(Duration::from_millis(100)).await;
                         }
                     }
-                    Tcp::Cert => {
+                    Tcp::Cert(delay) => {
+                        tokio::time::sleep(delay).await;
                         let a = cert_answer(&q, &cert);
                         let mut out = u16::try_from(a.len()).unwrap().to_be_bytes().to_vec();
                         out.extend_from_slice(&a);
@@ -292,7 +303,7 @@ async fn ups_003_dnscrypt_cert_fetch_silent_tcp_ends_at_the_deadline() {
     let r = Arc::new(TestResolver::new(true));
     let pk = r.provider.verifying_key().to_bytes();
     let addr = serve_truncated(Arc::clone(&r), Tcp::Silent).await;
-    let up = upstream(addr, pk);
+    let up = upstream_with(addr, pk, None, Duration::from_millis(700));
     let t = std::time::Instant::now();
     let done = tokio::time::timeout(
         Duration::from_secs(6),
@@ -302,7 +313,7 @@ async fn ups_003_dnscrypt_cert_fetch_silent_tcp_ends_at_the_deadline() {
     let Ok(res) = done else {
         panic!("the exchange did not end within 6 s");
     };
-    assert!(res.is_err());
+    assert!(matches!(res, Err(ExchangeError::Timeout)), "{res:?}");
     assert!(
         t.elapsed() < Duration::from_millis(1800),
         "took {:?}",
@@ -317,7 +328,7 @@ async fn ups_003_dnscrypt_cert_fetch_slow_tcp_ends_at_the_deadline() {
     let r = Arc::new(TestResolver::new(true));
     let pk = r.provider.verifying_key().to_bytes();
     let addr = serve_truncated(Arc::clone(&r), Tcp::Drip).await;
-    let up = upstream(addr, pk);
+    let up = upstream_with(addr, pk, None, Duration::from_millis(700));
     let t = std::time::Instant::now();
     let done = tokio::time::timeout(
         Duration::from_secs(6),
@@ -327,7 +338,7 @@ async fn ups_003_dnscrypt_cert_fetch_slow_tcp_ends_at_the_deadline() {
     let Ok(res) = done else {
         panic!("the exchange did not end within 6 s");
     };
-    assert!(res.is_err());
+    assert!(matches!(res, Err(ExchangeError::Timeout)), "{res:?}");
     assert!(
         t.elapsed() < Duration::from_millis(1800),
         "took {:?}",
@@ -342,7 +353,7 @@ async fn ups_003_dnscrypt_a_pending_fetch_does_not_hold_other_queries() {
     let r = Arc::new(TestResolver::new(true));
     let pk = r.provider.verifying_key().to_bytes();
     let addr = serve_truncated(Arc::clone(&r), Tcp::Silent).await;
-    let up = Arc::new(upstream(addr, pk));
+    let up = Arc::new(upstream_with(addr, pk, None, Duration::from_millis(500)));
     let first = {
         let up = Arc::clone(&up);
         tokio::spawn(async move { up.exchange(&question(), Duration::from_secs(2)).await })
@@ -357,7 +368,7 @@ async fn ups_003_dnscrypt_a_pending_fetch_does_not_hold_other_queries() {
     let Ok(res) = done else {
         panic!("the second exchange did not end within 6 s");
     };
-    assert!(res.is_err());
+    assert!(matches!(res, Err(ExchangeError::Timeout)), "{res:?}");
     assert!(
         t.elapsed() < Duration::from_millis(1200),
         "the second query took {:?}",
@@ -371,11 +382,31 @@ async fn ups_003_dnscrypt_a_pending_fetch_does_not_hold_other_queries() {
 async fn ups_003_dnscrypt_cert_fetch_over_tcp_still_works() {
     let r = Arc::new(TestResolver::new(true));
     let pk = r.provider.verifying_key().to_bytes();
-    let addr = serve_truncated(Arc::clone(&r), Tcp::Cert).await;
+    let addr = serve_truncated(Arc::clone(&r), Tcp::Cert(Duration::ZERO)).await;
     let up = upstream(addr, pk);
     let resp = up
         .exchange(&question(), Duration::from_secs(2))
         .await
         .unwrap();
     assert!(resp.ends_with(&[10, 9, 9, 9]));
+}
+
+/// REQ: UPS-003 (T39.4, ADR-260) — the adaptive timeout is calibrated on small UDP answers: a
+/// certificate set that needs TCP and arrives after it, within the configured timeout, is
+/// still fetched, and the next query (certificate in hand) is answered within the short one.
+#[tokio::test]
+async fn ups_003_dnscrypt_cert_fetch_over_tcp_gets_the_configured_timeout() {
+    let r = Arc::new(TestResolver::new(true));
+    let pk = r.provider.verifying_key().to_bytes();
+    let addr = serve_truncated(Arc::clone(&r), Tcp::Cert(Duration::from_millis(400))).await;
+    let up = upstream_with(addr, pk, None, Duration::from_secs(2));
+    let short = Duration::from_millis(150);
+    let done = tokio::time::timeout(Duration::from_secs(6), up.exchange(&question(), short)).await;
+    let Ok(res) = done else {
+        panic!("the exchange did not end within 6 s");
+    };
+    let resp = res.unwrap();
+    assert!(resp.ends_with(&[10, 9, 9, 9]));
+    let again = up.exchange(&question(), short).await.unwrap();
+    assert!(again.ends_with(&[10, 9, 9, 9]));
 }
