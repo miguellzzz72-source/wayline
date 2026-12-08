@@ -3592,8 +3592,8 @@
           "config"
         ],
         "summary": "Push a DHCP server's leases.",
-        "description": "Replaces everything `source` pushed before with `leases` (so ended leases drop out; an empty\nlist clears the source) and names those devices in the query log and the clients list, below\nthe routers Wayline reads itself. A source that stays silent for an hour is forgotten, so\npush on every lease event and at least every 15 minutes. Held on the node that gets the push\n(not copied to other nodes). Needs the operator role; audit-logged as `dhcp.push`.",
-        "operationId": "push",
+        "description": "For a DHCP server on another host than this node (a `dnsmasq` Wayline can't read). Replaces\neverything `source` pushed before with `leases` (so ended leases drop out; an empty list clears\nthe source) and names those devices in the query log and the clients list, below the routers\nWayline reads itself. At most 8 sources hold a set at once, at most 2,048 leases across all\nof them, and a body is at most 1 MiB. A host name always names a device; the MAC addresses of a\nsource may identify devices (as a router's do) only when `[clients] dhcp_push_sources` lists it:\nthe answer says which (`identifies`). A lease stops naming its address when it ends; a set not\npushed again within 15 minutes stops identifying devices, and one not pushed within an hour is\nforgotten, as is every set when the node restarts: push on every lease event and at least every\n5 to 10 minutes. The set is held on the node that gets the push; the other cluster members learn\nthe names from it through the device-name exchange within about a minute (a full member also\ntakes the MACs of a listed source, for up to 15 minutes after that node last answers), so push to\none full member, such as the primary's address. Needs the operator role, or an agent token with\nthe `dhcp:push` scope (which allows nothing else; send `X-Wayline-Reason`). Audit-logged as\n`dhcp.push` when the set changed.",
+        "operationId": "dhcp_leases_push",
         "requestBody": {
           "content": {
             "application/json": {
@@ -3616,7 +3616,17 @@
             }
           },
           "400": {
-            "description": "A bad source name, MAC, address, or host name, or too many leases.",
+            "description": "A bad source name, MAC, address, or host name, more than 2,048 leases, a ninth source, more than 2,048 across all sources, or a body over 1 MiB.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Signed in, but not allowed to do this (role, token scope, or agent restriction).",
             "content": {
               "application/json": {
                 "schema": {
@@ -13480,7 +13490,7 @@
             "items": {
               "type": "string"
             },
-            "description": "Agent tokens: any of `analytics:read`, `querylog:read`, `config:read`,\n`config:write:clients`, `config:write:records`, `config:write:forwards`\n(`config:write:*` for all three), `ops:pause`, `ops:cache`, `ops:anomalies`,\n`cluster:admin`, `cluster:upgrade`.\nDefault: `analytics:read` and `config:read` (read-only, no query log). Each needs a\nrole you have."
+            "description": "Agent tokens: any of `analytics:read`, `querylog:read`, `config:read`,\n`config:write:clients`, `config:write:records`, `config:write:forwards`\n(`config:write:*` for all three), `ops:pause`, `ops:cache`, `ops:anomalies`,\n`cluster:admin`, `cluster:upgrade`, `dhcp:push` (the credential of a DHCP host: it pushes\nthat host's leases and nothing else).\nDefault: `analytics:read` and `config:read` (read-only, no query log). Each needs a\nrole you have."
           }
         }
       },
@@ -13887,11 +13897,11 @@
             "items": {
               "$ref": "#/components/schemas/DhcpLeaseIn"
             },
-            "description": "All the server's current leases (at most 4,096); an empty list clears the source."
+            "description": "All the server's current leases (at most 2,048, and at most 2,048 across all sources); an\nempty list clears the source."
           },
           "source": {
             "type": "string",
-            "description": "Who pushes: 1 to 64 of letters, digits, `.`, `_`, `-` (for example `dnsmasq-main`). Each\npush replaces everything this source pushed before."
+            "description": "Who pushes: 1 to 64 of letters, digits, `.`, `_`, `-` (for example `dnsmasq-main`). Each\npush replaces everything this source pushed before. At most 8 sources hold a set at once."
           }
         },
         "additionalProperties": false
@@ -13902,7 +13912,10 @@
         "required": [
           "source",
           "accepted",
-          "skippedExpired"
+          "skippedExpired",
+          "skippedUnusable",
+          "identifies",
+          "changed"
         ],
         "properties": {
           "accepted": {
@@ -13910,9 +13923,22 @@
             "description": "Leases now held for the source.",
             "minimum": 0
           },
+          "changed": {
+            "type": "boolean",
+            "description": "Whether the set differs from the source's last one (a repeat of the same list only\nrefreshes its clock)."
+          },
+          "identifies": {
+            "type": "boolean",
+            "description": "Whether this source's MAC addresses may identify devices: it is listed in `[clients]\ndhcp_push_sources` (and `router_macs` is on). `false`: its host names name devices, and\nnothing else of it is used."
+          },
           "skippedExpired": {
             "type": "integer",
             "description": "Leases left out because they had already ended.",
+            "minimum": 0
+          },
+          "skippedUnusable": {
+            "type": "integer",
+            "description": "Leases left out because no device can have them: a loopback, unspecified, multicast or\nbroadcast address, or a MAC that is all zero or multicast.",
             "minimum": 0
           },
           "source": {
