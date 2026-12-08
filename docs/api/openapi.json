@@ -255,7 +255,7 @@
           "config"
         ],
         "summary": "Send a test alert to one destination (OBS-010, T9.6).",
-        "description": "Sends a message marked as a test, from this node, and answers with what happened: `ok`, or\nthe destination's error (a wrong password, an unreachable server). Nothing is stored, but\nthe test is audited. Needs the operator role. When the private CA file (`tls_ca`) can't be\nused, only an administrator is told why; anyone else gets that it couldn't be (ADR-180).",
+        "description": "Sends a message marked as a test, from this node, and answers with what happened: `ok`, or\nthe destination's error (a wrong password, an unreachable server). Nothing is stored, but\nthe test is audited. Needs the operator role (agents: `config:write:alerts`). An agent is\ntold only that the message wasn't delivered, not why (ADR-255); the audit log keeps the\nreason. When the private CA file (`tls_ca`) can't be used, only an administrator is told why;\nanyone else gets that it couldn't be (ADR-180).",
         "operationId": "test_alert_destination",
         "parameters": [
           {

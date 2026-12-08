@@ -947,12 +947,18 @@ pub(crate) async fn delete_alert_rule(
     .await
 }
 
+/// What an agent is told when a test send failed (ADR-255): not why. The audit log has why.
+const AGENT_ALERT_TEST_ERROR: &str =
+    "the test message wasn't delivered (an operator can see why in the UI)";
+
 /// Send a test alert to one destination (OBS-010, T9.6).
 ///
 /// Sends a message marked as a test, from this node, and answers with what happened: `ok`, or
 /// the destination's error (a wrong password, an unreachable server). Nothing is stored, but
-/// the test is audited. Needs the operator role. When the private CA file (`tls_ca`) can't be
-/// used, only an administrator is told why; anyone else gets that it couldn't be (ADR-180).
+/// the test is audited. Needs the operator role (agents: `config:write:alerts`). An agent is
+/// told only that the message wasn't delivered, not why (ADR-255); the audit log keeps the
+/// reason. When the private CA file (`tls_ca`) can't be used, only an administrator is told why;
+/// anyone else gets that it couldn't be (ADR-180).
 #[utoipa::path(post, path = "/api/v1/alerts/destinations/{name}/test", tag = "config",
     params(("name" = String, Path, description = "The destination.")),
     responses(
@@ -966,7 +972,7 @@ pub(crate) async fn test_alert_destination(
     ext: axum::http::Extensions,
 ) -> Result<Json<crate::model::AlertTest>, Problem> {
     let p = principal(&ext)?;
-    let r = backend.alert_test(&name, by_admin(&p)).await?;
+    let mut r = backend.alert_test(&name, by_admin(&p)).await?;
     let actor = auth.actor(&p, remote(&auth, &ext, &headers), reason(&headers));
     auth.record(
         &actor,
@@ -974,6 +980,12 @@ pub(crate) async fn test_alert_destination(
         &name,
         &serde_json::json!({ "ok": r.ok, "error": r.error }),
     );
+    // REQ: AGT-009, OBS-010 (ADR-255) — why a send failed (refused, timed out, a TLS or HTTP
+    // error, what a server said) tells open from closed ports and services: an agent learns only
+    // that it wasn't delivered. The audit log above keeps the reason.
+    if p.agent.is_some() && !r.ok {
+        r.error = Some(AGENT_ALERT_TEST_ERROR.to_owned());
+    }
     Ok(Json(r))
 }
 
