@@ -30,7 +30,7 @@ use rustls::{ClientConfig, DigitallySignedStruct, RootCertStore, ServerConfig, S
 use rustls_pki_types::pem::PemObject;
 use serde::{Deserialize, Serialize};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Notify, watch};
+use tokio::sync::{Notify, Semaphore, watch};
 use tracing::{debug, info, warn};
 
 use crate::node::{Identity, JoinRequest, JoinResponse, Role, TrustStep, TrustVersion};
@@ -664,6 +664,11 @@ pub const HANDOVER_GIVE_UP_MS: u64 = 60_000;
 /// Host samples kept per peer: one hour at the collector's 15 s interval (T6.11).
 pub const HOST_HISTORY: usize = 240;
 
+/// REQ: CLU-009 (ADR-252) — nodes whose host samples are kept (about 40 KB each when full): a
+/// cluster of fifty nodes with a few hundred resolver pods coming and going is under it. Past it,
+/// the node heard from least recently loses its samples first.
+pub const HOST_HISTORY_NODES: usize = 256;
+
 /// Something that happened in the cluster, for the Cluster page's timeline.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Event {
@@ -717,6 +722,71 @@ type PendingCalls = HashMap<
 /// Largest RPC answer (the frame limit, less framing).
 const MAX_RPC: usize = crate::wire::MAX_FRAME - 1024;
 
+/// REQ: CLU-002, CLU-004 (ADR-252) — the most requests of one stream being answered at once, and
+/// the most this node answers at once over all streams, for every kind but the cluster's own
+/// upkeep (a read, a forwarded write, a shipped segment, a drill: one lane).
+///
+/// Sized from what a healthy peer sends at once. A federated read of a range of time is one call
+/// for each window of it on each peer, all at once on the peer's one stream (`start_calls`): at
+/// most `TIMESERIES_MAX_WINDOWS` (256) windows a read, 88 for the longest range any step documents
+/// (ADR-174), and a dashboard refresh makes two such reads. So one stream may have 512 requests in
+/// flight: two reads of the most windows one may ask for. Over all streams, 2,048 is four such
+/// streams. A peer that asks for more is told the node is busy for the rest.
+pub(crate) const RPC_STREAM_READS: usize = 512;
+pub(crate) const RPC_NODE_READS: usize = 2048;
+/// The lane of the cluster's own upkeep, which a full read lane never holds up: votes and lease
+/// renewals (`elect.ask`), a handover, a certificate renewal, and a pod leaving. A node asks each
+/// voter once a round, a round lasts 2 s at most and a renewal comes every 5 s, so a stream has a
+/// handful of these at once: 16 is well over that. Over all streams, 128 is two for each of fifty
+/// nodes at the same moment, and every one of them is a quick answer.
+pub(crate) const RPC_STREAM_CONTROL: usize = 16;
+pub(crate) const RPC_NODE_CONTROL: usize = 128;
+/// How long an answer waits for room on a stream that isn't being read before it is dropped (the
+/// peer's own call gave up long before: its deadline is a few seconds).
+const RPC_ANSWER_WAIT: Duration = Duration::from_secs(30);
+/// What a peer is told when its request finds the lane full.
+const RPC_BUSY: &str = "this node is busy answering other requests; try again shortly";
+
+/// Whether `kind` is the cluster's own upkeep (its own lane in [`RpcLanes`]).
+fn is_control_kind(kind: &str) -> bool {
+    kind == LEAVE
+        || kind == crate::failover::KIND
+        || kind == crate::failover::HANDOVER_KIND
+        || kind == crate::renew::KIND
+}
+
+/// REQ: CLU-002, CLU-004 (ADR-252) — room for requests being answered, by lane: taken without
+/// waiting when a request arrives, given back when its answer has been handled.
+#[derive(Debug)]
+struct RpcLanes {
+    reads: Arc<Semaphore>,
+    control: Arc<Semaphore>,
+}
+
+impl RpcLanes {
+    fn new(reads: usize, control: usize) -> Self {
+        Self {
+            reads: Arc::new(Semaphore::new(reads)),
+            control: Arc::new(Semaphore::new(control)),
+        }
+    }
+
+    fn lane(&self, kind: &str) -> &Arc<Semaphore> {
+        if is_control_kind(kind) {
+            &self.control
+        } else {
+            &self.reads
+        }
+    }
+}
+
+impl Default for RpcLanes {
+    /// One stream's room.
+    fn default() -> Self {
+        Self::new(RPC_STREAM_READS, RPC_STREAM_CONTROL)
+    }
+}
+
 /// What one stream's reader and writer share, one per stream.
 #[derive(Debug, Default)]
 struct StreamSlot {
@@ -730,6 +800,8 @@ struct StreamSlot {
     /// ([`stream_once`] with `main`): the first Hello read on it starts the look for the primary
     /// ([`Cluster::main_hello`]).
     main: std::sync::atomic::AtomicBool,
+    /// REQ: CLU-002, CLU-004 (ADR-252) — the requests this stream's peer has being answered.
+    rpc: RpcLanes,
 }
 
 /// A stream's [`StreamSlot`] (the name is what it held first: the heartbeat to echo).
@@ -942,8 +1014,12 @@ pub struct Cluster {
     bootstrap: std::sync::OnceLock<BootstrapSecret>,
     /// When this process started (Unix ms), for expiring ephemeral members.
     started_ms: u64,
-    /// Each peer's recent host samples, oldest first (T6.11).
-    host_history: Mutex<HashMap<String, VecDeque<crate::wire::HostStats>>>,
+    /// Each peer's recent host samples, oldest first (T6.11), and when (Unix ms, this node's
+    /// clock) the newest arrived. REQ: CLU-009 (ADR-252) — a node's entry goes when the node does
+    /// ([`Cluster::forget_host`]), and there are at most [`HOST_HISTORY_NODES`] of them.
+    host_history: Mutex<HashMap<String, (u64, VecDeque<crate::wire::HostStats>)>>,
+    /// REQ: CLU-002, CLU-004 (ADR-252) — the requests this node is answering for all streams.
+    rpc_node: RpcLanes,
     /// REQ: OPS-010 — when this primary started handing over (Unix ms; 0: it isn't).
     handover_since_ms: AtomicU64,
     /// REQ: CLU-005 (ADR-154) — since when this node has left the election to a Git-managed node
@@ -991,6 +1067,7 @@ impl Cluster {
             local_changed: watch::Sender::new(0),
             events: Mutex::new(VecDeque::new()),
             host_history: Mutex::new(HashMap::new()),
+            rpc_node: RpcLanes::new(RPC_NODE_READS, RPC_NODE_CONTROL),
             behind_since: Mutex::new(None),
             role: watch::Sender::new((identity_role, identity_epoch)),
             fence: Mutex::new(()),
@@ -1363,6 +1440,7 @@ impl Cluster {
         // Not under the lock. At `info`: a node leaving this list is what an operator looking at
         // a replica's metrics or peer list (`/api/v1/system/info`) wants an explanation for.
         for g in &gone {
+            self.forget_host(g);
             info!(
                 peer = %g,
                 "cluster: forgot a peer this node keeps no link to: its stream has ended and it \
@@ -1409,6 +1487,7 @@ impl Cluster {
             let mut m = self.members.lock().unwrap_or_else(PoisonError::into_inner);
             for id in &gone {
                 m.remove(id);
+                self.forget_host(id);
                 self.event("expired", id, "ephemeral member not heard from");
             }
         }
@@ -1444,6 +1523,7 @@ impl Cluster {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(id);
+        self.forget_host(id);
         // Nothing can be asked of a member that left (the reply to its own leave goes out on a
         // sender the caller already holds). Without this its stream lingered in the outbox and
         // every federated read listed it as a node that didn't answer, by bare node ID.
@@ -1476,6 +1556,7 @@ impl Cluster {
             let mut members = self.members.lock().unwrap_or_else(PoisonError::into_inner);
             for id in ids {
                 members.remove(id);
+                self.forget_host(id);
             }
         }
         let mut outbox = self.outbox.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1562,6 +1643,7 @@ impl Cluster {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(node);
+        self.forget_host(node);
         self.outbox
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -1833,8 +1915,30 @@ impl Cluster {
     }
 
     /// Answers an RPC from a peer on its stream.
-    fn on_rpc(self: &Arc<Self>, peer: &str, req: RpcRequest) {
+    ///
+    /// REQ: CLU-002, CLU-004 (ADR-252) — the room for requests being answered (this stream's and
+    /// this node's, in the lane of the request's kind) is taken here, without waiting: a request
+    /// that finds none is answered "busy" at once, and no task is started for it. The stream's
+    /// room is given back once the answer is on the stream (or has waited [`RPC_ANSWER_WAIT`] for
+    /// room there), the node's as soon as the handler is done, so a stream whose peer doesn't read
+    /// holds only its own room.
+    fn on_rpc(self: &Arc<Self>, peer: &str, req: RpcRequest, stream: &RpcLanes) {
         let Some(tx) = self.outbox_sender(peer) else {
+            return;
+        };
+        let (Ok(stream_room), Ok(node_room)) = (
+            Arc::clone(stream.lane(&req.kind)).try_acquire_owned(),
+            Arc::clone(self.rpc_node.lane(&req.kind)).try_acquire_owned(),
+        ) else {
+            // Without waiting: on a stream with no room even for this, the peer isn't answered
+            // (its call times out).
+            let _ = tx.try_send(Frame {
+                body: Some(Body::RpcResponse(RpcResponse {
+                    id: req.id,
+                    error: RPC_BUSY.to_owned(),
+                    body: Vec::new(),
+                })),
+            });
             return;
         };
         let handler = self.rpc_handler.get().map(|h| Arc::clone(&h.0));
@@ -1850,20 +1954,24 @@ impl Cluster {
                     None => Err("this node doesn't answer federated reads".into()),
                 }
             };
+            drop(node_room);
             let (body, error) = match result {
                 Ok(b) if b.len() <= MAX_RPC => (b, String::new()),
                 Ok(b) => (Vec::new(), format!("answer too large ({} bytes)", b.len())),
                 Err(e) => (Vec::new(), e),
             };
-            let _ = tx
-                .send(Frame {
+            let _ = tokio::time::timeout(
+                RPC_ANSWER_WAIT,
+                tx.send(Frame {
                     body: Some(Body::RpcResponse(RpcResponse {
                         id: req.id,
                         error,
                         body,
                     })),
-                })
-                .await;
+                }),
+            )
+            .await;
+            drop(stream_room);
         });
     }
 
@@ -2415,8 +2523,17 @@ impl Cluster {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .get(node_id)
-            .map(|h| h.iter().cloned().collect())
+            .map(|(_, h)| h.iter().cloned().collect())
             .unwrap_or_default()
+    }
+
+    /// REQ: CLU-009 (ADR-252) — drops a node's host samples: it left, was removed or was
+    /// forgotten.
+    fn forget_host(&self, node_id: &str) {
+        self.host_history
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(node_id);
     }
 
     /// Updates what this node reports (qps from telemetry, applied version from replication).
@@ -2435,10 +2552,25 @@ impl Cluster {
             .host_history
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let q = all.entry(node_id.to_owned()).or_default();
-        if q.back().is_some_and(|last| last.ts_ms == h.ts_ms) {
+        if all
+            .get(node_id)
+            .is_some_and(|(_, q)| q.back().is_some_and(|last| last.ts_ms == h.ts_ms))
+        {
             return;
         }
+        // REQ: CLU-009 (ADR-252) — room for a node not kept yet: the one heard from longest ago
+        // gives up its samples.
+        if all.len() >= HOST_HISTORY_NODES
+            && !all.contains_key(node_id)
+            && let Some(stalest) = all
+                .iter()
+                .min_by_key(|(_, (heard, _))| *heard)
+                .map(|(k, _)| k.clone())
+        {
+            all.remove(&stalest);
+        }
+        let (heard, q) = all.entry(node_id.to_owned()).or_default();
+        *heard = now_ms();
         if q.len() == HOST_HISTORY {
             q.pop_front();
         }
@@ -2800,7 +2932,7 @@ impl Cluster {
             Some(Body::RpcRequest(r)) => {
                 let id = peer.as_ref().ok_or("request before Hello")?.clone();
                 drop(members);
-                self.on_rpc(&id, r);
+                self.on_rpc(&id, r, &echo.rpc);
                 return Ok(());
             }
             Some(Body::RpcResponse(r)) => {
