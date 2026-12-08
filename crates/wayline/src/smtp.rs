@@ -636,10 +636,7 @@ mod tests {
     #[tokio::test]
     async fn obs_010_a_greeting_error_is_cut_at_200_characters() {
         let text = "x".repeat(1000);
-        let long: String = (1..MAX_LINES)
-            .map(|_| format!("421-{text}\r\n"))
-            .collect::<String>()
-            + "421 end\r\n";
+        let long = format!("421-{text}\r\n").repeat(MAX_LINES - 1) + "421 end\r\n";
         let mut r = BufReader::new(long.as_bytes());
         let e = expect_greeting(&mut r).await.unwrap_err();
         assert!(e.starts_with("greeting: 421 "), "{e}");
