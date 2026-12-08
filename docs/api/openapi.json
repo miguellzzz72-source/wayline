@@ -1843,7 +1843,7 @@
           "system"
         ],
         "summary": "Download a backup of this node.",
-        "description": "One `.ttbk` file (ADR-063) with the configuration files, users and API tokens, devices and\nnames made through the API, the audit log, statistics history, and anomaly baselines.\nSign-in sessions, lists, and the cluster identity aren't included, and neither is the\nquery log (use `wayline backup create --include-qlog` for that). Restore it with\n`wayline backup restore FILE` on the new machine.\n\nThe file holds password hashes: keep it private. Admin only; audited as `backup.create`.",
+        "description": "One `.ttbk` file (ADR-063) with the configuration files, users and API tokens, devices and\nnames made through the API, the audit log, statistics history, and anomaly baselines.\nSign-in sessions, lists, and the cluster identity aren't included, and neither is the\nquery log (use `wayline backup create --include-qlog` for that). Restore it with\n`wayline backup restore FILE` on the new machine.\n\nThe file holds password hashes: keep it private. Admin only; audited as `backup.create`.\nNeeds a signed-in session: API tokens and Basic credentials get 403 (for scripts and cron, run\n`wayline backup create` on the node).",
         "operationId": "backup_download",
         "responses": {
           "200": {
@@ -1857,6 +1857,16 @@
                     "format": "int32",
                     "minimum": 0
                   }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Signed in, but not allowed to do this (role, token scope, or agent restriction).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
                 }
               }
             }

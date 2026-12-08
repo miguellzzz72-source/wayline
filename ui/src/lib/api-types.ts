@@ -716,6 +716,8 @@ export interface paths {
          *     `wayline backup restore FILE` on the new machine.
          *
          *     The file holds password hashes: keep it private. Admin only; audited as `backup.create`.
+         *     Needs a signed-in session: API tokens and Basic credentials get 403 (for scripts and cron, run
+         *     `wayline backup create` on the node).
          */
         get: operations["backup_download"];
         put?: never;
@@ -11156,6 +11158,15 @@ export interface operations {
                 };
                 content: {
                     "application/octet-stream": number[];
+                };
+            };
+            /** @description Signed in, but not allowed to do this (role, token scope, or agent restriction). */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
                 };
             };
             /** @description Backups aren't available on this node. */

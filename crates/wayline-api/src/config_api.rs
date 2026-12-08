@@ -589,10 +589,13 @@ pub(crate) async fn cluster_promote(
 /// `wayline backup restore FILE` on the new machine.
 ///
 /// The file holds password hashes: keep it private. Admin only; audited as `backup.create`.
+/// Needs a signed-in session: API tokens and Basic credentials get 403 (for scripts and cron, run
+/// `wayline backup create` on the node).
 #[utoipa::path(get, path = "/api/v1/backup", tag = "system",
     responses(
         (status = 200, content_type = "application/octet-stream", body = Vec<u8>,
             description = "The backup, as an attachment named `wayline-<node>-<time>.ttbk`."),
+        (status = 403, body = Problem, description = "Signed in, but not allowed to do this (role, token scope, or agent restriction)."),
         (status = 503, body = Problem, description = "Backups aren't available on this node."),
     ))]
 pub(crate) async fn backup_download(
@@ -604,6 +607,11 @@ pub(crate) async fn backup_download(
         Ok(p) => p,
         Err(e) => return e.into_response(),
     };
+    // REQ: API-003, API-007 (T38.7, ADR-256) — a backup holds the user database, so it is
+    // downloaded from a signed-in session, like the account changes.
+    if let Err(e) = Auth::require_session_for_backup(&p) {
+        return e.into_response();
+    }
     let actor = auth.actor(&p, remote(&auth, &ext, &headers), reason(&headers));
     let b2 = Arc::clone(&backend);
     let result = tokio::task::spawn_blocking(move || b2.backup())
