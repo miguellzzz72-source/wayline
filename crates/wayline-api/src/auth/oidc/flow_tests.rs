@@ -1507,35 +1507,73 @@ async fn agt_008_bad_bearer_tokens_refresh_discovery_at_most_once_per_window() {
 /// The service with `fetch` as its only way to reach the provider (id `fake`, no MCP); the
 /// returned counter is the seconds its clock is ahead.
 fn app_with(fetch: Fetch) -> (Router, Arc<Auth>, Arc<AtomicU64>) {
+    app_with_limit(fetch, None)
+}
+
+fn fake_provider() -> ProviderSettings {
+    ProviderSettings {
+        id: "fake".into(),
+        name: "Fake IdP".into(),
+        issuer: ISSUER.into(),
+        client_id: "wayline".into(),
+        client_secret: None,
+        scopes: vec!["openid".into()],
+        username_claim: "preferred_username".into(),
+        groups_claim: "groups".into(),
+        roles: vec![],
+        default_role: Some(Role::Viewer),
+        require_verified_email: false,
+    }
+}
+
+/// [`app_with`], with another limit for the time one fetch of the provider may take.
+fn app_with_limit(
+    fetch: Fetch,
+    limit: Option<std::time::Duration>,
+) -> (Router, Arc<Auth>, Arc<AtomicU64>) {
     let elapsed = Arc::new(AtomicU64::new(0));
     let (start, ahead) = (std::time::Instant::now(), Arc::clone(&elapsed));
     let state = Arc::new(wayline_store::state::State::in_memory().unwrap());
     let auth = Arc::new(Auth::new(state, Settings::default()));
-    auth.set_oidc(Oidc::with_clock(
+    let oidc = Oidc::with_clock(
         OidcSettings {
             public_url: "https://dns.test".into(),
-            providers: vec![ProviderSettings {
-                id: "fake".into(),
-                name: "Fake IdP".into(),
-                issuer: ISSUER.into(),
-                client_id: "wayline".into(),
-                client_secret: None,
-                scopes: vec!["openid".into()],
-                username_claim: "preferred_username".into(),
-                groups_claim: "groups".into(),
-                roles: vec![],
-                default_role: Some(Role::Viewer),
-                require_verified_email: false,
-            }],
+            providers: vec![fake_provider()],
             mcp: None,
         },
         fetch,
         Arc::new(move || start + std::time::Duration::from_secs(ahead.load(Ordering::SeqCst))),
-    ));
+    );
+    auth.set_oidc(match limit {
+        Some(limit) => oidc.with_fetch_limit(limit),
+        None => oidc,
+    });
     auth.create_user("root", "correct horse battery", Role::Admin, false, 1)
         .unwrap();
     let app = crate::router(Arc::new(NoData), Arc::clone(&auth));
     (app, auth, elapsed)
+}
+
+/// A provider that answers like the fake one until the returned flag is set, then refuses every
+/// request; the counter is the requests that reached it.
+fn flaky_provider() -> (Fetch, Arc<AtomicUsize>, Arc<AtomicBool>) {
+    let seen = Arc::new(AtomicUsize::new(0));
+    let down = Arc::new(AtomicBool::new(false));
+    let inner = fetch(idp(Codes::default(), Arc::new(AtomicBool::new(true))));
+    let flaky: Fetch = {
+        let (seen, down) = (Arc::clone(&seen), Arc::clone(&down));
+        Arc::new(move |req: Request<Vec<u8>>| {
+            seen.fetch_add(1, Ordering::SeqCst);
+            let (inner, down) = (Arc::clone(&inner), Arc::clone(&down));
+            Box::pin(async move {
+                if down.load(Ordering::SeqCst) {
+                    return Err("connection refused".to_owned());
+                }
+                inner(req).await
+            })
+        })
+    };
+    (flaky, seen, down)
 }
 
 /// Where the browser is sent: the provider's page when it worked, the sign-in page's message when not.
@@ -1862,7 +1900,8 @@ async fn api_004_a_provider_that_is_down_is_not_asked_on_every_request() {
     let who: std::net::IpAddr = "192.168.1.10".parse().unwrap();
     let oidc = auth.oidc().unwrap();
     let told = oidc.start("fake", "/#/", who).await.unwrap_err().detail;
-    assert!(told.contains("connection refused"), "{told}");
+    assert!(told.contains("the provider did not answer"), "{told}");
+    assert!(!told.contains("connection refused"), "{told}");
     assert!(told.contains("trying again in"), "{told}");
     elapsed.fetch_add(9, Ordering::SeqCst);
     let _ = start_from(&app, "192.168.1.10", None).await;
@@ -1952,4 +1991,241 @@ async fn api_004_a_refused_start_is_noted_once_a_minute() {
         oidc.refusal_due((oidc.now)()),
         "a minute later it may be noted again"
     );
+}
+
+/// A failure text as a provider's HTTP client can make it: an address, a URL, and a lot of it.
+fn long_failure() -> String {
+    format!(
+        "connect 10.0.0.5:8443: Connection refused (os error 111); GET \
+         https://idp.internal.example/.well-known/openid-configuration?token=abc failed: {}",
+        "x".repeat(5000)
+    )
+}
+
+/// REQ: API-004 (ADR-258) — what the sign-in page says of a provider that did not answer is a short
+/// class and when the next try is: no address, no URL, no raw error text, and a bounded length.
+/// The whole cause goes to the log (see the next test).
+#[tokio::test]
+async fn api_004_the_sign_in_page_says_why_in_a_few_words() {
+    let long = long_failure();
+    let down: Fetch = Arc::new(move |_req: Request<Vec<u8>>| {
+        let why = long.clone();
+        Box::pin(async move { Err(why) })
+    });
+    let (app, auth, _elapsed) = app_with(down);
+    let first = sent_to(&start_from(&app, "192.168.1.10", None).await);
+    let who: std::net::IpAddr = "192.168.1.10".parse().unwrap();
+    let again = auth
+        .oidc()
+        .unwrap()
+        .start("fake", "/#/", who)
+        .await
+        .unwrap_err()
+        .detail;
+    assert!(first.contains("loginError="), "{first}");
+    assert!(first.len() < 600, "the redirect is {} bytes", first.len());
+    for told in [&first, &again] {
+        for leaked in [
+            "10.0.0.5",
+            "8443",
+            "http",
+            "internal.example",
+            "os%20error",
+            "os error",
+            "xxxx",
+        ] {
+            assert!(!told.contains(leaked), "{leaked} on the page: {told}");
+        }
+    }
+    assert!(
+        again.chars().count() <= 160,
+        "{} chars: {again}",
+        again.chars().count()
+    );
+    assert!(again.contains("the provider did not answer"), "{again}");
+    assert!(again.contains("trying again in"), "{again}");
+}
+
+/// REQ: API-004 (ADR-258) — a fetch that never answers ends at the limit and counts as a failed
+/// one: the gate is let go, the window starts, the page says it was too slow, and the cause for the
+/// log says it timed out.
+#[tokio::test]
+async fn api_004_a_fetch_that_never_answers_ends_and_counts_as_a_failed_one() {
+    let seen = Arc::new(AtomicUsize::new(0));
+    let stuck: Fetch = {
+        let seen = Arc::clone(&seen);
+        Arc::new(move |_req: Request<Vec<u8>>| {
+            seen.fetch_add(1, Ordering::SeqCst);
+            Box::pin(std::future::pending())
+        })
+    };
+    let (app, auth, elapsed) = app_with_limit(stuck, Some(std::time::Duration::from_millis(50)));
+    let waiting = std::time::Duration::from_secs(10);
+    let r = tokio::time::timeout(waiting, start_from(&app, "192.168.1.10", None))
+        .await
+        .expect("the request ends; the provider's silence does not hold it");
+    assert!(sent_to(&r).contains("loginError="));
+    assert_eq!(seen.load(Ordering::SeqCst), 1);
+    // The window began: the next callers are told, and the provider is not asked again.
+    let who: std::net::IpAddr = "192.168.1.10".parse().unwrap();
+    let oidc = auth.oidc().unwrap();
+    let told = tokio::time::timeout(waiting, oidc.start("fake", "/#/", who))
+        .await
+        .expect("the gate was let go")
+        .unwrap_err()
+        .detail;
+    assert!(told.contains("did not answer in time"), "{told}");
+    assert_eq!(
+        seen.load(Ordering::SeqCst),
+        1,
+        "no second try inside the window"
+    );
+    elapsed.fetch_add(10, Ordering::SeqCst);
+    let r = tokio::time::timeout(waiting, start_from(&app, "192.168.1.10", None))
+        .await
+        .expect("and the next try ends too");
+    assert!(sent_to(&r).contains("loginError="));
+    assert_eq!(seen.load(Ordering::SeqCst), 2, "a try after the window");
+}
+
+/// REQ: API-004 (ADR-258) — a fetch that panics does not hang its callers and leaves its window
+/// (the one that began when the fetch did): the provider is not asked again at once, and is asked
+/// again when the window is over.
+#[tokio::test]
+async fn api_004_a_fetch_that_panics_leaves_its_window() {
+    let seen = Arc::new(AtomicUsize::new(0));
+    let broken: Fetch = {
+        let seen = Arc::clone(&seen);
+        Arc::new(move |_req: Request<Vec<u8>>| {
+            seen.fetch_add(1, Ordering::SeqCst);
+            Box::pin(
+                async move { std::panic::resume_unwind(Box::new("the stub provider panicked")) },
+            )
+        })
+    };
+    let (app, auth, elapsed) = app_with(broken);
+    let waiting = std::time::Duration::from_secs(10);
+    let r = tokio::time::timeout(waiting, start_from(&app, "192.168.1.10", None))
+        .await
+        .expect("a panic in the fetch does not hang the request");
+    assert!(sent_to(&r).contains("loginError="));
+    assert_eq!(seen.load(Ordering::SeqCst), 1);
+    let who: std::net::IpAddr = "192.168.1.10".parse().unwrap();
+    let told = auth
+        .oidc()
+        .unwrap()
+        .start("fake", "/#/", who)
+        .await
+        .unwrap_err()
+        .detail;
+    assert!(told.contains("trying again in"), "{told}");
+    assert_eq!(
+        seen.load(Ordering::SeqCst),
+        1,
+        "the window began with the fetch"
+    );
+    elapsed.fetch_add(9, Ordering::SeqCst);
+    let _ = start_from(&app, "192.168.1.10", None).await;
+    assert_eq!(seen.load(Ordering::SeqCst), 1, "not at 9 s");
+    elapsed.fetch_add(1, Ordering::SeqCst);
+    let _ = start_from(&app, "192.168.1.10", None).await;
+    assert_eq!(seen.load(Ordering::SeqCst), 2, "a try at 10 s");
+}
+
+/// REQ: API-004 (ADR-258) — a held document keeps serving while the provider is down, but only until
+/// a day after its hour is over; after that the caller is told, as with nothing held.
+#[tokio::test]
+async fn api_004_a_held_document_is_served_for_a_day_past_its_hour_and_no_longer() {
+    let (flaky, seen, down) = flaky_provider();
+    let (app, _auth, elapsed) = app_with(flaky);
+    let told = |r: &axum::http::Response<Body>| sent_to(r).contains("loginError=");
+    assert!(!told(&start_from(&app, "192.168.1.10", None).await));
+    down.store(true, Ordering::SeqCst);
+    // Just inside the cap (an hour and a day): a try is made, it fails, the document serves.
+    elapsed.fetch_add(3600 + 24 * 3600 - 10, Ordering::SeqCst);
+    let before = seen.load(Ordering::SeqCst);
+    assert!(!told(&start_from(&app, "192.168.1.10", None).await));
+    assert_eq!(seen.load(Ordering::SeqCst), before + 1, "one try");
+    elapsed.fetch_add(9, Ordering::SeqCst);
+    assert!(
+        !told(&start_from(&app, "192.168.1.10", None).await),
+        "still held at 1 s inside the cap"
+    );
+    assert_eq!(seen.load(Ordering::SeqCst), before + 1, "inside its window");
+    // Past it, nothing is served: the caller gets the error, and the provider is asked again once
+    // the short wait for the case of nothing held is over.
+    elapsed.fetch_add(2, Ordering::SeqCst);
+    assert!(
+        told(&start_from(&app, "192.168.1.10", None).await),
+        "past the cap"
+    );
+    assert_eq!(seen.load(Ordering::SeqCst), before + 2, "asked again");
+    // The provider comes back: signing in works again.
+    down.store(false, Ordering::SeqCst);
+    elapsed.fetch_add(10, Ordering::SeqCst);
+    assert!(!told(&start_from(&app, "192.168.1.10", None).await));
+}
+
+/// REQ: API-004 (ADR-258) — a loopback address in `X-Forwarded-For` from a peer that is not a listed
+/// proxy is not believed: the peer is counted and capped like any other client.
+#[tokio::test]
+async fn api_004_a_forwarded_loopback_address_from_an_untrusted_peer_is_counted() {
+    let h = harness(Settings::default());
+    for _ in 0..20 {
+        let r = start_from(&h.app, "192.168.1.50", Some("127.0.0.1")).await;
+        assert_eq!(r.status(), StatusCode::FOUND);
+    }
+    let r = start_from(&h.app, "192.168.1.50", Some("127.0.0.1")).await;
+    assert_eq!(r.status(), StatusCode::TOO_MANY_REQUESTS);
+}
+
+/// REQ: API-004 (ADR-258) — a failed fetch keeps its whole cause for the log (the line that is
+/// logged carries it) and gives the page a fixed class by what went wrong: nothing came back, the
+/// answer was not a discovery document, an HTTP status was an error.
+#[tokio::test]
+async fn api_004_the_cause_of_a_failed_fetch_goes_to_the_log_and_has_a_class() {
+    let clock: super::Clock = Arc::new(std::time::Instant::now);
+    let provider = fake_provider();
+    let long = long_failure();
+    let silent: Fetch = {
+        let long = long.clone();
+        Arc::new(move |_req: Request<Vec<u8>>| {
+            let why = long.clone();
+            Box::pin(async move { Err(why) })
+        })
+    };
+    let f = super::fetch_provider(&silent, &clock, &provider)
+        .await
+        .unwrap_err();
+    assert_eq!(f.class, "the provider did not answer");
+    assert!(
+        f.cause.contains(&long),
+        "the whole text is kept: {}",
+        f.cause
+    );
+    let line = super::failure_note("fake", &f, std::time::Duration::from_secs(10));
+    assert!(line.contains(&long) && line.contains("`fake`"), "{line}");
+    assert!(line.contains("10 s"), "{line}");
+    // An answer that is not a discovery document, and one that is an error status.
+    for (status, body) in [
+        (200_u16, b"<html>not json</html>".to_vec()),
+        (404, b"{}".to_vec()),
+    ] {
+        let odd: Fetch = Arc::new(move |_req: Request<Vec<u8>>| {
+            let body = body.clone();
+            Box::pin(async move {
+                Ok(axum::http::Response::builder()
+                    .status(status)
+                    .body(body)
+                    .unwrap())
+            })
+        });
+        let f = super::fetch_provider(&odd, &clock, &provider)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            f.class, "the provider's answer was not understood",
+            "{status}"
+        );
+    }
 }
