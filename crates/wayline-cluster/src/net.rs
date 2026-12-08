@@ -1848,12 +1848,12 @@ impl Cluster {
     /// Returns the line it wrote, or `None` when none was due.
     fn rpc_refused(&self, lane: RpcLane) -> Option<String> {
         let n = self.rpc_busy.record(lane, lines_ms())?;
-        let line = format!(
+        let said = format!(
             "cluster: answered {n} request(s) in the {} lane \"busy\" since the last such line, because its places on a stream or on this node were all taken (counted in wayline_cluster_rpc_busy_total; logged at most once a minute)",
             lane.label()
         );
-        warn!(lane = lane.label(), refused = n, "{line}");
-        Some(line)
+        warn!(lane = lane.label(), refused = n, "{said}");
+        Some(said)
     }
 
     /// REQ: CLU-001, CLU-009 (T10.7) — whether another join may be accepted now: at most
