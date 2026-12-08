@@ -1335,6 +1335,13 @@
       "description": "Client identification (`spec/03` §3 step 2).",
       "type": "object",
       "properties": {
+        "dhcp_push_sources": {
+          "description": "REQ: FLT-006, API-010, T8.2 (ADR-248) — the names of the DHCP servers on other hosts\n(`POST /api/v1/dhcp/leases`, its `source`) whose MAC addresses may identify devices, like\nthe MACs a `[[router]]` reports (`router_macs` must be on too). A pushed host name always\nnames a device; a source not listed here never identifies one by its MACs (the push says\nso: `identifies: false`). Each name is 1 to 64 of letters, digits, `.`, `_` and `-`; at\nmost 8 names. Empty (the default) = no pushed MAC identifies anything. The cluster shares\nit, and it is not written while it is empty: set it only once every node runs this\nversion (an older node refuses the key).",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
         "infrastructure": {
           "description": "Addresses that are infrastructure, not devices: Kubernetes node and pod networks, a\nDocker bridge, a forwarding router. When > 90% of queries come from ≤ 3 of them, the\nUI warns that client IPs appear masked (OPS-003). Loopback, this host's default\ngateways, and `WAYLINE_NODE_IPS` (set by the Helm chart) are always included.",
           "type": "array",

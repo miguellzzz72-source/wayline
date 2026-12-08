@@ -37,6 +37,24 @@ impl Backend for Fake {
     fn now_unix_seconds(&self) -> u64 {
         NOW
     }
+    fn dhcp_leases_push(
+        &self,
+        push: crate::model::DhcpLeasePush,
+    ) -> Result<crate::model::DhcpLeasePushed, Problem> {
+        self.seen
+            .lock()
+            .unwrap()
+            .push(format!("dhcp_push {}", push.source));
+        Ok(crate::model::DhcpLeasePushed {
+            accepted: push.leases.len(),
+            source: push.source,
+            skipped_expired: 0,
+            skipped_unusable: 0,
+            identifies: false,
+            // The first push of a source differs from nothing; a repeat does not.
+            changed: !push.leases.is_empty(),
+        })
+    }
     // REQ: FLT-017 — the map rule writes reach the backend as managed writes.
     fn write_managed(
         &self,
@@ -5246,4 +5264,230 @@ fn agt_001_plan_update_group_takes_nodes_and_explain_a_site() {
     )
     .unwrap();
     assert!(calls[0].1.contains("site=home2"), "{calls:?}");
+}
+
+/// `POST /api/v1/dhcp/leases` with `bearer` (none: unauthenticated) and a raw body.
+fn dhcp_push(bearer: Option<&str>, body: &str) -> Request<Body> {
+    let mut r = Request::post("/api/v1/dhcp/leases").header("content-type", "application/json");
+    if let Some(b) = bearer {
+        r = r.header("authorization", format!("Bearer {b}"));
+    }
+    r.body(Body::from(body.to_owned())).unwrap()
+}
+
+// REQ: T8.2, API-010 (ADR-248) — pushing leases needs the operator role (a viewer, an agent
+// without the `dhcp:push` scope and a caller with no credentials are refused), reaches the
+// backend, is audited as `dhcp.push` only when it changed the set, and a body that isn't valid
+// JSON, names an unknown field or is over the limit is a 400.
+#[tokio::test]
+async fn api_010_dhcp_lease_push_is_for_operators_and_audited() {
+    let (app, fake) = app();
+    let good =
+        r#"{"source":"dnsmasq-main","leases":[{"mac":"aa:bb:cc:dd:ee:ff","ip":"192.168.1.20"}]}"#;
+    let viewer = user_token(&app, "vic", auth::Role::Viewer);
+    let operator = user_token(&app, "olga", auth::Role::Operator);
+    let agent = agent_token(
+        &app,
+        "pusher",
+        &["config:write:*", "ops:cache", "config:read"],
+    )
+    .await;
+
+    let (s, _, _) = send(&app, dhcp_push(None, good)).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+    let (s, _, _) = send(&app, dhcp_push(Some(&viewer), good)).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "a viewer can't");
+    let (s, _, _) = send(&app, dhcp_push(Some(&agent), good)).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "no agent scope names the path");
+    assert!(
+        fake.seen.lock().unwrap().is_empty(),
+        "refused calls never reach the backend"
+    );
+
+    for bad in [
+        "{not json",
+        r#"{"source":"x","leases":[],"extra":1}"#,
+        r#"{"source":"x","leases":[{"mac":"aa:bb:cc:dd:ee:ff","ip":"1.2.3.4","bogus":1}]}"#,
+        r#"{"leases":[]}"#,
+    ] {
+        let (s, _, v) = send(&app, dhcp_push(Some(&operator), bad)).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{bad}: {v}");
+    }
+    assert!(fake.seen.lock().unwrap().is_empty());
+
+    let (s, _, v) = send(&app, dhcp_push(Some(&operator), good)).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(
+        (
+            v["source"].as_str(),
+            v["accepted"].as_u64(),
+            v["skippedExpired"].as_u64()
+        ),
+        (Some("dnsmasq-main"), Some(1), Some(0))
+    );
+    assert_eq!(*fake.seen.lock().unwrap(), ["dhcp_push dnsmasq-main"]);
+    let audit = app
+        .auth
+        .state()
+        .audit_page(None, 10, Some("dhcp.push"), None)
+        .unwrap();
+    assert_eq!(audit.len(), 1, "{audit:?}");
+    assert_eq!(audit[0].target, "dnsmasq-main");
+    assert!(audit[0].detail.contains("\"accepted\":1"), "{audit:?}");
+    assert!(
+        audit[0].detail.contains("\"identifies\":false"),
+        "{audit:?}"
+    );
+
+    // One byte over the body limit is a 400 and never reaches the backend.
+    let before = fake.seen.lock().unwrap().len();
+    let pad = " ".repeat(crate::dhcp_api::MAX_PUSH_BODY);
+    let (s, _, v) = send(&app, dhcp_push(Some(&operator), &format!("{good}{pad}"))).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    assert_eq!(fake.seen.lock().unwrap().len(), before);
+}
+
+// REQ: T8.2, API-010, AGT-004 (ADR-248) — a token that holds only `dhcp:push` pushes (with a reason),
+// is attributed as `agent:<name>` in the audit log, a push that does not change the set is not
+// audited, and the same token is refused on every other route it tries, a push with no reason, and
+// when agents are switched off. A user's `write` token or an operator's session still pushes.
+#[tokio::test]
+async fn agt_004_the_dhcp_push_scope_pushes_and_nothing_else() {
+    let (app, fake) = app();
+    let good =
+        r#"{"source":"dnsmasq-main","leases":[{"mac":"aa:bb:cc:dd:ee:ff","ip":"192.168.1.20"}]}"#;
+    let pusher = agent_token(&app, "dhcp-host", &["dhcp:push"]).await;
+    let with_reason = |bearer: &str, why: Option<&str>| {
+        let mut r = Request::post("/api/v1/dhcp/leases")
+            .header("content-type", "application/json")
+            .header("authorization", format!("Bearer {bearer}"));
+        if let Some(w) = why {
+            r = r.header("x-wayline-reason", w);
+        }
+        r.body(Body::from(good.to_owned())).unwrap()
+    };
+    let (s, _, v) = send(&app, with_reason(&pusher, None)).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "an agent says why: {v}");
+    assert!(fake.seen.lock().unwrap().is_empty());
+    let (s, _, v) = send(&app, with_reason(&pusher, Some("lease event"))).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(*fake.seen.lock().unwrap(), ["dhcp_push dnsmasq-main"]);
+    let audit = app
+        .auth
+        .state()
+        .audit_page(None, 10, Some("dhcp.push"), None)
+        .unwrap();
+    assert_eq!(audit.len(), 1, "{audit:?}");
+    assert!(
+        audit[0].actor.starts_with("agent:dhcp-host (owner: "),
+        "{audit:?}"
+    );
+    assert_eq!(audit[0].actor_kind, "agent");
+    assert_eq!(audit[0].reason.as_deref(), Some("lease event"));
+    assert_eq!(audit[0].target, "dnsmasq-main");
+    // An empty push of a source that holds nothing changes nothing: no audit row.
+    let empty = |bearer: &str| {
+        Request::post("/api/v1/dhcp/leases")
+            .header("content-type", "application/json")
+            .header("authorization", format!("Bearer {bearer}"))
+            .header("x-wayline-reason", "lease event")
+            .body(Body::from(r#"{"source":"gone","leases":[]}"#.to_owned()))
+            .unwrap()
+    };
+    let (s, _, v) = send(&app, empty(&pusher)).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let audit = app
+        .auth
+        .state()
+        .audit_page(None, 10, Some("dhcp.push"), None)
+        .unwrap();
+    assert_eq!(
+        audit.len(),
+        1,
+        "an unchanged push is not audited: {audit:?}"
+    );
+
+    // Everything else is refused for this token, whatever its method.
+    for (method, uri) in [
+        ("GET", "/api/v1/stats/summary"),
+        ("GET", "/api/v1/queries"),
+        ("GET", "/api/v1/clients"),
+        ("GET", "/api/v1/dhcp/leases"),
+        ("GET", "/api/v1/config/entries"),
+        ("PUT", "/api/v1/clients/tv"),
+        ("PUT", "/api/v1/records/nas.lan"),
+        ("DELETE", "/api/v1/clients/tv"),
+        ("POST", "/api/v1/cache/flush"),
+        ("POST", "/api/v1/blocking/pause"),
+        ("POST", "/api/v1/cluster/promote"),
+        ("POST", "/api/v1/tokens"),
+        ("GET", "/api/v1/users"),
+    ] {
+        let r = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("authorization", format!("Bearer {pusher}"))
+            .header("content-type", "application/json")
+            .header("x-wayline-reason", "lease event")
+            .body(Body::from("{}"))
+            .unwrap();
+        let (s, _, v) = send(&app, r).await;
+        assert_eq!(s, StatusCode::FORBIDDEN, "{method} {uri}: {v}");
+    }
+
+    // Switched off with the agents.
+    app.auth.agents().set(false, 120);
+    let (s, _, v) = send(&app, with_reason(&pusher, Some("lease event"))).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{v}");
+    app.auth.agents().set(true, 120);
+}
+
+// REQ: AGT-001, T8.2 (ADR-248) — no MCP tool takes a lease push, and a token that holds only
+// `dhcp:push` runs none of the tools: each one is refused by the REST call behind it.
+#[tokio::test]
+async fn agt_001_no_mcp_tool_pushes_leases() {
+    let (app, _) = app();
+    let pusher = agent_token(&app, "dhcp-host", &["dhcp:push"]).await;
+    let req = |method: &str, params: serde_json::Value| {
+        Request::post("/mcp")
+            .header("authorization", format!("Bearer {pusher}"))
+            .header("content-type", "application/json")
+            .header("accept", "application/json, text/event-stream")
+            .body(Body::from(
+                serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params})
+                    .to_string(),
+            ))
+            .unwrap()
+    };
+    let (_, _, v) = send(&app, req("tools/list", serde_json::json!({}))).await;
+    let tools = v["result"]["tools"].as_array().unwrap();
+    assert!(tools.len() > 20, "{v}");
+    for t in tools {
+        let text = format!("{} {}", t["name"], t["description"]).to_lowercase();
+        assert!(
+            !text.contains("dhcp") && !text.contains("lease"),
+            "a tool that names the push: {}",
+            t["name"]
+        );
+    }
+    for t in tools {
+        let name = t["name"].as_str().unwrap();
+        let (_, _, v) = send(
+            &app,
+            req(
+                "tools/call",
+                serde_json::json!({"name": name, "arguments": {}}),
+            ),
+        )
+        .await;
+        // `list_plans` reads `GET /api/v1/plans`, which every agent may call (and shows it only
+        // its own plans); it is the one tool a token with any scope runs.
+        if name == "list_plans" {
+            continue;
+        }
+        assert!(
+            v["error"].is_object() || v["result"]["isError"] == true,
+            "{name} ran with only dhcp:push: {v}"
+        );
+    }
 }

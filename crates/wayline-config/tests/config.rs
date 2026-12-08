@@ -462,6 +462,41 @@ fn flt_006_trusted_ecs_forwarders_are_hosts() {
     }
 }
 
+// REQ: FLT-006, API-010, T8.2 (ADR-248) — `[clients] dhcp_push_sources` is empty by default (no
+// pushed MAC identifies anything), takes names a push can use, and refuses a bad name, a name
+// twice, and more than eight.
+#[test]
+fn flt_006_dhcp_push_sources_are_names_a_push_can_use() {
+    let load = |list: &str| load_str(&format!("[clients]\ndhcp_push_sources = {list}\n"));
+    let off = load_str("").unwrap().config;
+    assert_eq!(off.clients.dhcp_push_sources, Vec::<String>::new());
+    let ok = load(r#"["dnsmasq-main", "ap.upstairs", "A_1"]"#)
+        .unwrap()
+        .config;
+    assert_eq!(ok.clients.dhcp_push_sources.len(), 3);
+    let bad = load(r#"["has space", "", "dnsmasq-main", "dnsmasq-main"]"#).unwrap_err();
+    assert_eq!(
+        paths(&bad),
+        [
+            "clients.dhcp_push_sources[0]",
+            "clients.dhcp_push_sources[1]",
+            "clients.dhcp_push_sources[3]"
+        ]
+    );
+    let long = format!("[\"{}\"]", "s".repeat(65));
+    assert_eq!(
+        paths(&load(&long).unwrap_err()),
+        ["clients.dhcp_push_sources[0]"]
+    );
+    let nine: Vec<String> = (0..9).map(|i| format!("\"s{i}\"")).collect();
+    assert_eq!(
+        paths(&load(&format!("[{}]", nine.join(", "))).unwrap_err()),
+        ["clients.dhcp_push_sources"]
+    );
+    let eight = &nine[..8];
+    assert!(load(&format!("[{}]", eight.join(", "))).is_ok());
+}
+
 // REQ: FLT-005 (ADR-050) — a network can belong to one group; colors are #rrggbb.
 #[test]
 fn flt_005_group_networks_validation() {

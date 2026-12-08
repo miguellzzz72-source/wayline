@@ -1251,6 +1251,8 @@ async fn ops_014_an_oauth_token_never_carries_cluster_upgrade() {
     let offered = meta["scopes_supported"].as_array().unwrap();
     assert!(offered.contains(&"cluster:admin".into()), "{meta}");
     assert!(!offered.contains(&"cluster:upgrade".into()), "{meta}");
+    // REQ: T8.2, API-010 (ADR-248) — nor the credential of a DHCP host.
+    assert!(!offered.contains(&"dhcp:push".into()), "{meta}");
     h.auth
         .state()
         .create_oidc_user("carol", "admin", "fake", "sub-carol", 1)
