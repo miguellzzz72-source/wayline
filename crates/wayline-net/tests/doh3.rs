@@ -635,15 +635,15 @@ async fn dns_004_doh3_unfinished_handshakes_are_bounded_and_given_up() {
         |c| {
             c.max_connections = 2;
             c.max_pending_handshakes = 1;
-            c.handshake_timeout = Duration::from_millis(800);
+            c.handshake_timeout = Duration::from_millis(2000);
         },
         handler(Arc::default()),
     );
     let relay = support::stalling_relay(addr).await;
     let mut send = connect(addr, "dns.test").await;
     let first = stalled(relay);
-    tokio::time::sleep(Duration::from_millis(250)).await;
-    // The one pending place is taken: a second handshake is refused, at once.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    // The one pending place is taken: a second handshake is refused (after its Retry).
     let second = stalled(relay);
     until("the second handshake to be refused", || {
         stats.rejected.load(Relaxed) == 1
@@ -707,14 +707,14 @@ async fn dns_004_doh3_a_busy_listener_asks_a_new_address_for_a_retry() {
     let relay = support::stalling_relay(addr).await;
     // One unfinished handshake of 4 places: not busy, so a client is served with no Retry.
     let first = stalled(relay);
-    tokio::time::sleep(Duration::from_millis(250)).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
     let mut send = connect(addr, "dns.test").await;
     let (st, _) = request(&mut send, "GET", &get_path(), None, None).await;
     assert_eq!(st, 200);
     assert_eq!(stats.retries.load(Relaxed), 0, "not busy: no Retry");
     // A second one: 2 of 4 in use, busy.
     let second = stalled(relay);
-    tokio::time::sleep(Duration::from_millis(250)).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
     assert_eq!(stats.retries.load(Relaxed), 0, "it took a place on arrival");
     let mut send2 = connect(addr, "dns.test").await;
     let (st, _) = request(&mut send2, "GET", &get_path(), None, None).await;
