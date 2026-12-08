@@ -99,7 +99,8 @@ impl RateLimiter {
     }
 
     /// [`RateLimiter::new`] with the seed of the shard choice given: the same seed puts the same
-    /// addresses in the same shards (tests and benchmarks use a fixed one), another seed does not.
+    /// addresses in the same shards (the memory test uses a fixed one; the other tests and the
+    /// benchmark use `new` and so draw their own), another seed does not.
     pub fn with_seed(cfg: &RateLimitConfig, seed: u64) -> Option<Self> {
         if !cfg.enabled || cfg.queries == 0 || cfg.window_secs == 0 {
             return None;
