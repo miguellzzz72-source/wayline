@@ -3429,66 +3429,50 @@ impl Backend for ApiBackend {
         v
     }
 
-    // REQ: T8.2 (issue 150) — a DHCP server on another host pushes its leases.
+    // REQ: T8.2, API-010, FLT-006 (ADR-248) — a DHCP server on another host pushes its leases.
     fn dhcp_leases_push(
         &self,
         push: wayline_api::model::DhcpLeasePush,
     ) -> Result<wayline_api::model::DhcpLeasePushed, Problem> {
-        use crate::identify::oui::parse_mac;
-        const MAX_LEASES: usize = 4096;
-        let bad = |m: String| Problem::invalid(m);
-        let s = &push.source;
-        if s.is_empty()
-            || s.len() > 64
-            || !s
-                .bytes()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-'))
-        {
-            return Err(bad(
-                "`source`: 1 to 64 of letters, digits, `.`, `_`, `-`".to_owned()
+        use crate::routers::{Refused, check_push, pushed::MAX_ENTRIES, pushed::MAX_SOURCES};
+        if !wayline_config::valid_push_source(&push.source) {
+            return Err(Problem::invalid(
+                "`source`: 1 to 64 of letters, digits, `.`, `_`, `-`",
             ));
         }
-        if push.leases.len() > MAX_LEASES {
-            return Err(bad(format!("`leases`: at most {MAX_LEASES}")));
-        }
-        let now = self.now_unix_seconds();
-        let (mut seen, mut skipped) = (Vec::new(), 0);
-        for (i, l) in push.leases.iter().enumerate() {
-            let ip: std::net::Ipv4Addr =
-                l.ip.parse()
-                    .map_err(|_| bad(format!("`leases[{i}].ip`: not an IPv4 address")))?;
-            if parse_mac(&l.mac).is_none() {
-                return Err(bad(format!("`leases[{i}].mac`: not a MAC address")));
-            }
-            let name = l
-                .hostname
-                .as_deref()
-                .map(str::trim)
-                .filter(|h| !h.is_empty() && *h != "*");
-            if let Some(h) = name
-                && (h.len() > 253 || h.chars().any(char::is_control))
-            {
-                return Err(bad(format!(
-                    "`leases[{i}].hostname`: too long or has control characters"
-                )));
-            }
-            if l.expires_unix_seconds != 0 && l.expires_unix_seconds <= now {
-                skipped += 1;
-                continue;
-            }
-            seen.push((l.mac.clone(), ip, name.map(str::to_owned)));
-        }
-        let accepted = seen.len();
-        self.src
+        let now = std::time::Instant::now();
+        let checked = check_push(&push.leases, self.now_unix_seconds(), now)?;
+        let accepted = checked.rows.len();
+        let changed = self
+            .src
             .pipeline
             .pushed_leases
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .replace(&push.source, seen, std::time::Instant::now());
+            .replace(&push.source, checked.rows, now)
+            .map_err(|why| match why {
+                Refused::Sources => Problem::invalid(format!(
+                    "`source`: at most {MAX_SOURCES} sources hold leases at once; push an empty list for one of them first"
+                )),
+                Refused::Entries { elsewhere } => Problem::invalid(format!(
+                    "`leases`: at most {MAX_ENTRIES} entries across all sources ({elsewhere} are held by the other sources)"
+                )),
+            })?;
+        let identifies = self
+            .src
+            .config
+            .load()
+            .clients
+            .dhcp_push_sources
+            .iter()
+            .any(|s| *s == push.source);
         Ok(wayline_api::model::DhcpLeasePushed {
             source: push.source,
             accepted,
-            skipped_expired: skipped,
+            skipped_expired: checked.skipped_expired,
+            skipped_unusable: checked.skipped_unusable,
+            identifies,
+            changed,
         })
     }
 

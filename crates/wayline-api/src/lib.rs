@@ -1266,8 +1266,8 @@ fn rest_router(backend: Shared, auth: Arc<auth::Auth>) -> Router {
             blocking_api::write_routes(Arc::clone(&backend), Arc::clone(&auth))
                 .route_layer(from_fn(auth::routes::require_operator)),
         )
-        // REQ: T8.2 (issue 150) — a DHCP server on another host pushes its leases: operator
-        // (never for agents: no scope names it).
+        // REQ: T8.2 (ADR-248) — a DHCP server on another host pushes its leases: operator, or an
+        // agent-kind token with the `dhcp:push` scope (which allows nothing else).
         .merge(
             dhcp_api::write_routes(Arc::clone(&backend), Arc::clone(&auth))
                 .route_layer(from_fn(auth::routes::require_operator)),
