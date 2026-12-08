@@ -3458,13 +3458,11 @@ impl Backend for ApiBackend {
                     "`leases`: at most {MAX_ENTRIES} entries across all sources ({elsewhere} are held by the other sources)"
                 )),
             })?;
-        let identifies = self
-            .src
-            .config
-            .load()
-            .clients
-            .dhcp_push_sources
-            .contains(&push.source);
+        // REQ: API-010, FLT-006 (ADR-248) — what will really happen: a listed source's MACs
+        // identify devices only while `[clients] router_macs` is on.
+        let config = self.src.config.load();
+        let identifies =
+            config.clients.router_macs && config.clients.dhcp_push_sources.contains(&push.source);
         Ok(wayline_api::model::DhcpLeasePushed {
             source: push.source,
             accepted,
