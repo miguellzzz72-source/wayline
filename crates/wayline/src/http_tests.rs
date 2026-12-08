@@ -195,6 +195,54 @@ async fn ops_010_readyz_reasons_and_metrics() {
     );
 }
 
+/// REQ: FLT-017, CLU-009, OPS-006 (ADR-249) — `/readyz` over HTTP is 503 `workloads_pending`
+/// while a resolver pod waits for the workload table (the startup view ignores it, so the
+/// kubelet never restarts the pod for it), and 200 once the wait is cleared.
+#[tokio::test]
+async fn flt_017_readyz_says_workloads_pending_and_the_startup_view_ignores_it() {
+    use tower::ServiceExt as _;
+    let mut src = sources();
+    src.readiness = Arc::new(crate::readiness::Readiness::new(true));
+    src.allowed = vec![wayline_config::Cidr::parse("127.0.0.0/8").unwrap()];
+    let src = Arc::new(src);
+    let get = |path: &'static str| {
+        let app = router(Arc::clone(&src));
+        async move {
+            let req = axum::http::Request::builder()
+                .uri(path)
+                .extension(axum::extract::ConnectInfo(std::net::SocketAddr::from((
+                    [127, 0, 0, 1],
+                    40000,
+                ))))
+                .body(axum::body::Body::empty())
+                .unwrap();
+            let r = app.oneshot(req).await.unwrap();
+            let status = r.status().as_u16();
+            let body = axum::body::to_bytes(r.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            (status, String::from_utf8(body.to_vec()).unwrap())
+        }
+    };
+    src.readiness.set_bound();
+    src.readiness.set_workloads_pending();
+    src.readiness.set_synced();
+    assert_eq!(
+        get("/readyz").await,
+        (
+            503,
+            "{\"ready\":false,\"reason\":\"workloads_pending\"}\n".into()
+        )
+    );
+    assert_eq!(
+        get("/readyz?startup=1").await.0,
+        200,
+        "the startup probe ignores the wait"
+    );
+    assert!(src.readiness.clear_workloads_pending());
+    assert_eq!(get("/readyz").await, (200, "{\"ready\":true}\n".into()));
+}
+
 /// REQ: OBS-017 (T11.6) — `/metrics` answers OpenMetrics (ending in `# EOF`) to a scraper
 /// that asks for it, the Prometheus text format otherwise or with `exemplars = false`.
 #[tokio::test]
