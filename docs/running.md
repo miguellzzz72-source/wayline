@@ -2808,7 +2808,6 @@ path = "wayline/shared.toml"             # the shared settings, in Wayline's for
   or `100755` (the two modes Git writes today). A symbolic link, a submodule, or any other entry
   in its place, as the last part of the path or on the way to it, is refused, and the cluster
   stays on the last good commit.
-- **Plugin upstreams in the file** (`exec://`, `unix://`, or with `args`) run on the node that fetches it, as they do from its config files. The other nodes run them only when their own configuration has `[cluster] accept_shared_plugins = true`; without it they leave them out and apply the rest (see [Plugin upstreams](#plugin-upstreams)).
 - **Plugin upstreams in the file** (`exec://`, `unix://`, or with `args`) run on the node that fetches it, as they do from its config files. The other nodes run them only when their own file defines the same upstream or their configuration has `[cluster] accept_shared_plugins = true`; otherwise they leave them out and apply the rest (see [Plugin upstreams](#plugin-upstreams)).
 
 **Where configuration comes from (config authority).**
