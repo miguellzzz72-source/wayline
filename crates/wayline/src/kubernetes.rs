@@ -1870,15 +1870,16 @@ pub(crate) async fn await_table(src: &crate::http::Sources) {
     let since = now_s();
     let until = tokio::time::Instant::now() + TABLE_WAIT;
     while src.readiness.workloads_pending() {
+        // `[kubernetes]` turned off by a reload (the task that follows the configuration
+        // notices only on its next tick, or not at all in its first second): no table is
+        // wanted, so the wait ends now and none is missing.
+        if !wanted(&src.config.load()) {
+            src.readiness.clear_workloads_pending();
+            return;
+        }
         if tokio::time::Instant::now() >= until {
             let kube = &src.pipeline.kube;
             if src.readiness.clear_workloads_pending() {
-                // `[kubernetes]` turned off by a reload before the task that follows the
-                // configuration noticed (it ticks every second): no table is wanted, so none
-                // is missing.
-                if !wanted(&src.config.load()) {
-                    return;
-                }
                 kube.missing_since_s.store(since.max(1), Ordering::SeqCst);
                 // A table that came meanwhile (`table_arrived` sets this before it reads the
                 // condition): none missing.
