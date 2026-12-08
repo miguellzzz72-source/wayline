@@ -309,6 +309,9 @@ fn clu_005_the_node_it_joined_through_counts_only_while_the_node_has_no_registry
 struct Run {
     won_at: Option<u64>,
     refused: Vec<String>,
+    /// Each time the election was won (simulated ms), and whether the elector still led right
+    /// after `elected` took the win up.
+    wins: Vec<(u64, Option<u64>)>,
 }
 
 /// Runs `primary`'s election on a simulated clock, 250 ms a tick from `from_ms` to `until_ms`. Each
@@ -325,6 +328,7 @@ fn run_election(
     let mut run = Run {
         won_at: None,
         refused: Vec::new(),
+        wins: Vec::new(),
     };
     let mut now = from_ms;
     while now <= until_ms {
@@ -345,6 +349,13 @@ fn run_election(
                     Out::Elected { epoch } => {
                         elected(primary, &id, epoch);
                         run.won_at.get_or_insert(now);
+                        let leads = primary
+                            .election
+                            .lock()
+                            .unwrap()
+                            .as_ref()
+                            .and_then(Elector::leading);
+                        run.wins.push((now, leads));
                     }
                     Out::StepDown { .. } | Out::Persist => {}
                 }
@@ -581,4 +592,55 @@ fn clu_005_a_vote_answer_follows_the_clock_it_is_given() {
     let reply = asks(&voter, &second, &second, 3, false, 1_000 + LEASE_MS + 1).unwrap();
     assert!(reply.granted, "the lease has run out: {reply:?}");
     assert_eq!(voted_for(&voter), (3, second));
+}
+
+// REQ: CLU-005 (ADR-252) — a node that wins an election but can't store the role it won (its
+// `cluster.json` can't be written) steps down instead of renewing a lease it can't use, and doesn't
+// stand again at once: the wait before its next try doubles each time, so the other voters can
+// elect a node that can. Here the role file is a directory, which no write gets past (not even
+// root's). When the disk heals, the node is elected and publishes.
+#[test]
+fn clu_005_a_winner_that_cannot_store_its_role_steps_down_and_waits_before_standing_again() {
+    let (dirs, primary, eligible, witness) = trio(true);
+    primary.save_failover("auto").unwrap();
+    let pc = Cluster::new(primary.reload(), "0.1.0");
+    let role_file = pc.identity.dir.join("cluster.json");
+    std::fs::remove_file(&role_file).unwrap();
+    std::fs::create_dir(&role_file).unwrap();
+    let before = pc.role();
+
+    let run = run_election(&pc, &[&eligible, &witness], 1_000, 121_000);
+    assert!(
+        (2..=3).contains(&run.wins.len()),
+        "it stands again after a wait, but not every few seconds: {:?}",
+        run.wins
+    );
+    for (at, leads) in &run.wins {
+        assert_eq!(
+            *leads, None,
+            "the win at {at} ms: the elector still leads a role it couldn't store"
+        );
+    }
+    let gap = |i: usize| run.wins[i].0 - run.wins[i - 1].0;
+    assert!(gap(1) >= 30_000, "the first wait: {} ms", gap(1));
+    if run.wins.len() == 3 {
+        assert!(gap(2) >= 60_000, "the second wait: {} ms", gap(2));
+    }
+    assert_eq!(pc.role(), before, "no won epoch was stored");
+    assert!(
+        pc.failover_view().leading.is_none(),
+        "the Cluster page doesn't show a lease it isn't renewing"
+    );
+
+    // The disk is writable again: the next try is elected and publishes.
+    std::fs::remove_dir(&role_file).unwrap();
+    let run = run_election(&pc, &[&eligible, &witness], 121_250, 500_000);
+    assert!(run.won_at.is_some(), "not elected after the disk healed");
+    assert!(
+        pc.role().1 > before.1,
+        "the epoch it won is stored: {:?} after {before:?}",
+        pc.role()
+    );
+    assert!(pc.may_publish(), "it publishes once it holds the lease");
+    drop(dirs);
 }
