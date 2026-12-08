@@ -3207,3 +3207,55 @@ fn dns_001_listener_interface_validation_and_serialization() {
         "{unix_iface:?}"
     );
 }
+
+/// REQ: CLU-003 (ADR-253) — `cluster.git.repo` may be plain `http://` only when the host is
+/// exactly this machine (`127.0.0.1`, `localhost` or `[::1]`, with an optional port): a longer
+/// name that starts the same way, or a name after user information, needs https.
+#[test]
+fn clu_003_plain_http_for_the_git_repo_is_for_this_machine_only() {
+    let load = |repo: &str| {
+        load_str(&format!(
+            "[cluster.git]\nrepo = \"{repo}\"\npath = \"wayline/shared.toml\"\n"
+        ))
+    };
+    for ok in [
+        "https://git.example/me/homelab",
+        "https://localhost.example/me/homelab",
+        "http://127.0.0.1",
+        "http://127.0.0.1/me/homelab",
+        "http://127.0.0.1:3000/me/homelab",
+        "http://localhost",
+        "http://localhost:8080/r.git",
+        "http://[::1]/r",
+        "http://[::1]:3000/r",
+    ] {
+        assert!(load(ok).is_ok(), "{ok} should be accepted");
+    }
+    for bad in [
+        "http://git.example/me/homelab",
+        "http://localhost.example/r",
+        "http://127.0.0.1.example/r",
+        "http://127.0.0.10/r",
+        "http://localhost@git.example/r",
+        "http://127.0.0.1:80@git.example/r",
+        "http://127.0.0.1@git.example/",
+        "http://user:pw@localhost/r",
+        "http://[::1]@git.example/r",
+        "http://[::1].example/r",
+        "http://[::2]/r",
+        "http://localhost:/r",
+        "http://localhost:99999/r",
+        "http://localhost:80x/r",
+        "http://localhost?x=1",
+        "http://localhost#x",
+        "http://",
+        "ftp://localhost/r",
+    ] {
+        let errs = load(bad).unwrap_err();
+        assert_eq!(
+            paths(&errs),
+            ["cluster.git.repo"],
+            "{bad} should be refused"
+        );
+    }
+}
