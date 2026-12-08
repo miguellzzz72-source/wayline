@@ -1504,6 +1504,7 @@ Wayline reads your router's client list so devices show up by name. For a device
 - Before going back to an earlier version, remove the FRITZ!Box entry: an older node doesn't start with it in its own file, and an older replica takes no further shared change until it is upgraded.
 - In a cluster, upgrade every node before adding a MikroTik router: `[[router]]` is shared, and a node on an earlier version refuses a shared configuration with `type = "mikrotik"` (it keeps serving the last one it had). Remove it before going back to an earlier version: an older node with it in its own file doesn't start, and an older replica takes no further shared change until it is upgraded.
 - Not on the list? [Open an issue](https://github.com/miguellzzz72-source/wayline/issues) naming the router you use. A router type only reads the router's client list, so each one is small.
+- **A DHCP server Wayline can't read** (a `dnsmasq` on another host) pushes its leases instead: `POST /api/v1/dhcp/leases` with the whole lease list and a `source` name replaces that source's last set (an hour without a push forgets it). It needs an operator token (agent tokens can't), and the names are held on the node that gets the push. A router's row wins an address from a pushed one. A script for `dnsmasq`'s lease file is in [OpenWrt](openwrt.md#pushing-leases-from-another-host).
 
 The next section, [Names from your router](#names-from-your-router-unifi-opnsense-mikrotik-fritzbox), covers each type in full.
 
