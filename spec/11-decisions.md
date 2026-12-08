@@ -5284,3 +5284,43 @@ REQ: FLT-017, CLU-009, OPS-006, OBS-015.
 **Checks that pin the decision:** `dns_014_the_table_stays_within_its_cap`, `dns_014_a_limited_client_stays_limited_in_a_full_shard`, `dns_014_the_longest_idle_client_is_the_one_dropped`, `dns_014_clients_a_full_shard_has_no_room_for_share_one_limit`, `dns_014_a_few_clients_are_counted_exactly`, `dns_014_a_fixed_seed_picks_the_same_shards`, `dns_014_another_seed_spreads_the_same_addresses_differently`, `dns_014_addresses_that_share_a_shard_under_one_seed_do_not_under_another`, `dns_014_every_seed_uses_the_shards_about_evenly`, `dns_014_each_limiter_draws_its_own_seed` (the unit tests in `ratelimit.rs`), `dns_014_a_full_table_allocates_nothing_per_query` and `dns_014_the_table_memory_is_bounded` (`crates/wayline-policy/tests/ratelimit_alloc.rs`), and the `ratelimit` benchmark of `wayline-policy`.
 
 REQ: DNS-014, NFR-001.
+
+## ADR-253 — A Git source's pack is read within a size budget (Proposed)
+
+**Context:** Base `83d7c640`. The Git source (ADR-049, `wayline-git`) fetches a pack from the repository and inflates it in memory. Until now the limits on that were set one object at a time and some were checked late:
+- `pack::read` took one per-object limit and nothing for the pack as a whole: no total for everything it inflated, and no cap on the number of objects (the header's count was read as it came).
+- `apply_delta` compared the size a delta declares with the per-object limit once, before its instructions, and compared the length it had built with that size once, after the last instruction. A copy instruction appends up to 64 KiB, so the length of the output was checked only after it had been built.
+- Every object was kept twice, once by offset (for `ofs-delta`) and once by ID, so the memory of a pack was twice its inflated size.
+- A length in a delta or an object header was read with shifts that dropped bits without a check, and an `ofs-delta` offset was built with unchecked arithmetic: a long length became a wrong number (a panic in a test build, a wrap in a release build) rather than an error.
+- The pack was read on the async runtime thread that ran the poll, so a large pack took that thread for as long as the inflating lasted; the 60 s poll deadline cannot interrupt synchronous work.
+- `cluster.git.repo` allowed plain `http://` when the text started with `http://127.0.0.1`, `http://localhost` or `http://[::1]`, so `http://localhost.example/` and `http://localhost@host.example/` were taken as this machine.
+- An object ID from `ls-refs` was not checked for its form, the commit and the file were looked up without checking the kind of the object found, and any tree entry that was not a directory was taken as a file (a link, a submodule).
+
+**Decision:**
+1. **A budget for the whole pack.** `pack::Budget` has three limits: the per-object limit as before, a total of 16 times that limit for everything the pack inflates (each object, each delta, and each delta's result), and 16,384 objects. The total is checked before an object is inflated and before a delta is applied; the count is checked from the pack header. A pack that goes past any of them is refused as a whole, with an error that names the budget. `pack::read(pack, limit)` keeps its signature and uses `Budget::for_object_limit(limit)`; `pack::read_within` takes a budget.
+   - *The factor 16* is the one the transport already uses between the size of a file and the size of the response it accepts (`max_bytes * 16`, at least 64 MiB), so the inflated pack may be as many times the per-object limit as the compressed response. With the defaults (a per-object limit of 4 MiB for the commit fetch) that is 64 MiB; the history check's limit of 1 MiB gives 16 MiB.
+   - *The count of 16,384* is above the 1,000 commits the history check reads and above what a depth-1 fetch of a small repository holds without partial clone, where the trees and files come with the commit.
+2. **A delta is checked before each instruction appends.** The running length is compared with the size the delta declares before every copy and insert, a copy range that ends outside the base (or does not fit in a `usize`) is refused, and a delta result is also limited by what is left of the pack's total.
+3. **Lengths are exact.** A length in a delta, an object header or an `ofs-delta` offset that does not fit in a `usize` is an error (`checked_shl`, `checked_mul`, `checked_add`); the same for the length prefix in an SSH signature.
+4. **One copy of each object.** The offset map holds the object's ID and the by-ID map holds the object, so the pack costs its inflated size once.
+5. **The pack is read off the runtime's worker threads.** `Transport::read_pack` reads a pack within a budget; its default runs where it is called (the tests), and the transport of the server runs it with `spawn_blocking`.
+6. **The order of the checks is as before.** The pack is read, within the budget, before the commit's signature is checked, because the signature is in the commit inside the pack.
+7. **`cluster.git.repo` over plain `http://` is for this machine only.** The URL's authority (the text up to the first `/`) must be exactly `127.0.0.1`, `localhost` or `[::1]`, with an optional `:port` of digits and no user information. Every other host needs `https://`.
+8. **Smaller checks.** An object ID from `ls-refs` must be 40 hex digits; the commit is looked up as a commit and the file as a blob; the file's mode must be `100644` or `100755`; every directory on the path must be a tree.
+
+**Alternatives considered:**
+- *A total of 4 times the per-object limit.* Enough for the commits and trees of a repository on a server with partial clone, but it would refuse a repository without it, where a shallow fetch carries the files too, that the response limit already accepts.
+- *Only the check inside `apply_delta`.* It bounds one delta, not a pack of many objects, and not the count.
+- *A shared `Arc<[u8]>` for each object.* Keeps both maps, so the lookup by offset stays independent of the ID; the offset map holding the ID is simpler and needs no new type.
+- *A thread of its own inside `wayline-git`.* It would add a dependency or a runtime to a crate that has neither; the transport already belongs to the binary, which has the runtime.
+- *Checking the signature before reading the whole pack.* The commit that carries the signature is an object in the pack; reading it first would need a second, partial parser.
+
+**Consequences:**
+- A repository whose objects inflate to more than the budget fails the poll with a message that names it, and the cluster stays on the last good commit as for any failed poll. Nothing in the configuration changes; `max_bytes` still sets the per-object limit, so a larger `max_bytes` allows a larger pack.
+- A poll holds at most the budget in memory for the objects (and the response body), and no longer a second copy of each.
+- `pack::read` and the signature of `Transport` gain nothing that a caller must implement.
+- A plain `http://` URL for a repository on another host, or one with user information, is now a configuration error that names `cluster.git.repo`.
+
+**Checks that pin the decision:** `clu_003_a_delta_cannot_grow_past_the_limit_before_it_is_checked`, `clu_003_a_copy_outside_its_base_is_refused`, `clu_003_a_length_that_does_not_fit_is_an_error`, `clu_003_a_pack_is_read_within_a_budget_for_all_its_objects`, `clu_003_a_pack_with_too_many_objects_is_refused`, `clu_003_a_delta_result_counts_against_the_pack_budget` (`crates/wayline-git/src/pack.rs`), `clu_003_only_a_regular_file_is_read` (`crates/wayline-git/tests/upload_pack.rs`) and `clu_003_plain_http_for_the_git_repo_is_for_this_machine_only` (`crates/wayline-config/tests/config.rs`).
+
+REQ: CLU-003, NFR-005.
