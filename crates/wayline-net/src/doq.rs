@@ -15,10 +15,11 @@ use std::time::Duration;
 
 use quinn::crypto::rustls::QuicServerConfig;
 use tokio::sync::{Semaphore, watch};
-use tokio::task::JoinHandle;
+use tokio::task::{JoinHandle, JoinSet};
 use tracing::debug;
 
 use crate::handler::{ClientId, QueryHandler, RequestMeta, Response, Transport};
+use crate::quic_limits::{self, Handshake};
 use crate::tls::CertStore;
 
 /// RFC 9250 §4.3 error codes.
@@ -43,6 +44,11 @@ pub struct DoqConfig {
     /// Max concurrent connections from one client address (an IPv6 /64), once its handshake
     /// proved the address; 0 = no limit (review 01 q2).
     pub max_connections_per_address: usize,
+    /// Connections that have not finished their handshake, at most this many at once; beyond it
+    /// a new one is refused. They hold no place of `max_connections`.
+    pub max_pending_handshakes: usize,
+    /// A handshake that is not done after this long is given up.
+    pub handshake_timeout: Duration,
 }
 
 impl DoqConfig {
@@ -55,6 +61,8 @@ impl DoqConfig {
             max_streams: 100,
             max_connections: 1024,
             max_connections_per_address: crate::peer_limit::DEFAULT_PER_ADDRESS,
+            max_pending_handshakes: crate::quic_limits::MAX_PENDING_HANDSHAKES,
+            handshake_timeout: crate::quic_limits::HANDSHAKE_TIMEOUT,
         }
     }
 }
@@ -70,6 +78,10 @@ pub struct DoqStats {
     pub queries: AtomicU64,
     /// Streams that broke RFC 9250 (bad length, a non-zero message ID): the connection closes.
     pub protocol_errors: AtomicU64,
+    /// Handshakes given up because they took longer than `handshake_timeout`.
+    pub handshake_timeouts: AtomicU64,
+    /// Connections closed because no stream was open on them for `idle_timeout`.
+    pub idle_closed: AtomicU64,
 }
 
 /// A running DoQ listener.
@@ -107,12 +119,10 @@ impl DoqServer {
         let (stop, rx) = watch::channel(false);
         let task = tokio::spawn(accept_loop(
             endpoint.clone(),
-            Arc::clone(&cfg.tls),
+            Arc::new(cfg.clone()),
             handler,
             Arc::clone(&stats),
             rx,
-            (cfg.max_connections, cfg.max_connections_per_address),
-            cfg.idle_timeout,
         ));
         Ok(Self {
             endpoint,
@@ -144,41 +154,61 @@ impl DoqServer {
 
 async fn accept_loop<H: QueryHandler>(
     endpoint: quinn::Endpoint,
-    certs: Arc<CertStore>,
+    cfg: Arc<DoqConfig>,
     handler: Arc<H>,
     stats: Arc<DoqStats>,
     mut stop: watch::Receiver<bool>,
-    (max_connections, max_per_address): (usize, usize),
-    read_timeout: Duration,
 ) {
-    // REQ: DNS-004 — the same cap as TCP (`spec/03` §1): a connection beyond it is refused
-    // (QUIC CONNECTION_REFUSED) instead of accepted without bound.
-    let slots = Arc::new(Semaphore::new(max_connections.max(1)));
-    let per_address = crate::peer_limit::PeerLimit::new(max_per_address);
+    // REQ: DNS-004 (ADR-259) — three bounds, one for each state of a connection (see
+    // `quic_limits`): pending handshakes have places of their own, and an established connection
+    // takes one of the `max_connections` places when its handshake is done.
+    let slots = Arc::new(Semaphore::new(cfg.max_connections.max(1)));
+    let pending = Arc::new(Semaphore::new(cfg.max_pending_handshakes.max(1)));
+    let per_address = crate::peer_limit::PeerLimit::new(cfg.max_connections_per_address);
     loop {
         let incoming = tokio::select! {
             _ = stop.changed() => return,
             i = endpoint.accept() => i,
         };
         let Some(incoming) = incoming else { return };
-        let Ok(permit) = Arc::clone(&slots).try_acquire_owned() else {
+        // REQ: DNS-004 — the same cap as TCP (`spec/03` §1): with every place taken, a connection
+        // is refused (QUIC CONNECTION_REFUSED) before its handshake costs anything.
+        if slots.available_permits() == 0 {
+            stats.rejected.fetch_add(1, Ordering::Relaxed);
+            incoming.refuse();
+            continue;
+        }
+        let Ok(pending_place) = Arc::clone(&pending).try_acquire_owned() else {
             stats.rejected.fetch_add(1, Ordering::Relaxed);
             incoming.refuse();
             continue;
         };
-        let (certs, handler, stats) =
-            (Arc::clone(&certs), Arc::clone(&handler), Arc::clone(&stats));
-        let per_address = Arc::clone(&per_address);
+        let (cfg, handler, stats) = (Arc::clone(&cfg), Arc::clone(&handler), Arc::clone(&stats));
+        let (slots, per_address) = (Arc::clone(&slots), Arc::clone(&per_address));
         tokio::spawn(async move {
             let peer = incoming.remote_address();
-            let conn = match incoming.await {
-                Ok(c) => c,
-                Err(e) => {
+            let conn = match quic_limits::complete(incoming, cfg.handshake_timeout).await {
+                Handshake::Done(c) => c,
+                Handshake::Failed(e) => {
                     debug!(%peer, error = %e, "doq handshake failed");
                     return;
                 }
+                Handshake::TimedOut => {
+                    stats.handshake_timeouts.fetch_add(1, Ordering::Relaxed);
+                    debug!(%peer, "doq handshake given up");
+                    return;
+                }
             };
-            // The handshake proved the address (it can't be spoofed any more).
+            drop(pending_place);
+            let Ok(permit) = slots.try_acquire_owned() else {
+                stats.rejected.fetch_add(1, Ordering::Relaxed);
+                conn.close(
+                    quinn::VarInt::from_u32(DOQ_NO_ERROR),
+                    b"too many connections",
+                );
+                return;
+            };
+            // The handshake proved the address (it is the client's now).
             let Some(_place) = per_address.acquire(conn.remote_address().ip()) else {
                 stats.rejected_per_address.fetch_add(1, Ordering::Relaxed);
                 conn.close(
@@ -192,8 +222,8 @@ async fn accept_loop<H: QueryHandler>(
                 .handshake_data()
                 .and_then(|d| d.downcast::<quinn::crypto::rustls::HandshakeData>().ok())
                 .and_then(|d| d.server_name.clone())
-                .and_then(|sni| certs.client_id(&sni));
-            serve_conn(conn, peer, client_id, handler, stats, read_timeout).await;
+                .and_then(|sni| cfg.tls.client_id(&sni));
+            serve_conn(conn, peer, client_id, handler, stats, cfg.idle_timeout).await;
             drop(permit);
         });
     }
@@ -205,7 +235,7 @@ async fn serve_conn<H: QueryHandler>(
     client_id: Option<ClientId>,
     handler: Arc<H>,
     stats: Arc<DoqStats>,
-    read_timeout: Duration,
+    limit: Duration,
 ) {
     let meta = RequestMeta {
         peer,
@@ -213,10 +243,38 @@ async fn serve_conn<H: QueryHandler>(
         transport: Transport::Doq,
         client_id,
     };
-    while let Ok((send, recv)) = conn.accept_bi().await {
+    // The streams of this connection: they end with it (the set aborts them when it is dropped),
+    // and a connection with none open for `limit` is idle.
+    let mut streams = JoinSet::new();
+    loop {
+        let accept = conn.accept_bi();
+        tokio::pin!(accept);
+        let idle = tokio::time::sleep(limit);
+        tokio::pin!(idle);
+        let (send, recv) = loop {
+            tokio::select! {
+                r = &mut accept => match r {
+                    Ok(bi) => break bi,
+                    Err(_) => return,
+                },
+                // REQ: DNS-004 (ADR-259) — quinn's own idle timer restarts on every packet, a
+                // PING included, so a connection with nothing open is closed here.
+                () = &mut idle => {
+                    if streams.is_empty() {
+                        stats.idle_closed.fetch_add(1, Ordering::Relaxed);
+                        conn.close(quinn::VarInt::from_u32(DOQ_NO_ERROR), b"idle");
+                        return;
+                    }
+                    idle.as_mut().reset(tokio::time::Instant::now() + limit);
+                }
+                Some(_) = streams.join_next(), if !streams.is_empty() => {
+                    idle.as_mut().reset(tokio::time::Instant::now() + limit);
+                }
+            }
+        };
         let (conn, handler, stats) = (conn.clone(), Arc::clone(&handler), Arc::clone(&stats));
-        tokio::spawn(async move {
-            if serve_stream(send, recv, &meta, handler.as_ref(), &stats, read_timeout)
+        streams.spawn(async move {
+            if serve_stream(send, recv, &meta, handler.as_ref(), &stats, limit)
                 .await
                 .is_err()
             {
@@ -276,8 +334,17 @@ async fn serve_stream<H: QueryHandler + ?Sized>(
     let mut framed = Vec::with_capacity(2 + answer.len());
     framed.extend_from_slice(&n.to_be_bytes());
     framed.extend_from_slice(&answer);
-    if send.write_all(&framed).await.is_ok() {
-        let _ = send.finish();
+    // REQ: DNS-004 (ADR-259) — a client that doesn't take its answer has the limit a query's read
+    // has; past it the stream is reset, which frees it (dropping a stream would only finish it).
+    match tokio::time::timeout(read_timeout, send.write_all(&framed)).await {
+        Ok(Ok(())) => {
+            let _ = send.finish();
+        }
+        Ok(Err(_)) => {}
+        Err(_) => {
+            debug!(peer = %meta.peer, "doq answer not taken in time");
+            let _ = send.reset(quinn::VarInt::from_u32(DOQ_NO_ERROR));
+        }
     }
     Ok(())
 }

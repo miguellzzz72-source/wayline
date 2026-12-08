@@ -60,3 +60,33 @@ pub(crate) fn quic_negotiation(
         server_kind: s.handshake_kind(),
     }
 }
+
+/// A UDP relay in front of `server`: the first datagram of every client address is passed on to
+/// `server` and everything else is dropped, so a QUIC client's handshake reaches the server as one
+/// unfinished connection that never goes on. Returns the relay's address.
+#[allow(dead_code)] // each QUIC test file uses some of the helpers here
+pub(crate) async fn stalling_relay(server: std::net::SocketAddr) -> std::net::SocketAddr {
+    use std::collections::HashSet;
+    use tokio::net::UdpSocket;
+
+    let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let addr = sock.local_addr().unwrap();
+    tokio::spawn(async move {
+        let mut seen = HashSet::new();
+        // The server-facing sockets stay open for the relay's life, so the server's replies have
+        // somewhere to go (and are dropped).
+        let mut kept = Vec::new();
+        let mut buf = vec![0u8; 2048];
+        loop {
+            let Ok((n, from)) = sock.recv_from(&mut buf).await else {
+                return;
+            };
+            if seen.insert(from) {
+                let up = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+                up.send_to(&buf[..n], server).await.unwrap();
+                kept.push(up);
+            }
+        }
+    });
+    addr
+}

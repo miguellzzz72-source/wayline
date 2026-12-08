@@ -48,6 +48,11 @@ fn framed_query(id: u16) -> Vec<u8> {
 }
 
 fn client() -> quinn::Endpoint {
+    client_with(|_| {})
+}
+
+/// A client whose QUIC transport settings `tweak` changes.
+fn client_with(tweak: impl FnOnce(&mut quinn::TransportConfig)) -> quinn::Endpoint {
     let mut roots = rustls::RootCertStore::empty();
     roots
         .add(CertificateDer::from_pem_file(fixture("ca.crt")).unwrap())
@@ -61,9 +66,11 @@ fn client() -> quinn::Endpoint {
     .with_no_client_auth();
     tls.alpn_protocols = vec![b"doq".to_vec()];
     let mut ep = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
-    ep.set_default_client_config(quinn::ClientConfig::new(Arc::new(
-        QuicClientConfig::try_from(tls).unwrap(),
-    )));
+    let mut cc = quinn::ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls).unwrap()));
+    let mut transport = quinn::TransportConfig::default();
+    tweak(&mut transport);
+    cc.transport_config(Arc::new(transport));
+    ep.set_default_client_config(cc);
     ep
 }
 
@@ -366,4 +373,181 @@ async fn dns_004_doq_listener_without_post_quantum_negotiates_a_classic_group() 
             "{what}: the P-384 share the listener asks for"
         );
     }
+}
+
+// ---- ADR-259: pending handshakes, idle connections, write deadline ----
+
+use std::sync::atomic::Ordering::Relaxed;
+use std::time::Duration;
+
+fn server_with(tweak: impl FnOnce(&mut DoqConfig)) -> (DoqServer, SocketAddr) {
+    let store = CertStore::load(fixture("a.crt"), fixture("a.key")).unwrap();
+    let mut cfg = DoqConfig::new("127.0.0.1:0".parse().unwrap(), store);
+    tweak(&mut cfg);
+    let s = DoqServer::bind(&cfg, Arc::new(handler(Arc::default()))).unwrap();
+    let addr = s.local_addr();
+    (s, addr)
+}
+
+/// A connection through `relay` whose handshake never finishes; the task keeps it open.
+fn stalled(relay: SocketAddr) -> tokio::task::JoinHandle<()> {
+    let ep = client();
+    tokio::spawn(async move {
+        let _ = ep.connect(relay, "kids.dns.test").unwrap().await;
+    })
+}
+
+/// Waits (up to 5 s) for `done` to hold.
+async fn until(what: &str, done: impl Fn() -> bool) {
+    for _ in 0..100 {
+        if done() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("gave up waiting for {what}");
+}
+
+/// REQ: DNS-004 (ADR-259) — a connection that has not finished its handshake holds no place of
+/// `max_connections`: with one place, a client can still connect and ask while another one's
+/// handshake is stuck.
+#[tokio::test]
+async fn dns_004_doq_an_unfinished_handshake_holds_no_connection_place() {
+    let (s, addr) = server_with(|c| c.max_connections = 1);
+    let relay = support::stalling_relay(addr).await;
+    let stuck = stalled(relay);
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let ep = client();
+    let conn = ep.connect(addr, "kids.dns.test").unwrap().await.unwrap();
+    assert!(ask(&conn, 0).await.is_ok());
+    assert_eq!(s.stats_handle().rejected.load(Relaxed), 0);
+    stuck.abort();
+    s.shutdown().await;
+}
+
+/// REQ: DNS-004 (ADR-259) — unfinished handshakes are bounded on their own: past
+/// `max_pending_handshakes` a new connection is refused, and an established one is not affected.
+#[tokio::test]
+async fn dns_004_doq_unfinished_handshakes_are_bounded_on_their_own() {
+    let (s, addr) = server_with(|c| c.max_pending_handshakes = 2);
+    let relay = support::stalling_relay(addr).await;
+    let stats = s.stats_handle();
+    let ep = client();
+    let conn = ep.connect(addr, "kids.dns.test").unwrap().await.unwrap();
+    assert!(ask(&conn, 0).await.is_ok());
+    let mut stuck = Vec::new();
+    for _ in 0..3 {
+        stuck.push(stalled(relay));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    until("the third handshake to be refused", || {
+        stats.rejected.load(Relaxed) == 1
+    })
+    .await;
+    assert!(
+        ask(&conn, 0).await.is_ok(),
+        "the established connection still answers"
+    );
+    for t in stuck {
+        t.abort();
+    }
+    s.shutdown().await;
+}
+
+/// REQ: DNS-004 (ADR-259) — a handshake that doesn't finish is given up after
+/// `handshake_timeout` and its pending place is free again.
+#[tokio::test]
+async fn dns_004_doq_a_handshake_is_given_up_and_frees_its_place() {
+    let (s, addr) = server_with(|c| {
+        c.max_pending_handshakes = 1;
+        c.handshake_timeout = Duration::from_millis(300);
+    });
+    let relay = support::stalling_relay(addr).await;
+    let stats = s.stats_handle();
+    let first = stalled(relay);
+    until("the first handshake to be given up", || {
+        stats.handshake_timeouts.load(Relaxed) == 1
+    })
+    .await;
+    let second = stalled(relay);
+    until("the second handshake to be given up", || {
+        stats.handshake_timeouts.load(Relaxed) == 2
+    })
+    .await;
+    assert_eq!(
+        stats.rejected.load(Relaxed),
+        0,
+        "the place was free again, so the second was taken up, not refused"
+    );
+    first.abort();
+    second.abort();
+    s.shutdown().await;
+}
+
+/// REQ: DNS-004 (ADR-259) — an established connection with no stream open is closed after the
+/// idle timeout even though its client keeps sending PINGs, and gives its place back.
+#[tokio::test]
+async fn dns_004_doq_a_ping_only_connection_is_closed_when_idle() {
+    let (s, addr) = server_with(|c| {
+        c.idle_timeout = Duration::from_millis(600);
+        c.max_connections = 1;
+    });
+    let ep = client_with(|t| {
+        t.keep_alive_interval(Some(Duration::from_millis(100)));
+    });
+    let conn = ep.connect(addr, "kids.dns.test").unwrap().await.unwrap();
+    assert!(ask(&conn, 0).await.is_ok());
+    let reason = tokio::time::timeout(Duration::from_secs(4), conn.closed())
+        .await
+        .expect("the idle connection should be closed by the listener");
+    assert!(
+        matches!(&reason, quinn::ConnectionError::ApplicationClosed(c) if c.error_code == quinn::VarInt::from_u32(0)),
+        "{reason:?}"
+    );
+    assert_eq!(s.stats_handle().idle_closed.load(Relaxed), 1);
+    // The place is free: with `max_connections = 1` another client is taken up.
+    let ep2 = client();
+    let conn2 = ep2.connect(addr, "kids.dns.test").unwrap().await.unwrap();
+    assert!(ask(&conn2, 0).await.is_ok());
+    s.shutdown().await;
+}
+
+/// REQ: DNS-004 (ADR-259) — a connection that keeps asking is not idle.
+#[tokio::test]
+async fn dns_004_doq_a_connection_that_keeps_asking_stays_open() {
+    let (s, addr) = server_with(|c| c.idle_timeout = Duration::from_millis(600));
+    let ep = client();
+    let conn = ep.connect(addr, "kids.dns.test").unwrap().await.unwrap();
+    for i in 0..6 {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(ask(&conn, 0).await.is_ok(), "query {i}");
+    }
+    assert_eq!(s.stats_handle().idle_closed.load(Relaxed), 0);
+    s.shutdown().await;
+}
+
+/// REQ: DNS-004 (ADR-259) — an answer the client doesn't take (it gave the server no room to
+/// send) has the stream's write deadline: the stream is reset, it doesn't hold its task.
+#[tokio::test]
+async fn dns_004_doq_an_answer_the_client_does_not_take_is_given_up() {
+    let (s, addr) = server_with(|c| c.idle_timeout = Duration::from_millis(600));
+    let ep = client_with(|t| {
+        t.keep_alive_interval(Some(Duration::from_millis(100)));
+        t.stream_receive_window(0u8.into());
+    });
+    let conn = ep.connect(addr, "kids.dns.test").unwrap().await.unwrap();
+    let (mut send, mut recv) = conn.open_bi().await.unwrap();
+    send.write_all(&framed_query(0)).await.unwrap();
+    send.finish().unwrap();
+    let r = tokio::time::timeout(Duration::from_secs(4), recv.read_to_end(1000))
+        .await
+        .expect("the server should give the answer up and end the stream");
+    assert!(
+        matches!(
+            r,
+            Err(quinn::ReadToEndError::Read(quinn::ReadError::Reset(_)))
+        ),
+        "{r:?}"
+    );
+    s.shutdown().await;
 }
