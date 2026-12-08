@@ -385,7 +385,7 @@ name = \"pi\"
         let merged = with_shared(&replica, &shared).unwrap();
         assert_eq!(merged.clients.dhcp_push_sources, ["dnsmasq-main"]);
         let back = with_shared(&merged, &none).unwrap();
-        assert!(back.clients.dhcp_push_sources.is_empty());
+        assert_eq!(back.clients.dhcp_push_sources, Vec::<String>::new());
         let own = load("[clients]\ndhcp_push_sources = [\"mine\"]\n");
         assert!(
             with_shared(&own, &none)
