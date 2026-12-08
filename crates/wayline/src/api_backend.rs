@@ -3464,8 +3464,7 @@ impl Backend for ApiBackend {
             .load()
             .clients
             .dhcp_push_sources
-            .iter()
-            .any(|s| *s == push.source);
+            .contains(&push.source);
         Ok(wayline_api::model::DhcpLeasePushed {
             source: push.source,
             accepted,

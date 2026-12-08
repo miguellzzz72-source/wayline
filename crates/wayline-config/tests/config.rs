@@ -469,7 +469,7 @@ fn flt_006_trusted_ecs_forwarders_are_hosts() {
 fn flt_006_dhcp_push_sources_are_names_a_push_can_use() {
     let load = |list: &str| load_str(&format!("[clients]\ndhcp_push_sources = {list}\n"));
     let off = load_str("").unwrap().config;
-    assert!(off.clients.dhcp_push_sources.is_empty());
+    assert_eq!(off.clients.dhcp_push_sources, Vec::<String>::new());
     let ok = load(r#"["dnsmasq-main", "ap.upstairs", "A_1"]"#)
         .unwrap()
         .config;
