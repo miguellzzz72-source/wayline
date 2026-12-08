@@ -881,6 +881,19 @@ impl Kube {
         (s > 0).then(|| now.saturating_sub(s))
     }
 
+    /// REQ: FLT-017, CLU-009 (ADR-249) — the build time this node tells its peers: the table's,
+    /// or 0 while the watcher hasn't completed a list yet. The watcher builds once from its
+    /// empty model before the first pod list returns, and that table names no pod; a resolver
+    /// pod that waits for a table that does must not take it for one. (`table_s` itself is the
+    /// build time for everything else: what is persisted, and the order of tables received.)
+    pub(crate) fn announced_s(&self) -> u64 {
+        if self.state().last_sync_s == 0 {
+            0
+        } else {
+            self.table_s.load(Ordering::Relaxed)
+        }
+    }
+
     /// REQ: FLT-017 (ADR-249) — seconds a resolver pod has gone without the table it waited
     /// for, once the wait ran out (health `kubernetes_table_missing`); `None` otherwise.
     pub(crate) fn missing_s(&self, now: u64) -> Option<u64> {
@@ -1699,7 +1712,7 @@ pub(crate) fn handle(
             return Err("this node doesn't watch Kubernetes".into());
         }
         let t = src.pipeline.workloads.snapshot();
-        let w = to_wire(&t, kube.table_s.load(Ordering::Relaxed), &node_id(src));
+        let w = to_wire(&t, kube.announced_s(), &node_id(src));
         return serde_json::to_vec(&w).map_err(|e| e.to_string());
     }
     if !from_member {
@@ -1734,8 +1747,10 @@ fn receive(src: &crate::http::Sources, body: &[u8]) -> Result<Vec<u8>, String> {
         s.source = Some(source.clone());
         s.last_error = None;
     });
-    // A watcher that hasn't listed the pods yet (just started) sends an empty table built at 0:
-    // it names nothing, so a node waiting for the table keeps waiting.
+    // A watcher that hasn't completed its first pod list (just started, or one that can't list
+    // them) sends the table it built from nothing with the build time 0 (`Kube::announced_s`):
+    // it names no pod, so a node waiting for the table keeps waiting (an older controller
+    // stamps that table with its start, and its receivers take it as one).
     if built_s > 0 {
         table_arrived(src, &source);
     }
@@ -1811,7 +1826,7 @@ async fn push(src: &Arc<crate::http::Sources>) {
     };
     let kube = &src.pipeline.kube;
     let t = src.pipeline.workloads.snapshot();
-    let w = to_wire(&t, kube.table_s.load(Ordering::Relaxed), &node_id(src));
+    let w = to_wire(&t, kube.announced_s(), &node_id(src));
     let Ok(body) = serde_json::to_vec(&w) else {
         return;
     };

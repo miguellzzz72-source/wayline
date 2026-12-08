@@ -316,10 +316,18 @@ the rows it ships), and the nodes ask for it again every minute. A resolver pod 
 (a rollout, a restart, a new node) answers queries at once but reports ready only once the
 table is in (`/readyz` says `workloads_pending`, after `syncing`; it asks for the table every 2
 seconds meanwhile): until then a pod's address is no workload, and its queries would land in the
-group of the network or site the pod is in instead of the workload's. After 30 seconds without a
-table (the controller can't watch, or answers with none) it turns ready anyway, says so in its
-log, and its health is degraded (`kubernetes_table_missing`) until the table comes, so a
-controller that can't send one never keeps every resolver pod out of the Service. A
+group of the network or site the pod is in instead of the workload's. The table that counts is
+one the controller built after it listed the pods: a controller that has just started, or can't
+list them (its token lacks the rights, the API server is down), sends the pods a table built
+from nothing and marks it as such, and the pods keep waiting. After 30 seconds without a table
+it turns ready anyway, says so in its log, and its health is degraded
+(`kubernetes_table_missing`) until the table comes, so a controller that can't send one never
+keeps every resolver pod out of the Service. (A resolver pod gets the cluster's configuration
+from the controller first, so with the controller down a pod stays in `syncing`, as before this
+wait existed; the 30 seconds are for a controller that is up and has no table.) A new node's
+resolver pod therefore has no ready endpoint in the Service for the time it waits, a few seconds
+normally and up to 30, and a rollout of N pods takes N times that, one pod at a time (the chart
+rolls with `maxUnavailable: 0`, so the pods that are running keep answering meanwhile). A
 configuration change that turns `kubernetes.enabled` on doesn't make a ready pod unready: the
 table follows within seconds. The chart also sends
 `cluster.local` (and the reverse zones of `podCidr` and `serviceCidr`) on to CoreDNS, so
