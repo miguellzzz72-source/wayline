@@ -252,6 +252,7 @@
     ['config:write:forwards', t('Send domains to other servers')],
     ['cluster:admin', t('Promote a node; staged rollouts and pins')],
     ['cluster:upgrade', t('Install newer Wayline versions on nodes')],
+    ['dhcp:push', t('Push DHCP leases from a DHCP server on another host (nothing else)')],
   ];
   let tokenScopes = $state<string[]>(['analytics:read', 'config:read']);
   let tokenGroup = $state('');

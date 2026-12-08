@@ -412,6 +412,10 @@ jobs:
       # REQ: T8.2 — router integrations against fake UniFi, OPNsense, and MikroTik APIs.
       - name: Router integrations
         run: bash deploy/routers-e2e.sh target/bench-fast/wayline
+      # REQ: T8.2 (issue 150) — a DHCP server on another host pushes its leases: who may, bad
+      # input, names shown, a push that clears, the audit row.
+      - name: DHCP lease push
+        run: bash deploy/dhcp-push-e2e.sh target/bench-fast/wayline
       # REQ: FLT-006, DNS-014, DNS-015 (ADR-238) — clients named by a trusted forwarder's ECS,
       # behind real CoreDNS, dnsmasq, nginx and HAProxy.
       - name: ECS from DNS forwarders

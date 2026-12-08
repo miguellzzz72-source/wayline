@@ -725,6 +725,8 @@ pub(crate) struct Pipeline {
     pub(crate) schedules: arc_swap::ArcSwap<ScheduleNow>,
     /// REQ: T8.2 — the routers' DHCP clients by address (names for devices; the API).
     pub(crate) router_leases: Arc<arc_swap::ArcSwap<crate::devices::Leases>>,
+    /// REQ: T8.2 (issue 150) — leases DHCP servers on other hosts pushed, by source.
+    pub(crate) pushed_leases: std::sync::Mutex<crate::routers::PushedLeases>,
     /// REQ: T8.3 — the names devices announce over mDNS, by address.
     pub(crate) mdns_names: Arc<arc_swap::ArcSwap<crate::devices::Leases>>,
     /// REQ: CLU-002 (ADR-125) — the names other nodes' routers and mDNS know (after this
@@ -831,6 +833,7 @@ impl Pipeline {
             schedules: arc_swap::ArcSwap::from_pointee(ScheduleNow::default()),
             dnstap: std::sync::OnceLock::new(),
             router_leases: Arc::default(),
+            pushed_leases: std::sync::Mutex::default(),
             mdns_names: Arc::default(),
             peer_names: arc_swap::ArcSwap::default(),
             peer_router_macs: arc_swap::ArcSwap::default(),

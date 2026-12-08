@@ -2156,6 +2156,55 @@ pub struct SimulateRequest {
     pub until: Option<String>,
 }
 
+/// One lease of a pushed set (`POST /api/v1/dhcp/leases`).
+#[derive(Debug, Clone, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DhcpLeaseIn {
+    /// The device's MAC (`aa:bb:cc:dd:ee:ff` or `aa-bb-..`).
+    pub mac: String,
+    /// Its IPv4 address.
+    pub ip: String,
+    /// Its host name; empty or `*` (dnsmasq's "none") means it has none.
+    #[serde(default)]
+    pub hostname: Option<String>,
+    /// When the lease ends (Unix seconds; 0 or left out when unknown). An ended one is skipped.
+    #[serde(default)]
+    pub expires_unix_seconds: u64,
+}
+
+/// The leases one DHCP server holds, pushed from another host (REQ: T8.2, issue 150).
+#[derive(Debug, Clone, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DhcpLeasePush {
+    /// Who pushes: 1 to 64 of letters, digits, `.`, `_`, `-` (for example `dnsmasq-main`). Each
+    /// push replaces everything this source pushed before. At most 8 sources hold a set at once.
+    pub source: String,
+    /// All the server's current leases (at most 2,048, and at most 2,048 across all sources); an
+    /// empty list clears the source.
+    pub leases: Vec<DhcpLeaseIn>,
+}
+
+/// What a lease push kept.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct DhcpLeasePushed {
+    pub source: String,
+    /// Leases now held for the source.
+    pub accepted: usize,
+    /// Leases left out because they had already ended.
+    pub skipped_expired: usize,
+    /// Leases left out because no device can have them: a loopback, unspecified, multicast or
+    /// broadcast address, or a MAC that is all zero or multicast.
+    pub skipped_unusable: usize,
+    /// Whether this source's MAC addresses may identify devices: it is listed in `[clients]
+    /// dhcp_push_sources` (and `router_macs` is on). `false`: its host names name devices, and
+    /// nothing else of it is used.
+    pub identifies: bool,
+    /// Whether the set differs from the source's last one (a repeat of the same list only
+    /// refreshes its clock).
+    pub changed: bool,
+}
+
 /// A device named by a router's DHCP or by mDNS (REQ: API-010; T8.2, T8.3).
 #[derive(Debug, Clone, Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]

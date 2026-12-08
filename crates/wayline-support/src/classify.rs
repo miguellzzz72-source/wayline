@@ -79,6 +79,7 @@ const TABLE: &[(&str, Class)] = &[
     ("client[].groups[]", Name(C::Group)),
     ("client[].match[]", NameOrAddress(C::Device)),
     ("client[].name", Name(C::Device)),
+    ("clients.dhcp_push_sources[]", Plain),
     ("clients.infrastructure[]", Scan),
     ("clients.trust_edns_ecs_from[]", Scan),
     ("clients.trust_edns_mac_from[]", Scan),

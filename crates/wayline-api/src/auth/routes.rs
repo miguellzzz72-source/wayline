@@ -753,7 +753,8 @@ pub struct CreateToken {
     /// Agent tokens: any of `analytics:read`, `querylog:read`, `config:read`,
     /// `config:write:clients`, `config:write:records`, `config:write:forwards`
     /// (`config:write:*` for all three), `ops:pause`, `ops:cache`, `ops:anomalies`,
-    /// `cluster:admin`, `cluster:upgrade`.
+    /// `cluster:admin`, `cluster:upgrade`, `dhcp:push` (the credential of a DHCP host: it pushes
+    /// that host's leases and nothing else).
     /// Default: `analytics:read` and `config:read` (read-only, no query log). Each needs a
     /// role you have.
     #[serde(default)]

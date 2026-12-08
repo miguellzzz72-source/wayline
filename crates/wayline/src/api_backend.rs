@@ -3429,6 +3429,50 @@ impl Backend for ApiBackend {
         v
     }
 
+    // REQ: T8.2, API-010, FLT-006 (ADR-248) — a DHCP server on another host pushes its leases.
+    fn dhcp_leases_push(
+        &self,
+        push: wayline_api::model::DhcpLeasePush,
+    ) -> Result<wayline_api::model::DhcpLeasePushed, Problem> {
+        use crate::routers::{Refused, check_push, pushed::MAX_ENTRIES, pushed::MAX_SOURCES};
+        if !wayline_config::valid_push_source(&push.source) {
+            return Err(Problem::invalid(
+                "`source`: 1 to 64 of letters, digits, `.`, `_`, `-`",
+            ));
+        }
+        let now = std::time::Instant::now();
+        let checked = check_push(&push.leases, self.now_unix_seconds(), now)?;
+        let accepted = checked.rows.len();
+        let changed = self
+            .src
+            .pipeline
+            .pushed_leases
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .replace(&push.source, checked.rows, now)
+            .map_err(|why| match why {
+                Refused::Sources => Problem::invalid(format!(
+                    "`source`: at most {MAX_SOURCES} sources hold leases at once; push an empty list for one of them first"
+                )),
+                Refused::Entries { elsewhere } => Problem::invalid(format!(
+                    "`leases`: at most {MAX_ENTRIES} entries across all sources ({elsewhere} are held by the other sources)"
+                )),
+            })?;
+        // REQ: API-010, FLT-006 (ADR-248) — what will really happen: a listed source's MACs
+        // identify devices only while `[clients] router_macs` is on.
+        let config = self.src.config.load();
+        let identifies =
+            config.clients.router_macs && config.clients.dhcp_push_sources.contains(&push.source);
+        Ok(wayline_api::model::DhcpLeasePushed {
+            source: push.source,
+            accepted,
+            skipped_expired: checked.skipped_expired,
+            skipped_unusable: checked.skipped_unusable,
+            identifies,
+            changed,
+        })
+    }
+
     // REQ: OBS-010 (T9.6) — what the alert task last saw and sent.
     fn alerts_status(&self) -> wayline_api::model::AlertsStatus {
         self.src
@@ -9289,3 +9333,8 @@ mod site_write_tests;
 #[cfg(test)]
 #[path = "api_backend_client_rows_tests.rs"]
 mod client_rows_tests;
+
+// REQ: T8.2 (issue 150) — what a node accepts when a DHCP server pushes its leases.
+#[cfg(test)]
+#[path = "api_backend_dhcp_push_tests.rs"]
+mod dhcp_push_tests;

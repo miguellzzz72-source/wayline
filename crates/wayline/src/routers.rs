@@ -47,6 +47,115 @@ pub(crate) type Seen = Vec<Device>;
 /// One device a router reported: (MAC, IPv4 address, name).
 pub(crate) type Device = (String, Ipv4Addr, Option<String>);
 
+pub(crate) mod pushed;
+pub(crate) use pushed::{PushedLeases, Refused, check as check_push};
+
+/// REQ: T8.2, FLT-006 (ADR-248) — a pushed set as [`rebuild`] reads it: its part, and whether it
+/// went stale (not pushed again within [`STALE_AFTER_S`]: it still names, it identifies nothing).
+#[derive(Debug)]
+pub(crate) struct PushedPart {
+    polled: Polled,
+    stale: bool,
+}
+
+/// What [`fold_pushed`] last folded: the sets' generation and the sources `[clients]
+/// dhcp_push_sources` listed.
+struct PushedSeen {
+    generation: u64,
+    trusted: Vec<String>,
+}
+
+impl PushedSeen {
+    fn new() -> Self {
+        Self {
+            generation: u64::MAX,
+            trusted: Vec::new(),
+        }
+    }
+}
+
+/// REQ: T8.2, FLT-006 (ADR-248) — the pushed sets as parts of the view. A source listed in `[clients]
+/// dhcp_push_sources` gives connected rows (names, and MACs that may identify a device); any other
+/// source's rows are carried as a router's offline clients: they name an address no connected row
+/// names, they are not "seen", they take part in no MAC rule and withhold nothing, and their MAC is
+/// dropped. A lease that has ended at `now` is left out.
+fn pushed_parts(
+    snapshot: &[pushed::Snapshot],
+    trusted: &[String],
+    now: std::time::Instant,
+) -> HashMap<String, PushedPart> {
+    snapshot
+        .iter()
+        .map(|(source, rows, stale)| {
+            let live = rows.iter().filter(|r| r.until.is_none_or(|u| u > now));
+            let polled = if trusted.iter().any(|t| t == source) {
+                Polled::now(live.map(|r| r.device.clone()).collect())
+            } else {
+                Polled {
+                    now: Seen::new(),
+                    offline: live
+                        .filter(|r| r.device.2.is_some())
+                        .map(|r| (String::new(), r.device.1, r.device.2.clone()))
+                        .collect(),
+                    not_current: HashSet::new(),
+                }
+            };
+            (
+                source.clone(),
+                PushedPart {
+                    polled,
+                    stale: *stale,
+                },
+            )
+        })
+        .collect()
+}
+
+/// REQ: T8.2 (issue 150), FLT-006 (ADR-248) — the pushed sets, when they or the listed sources
+/// changed since `seen`; `None` when nothing did. Under the lock it only brings the sets up to date
+/// and shares their rows (no copy); the parts are made outside it.
+fn fold_pushed(
+    sources: &crate::http::Sources,
+    seen: &mut PushedSeen,
+) -> Option<HashMap<String, PushedPart>> {
+    let now = std::time::Instant::now();
+    let trusted = sources.config.load().clients.dhcp_push_sources.clone();
+    let snapshot = {
+        let mut p = sources
+            .pipeline
+            .pushed_leases
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        p.tick(now);
+        if p.generation == seen.generation && trusted == seen.trusted {
+            return None;
+        }
+        seen.generation = p.generation;
+        p.snapshot()
+    };
+    let parts = pushed_parts(&snapshot, &trusted, now);
+    seen.trusted = trusted;
+    Some(parts)
+}
+
+/// [`rebuild`], and tells the pushed sets which addresses of the view are theirs (the cluster
+/// exchange keeps the routers' rows ahead of those).
+fn rebuild_view(
+    sources: &crate::http::Sources,
+    parts: &HashMap<String, Polled>,
+    pushed: &HashMap<String, PushedPart>,
+    view: &ArcSwap<Leases>,
+    stale: &HashSet<String>,
+) {
+    let won = rebuild(parts, pushed, view, stale);
+    sources
+        .pipeline
+        .pushed_leases
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .set_won(won);
+}
+
 /// REQ: T8.2 (ADR-166) — most offline clients one UniFi poll keeps (most recently seen first),
 /// whatever `offline_days` says: they ride in every node's answer to `devices.names` (about
 /// 130 bytes each, against the cluster channel's 1 MiB frame) and sit in memory on every node.
@@ -1078,21 +1187,17 @@ async fn poll_mikrotik(
 ///   lease from the lease's own address (`not_current`).
 ///
 /// A stale router's data marks nothing (it is no longer trusted at all: see `rebuild`).
-fn unsure_addresses(
-    parts: &HashMap<String, Polled>,
-    order: &[&String],
-    stale: &HashSet<String>,
-) -> HashSet<Ipv4Addr> {
+fn unsure_addresses(order: &[Ranked<'_>]) -> HashSet<Ipv4Addr> {
     use crate::identify::oui::parse_mac;
-    let fresh = || order.iter().filter(|n| !stale.contains(n.as_str()));
+    let fresh = || order.iter().filter(|e| !e.stale);
     // Per address: the first MAC reported (one that doesn't parse counts as its own text, so it
     // still disagrees with another MAC) and whether a different one was reported too. Per MAC: its
     // first address and whether it was reported at another. One small entry each, not a set.
     let mut at: HashMap<Ipv4Addr, (Result<[u8; 6], String>, bool)> = HashMap::new();
     let mut of: HashMap<[u8; 6], (Ipv4Addr, bool)> = HashMap::new();
     let mut unsure = HashSet::new();
-    for name in fresh() {
-        let p = &parts[*name];
+    for e in fresh() {
+        let p = e.part;
         let not_current: HashSet<[u8; 6]> =
             p.not_current.iter().filter_map(|m| parse_mac(m)).collect();
         for d in &p.now {
@@ -1130,8 +1235,8 @@ fn unsure_addresses(
             .filter(|(_, (_, differs))| *differs)
             .map(|(ip, _)| *ip),
     );
-    for name in fresh() {
-        for d in &parts[*name].now {
+    for e in fresh() {
+        for d in &e.part.now {
             if parse_mac(&d.0).is_some_and(|mac| of.get(&mac).is_some_and(|(_, many)| *many)) {
                 unsure.insert(d.1);
             }
@@ -1149,17 +1254,36 @@ pub(crate) fn unusable_macs(seen: &[Device]) -> usize {
         .count()
 }
 
-/// The leases view from every router's last answer. REQ: T8.2 (ADR-166) — an offline client
-/// only names an address no router reports as connected, and is marked, so it isn't "seen".
+/// One part of the view, as [`rebuild`] ranks it.
+struct Ranked<'a> {
+    name: &'a str,
+    part: &'a Polled,
+    /// Silent (a router) or not pushed again (a pushed set) for more than [`STALE_AFTER_S`].
+    stale: bool,
+    pushed: bool,
+}
+
+/// The leases view from every router's last answer and every pushed set. REQ: T8.2 (ADR-166) — an
+/// offline client only names an address no router reports as connected, and is marked, so it isn't
+/// "seen".
 ///
-/// REQ: FLT-006 (ADR-183) — the order between routers is fixed, not the `HashMap`'s: stale
-/// routers (silent more than [`STALE_AFTER_S`]) by name, then fresh ones by name, and a later
-/// router names an address over an earlier one (within one router a later row still does for a
-/// connected client, and the first for an offline one, the most recently seen). A binding is
-/// marked `unsure` when [`unsure_addresses`] says so, and every connected lease a stale router
-/// gives is (and is marked `stale` too): it still names the address, but a device there is not
-/// identified by it, and the MAC it names is not counted at that address by anything fresh.
-fn rebuild(parts: &HashMap<String, Polled>, view: &ArcSwap<Leases>, stale: &HashSet<String>) {
+/// REQ: FLT-006 (ADR-183, ADR-248) — the order between the parts is fixed, not the `HashMap`'s, and
+/// does not depend on how a router is named. From the lowest to the highest: pushed sets that went
+/// stale, routers silent for more than [`STALE_AFTER_S`], fresh pushed sets, fresh routers; within
+/// each group by name. A later part names an address over an earlier one (within one router a later
+/// row still does for a connected client, and the first for an offline one, the most recently
+/// seen), so a fresh router's row wins an address from a pushed one, whatever the router is called.
+/// A binding is marked `unsure` when [`unsure_addresses`] says so, and every connected lease a
+/// stale part gives is (and is marked `stale` too): it still names the address, but a device there
+/// is not identified by it, and the MAC it names is not counted at that address by anything fresh.
+///
+/// Returns the addresses whose row is a pushed one.
+fn rebuild(
+    parts: &HashMap<String, Polled>,
+    pushed: &HashMap<String, PushedPart>,
+    view: &ArcSwap<Leases>,
+    stale: &HashSet<String>,
+) -> HashSet<Ipv4Addr> {
     let lease = |d: &Device, offline: bool| Lease {
         mac: d.0.clone(),
         ip: d.1,
@@ -1169,37 +1293,62 @@ fn rebuild(parts: &HashMap<String, Polled>, view: &ArcSwap<Leases>, stale: &Hash
         unsure: false,
         stale: false,
     };
-    let mut order: Vec<&String> = parts.keys().collect();
-    order.sort_by(|a, b| (!stale.contains(*a), *a).cmp(&(!stale.contains(*b), *b)));
+    let mut order: Vec<Ranked<'_>> = parts
+        .iter()
+        .map(|(name, part)| Ranked {
+            name,
+            part,
+            stale: stale.contains(name),
+            pushed: false,
+        })
+        .chain(pushed.iter().map(|(name, p)| Ranked {
+            name,
+            part: &p.polled,
+            stale: p.stale,
+            pushed: true,
+        }))
+        .collect();
+    order.sort_by(|a, b| (!a.stale, !a.pushed, a.name).cmp(&(!b.stale, !b.pushed, b.name)));
     let mut m = Leases::new();
-    // Addresses whose winning (last) connected row is a stale router's.
+    // Addresses whose winning (last) connected row is a stale part's, and a pushed set's.
     let mut from_stale: HashSet<Ipv4Addr> = HashSet::new();
-    for name in &order {
-        let is_stale = stale.contains(name.as_str());
-        for d in &parts[*name].now {
+    let mut won: HashSet<Ipv4Addr> = HashSet::new();
+    for e in &order {
+        for d in &e.part.now {
             m.insert(d.1, lease(d, false));
-            if is_stale {
+            if e.stale {
                 from_stale.insert(d.1);
             } else {
                 from_stale.remove(&d.1);
             }
+            if e.pushed {
+                won.insert(d.1);
+            } else {
+                won.remove(&d.1);
+            }
         }
     }
-    let unsure = unsure_addresses(parts, &order, stale);
+    let unsure = unsure_addresses(&order);
     for (ip, l) in &mut m {
-        // A stale router's row is `stale` as well as `unsure`: still withheld on this node, but a
+        // A stale part's row is `stale` as well as `unsure`: still withheld on this node, but a
         // MAC seen only there is not "a MAC at another address" for anything fresh (D5).
         l.stale = from_stale.contains(ip);
         l.unsure = unsure.contains(ip) || l.stale;
     }
-    // Offline clients name only an address no router has connected; the router that comes last
-    // in `order` wins, as for connected ones, and within one router the first row does.
-    for name in order.iter().rev() {
-        for d in &parts[*name].offline {
-            m.entry(d.1).or_insert_with(|| lease(d, true));
+    // Offline clients name only an address no part has connected; the part that comes last in
+    // `order` wins, as for connected ones, and within one part the first row does.
+    for e in order.iter().rev() {
+        for d in &e.part.offline {
+            if let Entry::Vacant(v) = m.entry(d.1) {
+                v.insert(lease(d, true));
+                if e.pushed {
+                    won.insert(d.1);
+                }
+            }
         }
     }
     view.store(Arc::new(m));
+    won
 }
 
 /// REQ: T8.2 (ADR-181), FLT-006 (ADR-207) — whether a router still points at the device it was
@@ -1299,6 +1448,10 @@ pub(crate) async fn run(
     let resolver: Arc<dyn wayline_filter::fetch::Resolve> =
         Arc::new(wayline_filter::fetch::SystemResolver);
     let mut parts: HashMap<String, Polled> = HashMap::new();
+    // REQ: T8.2, FLT-006 (ADR-248) — what DHCP servers on other hosts pushed: kept apart from the
+    // routers' parts, so no router's name can collide with a source's.
+    let mut pushed: HashMap<String, PushedPart> = HashMap::new();
+    let mut pushed_seen = PushedSeen::new();
     // REQ: FLT-006 (ADR-183) — when each router last answered, in seconds on this task's
     // monotonic clock (never the wall clock, which can step), and how stale that makes it.
     let started = std::time::Instant::now();
@@ -1502,7 +1655,16 @@ pub(crate) async fn run(
                 }
             }
         }
-        rebuild(&parts, &view, &stale_routers(&last_ok, mono()));
+        if let Some(p) = fold_pushed(&sources, &mut pushed_seen) {
+            pushed = p;
+        }
+        rebuild_view(
+            &sources,
+            &parts,
+            &pushed,
+            &view,
+            &stale_routers(&last_ok, mono()),
+        );
         // A router that failed (it may still be booting) is asked again soon.
         let any_failing = failing.values().any(|f| *f);
         // REQ: T8.2 (ADR-181) — until the next read, or sooner when the routers change.
@@ -1534,6 +1696,18 @@ pub(crate) async fn run(
             if routers_now() != read_with {
                 break;
             }
+            // REQ: T8.2 (issue 150) — a push (or a pushed set or lease running out, or a change of
+            // the listed sources) shows within a check; nothing is copied while nothing changed.
+            if let Some(p) = fold_pushed(&sources, &mut pushed_seen) {
+                pushed = p;
+                rebuild_view(
+                    &sources,
+                    &parts,
+                    &pushed,
+                    &view,
+                    &stale_routers(&last_ok, mono()),
+                );
+            }
         }
     }
 }
@@ -1541,6 +1715,10 @@ pub(crate) async fn run(
 #[cfg(test)]
 #[path = "routers/mikrotik_tests.rs"]
 mod mikrotik_tests;
+
+#[cfg(test)]
+#[path = "routers/pushed_tests.rs"]
+mod pushed_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1721,7 +1899,7 @@ mod tests {
             },
         );
         let view = ArcSwap::from_pointee(Leases::new());
-        rebuild(&parts, &view, &HashSet::new());
+        rebuild(&parts, &HashMap::new(), &view, &HashSet::new());
         let leases = view.load_full();
         let desk = &leases[&Ipv4Addr::new(10, 0, 0, 5)];
         assert_eq!(
@@ -1890,7 +2068,7 @@ mod tests {
     pub(super) fn view_of(parts: &HashMap<String, Polled>, stale: &[&str]) -> Leases {
         let view = ArcSwap::from_pointee(Leases::new());
         let stale: HashSet<String> = stale.iter().map(|s| (*s).to_owned()).collect();
-        rebuild(parts, &view, &stale);
+        rebuild(parts, &HashMap::new(), &view, &stale);
         (**view.load()).clone()
     }
 

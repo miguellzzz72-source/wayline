@@ -1466,7 +1466,29 @@ export interface paths {
          */
         get: operations["dhcp_leases"];
         put?: never;
-        post?: never;
+        /**
+         * Push a DHCP server's leases.
+         * @description For a DHCP server on another host than this node (a `dnsmasq` Wayline can't read). Replaces
+         *     everything `source` pushed before with `leases` (so ended leases drop out; an empty list clears
+         *     the source) and names those devices in the query log and the clients list, below the routers
+         *     Wayline reads itself. At most 8 sources hold a set at once, at most 2,048 leases across all
+         *     of them, and a body is at most 1 MiB. A host name always names a device; the MAC addresses of a
+         *     source may identify devices (as a router's do) only when `[clients] dhcp_push_sources` lists it:
+         *     the answer says which (`identifies`, also `false` while `router_macs` is off). The list names
+         *     sources; it does not tie a token to one: any token that may push can push under any source name,
+         *     replace or clear that source's set, and take up the 8 source slots, so give each DHCP host its
+         *     own token and trust it as much as that host. A listed source can bind any IPv4 address, as a
+         *     `[[router]]` can. A lease stops naming its address when it ends; a set not
+         *     pushed again within 15 minutes stops identifying devices, and one not pushed within an hour is
+         *     forgotten, as is every set when the node restarts: push on every lease event and at least every
+         *     5 to 10 minutes. The set is held on the node that gets the push; the other cluster members learn
+         *     the names from it through the device-name exchange within about a minute (a full member also
+         *     takes the MACs of a listed source, for up to 15 minutes after that node last answers), so push to
+         *     one full member, such as the primary's address. Needs the operator role, or an agent token with
+         *     the `dhcp:push` scope (which allows nothing else; send `X-Wayline-Reason`). Audit-logged as
+         *     `dhcp.push` when the set changed.
+         */
+        post: operations["dhcp_leases_push"];
         delete?: never;
         options?: never;
         head?: never;
@@ -4818,7 +4840,8 @@ export interface components {
              * @description Agent tokens: any of `analytics:read`, `querylog:read`, `config:read`,
              *     `config:write:clients`, `config:write:records`, `config:write:forwards`
              *     (`config:write:*` for all three), `ops:pause`, `ops:cache`, `ops:anomalies`,
-             *     `cluster:admin`, `cluster:upgrade`.
+             *     `cluster:admin`, `cluster:upgrade`, `dhcp:push` (the credential of a DHCP host: it pushes
+             *     that host's leases and nothing else).
              *     Default: `analytics:read` and `config:read` (read-only, no query log). Each needs a
              *     role you have.
              */
@@ -4983,6 +5006,57 @@ export interface components {
              * @description `router` (read from a `[[router]]`) or `mdns` (the name the device announces,
              *     `[clients] mdns`; no MAC).
              */
+            source: string;
+        };
+        /** @description One lease of a pushed set (`POST /api/v1/dhcp/leases`). */
+        DhcpLeaseIn: {
+            /**
+             * Format: int64
+             * @description When the lease ends (Unix seconds; 0 or left out when unknown). An ended one is skipped.
+             */
+            expiresUnixSeconds?: number;
+            /** @description Its host name; empty or `*` (dnsmasq's "none") means it has none. */
+            hostname?: string | null;
+            /** @description Its IPv4 address. */
+            ip: string;
+            /** @description The device's MAC (`aa:bb:cc:dd:ee:ff` or `aa-bb-..`). */
+            mac: string;
+        };
+        /** @description The leases one DHCP server holds, pushed from another host (REQ: T8.2, issue 150). */
+        DhcpLeasePush: {
+            /**
+             * @description All the server's current leases (at most 2,048, and at most 2,048 across all sources); an
+             *     empty list clears the source.
+             */
+            leases: components["schemas"]["DhcpLeaseIn"][];
+            /**
+             * @description Who pushes: 1 to 64 of letters, digits, `.`, `_`, `-` (for example `dnsmasq-main`). Each
+             *     push replaces everything this source pushed before. At most 8 sources hold a set at once.
+             */
+            source: string;
+        };
+        /** @description What a lease push kept. */
+        DhcpLeasePushed: {
+            /** @description Leases now held for the source. */
+            accepted: number;
+            /**
+             * @description Whether the set differs from the source's last one (a repeat of the same list only
+             *     refreshes its clock).
+             */
+            changed: boolean;
+            /**
+             * @description Whether this source's MAC addresses may identify devices: it is listed in `[clients]
+             *     dhcp_push_sources` (and `router_macs` is on). `false`: its host names name devices, and
+             *     nothing else of it is used.
+             */
+            identifies: boolean;
+            /** @description Leases left out because they had already ended. */
+            skippedExpired: number;
+            /**
+             * @description Leases left out because no device can have them: a loopback, unspecified, multicast or
+             *     broadcast address, or a MAC that is all zero or multicast.
+             */
+            skippedUnusable: number;
             source: string;
         };
         /** @description REQ: OBS-035 (T14.13) — a wall display token, as an admin sees it (never its secret). */
@@ -12373,6 +12447,48 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["Items_DhcpLease"];
+                };
+            };
+        };
+    };
+    dhcp_leases_push: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DhcpLeasePush"];
+            };
+        };
+        responses: {
+            /** @description What was kept. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DhcpLeasePushed"];
+                };
+            };
+            /** @description A bad source name, MAC, address, or host name, more than 2,048 leases, a ninth source, more than 2,048 across all sources, or a body over 1 MiB. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Signed in, but not allowed to do this (role, token scope, or agent restriction). */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
                 };
             };
         };
