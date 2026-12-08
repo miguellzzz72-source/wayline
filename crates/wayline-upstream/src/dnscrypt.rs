@@ -382,18 +382,29 @@ impl DnsCrypt {
     }
 
     /// The current certificate (fetched when missing, older than an hour, or expired).
+    ///
+    /// REQ: UPS-003 (T39.4, ADR-260) — the whole call, the wait for another query's fetch
+    /// included, ends within `timeout`. While a fetch is under way, a certificate that has
+    /// not yet expired is used as it is; with none, the wait for the fetch is bounded.
     async fn cert(&self, timeout: Duration) -> Result<Cert, ExchangeError> {
+        let started = Instant::now();
+        let usable = |c: &Option<Cert>| c.as_ref().filter(|c| c.valid_until > unix_now()).cloned();
         let fresh = |c: &Option<Cert>| {
-            c.as_ref()
-                .filter(|c| {
-                    c.fetched.elapsed() < Duration::from_secs(3600) && c.valid_until > unix_now()
-                })
-                .cloned()
+            usable(c).filter(|c| c.fetched.elapsed() < Duration::from_secs(3600))
         };
         if let Some(c) = fresh(&self.cert.lock()) {
             return Ok(c);
         }
-        let _one = self.fetching.lock().await;
+        let _one = if let Ok(g) = self.fetching.try_lock() {
+            g
+        } else {
+            if let Some(c) = usable(&self.cert.lock()) {
+                return Ok(c);
+            }
+            tokio::time::timeout(timeout, self.fetching.lock())
+                .await
+                .map_err(|_| ExchangeError::Timeout)?
+        };
         if let Some(c) = fresh(&self.cert.lock()) {
             return Ok(c);
         }
@@ -402,7 +413,7 @@ impl DnsCrypt {
             self.relay,
             &self.provider_name,
             rtype::TXT,
-            timeout,
+            timeout.saturating_sub(started.elapsed()),
         )
         .await?;
         let now = unix_now();
@@ -544,7 +555,10 @@ async fn plain_query(
         Some(r) => (r, relayed(server, q)),
         None => (server, q.to_vec()),
     };
-    let resp = tokio::time::timeout(timeout, async {
+    // REQ: UPS-003 (T39.4, ADR-260) — one deadline for the whole fetch; the UDP exchange and
+    // each step of the TCP one (connect, write, both reads) end at it.
+    let deadline = tokio::time::Instant::now() + timeout;
+    let resp = tokio::time::timeout_at(deadline, async {
         let bind: SocketAddr = if addr.is_ipv4() {
             (std::net::Ipv4Addr::UNSPECIFIED, 0).into()
         } else {
@@ -566,17 +580,26 @@ async fn plain_query(
     .map_err(|_| ExchangeError::Timeout)??;
     if wayline_proto::Header::parse(&resp).is_some_and(|h| h.flags.tc()) {
         // Certificates sets can be large: ask again over TCP.
-        let mut s = TcpStream::connect(addr).await?;
-        let mut framed = u16::try_from(sent.len())
-            .unwrap_or(0)
-            .to_be_bytes()
-            .to_vec();
-        framed.extend_from_slice(&sent);
-        s.write_all(&framed).await?;
-        let mut lb = [0u8; 2];
-        s.read_exact(&mut lb).await?;
-        let mut r = vec![0u8; usize::from(u16::from_be_bytes(lb))];
-        s.read_exact(&mut r).await?;
+        let r = tokio::time::timeout_at(deadline, async {
+            let mut s = TcpStream::connect(addr).await?;
+            let mut framed = u16::try_from(sent.len())
+                .unwrap_or(0)
+                .to_be_bytes()
+                .to_vec();
+            framed.extend_from_slice(&sent);
+            s.write_all(&framed).await?;
+            let mut lb = [0u8; 2];
+            s.read_exact(&mut lb).await?;
+            let mut r = vec![0u8; usize::from(u16::from_be_bytes(lb))];
+            s.read_exact(&mut r).await?;
+            Ok::<_, ExchangeError>(r)
+        })
+        .await
+        .map_err(|_| ExchangeError::Timeout)??;
+        // Like the UDP answer, it must answer this query.
+        if !crate::upstream::matches_query(&r, q, id) {
+            return Err(ExchangeError::BadResponse);
+        }
         return Ok(r);
     }
     Ok(resp)
@@ -806,5 +829,51 @@ mod tests {
             parse_cert(&r.cert, &vk, unix_now() + 2 * 86_400).is_none(),
             "expired"
         );
+    }
+
+    fn test_upstream() -> DnsCrypt {
+        let key = ed25519_dalek::SigningKey::from_bytes(&[3u8; 32]);
+        DnsCrypt::new(
+            "127.0.0.1:9".parse().unwrap(),
+            key.verifying_key().to_bytes(),
+            "2.dnscrypt-cert.test",
+            None,
+        )
+        .unwrap()
+    }
+
+    /// REQ: UPS-003 (T39.4, ADR-260) — while another query's certificate fetch is under way,
+    /// a certificate older than an hour that has not expired is used as it is.
+    #[tokio::test]
+    async fn ups_003_cert_in_use_while_a_fetch_is_pending() {
+        let d = test_upstream();
+        let Some(old) = Instant::now().checked_sub(Duration::from_secs(7200)) else {
+            return; // the host's clock has not run that long
+        };
+        *d.cert.lock() = Some(Cert {
+            construction: Construction::XChaCha20Poly1305,
+            resolver_pk: [1; 32],
+            client_magic: [2; 8],
+            serial: 5,
+            valid_until: unix_now() + 3600,
+            fetched: old,
+        });
+        let _fetching = d.fetching.lock().await;
+        let started = Instant::now();
+        let c = d.cert(Duration::from_millis(500)).await.unwrap();
+        assert_eq!(c.serial, 5);
+        assert!(started.elapsed() < Duration::from_millis(250));
+    }
+
+    /// REQ: UPS-003 (T39.4, ADR-260) — with no certificate at all, a query behind a pending
+    /// fetch gives up at its own deadline.
+    #[tokio::test]
+    async fn ups_003_cert_wait_behind_a_pending_fetch_is_bounded() {
+        let d = test_upstream();
+        let _fetching = d.fetching.lock().await;
+        let started = Instant::now();
+        let r = d.cert(Duration::from_millis(300)).await;
+        assert!(matches!(r, Err(ExchangeError::Timeout)));
+        assert!(started.elapsed() < Duration::from_millis(1000));
     }
 }
