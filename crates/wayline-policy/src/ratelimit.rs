@@ -4,9 +4,13 @@
 //! a hash lookup, and a few float operations — no allocation. New clients take a map slot, up to
 //! a fixed cap per shard (ADR-250): at the cap, a few buckets are looked at in clock order and the
 //! first one that is full again (idle long enough that dropping it changes nothing) makes room;
-//! if none is, the new client shares one overflow bucket with the others that find no room.
+//! if none is, the new client shares one overflow bucket with the others that find no room. The
+//! shard of an address is chosen by a hash with a seed that each limiter draws when it is built, so
+//! which addresses meet in one shard is not a function of the addresses alone.
 
+use std::collections::hash_map::RandomState;
 use std::collections::{HashMap, VecDeque};
+use std::hash::BuildHasher;
 use std::net::IpAddr;
 use std::time::Instant;
 
@@ -14,8 +18,13 @@ use parking_lot::Mutex;
 use wayline_config::{Cidr, RateLimitConfig};
 
 const SHARDS: usize = 32;
-/// REQ: DNS-014 (ADR-250) — max tracked buckets per shard: a hard bound, not a prune threshold.
-const MAX_PER_SHARD: usize = 4096;
+/// REQ: DNS-014 (ADR-250) — max tracked buckets per shard: a hard bound, not a prune threshold. A
+/// power of two, so that a shard's map stays at half its slots at the cap and a bucket that leaves
+/// while another arrives never makes it rehash under the lock.
+const MAX_PER_SHARD: usize = 1024;
+/// REQ: DNS-014 (ADR-250) — the most buckets the whole table holds: 32 shards of [`MAX_PER_SHARD`],
+/// 32,768 addresses (fewer when forwarders' own buckets are among them).
+pub const MAX_TRACKED: usize = SHARDS * MAX_PER_SHARD;
 /// REQ: DNS-014 (ADR-250) — how many buckets a new client's arrival at a full shard looks at, at
 /// most, for one that is full again: a fixed cost, never a scan.
 const PROBES: usize = 8;
@@ -71,11 +80,27 @@ pub struct RateLimiter {
     exempt: Vec<Cidr>,
     v4_prefix: u8,
     v6_prefix: u8,
+    /// Mixed into the choice of shard (see [`RateLimiter::shard`]).
+    seed: u64,
+}
+
+/// The seed of a limiter's shard choice. `RandomState` is what every `HashMap` of the process is
+/// seeded from (the maps of this module included), so this needs nothing the process does not
+/// already need and has no failure of its own: the operating system's random source is checked
+/// once at start-up, before anything is built.
+fn random_seed() -> u64 {
+    RandomState::new().hash_one(0x7E11_7A1E_u64)
 }
 
 impl RateLimiter {
-    /// `None` when rate limiting is disabled.
+    /// `None` when rate limiting is disabled. The seed of the shard choice is drawn here, once.
     pub fn new(cfg: &RateLimitConfig) -> Option<Self> {
+        Self::with_seed(cfg, random_seed())
+    }
+
+    /// [`RateLimiter::new`] with the seed of the shard choice given: the same seed puts the same
+    /// addresses in the same shards (tests and benchmarks use a fixed one), another seed does not.
+    pub fn with_seed(cfg: &RateLimitConfig, seed: u64) -> Option<Self> {
         if !cfg.enabled || cfg.queries == 0 || cfg.window_secs == 0 {
             return None;
         }
@@ -86,6 +111,7 @@ impl RateLimiter {
             exempt: cfg.exempt.clone(),
             v4_prefix: cfg.ipv4_prefix.min(32),
             v6_prefix: cfg.ipv6_prefix.min(128),
+            seed,
         })
     }
 
@@ -138,11 +164,16 @@ impl RateLimiter {
         self.exempt.iter().any(|n| n.contains(ip))
     }
 
+    /// REQ: DNS-014 (ADR-250) — the shard of a key: Fibonacci hashing of its two halves, mixed with
+    /// the limiter's seed, so which keys meet in one shard depends on a value a sender does not
+    /// have. Two multiplies and a few xors: no allocation, no lock.
     fn shard(&self, key: u128) -> &Shard {
-        // Fibonacci hashing of the key's halves picks the shard.
+        const FIB: u64 = 0x9E37_79B9_7F4A_7C15;
         let bytes = key.to_le_bytes();
         let half = |b: &[u8]| u64::from_le_bytes(b.try_into().unwrap_or([0; 8]));
-        let h = (half(&bytes[..8]) ^ half(&bytes[8..])).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let (lo, hi) = (half(&bytes[..8]), half(&bytes[8..]));
+        let mut h = (lo ^ self.seed).wrapping_mul(FIB);
+        h = ((h ^ (h >> 32)) ^ hi ^ self.seed.rotate_left(32)).wrapping_mul(FIB);
         &self.shards[usize::try_from(h >> 59).unwrap_or(0) % SHARDS]
     }
 
@@ -400,7 +431,7 @@ mod tests {
     }
 
     /// REQ: DNS-014 (ADR-250) — a client over its limit is not forgotten because the shard is full
-    /// of others: no flood of new addresses lifts its limit.
+    /// of others: new addresses, however many, do not lift its limit.
     #[test]
     fn dns_014_a_limited_client_stays_limited_in_a_full_shard() {
         let rl = limiter(2, 3600);
@@ -503,6 +534,124 @@ mod tests {
             "never more than 3"
         );
         assert_eq!(rl.tracked(), 2);
+    }
+
+    impl RateLimiter {
+        /// Which shard `ip` is in.
+        fn shard_index(&self, ip: IpAddr) -> usize {
+            let shard = self.shard(self.key(ip));
+            self.shards
+                .iter()
+                .position(|s| std::ptr::eq(s, shard))
+                .unwrap()
+        }
+    }
+
+    fn seeded(seed: u64) -> RateLimiter {
+        RateLimiter::with_seed(
+            &RateLimitConfig {
+                queries: 2,
+                window_secs: 60,
+                ..RateLimitConfig::default()
+            },
+            seed,
+        )
+        .unwrap()
+    }
+
+    /// The `n`th address of 10.0.0.0/8.
+    fn v4(n: u32) -> IpAddr {
+        IpAddr::from((0x0A00_0000 + n).to_be_bytes())
+    }
+
+    /// REQ: DNS-014 (ADR-250) — the shard of an address is a function of the address and the seed:
+    /// the same seed gives the same shards (a test can rely on them), however many limiters have it.
+    #[test]
+    fn dns_014_a_fixed_seed_picks_the_same_shards() {
+        let (a, b) = (seeded(7), seeded(7));
+        let ips: Vec<IpAddr> = (0..4096).map(v4).collect();
+        let first: Vec<usize> = ips.iter().map(|ip| a.shard_index(*ip)).collect();
+        let again: Vec<usize> = ips.iter().map(|ip| a.shard_index(*ip)).collect();
+        let other: Vec<usize> = ips.iter().map(|ip| b.shard_index(*ip)).collect();
+        assert_eq!(first, again);
+        assert_eq!(first, other);
+        // And they are all used.
+        let used: std::collections::HashSet<usize> = first.into_iter().collect();
+        assert_eq!(used.len(), SHARDS);
+    }
+
+    /// REQ: DNS-014 (ADR-250) — another seed puts the same addresses in other shards, so a sender
+    /// cannot know which addresses meet in one shard without knowing the seed.
+    #[test]
+    fn dns_014_another_seed_spreads_the_same_addresses_differently() {
+        let (a, b) = (seeded(1), seeded(2));
+        let moved = (0..4096)
+            .map(v4)
+            .filter(|ip| a.shard_index(*ip) != b.shard_index(*ip))
+            .count();
+        // About 31 in 32 move by chance.
+        assert!(moved > 4096 * 3 / 4, "only {moved} of 4096 moved");
+    }
+
+    /// REQ: DNS-014 (ADR-250) — addresses picked to meet in one shard under one seed are spread over
+    /// the shards under another: they are not left together.
+    #[test]
+    fn dns_014_addresses_that_share_a_shard_under_one_seed_do_not_under_another() {
+        let (a, b) = (seeded(11), seeded(12));
+        let meet = a.shard_index(v4(0));
+        let group: Vec<IpAddr> = (0..)
+            .map(v4)
+            .filter(|ip| a.shard_index(*ip) == meet)
+            .take(1024)
+            .collect();
+        let mut per_shard = [0usize; SHARDS];
+        for ip in &group {
+            per_shard[b.shard_index(*ip)] += 1;
+        }
+        // 32 a shard on average; four times that is far out by chance.
+        assert!(per_shard.iter().all(|n| *n < 128), "{per_shard:?}");
+    }
+
+    /// REQ: DNS-014 (ADR-250) — whatever the seed, the shards are used about evenly: by addresses one
+    /// after the other, by /24s, and by IPv6 /64s (whose host half is zero).
+    #[test]
+    fn dns_014_every_seed_uses_the_shards_about_evenly() {
+        let v6 =
+            |n: u32| IpAddr::from(((0x2001_0db8_u128 << 96) | (u128::from(n) << 64)).to_be_bytes());
+        let by_24 = |n: u32| IpAddr::from([10, (n >> 8) as u8, n as u8, 1]);
+        for seed in [0, 1, 0x9E37_79B9_7F4A_7C15, u64::MAX, 0x1234_5678_9ABC_DEF0] {
+            let rl = seeded(seed);
+            let kinds: [(&str, &dyn Fn(u32) -> IpAddr); 3] = [
+                ("v4 one after the other", &v4),
+                ("v4 /24s", &by_24),
+                ("v6 /64s", &v6),
+            ];
+            for (what, ip) in kinds {
+                let mut per_shard = [0usize; SHARDS];
+                for n in 0..32_768 {
+                    per_shard[rl.shard_index(ip(n))] += 1;
+                }
+                // 1,024 a shard on average.
+                let (lo, hi) = (
+                    *per_shard.iter().min().unwrap(),
+                    *per_shard.iter().max().unwrap(),
+                );
+                assert!(
+                    lo > 700 && hi < 1400,
+                    "seed {seed:#x}, {what}: {lo} to {hi} a shard"
+                );
+            }
+        }
+    }
+
+    /// REQ: DNS-014 (ADR-250) — `new` draws its own seed, so two limiters do not share one.
+    #[test]
+    fn dns_014_each_limiter_draws_its_own_seed() {
+        let cfg = RateLimitConfig::default();
+        let seeds: std::collections::HashSet<u64> = (0..8)
+            .map(|_| RateLimiter::new(&cfg).unwrap().seed)
+            .collect();
+        assert!(seeds.len() > 1, "{seeds:?}");
     }
 
     #[test]

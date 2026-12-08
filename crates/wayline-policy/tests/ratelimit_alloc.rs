@@ -9,6 +9,10 @@ use std::time::{Duration, Instant};
 
 use wayline_config::RateLimitConfig;
 use wayline_policy::RateLimiter;
+use wayline_policy::ratelimit::MAX_TRACKED;
+
+/// A fixed seed of the shard choice, so that the counts below do not vary from run to run.
+const SEED: u64 = 0x5EED_0250;
 
 fn client(n: u32) -> IpAddr {
     IpAddr::from((0x0A00_0000 + n).to_be_bytes())
@@ -16,19 +20,22 @@ fn client(n: u32) -> IpAddr {
 
 #[test]
 fn dns_014_a_full_table_allocates_nothing_per_query() {
-    let rl = RateLimiter::new(&RateLimitConfig {
-        queries: 2,
-        window_secs: 3600,
-        ..RateLimitConfig::default()
-    })
+    let rl = RateLimiter::with_seed(
+        &RateLimitConfig {
+            queries: 2,
+            window_secs: 3600,
+            ..RateLimitConfig::default()
+        },
+        SEED,
+    )
     .expect("enabled");
     let t = Instant::now();
-    // Far past the cap of every shard (131,072 buckets in all): the table is full and in use.
+    // Far past the cap of every shard (MAX_TRACKED buckets in all): the table is full and in use.
     for n in 0..400_000 {
         black_box(rl.check(client(n), t));
     }
     let full = rl.tracked();
-    assert_eq!(full, 32 * 4096, "every shard is at its cap");
+    assert_eq!(full, MAX_TRACKED, "every shard is at its cap");
     // A known client, and clients with no room: not one allocation.
     let info = allocation_counter::measure(|| {
         for n in 400_000..450_000 {
@@ -52,11 +59,14 @@ fn dns_014_a_full_table_allocates_nothing_per_query() {
 /// REQ: DNS-014 (ADR-250) — the memory of the table is bounded, however many clients ask.
 #[test]
 fn dns_014_the_table_memory_is_bounded() {
-    let rl = RateLimiter::new(&RateLimitConfig {
-        queries: 2,
-        window_secs: 3600,
-        ..RateLimitConfig::default()
-    })
+    let rl = RateLimiter::with_seed(
+        &RateLimitConfig {
+            queries: 2,
+            window_secs: 3600,
+            ..RateLimitConfig::default()
+        },
+        SEED,
+    )
     .expect("enabled");
     let t = Instant::now();
     let mut held = 0;
@@ -67,7 +77,8 @@ fn dns_014_the_table_memory_is_bounded() {
         held = rl.tracked();
     });
     println!("buckets {held}, {info:?}");
-    assert_eq!(held, 32 * 4096);
-    // About 100 bytes a bucket at the cap (a map entry and a queue entry); 40 MiB is a wide margin.
-    assert!(info.bytes_max < 40 << 20, "{info:?}");
+    assert_eq!(held, MAX_TRACKED);
+    // About 160 bytes a bucket at the cap (map slots at half load, and a queue entry); 8 MiB is a
+    // margin of half as much again.
+    assert!(info.bytes_max < 8 << 20, "{info:?}");
 }
