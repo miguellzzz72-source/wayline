@@ -2186,6 +2186,23 @@ fn write_doq_metrics(w: &mut PromWriter, src: &Sources) {
             "DoQ streams that broke RFC 9250 (the connection was closed).",
             qsum(|s| s.protocol_errors.load(Relaxed)),
         ),
+        // REQ: DNS-004, OBS-005 (ADR-259) — the life of a QUIC connection: handshakes given up,
+        // idle connections closed, and address validation.
+        (
+            "wayline_doq_handshake_timeouts_total",
+            "DoQ handshakes given up because they took longer than the handshake time limit.",
+            qsum(|s| s.handshake_timeouts.load(Relaxed)),
+        ),
+        (
+            "wayline_doq_idle_closed_total",
+            "DoQ connections closed after the idle limit with no stream open on them (PINGs included).",
+            qsum(|s| s.idle_closed.load(Relaxed)),
+        ),
+        (
+            "wayline_doq_retries_total",
+            "DoQ connections from an address not yet validated that were answered with a QUIC Retry (while at least half of the pending handshake places were in use).",
+            qsum(|s| s.retries.load(Relaxed)),
+        ),
     ] {
         w.family(name, "counter", help).sample(name, &[], v);
     }
@@ -2349,6 +2366,12 @@ fn write_doh_metrics(w: &mut PromWriter, src: &Sources) {
             "wayline_doh_idle_closed_total",
             "DoH connections closed after the idle limit with no open request on them.",
             dsum(|s| s.idle_closed.load(Relaxed)),
+        ),
+        // REQ: DNS-004, OBS-005 (ADR-259) — HTTP/3 only.
+        (
+            "wayline_doh_retries_total",
+            "DoH over HTTP/3: connections from an address not yet validated that were answered with a QUIC Retry (while at least half of the pending handshake places were in use).",
+            dsum(|s| s.retries.load(Relaxed)),
         ),
     ] {
         w.family(name, "counter", help).sample(name, &[], v);
