@@ -61,6 +61,14 @@ const PULL_EVERY: Duration = Duration::from_secs(60);
 /// cluster's workload table, and how often it asks for it meanwhile.
 pub(crate) const TABLE_WAIT: Duration = Duration::from_secs(30);
 const PENDING_PULL_EVERY: Duration = Duration::from_secs(2);
+/// After the wait ran out without a table, the pull interval grows through these (the last
+/// one stays) until a table comes.
+const LATE_PULL_EVERY: [Duration; 4] = [
+    Duration::from_secs(5),
+    Duration::from_secs(10),
+    Duration::from_secs(20),
+    Duration::from_secs(30),
+];
 /// How long a peer has to answer a push or a pull.
 const DEADLINE: Duration = Duration::from_secs(5);
 /// The table is persisted this often (and at shutdown).
@@ -850,6 +858,9 @@ pub(crate) struct Kube {
     /// REQ: FLT-017, CLU-009 (ADR-249) — the watcher's last build was made after the first pod
     /// list of every scope it watches had completed (set after `table_s` and the table).
     listed_build: AtomicBool,
+    /// Pull rounds started: the tests count them, to check the cadence through `run`.
+    #[cfg(test)]
+    pulls: AtomicU64,
     last_log: Mutex<Option<Instant>>,
 }
 
@@ -1910,6 +1921,8 @@ async fn push(src: &Arc<crate::http::Sources>) {
 
 /// Asks the peers for their table; the newest one a watcher gave is put in use.
 async fn pull(src: &Arc<crate::http::Sources>) {
+    #[cfg(test)]
+    src.pipeline.kube.pulls.fetch_add(1, Ordering::Relaxed);
     let Some(cluster) = src.cluster.clone() else {
         return;
     };
@@ -1939,17 +1952,54 @@ async fn pull(src: &Arc<crate::http::Sources>) {
     }
 }
 
-/// REQ: FLT-017 (ADR-249) — how often a node that takes the table from the cluster asks for
-/// it: every [`PENDING_PULL_EVERY`] while a resolver pod waits for the table, and after the
-/// wait ran out until a table comes (`kubernetes_table_missing`; a controller that was only
-/// slow is heard within seconds, not a minute later); every [`PULL_EVERY`] otherwise.
-fn pull_every(src: &crate::http::Sources) -> Duration {
-    if src.readiness.workloads_pending()
-        || src.pipeline.kube.missing_since_s.load(Ordering::SeqCst) != 0
-    {
-        PENDING_PULL_EVERY
-    } else {
-        PULL_EVERY
+/// REQ: FLT-017, CLU-009 (ADR-249) — when a node that takes the table from the cluster asks
+/// for it: every [`PENDING_PULL_EVERY`] while a resolver pod waits for the table (30 s at most);
+/// after the wait ran out, until a table comes (`kubernetes_table_missing`), every
+/// [`LATE_PULL_EVERY`] in turn, the last one for good (each pull makes the controller build and
+/// send its whole table, so a table that never fits is asked for less and less often, and a
+/// controller that was only slow is still heard within seconds); every [`PULL_EVERY`] once a
+/// table is in use, which also starts the sequence over.
+#[derive(Debug, Default)]
+struct PullPace {
+    last: Option<tokio::time::Instant>,
+    /// Pulls made since the wait ran out without a table.
+    late: usize,
+}
+
+impl PullPace {
+    /// The next pull comes this long after the last.
+    fn every(&self, src: &crate::http::Sources) -> Duration {
+        if src.readiness.workloads_pending() {
+            PENDING_PULL_EVERY
+        } else if src.pipeline.kube.missing_since_s.load(Ordering::SeqCst) != 0 {
+            LATE_PULL_EVERY[self.late.min(LATE_PULL_EVERY.len() - 1)]
+        } else {
+            PULL_EVERY
+        }
+    }
+
+    /// Whether a pull is due at `now`; if so, it is counted as made.
+    fn due(&mut self, src: &crate::http::Sources, now: tokio::time::Instant) -> bool {
+        let missing = src.pipeline.kube.missing_since_s.load(Ordering::SeqCst) != 0;
+        if !missing {
+            self.late = 0;
+        }
+        if self
+            .last
+            .is_some_and(|t| now.saturating_duration_since(t) < self.every(src))
+        {
+            return false;
+        }
+        self.last = Some(now);
+        if missing && !src.readiness.workloads_pending() {
+            self.late = self.late.saturating_add(1);
+        }
+        true
+    }
+
+    /// A new role: ask at once.
+    fn restart(&mut self) {
+        *self = Self::default();
     }
 }
 
@@ -1991,7 +2041,7 @@ pub(crate) async fn run(
     let saved = load(&data_dir);
     let mut role = Role::Off;
     let mut watcher: Option<(Arc<AtomicBool>, std::thread::JoinHandle<()>)> = None;
-    let mut last_pull: Option<Instant> = None;
+    let mut pace = PullPace::default();
     let mut last_persist = Instant::now();
     let mut push_at: Option<tokio::time::Instant> = None;
     let mut saved = saved;
@@ -2061,7 +2111,7 @@ pub(crate) async fn run(
                         install(&src.pipeline, t);
                         kube.table_s.store(w.built_s, Ordering::Relaxed);
                     }
-                    last_pull = None;
+                    pace.restart();
                 }
                 Role::Watching | Role::Fixture => {
                     info!(
@@ -2089,8 +2139,7 @@ pub(crate) async fn run(
             }
             role = want;
         }
-        if role == Role::Peer && last_pull.is_none_or(|t| t.elapsed() >= pull_every(&src)) {
-            last_pull = Some(Instant::now());
+        if role == Role::Peer && pace.due(&src, tokio::time::Instant::now()) {
             pull(&src).await;
         }
         if push_at.is_some_and(|t| tokio::time::Instant::now() >= t) {

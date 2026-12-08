@@ -324,8 +324,9 @@ pods a table built from nothing, or built before the list came back, and marks i
 the pods keep waiting. After 30 seconds without a table
 it turns ready anyway, says so in its log, and its health is degraded
 (`kubernetes_table_missing`, which also shows on the Kubernetes line of the health
-overview) until the table comes (it keeps asking every 2 seconds meanwhile), so a controller that can't send one never
-keeps every resolver pod out of the Service. (A resolver pod gets the cluster's configuration
+overview) until the table comes (it keeps asking meanwhile, after 5, 10, 20 and then every 30 seconds, and
+every minute again once it has one), so a controller that can't send one never keeps every resolver
+pod out of the Service. (A resolver pod gets the cluster's configuration
 from the controller first, so with the controller down a pod stays in `syncing`, as before this
 wait existed; the 30 seconds are for a controller that is up and has no table.) A new node's
 resolver pod therefore has no ready endpoint in the Service for the time it waits, a few seconds
