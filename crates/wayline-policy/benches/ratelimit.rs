@@ -1,5 +1,5 @@
 //! REQ: DNS-014 (ADR-250) — the per-client rate limit on the query path: a handful of clients (the
-//! normal case: a home, a small site) and floods of distinct addresses (a full table, with every
+//! normal case: a home, a small site) and very many distinct addresses (a full table, with every
 //! entry in use, and with entries that are full again). Only the public API is used, so the same
 //! file builds against the code before and after the table was bounded.
 
@@ -46,13 +46,13 @@ fn few_clients(c: &mut Criterion) {
 
 /// Many queries from as many distinct addresses on a fresh limiter. The time of an iteration is
 /// that many times a call's.
-fn flood(c: &mut Criterion) {
-    // 400,000 by default; BENCH_FLOOD sets another size (the table before the cap had a cost that grew with it).
-    let calls: u32 = std::env::var("BENCH_FLOOD")
+fn many_distinct_clients(c: &mut Criterion) {
+    // 400,000 by default; BENCH_CLIENTS sets another size (the table before the cap had a cost that grew with it).
+    let calls: u32 = std::env::var("BENCH_CLIENTS")
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(400_000);
-    let mut g = c.benchmark_group("ratelimit flood");
+    let mut g = c.benchmark_group("ratelimit many distinct clients");
     g.sample_size(10);
     // Every entry stays in use: a window of an hour, a microsecond between queries.
     g.bench_function("all in use", |b| {
@@ -86,5 +86,5 @@ fn flood(c: &mut Criterion) {
     g.finish();
 }
 
-criterion_group!(benches, few_clients, flood);
+criterion_group!(benches, few_clients, many_distinct_clients);
 criterion_main!(benches);
