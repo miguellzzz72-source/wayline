@@ -4318,3 +4318,356 @@ async fn clu_001_second_stream_closing_keeps_first_stream_in_outbox() {
         .unwrap_err();
     assert!(err.contains("no stream to pi"), "{err}");
 }
+
+/// A cluster of one node for the tests of what a stream may ask: `peer` has a stream whose
+/// answers go to the returned receiver (room for `room` frames).
+fn stream_from(
+    peer: &str,
+    room: usize,
+) -> (
+    Arc<Cluster>,
+    tempfile::TempDir,
+    tokio::sync::mpsc::Receiver<Frame>,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let id = Identity::init(
+        dir.path(),
+        "home",
+        vec!["https://127.0.0.1:1".into()],
+        "k8s",
+    )
+    .unwrap();
+    let c = Cluster::new(id, "0.1.0");
+    let (tx, rx) = tokio::sync::mpsc::channel::<Frame>(room);
+    c.register_outbox(peer, 1, tx);
+    (c, dir, rx)
+}
+
+/// A request frame from a peer.
+fn request(id: u64, kind: &str) -> Frame {
+    Frame {
+        body: Some(Body::RpcRequest(RpcRequest {
+            id,
+            kind: kind.to_owned(),
+            body: Vec::new(),
+        })),
+    }
+}
+
+/// The answer in `f`: `(request ID, error)`.
+fn answered(f: Frame) -> (u64, String) {
+    match f.body {
+        Some(Body::RpcResponse(r)) => (r.id, r.error),
+        other => panic!("expected an RPC answer, got {other:?}"),
+    }
+}
+
+// REQ: CLU-002, CLU-004 (ADR-252) — a stream with a lot of requests in flight is told the node is
+// busy for the rest, and a vote request on the same stream is still answered: elections and
+// leases have their own room.
+#[tokio::test]
+async fn clu_004_a_stream_with_many_requests_in_flight_is_told_busy_and_votes_still_answer() {
+    let (c, _dir, mut rx) = stream_from("peer", 8192);
+    let (open, gate) = watch::channel(false);
+    let started = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let seen = Arc::clone(&started);
+    c.set_rpc_handler(Arc::new(move |_peer, kind, _body| {
+        let (seen, mut gate) = (Arc::clone(&seen), gate.clone());
+        Box::pin(async move {
+            if kind == crate::failover::KIND {
+                return Ok(b"vote".to_vec());
+            }
+            seen.fetch_add(1, Ordering::SeqCst);
+            let _ = gate.wait_for(|open| *open).await;
+            Ok(b"read".to_vec())
+        })
+    }));
+    let mut peer = Some("peer".to_owned());
+    let echo = EchoSlot::default();
+    for id in 1..=2000 {
+        c.on_frame(&mut peer, request(id, "api.read"), "inbound", &echo)
+            .unwrap();
+    }
+    for _ in 0..50 {
+        tokio::task::yield_now().await;
+    }
+    let mut busy = 0;
+    while let Ok(f) = rx.try_recv() {
+        let (_, error) = answered(f);
+        assert!(error.contains("busy"), "{error}");
+        busy += 1;
+    }
+    assert_eq!(
+        started.load(Ordering::SeqCst),
+        RPC_STREAM_READS,
+        "handlers started of 2000 requests"
+    );
+    assert_eq!(busy, 2000 - RPC_STREAM_READS, "told busy");
+    // A vote request still goes through while the reads are held.
+    c.on_frame(
+        &mut peer,
+        request(9000, crate::failover::KIND),
+        "inbound",
+        &echo,
+    )
+    .unwrap();
+    let vote = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let f = rx.recv().await.expect("the stream is open");
+            let (id, error) = answered(f);
+            if id == 9000 {
+                return error;
+            }
+        }
+    })
+    .await
+    .expect("the vote request was answered");
+    assert_eq!(vote, "", "the vote request was served");
+    // Once the reads end, their room is free again.
+    let _ = open.send(true);
+    for _ in 0..50 {
+        tokio::task::yield_now().await;
+    }
+    while rx.try_recv().is_ok() {}
+    c.on_frame(&mut peer, request(9001, "api.read"), "inbound", &echo)
+        .unwrap();
+    let again = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let (id, error) = answered(rx.recv().await.expect("the stream is open"));
+            if id == 9001 {
+                return error;
+            }
+        }
+    })
+    .await
+    .expect("answered");
+    assert_eq!(again, "", "a request after the others ended is served");
+}
+
+// REQ: CLU-002, CLU-004 (ADR-252) — a peer that never reads its answers holds a bounded number of
+// requests: the handlers stop being started once the answers have nowhere to go.
+#[tokio::test]
+async fn clu_004_a_peer_that_never_reads_its_answers_holds_a_bounded_number_of_requests() {
+    // One answer fits on the stream; nobody reads it.
+    let (c, _dir, _rx) = stream_from("peer", 1);
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = Arc::clone(&calls);
+    c.set_rpc_handler(Arc::new(move |_peer, _kind, _body| {
+        let counted = Arc::clone(&counted);
+        Box::pin(async move {
+            counted.fetch_add(1, Ordering::SeqCst);
+            Ok(vec![0_u8; 1024])
+        })
+    }));
+    let mut peer = Some("peer".to_owned());
+    let echo = EchoSlot::default();
+    for id in 1..=1000 {
+        c.on_frame(&mut peer, request(id, "api.read"), "inbound", &echo)
+            .unwrap();
+        tokio::task::yield_now().await;
+    }
+    for _ in 0..50 {
+        tokio::task::yield_now().await;
+    }
+    // The stream's room, plus the one answer that fit on the stream and gave its room back.
+    let ran = calls.load(Ordering::SeqCst);
+    assert!(
+        (RPC_STREAM_READS..=RPC_STREAM_READS + 1).contains(&ran),
+        "{ran} handlers ran for 1000 requests whose answers nobody reads"
+    );
+}
+
+/// The next answer to request `id` on `rx`, as its error text.
+async fn answer_to(rx: &mut tokio::sync::mpsc::Receiver<Frame>, id: u64) -> String {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let (got, error) = answered(rx.recv().await.expect("the stream is open"));
+            if got == id {
+                return error;
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("request {id} wasn't answered"))
+}
+
+// REQ: CLU-002, CLU-004 (ADR-252) — the node's own room is shared by every stream: when all of it
+// for reads is taken (here by other streams), a read is told busy and a vote is still answered;
+// and when all of it for the cluster's upkeep is taken, a vote is told busy and a read is still
+// answered. The lanes are independent, and a lane's room comes back once it is given up.
+#[tokio::test]
+async fn clu_004_the_nodes_room_is_shared_by_streams_and_the_lanes_do_not_hold_each_other() {
+    let (c, _dir, mut rx) = stream_from("peer", 64);
+    c.set_rpc_handler(Arc::new(|_peer, _kind, _body| {
+        Box::pin(async { Ok(b"ok".to_vec()) })
+    }));
+    let mut peer = Some("peer".to_owned());
+    let echo = EchoSlot::default();
+    macro_rules! ask {
+        ($id:expr, $kind:expr) => {{
+            c.on_frame(&mut peer, request($id, $kind), "inbound", &echo)
+                .unwrap();
+            answer_to(&mut rx, $id).await
+        }};
+    }
+    let vote = crate::failover::KIND;
+    assert_eq!(ask!(1, "api.read"), "");
+    assert_eq!(ask!(2, vote), "");
+
+    let all_reads = u32::try_from(RPC_NODE_READS).unwrap();
+    let held = Arc::clone(&c.rpc_node.reads)
+        .try_acquire_many_owned(all_reads)
+        .unwrap();
+    assert!(ask!(3, "api.read").contains("busy"));
+    assert!(ask!(4, "qlog.put").contains("busy"));
+    assert_eq!(ask!(5, vote), "", "a vote while every read place is taken");
+    drop(held);
+    assert_eq!(ask!(7, "api.read"), "");
+
+    let all_control = u32::try_from(RPC_NODE_CONTROL).unwrap();
+    let held = Arc::clone(&c.rpc_node.control)
+        .try_acquire_many_owned(all_control)
+        .unwrap();
+    assert!(ask!(8, vote).contains("busy"));
+    assert!(ask!(9, crate::renew::KIND).contains("busy"));
+    assert_eq!(
+        ask!(10, "api.read"),
+        "",
+        "a read while the upkeep's places are taken"
+    );
+    drop(held);
+    assert_eq!(ask!(11, vote), "");
+
+    // A pod leaving is the upkeep's too: it is answered while every read place is taken. (Last:
+    // a leave removes the peer's stream from the outbox, so nothing more is asked after it.)
+    let held = Arc::clone(&c.rpc_node.reads)
+        .try_acquire_many_owned(all_reads)
+        .unwrap();
+    assert!(!ask!(12, LEAVE).contains("busy"));
+    drop(held);
+}
+
+// REQ: CLU-002, CLU-004 (ADR-252) — the cluster's upkeep has room on a stream of its own: a stream
+// whose reads are all taken still has its votes answered, and a stream's own room is its own (the
+// node's other streams are untouched).
+#[tokio::test]
+async fn clu_004_a_streams_room_is_its_own_and_has_a_lane_for_the_upkeep() {
+    let (c, _dir, mut rx) = stream_from("peer", 64);
+    c.set_rpc_handler(Arc::new(|_peer, _kind, _body| {
+        Box::pin(async { Ok(b"ok".to_vec()) })
+    }));
+    let mut peer = Some("peer".to_owned());
+    let (full, other) = (EchoSlot::default(), EchoSlot::default());
+    let reads = u32::try_from(RPC_STREAM_READS).unwrap();
+    let held = Arc::clone(&full.rpc.reads)
+        .try_acquire_many_owned(reads)
+        .unwrap();
+    for (id, kind, slot, busy) in [
+        (1, "api.read", &full, true),
+        (2, crate::failover::KIND, &full, false),
+        (3, "api.read", &other, false),
+    ] {
+        c.on_frame(&mut peer, request(id, kind), "inbound", slot)
+            .unwrap();
+        assert_eq!(answer_to(&mut rx, id).await.contains("busy"), busy, "{id}");
+    }
+    drop(held);
+}
+
+// REQ: CLU-009 (ADR-252) — host samples are kept for at most `HOST_HISTORY_NODES` nodes: past
+// that, the node heard from longest ago loses them, and the one just heard from keeps them.
+#[tokio::test]
+async fn clu_009_host_samples_are_kept_for_a_bounded_number_of_nodes() {
+    let (c, _dir, _rx) = stream_from("peer", 1);
+    for n in 0..HOST_HISTORY_NODES {
+        c.record_host(&format!("node-{n}"), &host(1));
+    }
+    // One is stale, whichever order the clock ticked in.
+    c.host_history.lock().unwrap().get_mut("node-7").unwrap().0 = 1;
+    c.record_host("newcomer", &host(1));
+    assert_eq!(c.host_history.lock().unwrap().len(), HOST_HISTORY_NODES);
+    assert!(c.host_history("node-7").is_empty(), "the stalest gave way");
+    assert_eq!(c.host_history("newcomer").len(), 1);
+    assert_eq!(c.host_history("node-8").len(), 1);
+    // A node already kept never takes another's place, and keeps its own samples.
+    c.record_host("node-8", &host(2));
+    assert_eq!(c.host_history("node-8").len(), 2);
+    assert_eq!(c.host_history.lock().unwrap().len(), HOST_HISTORY_NODES);
+}
+
+fn host(ts_ms: u64) -> crate::wire::HostStats {
+    crate::wire::HostStats {
+        ts_ms,
+        ..crate::wire::HostStats::default()
+    }
+}
+
+// REQ: CLU-001, CLU-009 (ADR-252) — a node's host samples go when the node does: forgotten as a
+// silent peer, or taken from the removed list a manifest carries.
+#[test]
+fn clu_001_a_forgotten_or_removed_peers_host_samples_go_with_it() {
+    let (c, _dir) = lone_replica(true);
+    meet(&c, "gone", false);
+    meet(&c, "kept", false);
+    c.record_host("gone", &host(1));
+    c.record_host("kept", &host(1));
+    c.record_host("banned", &host(1));
+    stream_ended(&c, "gone");
+    assert_eq!(
+        c.forget_stray_peers_at(&c.identity.reload(), after_the_up_window()),
+        vec!["gone".to_owned()]
+    );
+    assert!(c.host_history("gone").is_empty(), "forgotten with its peer");
+    assert_eq!(
+        c.host_history("kept").len(),
+        1,
+        "a peer that stays keeps them"
+    );
+    c.adopt_removed(&["banned".to_owned()]);
+    assert!(c.host_history("banned").is_empty(), "removed by a manifest");
+}
+
+// REQ: CLU-001, CLU-009 (ADR-252) — on the primary: a pod that leaves, a pod that expires and a
+// member that is removed take their host samples with them.
+#[test]
+fn clu_009_a_pod_that_leaves_or_expires_takes_its_host_samples_with_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let id = Identity::init(
+        dir.path(),
+        "home",
+        vec!["https://127.0.0.1:1".into()],
+        "k8s",
+    )
+    .unwrap();
+    let primary = Cluster::new(id, "0.1.0");
+    let join = |n: usize| {
+        let key = pki::new_node_key().unwrap();
+        let req = JoinRequest {
+            witness: false,
+            ephemeral: true,
+            secret: "s3cret".into(),
+            csr_pem: key.csr_pem.clone(),
+            advertise: vec![],
+            site: format!("k8s-{n}"),
+            eligible: false,
+            version: "0.1.0".into(),
+        };
+        primary
+            .identity
+            .accept_join(&req, Some("s3cret"))
+            .unwrap()
+            .node_id
+    };
+    let (left, expired, removed) = (join(1), join(2), join(3));
+    for pod in [&left, &expired, &removed] {
+        primary.record_host(pod, &host(1));
+        assert_eq!(primary.host_history(pod).len(), 1);
+    }
+    primary.remove_ephemeral(&left).unwrap();
+    assert!(primary.host_history(&left).is_empty(), "left");
+    primary.remove_member(&removed, false, false, "t").unwrap();
+    assert!(primary.host_history(&removed).is_empty(), "removed");
+    let gone = primary.gc_ephemeral(Duration::ZERO);
+    assert_eq!(gone, vec![expired.clone()]);
+    assert!(primary.host_history(&expired).is_empty(), "expired");
+}
