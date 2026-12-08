@@ -130,6 +130,7 @@ url = "sdns://AQMAAAAAAAAAETk0LjE0MC4xNC4xNDo1NDQzINErR_JS3PLCu_iZEIbq95zkSV2LFs
 # relay = "sdns://gQ8yMDMuMC4xMTMuNzo0NDM"   # Anonymized DNSCrypt: queries go through a relay</code></pre>
       <ul>
         <li>A DNSCrypt stamp becomes a DNSCrypt v2 upstream. A DoH, DoT, or DoQ stamp becomes the matching <code>https://</code>, <code>tls://</code>, or <code>quic://</code> upstream, with no bootstrap lookup needed.</li>
+        <li>The server's certificate is fetched when it is missing, hourly, and when it expires, within the query's timeout; a server that does not answer the fetch fails that query at its timeout and does not hold up the others, and a certificate that has not expired is used while a refresh is under way.</li>
         <li>With a <code>relay</code>, the relay sees your address but can't read the queries, and the resolver sees only the relay's address. Pick a relay run by someone other than the resolver.</li>
       </ul>
     </div>
