@@ -111,7 +111,8 @@ error, like `[[client]] groups`).
   fallback (covers a resolver pod that started after the last push). A peer on an older build answers
   "unknown call" and is skipped. Resolver pods therefore identify pods on the query path within about
   2 s of the pod existing. The Pi receives the table too, for naming shipped rows; it never sees pod
-  traffic.
+  traffic. A resolver pod that starts stays unready (`workloads_pending`) until a table that names
+  the pods arrives, pulling every 2 s, for 30 s at most (ADR-249).
 - **History for names at read time (§6):** the controller also keeps `history: HashMap<[u8;16],
   SmallVec<(workload_idx, from_s, to_s)>>`, at most 8 intervals per address and 30 days, persisted to
   `<data_dir>/workloads.json` hourly and at shutdown, loaded at start. Peers get the history with the

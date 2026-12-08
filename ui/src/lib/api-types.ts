@@ -5653,7 +5653,8 @@ export interface components {
              * @description Stable: `upstream_down`, `upstream_group_down`, `not_serving`, `node_down`,
              *     `sync_lag`, `list_failing`, `list_stale`, `rate_limited`, `servfail_rate`, `disk_full`,
              *     `slo_burn`, `probe_failing`, `cert_expiring`, `cert_expired`, `cluster_pinned`,
-             *     `rollout_stuck`, `kubernetes_stale`, `history_unavailable` (a node's history store fails:
+             *     `rollout_stuck`, `kubernetes_stale`, `kubernetes_table_missing` (a resolver pod turned
+             *     ready without the cluster's workload table), `history_unavailable` (a node's history store fails:
              *     degraded, never severe), `site_differs` (a node's groups follow the site it announced, not
              *     the one `[cluster] site` says now), `site_empty` (`WAYLINE_CLUSTER_SITE` is empty, or unset
              *     where a site is required: the node uses its `[cluster] site`).
