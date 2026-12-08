@@ -321,7 +321,8 @@ one the controller built after it listed the pods: a controller that has just st
 list them (its token lacks the rights, the API server is down), sends the pods a table built
 from nothing and marks it as such, and the pods keep waiting. After 30 seconds without a table
 it turns ready anyway, says so in its log, and its health is degraded
-(`kubernetes_table_missing`) until the table comes, so a controller that can't send one never
+(`kubernetes_table_missing`) until the table comes (it keeps asking every 2 seconds
+meanwhile), so a controller that can't send one never
 keeps every resolver pod out of the Service. (A resolver pod gets the cluster's configuration
 from the controller first, so with the controller down a pod stays in `syncing`, as before this
 wait existed; the 30 seconds are for a controller that is up and has no table.) A new node's

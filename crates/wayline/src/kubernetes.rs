@@ -1871,6 +1871,20 @@ async fn pull(src: &Arc<crate::http::Sources>) {
     }
 }
 
+/// REQ: FLT-017 (ADR-249) — how often a node that takes the table from the cluster asks for
+/// it: every [`PENDING_PULL_EVERY`] while a resolver pod waits for the table, and after the
+/// wait ran out until a table comes (`kubernetes_table_missing`; a controller that was only
+/// slow is heard within seconds, not a minute later); every [`PULL_EVERY`] otherwise.
+fn pull_every(src: &crate::http::Sources) -> Duration {
+    if src.readiness.workloads_pending()
+        || src.pipeline.kube.missing_since_s.load(Ordering::SeqCst) != 0
+    {
+        PENDING_PULL_EVERY
+    } else {
+        PULL_EVERY
+    }
+}
+
 /// What this node should be for `cfg` (checked every second: no client is built here).
 fn decide(cfg: &wayline_config::Config) -> Role {
     if std::env::var_os(FIXTURE_ENV).is_some() {
@@ -2006,13 +2020,7 @@ pub(crate) async fn run(
             }
             role = want;
         }
-        // REQ: FLT-017 (ADR-249) — a resolver pod waiting for the table asks again soon.
-        let every = if src.readiness.workloads_pending() {
-            PENDING_PULL_EVERY
-        } else {
-            PULL_EVERY
-        };
-        if role == Role::Peer && last_pull.is_none_or(|t| t.elapsed() >= every) {
+        if role == Role::Peer && last_pull.is_none_or(|t| t.elapsed() >= pull_every(&src)) {
             last_pull = Some(Instant::now());
             pull(&src).await;
         }

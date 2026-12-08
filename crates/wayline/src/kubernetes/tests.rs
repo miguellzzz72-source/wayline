@@ -1145,3 +1145,23 @@ async fn flt_017_a_controller_without_a_first_list_keeps_the_resolver_waiting_un
     assert_eq!(kube.missing_s(now_s()), None, "the table came");
     assert!(src.pipeline.workloads.is_active());
 }
+
+// REQ: FLT-017, CLU-009 (ADR-249) — a resolver pod asks for the table every 2 s while it waits
+// and, once the wait ran out, until a table comes (a controller that was only slow is heard
+// within seconds); every minute otherwise.
+#[tokio::test(start_paused = true)]
+async fn flt_017_the_pod_keeps_asking_every_2_seconds_until_the_table_comes() {
+    let src = peer_sources(true);
+    assert_eq!(pull_every(&src), PULL_EVERY, "nothing awaited");
+    assert!(hold_for_table(&src));
+    assert_eq!(pull_every(&src), PENDING_PULL_EVERY, "waiting");
+    await_table(&src).await;
+    assert!(src.readiness.ready(), "the wait ran out");
+    assert_eq!(
+        pull_every(&src),
+        PENDING_PULL_EVERY,
+        "ready without the table: still asking soon"
+    );
+    handle(&src, &table_body(2_000), true).unwrap();
+    assert_eq!(pull_every(&src), PULL_EVERY, "the table came");
+}
