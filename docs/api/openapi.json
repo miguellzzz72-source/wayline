@@ -15,7 +15,7 @@
           "stats"
         ],
         "summary": "Alerts now (OBS-010).",
-        "description": "The alerts firing at this moment and the last delivery to each destination (with its\nerror, if it failed). Rules are checked on the cluster's primary; on another node\n`evaluating` is false. The destinations and rules themselves are configuration:\n`GET /api/v1/config/entries?kind=alert_destination` and `kind=alert_rule`. An agent reads a\nfailing list's alert without the text of a line it quotes (AGT-009); the messages sent to the\ndestinations are unchanged.",
+        "description": "The alerts firing at this moment and the last delivery to each destination (with its\nerror, if it failed). Rules are checked on the cluster's primary; on another node\n`evaluating` is false. The destinations and rules themselves are configuration:\n`GET /api/v1/config/entries?kind=alert_destination` and `kind=alert_rule`. An agent reads a\nfailing list's alert without the text of a line it quotes (AGT-009), and a failed delivery as\n\"not delivered\" without the error (ADR-255); the messages sent to the destinations are\nunchanged.",
         "operationId": "alerts_status",
         "responses": {
           "200": {
@@ -10223,7 +10223,8 @@
             "type": [
               "string",
               "null"
-            ]
+            ],
+            "description": "Why it failed (the destination's own message where there is one). An agent is told only\nthat it wasn't delivered (ADR-255)."
           },
           "ok": {
             "type": "boolean"
@@ -10247,7 +10248,7 @@
               "string",
               "null"
             ],
-            "description": "Why it wasn't delivered (the destination's own message where there is one)."
+            "description": "Why it wasn't delivered (the destination's own message where there is one). An agent is\ntold only that it wasn't delivered (ADR-255)."
           },
           "ok": {
             "type": "boolean"

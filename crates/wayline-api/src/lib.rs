@@ -2537,8 +2537,9 @@ async fn vqlog_query(
 /// error, if it failed). Rules are checked on the cluster's primary; on another node
 /// `evaluating` is false. The destinations and rules themselves are configuration:
 /// `GET /api/v1/config/entries?kind=alert_destination` and `kind=alert_rule`. An agent reads a
-/// failing list's alert without the text of a line it quotes (AGT-009); the messages sent to the
-/// destinations are unchanged.
+/// failing list's alert without the text of a line it quotes (AGT-009), and a failed delivery as
+/// "not delivered" without the error (ADR-255); the messages sent to the destinations are
+/// unchanged.
 #[utoipa::path(get, path = "/api/v1/alerts", tag = "stats",
     responses((status = 200, body = model::AlertsStatus, description = "The result.")))]
 async fn alerts_status(
@@ -2550,6 +2551,13 @@ async fn alerts_status(
         // REQ: AGT-009, FLT-004 (ADR-206) — `list_failing` carries the list's error.
         for f in &mut status.firing {
             f.summary = config_api::error_without_text(&f.summary);
+        }
+        // REQ: AGT-009, OBS-010 (ADR-255) — the last send's error is what a server or the
+        // network said: an agent is told only that it wasn't delivered, as for the test send.
+        for d in &mut status.deliveries {
+            if d.error.is_some() {
+                d.error = Some(config_api::AGENT_ALERT_DELIVERY_ERROR.to_owned());
+            }
         }
     }
     Json(status)

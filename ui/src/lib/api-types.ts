@@ -17,8 +17,9 @@ export interface paths {
          *     error, if it failed). Rules are checked on the cluster's primary; on another node
          *     `evaluating` is false. The destinations and rules themselves are configuration:
          *     `GET /api/v1/config/entries?kind=alert_destination` and `kind=alert_rule`. An agent reads a
-         *     failing list's alert without the text of a line it quotes (AGT-009); the messages sent to the
-         *     destinations are unchanged.
+         *     failing list's alert without the text of a line it quotes (AGT-009), and a failed delivery as
+         *     "not delivered" without the error (ADR-255); the messages sent to the destinations are
+         *     unchanged.
          */
         get: operations["alerts_status"];
         put?: never;
@@ -3399,6 +3400,10 @@ export interface components {
         /** @description REQ: OBS-010 (T9.6) — the last delivery to a destination. */
         AlertDelivery: {
             destination: string;
+            /**
+             * @description Why it failed (the destination's own message where there is one). An agent is told only
+             *     that it wasn't delivered (ADR-255).
+             */
             error?: string | null;
             ok: boolean;
             /** Format: int64 */
@@ -3406,7 +3411,10 @@ export interface components {
         };
         /** @description REQ: OBS-010 (T9.6) — the result of a test alert. */
         AlertTest: {
-            /** @description Why it wasn't delivered (the destination's own message where there is one). */
+            /**
+             * @description Why it wasn't delivered (the destination's own message where there is one). An agent is
+             *     told only that it wasn't delivered (ADR-255).
+             */
             error?: string | null;
             ok: boolean;
         };
