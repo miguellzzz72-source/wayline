@@ -349,7 +349,9 @@ fn plugins_news(
     version: (u64, u64),
     left_out: &wayline_config::shared::PluginsLeftOut,
 ) -> bool {
-    static LAST: std::sync::LazyLock<std::sync::Mutex<HashMap<PathBuf, Vec<(u64, u64)>>>> =
+    /// The versions said, newest first, per data directory.
+    type VersionsSaid = HashMap<PathBuf, Vec<(u64, u64)>>;
+    static LAST: std::sync::LazyLock<std::sync::Mutex<VersionsSaid>> =
         std::sync::LazyLock::new(std::sync::Mutex::default);
     let mut last = LAST
         .lock()
@@ -2874,7 +2876,7 @@ mod tests {
                 .iter()
                 .all(|g| g.name.as_str() != "lab")
         );
-        assert!(running.route.is_empty());
+        assert_eq!(running.route, []);
         // What it publishes: everything it inherited.
         let src = crate::http::tests::sources_in(dir.path());
         src.config.store(Arc::new(running.clone()));
