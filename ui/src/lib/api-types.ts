@@ -3248,6 +3248,7 @@ export interface paths {
         /**
          * Add a user (admin).
          * @description `role` is `viewer`, `operator`, or `admin`. The password needs at least 10 characters.
+         *     Needs a signed-in session: API tokens and Basic credentials get 403.
          */
         post: operations["create_user"];
         delete?: never;
@@ -3269,6 +3270,7 @@ export interface paths {
         /**
          * Delete a user (admin).
          * @description Also deletes their sessions and tokens. The last enabled admin can't be deleted.
+         *     Needs a signed-in session: API tokens and Basic credentials get 403.
          */
         delete: operations["delete_user"];
         options?: never;
@@ -3277,6 +3279,7 @@ export interface paths {
          * Change a user (admin).
          * @description Role, disabled, HTTP Basic opt-in, a new password (ends their sessions), or a TOTP reset.
          *     The last enabled admin can't be demoted or disabled.
+         *     Needs a signed-in session: API tokens and Basic credentials get 403.
          */
         patch: operations["update_user"];
         trace?: never;
