@@ -1165,3 +1165,17 @@ async fn flt_017_the_pod_keeps_asking_every_2_seconds_until_the_table_comes() {
     handle(&src, &table_body(2_000), true).unwrap();
     assert_eq!(pull_every(&src), PULL_EVERY, "the table came");
 }
+
+// REQ: FLT-017, CLU-009 (ADR-249) — `[kubernetes]` turned off by a reload while a pod waits: when
+// the wait ends, no table is wanted, so none is missing (health says nothing about it).
+#[tokio::test(start_paused = true)]
+async fn flt_017_a_wait_that_ends_with_kubernetes_off_leaves_no_table_missing() {
+    let src = peer_sources(true);
+    assert!(hold_for_table(&src));
+    let mut cfg = Config::default();
+    cfg.kubernetes.enabled = false;
+    src.config.store(Arc::new(cfg));
+    await_table(&src).await;
+    assert!(src.readiness.ready());
+    assert_eq!(src.pipeline.kube.missing_s(now_s()), None);
+}
