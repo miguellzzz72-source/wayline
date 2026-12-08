@@ -345,6 +345,9 @@ pub(crate) struct DnsCrypt {
     public: [u8; 32],
     cert: Mutex<Option<Cert>>,
     fetching: tokio::sync::Mutex<()>,
+    /// How old a certificate may get before a query refreshes it (an hour; tests make it
+    /// shorter).
+    refresh_after: Duration,
 }
 
 impl std::fmt::Debug for DnsCrypt {
@@ -378,6 +381,7 @@ impl DnsCrypt {
             public,
             cert: Mutex::new(None),
             fetching: tokio::sync::Mutex::new(()),
+            refresh_after: Duration::from_secs(3600),
         })
     }
 
@@ -390,7 +394,7 @@ impl DnsCrypt {
         let started = Instant::now();
         let usable = |c: &Option<Cert>| c.as_ref().filter(|c| c.valid_until > unix_now()).cloned();
         let fresh = |c: &Option<Cert>| {
-            usable(c).filter(|c| c.fetched.elapsed() < Duration::from_secs(3600))
+            usable(c).filter(|c| c.fetched.elapsed() < self.refresh_after)
         };
         if let Some(c) = fresh(&self.cert.lock()) {
             return Ok(c);
@@ -832,9 +836,13 @@ mod tests {
     }
 
     fn test_upstream() -> DnsCrypt {
+        test_upstream_at("127.0.0.1:9".parse().unwrap())
+    }
+
+    fn test_upstream_at(addr: SocketAddr) -> DnsCrypt {
         let key = ed25519_dalek::SigningKey::from_bytes(&[3u8; 32]);
         DnsCrypt::new(
-            "127.0.0.1:9".parse().unwrap(),
+            addr,
             key.verifying_key().to_bytes(),
             "2.dnscrypt-cert.test",
             None,
@@ -842,25 +850,35 @@ mod tests {
         .unwrap()
     }
 
-    /// REQ: UPS-003 (T39.4, ADR-260) — while another query's certificate fetch is under way,
-    /// a certificate older than an hour that has not expired is used as it is.
-    #[tokio::test]
-    async fn ups_003_cert_in_use_while_a_fetch_is_pending() {
-        let d = test_upstream();
-        let Some(old) = Instant::now().checked_sub(Duration::from_secs(7200)) else {
-            return; // the host's clock has not run that long
-        };
+    /// A certificate that has not expired and is due for a refresh (`refresh_after` is zero).
+    fn stale(d: &mut DnsCrypt) {
+        d.refresh_after = Duration::ZERO;
         *d.cert.lock() = Some(Cert {
             construction: Construction::XChaCha20Poly1305,
             resolver_pk: [1; 32],
             client_magic: [2; 8],
             serial: 5,
             valid_until: unix_now() + 3600,
-            fetched: old,
+            fetched: Instant::now(),
         });
+    }
+
+    /// `d.cert(timeout)`, failing the test instead of hanging when it does not end.
+    async fn cert_within_5s(d: &DnsCrypt, timeout: Duration) -> Result<Cert, ExchangeError> {
+        tokio::time::timeout(Duration::from_secs(5), d.cert(timeout))
+            .await
+            .expect("the certificate call did not end within 5 s")
+    }
+
+    /// REQ: UPS-003 (T39.4, ADR-260) — while another query's certificate fetch is under way,
+    /// a certificate that is due for a refresh and has not expired is used as it is.
+    #[tokio::test]
+    async fn ups_003_cert_in_use_while_a_fetch_is_pending() {
+        let mut d = test_upstream();
+        stale(&mut d);
         let _fetching = d.fetching.lock().await;
         let started = Instant::now();
-        let c = d.cert(Duration::from_millis(500)).await.unwrap();
+        let c = cert_within_5s(&d, Duration::from_millis(500)).await.unwrap();
         assert_eq!(c.serial, 5);
         assert!(started.elapsed() < Duration::from_millis(250));
     }
@@ -872,8 +890,44 @@ mod tests {
         let d = test_upstream();
         let _fetching = d.fetching.lock().await;
         let started = Instant::now();
-        let r = d.cert(Duration::from_millis(300)).await;
+        let r = cert_within_5s(&d, Duration::from_millis(300)).await;
         assert!(matches!(r, Err(ExchangeError::Timeout)));
         assert!(started.elapsed() < Duration::from_millis(1000));
+    }
+
+    /// REQ: UPS-003 (T39.4, ADR-260) — a refresh that fails does not fail the query that
+    /// made it while the certificate has not expired, and the next query does not repeat the
+    /// fetch at once.
+    #[tokio::test]
+    async fn ups_003_cert_failed_refresh_keeps_the_old_certificate() {
+        // A server that receives and never answers.
+        let silent = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        silent.set_nonblocking(true).unwrap();
+        let mut d = test_upstream_at(silent.local_addr().unwrap());
+        stale(&mut d);
+        let c = cert_within_5s(&d, Duration::from_millis(200)).await.unwrap();
+        assert_eq!(c.serial, 5);
+        let started = Instant::now();
+        let c = cert_within_5s(&d, Duration::from_millis(200)).await.unwrap();
+        assert_eq!(c.serial, 5);
+        assert!(started.elapsed() < Duration::from_millis(100), "asked again");
+        let mut buf = [0u8; 512];
+        let mut asked = 0;
+        while silent.recv_from(&mut buf).is_ok() {
+            asked += 1;
+        }
+        assert_eq!(asked, 1, "one fetch, not one per query");
+    }
+
+    /// REQ: UPS-003 (T39.4, ADR-260) — a waiter that has no time left sends nothing.
+    #[tokio::test]
+    async fn ups_003_cert_no_time_left_sends_nothing() {
+        let silent = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        silent.set_nonblocking(true).unwrap();
+        let d = test_upstream_at(silent.local_addr().unwrap());
+        let r = cert_within_5s(&d, Duration::ZERO).await;
+        assert!(matches!(r, Err(ExchangeError::Timeout)));
+        let mut buf = [0u8; 512];
+        assert!(silent.recv_from(&mut buf).is_err());
     }
 }
