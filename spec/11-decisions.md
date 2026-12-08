@@ -3153,6 +3153,7 @@ A list the configuration disables (`enabled = false`) is left out of the `waylin
 **Consequences:** before rolling this out, each live node's registry must list every node (a read-only check), or the change could demote one. A pod scale-out of more than 30 in a minute takes a little longer.
 
 ## ADR-142 — Account changes need a signed-in session (Proposed)
+_Amended by ADR-254 (Proposed): `POST /users`, `PATCH /users/{id}` and `DELETE /users/{id}` join the list below._
 **Context:** T10.7 security review (finding A1). Any credential (an API token, an agent token, HTTP Basic) could change its account's password and two-factor sign-in, and create or revoke the account's tokens. A leaked token could then take the account over, or mint tokens that outlive its own revocation.
 **Decision (owner, 2026-10-17: "Signed-in sessions only"):**
 - `POST /auth/password`, `POST /auth/totp/{setup,enable,disable}`, `POST /tokens`, `DELETE /tokens/{id}`, and `POST /displays` answer `403` unless the request comes from a signed-in session (cookie and CSRF token). Revoking a display (`DELETE /displays/{id}`) stays open to admin tokens: it only takes access away.
@@ -5456,3 +5457,25 @@ REQ: OBS-010, AGT-009, API-002.
 **Verification:** `shared.rs`: `ups_011_a_node_leaves_out_shared_plugin_upstreams_by_default`, `ups_011_a_parallel_group_races_the_members_it_keeps`, `ups_011_plugin_upstreams_are_told_by_scheme_in_any_case_or_by_args`, `ups_011_a_node_that_accepts_shared_plugins_runs_them`, `clu_006_accept_shared_plugins_is_never_shared`, `ups_011_a_nodes_own_plugin_upstream_is_kept`, `ups_011_a_shared_plugin_upstream_runs_where_the_node_file_defines_the_same_one`, `ups_011_a_nodes_own_group_that_named_a_left_out_upstream_is_adjusted`, `ups_011_the_node_reports_what_it_left_out`; `replication.rs`: `clu_003_a_promoted_primary_publishes_the_version_it_inherited`, `clu_003_a_publication_across_a_change_of_the_key_is_the_inherited_version` (the real `gather`, both transitions), `clu_003_a_reader_never_sees_a_configuration_without_its_shared_part`, `ups_011_a_git_primary_before_its_first_fetch_is_held_to_the_key`, `ups_011_a_post_simulation_sends_the_peers_the_shared_parts_as_received` and the `ups_011_` tests there; `simulate/tests.rs`: `ups_011_a_simulation_starts_no_plugin_upstream`; `api_backend_managed_base_tests.rs`: `ups_011_stored_entries_naming_a_left_out_plugin_upstream_are_adjusted`.
 
 REQ: UPS-011, CLU-003, CLU-006.
+
+## ADR-254 — User management needs a signed-in session (Proposed)
+
+**Context:** API-003, ADR-142. ADR-142 lists the account changes that answer `403` unless the request comes from a signed-in session: the password, two-factor sign-in, API tokens and display tokens. The three routes that add, change and remove a user (`POST /users`, `PATCH /users/{id}`, `DELETE /users/{id}`) were not on that list, so an admin-scope API token or an HTTP Basic credential of an admin could add an admin, set another account's password, reset another account's two-factor sign-in, or remove a user. Those are changes to accounts of the same kind as the ones ADR-142 reserves for a session; the list was a gap in what ADR-142 named, not a decision to leave them open.
+
+**Decision:**
+- `POST /api/v1/users`, `PATCH /api/v1/users/{id}` and `DELETE /api/v1/users/{id}` call `Auth::require_session` after the principal is read, like the other session-only routes: a request from an API token or HTTP Basic gets the same `403` ("account changes need a signed-in session", with the sign-in hint); agent and OAuth principals are refused as before (they never reach the admin routes).
+- Reading is unchanged: `GET /api/v1/users`, `GET /api/v1/users/{id}/tokens` and `DELETE /api/v1/users/{id}/tokens/{tokenId}` (an admin revoking another user's token, which only takes access away) keep working with an admin token.
+- The command line (`wayline auth ...`) works on the local state, not over HTTP, and is unchanged. The web UI always used a session.
+- The OpenAPI descriptions of the three operations say they need a signed-in session, as the other session-only operations do. No MCP tool exists for users and none is added.
+
+**Alternatives considered:**
+- *Leave `DELETE /users/{id}` open to admin tokens, like `DELETE /displays/{id}`.* A display revocation only takes access away; deleting a user also removes that person's sessions and tokens and can leave the node with fewer admins, so it is kept with the other two.
+- *Also ask for the admin's password again for a password or two-factor reset.* A further step (as the promote flow does) that changes how the UI works; not part of this decision.
+
+**Consequences:**
+- A script that adds or changes users with an API token must sign in first (`POST /auth/login`, then the session cookie and `X-CSRF-Token`); the shipped end-to-end scripts already did. A monitoring or provisioning tool that only reads users keeps working with a token.
+- OpenAPI text changes for three operations; no schema or type changes.
+
+**Checks that pin the decision:** `api_003_user_management_requires_a_signed_in_session` (token and Basic get `403` on all three with nothing changed, `GET` still works with a token, a session can add, change and remove), and the existing `api_003_http_sign_in_csrf_tokens_and_roles` and `api_006_changes_are_audited_and_the_chain_verifies`, which now use the session.
+
+REQ: API-003.
