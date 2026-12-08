@@ -356,3 +356,25 @@ async fn api_010_dhcp_push_says_whether_the_source_identifies_and_whether_it_cha
             .identifies
     );
 }
+
+// REQ: API-010, FLT-006 (ADR-248) — the answer reports what will really happen: with
+// `[clients] router_macs` off no MAC identifies a device, so a listed source says `identifies:
+// false` too.
+#[tokio::test]
+async fn api_010_dhcp_push_identifies_is_false_while_router_macs_is_off() {
+    let mut cfg = wayline_config::Config::default();
+    cfg.clients.dhcp_push_sources = vec!["listed".to_owned()];
+    cfg.clients.router_macs = false;
+    let n = Node::new(cfg);
+    let b = super::ApiBackend {
+        src: std::sync::Arc::clone(&n.src),
+    };
+    let off = b.dhcp_leases_push(push("listed", vec![ok(1)])).unwrap();
+    assert!(!off.identifies, "{off:?}");
+    // Switching it on with a reload applies to the next push.
+    let mut cfg = (**n.src.config.load()).clone();
+    cfg.clients.router_macs = true;
+    n.src.config.store(std::sync::Arc::new(cfg));
+    let on = b.dhcp_leases_push(push("listed", vec![ok(1)])).unwrap();
+    assert!(on.identifies, "{on:?}");
+}
