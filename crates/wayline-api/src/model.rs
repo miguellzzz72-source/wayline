@@ -2177,9 +2177,10 @@ pub struct DhcpLeaseIn {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct DhcpLeasePush {
     /// Who pushes: 1 to 64 of letters, digits, `.`, `_`, `-` (for example `dnsmasq-main`). Each
-    /// push replaces everything this source pushed before.
+    /// push replaces everything this source pushed before. At most 8 sources hold a set at once.
     pub source: String,
-    /// All the server's current leases (at most 4,096); an empty list clears the source.
+    /// All the server's current leases (at most 2,048, and at most 2,048 across all sources); an
+    /// empty list clears the source.
     pub leases: Vec<DhcpLeaseIn>,
 }
 
@@ -2192,6 +2193,16 @@ pub struct DhcpLeasePushed {
     pub accepted: usize,
     /// Leases left out because they had already ended.
     pub skipped_expired: usize,
+    /// Leases left out because no device can have them: a loopback, unspecified, multicast or
+    /// broadcast address, or a MAC that is all zero or multicast.
+    pub skipped_unusable: usize,
+    /// Whether this source's MAC addresses may identify devices: it is listed in `[clients]
+    /// dhcp_push_sources` (and `router_macs` is on). `false`: its host names name devices, and
+    /// nothing else of it is used.
+    pub identifies: bool,
+    /// Whether the set differs from the source's last one (a repeat of the same list only
+    /// refreshes its clock).
+    pub changed: bool,
 }
 
 /// A device named by a router's DHCP or by mDNS (REQ: API-010; T8.2, T8.3).
