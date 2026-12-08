@@ -491,6 +491,23 @@ mod tests {
         assert!(err.contains("bad delta offset"), "{err}");
     }
 
+    /// REQ: CLU-003 (ADR-253) — the size in an object's own header is exact too: eleven groups of
+    /// seven bits do not fit a `usize` and are an error, with no allocation made for them.
+    #[test]
+    fn clu_003_an_object_size_that_does_not_fit_is_an_error() {
+        // A blob header whose size continues for ten more bytes, then ends.
+        let mut bad = vec![0xBFu8];
+        bad.extend([0xffu8; 10]);
+        bad.push(0x01);
+        let pack = pack_of(1, &[bad]);
+        let err = read(&pack, 1 << 20).unwrap_err();
+        assert!(err.contains("too large"), "{err}");
+        // The same header with a size that fits is read as far as its (missing) data.
+        let mut ok = vec![0xB5u8, 0x01];
+        ok.extend(miniz_oxide::deflate::compress_to_vec_zlib(&[7u8; 21], 6));
+        assert_eq!(read(&pack_of(1, &[ok]), 1 << 20).unwrap().len(), 1);
+    }
+
     /// REQ: CLU-003 (ADR-253) — all the objects of a pack together are read within one budget
     /// (16 times the per-object limit), however small each one is.
     #[test]
