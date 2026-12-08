@@ -9775,7 +9775,7 @@
           "auth"
         ],
         "summary": "Add a user (admin).",
-        "description": "`role` is `viewer`, `operator`, or `admin`. The password needs at least 10 characters.",
+        "description": "`role` is `viewer`, `operator`, or `admin`. The password needs at least 10 characters.\nNeeds a signed-in session: API tokens and Basic credentials get 403.",
         "operationId": "create_user",
         "requestBody": {
           "content": {
@@ -9817,7 +9817,7 @@
           "auth"
         ],
         "summary": "Delete a user (admin).",
-        "description": "Also deletes their sessions and tokens. The last enabled admin can't be deleted.",
+        "description": "Also deletes their sessions and tokens. The last enabled admin can't be deleted.\nNeeds a signed-in session: API tokens and Basic credentials get 403.",
         "operationId": "delete_user",
         "parameters": [
           {
@@ -9862,7 +9862,7 @@
           "auth"
         ],
         "summary": "Change a user (admin).",
-        "description": "Role, disabled, HTTP Basic opt-in, a new password (ends their sessions), or a TOTP reset.\nThe last enabled admin can't be demoted or disabled.",
+        "description": "Role, disabled, HTTP Basic opt-in, a new password (ends their sessions), or a TOTP reset.\nThe last enabled admin can't be demoted or disabled.\nNeeds a signed-in session: API tokens and Basic credentials get 403.",
         "operationId": "update_user",
         "parameters": [
           {

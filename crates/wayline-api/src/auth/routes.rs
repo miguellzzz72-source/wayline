@@ -2135,6 +2135,7 @@ pub(crate) async fn list_users(State(auth): State<AuthState>) -> Result<Json<Use
 /// Add a user (admin).
 ///
 /// `role` is `viewer`, `operator`, or `admin`. The password needs at least 10 characters.
+/// Needs a signed-in session: API tokens and Basic credentials get 403.
 #[utoipa::path(post, path = "/api/v1/users", tag = "auth", request_body = CreateUser,
     responses((status = 201, body = UserInfo, description = "Created."), (status = 409, body = Problem, description = "Conflicts with the current state: problem+json says what to change.")))]
 pub(crate) async fn create_user(
@@ -2147,6 +2148,8 @@ pub(crate) async fn create_user(
     auth.identity_writable()?;
     let r = body(b)?;
     let p = principal(&req_ext)?;
+    // REQ: API-003 (T38.4, ADR-254) — adding a user comes from a signed-in session.
+    Auth::require_session(&p)?;
     let (ip, why) = (remote(&auth, &req_ext, &headers), reason(&headers));
     blocking(move || {
         let u = auth.create_user(
@@ -2171,6 +2174,7 @@ pub(crate) async fn create_user(
 ///
 /// Role, disabled, HTTP Basic opt-in, a new password (ends their sessions), or a TOTP reset.
 /// The last enabled admin can't be demoted or disabled.
+/// Needs a signed-in session: API tokens and Basic credentials get 403.
 #[utoipa::path(patch, path = "/api/v1/users/{id}", tag = "auth", request_body = UpdateUser,
     params(("id" = i64, Path, description = "User ID")),
     responses((status = 200, body = UserInfo, description = "The result."), (status = 404, body = Problem, description = "Not found."), (status = 409, body = Problem, description = "Conflicts with the current state: problem+json says what to change.")))]
@@ -2185,6 +2189,9 @@ pub(crate) async fn update_user(
     auth.identity_writable()?;
     let r = body(b)?;
     let p = principal(&req_ext)?;
+    // REQ: API-003 (T38.4, ADR-254) — changing a user (role, password, two-factor reset) comes
+    // from a signed-in session.
+    Auth::require_session(&p)?;
     let (ip, why) = (remote(&auth, &req_ext, &headers), reason(&headers));
     blocking(move || {
         let st = auth.state();
@@ -2255,6 +2262,7 @@ pub(crate) async fn update_user(
 /// Delete a user (admin).
 ///
 /// Also deletes their sessions and tokens. The last enabled admin can't be deleted.
+/// Needs a signed-in session: API tokens and Basic credentials get 403.
 #[utoipa::path(delete, path = "/api/v1/users/{id}", tag = "auth",
     params(("id" = i64, Path, description = "User ID")),
     responses((status = 204, description = "Deleted."), (status = 404, body = Problem, description = "Not found."), (status = 409, body = Problem, description = "Conflicts with the current state: problem+json says what to change.")))]
@@ -2267,6 +2275,8 @@ pub(crate) async fn delete_user(
     // REQ: CLU-003 (T9.1) — on a replica, identities come from the primary.
     auth.identity_writable()?;
     let p = principal(&req_ext)?;
+    // REQ: API-003 (T38.4, ADR-254) — removing a user comes from a signed-in session.
+    Auth::require_session(&p)?;
     let (ip, why) = (remote(&auth, &req_ext, &headers), reason(&headers));
     blocking(move || {
         let st = auth.state();
