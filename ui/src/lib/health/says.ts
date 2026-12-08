@@ -237,6 +237,7 @@ const CHECKS: Table = {
   config_ok: () => t("Every node takes the primary's configuration"),
   clock_offset: (p) => (has(p, 'offsetMs', 'node') ? t('Largest clock offset: {offsetMs} ms ({node})', { offsetMs: n(p.offsetMs), node: s(p.node) }) : undefined),
   kubernetes_stale: () => t('The Kubernetes workload table is stale'),
+  kubernetes_table_missing: () => t('A resolver pod has no Kubernetes workload table from the cluster'),
 };
 
 // ---- Notes (the clients signal's, a node's history)

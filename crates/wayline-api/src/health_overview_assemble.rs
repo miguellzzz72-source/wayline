@@ -1255,11 +1255,22 @@ fn checks(i: &Inputs, parts: &[&LabelledPart], reasons: &[HealthReason]) -> Vec<
             });
         }
     }
-    if reasons.iter().any(|r| r.code == "kubernetes_stale") {
+    // REQ: FLT-017, OBS-015 (ADR-249) — a watcher's stale table, or a resolver pod that went
+    // without the table it waited for: one line, the stale table (the controller's) first.
+    let kube_stale = reasons.iter().any(|r| r.code == "kubernetes_stale");
+    if kube_stale || reasons.iter().any(|r| r.code == "kubernetes_table_missing") {
+        let value = if kube_stale {
+            Coded::new("kubernetes_stale", "the Kubernetes workload table is stale")
+        } else {
+            Coded::new(
+                "kubernetes_table_missing",
+                "a resolver pod has no Kubernetes workload table from the cluster",
+            )
+        };
         out.push(OverviewCheck {
             key: "kubernetes".into(),
-            level: level_of(&["kubernetes_stale"]),
-            value: Coded::new("kubernetes_stale", "the Kubernetes workload table is stale"),
+            level: level_of(&["kubernetes_stale", "kubernetes_table_missing"]),
+            value,
             href: "#/clients?tab=workloads".into(),
         });
     }

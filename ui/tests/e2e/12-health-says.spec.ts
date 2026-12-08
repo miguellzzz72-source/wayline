@@ -129,6 +129,7 @@ test('obs_040 api_012 every supporting check is written from its code', () => {
   // The code of a check and the code of a reason can be the same word: each place has its own sentence.
   expect(ck('kubernetes_stale')).toBe('The Kubernetes workload table is stale');
   expect(en('kubernetes_stale', { seconds: 600 }).text).toBe("The Kubernetes workload table hasn't updated for 10m");
+  expect(ck('kubernetes_table_missing')).toBe('A resolver pod has no Kubernetes workload table from the cluster');
   expect(['certificates', 'blocklists', 'storage', 'listeners', 'telemetry', 'alerts', 'config', 'clocks', 'kubernetes', 'a-new-check'].map(checkWord)).toEqual([
     'Certificates',
     'Blocklists',
