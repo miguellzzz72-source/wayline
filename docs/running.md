@@ -278,7 +278,7 @@ wayline backup create --include-qlog -o pi.ttbk # also the query log (can be lar
 wayline backup show pi.ttbk                     # check it and list what's in it
 wayline backup restore pi.ttbk                  # on the new machine, Wayline stopped
 ```
-Admins can also download one in the web UI (**Settings → System → Download a backup**) or with `GET /api/v1/backup`. Each download is recorded in the audit log as `backup.create`. Downloads leave out the query log; use the command for that.
+Admins can also download one in the web UI after signing in (**Settings → System → Download a backup**), or with `GET /api/v1/backup` from a signed-in session (the session cookie). A backup holds the user database, so downloading one needs a signed-in session, like the other account changes: an API token or HTTP Basic gets `403`. For scripts and cron, run `wayline backup create` on the node. Each download is recorded in the audit log as `backup.create`. Downloads leave out the query log; use the command for that.
 
 **In a backup:**
 - the config files the node was started with;

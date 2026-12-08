@@ -472,7 +472,7 @@
       "summary": "One file with your settings, users, API tokens, the devices and names you added, the audit log, and statistics history.",
       "when": "Before an upgrade, before moving to new hardware, or just to have a copy.",
       "example": "Download a backup on the old Pi, then run wayline backup restore on the new one.",
-      "caution": "The file holds password hashes: keep it private. The query log is only included from the command line (--include-qlog).",
+      "caution": "The file holds password hashes: keep it private. Downloading one needs you to be signed in (an API token can't); scripts and cron use wayline backup create. The query log is only included from the command line (--include-qlog).",
       "docs": "backups-and-moving-to-a-new-machine"
     },
     {
