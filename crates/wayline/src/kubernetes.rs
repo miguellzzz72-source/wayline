@@ -290,6 +290,8 @@ pub(crate) struct Model {
     history: HashMap<IpAddr, Vec<Interval>>,
     /// Bumped on every change.
     pub(crate) changes: u64,
+    /// The pod scopes (`None`: every namespace) whose first list has completed and is in `pods`.
+    listed: HashSet<Option<String>>,
 }
 
 /// What a build made.
@@ -370,6 +372,14 @@ impl Model {
         for k in gone {
             self.mark_deleted(&k, now);
         }
+        self.listed.insert(scope.map(str::to_owned));
+    }
+
+    /// REQ: FLT-017, CLU-009 (ADR-249) — whether the first pod list of every one of `scopes` has
+    /// completed, so a table built now holds what the cluster has (the namespaces' list is not
+    /// part of it: it only sets labels, and a service account may lack the right to list them).
+    pub(crate) fn listed(&self, scopes: &[Option<String>]) -> bool {
+        scopes.iter().all(|s| self.listed.contains(s))
     }
 
     pub(crate) fn namespace_event(&mut self, n: &NamespaceObject, deleted: bool) {
@@ -837,6 +847,9 @@ pub(crate) struct Kube {
     /// A table that names the pods (from the watcher, or from the cluster) is in use; one
     /// persisted before a restart doesn't count.
     pub(crate) has_table: AtomicBool,
+    /// REQ: FLT-017, CLU-009 (ADR-249) — the watcher's last build was made after the first pod
+    /// list of every scope it watches had completed (set after `table_s` and the table).
+    listed_build: AtomicBool,
     last_log: Mutex<Option<Instant>>,
 }
 
@@ -882,15 +895,18 @@ impl Kube {
     }
 
     /// REQ: FLT-017, CLU-009 (ADR-249) — the build time this node tells its peers: the table's,
-    /// or 0 while the watcher hasn't completed a list yet. The watcher builds once from its
-    /// empty model before the first pod list returns, and that table names no pod; a resolver
-    /// pod that waits for a table that does must not take it for one. (`table_s` itself is the
-    /// build time for everything else: what is persisted, and the order of tables received.)
+    /// or 0 until the watcher has made a build after the first pod list of every scope it
+    /// watches. The watcher builds once from its empty model before the first list returns, and
+    /// again a moment after the list (the debounce); until then the table names no pod, and a
+    /// resolver pod that waits for a table that does must not take it for one. (`table_s`
+    /// itself is the build time for everything else: what is persisted, and the order of
+    /// tables received.) Read this before the table: a non-zero answer then comes with that
+    /// build's table or a later one.
     pub(crate) fn announced_s(&self) -> u64 {
-        if self.state().last_sync_s == 0 {
-            0
-        } else {
+        if self.listed_build.load(Ordering::Acquire) {
             self.table_s.load(Ordering::Relaxed)
+        } else {
+            0
         }
     }
 
@@ -1576,7 +1592,7 @@ async fn watch_main(
     let mut scopes: Option<Vec<String>> = None;
     let mut fixture_mtime = None;
     let mut warned = HashSet::new();
-    let mut last_built: Option<(u64, KubernetesConfig, Vec<String>)> = None;
+    let mut last_built: Option<Stamp> = None;
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     while !stop.load(Ordering::Relaxed) {
@@ -1648,45 +1664,88 @@ async fn watch_main(
                 kube.synced(now_s());
             }
         }
-        let now = now_s();
-        let groups: Vec<String> = cfg
-            .group
-            .iter()
-            .map(|g| g.name.to_string())
-            .chain(["default".to_owned()])
-            .collect();
-        let mut m = model.lock().unwrap_or_else(PoisonError::into_inner);
-        m.sweep(now);
-        let stamp = (m.changes, k.clone(), groups.clone());
-        if last_built.as_ref() == Some(&stamp) {
-            continue;
-        }
-        let exists = |g: &str| groups.iter().any(|x| x == g);
-        let built = m.build(k, &exists, &mut warned, now);
-        drop(m);
-        last_built = Some(stamp);
-        kube.dropped.store(built.dropped as u64, Ordering::Relaxed);
-        if built.dropped > 0 {
-            kube.error(
-                "table",
-                &format!(
-                    "{} pod addresses past the cap of {MAX_ADDRESSES} left out",
-                    built.dropped
-                ),
-            );
-        }
-        kube.update(|s| {
-            s.pods = built.pods;
-            s.workloads = built.workloads;
-        });
-        kube.table_s.store(now, Ordering::Relaxed);
-        install(&src.pipeline, built.table);
-        table_arrived(&src, "this node's watcher");
-        kube.built.notify_one();
+        // The pod scopes this pass is waiting on: every namespace, or each one named.
+        let needed: Vec<Option<String>> = match &scopes {
+            Some(w) if !w.is_empty() => w.iter().cloned().map(Some).collect(),
+            _ => vec![None],
+        };
+        rebuild(
+            &src,
+            &model,
+            &cfg,
+            &needed,
+            &mut last_built,
+            &mut warned,
+            now_s(),
+        );
     }
     for t in tasks {
         t.abort();
     }
+}
+
+/// What a build was made from: the model's changes, the `[kubernetes]` section, the group
+/// names, and whether every pod scope had listed. A rebuild is skipped while it's the same.
+type Stamp = (u64, KubernetesConfig, Vec<String>, bool);
+
+/// REQ: FLT-017, CLU-009 (ADR-249) — one pass of the watcher's rebuild: when the model, the
+/// configuration, the group names or the listed state changed since the last build, builds the
+/// table from the model, puts it in use and wakes the pusher. Only a build made after the
+/// first pod list of every scope in `scopes` has a time to tell the peers
+/// ([`Kube::announced_s`]) and ends the wait of this node, if it waits ([`table_arrived`]):
+/// the first build, from an empty model, names no pod. The listed state is in the stamp
+/// because a list that finds no pod changes nothing else.
+fn rebuild(
+    src: &Arc<crate::http::Sources>,
+    model: &Mutex<Model>,
+    cfg: &wayline_config::Config,
+    scopes: &[Option<String>],
+    last_built: &mut Option<Stamp>,
+    warned: &mut HashSet<String>,
+    now: u64,
+) {
+    let kube = &src.pipeline.kube;
+    let k = &cfg.kubernetes;
+    let groups: Vec<String> = cfg
+        .group
+        .iter()
+        .map(|g| g.name.to_string())
+        .chain(["default".to_owned()])
+        .collect();
+    let mut m = model.lock().unwrap_or_else(PoisonError::into_inner);
+    m.sweep(now);
+    let listed = m.listed(scopes);
+    let stamp = (m.changes, k.clone(), groups.clone(), listed);
+    if last_built.as_ref() == Some(&stamp) {
+        return;
+    }
+    let exists = |g: &str| groups.iter().any(|x| x == g);
+    let built = m.build(k, &exists, warned, now);
+    drop(m);
+    *last_built = Some(stamp);
+    kube.dropped.store(built.dropped as u64, Ordering::Relaxed);
+    if built.dropped > 0 {
+        kube.error(
+            "table",
+            &format!(
+                "{} pod addresses past the cap of {MAX_ADDRESSES} left out",
+                built.dropped
+            ),
+        );
+    }
+    kube.update(|s| {
+        s.pods = built.pods;
+        s.workloads = built.workloads;
+    });
+    // The table, then its time, then the mark that it was made after the lists: a pull that
+    // reads the mark first (`announced_s`) never gets this time with an older table.
+    install(&src.pipeline, built.table);
+    kube.table_s.store(now, Ordering::Relaxed);
+    kube.listed_build.store(listed, Ordering::Release);
+    if listed {
+        table_arrived(src, "this node's watcher");
+    }
+    kube.built.notify_one();
 }
 
 /// The node's name in the cluster (for `source`).
@@ -1711,8 +1770,10 @@ pub(crate) fn handle(
         if !role.watches() {
             return Err("this node doesn't watch Kubernetes".into());
         }
+        // The time first, then the table (see `Kube::announced_s`).
+        let announced = kube.announced_s();
         let t = src.pipeline.workloads.snapshot();
-        let w = to_wire(&t, kube.announced_s(), &node_id(src));
+        let w = to_wire(&t, announced, &node_id(src));
         return serde_json::to_vec(&w).map_err(|e| e.to_string());
     }
     if !from_member {
@@ -1830,9 +1891,10 @@ async fn push(src: &Arc<crate::http::Sources>) {
     let Some(cluster) = src.cluster.clone() else {
         return;
     };
-    let kube = &src.pipeline.kube;
+    // The time first, then the table (see `Kube::announced_s`).
+    let announced = src.pipeline.kube.announced_s();
     let t = src.pipeline.workloads.snapshot();
-    let w = to_wire(&t, kube.announced_s(), &node_id(src));
+    let w = to_wire(&t, announced, &node_id(src));
     let Ok(body) = serde_json::to_vec(&w) else {
         return;
     };
@@ -1985,6 +2047,7 @@ pub(crate) async fn run(
                     src.readiness.clear_workloads_pending();
                     kube.missing_since_s.store(0, Ordering::SeqCst);
                     kube.has_table.store(false, Ordering::SeqCst);
+                    kube.listed_build.store(false, Ordering::Release);
                 }
                 Role::Peer => {
                     info!(

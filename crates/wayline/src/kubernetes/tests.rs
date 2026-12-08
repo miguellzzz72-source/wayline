@@ -998,18 +998,38 @@ fn table_body(built_s: u64) -> Vec<u8> {
     serde_json::to_vec(&to_wire(&t, built_s, "ctrl")).unwrap()
 }
 
-/// A controller (a node that watches) as `watch_main` leaves it: its first build is done (the
-/// table is stamped 2000, empty, because the model holds no pods yet), and the first pod list
-/// has completed (`listed`, which fills the table) or not.
-fn controller_sources(listed: bool) -> Arc<crate::http::Sources> {
+/// A node that watches (the controller), `watch_main`'s state at the start: nothing built.
+fn watcher_sources() -> Arc<crate::http::Sources> {
     let src = peer_sources(true);
-    let kube = &src.pipeline.kube;
-    kube.update(|s| s.role = Role::Watching);
-    kube.table_s.store(2_000, Ordering::Relaxed);
+    src.pipeline.kube.update(|s| s.role = Role::Watching);
+    src
+}
+
+/// The first pod list of `scope` as `pods_loop` leaves it: the pods in the model, the node
+/// synced, the builder woken (and not yet run).
+fn first_list(
+    src: &crate::http::Sources,
+    model: &Mutex<Model>,
+    scope: Option<&str>,
+    pods: &[PodObject],
+    now: u64,
+) {
+    model.lock().unwrap().pod_list(scope, pods, now);
+    src.pipeline.kube.synced(now);
+}
+
+/// A controller (a node that watches) as the real rebuild leaves it: its first build is done
+/// (stamped 1999, from an empty model), and the first pod list has completed and been built
+/// (`listed`, stamped 2000, which fills the table) or not.
+fn controller_sources(listed: bool) -> Arc<crate::http::Sources> {
+    let src = watcher_sources();
+    let (model, mut last, mut warned) = (Mutex::new(Model::default()), None, HashSet::new());
+    let cfg = src.config.load_full();
+    let none = [None];
+    rebuild(&src, &model, &cfg, &none, &mut last, &mut warned, 1_999);
     if listed {
-        let w: Wire = serde_json::from_slice(&table_body(2_000)).unwrap();
-        install(&src.pipeline, from_wire(w).unwrap());
-        kube.synced(2_000);
+        first_list(&src, &model, None, &fixture(), 1_999);
+        rebuild(&src, &model, &cfg, &none, &mut last, &mut warned, 2_000);
     }
     src
 }
@@ -1206,4 +1226,134 @@ async fn flt_017_turning_kubernetes_off_by_a_reload_clears_the_wait_and_its_mark
     assert!(src.readiness.ready());
     stop_tx.send(true).unwrap();
     task.await.unwrap();
+}
+
+// REQ: FLT-017, CLU-009 (ADR-249) — a pull answered between the first pod list and the build
+// that holds it reports build time 0: the table is still the one built from nothing. The
+// build after the list (even a list of no pods, which changes nothing in the model) is the
+// first to say its time.
+#[test]
+fn flt_017_a_pull_in_the_debounce_gap_after_the_first_list_reports_zero() {
+    let src = watcher_sources();
+    let (model, mut last, mut warned) = (Mutex::new(Model::default()), None, HashSet::new());
+    let cfg = src.config.load_full();
+    let none = [None];
+    rebuild(&src, &model, &cfg, &none, &mut last, &mut warned, 1_000);
+    assert_eq!(built_s_of(&controller_answer(&src)), 0, "built from nothing");
+    // `pods_loop` has put the list in the model and woken the builder; its 50 ms debounce runs.
+    first_list(&src, &model, None, &fixture(), 1_001);
+    assert_eq!(
+        built_s_of(&controller_answer(&src)),
+        0,
+        "the gap: the list is in the model, the build isn't made yet"
+    );
+    rebuild(&src, &model, &cfg, &none, &mut last, &mut warned, 1_002);
+    let answer = controller_answer(&src);
+    assert_eq!(built_s_of(&answer), 1_002, "the build after the list");
+    let w: Wire = serde_json::from_slice(&answer).unwrap();
+    assert!(!w.workloads.is_empty(), "and it holds the pods");
+    // A cluster with no pods: the list changes nothing in the model, and still ends it.
+    let src = watcher_sources();
+    let (model, mut last) = (Mutex::new(Model::default()), None);
+    rebuild(&src, &model, &cfg, &none, &mut last, &mut warned, 1_000);
+    first_list(&src, &model, None, &[], 1_001);
+    assert_eq!(built_s_of(&controller_answer(&src)), 0);
+    rebuild(&src, &model, &cfg, &none, &mut last, &mut warned, 1_002);
+    assert_eq!(built_s_of(&controller_answer(&src)), 1_002, "an empty list counts");
+}
+
+// REQ: FLT-017, CLU-009 (ADR-249) — with `[kubernetes] namespaces` set there is one pod list
+// per namespace: the table counts once every one of them has listed.
+#[test]
+fn flt_017_a_table_counts_once_every_namespace_scope_has_listed() {
+    let src = watcher_sources();
+    let (model, mut last, mut warned) = (Mutex::new(Model::default()), None, HashSet::new());
+    let cfg = src.config.load_full();
+    let scopes = [Some("media".to_owned()), Some("shop".to_owned())];
+    rebuild(&src, &model, &cfg, &scopes, &mut last, &mut warned, 1_000);
+    first_list(&src, &model, Some("media"), &fixture(), 1_001);
+    rebuild(&src, &model, &cfg, &scopes, &mut last, &mut warned, 1_002);
+    assert_eq!(
+        built_s_of(&controller_answer(&src)),
+        0,
+        "one of two scopes has listed"
+    );
+    first_list(&src, &model, Some("shop"), &[], 1_003);
+    rebuild(&src, &model, &cfg, &scopes, &mut last, &mut warned, 1_004);
+    assert_eq!(built_s_of(&controller_answer(&src)), 1_004, "both have");
+}
+
+// REQ: FLT-017, CLU-009 (ADR-249) — a node that is a resolver pod and also watches doesn't
+// count its own first build, made before the first list, as the table: it waits for the build
+// that holds the list. (The chart gives resolver pods no token; a setup that does reaches this.)
+#[test]
+fn flt_017_a_watching_resolver_pod_does_not_count_its_empty_first_build() {
+    let src = watcher_sources();
+    assert!(hold_for_table(&src), "waits");
+    let (model, mut last, mut warned) = (Mutex::new(Model::default()), None, HashSet::new());
+    let cfg = src.config.load_full();
+    let none = [None];
+    rebuild(&src, &model, &cfg, &none, &mut last, &mut warned, 1_000);
+    assert_eq!(
+        src.readiness.reason(),
+        Some("workloads_pending"),
+        "the empty first build names nothing"
+    );
+    assert!(!src.pipeline.kube.has_table.load(Ordering::SeqCst));
+    first_list(&src, &model, None, &fixture(), 1_001);
+    assert_eq!(
+        src.readiness.reason(),
+        Some("workloads_pending"),
+        "the list isn't built yet"
+    );
+    // The normal path: the build after the list ends the wait.
+    rebuild(&src, &model, &cfg, &none, &mut last, &mut warned, 1_002);
+    assert!(src.readiness.ready(), "the listed build ends the wait");
+    assert!(src.pipeline.kube.has_table.load(Ordering::SeqCst));
+    assert!(src.pipeline.workloads.is_active());
+}
+
+// REQ: FLT-017, CLU-009 (ADR-249) — the whole watcher against a fake API server: its first
+// build (from nothing) tells the peers build time 0 and doesn't end a wait; the build after the
+// first list does both.
+#[tokio::test]
+async fn flt_017_the_watcher_ends_a_wait_with_its_build_after_the_first_list() {
+    let state = Arc::new(FakeState::default());
+    *state.pods.lock().unwrap() = format!(
+        r#"{{"metadata":{{"resourceVersion":"10"}},"items":[{}]}}"#,
+        pod_json("web-abc12-x1", "shop", "web-abc12", "abc12", "10.42.1.1", "9")
+    );
+    let (_tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let addr = fake_api(Arc::clone(&state), rx).await;
+    let dir = tempfile::tempdir().unwrap();
+    let token = dir.path().join("token");
+    std::fs::write(&token, "t\n").unwrap();
+    let client =
+        wayline_filter::fetch::Client::new(Arc::new(wayline_filter::fetch::SystemResolver), &[])
+            .unwrap();
+    let api = Arc::new(Api::new(
+        format!("http://{addr}"),
+        token,
+        Duration::ZERO,
+        client,
+    ));
+    let src = watcher_sources();
+    assert!(hold_for_table(&src));
+    let stop = Arc::new(AtomicBool::new(false));
+    let watcher = watch_main(
+        Arc::clone(&src),
+        Source::Api(api),
+        HashMap::new(),
+        Arc::clone(&stop),
+    );
+    tokio::pin!(watcher);
+    tokio::select! {
+        () = &mut watcher => panic!("the watcher ended"),
+        () = until("the wait to end", || !src.readiness.workloads_pending()) => {}
+    }
+    stop.store(true, Ordering::Relaxed);
+    let answer = controller_answer(&src);
+    assert!(built_s_of(&answer) > 0, "a build after the list has a time");
+    let w: Wire = serde_json::from_slice(&answer).unwrap();
+    assert_eq!(w.workloads.len(), 1, "and holds the listed pod");
 }

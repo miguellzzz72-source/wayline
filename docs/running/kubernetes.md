@@ -317,9 +317,11 @@ the rows it ships), and the nodes ask for it again every minute. A resolver pod 
 table is in (`/readyz` says `workloads_pending`, after `syncing`; it asks for the table every 2
 seconds meanwhile): until then a pod's address is no workload, and its queries would land in the
 group of the network or site the pod is in instead of the workload's. The table that counts is
-one the controller built after it listed the pods: a controller that has just started, or can't
-list them (its token lacks the rights, the API server is down), sends the pods a table built
-from nothing and marks it as such, and the pods keep waiting. After 30 seconds without a table
+one the controller built after its first list of the pods (of every namespace named in
+`kubernetes.namespaces`, if you set it), even when that list found none: a controller that has
+just started, or can't list them (its token lacks the rights, the API server is down), sends the
+pods a table built from nothing, or built before the list came back, and marks it as such, and
+the pods keep waiting. After 30 seconds without a table
 it turns ready anyway, says so in its log, and its health is degraded
 (`kubernetes_table_missing`, which also shows on the Kubernetes line of the health
 overview) until the table comes (it keeps asking every 2 seconds meanwhile), so a controller that can't send one never
