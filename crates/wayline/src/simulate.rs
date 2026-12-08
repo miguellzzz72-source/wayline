@@ -1941,7 +1941,7 @@ pub(crate) async fn handle(
         }
         let file = src.file_config.load_full();
         let merge = |shared: &serde_json::Value| {
-            wayline_config::shared::with_shared(&file, shared).map_err(|errs| {
+            crate::replication::with_shared_for_node(&file, shared).map_err(|errs| {
                 Problem::new(
                     Code::InvalidConfig,
                     errs.iter()

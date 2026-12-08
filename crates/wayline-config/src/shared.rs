@@ -11,6 +11,66 @@ use serde_json::{Map, Value};
 
 use crate::{Config, ConfigError, validate_config};
 
+/// REQ: UPS-011 (ADR-180) — an upstream URL that names a program the server starts (`exec://`)
+/// or a local socket it connects to (`unix://`), in any letter case: a plugin upstream. The one
+/// definition: the API's checks and the cluster's shared configuration (ADR-251) use it.
+#[must_use]
+pub fn is_plugin_url(url: &str) -> bool {
+    url.trim_start()
+        .split_once("://")
+        .is_some_and(|(s, _)| s.eq_ignore_ascii_case("exec") || s.eq_ignore_ascii_case("unix"))
+}
+
+/// REQ: UPS-011, API-002 (ADR-180) — the field that makes an upstream a plugin one: its `url`, or
+/// `args` (a program's arguments). Plugin upstreams are defined in the config file, so a write
+/// through the API, or a pre-save check, that has one is refused.
+#[must_use]
+pub fn plugin_field(url: &str, has_args: bool) -> Option<&'static str> {
+    if is_plugin_url(url) {
+        Some("url")
+    } else if has_args {
+        Some("args")
+    } else {
+        None
+    }
+}
+
+/// REQ: UPS-011 (ADR-251) — whether a shared `[[upstream]]` entry (as JSON) is a plugin upstream.
+fn is_plugin_entry(u: &Value) -> bool {
+    let url = u.get("url").and_then(Value::as_str).unwrap_or_default();
+    let has_args = u
+        .get("args")
+        .and_then(Value::as_array)
+        .is_some_and(|a| !a.is_empty());
+    plugin_field(url, has_args).is_some()
+}
+
+/// REQ: UPS-011, CLU-003 (ADR-251) — what a node left out of the cluster's shared configuration
+/// because it names a program or a local socket and this node doesn't accept those
+/// (`[cluster] accept_shared_plugins`), and what was adjusted because it named them.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PluginsLeftOut {
+    /// The plugin upstreams left out.
+    pub upstreams: Vec<String>,
+    /// The upstream groups left out because none of their members is left.
+    pub upstream_groups: Vec<String>,
+    /// The client groups that sent their queries to an upstream group left out: they use the
+    /// default now.
+    pub client_groups: Vec<String>,
+    /// How many routes to an upstream group left out were left out too.
+    pub routes: usize,
+    /// `[upstream_check] reference` named an upstream group left out: it is unset now.
+    pub reference: bool,
+}
+
+impl PluginsLeftOut {
+    /// Nothing was left out.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.upstreams.is_empty()
+    }
+}
+
 /// Top-level sections that never leave a node.
 pub const NODE_LOCAL: &[&str] = &[
     "config_version",
@@ -83,13 +143,49 @@ pub fn ignored_on_replica(own: &Config) -> Vec<String> {
 /// `local` with every shared section replaced by the primary's `shared`, validated as a
 /// whole. Unknown sections in `shared` (a newer primary) are an error, so a replica never
 /// silently drops settings it doesn't understand.
+///
+/// REQ: UPS-011, CLU-003 (ADR-251) — this is the merge of a node that applies a configuration
+/// that came from another node (a replica, a primary carrying on from the version it applied):
+/// plugin upstreams in `shared` (`exec://`, `unix://`, or with `args`) are left out unless this
+/// node's `[cluster] accept_shared_plugins` is on, and what named them is adjusted (see
+/// [`with_shared_noting`]). The node that is the source of the shared configuration (a primary
+/// reading its Git source) merges it with [`with_shared_from_source`].
 pub fn with_shared(local: &Config, shared: &Value) -> Result<Config, Vec<ConfigError>> {
+    with_shared_noting(local, shared, local.cluster.accept_shared_plugins).map(|(c, _)| c)
+}
+
+/// REQ: UPS-011, CLU-003 (ADR-251) — [`with_shared`] for the node that is the source of `shared`:
+/// a primary that reads it from its own Git source, or a node that merges a candidate it
+/// publishes itself. What the files and the source of a node define is the administrator's
+/// (ADR-180), so its plugin upstreams are kept whatever `accept_shared_plugins` says.
+pub fn with_shared_from_source(local: &Config, shared: &Value) -> Result<Config, Vec<ConfigError>> {
+    with_shared_noting(local, shared, true).map(|(c, _)| c)
+}
+
+/// REQ: UPS-011, CLU-003 (ADR-251) — [`with_shared`] with the choice made by the caller
+/// (`accept_plugins`), and what was left out when it is off. With it off:
+/// - a plugin upstream in `shared` is left out, unless this node's own `node_only` upstream has
+///   its name (that one is the one in effect, as always);
+/// - an upstream group, this node's own included, loses it as a member; a `parallel` group left
+///   with fewer members than it races races them all, or with one uses `failover`;
+/// - a group left with no member is left out, a route to it is left out, a client group that sent
+///   its queries to it uses the default, and `[upstream_check] reference` naming it is unset;
+/// - the rest of the configuration applies as usual: the merge doesn't fail because of it.
+///
+/// # Errors
+/// As [`with_shared`].
+pub fn with_shared_noting(
+    local: &Config,
+    shared: &Value,
+    accept_plugins: bool,
+) -> Result<(Config, PluginsLeftOut), Vec<ConfigError>> {
     let Value::Object(shared) = shared else {
         return Err(vec![ConfigError::new(
             "cluster",
             "the shared configuration isn't an object",
         )]);
     };
+    let mut shared = shared.clone();
     let mut merged: Map<String, Value> = match serde_json::to_value(local) {
         Ok(Value::Object(m)) => m,
         _ => {
@@ -107,6 +203,30 @@ pub fn with_shared(local: &Config, shared: &Value) -> Result<Config, Vec<ConfigE
             _ => (*k, Vec::new()),
         })
         .collect();
+    // REQ: UPS-011, CLU-003 (ADR-251) — plugin upstreams the cluster shares are left out unless
+    // this node accepts them; this node's own `node_only` upstream of a name is the one in
+    // effect, so a reference to that name stays.
+    let mut left_out = PluginsLeftOut::default();
+    if !accept_plugins && let Some(Value::Array(list)) = shared.get_mut("upstream") {
+        let mine: Vec<&Value> = own
+            .iter()
+            .filter(|(k, _)| *k == "upstream")
+            .flat_map(|(_, l)| l.iter().filter_map(|u| u.get("name")))
+            .collect();
+        list.retain(|u| {
+            if !is_plugin_entry(u) {
+                return true;
+            }
+            if let Some(n) = u
+                .get("name")
+                .filter(|n| !mine.contains(n))
+                .and_then(Value::as_str)
+            {
+                left_out.upstreams.push(n.to_owned());
+            }
+            false
+        });
+    }
     // A shared section the primary didn't send is at its default (see `shared_part`).
     if let Ok(Value::Object(d)) = serde_json::to_value(Config::default()) {
         for (k, v) in d {
@@ -125,7 +245,7 @@ pub fn with_shared(local: &Config, shared: &Value) -> Result<Config, Vec<ConfigE
     if let (Some(r), Some(Value::Object(c))) = (rollout, merged.get_mut("cluster")) {
         c.insert("rollout".into(), r);
     }
-    for (k, v) in shared {
+    for (k, v) in &shared {
         if NODE_LOCAL.contains(&k.as_str()) {
             continue;
         }
@@ -149,6 +269,9 @@ pub fn with_shared(local: &Config, shared: &Value) -> Result<Config, Vec<ConfigE
             merged.insert(k.into(), Value::Array(mine));
         }
     }
+    if !left_out.upstreams.is_empty() {
+        without_upstreams(&mut merged, &mut left_out);
+    }
     let cfg: Config = serde_json::from_value(Value::Object(merged)).map_err(|e| {
         vec![ConfigError::new(
             "cluster",
@@ -156,7 +279,82 @@ pub fn with_shared(local: &Config, shared: &Value) -> Result<Config, Vec<ConfigE
         )]
     })?;
     validate_config(&cfg)?;
-    Ok(cfg)
+    Ok((cfg, left_out))
+}
+
+/// REQ: UPS-011 (ADR-251) — `merged` without the references to the upstreams in `left.upstreams`,
+/// as ADR-180 does for entries made through the API: an upstream group loses them as members (one
+/// left with none is left out, a `parallel` one left with fewer members than it races races them
+/// all, or with one uses `failover`); then a route to a group left out is left out, a client group
+/// that sent its queries to one uses the default, and `[upstream_check] reference` naming one is
+/// unset. Applies to this node's own entries as well as the cluster's, so the merged
+/// configuration validates whenever it did with the upstreams in it.
+fn without_upstreams(merged: &mut Map<String, Value>, left: &mut PluginsLeftOut) {
+    let gone = |n: &Value| {
+        n.as_str()
+            .is_some_and(|n| left.upstreams.iter().any(|g| g == n))
+    };
+    let mut groups_out: Vec<String> = Vec::new();
+    if let Some(Value::Array(groups)) = merged.get_mut("upstream_group") {
+        groups.retain_mut(|g| {
+            let Some(Value::Array(members)) = g.get_mut("members") else {
+                return true;
+            };
+            let had = members.len();
+            members.retain(|m| !gone(m));
+            let kept = members.len();
+            if kept == had {
+                return true;
+            }
+            if kept == 0 {
+                if let Some(n) = g.get("name").and_then(Value::as_str) {
+                    groups_out.push(n.to_owned());
+                }
+                return false;
+            }
+            let parallel = g.get("strategy").and_then(Value::as_str) == Some("parallel");
+            let fanout = g
+                .get("parallel_fanout")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            if parallel && fanout > kept as u64 {
+                if kept >= 2 {
+                    g["parallel_fanout"] = Value::from(kept);
+                } else {
+                    g["strategy"] = Value::from("failover");
+                }
+            }
+            true
+        });
+    }
+    let named = |v: Option<&Value>| {
+        v.and_then(Value::as_str)
+            .is_some_and(|n| groups_out.iter().any(|g| g == n))
+    };
+    if let Some(Value::Array(routes)) = merged.get_mut("route") {
+        let had = routes.len();
+        routes.retain(|r| !named(r.get("upstream_group")));
+        left.routes = had - routes.len();
+    }
+    if let Some(Value::Array(clients)) = merged.get_mut("group") {
+        for g in clients {
+            if named(g.get("upstreams"))
+                && let Some(o) = g.as_object_mut()
+            {
+                o.remove("upstreams");
+                if let Some(n) = o.get("name").and_then(Value::as_str) {
+                    left.client_groups.push(n.to_owned());
+                }
+            }
+        }
+    }
+    if let Some(Value::Object(c)) = merged.get_mut("upstream_check")
+        && named(c.get("reference"))
+    {
+        c.remove("reference");
+        left.reference = true;
+    }
+    left.upstream_groups = groups_out;
 }
 
 #[cfg(test)]
@@ -839,5 +1037,243 @@ node_only = true
         shared["route"] =
             serde_json::json!([{ "match_suffix": ["x.test"], "upstream_group": "nope" }]);
         assert!(with_shared(&local, &shared).is_err());
+    }
+
+    // ---- ADR-251: a plugin upstream the cluster shares runs only where this node allows it ----
+
+    /// A primary whose files define plugin upstreams next to a plain one, a group of both, a group
+    /// of only plugins, a client group, routes, and a reference group for second opinions.
+    const PRIMARY_WITH_PLUGINS: &str = "
+[[upstream]]
+name = \"plain\"
+url = \"udp://9.9.9.9\"
+[[upstream]]
+name = \"bridge\"
+url = \"exec:///usr/local/bin/bridge\"
+args = [\"--zone\", \"lab\"]
+[[upstream]]
+name = \"sock\"
+url = \"unix:///run/magic.sock\"
+[[upstream_group]]
+name = \"default\"
+members = [\"plain\", \"bridge\"]
+[[upstream_group]]
+name = \"lab\"
+members = [\"bridge\", \"sock\"]
+[[upstream_group]]
+name = \"both\"
+members = [\"plain\", \"bridge\", \"sock\"]
+strategy = \"parallel\"
+parallel_fanout = 3
+[[group]]
+name = \"kids\"
+networks = [\"10.9.0.0/24\"]
+upstreams = \"lab\"
+[[route]]
+match_suffix = [\"lab.test\"]
+upstream_group = \"lab\"
+[[route]]
+match_suffix = [\"other.test\"]
+upstream_group = \"lab\"
+[[route]]
+match_suffix = [\"plain.test\"]
+upstream_group = \"both\"
+[upstream_check]
+reference = \"lab\"
+";
+
+    fn names<T>(items: &[T], f: impl Fn(&T) -> &str) -> Vec<String> {
+        items.iter().map(|i| f(i).to_owned()).collect()
+    }
+
+    // REQ: UPS-011, CLU-003 (ADR-251) — by default a node leaves out the plugin upstreams of the
+    // cluster's shared configuration (an `exec://` one, a `unix://` one), adjusts what named them,
+    // and applies the rest without an error.
+    #[test]
+    fn ups_011_a_node_leaves_out_shared_plugin_upstreams_by_default() {
+        let shared = shared_part(&load(PRIMARY_WITH_PLUGINS));
+        let cfg = with_shared(&load(""), &shared).expect("the rest still applies");
+        assert_eq!(names(&cfg.upstream, |u| u.name.as_str()), ["plain"]);
+        // The plain upstream stays in the groups that had one; `lab` had only plugins.
+        let groups = names(&cfg.upstream_group, |g| g.name.as_str());
+        assert_eq!(groups, ["default", "both"]);
+        assert_eq!(cfg.upstream_group[0].members.len(), 1);
+        let both = &cfg.upstream_group[1];
+        assert_eq!(both.members.len(), 1);
+        // A `parallel` group left with one member uses `failover`.
+        assert_eq!(both.strategy, crate::Strategy::Failover);
+        // What named the emptied group: the client group goes to the default, the routes to it
+        // are left out (the one to a group that stays is kept), and the reference group is unset.
+        assert!(cfg.group[0].upstreams.is_none());
+        assert_eq!(cfg.route.len(), 1, "{:?}", cfg.route);
+        assert_eq!(cfg.route[0].upstream_group.as_str(), "both");
+        assert!(cfg.upstream_check.reference.is_none());
+    }
+
+    // REQ: UPS-011 (ADR-251) — a `parallel` group that keeps two or more members races them.
+    #[test]
+    fn ups_011_a_parallel_group_races_the_members_it_keeps() {
+        let shared = shared_part(&load(
+            "[[upstream]]\nname = \"a\"\nurl = \"udp://9.9.9.9\"\n[[upstream]]\nname = \"b\"\nurl = \"udp://1.1.1.1\"\n[[upstream]]\nname = \"p\"\nurl = \"exec:///bin/p\"\n[[upstream_group]]\nname = \"default\"\nmembers = [\"a\", \"b\", \"p\"]\nstrategy = \"parallel\"\nparallel_fanout = 3\n",
+        ));
+        let cfg = with_shared(&load(""), &shared).unwrap();
+        let g = &cfg.upstream_group[0];
+        assert_eq!(g.members.len(), 2);
+        assert_eq!(g.strategy, crate::Strategy::Parallel);
+        assert_eq!(g.parallel_fanout, 2);
+    }
+
+    // REQ: UPS-011 (ADR-251) — a plugin upstream is told by its `url` scheme in any letter case, or
+    // by `args`, whatever the url.
+    #[test]
+    fn ups_011_shared_plugin_upstreams_are_told_by_scheme_in_any_case_or_by_args() {
+        for entry in [
+            serde_json::json!({"name": "x", "url": "EXEC:///bin/x"}),
+            serde_json::json!({"name": "x", "url": "Unix:///run/x.sock"}),
+            serde_json::json!({"name": "x", "url": "udp://9.9.9.9", "args": ["--a"]}),
+        ] {
+            let mut shared = shared_part(&load(
+                "[[upstream]]\nname = \"a\"\nurl = \"udp://9.9.9.9\"\n[[upstream_group]]\nname = \"default\"\nmembers = [\"a\"]\n",
+            ));
+            shared["upstream"]
+                .as_array_mut()
+                .unwrap()
+                .push(entry.clone());
+            shared["upstream_group"][0]["members"]
+                .as_array_mut()
+                .unwrap()
+                .push("x".into());
+            let cfg = with_shared(&load(""), &shared)
+                .unwrap_or_else(|e| panic!("{entry}: left out, not refused: {e:?}"));
+            assert_eq!(names(&cfg.upstream, |u| u.name.as_str()), ["a"], "{entry}");
+            assert_eq!(cfg.upstream_group[0].members.len(), 1, "{entry}");
+        }
+    }
+
+    // REQ: UPS-011, CLU-003 (ADR-251) — with `accept_shared_plugins` the node runs what the
+    // cluster publishes, as before.
+    #[test]
+    fn ups_011_a_node_that_accepts_shared_plugins_runs_them() {
+        let shared = shared_part(&load(PRIMARY_WITH_PLUGINS));
+        let cfg = with_shared(&load("[cluster]\naccept_shared_plugins = true\n"), &shared).unwrap();
+        assert_eq!(
+            names(&cfg.upstream, |u| u.name.as_str()),
+            ["plain", "bridge", "sock"]
+        );
+        assert_eq!(cfg.upstream_group.len(), 3);
+        assert_eq!(cfg.route.len(), 3);
+        assert!(cfg.upstream_check.reference.is_some());
+    }
+
+    // REQ: CLU-006, UPS-011 (ADR-251) — the key is this node's own: it never goes in the shared
+    // part, so a node one version behind never sees it.
+    #[test]
+    fn clu_006_accept_shared_plugins_is_never_shared() {
+        let shared = shared_part(&load(
+            "[cluster]\naccept_shared_plugins = true\n[[upstream]]\nname = \"a\"\nurl = \"udp://9.9.9.9\"\n",
+        ));
+        assert!(shared.get("cluster").is_none(), "{shared}");
+        assert!(!shared.to_string().contains("accept_shared_plugins"));
+    }
+
+    // REQ: UPS-011 (ADR-251) — a plugin upstream this node's own file defines (`node_only`, the
+    // part of the file a replica keeps) is kept whatever the key says, with its own groups.
+    #[test]
+    fn ups_011_a_nodes_own_plugin_upstream_is_kept() {
+        let local = |key: bool| {
+            load(&format!(
+                "[cluster]\naccept_shared_plugins = {key}\n[[upstream]]\nname = \"mine\"\nurl = \"unix:///run/mine.sock\"\nnode_only = true\n[[upstream]]\nname = \"mine2\"\nurl = \"exec:///bin/mine\"\nargs = [\"-x\"]\nnode_only = true\n[[upstream_group]]\nname = \"local\"\nmembers = [\"mine\", \"mine2\"]\nnode_only = true\n[[route]]\nmatch_suffix = [\"here.test\"]\nupstream_group = \"local\"\nnode_only = true\n"
+            ))
+        };
+        let shared = shared_part(&load(PRIMARY_WITH_PLUGINS));
+        for key in [false, true] {
+            let cfg = with_shared(&local(key), &shared).unwrap();
+            let up = names(&cfg.upstream, |u| u.name.as_str());
+            assert!(
+                up.contains(&"mine".to_owned()) && up.contains(&"mine2".to_owned()),
+                "{key}: {up:?}"
+            );
+            let local_group = cfg
+                .upstream_group
+                .iter()
+                .find(|g| g.name.as_str() == "local");
+            assert_eq!(local_group.map(|g| g.members.len()), Some(2), "{key}");
+            assert!(
+                cfg.route
+                    .iter()
+                    .any(|r| r.upstream_group.as_str() == "local"),
+                "{key}"
+            );
+        }
+    }
+
+    // REQ: UPS-011 (ADR-251) — a group of this node's own that names a shared plugin upstream the
+    // node leaves out loses it as a member; one left empty, with its route, is left out too, and the
+    // configuration still validates.
+    #[test]
+    fn ups_011_a_nodes_own_group_that_named_a_left_out_upstream_is_adjusted() {
+        let local = load(
+            "[[upstream]]\nname = \"keep\"\nurl = \"udp://9.9.9.9\"\nnode_only = true\n[[upstream_group]]\nname = \"mixed\"\nmembers = [\"keep\"]\nnode_only = true\n",
+        );
+        // The node's own groups name `bridge`, which only the cluster defines (a file written
+        // for a primary that shares it; the node's own file can't load alone, so it is built here).
+        let shared = shared_part(&load(PRIMARY_WITH_PLUGINS));
+        let mut own = serde_json::to_value(&local).unwrap();
+        own["upstream_group"] = serde_json::json!([
+            {"name": "mixed", "members": ["keep", "bridge"], "node_only": true},
+            {"name": "only", "members": ["bridge"], "node_only": true}
+        ]);
+        own["route"] = serde_json::json!([
+            {"match_suffix": ["x.test"], "upstream_group": "only", "node_only": true}
+        ]);
+        let local: Config = serde_json::from_value(own).unwrap();
+        let cfg = with_shared(&local, &shared).unwrap();
+        let mixed = cfg
+            .upstream_group
+            .iter()
+            .find(|g| g.name.as_str() == "mixed")
+            .unwrap();
+        assert_eq!(names(&mixed.members, |m| m.as_str()), ["keep"]);
+        assert!(cfg.upstream_group.iter().all(|g| g.name.as_str() != "only"));
+        assert!(
+            cfg.route
+                .iter()
+                .all(|r| r.upstream_group.as_str() != "only")
+        );
+    }
+
+    // REQ: UPS-011, CLU-003 (ADR-251) — the left-out names are reported by the merge; nothing is
+    // reported when nothing is left out, or when the node accepts them.
+    #[test]
+    fn ups_011_the_merge_reports_what_it_left_out() {
+        let shared = shared_part(&load(PRIMARY_WITH_PLUGINS));
+        let (_, out) = with_shared_noting(&load(""), &shared, false).unwrap();
+        assert_eq!(out.upstreams, ["bridge", "sock"]);
+        assert_eq!(out.upstream_groups, ["lab"]);
+        assert_eq!(out.client_groups, ["kids"]);
+        assert_eq!(out.routes, 2);
+        assert!(out.reference);
+        assert!(!out.is_empty());
+        let (_, none) = with_shared_noting(&load(""), &shared, true).unwrap();
+        assert!(none.is_empty());
+        let plain = shared_part(&load(
+            "[[upstream]]\nname = \"a\"\nurl = \"udp://9.9.9.9\"\n",
+        ));
+        assert!(
+            with_shared_noting(&load(""), &plain, false)
+                .unwrap()
+                .1
+                .is_empty()
+        );
+    }
+
+    // REQ: UPS-011, CLU-003 (ADR-251) — the node that is the source of the shared configuration
+    // (a primary reading its Git source) merges it as it is, whatever its key says.
+    #[test]
+    fn ups_011_the_source_of_the_shared_configuration_runs_its_plugins() {
+        let shared = shared_part(&load(PRIMARY_WITH_PLUGINS));
+        let cfg = with_shared_from_source(&load(""), &shared).unwrap();
+        assert_eq!(cfg.upstream.len(), 3);
+        assert_eq!(cfg.route.len(), 3);
     }
 }

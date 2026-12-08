@@ -271,6 +271,16 @@ pub struct ClusterConfig {
     /// fetches it, validates it, and publishes it to every node. Set it on every node that
     /// may become primary.
     pub git: Option<GitSourceConfig>,
+    /// REQ: UPS-011, CLU-003 (ADR-251) — run the plugin upstreams (`exec://`, `unix://`, or
+    /// any with `args`) that the cluster's shared configuration names. Off (the default): this
+    /// node leaves them out of what it runs, what named them is adjusted (an upstream group
+    /// loses them as members, and a group left without members, with the routes and client
+    /// groups that named it, is left out), and the rest of the shared configuration applies as
+    /// usual. Plugin upstreams in this node's own configuration files, and on a primary or a
+    /// single node reading its own files or its Git source, run as before. Node-local: never
+    /// sent to other nodes. Turn it on for every node that should run the plugins the cluster
+    /// publishes, the ones that can become primary included.
+    pub accept_shared_plugins: bool,
     /// REQ: CLU-013 (T13.2) — staged rollouts: new configuration reaches the canary nodes
     /// first and everyone else after a bake under a guard. Off until `canaries` is set. Shared
     /// by the whole cluster (the one part of `[cluster]` the primary replicates); also in
@@ -392,6 +402,7 @@ impl Default for ClusterConfig {
             ephemeral: false,
             ephemeral_ttl_secs: 600,
             git: None,
+            accept_shared_plugins: false,
             rollout: RolloutConfig::default(),
         }
     }
