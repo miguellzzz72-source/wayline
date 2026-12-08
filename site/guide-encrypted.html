@@ -158,7 +158,7 @@ url = "sdns://AQMAAAAAAAAAETk0LjE0MC4xNC4xNDo1NDQzINErR_JS3PLCu_iZEIbq95zkSV2LFs
     </div>
     <div class="card">
       <h3>Plugin upstreams</h3>
-      <p><code>unix://</code> or <code>exec://</code>: anything that speaks DNS over a Unix socket can be an upstream. A dead plugin is a failing upstream like any other. Its health check asks the root's NS records (<code>. NS</code>), so a plugin should answer that question with NOERROR or NXDOMAIN, or it stays benched for longer on a node that sends it few queries. Plugins are defined in the config file: the UI and the API don't take them. In a cluster, a node runs the plugins the cluster shares only when its own configuration has <code>[cluster] accept_shared_plugins = true</code>. <a href="https://github.com/miguellzzz72-source/wayline/blob/main/docs/running.md#plugin-upstreams">Details</a>.</p>
+      <p><code>unix://</code> or <code>exec://</code>: anything that speaks DNS over a Unix socket can be an upstream. A dead plugin is a failing upstream like any other. Its health check asks the root's NS records (<code>. NS</code>), so a plugin should answer that question with NOERROR or NXDOMAIN, or it stays benched for longer on a node that sends it few queries. Plugins are defined in the config file: the UI and the API don't take them. In a cluster, a node runs the plugins the cluster shares only when its own file defines the same one or its configuration has <code>[cluster] accept_shared_plugins = true</code>; the names of the routes it leaves out are then answered by the default upstream group. <a href="https://github.com/miguellzzz72-source/wayline/blob/main/docs/running.md#plugin-upstreams">Details</a>.</p>
     </div>
   </div>
 </section>
