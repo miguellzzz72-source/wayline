@@ -19,8 +19,8 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use openidconnect::core::{CoreAuthenticationFlow, CoreClient, CoreProviderMetadata};
 use openidconnect::{
-    AuthorizationCode, ClientId, ClientSecret, CsrfToken, IssuerUrl, Nonce, PkceCodeChallenge,
-    PkceCodeVerifier, RedirectUrl, Scope, TokenResponse,
+    AuthorizationCode, ClientId, ClientSecret, CsrfToken, DiscoveryError, IssuerUrl, Nonce,
+    PkceCodeChallenge, PkceCodeVerifier, RedirectUrl, Scope, TokenResponse,
 };
 use serde_json::Value;
 use wayline_store::state::User;
@@ -62,6 +62,12 @@ pub const REFRESH_AFTER_FAILURE: Duration = Duration::from_secs(60);
 /// The same after a fetch that failed when nothing is held (a cold start with the provider down,
 /// or one that came up after this node): shorter, since no sign-in works until it answers.
 pub const REFRESH_AFTER_FAILURE_EMPTY: Duration = Duration::from_secs(10);
+/// REQ: API-004 (ADR-258) — the longest one fetch of a provider (its three requests together) may
+/// take. The fetch runs in a task that holds the provider's gate; this is what lets the gate go.
+const FETCH_LIMIT: Duration = Duration::from_secs(60);
+/// REQ: API-004 (ADR-258) — how long past [`DISCOVERY_TTL`] a held document is still served when
+/// the provider can't be asked. After that the caller gets the error, as it would with nothing held.
+const STALE_GRACE: Duration = Duration::from_hours(24);
 /// A refused sign-in start is logged at most this often.
 const REFUSAL_NOTE_EVERY: Duration = Duration::from_secs(60);
 pub const FLOW_COOKIE: &str = "wayline_oidc";
@@ -120,7 +126,31 @@ struct Refresh {
 #[derive(Debug)]
 struct Attempt {
     at: Instant,
-    failure: Option<String>,
+    failure: Option<FetchFailure>,
+}
+
+/// Why a fetch of a provider failed. `class` is what a person is told: short, fixed, no address, no
+/// URL, none of the provider's own text (the sign-in page shows it to whoever opens the page).
+/// `cause` is the whole chain, for the log only.
+#[derive(Debug, Clone)]
+struct FetchFailure {
+    class: &'static str,
+    cause: String,
+}
+
+const CLASS_NO_ANSWER: &str = "the provider did not answer";
+const CLASS_TOO_SLOW: &str = "the provider did not answer in time";
+const CLASS_NOT_UNDERSTOOD: &str = "the provider's answer was not understood";
+const CLASS_BAD_ISSUER: &str = "the issuer URL is not valid";
+const CLASS_UNFINISHED: &str = "the fetch did not finish";
+
+impl FetchFailure {
+    fn unfinished(cause: impl Into<String>) -> Self {
+        Self {
+            class: CLASS_UNFINISHED,
+            cause: cause.into(),
+        }
+    }
 }
 
 /// The time source (a test moves it by hand).
@@ -164,6 +194,8 @@ pub struct Oidc {
     flows: Mutex<HashMap<String, Flow>>,
     /// When a refused start was last logged ([`REFUSAL_NOTE_EVERY`]).
     refusal_noted: Mutex<Option<Instant>>,
+    /// The longest one fetch of a provider may take ([`FETCH_LIMIT`]; a test shortens it).
+    fetch_limit: Duration,
     now: Clock,
 }
 
@@ -224,6 +256,79 @@ fn provider_down(id: &str, e: impl std::fmt::Display) -> Problem {
         .hint("Check the issuer URL and that this server can reach it; sign in locally meanwhile if allowed.")
 }
 
+/// One fetch of a provider, in a task of its own (see [`Oidc::discover`]): records the start in the
+/// gate it holds, asks the provider for at most `limit`, and records the outcome. The gate goes
+/// when this returns, on any path (a panic included).
+async fn run_fetch(
+    mut gate: tokio::sync::OwnedMutexGuard<Refresh>,
+    fetch: Fetch,
+    now: Clock,
+    discovered: Arc<Mutex<HashMap<String, Arc<Discovered>>>>,
+    settings: ProviderSettings,
+    limit: Duration,
+    wait_after_failure: Duration,
+) -> Result<Arc<Discovered>, FetchFailure> {
+    // The window starts now; the outcome replaces it when the fetch ends.
+    gate.last = Some(Attempt {
+        at: now(),
+        failure: Some(FetchFailure::unfinished("the fetch did not finish")),
+    });
+    // REQ: API-004 (ADR-258) — the gate is held until the fetch ends: it ends at the limit.
+    let outcome = match tokio::time::timeout(limit, fetch_provider(&fetch, &now, &settings)).await {
+        Ok(done) => done,
+        Err(_) => Err(FetchFailure {
+            class: CLASS_TOO_SLOW,
+            cause: format!("timed out after {limit:?}"),
+        }),
+    };
+    match outcome {
+        Ok(d) => {
+            let d = Arc::new(d);
+            discovered
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(settings.id, Arc::clone(&d));
+            gate.last = Some(Attempt {
+                at: now(),
+                failure: None,
+            });
+            Ok(d)
+        }
+        Err(f) => {
+            tracing::warn!("{}", failure_note(&settings.id, &f, wait_after_failure));
+            gate.last = Some(Attempt {
+                at: now(),
+                failure: Some(f.clone()),
+            });
+            Err(f)
+        }
+    }
+}
+
+/// What a person is told when the provider can't be asked: the class of the failure, when the last
+/// try was and when the next is (about 130 characters; the cause is in the log).
+fn provider_unreachable(id: &str, class: &str, age: Duration, window: Duration) -> Problem {
+    provider_down(
+        id,
+        format!(
+            "{class} (last tried {} s ago); trying again in {} s",
+            age.as_secs(),
+            window.saturating_sub(age).as_secs().max(1)
+        ),
+    )
+}
+
+/// The log line of a failed fetch: the whole cause, once per try.
+fn failure_note(id: &str, f: &FetchFailure, wait: Duration) -> String {
+    format!(
+        "couldn't fetch the discovery document and keys of sign-in provider `{id}` ({}): {}; \
+         it is asked again in {} s at the earliest",
+        f.class,
+        f.cause,
+        wait.as_secs()
+    )
+}
+
 /// A `returnTo` that stays inside the UI (no open redirects).
 pub fn safe_return(r: Option<&str>) -> String {
     match r {
@@ -245,17 +350,27 @@ fn with_causes(e: &(dyn std::error::Error + 'static)) -> String {
     out
 }
 
-/// Asks the provider (3 requests); the error is what to tell a person.
+/// Asks the provider (3 requests); the failure says what to tell a person and what to log.
 async fn fetch_provider(
     fetch: &Fetch,
     now: &Clock,
     p: &ProviderSettings,
-) -> Result<Discovered, String> {
+) -> Result<Discovered, FetchFailure> {
     let http = Client(Arc::clone(fetch));
-    let issuer = IssuerUrl::new(p.issuer.clone()).map_err(|e| e.to_string())?;
+    let issuer = IssuerUrl::new(p.issuer.clone()).map_err(|e| FetchFailure {
+        class: CLASS_BAD_ISSUER,
+        cause: e.to_string(),
+    })?;
     let metadata = CoreProviderMetadata::discover_async(issuer, &http)
         .await
-        .map_err(|e| with_causes(&e))?;
+        .map_err(|e| FetchFailure {
+            class: match &e {
+                DiscoveryError::Request(_) => CLASS_NO_ANSWER,
+                DiscoveryError::UrlParse(_) => CLASS_BAD_ISSUER,
+                _ => CLASS_NOT_UNDERSTOOD,
+            },
+            cause: with_causes(&e),
+        })?;
     // `end_session_endpoint` (RP-initiated logout) isn't in the core metadata type.
     let doc_url = format!(
         "{}/.well-known/openid-configuration",
@@ -289,8 +404,16 @@ impl Oidc {
             refresh: Mutex::new(HashMap::new()),
             flows: Mutex::new(HashMap::new()),
             refusal_noted: Mutex::new(None),
+            fetch_limit: FETCH_LIMIT,
             now,
         }
+    }
+
+    /// The same service with another limit for one fetch of a provider (a test).
+    #[cfg(test)]
+    pub(crate) fn with_fetch_limit(mut self, limit: Duration) -> Self {
+        self.fetch_limit = limit;
+        self
     }
 
     /// `(id, name)` of each provider, for sign-in buttons.
@@ -324,8 +447,8 @@ impl Oidc {
     /// time, and not within [`REFRESH_AFTER_SUCCESS`] of one that worked, [`REFRESH_AFTER_FAILURE`]
     /// of one that failed with a document held, or [`REFRESH_AFTER_FAILURE_EMPTY`] of one that
     /// failed with none. Inside the window the caller gets what is held (even past its age: a
-    /// provider that is down doesn't end sign-ins that need no new keys), or, with nothing held,
-    /// the reason the last fetch failed. The fetch runs in a task of its own that records its
+    /// provider that is down doesn't end sign-ins that need no new keys, until [`STALE_GRACE`]
+    /// past its hour), or, with nothing held, the class of the last failure. The fetch runs in a task of its own that records its
     /// outcome in the gate, so a caller that goes away (its connection closed) doesn't leave the
     /// provider without a window.
     async fn discover(
@@ -333,11 +456,15 @@ impl Oidc {
         p: &ProviderSettings,
         fresh: bool,
     ) -> Result<Arc<Discovered>, Problem> {
+        // What is held and may still be served: past an hour and `STALE_GRACE` it is not.
         let held = |this: &Self| {
             this.discovered
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .get(&p.id)
+                .filter(|d| {
+                    (this.now)().saturating_duration_since(d.at) < DISCOVERY_TTL + STALE_GRACE
+                })
                 .cloned()
         };
         if !fresh
@@ -353,7 +480,7 @@ impl Oidc {
                 .entry(p.id.clone())
                 .or_default(),
         );
-        let mut gate = gate.lock_owned().await;
+        let gate = gate.lock_owned().await;
         // Someone ahead of us may have just fetched.
         if let Some(last) = &gate.last {
             let doc = held(self);
@@ -366,74 +493,51 @@ impl Oidc {
             if age < window {
                 return match (doc, &last.failure) {
                     (Some(d), _) => Ok(d),
-                    (None, why) => Err(provider_down(
+                    (None, why) => Err(provider_unreachable(
                         &p.id,
-                        format!(
-                            "it didn't answer {} s ago ({}); trying again in {} s",
-                            age.as_secs(),
-                            why.as_deref().unwrap_or("no answer"),
-                            window.saturating_sub(age).as_secs().max(1)
-                        ),
+                        why.as_ref().map_or(CLASS_NO_ANSWER, |f| f.class),
+                        age,
+                        window,
                     )),
                 };
             }
         }
-        let (fetch, now, discovered, settings) = (
+        // The wait that follows a failure of this fetch (the gate is ours, so what is held holds).
+        let wait_after_failure = if held(self).is_some() {
+            REFRESH_AFTER_FAILURE
+        } else {
+            REFRESH_AFTER_FAILURE_EMPTY
+        };
+        let (fetch, now, discovered, settings, limit) = (
             Arc::clone(&self.fetch),
             Arc::clone(&self.now),
             Arc::clone(&self.discovered),
             p.clone(),
+            self.fetch_limit,
         );
-        let task = tokio::spawn(async move {
-            // The window starts now; the outcome replaces it when the fetch ends.
-            gate.last = Some(Attempt {
-                at: now(),
-                failure: Some("the fetch did not finish".to_owned()),
-            });
-            match fetch_provider(&fetch, &now, &settings).await {
-                Ok(d) => {
-                    let d = Arc::new(d);
-                    discovered
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .insert(settings.id, Arc::clone(&d));
-                    gate.last = Some(Attempt {
-                        at: now(),
-                        failure: None,
-                    });
-                    Ok(d)
-                }
-                Err(e) => {
-                    let wait = if discovered
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .contains_key(&settings.id)
-                    {
-                        REFRESH_AFTER_FAILURE
-                    } else {
-                        REFRESH_AFTER_FAILURE_EMPTY
-                    };
-                    tracing::warn!(
-                        "couldn't fetch the discovery document and keys of sign-in provider `{}`: \
-                         {e}; it is asked again in {} s at the earliest",
-                        settings.id,
-                        wait.as_secs()
-                    );
-                    gate.last = Some(Attempt {
-                        at: now(),
-                        failure: Some(e.clone()),
-                    });
-                    Err(e)
-                }
-            }
-        });
+        let task = tokio::spawn(run_fetch(
+            gate,
+            fetch,
+            now,
+            discovered,
+            settings,
+            limit,
+            wait_after_failure,
+        ));
         let failed = match task.await {
             Ok(Ok(d)) => return Ok(d),
-            Ok(Err(e)) => e,
-            Err(_) => "the fetch did not finish".to_owned(),
+            Ok(Err(f)) => f,
+            Err(e) => {
+                // The task panicked or was cancelled; its start marker is the window.
+                let f = FetchFailure::unfinished(e.to_string());
+                tracing::warn!("{}", failure_note(&p.id, &f, wait_after_failure));
+                f
+            }
         };
         // A document held still serves, as it does inside the window.
-        held(self).ok_or_else(|| provider_down(&p.id, failed))
+        held(self).ok_or_else(|| {
+            provider_unreachable(&p.id, failed.class, Duration::ZERO, wait_after_failure)
+        })
     }
 
     /// Whether a refused start should be logged now (once in [`REFUSAL_NOTE_EVERY`]); says yes and
