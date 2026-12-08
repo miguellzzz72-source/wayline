@@ -372,6 +372,12 @@ impl Backend for Fake {
     fn upstreams(&self) -> Vec<UpstreamInfo> {
         Vec::new()
     }
+    fn backup(&self) -> Result<(String, Vec<u8>), Problem> {
+        Ok((
+            "wayline-node-1-20261208T000000Z.ttbk".into(),
+            b"TTBK".to_vec(),
+        ))
+    }
     fn support_package(
         &self,
         req: &crate::model::SupportPackageRequest,
@@ -3820,6 +3826,114 @@ async fn api_003_user_management_requires_a_signed_in_session() {
     )
     .await;
     assert_eq!(s, StatusCode::NO_CONTENT, "{v}");
+}
+
+// REQ: API-003, API-007 (T38.7, ADR-256) — a backup holds the user database, so downloading one
+// needs a signed-in session, like the other account changes: an API token (even an admin's) and
+// HTTP Basic get a 403 and no body, a signed-in admin gets the file (a plain GET, as the web UI
+// link sends it, with no CSRF header), and a signed-in viewer is refused as before. Nothing is
+// recorded for a refused request.
+#[tokio::test]
+async fn api_003_a_backup_download_requires_a_signed_in_session() {
+    let (app, _) = app();
+    app.auth
+        .create_user(
+            "basic",
+            "correct horse battery",
+            auth::Role::Admin,
+            true,
+            NOW,
+        )
+        .unwrap();
+    let vic = app
+        .auth
+        .create_user("vic", "a viewer password", auth::Role::Viewer, false, NOW)
+        .unwrap();
+    let uri = "/api/v1/backup";
+    let audited = |app: &TestApp| {
+        app.auth
+            .state()
+            .audit_page(None, 20, Some("backup.create"), None)
+            .unwrap()
+            .len()
+    };
+
+    // An admin API token.
+    let (s, _, v) = send(
+        &app,
+        Request::get(uri)
+            .header("authorization", format!("Bearer {}", app.bearer))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "token: {v}");
+    assert!(
+        v["detail"].as_str().unwrap().contains("signed-in session"),
+        "{v}"
+    );
+    assert!(
+        v["hint"]
+            .as_str()
+            .unwrap()
+            .contains("wayline backup create")
+    );
+
+    // HTTP Basic from a TLS terminator on this host (`basic:correct horse battery`).
+    let mut req = Request::get(uri)
+        .header(
+            "authorization",
+            "Basic YmFzaWM6Y29ycmVjdCBob3JzZSBiYXR0ZXJ5",
+        )
+        .header("x-forwarded-proto", "https")
+        .body(Body::empty())
+        .unwrap();
+    req.extensions_mut()
+        .insert(axum::extract::ConnectInfo(std::net::SocketAddr::from((
+            [127, 0, 0, 1],
+            40_000,
+        ))));
+    let (s, _, v) = send(&app, req).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "basic: {v}");
+    assert_eq!(audited(&app), 0, "a refused request makes no backup");
+
+    // A viewer's session: refused as before (the role).
+    let (cookie, _) = app.session_for(&vic);
+    let (s, _, v) = send(
+        &app,
+        Request::get(uri)
+            .header("cookie", cookie)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "viewer session: {v}");
+    assert_eq!(audited(&app), 0);
+
+    // The admin's session: the file, as an attachment.
+    let resp = app
+        .router
+        .clone()
+        .oneshot(
+            Request::get(uri)
+                .header("cookie", &app.cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(
+        resp.headers()["content-disposition"]
+            .to_str()
+            .unwrap()
+            .starts_with("attachment; filename=\"wayline-node-1-")
+    );
+    let body = axum::body::to_bytes(resp.into_body(), 1 << 20)
+        .await
+        .unwrap();
+    assert_eq!(&body[..], b"TTBK");
+    assert_eq!(audited(&app), 1, "the download is audited");
 }
 
 // REQ: FLT-017 — the workload routes: off by default (409 with a hint), the status, and a map
