@@ -331,6 +331,32 @@ fn routers(cfg: &Config, r: &mut Report<'_>) {
 /// REQ: FLT-006 (ADR-207) — why a FRITZ!Box client network is warned about: wider than /16, or
 /// outside the private ranges (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16). From /16 on, the first
 /// 16 bits decide that for every address of the network.
+/// Whether `url` is a plain `http://` URL whose host is this machine itself: exactly
+/// `127.0.0.1`, `localhost` or `[::1]`, with an optional port, then `/` or the end, and no
+/// user information. Anything else (a longer name that starts the same way, a name after an
+/// `@`) is not loopback. REQ: CLU-003 (ADR-253).
+fn is_loopback_http(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("http://") else {
+        return false;
+    };
+    let authority = rest.split_once('/').map_or(rest, |(a, _)| a);
+    let (host, tail) = if authority.starts_with('[') {
+        match authority.find(']') {
+            Some(i) => authority.split_at(i + 1),
+            None => return false,
+        }
+    } else {
+        authority
+            .find(':')
+            .map_or((authority, ""), |i| authority.split_at(i))
+    };
+    let port_ok = tail.is_empty()
+        || tail.strip_prefix(':').is_some_and(|p| {
+            !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) && p.parse::<u16>().is_ok()
+        });
+    matches!(host, "127.0.0.1" | "localhost" | "[::1]") && port_ok
+}
+
 fn wide_or_public(net: &crate::Cidr) -> Option<&'static str> {
     let std::net::IpAddr::V4(addr) = net.addr else {
         return None;
@@ -1372,10 +1398,7 @@ fn cluster(cfg: &Config, r: &mut Report<'_>) {
     // REQ: CLU-003 (ADR-049) — the Git config source.
     if let Some(g) = &c.git {
         let repo = g.repo.as_str();
-        let local_http = ["http://127.0.0.1", "http://localhost", "http://[::1]"]
-            .iter()
-            .any(|p| repo.starts_with(p));
-        if !repo.starts_with("https://") && !local_http {
+        if !repo.starts_with("https://") && !is_loopback_http(repo) {
             r.err(
                 "cluster.git.repo",
                 "must be an https:// URL (plain http only on this host, for testing)",
