@@ -321,7 +321,9 @@ one the controller built after its first list of the pods (of every namespace na
 `kubernetes.namespaces`, if you set it), even when that list found none: a controller that has
 just started, or can't list them (its token lacks the rights, the API server is down), sends the
 pods a table built from nothing, or built before the list came back, and marks it as such, and
-the pods keep waiting. After 30 seconds without a table
+the pods keep waiting. (A controller of an older version doesn't mark that table, so a resolver
+pod that talks to one takes the first table for the real one, and the real one follows within
+seconds, as it was before this wait existed.) After 30 seconds without a table
 it turns ready anyway, says so in its log, and its health is degraded
 (`kubernetes_table_missing`, which also shows on the Kubernetes line of the health
 overview) until the table comes (it keeps asking meanwhile, after 5, 10, 20 and then every 30 seconds, and
