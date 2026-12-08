@@ -1096,7 +1096,11 @@ impl Upstream {
                 tokio::time::timeout(timeout, doq.exchange(query, timeout, doq_conn_id)).await,
             )?,
             Transport::H3(h3) => timed(tokio::time::timeout(timeout, h3.exchange(query)).await)?,
-            Transport::DnsCrypt(d) => d.exchange(query, timeout).await?,
+            // REQ: UPS-003 (T39.4) — like the other transports, the whole exchange (the
+            // certificate fetch included) ends at the query's deadline, as a timeout.
+            Transport::DnsCrypt(d) => {
+                timed(tokio::time::timeout(timeout, d.exchange(query, timeout)).await)?
+            }
             Transport::Recursive(r) => tokio::time::timeout(timeout, r.answer(query))
                 .await
                 .map_err(|_| ExchangeError::Timeout)?
