@@ -548,7 +548,22 @@ fn peer_maintenance_metrics(
 fn refusal_metrics(c: &wayline_cluster::net::Cluster, w: &mut PromWriter) {
     crate::federated::render_metrics(w);
     join_refusal_metrics(&c.join_refusals(), w);
+    rpc_busy_metrics(&c.rpc_busy(), w);
     port_metrics(c, w);
+}
+
+/// REQ: CLU-004, OBS-005 (ADR-252) — `wayline_cluster_rpc_busy_total{lane}`: the requests this
+/// node answered "busy" since it started, every lane (zeros included).
+fn rpc_busy_metrics(counts: &[(&str, u64)], w: &mut PromWriter) {
+    let name = "wayline_cluster_rpc_busy_total";
+    w.family(
+        name,
+        "counter",
+        "Requests from cluster peers this node answered busy since it started, by lane: reads (everything but the next two: reads, forwarded writes, shipped segments, drills; a peer's read lists this node as one that didn't answer), control (votes, lease renewals, handovers, certificate renewals), leave (a resolver pod leaving; the registry drops the pod after its time to live instead).",
+    );
+    for &(lane, n) in counts {
+        w.sample(name, &[("lane", lane)], n);
+    }
 }
 
 /// REQ: CLU-001, OBS-005 — `wayline_cluster_port_connections{kind}` (open now) and

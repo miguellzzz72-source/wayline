@@ -548,6 +548,36 @@ async fn clu_009_join_refusals_are_exported_by_reason() {
     }
 }
 
+/// REQ: CLU-004, OBS-005 (ADR-252) — the requests a node answered busy are in `/metrics` by lane,
+/// every lane from the start at 0.
+#[test]
+fn clu_004_rpc_busy_answers_are_exported_by_lane() {
+    use wayline_cluster::node::Identity;
+    let dir = tempfile::tempdir().unwrap();
+    let id = Identity::init(
+        dir.path(),
+        "home",
+        vec!["https://127.0.0.1:1".into()],
+        "home",
+    )
+    .unwrap();
+    let cluster = wayline_cluster::net::Cluster::new(id, "0.1.0");
+    let mut src = sources();
+    src.cluster = Some(cluster);
+    let text = render(&src);
+    assert!(
+        text.contains(
+            "# TYPE wayline_cluster_rpc_busy_total counter
+"
+        ),
+        "{text}"
+    );
+    for lane in ["reads", "control", "leave"] {
+        let series = format!("wayline_cluster_rpc_busy_total{{lane=\"{lane}\"}}");
+        assert_eq!(sample_value(&text, &series), Some(0), "{series}");
+    }
+}
+
 /// REQ: CLU-001, OBS-005 — the cluster port's connections in `/metrics`: open now by kind, and
 /// ended by the port by reason, every label from the start at 0. Through a listener with its
 /// limits scaled down, a connection that never sends a TLS `ClientHello` is open as `handshake`,

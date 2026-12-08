@@ -557,6 +557,10 @@ fn dispatch(
 
 /// Becomes the primary of `epoch` after winning it.
 fn elected(cluster: &Cluster, id: &Identity, epoch: u64) {
+    // REQ: CLU-005 (ADR-252) — `step` stands a node only when `holds_ca` was true, but `holds_ca`
+    // is a live check of the key file, so it can be false here a moment later (a failing disk).
+    // This branch is reachable; the elector stays as it is until the next `step` finds the key
+    // missing and builds it again.
     if !id.holds_ca() {
         warn!(
             epoch,
