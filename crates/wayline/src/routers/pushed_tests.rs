@@ -329,7 +329,7 @@ fn flt_006_a_source_the_admin_did_not_list_names_devices_and_never_identifies() 
 
     let (v, won) = view_of(&routers, &p, &[], &[], t0);
     assert_eq!(name_at(&v, 1), Some("tv"), "the name is used");
-    assert!(v.get(&ip(2)).is_none(), "a row with no name names nothing");
+    assert!(!v.contains_key(&ip(2)), "a row with no name names nothing");
     assert_eq!(
         name_at(&v, 3),
         Some("router-nas"),
@@ -422,7 +422,7 @@ fn api_010_the_check_stores_canonical_macs_and_leaves_out_what_no_device_has() {
     );
     assert_eq!(c.rows[1].until, Some(t0 + Duration::from_secs(90)));
     assert_eq!(c.rows[0].until, None);
-    assert!(c.rows[2].until.is_none() || c.rows[2].until.is_some_and(|u| u > t0));
+    assert!(c.rows[2].until.is_none_or(|u| u > t0));
     for bad in [
         "+a:bb:cc:dd:ee:01",
         "aa:bb:cc:dd:ee",
