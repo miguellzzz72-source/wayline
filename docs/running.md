@@ -2758,9 +2758,16 @@ path = "wayline/shared.toml"             # the shared settings, in Wayline's for
 - **What one fetch may cost:** a pack is read within a budget: each object up to `max_bytes`
   (at least 1 MiB for the history check and 4 MiB for the commit's own fetch), all of them
   together up to 16 times that, and at most 16,384 objects. A repository that goes past it fails
-  the poll with a message that names the budget (on the Cluster page and in the event log, like any failed poll), and the
-  cluster stays on the last good commit. Raise `max_bytes` for a repository whose files are
-  larger. Only a regular file (a mode of `100644` or `100755`) is read, not a link or a submodule.
+  the poll with a message that names the budget (on the Cluster page and in the event log, like
+  any failed poll), and the cluster stays on the last good commit. Raise `max_bytes` for a
+  repository whose files are larger; it can be set up to 64 MiB. With the default of 1 MiB the
+  history check's pack may inflate to 16 MiB: a server without partial clone that sends more than
+  that for the commits since the one in use (a deep history with large trees) fails the check
+  until `max_bytes` is raised or the gap is shorter.
+- **The file is a regular file:** `path` must name a file that Git stores with a mode of `100644`
+  or `100755` (the two modes Git writes today). A symbolic link, a submodule, or any other entry
+  in its place, as the last part of the path or on the way to it, is refused, and the cluster
+  stays on the last good commit.
 
 **Where configuration comes from (config authority).**
 - **Choosing it:** `wayline cluster init --config-authority gitops` (or `wayline cluster
