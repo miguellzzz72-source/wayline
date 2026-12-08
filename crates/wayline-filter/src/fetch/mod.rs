@@ -21,6 +21,7 @@ use tracing::{debug, info, warn};
 
 pub use self::http::{
     BodyStream, Client, Conditional, HttpError, Resolve, Response, SystemResolver,
+    is_link_local_or_metadata,
 };
 pub use self::proxy::Proxy;
 pub use self::store::{ListMeta, Store, content_hash, count_lines};
