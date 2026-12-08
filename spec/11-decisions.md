@@ -1080,6 +1080,7 @@ In hickory 0.26 the chain-of-trust logic (`DnssecDnsHandle`, with NSEC/NSEC3 den
 - The e2e found a real-data bug: concurrent forwarding with a single usable forwarder produced an invalid `parallel` group. Fixed and tested.
 
 ## ADR-063 — Backups v1: a checked archive of config and local data, without the cluster key (Accepted)
+_Amended by ADR-256 (Proposed): the download over HTTP (`GET /api/v1/backup`) needs a signed-in session; the `wayline backup` commands are unchanged._
 **Context:** T6.7 (API-007, P0) asks for Teleporter parity: one archive with config and local data, optionally with query history. `spec/08` §8 sketches `wayline ctl backup create [--include-qlog]` writing a `.ttbk` (tar.zst + manifest + signature) restored onto a new primary. `ctl` (the API-wrapping CLI, API-008) doesn't exist yet. The spec doesn't say what the signature is signed with or whether cluster identity is included.
 
 **Decision:**
@@ -3153,7 +3154,7 @@ A list the configuration disables (`enabled = false`) is left out of the `waylin
 **Consequences:** before rolling this out, each live node's registry must list every node (a read-only check), or the change could demote one. A pod scale-out of more than 30 in a minute takes a little longer.
 
 ## ADR-142 — Account changes need a signed-in session (Proposed)
-_Amended by ADR-254 (Proposed): `POST /users`, `PATCH /users/{id}` and `DELETE /users/{id}` join the list below._
+_Amended by ADR-254 (Proposed): `POST /users`, `PATCH /users/{id}` and `DELETE /users/{id}` join the list below. Amended by ADR-256 (Proposed): `GET /backup` joins it too._
 **Context:** T10.7 security review (finding A1). Any credential (an API token, an agent token, HTTP Basic) could change its account's password and two-factor sign-in, and create or revoke the account's tokens. A leaked token could then take the account over, or mint tokens that outlive its own revocation.
 **Decision (owner, 2026-10-17: "Signed-in sessions only"):**
 - `POST /auth/password`, `POST /auth/totp/{setup,enable,disable}`, `POST /tokens`, `DELETE /tokens/{id}`, and `POST /displays` answer `403` unless the request comes from a signed-in session (cookie and CSRF token). Revoking a display (`DELETE /displays/{id}`) stays open to admin tokens: it only takes access away.
@@ -5478,3 +5479,25 @@ REQ: API-003.
 **Checks that pin the decision:** `obs_010_a_reply_line_is_read_within_its_bound`, `obs_010_a_later_line_of_a_reply_is_bounded_too`, `obs_010_a_reply_has_at_most_so_many_lines`, `obs_010_the_101st_line_of_a_reply_is_refused`, `obs_010_a_line_of_2048_bytes_is_read_and_2049_is_not`, `obs_010_a_bare_lf_ends_a_line_and_a_nul_is_only_data`, `obs_010_a_greeting_error_is_cut_at_200_characters`, `obs_010_the_next_address_is_tried_when_one_never_answers`, `obs_010_a_server_that_never_ends_a_line_is_cut_off`, `obs_010_a_non_smtp_reply_is_not_echoed`, `obs_010_smtp_does_not_connect_to_a_link_local_address`, `obs_010_smtp_still_reaches_a_loopback_catcher` (`smtp.rs`), `agt_009_an_agent_gets_a_generic_reason_from_the_alert_test`, `agt_009_an_agent_gets_a_generic_reason_for_a_failed_delivery` and `obs_010_a_tls_file_error_in_a_test_send_is_generic_below_admin` (`api_backend_local_file_tests.rs`), and `api_002_link_local_addresses_are_refused` (`wayline-filter`).
 
 REQ: OBS-010, AGT-009, API-002.
+
+## ADR-256 — Downloading a backup needs a signed-in session (Proposed)
+
+**Context:** API-003, API-007, ADR-063, ADR-142, ADR-254. A backup (`.ttbk`) holds the node's user database (accounts with their password hashes, API tokens and two-factor data among other things). `GET /api/v1/backup` is an admin route, and it did not check how the request was authenticated: any admin credential (a session, an API token or HTTP Basic) was accepted, while the other routes that touch credentials (the password, two-factor sign-in, API tokens, and adding, changing and removing a user) answer `403` to everything but a signed-in session. A file that carries the user database is of the same kind as those; the list of session-only routes was incomplete for it, not a decision to leave it open.
+
+**Decision:**
+- `GET /api/v1/backup` calls `Auth::require_session_for_backup` after the principal is read, in the same place and the same way as the session-only routes: a request from an API token or HTTP Basic gets `403` ("downloading a backup needs a signed-in session"), with a hint that says to sign in or, for scripts and cron, to run `wayline backup create` on the node. Nothing is made and no `backup.create` audit record is written for a refused request. `Auth::require_session` itself is unchanged; the new function has the same test (the request came from a session) and its own text.
+- The role check is unchanged: the route is still an admin's, so a signed-in viewer or operator is refused as before. A `GET` needs no CSRF token (only changes do), so the web UI's download link works as it did. Agent, OAuth and display principals are refused as before by the deny-by-default table (`auth/agent.rs`), which is not changed.
+- The command line (`wayline backup create | show | restore`) works on the local data directory, not over HTTP, and is unchanged; it is the way to take a backup from a script or cron.
+- The OpenAPI text of the operation says it needs a signed-in session and lists the `403`; the user guide, the site page and the help topic say the same. No MCP tool exists for backups and none is added.
+
+**Alternatives considered:**
+- *Leave the route open to admin tokens and rely on the admin scope.* An admin token is meant for automation that changes settings; the user database is what the other session-only routes keep from it, so the same rule is kept for the file that holds it.
+- *Add a token scope for backups.* A further concept for a use that `wayline backup create` already covers on the node itself; not part of this decision.
+
+**Consequences:**
+- A script that downloads a backup with an API token must sign in first (`POST /auth/login`, then the session cookie), or run `wayline backup create` on the node. `deploy/backup-e2e.sh` already used the session cookie.
+- OpenAPI text and the generated types change for one operation (a `403` response is added); no schema or type changes.
+
+**Checks that pin the decision:** `api_003_a_backup_download_requires_a_signed_in_session` (an admin token and HTTP Basic get `403` and no backup is made or audited, a signed-in viewer is refused, a signed-in admin gets the file with no CSRF header and it is audited), and `deploy/backup-e2e.sh` (the download with a session cookie).
+
+REQ: API-003, API-007.
