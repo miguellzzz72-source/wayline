@@ -3895,6 +3895,10 @@ async fn api_003_a_backup_download_requires_a_signed_in_session() {
         ))));
     let (s, _, v) = send(&app, req).await;
     assert_eq!(s, StatusCode::FORBIDDEN, "basic: {v}");
+    assert!(
+        v["detail"].as_str().unwrap().contains("signed-in session"),
+        "{v}"
+    );
     assert_eq!(audited(&app), 0, "a refused request makes no backup");
 
     // A viewer's session: refused as before (the role).
