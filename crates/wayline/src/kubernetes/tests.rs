@@ -1246,7 +1246,11 @@ async fn flt_017_the_run_loop_asks_less_often_when_the_table_does_not_come() {
         "and 10, 20, 30 s: {times:?}"
     );
     assert!(gaps[first_late + 5..].iter().all(|g| *g == 30), "{times:?}");
-    assert!(times.len() < 40, "{} pulls in 400 s: {times:?}", times.len());
+    assert!(
+        times.len() < 40,
+        "{} pulls in 400 s: {times:?}",
+        times.len()
+    );
     // The table arrives: from then on, a pull a minute.
     handle(&src, &table_body(2_000), true).unwrap();
     let before = kube.pulls.load(Ordering::Relaxed);
@@ -1335,7 +1339,11 @@ fn flt_017_a_pull_in_the_debounce_gap_after_the_first_list_reports_zero() {
     let cfg = src.config.load_full();
     let none = [None];
     rebuild(&src, &model, &cfg, &none, &mut last, &mut warned, 1_000);
-    assert_eq!(built_s_of(&controller_answer(&src)), 0, "built from nothing");
+    assert_eq!(
+        built_s_of(&controller_answer(&src)),
+        0,
+        "built from nothing"
+    );
     // `pods_loop` has put the list in the model and woken the builder; its 50 ms debounce runs.
     first_list(&src, &model, None, &fixture(), 1_001);
     assert_eq!(
@@ -1355,7 +1363,11 @@ fn flt_017_a_pull_in_the_debounce_gap_after_the_first_list_reports_zero() {
     first_list(&src, &model, None, &[], 1_001);
     assert_eq!(built_s_of(&controller_answer(&src)), 0);
     rebuild(&src, &model, &cfg, &none, &mut last, &mut warned, 1_002);
-    assert_eq!(built_s_of(&controller_answer(&src)), 1_002, "an empty list counts");
+    assert_eq!(
+        built_s_of(&controller_answer(&src)),
+        1_002,
+        "an empty list counts"
+    );
 }
 
 // REQ: FLT-017, CLU-009 (ADR-249) — with `[kubernetes] namespaces` set there is one pod list
@@ -1417,7 +1429,14 @@ async fn flt_017_the_watcher_ends_a_wait_with_its_build_after_the_first_list() {
     let state = Arc::new(FakeState::default());
     *state.pods.lock().unwrap() = format!(
         r#"{{"metadata":{{"resourceVersion":"10"}},"items":[{}]}}"#,
-        pod_json("web-abc12-x1", "shop", "web-abc12", "abc12", "10.42.1.1", "9")
+        pod_json(
+            "web-abc12-x1",
+            "shop",
+            "web-abc12",
+            "abc12",
+            "10.42.1.1",
+            "9"
+        )
     );
     let (_tx, rx) = tokio::sync::mpsc::unbounded_channel();
     let addr = fake_api(Arc::clone(&state), rx).await;
