@@ -1166,24 +1166,95 @@ async fn flt_017_a_controller_without_a_first_list_keeps_the_resolver_waiting_un
     assert!(src.pipeline.workloads.is_active());
 }
 
-// REQ: FLT-017, CLU-009 (ADR-249) — a resolver pod asks for the table every 2 s while it waits
-// and, once the wait ran out, until a table comes (a controller that was only slow is heard
-// within seconds); every minute otherwise.
+// REQ: FLT-017, CLU-009 (ADR-249) — the pace of the pulls: every 2 s while a resolver pod waits
+// for the table; after the wait ran out without one, 5 s, 10 s, 20 s, then 30 s for good; every
+// minute once a table is in use, and the sequence starts over when it is missing again.
 #[tokio::test(start_paused = true)]
-async fn flt_017_the_pod_keeps_asking_every_2_seconds_until_the_table_comes() {
+async fn flt_017_the_pull_pace_backs_off_after_the_wait_and_resets_with_a_table() {
     let src = peer_sources(true);
-    assert_eq!(pull_every(&src), PULL_EVERY, "nothing awaited");
+    let mut pace = PullPace::default();
+    let t0 = tokio::time::Instant::now();
+    assert!(pace.due(&src, t0), "the first pull is at once");
+    assert_eq!(pace.every(&src), PULL_EVERY, "nothing awaited");
     assert!(hold_for_table(&src));
-    assert_eq!(pull_every(&src), PENDING_PULL_EVERY, "waiting");
+    assert_eq!(pace.every(&src), PENDING_PULL_EVERY, "waiting");
+    let mut at = t0;
+    for _ in 0..14 {
+        at += PENDING_PULL_EVERY;
+        assert!(!pace.due(&src, at - Duration::from_millis(1)));
+        assert!(pace.due(&src, at), "every 2 s while waiting");
+    }
     await_table(&src).await;
     assert!(src.readiness.ready(), "the wait ran out");
-    assert_eq!(
-        pull_every(&src),
-        PENDING_PULL_EVERY,
-        "ready without the table: still asking soon"
-    );
+    assert!(src.pipeline.kube.missing_s(now_s()).is_some());
+    for secs in [5, 10, 20, 30, 30, 30] {
+        let every = Duration::from_secs(secs);
+        assert_eq!(pace.every(&src), every);
+        assert!(!pace.due(&src, at + every - Duration::from_millis(1)));
+        at += every;
+        assert!(pace.due(&src, at), "{secs} s after the last pull");
+    }
+    // The table comes: the minute, and a later miss starts the sequence over.
     handle(&src, &table_body(2_000), true).unwrap();
-    assert_eq!(pull_every(&src), PULL_EVERY, "the table came");
+    assert_eq!(pace.every(&src), PULL_EVERY);
+    at += PULL_EVERY;
+    assert!(pace.due(&src, at));
+    src.pipeline.kube.missing_since_s.store(1, Ordering::SeqCst);
+    assert_eq!(pace.every(&src), LATE_PULL_EVERY[0], "starts over");
+}
+
+// REQ: FLT-017, CLU-009 (ADR-249) — through the task that follows the configuration (the call
+// site): a pod that waited for the table in vain asks 2 s apart for the 30 s of the wait, then
+// less and less often, so a table that never arrives costs the controller a pull every 30 s
+// from each pod; once it arrives the pace is the minute again.
+#[tokio::test(start_paused = true)]
+async fn flt_017_the_run_loop_asks_less_often_when_the_table_does_not_come() {
+    let src = peer_sources(true);
+    assert!(hold_for_table(&src));
+    let s = Arc::clone(&src);
+    let wait = tokio::spawn(async move { await_table(&s).await });
+    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let task = tokio::spawn(run(Arc::clone(&src), stop_rx));
+    let kube = Arc::clone(&src.pipeline.kube);
+    let started = tokio::time::Instant::now();
+    // Read half a second after each tick of the task, so a pull is seen at its own second.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let (mut seen, mut times) = (0, Vec::new());
+    for _ in 0..400 {
+        let n = kube.pulls.load(Ordering::Relaxed);
+        if n > seen {
+            seen = n;
+            times.push(started.elapsed().as_secs());
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    wait.await.unwrap();
+    assert!(kube.missing_s(now_s()).is_some(), "no table in 400 s");
+    let gaps: Vec<u64> = times.windows(2).map(|w| w[1] - w[0]).collect();
+    let first_late = gaps.iter().position(|g| *g > 2).expect("the pace changed");
+    assert!(
+        gaps[..first_late].iter().all(|g| *g == 2) && (28..=32).contains(&times[first_late]),
+        "2 s apart while waiting (about 30 s): {times:?}"
+    );
+    assert!(
+        (5..=6).contains(&gaps[first_late]),
+        "then 5 s after the last pull: {times:?}"
+    );
+    assert_eq!(
+        &gaps[first_late + 1..first_late + 5],
+        &[10, 20, 30, 30],
+        "and 10, 20, 30 s: {times:?}"
+    );
+    assert!(gaps[first_late + 5..].iter().all(|g| *g == 30), "{times:?}");
+    assert!(times.len() < 40, "{} pulls in 400 s: {times:?}", times.len());
+    // The table arrives: from then on, a pull a minute.
+    handle(&src, &table_body(2_000), true).unwrap();
+    let before = kube.pulls.load(Ordering::Relaxed);
+    tokio::time::sleep(Duration::from_secs(200)).await;
+    let after = kube.pulls.load(Ordering::Relaxed) - before;
+    assert!((3..=4).contains(&after), "{after} pulls in 200 s");
+    stop_tx.send(true).unwrap();
+    task.await.unwrap();
 }
 
 // REQ: FLT-017, CLU-009 (ADR-249) — `[kubernetes]` turned off by a reload while a pod waits: when
