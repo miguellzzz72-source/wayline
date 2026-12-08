@@ -986,19 +986,43 @@ async fn flt_017_a_deployment_is_one_device() {
 /// A peer's table as the watcher sends it: the fixture's pods, built at `built_s`.
 fn table_body(built_s: u64) -> Vec<u8> {
     let mut m = Model::default();
-    let t = if built_s == 0 {
-        WorkloadTable::default()
-    } else {
-        m.pod_list(None, &fixture(), built_s);
-        m.build(
+    m.pod_list(None, &fixture(), built_s);
+    let t = m
+        .build(
             &KubernetesConfig::default(),
             &|_: &str| true,
             &mut HashSet::new(),
             built_s,
         )
-        .table
-    };
+        .table;
     serde_json::to_vec(&to_wire(&t, built_s, "ctrl")).unwrap()
+}
+
+/// A controller (a node that watches) as `watch_main` leaves it: its first build is done (the
+/// table is stamped 2000, empty, because the model holds no pods yet), and the first pod list
+/// has completed (`listed`, which fills the table) or not.
+fn controller_sources(listed: bool) -> Arc<crate::http::Sources> {
+    let src = peer_sources(true);
+    let kube = &src.pipeline.kube;
+    kube.update(|s| s.role = Role::Watching);
+    kube.table_s.store(2_000, Ordering::Relaxed);
+    if listed {
+        let w: Wire = serde_json::from_slice(&table_body(2_000)).unwrap();
+        install(&src.pipeline, from_wire(w).unwrap());
+        kube.synced(2_000);
+    }
+    src
+}
+
+/// What the controller answers a pull with, as the pod receives it.
+fn controller_answer(controller: &crate::http::Sources) -> Vec<u8> {
+    handle(controller, &[], true).unwrap()
+}
+
+fn built_s_of(body: &[u8]) -> u64 {
+    serde_json::from_slice::<serde_json::Value>(body).unwrap()["built_s"]
+        .as_u64()
+        .unwrap()
 }
 
 /// A node with `[kubernetes]` on that takes the table from the cluster, listeners bound and
@@ -1028,13 +1052,15 @@ fn flt_017_a_resolver_pod_is_ready_once_the_workload_table_arrives() {
         ),
         (false, true, Some("workloads_pending"))
     );
-    handle(&src, &table_body(0), true).unwrap();
+    // What a controller answers before its first pod list (it has built, from nothing).
+    let unlisted = controller_answer(&controller_sources(false));
+    handle(&src, &unlisted, true).unwrap();
     assert_eq!(
         src.readiness.reason(),
         Some("workloads_pending"),
         "an empty table names nothing"
     );
-    handle(&src, &table_body(2_000), true).unwrap();
+    handle(&src, &controller_answer(&controller_sources(true)), true).unwrap();
     assert!(src.readiness.ready(), "the table is in");
     assert!(src.pipeline.workloads.is_active());
     assert!(!hold_for_table(&src), "a table in use: nothing to wait for");
@@ -1071,4 +1097,51 @@ async fn flt_017_the_wait_for_the_workload_table_is_bounded() {
     wait.await.unwrap();
     assert!(src.readiness.ready());
     assert_eq!(src.pipeline.kube.missing_s(now_s()), None);
+}
+
+// REQ: FLT-017, CLU-009 (ADR-249) — a controller that hasn't listed the pods yet says so: its
+// first build is stamped, but it answers a pull with build time 0 (the same message, so an
+// older receiver takes the empty table as before) until the first list completes.
+#[test]
+fn flt_017_a_controller_before_its_first_pod_list_answers_a_table_built_at_zero() {
+    let before = controller_answer(&controller_sources(false));
+    assert_eq!(built_s_of(&before), 0, "built, but not from a list");
+    let after = controller_answer(&controller_sources(true));
+    assert_eq!(built_s_of(&after), 2_000, "listed: the real build time");
+    let w: Wire = serde_json::from_slice(&after).unwrap();
+    assert!(!w.workloads.is_empty(), "and the pods");
+}
+
+// REQ: FLT-017, CLU-009 (ADR-249) — a controller that never lists the pods (no RBAC, the API
+// server down at start) keeps the resolver pod waiting: the pod pulls every 2 s, gets an empty
+// table each time, and after the bound turns ready with `kubernetes_table_missing`. When the
+// controller finally lists, the next pull ends it.
+#[tokio::test(start_paused = true)]
+async fn flt_017_a_controller_without_a_first_list_keeps_the_resolver_waiting_until_the_bound() {
+    let controller = controller_sources(false);
+    let src = peer_sources(true);
+    assert!(hold_for_table(&src));
+    let s = Arc::clone(&src);
+    let wait = tokio::spawn(async move { await_table(&s).await });
+    let started = tokio::time::Instant::now();
+    while !wait.is_finished() {
+        tokio::time::sleep(PENDING_PULL_EVERY).await;
+        handle(&src, &controller_answer(&controller), true).unwrap();
+        if !wait.is_finished() {
+            assert_eq!(src.readiness.reason(), Some("workloads_pending"));
+        }
+    }
+    wait.await.unwrap();
+    assert!(started.elapsed() >= TABLE_WAIT, "waited the whole bound");
+    assert!(src.readiness.ready(), "ready after the bound");
+    let kube = &src.pipeline.kube;
+    assert!(
+        kube.missing_s(now_s()).is_some(),
+        "and says it has no table"
+    );
+    // The controller's first list completes: the next pull has the real table.
+    let listed = controller_sources(true);
+    handle(&src, &controller_answer(&listed), true).unwrap();
+    assert_eq!(kube.missing_s(now_s()), None, "the table came");
+    assert!(src.pipeline.workloads.is_active());
 }
