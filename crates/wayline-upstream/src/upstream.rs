@@ -1103,10 +1103,8 @@ impl Upstream {
             // when longer): the phases' bounds, added, are the bound of the whole.
             Transport::DnsCrypt(d) => {
                 let budget = self.timeout.max(timeout);
-                timed(
-                    tokio::time::timeout(budget * 2 + timeout, d.exchange(query, timeout, budget))
-                        .await,
-                )?
+                let whole = budget.saturating_mul(2).saturating_add(timeout);
+                timed(tokio::time::timeout(whole, d.exchange(query, timeout, budget)).await)?
             }
             Transport::Recursive(r) => tokio::time::timeout(timeout, r.answer(query))
                 .await
