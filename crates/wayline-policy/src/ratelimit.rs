@@ -618,7 +618,10 @@ mod tests {
     fn dns_014_every_seed_uses_the_shards_about_evenly() {
         let v6 =
             |n: u32| IpAddr::from(((0x2001_0db8_u128 << 96) | (u128::from(n) << 64)).to_be_bytes());
-        let by_24 = |n: u32| IpAddr::from([10, (n >> 8) as u8, n as u8, 1]);
+        let by_24 = |n: u32| {
+            let [_, _, hi, lo] = n.to_be_bytes();
+            IpAddr::from([10, hi, lo, 1])
+        };
         for seed in [0, 1, 0x9E37_79B9_7F4A_7C15, u64::MAX, 0x1234_5678_9ABC_DEF0] {
             let rl = seeded(seed);
             let kinds: [(&str, &dyn Fn(u32) -> IpAddr); 3] = [
