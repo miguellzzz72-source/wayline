@@ -137,9 +137,9 @@ wayline ctl --url https://dns.example.com upgrade --to 0.8.0</code></pre>
   <h2>Back up</h2>
   <p>A backup is one file. Make one before a big change, and whenever you'd hate to set things up again.</p>
   <ul>
-    <li><b>In the web UI:</b> an admin clicks <b>Settings → System → Download a backup</b>.</li>
-    <li><b>Through the API:</b> <code>GET /api/v1/backup</code>.</li>
-    <li><b>On the server</b>, safe while Wayline runs:</li>
+    <li><b>In the web UI:</b> an admin signs in and clicks <b>Settings → System → Download a backup</b>.</li>
+    <li><b>Through the API:</b> <code>GET /api/v1/backup</code> from a signed-in session (the session cookie). A backup holds the user database, so, like the other account changes, an API token or HTTP Basic gets <code>403</code>.</li>
+    <li><b>On the server</b>, safe while Wayline runs, and the way to take one from a script or cron:</li>
   </ul>
 <pre><code>wayline backup create -o pi.ttbk                 # settings, users, history
 wayline backup create --include-qlog -o pi.ttbk  # also the query log (can be large)
