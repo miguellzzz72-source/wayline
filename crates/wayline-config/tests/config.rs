@@ -3208,6 +3208,24 @@ fn dns_001_listener_interface_validation_and_serialization() {
     );
 }
 
+/// REQ: CLU-003 (ADR-253) — `cluster.git.max_bytes` is at most 64 MiB, because a fetch may inflate
+/// 16 times it.
+#[test]
+fn clu_003_git_max_bytes_has_a_ceiling() {
+    let load = |max: &str| {
+        load_str(&format!(
+            "[cluster.git]\nrepo = \"https://git.example/r\"\npath = \"wayline/shared.toml\"\nmax_bytes = \"{max}\"\n"
+        ))
+    };
+    for ok in ["1KiB", "1MiB", "32MiB", "64MiB"] {
+        assert!(load(ok).is_ok(), "{ok} should be accepted");
+    }
+    for bad in ["65MiB", "128MiB", "1GiB", "64GiB"] {
+        let errs = load(bad).unwrap_err();
+        assert_eq!(paths(&errs), ["cluster.git.max_bytes"], "{bad}");
+    }
+}
+
 /// REQ: CLU-003 (ADR-253) — `cluster.git.repo` may be plain `http://` only when the host is
 /// exactly this machine (`127.0.0.1`, `localhost` or `[::1]`, with an optional port): a longer
 /// name that starts the same way, or a name after user information, needs https.

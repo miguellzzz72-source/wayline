@@ -331,6 +331,22 @@ fn routers(cfg: &Config, r: &mut Report<'_>) {
 /// REQ: FLT-006 (ADR-207) — why a FRITZ!Box client network is warned about: wider than /16, or
 /// outside the private ranges (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16). From /16 on, the first
 /// 16 bits decide that for every address of the network.
+fn wide_or_public(net: &crate::Cidr) -> Option<&'static str> {
+    let std::net::IpAddr::V4(addr) = net.addr else {
+        return None;
+    };
+    if net.prefix < 16 {
+        Some("is wider than /16")
+    } else if !addr.is_private() {
+        Some("is outside the private ranges (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16)")
+    } else {
+        None
+    }
+}
+
+/// The largest `cluster.git.max_bytes` (64 MiB). REQ: CLU-003 (ADR-253).
+const GIT_MAX_BYTES_CEILING: u64 = 64 * 1024 * 1024;
+
 /// Whether `url` is a plain `http://` URL whose host is this machine itself: exactly
 /// `127.0.0.1`, `localhost` or `[::1]`, with an optional port, then `/` or the end, and no
 /// user information. Anything else (a longer name that starts the same way, a name after an
@@ -355,19 +371,6 @@ fn is_loopback_http(url: &str) -> bool {
             !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) && p.parse::<u16>().is_ok()
         });
     matches!(host, "127.0.0.1" | "localhost" | "[::1]") && port_ok
-}
-
-fn wide_or_public(net: &crate::Cidr) -> Option<&'static str> {
-    let std::net::IpAddr::V4(addr) = net.addr else {
-        return None;
-    };
-    if net.prefix < 16 {
-        Some("is wider than /16")
-    } else if !addr.is_private() {
-        Some("is outside the private ranges (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16)")
-    } else {
-        None
-    }
 }
 
 /// Whether `url` is an origin: a scheme, a host and a port (a trailing `/` allowed), with no path,
@@ -1416,6 +1419,12 @@ fn cluster(cfg: &Config, r: &mut Report<'_>) {
         }
         if g.poll_secs < 5 {
             r.err("cluster.git.poll_secs", "must be at least 5");
+        }
+        // REQ: CLU-003 (ADR-253) — a fetch may inflate 16 times `max_bytes` in all, so the
+        // setting has a ceiling: 64 MiB for one file is far beyond a settings file, and 16 times
+        // it (1 GiB) still fits an address space of 32 bits.
+        if g.max_bytes.bytes() > GIT_MAX_BYTES_CEILING {
+            r.err("cluster.git.max_bytes", "must be at most 64MiB");
         }
         if g.require_signed && g.allowed_signers_file.is_none() {
             r.err(
