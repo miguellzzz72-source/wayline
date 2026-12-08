@@ -983,10 +983,10 @@ impl Auth {
         Ok(())
     }
 
-    /// REQ: API-003 (T10.7, ADR-142) — changes to the account itself (its password, two-factor
-    /// sign-in, its API tokens) come only from a signed-in session. A leaked token or Basic
-    /// credential can then use the account but can't take it over, mint more tokens to outlive
-    /// its own revocation, or delete the owner's other tokens.
+    /// REQ: API-003 (T10.7, ADR-142, ADR-254) — changes to accounts (an account's password,
+    /// two-factor sign-in and API tokens, and adding, changing or removing a user) come only from
+    /// a signed-in session. A token or Basic credential can use the account, but a change to an
+    /// account is made from a session.
     pub fn require_session(p: &Principal) -> Result<(), Problem> {
         if matches!(p.via, Via::Session { .. }) {
             return Ok(());

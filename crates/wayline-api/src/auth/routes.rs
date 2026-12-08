@@ -2137,7 +2137,7 @@ pub(crate) async fn list_users(State(auth): State<AuthState>) -> Result<Json<Use
 /// `role` is `viewer`, `operator`, or `admin`. The password needs at least 10 characters.
 /// Needs a signed-in session: API tokens and Basic credentials get 403.
 #[utoipa::path(post, path = "/api/v1/users", tag = "auth", request_body = CreateUser,
-    responses((status = 201, body = UserInfo, description = "Created."), (status = 409, body = Problem, description = "Conflicts with the current state: problem+json says what to change.")))]
+    responses((status = 201, body = UserInfo, description = "Created."), (status = 403, body = Problem, description = "Signed in, but not allowed to do this (role, token scope, or agent restriction)."), (status = 409, body = Problem, description = "Conflicts with the current state: problem+json says what to change.")))]
 pub(crate) async fn create_user(
     State(auth): State<AuthState>,
     headers: HeaderMap,
@@ -2177,7 +2177,7 @@ pub(crate) async fn create_user(
 /// Needs a signed-in session: API tokens and Basic credentials get 403.
 #[utoipa::path(patch, path = "/api/v1/users/{id}", tag = "auth", request_body = UpdateUser,
     params(("id" = i64, Path, description = "User ID")),
-    responses((status = 200, body = UserInfo, description = "The result."), (status = 404, body = Problem, description = "Not found."), (status = 409, body = Problem, description = "Conflicts with the current state: problem+json says what to change.")))]
+    responses((status = 200, body = UserInfo, description = "The result."), (status = 403, body = Problem, description = "Signed in, but not allowed to do this (role, token scope, or agent restriction)."), (status = 404, body = Problem, description = "Not found."), (status = 409, body = Problem, description = "Conflicts with the current state: problem+json says what to change.")))]
 pub(crate) async fn update_user(
     State(auth): State<AuthState>,
     headers: HeaderMap,
@@ -2265,7 +2265,7 @@ pub(crate) async fn update_user(
 /// Needs a signed-in session: API tokens and Basic credentials get 403.
 #[utoipa::path(delete, path = "/api/v1/users/{id}", tag = "auth",
     params(("id" = i64, Path, description = "User ID")),
-    responses((status = 204, description = "Deleted."), (status = 404, body = Problem, description = "Not found."), (status = 409, body = Problem, description = "Conflicts with the current state: problem+json says what to change.")))]
+    responses((status = 204, description = "Deleted."), (status = 403, body = Problem, description = "Signed in, but not allowed to do this (role, token scope, or agent restriction)."), (status = 404, body = Problem, description = "Not found."), (status = 409, body = Problem, description = "Conflicts with the current state: problem+json says what to change.")))]
 pub(crate) async fn delete_user(
     State(auth): State<AuthState>,
     headers: HeaderMap,

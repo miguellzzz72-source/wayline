@@ -2361,8 +2361,9 @@ async fn obs_008_live_tail_streams_server_sent_events() {
     );
 }
 
-/// API-006, AGT-005: changes are audited with who (session, token or agent), from where, why, and
-/// what changed; the chain verifies; only admins read it.
+/// API-006, AGT-005: changes are audited with who, from where, why, and what changed (this test
+/// makes its user changes from a signed-in session; the token and agent actor formats are asserted
+/// in other tests); the chain verifies; only admins read it.
 #[tokio::test]
 #[allow(clippy::too_many_lines)] // one story: changes, reading, verifying, paging, access
 async fn api_006_changes_are_audited_and_the_chain_verifies() {
