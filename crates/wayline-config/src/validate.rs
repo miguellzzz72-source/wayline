@@ -50,6 +50,7 @@ pub(crate) fn validate(cfg: &Config, errors: &mut Vec<ConfigError>) -> Vec<Strin
     lists(cfg, &mut r);
     clients(cfg, &mut r);
     ecs_forwarders(cfg, &mut r);
+    dhcp_push_sources(cfg, &mut r);
     rules(cfg, &mut r);
     services(cfg, &mut r);
     schedules(cfg, &mut r);
@@ -2780,6 +2781,33 @@ fn ecs_forwarders(cfg: &Config, r: &mut Report<'_>) {
             r.warn(format!(
                 "clients.trust_edns_ecs_from[{i}]: `{n}` is a network, not one forwarder: every machine in it can name any client; list only your forwarders"
             ));
+        }
+    }
+}
+
+/// REQ: FLT-006, API-010, T8.2 (ADR-248) — the DHCP servers on other hosts whose pushed MACs may
+/// identify devices: each a name a push can use, none twice, at most [`crate::MAX_PUSH_SOURCES`].
+/// Like a router, a listed source says which hosts the admin trusts to bind a MAC to an address.
+fn dhcp_push_sources(cfg: &Config, r: &mut Report<'_>) {
+    let list = &cfg.clients.dhcp_push_sources;
+    if list.len() > crate::MAX_PUSH_SOURCES {
+        r.err(
+            "clients.dhcp_push_sources",
+            format!("at most {} sources", crate::MAX_PUSH_SOURCES),
+        );
+    }
+    let mut seen = HashSet::new();
+    for (i, s) in list.iter().enumerate() {
+        if !crate::valid_push_source(s) {
+            r.err(
+                format!("clients.dhcp_push_sources[{i}]"),
+                "1 to 64 of letters, digits, `.`, `_` and `-` (the `source` a push names)",
+            );
+        } else if !seen.insert(s.as_str()) {
+            r.err(
+                format!("clients.dhcp_push_sources[{i}]"),
+                format!("`{s}` is listed twice"),
+            );
         }
     }
 }

@@ -362,6 +362,41 @@ name = \"pi\"
         );
     }
 
+    // REQ: CLU-010, FLT-006 (ADR-248) — `[clients] dhcp_push_sources` is shared (every node
+    // decides which pushed MACs identify a device the same way) and not written while it is
+    // empty: a replica one version behind refuses a `[clients]` key it doesn't know, so a
+    // primary that doesn't list a source sends exactly the keys that replica knows. Listed, it
+    // is sent and a replica takes it; emptied again, the replica reads it as empty, not as its
+    // own.
+    #[test]
+    fn clu_010_dhcp_push_sources_left_out_of_the_shared_part_while_empty() {
+        let none = shared_part(&load("[clients]\ninfrastructure = [\"10.42.0.0/16\"]\n"));
+        assert!(
+            none["clients"].get("dhcp_push_sources").is_none(),
+            "an empty list is not sent: {none}"
+        );
+        let listed = load("[clients]\ndhcp_push_sources = [\"dnsmasq-main\"]\n");
+        let shared = shared_part(&listed);
+        assert_eq!(
+            shared["clients"]["dhcp_push_sources"],
+            serde_json::json!(["dnsmasq-main"])
+        );
+        let replica = load("[node]\nname = \"pi\"\n");
+        let merged = with_shared(&replica, &shared).unwrap();
+        assert_eq!(merged.clients.dhcp_push_sources, ["dnsmasq-main"]);
+        let back = with_shared(&merged, &none).unwrap();
+        assert!(back.clients.dhcp_push_sources.is_empty());
+        let own = load("[clients]\ndhcp_push_sources = [\"mine\"]\n");
+        assert!(
+            with_shared(&own, &none)
+                .unwrap()
+                .clients
+                .dhcp_push_sources
+                .is_empty(),
+            "a replica's own list gives way to the primary's"
+        );
+    }
+
     // REQ: CLU-010, DNS-019 (ADR-187) — `[special] resolver_arpa` is shared and, like
     // `router_macs`, not written while it is on: a replica one version behind refuses a
     // `[special]` key it doesn't know ("unknown field"), so a primary that changes another
