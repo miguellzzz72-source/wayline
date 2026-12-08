@@ -277,8 +277,10 @@ pub struct ClusterConfig {
     /// name, `url` and `args` (and not `node_only`); it leaves the others out of what it runs,
     /// what named them is adjusted (an upstream group loses them as members, and a group left
     /// without members, with the routes that named it, is left out: the names of those routes
-    /// are answered by the default upstream group; a client group that named it uses the
-    /// default), and the rest of the shared configuration applies as usual. What the node
+    /// are answered by the default upstream group, or by none if `default` itself is left out; a client group that named it uses the
+    /// default), and the rest of the shared configuration applies as usual. The same definition
+    /// only allows the plugin to run: the entry that runs is the cluster's, with its other fields.
+    /// What the node
     /// publishes if it becomes primary still has them. Plugin upstreams in this node's own
     /// configuration files that only it has (`node_only = true`), and on a primary or a single
     /// node reading its own files or its Git source, run as before. Node-local: never sent to

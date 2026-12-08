@@ -3577,12 +3577,12 @@ impl Backend for ApiBackend {
             }
         }
         Box::pin(async move {
-            let current = src.config.load_full();
-            // REQ: UPS-011 (ADR-251) — as this node would merge it (plugin upstreams included or not).
-            let candidate =
-                crate::replication::with_shared_for_node(&src.file_config.load(), &config)
-                    .map_err(|errs| {
-                        Problem::new(
+            // REQ: UPS-011 (ADR-251) — this node replays the candidate as it would run it (plugin
+            // upstreams left out or not); the peers are sent the shared parts as the cluster holds
+            // them, as the dry-run path does.
+            let (current, candidate, peers) =
+                crate::simulate::for_post(&src, &config).map_err(|errs| {
+                    Problem::new(
                         Code::InvalidConfig,
                         errs.iter()
                             .map(ToString::to_string)
@@ -3592,13 +3592,13 @@ impl Backend for ApiBackend {
                     .hint(
                         "Send the shared sections as JSON, as a Git commit's shared TOML becomes.",
                     )
-                    })?;
+                })?;
             // REQ: OBS-024 (ADR-180) — below admin, refused before anything is read.
             if !by_admin && let Some(field) = crate::simulate::new_local_name(&current, &candidate)
             {
                 return Err(crate::simulate::local_name_refused(&field));
             }
-            crate::simulate::simulate(&src, current, Arc::new(candidate), &opts)
+            crate::simulate::simulate_with(&src, current, Arc::new(candidate), Some(peers), &opts)
                 .await
                 .map(Option::unwrap_or_default)
         })

@@ -73,9 +73,10 @@ fn unpinned_shared(src: &Sources) -> Option<serde_json::Value> {
 /// The shared configuration in effect on this node now.
 fn served_shared(src: &Sources) -> serde_json::Value {
     // REQ: UPS-011 (ADR-251) — what the node holds as received, as it publishes it.
-    match src.received_shared.load_full() {
-        Some(received) => (*received).clone(),
-        None => shared_part(&src.config.load()),
+    let run = src.running();
+    match &run.received_shared {
+        Some(received) => received.clone(),
+        None => shared_part(&run.config),
     }
 }
 

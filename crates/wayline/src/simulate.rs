@@ -693,6 +693,9 @@ impl Decider {
         snapshots: &[Arc<Matcher>],
         changed: &BTreeSet<String>,
     ) -> Result<Self, String> {
+        // REQ: UPS-011 (ADR-251) — a plugin upstream of the candidate starts no program here: this
+        // runs on a thread of its own with no Tokio runtime, and `plugin::supervise` starts
+        // nothing without one. Run it on a runtime (`spawn_blocking`) and it would start one.
         let (router, policy) = crate::server::build_candidate(&cfg).map_err(|e| e.join("; "))?;
         let names: Vec<Arc<str>> = enabled_lists(&cfg)
             .iter()
@@ -1821,6 +1824,69 @@ pub(crate) async fn simulate(
     candidate: Arc<Config>,
     opts: &wayline_api::SimulateOpts,
 ) -> Result<Option<Simulation>, Problem> {
+    simulate_with(src, current, candidate, None, opts).await
+}
+
+/// REQ: UPS-011, CLU-003 (ADR-251) — the shared parts of the two configurations as the cluster
+/// holds them (plugin upstreams included), which the peers are sent when this node replays
+/// something else: it leaves out the plugin upstreams that its own configuration doesn't allow,
+/// and a peer that runs them must replay what the cluster publishes.
+pub(crate) struct PeerShared {
+    pub(crate) current: serde_json::Value,
+    pub(crate) candidate: serde_json::Value,
+}
+
+/// REQ: UPS-011, CLU-003 (ADR-251) — what `POST /api/v1/simulate` replays and sends: the posted
+/// shared configuration merged as this node would run it (`candidate`, with `current` the
+/// configuration in effect), and, for the peers, the same two as the cluster holds them: the
+/// shared part the node received (what it publishes), and the candidate as received. The same kind
+/// of parts the dry-run path sends.
+pub(crate) fn for_post(
+    src: &crate::http::Sources,
+    shared: &serde_json::Value,
+) -> Result<(Arc<Config>, Config, PeerShared), Vec<wayline_config::ConfigError>> {
+    let (received, run) = crate::replication::candidate_for_node(&src.file_config.load(), shared)?;
+    let now = src.running();
+    let current = now
+        .received_shared
+        .clone()
+        .unwrap_or_else(|| wayline_config::shared::shared_part(&now.config));
+    // The peers get the candidate under this node's download settings, as in the other path.
+    let candidate = with_this_nodes_downloads(&now.config, &received);
+    Ok((
+        Arc::clone(&now.config),
+        run,
+        PeerShared {
+            current,
+            candidate: wayline_config::shared::shared_part(&candidate),
+        },
+    ))
+}
+
+/// The shared parts sent to the peers: `peers` when given, else those of what this node replays.
+fn peer_parts(
+    peers: Option<PeerShared>,
+    current: &Config,
+    candidate: &Config,
+) -> (serde_json::Value, serde_json::Value) {
+    match peers {
+        Some(p) => (p.current, p.candidate),
+        None => (
+            wayline_config::shared::shared_part(current),
+            wayline_config::shared::shared_part(candidate),
+        ),
+    }
+}
+
+/// [`simulate`], sending `peers` to the other nodes in place of the shared parts of `current` and
+/// `candidate` when it has them.
+pub(crate) async fn simulate_with(
+    src: &Arc<crate::http::Sources>,
+    current: Arc<Config>,
+    candidate: Arc<Config>,
+    peers: Option<PeerShared>,
+    opts: &wayline_api::SimulateOpts,
+) -> Result<Option<Simulation>, Problem> {
     let running = src.config.load_full();
     if opts.auto && !running.simulate.plans_by_default {
         return Ok(None);
@@ -1851,9 +1917,10 @@ pub(crate) async fn simulate(
     )?;
     // Peers run while this node does.
     let peers = src.cluster.as_ref().map(|cluster| {
+        let (peer_current, peer_candidate) = peer_parts(peers, &current, &candidate);
         let req = Remote {
-            current: wayline_config::shared::shared_part(&current),
-            candidate: wayline_config::shared::shared_part(&candidate),
+            current: peer_current,
+            candidate: peer_candidate,
             window: w,
             devices_only,
             sent_ms: now_ms(),

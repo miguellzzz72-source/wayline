@@ -1103,3 +1103,52 @@ fn flt_005_site_default_keeps_logged_group_in_simulation() {
     assert_eq!(s.newly_allowed.top_names[0].list.as_deref(), Some("social"));
     assert!(s.notes.contains(&"identity_from_event".to_owned()));
 }
+
+// REQ: UPS-011, OBS-024 (ADR-251) — a simulation starts no program: the replay thread has no Tokio
+// runtime, and a router built there for a candidate with an `exec://` upstream starts nothing (no
+// `plugins` directory, no program run). A change that moves the replay onto a runtime fails here.
+#[cfg(unix)]
+#[tokio::test]
+async fn ups_011_a_simulation_starts_no_plugin_upstream() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = tempfile::tempdir().unwrap();
+    let marker = dir.path().join("started");
+    let program = dir.path().join("plugin.sh");
+    std::fs::write(
+        &program,
+        format!("#!/bin/sh\ntouch '{}'\nsleep 60\n", marker.display()),
+    )
+    .unwrap();
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let cfg = wayline_config::Loader::new()
+        .toml_str(
+            "t.toml",
+            format!(
+                "[node]\ndata_dir = \"{}\"\n[[upstream]]\nname = \"bridge\"\nurl = \"exec://{}\"\nbootstrap = [\"192.0.2.1\"]\n[[upstream_group]]\nname = \"default\"\nmembers = [\"bridge\"]\n",
+                dir.path().display(),
+                program.display()
+            ),
+        )
+        .env(Vec::<(String, String)>::new())
+        .load()
+        .map_err(|e| format!("{e:?}"))
+        .unwrap()
+        .config;
+    let (no_runtime, built) = on_background_thread(move || {
+        let none = tokio::runtime::Handle::try_current().is_err();
+        let built = crate::server::build_candidate(&cfg)
+            .map(|_| ())
+            .map_err(|e| e.join("; "));
+        Ok((none, built))
+    })
+    .await
+    .unwrap();
+    assert!(no_runtime, "the replay thread has a Tokio runtime");
+    assert_eq!(built, Ok(()), "the router for the candidate was built");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!marker.exists(), "the program was started");
+    assert!(
+        !dir.path().join("plugins").exists(),
+        "a socket directory was made"
+    );
+}

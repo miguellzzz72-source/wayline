@@ -1230,6 +1230,22 @@ reference = \"lab\"
         }
     }
 
+    // REQ: UPS-011, CLU-010 (ADR-251) — a version is validated as received, plugin entries included,
+    // before anything is left out, as it was before the gate: an entry the validator rejects (`args`
+    // on a `udp://` url) makes the merge fail, so a replica refuses that version and stays on its
+    // last one; the gate is not a repair.
+    #[test]
+    fn ups_011_a_version_is_validated_as_received_plugin_entries_included() {
+        let mut shared = shared_part(&load(
+            "[[upstream]]\nname = \"a\"\nurl = \"udp://9.9.9.9\"\n[[upstream_group]]\nname = \"default\"\nmembers = [\"a\"]\n",
+        ));
+        shared["upstream"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({"name": "x", "url": "udp://9.9.9.9", "args": ["--a"]}));
+        assert!(with_shared(&load(""), &shared).is_err());
+    }
+
     // REQ: UPS-011, CLU-003 (ADR-251) — a node that accepts them runs what the cluster publishes,
     // as before.
     #[test]

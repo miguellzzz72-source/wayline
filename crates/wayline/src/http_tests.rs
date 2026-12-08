@@ -66,7 +66,7 @@ pub(crate) fn sources_in(dir: &std::path::Path) -> Sources {
         lists: ArcSwapOption::empty(),
         qlog: None,
         config: ArcSwap::from_pointee(cfg),
-        received_shared: ArcSwapOption::empty(),
+        running: ArcSwapOption::empty(),
         file_config: ArcSwap::from_pointee(wayline_config::Config::default()),
         managed_base: ArcSwapOption::empty(),
         files_unread: std::sync::atomic::AtomicBool::new(false),
