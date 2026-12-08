@@ -73,16 +73,31 @@ pub(crate) fn follows_primary(cfg: &Config) -> bool {
 /// - primary: its own files plus UI/API entries, except a primary promoted from replica (not
 ///   the Git-managed source itself), which builds on the last cluster version it applied so the
 ///   cluster's configuration carries on (ADR-051).
+///
+/// REQ: UPS-011, CLU-003 (ADR-251) — this is what the node RUNS: a plugin upstream that came with
+/// another node's version is left out of it unless the node allows it ([`withhold`]). What the
+/// node publishes is [`effective_and_received`]'s second part.
 pub(crate) fn effective(file: &Config) -> Config {
-    // REQ: CLU-013 — a pinned primary serves the pinned version, whatever its own source says.
+    effective_and_received(file).0
+}
+
+/// REQ: UPS-011, CLU-003 (ADR-251) — [`effective`], and the shared part of the configuration as
+/// the node received it when that differs from what it runs (`None`: they are the same). The
+/// gate decides what a node runs, never what it publishes: a replica promoted to primary keeps
+/// publishing the plugin upstreams (and the groups and routes that named them) of the version it
+/// inherited, as an emergency primary does, whether or not it runs them.
+pub(crate) fn effective_and_received(file: &Config) -> (Config, Option<serde_json::Value>) {
+    withhold(file, received(file))
+}
+
+/// REQ: CLU-013 — the configuration as received, before [`withhold`]: a pinned primary serves the
+/// pinned version, whatever its own source says.
+fn received(file: &Config) -> Config {
     if let Some(id) = identity(file)
         && matches!(id.meta.role, Some(node::Role::Primary))
         && let Some(pm) = rollout::pinned_manifest(&node::dir_of(data_dir(file)))
     {
-        // REQ: UPS-011 (ADR-251) — a primary that never applied another node's version publishes
-        // the one it pins: its own plugin upstreams stay.
-        let accept = file.cluster.accept_shared_plugins || shared_is_own(file);
-        match merged_with(file, &pm, accept) {
+        match merged(file, &pm) {
             Ok(c) => return crate::managed::apply_local_only(&c),
             Err(e) => {
                 error!("the pinned cluster version doesn't merge with this node's settings: {e}");
@@ -90,6 +105,40 @@ pub(crate) fn effective(file: &Config) -> Config {
         }
     }
     unpinned(file)
+}
+
+/// REQ: UPS-011, CLU-003 (ADR-251) — what `file`'s node runs of `received`, and the shared part of
+/// `received` when that differs. A node whose shared configuration is its own (see
+/// [`shared_is_own`]) or that sets `[cluster] accept_shared_plugins` runs all of it. Any other
+/// leaves out the plugin upstreams (`exec://`, `unix://`, or with `args`) that its own file doesn't
+/// define identically, and what named them: the entries made through the API too, as the
+/// reload merged them on the version as received. The rest of the configuration applies, and the
+/// node says once per version which upstreams and route suffixes it left out.
+fn withhold(file: &Config, received: Config) -> (Config, Option<serde_json::Value>) {
+    if file.cluster.accept_shared_plugins || shared_is_own(file) {
+        return (received, None);
+    }
+    match wayline_config::shared::withhold_plugins(&received, file) {
+        Ok((_, out)) if out.is_empty() => (received, None),
+        Ok((run, out)) => {
+            warn_plugins_once(data_dir(file), version_in_use(file), &out);
+            (run, Some(shared_part(&received)))
+        }
+        Err(e) => {
+            error!(
+                "the plugin upstreams this node doesn't run can't be left out of its configuration ({e:?}); using this node's own configuration"
+            );
+            (file.clone(), Some(shared_part(&received)))
+        }
+    }
+}
+
+/// REQ: UPS-011, CLU-003 (ADR-251) — the (epoch, seq) of the cluster version the node's
+/// configuration is built on: the one it pins, else the last it applied.
+fn version_in_use(file: &Config) -> (u64, u64) {
+    rollout::pinned_manifest(&node::dir_of(data_dir(file)))
+        .or_else(|| last_applied(file))
+        .map_or((0, 0), |m| (m.epoch, m.seq))
 }
 
 /// REQ: CLU-013 — [`effective`] as if the cluster weren't pinned: what the primary would
@@ -104,8 +153,8 @@ pub(crate) fn unpinned(file: &Config) -> Config {
     if file.cluster.git.is_some() && matches!(id.meta.role, Some(node::Role::Primary)) {
         if let Some(shared) = crate::gitsource::shared(file) {
             // REQ: UPS-011 (ADR-251) — the Git source is this primary's own: its plugin upstreams
-            // run here as the files' do (ADR-180); other nodes run them only when they accept them.
-            match wayline_config::shared::with_shared_from_source(file, &shared) {
+            // run here as the files' do (ADR-180); other nodes run them only when they allow them.
+            match wayline_config::shared::with_shared(file, &shared) {
                 Ok(c) => return crate::managed::apply_local_only(&c),
                 Err(e) => {
                     error!("the Git commit in use doesn't merge with this node's settings: {e:?}");
@@ -238,31 +287,30 @@ fn note_carried_on_once(dir: &Path, version: (u64, u64), ignored: &[String]) {
     }
 }
 
-/// REQ: UPS-011, CLU-003 (ADR-251) — [`merged_with`] as this node's `[cluster]
-/// accept_shared_plugins` says: the merge of every version that came from another node (a replica's,
-/// a promoted primary's carrying on, the check before a replica applies one).
+/// REQ: CLU-003 — `m`'s shared configuration merged with this node's own, as received (the plugin
+/// upstreams in it included: what a node runs of it is [`withhold`]).
 fn merged(file: &Config, m: &ClusterManifest) -> Result<Config, String> {
-    merged_with(file, m, file.cluster.accept_shared_plugins)
-}
-
-/// REQ: UPS-011, CLU-003 (ADR-251) — `m`'s shared configuration merged with this node's own; with
-/// `accept_plugins` off the plugin upstreams in it are left out (and the node says so once per
-/// version, naming them and the key that would allow them).
-fn merged_with(file: &Config, m: &ClusterManifest, accept_plugins: bool) -> Result<Config, String> {
     let store = BlobStore::open(data_dir(file)).map_err(|e| e.to_string())?;
     let shared: serde_json::Value = serde_json::from_slice(&store.read(&m.config)?)
         .map_err(|e| format!("shared configuration: {e}"))?;
-    let (cfg, left_out) =
-        wayline_config::shared::with_shared_noting(file, &shared, accept_plugins).map_err(
-            |errs| {
-                errs.iter()
-                    .map(ToString::to_string)
-                    .collect::<Vec<_>>()
-                    .join("; ")
-            },
-        )?;
-    warn_plugins_once(data_dir(file), (m.epoch, m.seq), &left_out);
-    Ok(cfg)
+    wayline_config::shared::with_shared(file, &shared).map_err(|errs| {
+        errs.iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("; ")
+    })
+}
+
+/// REQ: UPS-011, CLU-003 (ADR-251) — the bytes a primary publishes as the shared configuration
+/// of `cfg`, the configuration it runs: the shared part as the node received it when it runs less
+/// of it (a replica promoted to primary that doesn't run a plugin upstream still publishes it),
+/// else the shared part of `cfg`.
+fn published_shared(sources: &Sources, cfg: &Config) -> Vec<u8> {
+    let bytes = match sources.received_shared.load_full() {
+        Some(received) => serde_json::to_vec(&*received),
+        None => serde_json::to_vec(&shared_part(cfg)),
+    };
+    bytes.unwrap_or_default()
 }
 
 /// REQ: UPS-011, CLU-003 (ADR-251) — whether the shared configuration on this node is its own
@@ -278,25 +326,30 @@ pub(crate) fn shared_is_own(file: &Config) -> bool {
 }
 
 /// REQ: UPS-011, CLU-003 (ADR-251) — a candidate shared configuration (a simulation's) merged as
-/// this node would merge the version that comes after it: with the plugin upstreams left out on a
-/// node that takes its configuration from another one and doesn't accept them. Nothing is started
+/// this node would run the version that comes after it: with the plugin upstreams left out on a
+/// node that takes its configuration from another one and doesn't allow them. Nothing is started
 /// either way: a simulation builds no plugin.
 pub(crate) fn with_shared_for_node(
     file: &Config,
     shared: &serde_json::Value,
 ) -> Result<Config, Vec<wayline_config::ConfigError>> {
-    let accept = file.cluster.accept_shared_plugins || shared_is_own(file);
-    wayline_config::shared::with_shared_noting(file, shared, accept).map(|(c, _)| c)
+    let received = wayline_config::shared::with_shared(file, shared)?;
+    if file.cluster.accept_shared_plugins || shared_is_own(file) {
+        return Ok(received);
+    }
+    wayline_config::shared::withhold_plugins(&received, file).map(|(c, _)| c)
 }
 
 /// REQ: UPS-011, CLU-003 (ADR-251) — whether `left_out` of `version` is news for the node whose
-/// data directory is `dir`: something was left out, and it wasn't said for this version yet.
+/// data directory is `dir`: something was left out, and it wasn't said for this version yet. The
+/// last two versions are remembered: a pinned primary builds the pinned version and the one it
+/// would publish in turn.
 fn plugins_news(
     dir: &Path,
     version: (u64, u64),
     left_out: &wayline_config::shared::PluginsLeftOut,
 ) -> bool {
-    static LAST: std::sync::LazyLock<std::sync::Mutex<HashMap<PathBuf, (u64, u64)>>> =
+    static LAST: std::sync::LazyLock<std::sync::Mutex<HashMap<PathBuf, Vec<(u64, u64)>>>> =
         std::sync::LazyLock::new(std::sync::Mutex::default);
     let mut last = LAST
         .lock()
@@ -306,16 +359,22 @@ fn plugins_news(
         last.remove(dir);
         return false;
     }
-    if last.get(dir) == Some(&version) {
+    let said = last.entry(dir.to_path_buf()).or_default();
+    if said.contains(&version) {
         return false;
     }
-    last.insert(dir.to_path_buf(), version);
+    said.insert(0, version);
+    said.truncate(2);
     true
 }
 
+/// How many route suffixes the warning names (the rest are counted).
+const SUFFIXES_NAMED: usize = 10;
+
 /// REQ: UPS-011, CLU-003 (ADR-251) — says once per version (every rebuild merges the same one
-/// again) which plugin upstreams of the cluster's configuration this node leaves out, and what that
-/// changed. One memory per data directory (tests run several nodes).
+/// again) which plugin upstreams of the configuration this node leaves out, which route suffixes
+/// went with them (the default upstream group answers those names now), and what would allow
+/// them. One memory per data directory (tests run several nodes).
 fn warn_plugins_once(
     dir: &Path,
     version: (u64, u64),
@@ -325,14 +384,21 @@ fn warn_plugins_once(
         return;
     }
     let (epoch, seq) = version;
+    let suffixes: Vec<&String> = left_out
+        .route_suffixes
+        .iter()
+        .take(SUFFIXES_NAMED)
+        .collect();
     warn!(
         epoch,
         seq,
         upstreams = ?left_out.upstreams,
         upstream_groups = ?left_out.upstream_groups,
         client_groups = ?left_out.client_groups,
-        routes = left_out.routes,
-        "the cluster's configuration names plugin upstreams (exec://, unix://) that this node doesn't run; the rest of it applies. Set [cluster] accept_shared_plugins = true in this node's configuration to run them (ADR-251)"
+        routes_left_out = left_out.routes,
+        route_suffixes = ?suffixes,
+        route_suffixes_more = left_out.route_suffixes.len().saturating_sub(SUFFIXES_NAMED),
+        "the cluster's configuration names plugin upstreams (exec://, unix://) that this node doesn't run; the rest of it applies, and the names of the routes left out are answered by the default upstream group. To run them, define the same upstreams in this node's configuration file, or set [cluster] accept_shared_plugins = true (ADR-251)"
     );
 }
 
@@ -1238,7 +1304,7 @@ impl Primary {
             });
             (bytes, filter)
         } else {
-            let shared = serde_json::to_vec(&shared_part(&cfg)).unwrap_or_default();
+            let shared = published_shared(&self.sources, &cfg);
             let compiled = self.sources.lists.load_full().and_then(|l| {
                 l.compiled
                     .lock()
@@ -2709,6 +2775,9 @@ mod tests {
         c.upstream.iter().map(|u| u.name.to_string()).collect()
     }
 
+    /// The line of a file that defines `bridge` as `shared_with_plugin` does.
+    const OWN_BRIDGE: &str = "[[upstream]]\nname = \"bridge\"\nurl = \"exec:///usr/local/bin/bridge\"\nargs = [\"--zone\", \"lab\"]\n";
+
     // REQ: UPS-011, CLU-003 (ADR-251) — a replica that starts from the version it last applied
     // (`applied.json`, before it contacts the primary) runs the plain upstream and leaves the plugin
     // one out, and the group that named it keeps the plain one; with the key it runs both.
@@ -2726,9 +2795,24 @@ mod tests {
         assert_eq!(upstream_names(&cfg), ["plain", "bridge"]);
     }
 
+    // REQ: UPS-011 (ADR-251) — a node whose own file defines the same plugin upstream runs the
+    // cluster's (setups that keep one file on every node); the same name with other arguments is
+    // left out.
+    #[test]
+    fn ups_011_a_replica_runs_a_shared_plugin_its_own_file_defines_identically() {
+        let dir = tempfile::tempdir().unwrap();
+        applied_version(dir.path(), &shared_with_plugin(), false);
+        let same = effective(&own_config(dir.path(), OWN_BRIDGE));
+        assert_eq!(upstream_names(&same), ["plain", "bridge"]);
+        assert_eq!(same.upstream_group[0].members.len(), 2);
+        let other = OWN_BRIDGE.replace("lab", "home");
+        let other = effective(&own_config(dir.path(), &other));
+        assert_eq!(upstream_names(&other), ["plain"]);
+    }
+
     // REQ: UPS-011, CLU-003 (ADR-251) — a primary promoted from a replica carries on from a version
-    // that came from another node, so it is held to its own key too; a primary that never applied
-    // another node's version publishes its own files.
+    // that came from another node, so it runs it only as its own file allows; a primary that never
+    // applied another node's version publishes its own files.
     #[test]
     fn ups_011_a_promoted_primary_is_held_to_its_key_and_a_first_primary_is_not() {
         let dir = tempfile::tempdir().unwrap();
@@ -2756,11 +2840,63 @@ mod tests {
         };
         assert!(shared_is_own(&file));
         assert_eq!(upstream_names(&effective(&file)), ["plain", "bridge"]);
+        assert!(effective_and_received(&file).1.is_none());
+    }
+
+    // REQ: UPS-011, CLU-003 (ADR-251) — the gate decides what a node runs, never what it publishes:
+    // a replica without the key receives a version with a plugin upstream (a group and a route to
+    // it), is promoted, runs without the plugin, and the shared configuration it publishes is
+    // byte for byte the one it inherited.
+    #[test]
+    fn clu_003_a_promoted_primary_publishes_the_version_it_inherited() {
+        let mut primary = shared_with_plugin();
+        primary.upstream_group.push(
+            serde_json::from_value(serde_json::json!({"name": "lab", "members": ["bridge"]}))
+                .unwrap(),
+        );
+        primary.route.push(
+            serde_json::from_value(
+                serde_json::json!({"match_suffix": ["lab.test"], "upstream_group": "lab"}),
+            )
+            .unwrap(),
+        );
+        let inherited = serde_json::to_vec(&shared_part(&primary)).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        applied_version(dir.path(), &primary, true);
+        let own = own_config(dir.path(), "");
+
+        let (running, received) = effective_and_received(&own);
+        // What it runs: no plugin, no group of only plugins, no route to it.
+        assert_eq!(upstream_names(&running), ["plain"]);
+        assert!(
+            running
+                .upstream_group
+                .iter()
+                .all(|g| g.name.as_str() != "lab")
+        );
+        assert!(running.route.is_empty());
+        // What it publishes: everything it inherited.
+        let src = crate::http::tests::sources_in(dir.path());
+        src.config.store(Arc::new(running.clone()));
+        src.received_shared.store(received.map(Arc::new));
+        assert_eq!(published_shared(&src, &running), inherited);
+        // Without something left out, the publication is the running configuration's.
+        src.received_shared.store(None);
+        assert_ne!(published_shared(&src, &running), inherited);
+        assert_eq!(
+            published_shared(&src, &running),
+            serde_json::to_vec(&shared_part(&running)).unwrap()
+        );
+        // A node that runs the plugin publishes the same bytes as received.
+        let allow = own_config(dir.path(), "[cluster]\naccept_shared_plugins = true\n");
+        let (all, none) = effective_and_received(&allow);
+        assert!(none.is_none());
+        assert_eq!(serde_json::to_vec(&shared_part(&all)).unwrap(), inherited);
     }
 
     // REQ: UPS-011, CLU-003 (ADR-251) — a candidate shared configuration is merged as the node
-    // would merge the version after it: a standalone node keeps its plugins, a replica leaves them
-    // out unless it accepts them.
+    // would run the version that comes after it: a standalone node keeps its plugins, a replica
+    // leaves them out unless it accepts them.
     #[test]
     fn ups_011_a_candidate_is_merged_as_this_node_would_merge_it() {
         let shared = shared_part(&shared_with_plugin());
@@ -2776,22 +2912,27 @@ mod tests {
         assert_eq!(upstream_names(&c), ["plain", "bridge"]);
     }
 
-    // REQ: UPS-011, CLU-003 (ADR-251) — what a node leaves out is said once per version, again for
-    // the next one that names it, and not at all when nothing is left out. Each node keeps its own
-    // memory.
+    // REQ: UPS-011, CLU-003 (ADR-251) — what is left out is said once per version, again for the
+    // next one that names it, and not at all when nothing is left out. Each node keeps its own
+    // memory, and the last two versions are remembered (a pinned primary builds two in turn).
     #[test]
     fn ups_011_what_is_left_out_is_said_once_per_version() {
         let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-        let shared = shared_part(&shared_with_plugin());
-        let (_, out) =
-            wayline_config::shared::with_shared_noting(&own_config(a.path(), ""), &shared, false)
-                .unwrap();
+        let out = wayline_config::shared::PluginsLeftOut {
+            upstreams: vec!["bridge".into()],
+            ..Default::default()
+        };
         assert!(plugins_news(a.path(), (1, 7), &out));
         assert!(
             !plugins_news(a.path(), (1, 7), &out),
             "a rebuild of the same version"
         );
         assert!(plugins_news(a.path(), (1, 8), &out), "the next version");
+        assert!(
+            !plugins_news(a.path(), (1, 7), &out),
+            "the pinned version again after the one it would publish"
+        );
+        assert!(!plugins_news(a.path(), (1, 8), &out));
         assert!(plugins_news(b.path(), (1, 8), &out), "another node");
         let none = wayline_config::shared::PluginsLeftOut::default();
         assert!(!plugins_news(a.path(), (1, 9), &none));

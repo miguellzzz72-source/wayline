@@ -1891,6 +1891,14 @@ pub(crate) async fn serve(files: Vec<PathBuf>, cfg: Config) -> io::Result<()> {
     } else {
         crate::replication::managed_base(&own_files).map(Arc::new)
     };
+    // REQ: UPS-011, CLU-003 (ADR-251) — what this node holds as received when it runs less of it.
+    let received_shared = if files_unread {
+        None
+    } else {
+        crate::replication::effective_and_received(&own_files)
+            .1
+            .map(Arc::new)
+    };
     let sources = Arc::new(http::Sources {
         metrics: Arc::clone(&pipeline.metrics),
         cache: Arc::clone(&cache),
@@ -1911,6 +1919,7 @@ pub(crate) async fn serve(files: Vec<PathBuf>, cfg: Config) -> io::Result<()> {
         lists: ArcSwapOption::empty(),
         qlog: qlog_stats,
         config: ArcSwap::from_pointee(cfg.clone()),
+        received_shared: ArcSwapOption::new(received_shared),
         file_config: ArcSwap::from_pointee(own_files),
         managed_base: ArcSwapOption::new(managed_base),
         files_unread: std::sync::atomic::AtomicBool::new(files_unread),
@@ -2354,7 +2363,7 @@ async fn reload(
         error!("reload failed: configuration invalid; still serving the previous configuration");
         return false;
     };
-    let new = crate::replication::effective(&file);
+    let (new, received) = crate::replication::effective_and_received(&file);
     // Unchanged upstream config keeps the running router: its health state, pooled
     // connections, and bootstrap cache survive the reload (T2.7).
     let same_upstreams = current.upstream == new.upstream
@@ -2451,7 +2460,17 @@ async fn reload(
     sources
         .files_unread
         .store(false, std::sync::atomic::Ordering::Release);
-    sources.config.store(Arc::new(new.clone()));
+    // REQ: UPS-011, CLU-003 (ADR-251) — what the node publishes changes with what it runs, in an
+    // order that never shows the publisher less than the node holds: the shared part as received
+    // goes in before the configuration that needs it, and goes out after the one that doesn't.
+    let received = received.map(Arc::new);
+    if received.is_some() {
+        sources.received_shared.store(received);
+        sources.config.store(Arc::new(new.clone()));
+    } else {
+        sources.config.store(Arc::new(new.clone()));
+        sources.received_shared.store(received);
+    }
     *current = new;
     // REQ: FLT-017 — a `[[kubernetes.map]]` rule or a group change reaches the workload table
     // before the next query, not on the watcher's next tick.

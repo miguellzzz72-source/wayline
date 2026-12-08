@@ -2897,3 +2897,91 @@ upstream_group = "default"
         .unwrap_err();
     assert_eq!(del.status, 409, "{del:?}");
 }
+
+/// A version a promoted primary builds on that has a plugin upstream next to a plain one, a group
+/// of both, and a route to a group of the plugin alone.
+const WITH_PLUGIN: &str = r#"
+[[upstream]]
+name = "plain"
+url = "udp://9.9.9.9"
+
+[[upstream]]
+name = "bridge"
+url = "exec:///usr/local/bin/bridge"
+args = ["--zone", "lab"]
+
+[[upstream_group]]
+name = "default"
+members = ["plain", "bridge"]
+
+[[upstream_group]]
+name = "lab"
+members = ["bridge"]
+
+[[route]]
+match_suffix = ["lab.test"]
+upstream_group = "lab"
+"#;
+
+/// REQ: UPS-011, API-002, CLU-003 (ADR-251; ADR-051) — the entries stored through the API on a
+/// primary promoted from replica that doesn't run a plugin upstream of the version it builds on are
+/// adjusted with the rest of the configuration: a stored upstream group that named the plugin loses
+/// it as a member, one that named only the plugin and a route to it are left out, and the other
+/// stored entries stay in effect (they are not set aside as a whole). A write that names the
+/// plugin upstream is checked against the version as received, so it is accepted as before.
+#[tokio::test]
+async fn ups_011_stored_entries_naming_a_left_out_plugin_upstream_are_adjusted() {
+    let n = Node::promoted(config(""), &config(WITH_PLUGIN));
+    assert!(!n.falls_back());
+    n.store(
+        crate::managed::UPSTREAM_GROUP,
+        "mixed",
+        &json!({ "name": "mixed", "members": ["plain", "bridge"] }),
+    );
+    n.store(
+        crate::managed::UPSTREAM_GROUP,
+        "only",
+        &json!({ "name": "only", "members": ["bridge"] }),
+    );
+    n.store(
+        crate::managed::CLIENT,
+        "tablet",
+        &device_row("tablet", &["192.168.0.77"]),
+    );
+    let run = n.running();
+    let members = |name: &str| {
+        run.upstream_group
+            .iter()
+            .find(|g| g.name.as_str() == name)
+            .map(|g| {
+                g.members
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+            })
+    };
+    assert!(run.upstream.iter().all(|u| u.name.as_str() != "bridge"));
+    assert_eq!(members("default"), Some(vec!["plain".to_owned()]));
+    assert_eq!(members("mixed"), Some(vec!["plain".to_owned()]));
+    assert_eq!(members("only"), None, "left out, nothing else is set aside");
+    assert_eq!(members("lab"), None);
+    assert!(run.route.is_empty());
+    assert!(n.has_device("tablet"), "the stored entries still apply");
+    // The write is planned on what the reload merges onto: the version as received.
+    n.write(
+        ManagedKind::UpstreamGroup,
+        "again",
+        Some(json!({ "members": ["plain", "bridge"] })),
+    )
+    .await
+    .unwrap();
+    assert!(n.has_device("tablet"));
+    assert_eq!(
+        n.running()
+            .upstream_group
+            .iter()
+            .find(|g| g.name.as_str() == "again")
+            .map(|g| g.members.len()),
+        Some(1)
+    );
+}
