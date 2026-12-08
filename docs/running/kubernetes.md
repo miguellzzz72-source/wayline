@@ -321,7 +321,11 @@ one the controller built after its first list of the pods (of every namespace na
 `kubernetes.namespaces`, if you set it), even when that list found none: a controller that has
 just started, or can't list them (its token lacks the rights, the API server is down), sends the
 pods a table built from nothing, or built before the list came back, and marks it as such, and
-the pods keep waiting. (A controller of an older version doesn't mark that table, so a resolver
+the pods keep waiting. One namespace the token may not list is enough for that: with
+`kubernetes.namespaces = ["a", "b"]` and no right to list `b`, the controller keeps marking its
+table for as long as that is so, and every resolver pod waits its 30 seconds at each start and
+then shows the table as missing; its own health shows the list error. A namespace added by a
+reload is waited for in the same way until its first list is in. (A controller of an older version doesn't mark that table, so a resolver
 pod that talks to one takes the first table for the real one, and the real one follows within
 seconds, as it was before this wait existed.) After 30 seconds without a table
 it turns ready anyway, says so in its log, and its health is degraded
