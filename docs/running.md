@@ -2411,19 +2411,29 @@ groups, query log, and live query stream cover every node:
 **What a node answers, and how much at once.** A node answers the requests its peers send on
 their links (reads for the dashboard and query log, configuration writes forwarded to the
 primary, shipped query logs, votes) within a bound: each link may have 512 requests being
-answered at once, and the node 2,048 over all its links. A cluster of fifty nodes doesn't reach
-that: the most one read sends a node at once is a request for each window of a range of time
-(at most 256), and the dashboard refresh makes two such reads. A request over the bound is
-answered `this node is busy answering other requests; try again shortly`, and the dashboard
-lists that node as one that didn't answer for that read. The cluster's own upkeep has places of
-its own (16 a link, 128 a node: votes and lease renewals, handovers, certificate renewals, a pod
-leaving), so a node busy with reads still answers a vote and still renews its lease. A resolver
+answered at once, and the node 2,048 over all its links. The most one read sends a node at once
+is a request for each window of a range of time (at most 256; 43 for 7 days of minutes), and the
+dashboard refresh makes two such reads, so a link's 512 is six refreshes of 7 days of minutes at
+once and the node's 2,048 is 24 nodes with a dashboard open on that range at the same moment:
+the limit assumes that a cluster has a handful of nodes that serve a UI (a resolver pod serves
+none). A request over the bound is answered `this node is busy answering other requests; try
+again shortly`, and the dashboard lists that node as one that didn't answer for that read, with
+those windows or nodes missing. Every such answer is counted in
+`wayline_cluster_rpc_busy_total{lane}` and the log says `cluster: answered <n> request(s) in the
+<lane> lane "busy"`, at most once a minute for each lane: a rate above zero for long means the
+node is asked for more than it answers at once. The cluster's own upkeep has places of its own
+(16 a link, 128 a node: votes and lease renewals, handovers, certificate renewals), and so does a
+resolver pod leaving (8 a link, 64 a node; a leave told busy only means the pod shows as down
+until `ephemeral_ttl_secs` has passed). The places isolate admission: a node whose reads fill
+them still takes a vote or a renewal at once. The election's work also runs on threads of its
+own and its frames on a channel of their own on a link, so they don't wait behind the answers of
+reads. A link whose peer reads nothing still delays everything sent to that peer. A resolver
 pod is answered the top domains of the cluster, which its cache warm-up asks for at start, the
 device names (every node names a client the same way) and the Kubernetes workload table, and
 is refused every other read (the query log, devices, anomalies, configuration entries). A peer
-the registry doesn't list is answered none of those three: a node that has just joined sees
-every peer that way until its first version arrives with the cluster's member list, and its
-reads show the others as nodes that didn't answer for those seconds.
+the registry doesn't list is answered none of those three, nor a drill call: a node that has just
+joined sees every peer that way until its first version arrives with the cluster's member list,
+and its reads show the others as nodes that didn't answer for those seconds.
 
 **Keeping a node's query log on another node (ship mode).** A node with little or
 wear-sensitive storage, such as a Pi on an SD card or a pod without a volume, can hand its
@@ -2921,6 +2931,9 @@ wayline cluster status
     was dropped because it would have passed the 20 MiB a read may hold or the 40 MiB all may.
     The nodes it was for are in that read's `missingNodes`. A rate above zero for long means the
     pages show partial results: see "One view of the whole cluster" under [Clusters](#clusters);
+  - the requests this node answered busy since it started: `wayline_cluster_rpc_busy_total{lane}`,
+    a counter (`reads`: everything but the next two; `control`: votes, lease renewals,
+    handovers, certificate renewals; `leave`: a resolver pod leaving), on every node;
   - the joins this node refused since it started: `wayline_cluster_join_refused_total{reason}`,
     a counter, on the node that holds the cluster CA (a join sent to another node is refused
     with "join through the primary" and isn't counted). `secret`: the secret is no join token
