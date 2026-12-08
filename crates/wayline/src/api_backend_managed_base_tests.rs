@@ -2965,7 +2965,7 @@ async fn ups_011_stored_entries_naming_a_left_out_plugin_upstream_are_adjusted()
     assert_eq!(members("mixed"), Some(vec!["plain".to_owned()]));
     assert_eq!(members("only"), None, "left out, nothing else is set aside");
     assert_eq!(members("lab"), None);
-    assert!(run.route.is_empty());
+    assert_eq!(run.route, []);
     assert!(n.has_device("tablet"), "the stored entries still apply");
     // The write is planned on what the reload merges onto: the version as received.
     n.write(
