@@ -130,6 +130,7 @@
       "description": "Cluster identity (full cluster settings arrive with M5).",
       "$ref": "#/$defs/ClusterConfig",
       "default": {
+        "accept_shared_plugins": false,
         "bootstrap_secret_file": null,
         "config_source": "file",
         "eligible": true,
@@ -1403,6 +1404,11 @@
     "ClusterConfig": {
       "type": "object",
       "properties": {
+        "accept_shared_plugins": {
+          "description": "REQ: UPS-011, CLU-003 (ADR-251) — run the plugin upstreams (`exec://`, `unix://`, or\nany with `args`) that the cluster's shared configuration names. Off (the default): this\nnode leaves them out of what it runs, what named them is adjusted (an upstream group\nloses them as members, and a group left without members, with the routes and client\ngroups that named it, is left out), and the rest of the shared configuration applies as\nusual. Plugin upstreams in this node's own configuration files, and on a primary or a\nsingle node reading its own files or its Git source, run as before. Node-local: never\nsent to other nodes. Turn it on for every node that should run the plugins the cluster\npublishes, the ones that can become primary included.",
+          "type": "boolean",
+          "default": false
+        },
         "bootstrap_secret_file": {
           "description": "A shared join secret, in a file (e.g. a Kubernetes Secret). A node holding the cluster\nkey accepts it like a join token that never expires; a node with `join_url` joins with\nit on first start.",
           "type": [
