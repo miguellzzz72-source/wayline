@@ -10,7 +10,7 @@
 
 use std::collections::HashMap;
 use std::future::Future;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv6Addr};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -41,9 +41,23 @@ pub type Fetch = Arc<
 /// How long a started sign-in may take, and how many may be in flight.
 const FLOW_TTL: Duration = Duration::from_secs(600);
 const MAX_FLOWS: usize = 1000;
+/// REQ: API-004 (ADR-258) — how many sign-ins one client may have in flight. A person has one or
+/// two (a second tab, a retry); 20 leaves room for several people behind one address (an office
+/// NAT, a proxy that isn't listed in `[api] trusted_proxies`) and keeps 50 clients' worth of the
+/// whole table.
+const MAX_FLOWS_PER_CLIENT: usize = 20;
 /// Discovery (including the signing keys) is refreshed this often, or when a token's
 /// signature doesn't verify (key rotation).
 const DISCOVERY_TTL: Duration = Duration::from_secs(3600);
+/// REQ: API-004, AGT-008 (ADR-258) — the least time between two fetches of a provider's discovery
+/// document and key set, after a fetch that worked. A provider that rotates its keys publishes
+/// the new key before it signs with it, so a token signed with a key this node hasn't seen
+/// is checked again within this time. Within it, a refresh asked for is answered from what is
+/// held: 30 s is 3 requests per provider per 30 s at most, however many tokens arrive.
+pub const REFRESH_AFTER_SUCCESS: Duration = Duration::from_secs(30);
+/// The same after a fetch that failed (the provider is down or answered something unusable): a
+/// provider that is down is asked again once a minute, not once per request.
+pub const REFRESH_AFTER_FAILURE: Duration = Duration::from_secs(60);
 pub const FLOW_COOKIE: &str = "wayline_oidc";
 
 /// One configured provider.
@@ -89,6 +103,16 @@ struct Discovered {
     at: Instant,
 }
 
+/// When a provider was last fetched, and how that went (guarded by the provider's own async lock,
+/// which is what lets one fetch run at a time).
+#[derive(Debug, Default)]
+struct Refresh {
+    last: Option<(Instant, bool)>,
+}
+
+/// The time source (a test moves it by hand).
+pub(crate) type Clock = Arc<dyn Fn() -> Instant + Send + Sync>;
+
 #[derive(Debug)]
 struct Flow {
     provider: String,
@@ -97,6 +121,24 @@ struct Flow {
     return_to: String,
     browser: Vec<u8>,
     started: Instant,
+    /// Who started it ([`client_key`]).
+    client: IpAddr,
+}
+
+/// What counts as one client in the flow table: an address, and for IPv6 its /64 (one host has
+/// many addresses in it).
+fn client_key(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V4(_) => ip,
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return IpAddr::V4(v4);
+            }
+            let mut prefix = [0_u8; 16];
+            prefix[..8].copy_from_slice(&v6.octets()[..8]);
+            IpAddr::V6(Ipv6Addr::from(prefix))
+        }
+    }
 }
 
 /// The OIDC service.
@@ -104,7 +146,10 @@ pub struct Oidc {
     settings: OidcSettings,
     fetch: Fetch,
     discovered: Mutex<HashMap<String, Arc<Discovered>>>,
+    /// One per provider: held while the provider is fetched, so there is one fetch at a time.
+    refresh: Mutex<HashMap<String, Arc<tokio::sync::Mutex<Refresh>>>>,
     flows: Mutex<HashMap<String, Flow>>,
+    now: Clock,
 }
 
 impl std::fmt::Debug for Oidc {
@@ -174,11 +219,17 @@ pub fn safe_return(r: Option<&str>) -> String {
 
 impl Oidc {
     pub fn new(settings: OidcSettings, fetch: Fetch) -> Self {
+        Self::with_clock(settings, fetch, Arc::new(Instant::now))
+    }
+
+    pub(crate) fn with_clock(settings: OidcSettings, fetch: Fetch, now: Clock) -> Self {
         Self {
             settings,
             fetch,
             discovered: Mutex::new(HashMap::new()),
+            refresh: Mutex::new(HashMap::new()),
             flows: Mutex::new(HashMap::new()),
+            now,
         }
     }
 
@@ -206,22 +257,64 @@ impl Oidc {
         )
     }
 
+    /// The provider's discovery document and key set. Held for [`DISCOVERY_TTL`]; `fresh` asks for
+    /// them again now (a token's signature didn't verify: maybe the keys rotated).
+    ///
+    /// REQ: API-004, AGT-008 (ADR-258) — every fetch goes through one gate per provider: one at a
+    /// time, and not within [`REFRESH_AFTER_SUCCESS`] of one that worked or
+    /// [`REFRESH_AFTER_FAILURE`] of one that failed. Inside the window the caller gets what is held
+    /// (even past its age: a provider that is down doesn't end sign-ins that need no new keys), or,
+    /// with nothing held, the error of the last fetch.
     async fn discover(
         &self,
         p: &ProviderSettings,
         fresh: bool,
     ) -> Result<Arc<Discovered>, Problem> {
-        if !fresh {
-            let cached = self
-                .discovered
+        let held = |this: &Self| {
+            this.discovered
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .get(&p.id)
-                .cloned();
-            if let Some(d) = cached.filter(|d| d.at.elapsed() < DISCOVERY_TTL) {
-                return Ok(d);
+                .cloned()
+        };
+        if !fresh
+            && let Some(d) =
+                held(self).filter(|d| (self.now)().saturating_duration_since(d.at) < DISCOVERY_TTL)
+        {
+            return Ok(d);
+        }
+        let gate = Arc::clone(
+            self.refresh
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .entry(p.id.clone())
+                .or_default(),
+        );
+        let mut gate = gate.lock().await;
+        // Someone ahead of us may have just fetched.
+        if let Some((at, worked)) = gate.last {
+            let window = if worked {
+                REFRESH_AFTER_SUCCESS
+            } else {
+                REFRESH_AFTER_FAILURE
+            };
+            if (self.now)().saturating_duration_since(at) < window {
+                return match held(self) {
+                    Some(d) => Ok(d),
+                    None => Err(provider_down(
+                        &p.id,
+                        "it didn't answer a moment ago; trying again shortly",
+                    )),
+                };
             }
         }
+        let fetched = self.fetch_provider(p).await;
+        gate.last = Some(((self.now)(), fetched.is_ok()));
+        fetched
+    }
+
+    /// Asks the provider (3 requests) and keeps the answer.
+    async fn fetch_provider(&self, p: &ProviderSettings) -> Result<Arc<Discovered>, Problem> {
         let http = Client(Arc::clone(&self.fetch));
         let issuer = IssuerUrl::new(p.issuer.clone()).map_err(|e| provider_down(&p.id, e))?;
         let metadata = CoreProviderMetadata::discover_async(issuer, &http)
@@ -243,7 +336,7 @@ impl Oidc {
         let d = Arc::new(Discovered {
             metadata,
             end_session,
-            at: Instant::now(),
+            at: (self.now)(),
         });
         self.discovered
             .lock()
@@ -253,7 +346,11 @@ impl Oidc {
     }
 
     /// Begins a sign-in with provider `id`; afterwards the browser returns to `return_to`.
-    pub async fn start(&self, id: &str, return_to: &str) -> Result<Started, Problem> {
+    ///
+    /// REQ: API-004 (ADR-258) — `who` (the address the API uses for sign-in limits) may have
+    /// [`MAX_FLOWS_PER_CLIENT`] sign-ins in progress; beyond that it waits (`Retry-After`) for the
+    /// oldest of its own to finish or expire. Other clients' sign-ins are never given up for it.
+    pub async fn start(&self, id: &str, return_to: &str, who: IpAddr) -> Result<Started, Problem> {
         let p = self.provider(id)?;
         let d = self.discover(p, false).await?;
         let client = CoreClient::from_provider_metadata(
@@ -277,7 +374,26 @@ impl Oidc {
         let (url, state, nonce) = req.set_pkce_challenge(challenge).url();
         let browser = crypto::random_secret();
         let mut flows = self.flows.lock().unwrap_or_else(PoisonError::into_inner);
-        flows.retain(|_, f| f.started.elapsed() < FLOW_TTL);
+        let now = (self.now)();
+        flows.retain(|_, f| now.saturating_duration_since(f.started) < FLOW_TTL);
+        let who = client_key(who);
+        let (mine, oldest) = flows
+            .values()
+            .filter(|f| f.client == who)
+            .fold((0_usize, now), |(n, oldest), f| {
+                (n + 1, oldest.min(f.started))
+            });
+        if mine >= MAX_FLOWS_PER_CLIENT {
+            let wait = FLOW_TTL
+                .saturating_sub(now.saturating_duration_since(oldest))
+                .as_secs()
+                .max(1);
+            return Err(Problem::new(
+                Code::RateLimited,
+                "you have too many sign-ins in progress; finish one or try again shortly",
+            )
+            .retry_after(wait));
+        }
         if flows.len() >= MAX_FLOWS {
             return Err(Problem::new(
                 Code::RateLimited,
@@ -292,7 +408,8 @@ impl Oidc {
                 nonce: nonce.secret().clone(),
                 return_to: return_to.to_owned(),
                 browser: crypto::secret_hash(&browser),
-                started: Instant::now(),
+                started: now,
+                client: who,
             },
         );
         Ok(Started {
@@ -315,7 +432,7 @@ impl Oidc {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(state)
-            .filter(|f| f.started.elapsed() < FLOW_TTL)
+            .filter(|f| (self.now)().saturating_duration_since(f.started) < FLOW_TTL)
             .ok_or_else(|| {
                 Problem::new(
                     Code::Unauthorized,

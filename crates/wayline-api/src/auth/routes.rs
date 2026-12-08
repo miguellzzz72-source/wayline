@@ -1579,7 +1579,9 @@ fn login_error(message: &str) -> Response {
 #[utoipa::path(get, path = "/api/v1/auth/oidc/{id}/start", tag = "auth",
     params(("id" = String, Path, description = "Provider ID"), OidcStart),
     responses((status = 302, description = "To the provider's sign-in page."),
-        (status = 404, body = Problem, description = "Not found."), (status = 503, body = Problem, description = "Not available on this node right now.")))]
+        (status = 404, body = Problem, description = "Not found."),
+        (status = 429, body = Problem, description = "This client already has the most sign-ins in progress that one address may have: wait for Retry-After seconds, or finish one."),
+        (status = 503, body = Problem, description = "Not available on this node right now.")))]
 pub(crate) async fn oidc_start(
     State(auth): State<AuthState>,
     headers: HeaderMap,
@@ -1591,7 +1593,9 @@ pub(crate) async fn oidc_start(
         return login_error("sign-in providers aren't configured");
     };
     let back = super::oidc::safe_return(q.return_to.as_deref());
-    match oidc.start(&id, &back).await {
+    // REQ: API-004 (ADR-258) — a client's own limit is answered as a rate limit, not a page for a browser.
+    let client = remote(&auth, &req_ext, &headers);
+    match oidc.start(&id, &back, client).await {
         Ok(s) => {
             let mut r = to_ui(&s.redirect);
             r.headers_mut().insert(
@@ -1600,6 +1604,7 @@ pub(crate) async fn oidc_start(
             );
             r
         }
+        Err(p) if p.retry_after.is_some() => p.into_response(),
         Err(p) => login_error(&p.detail),
     }
 }
