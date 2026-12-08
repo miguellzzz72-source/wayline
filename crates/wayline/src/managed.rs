@@ -410,26 +410,9 @@ pub(crate) fn server_url(s: &str) -> String {
     }
 }
 
-/// REQ: UPS-011 (ADR-180) — an upstream URL that names a program the server starts (`exec://`)
-/// or a local socket it connects to (`unix://`): a plugin upstream.
-pub(crate) fn is_plugin_url(url: &str) -> bool {
-    url.trim_start()
-        .split_once("://")
-        .is_some_and(|(s, _)| s.eq_ignore_ascii_case("exec") || s.eq_ignore_ascii_case("unix"))
-}
-
-/// REQ: UPS-011, API-002 (ADR-180) — the field that makes an upstream a plugin one: its `url`, or
-/// `args` (a program's arguments). Plugin upstreams are defined in the config file, so a write
-/// through the API, or a pre-save check, that has one is refused.
-pub(crate) fn plugin_field(url: &str, has_args: bool) -> Option<&'static str> {
-    if is_plugin_url(url) {
-        Some("url")
-    } else if has_args {
-        Some("args")
-    } else {
-        None
-    }
-}
+// REQ: UPS-011 (ADR-180, ADR-251) — what makes an upstream a plugin one is defined once, in
+// `wayline-config`, where the cluster's shared configuration is merged.
+pub(crate) use wayline_config::shared::{is_plugin_url, plugin_field};
 
 /// REQ: UPS-011 (ADR-180) — something the merge changed in the entries made through the API
 /// because some of them name a program or a local socket: such an upstream, or such a server of a

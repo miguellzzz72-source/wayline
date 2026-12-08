@@ -94,12 +94,14 @@ fn parse(text: &str) -> Result<serde_json::Value, String> {
 /// with this node's own settings) must validate.
 fn check(file: &Config, text: &str) -> Result<(), String> {
     let shared = parse(text)?;
-    let merged = wayline_config::shared::with_shared(file, &shared).map_err(|errs| {
-        errs.iter()
-            .map(ToString::to_string)
-            .collect::<Vec<_>>()
-            .join("; ")
-    })?;
+    // REQ: UPS-011 (ADR-251) — the commit is this primary's own source: it merges as it is.
+    let merged =
+        wayline_config::shared::with_shared_from_source(file, &shared).map_err(|errs| {
+            errs.iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("; ")
+        })?;
     wayline_config::validate_config(&merged)
         .map(|_| ())
         .map_err(|errs| {

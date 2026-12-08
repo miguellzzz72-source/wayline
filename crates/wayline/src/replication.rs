@@ -22,7 +22,7 @@ use wayline_cluster::sync::{
     BlobRef, BlobStore, ClusterManifest, FilterRef, PinInfo, Signed, blob_ref, hash,
 };
 use wayline_config::Config;
-use wayline_config::shared::{shared_part, with_shared};
+use wayline_config::shared::shared_part;
 use wayline_filter::snapshot::{MANIFEST, Manifest};
 use tokio::sync::{mpsc, oneshot, watch};
 use tracing::{error, info, warn};
@@ -79,7 +79,10 @@ pub(crate) fn effective(file: &Config) -> Config {
         && matches!(id.meta.role, Some(node::Role::Primary))
         && let Some(pm) = rollout::pinned_manifest(&node::dir_of(data_dir(file)))
     {
-        match merged(file, &pm) {
+        // REQ: UPS-011 (ADR-251) — a primary that never applied another node's version publishes
+        // the one it pins: its own plugin upstreams stay.
+        let accept = file.cluster.accept_shared_plugins || shared_is_own(file);
+        match merged_with(file, &pm, accept) {
             Ok(c) => return crate::managed::apply_local_only(&c),
             Err(e) => {
                 error!("the pinned cluster version doesn't merge with this node's settings: {e}");
@@ -100,7 +103,9 @@ pub(crate) fn unpinned(file: &Config) -> Config {
     // (before its first fetch) the last version the cluster published.
     if file.cluster.git.is_some() && matches!(id.meta.role, Some(node::Role::Primary)) {
         if let Some(shared) = crate::gitsource::shared(file) {
-            match wayline_config::shared::with_shared(file, &shared) {
+            // REQ: UPS-011 (ADR-251) — the Git source is this primary's own: its plugin upstreams
+            // run here as the files' do (ADR-180); other nodes run them only when they accept them.
+            match wayline_config::shared::with_shared_from_source(file, &shared) {
                 Ok(c) => return crate::managed::apply_local_only(&c),
                 Err(e) => {
                     error!("the Git commit in use doesn't merge with this node's settings: {e:?}");
@@ -233,16 +238,102 @@ fn note_carried_on_once(dir: &Path, version: (u64, u64), ignored: &[String]) {
     }
 }
 
+/// REQ: UPS-011, CLU-003 (ADR-251) — [`merged_with`] as this node's `[cluster]
+/// accept_shared_plugins` says: the merge of every version that came from another node (a replica's,
+/// a promoted primary's carrying on, the check before a replica applies one).
 fn merged(file: &Config, m: &ClusterManifest) -> Result<Config, String> {
+    merged_with(file, m, file.cluster.accept_shared_plugins)
+}
+
+/// REQ: UPS-011, CLU-003 (ADR-251) — `m`'s shared configuration merged with this node's own; with
+/// `accept_plugins` off the plugin upstreams in it are left out (and the node says so once per
+/// version, naming them and the key that would allow them).
+fn merged_with(file: &Config, m: &ClusterManifest, accept_plugins: bool) -> Result<Config, String> {
     let store = BlobStore::open(data_dir(file)).map_err(|e| e.to_string())?;
     let shared: serde_json::Value = serde_json::from_slice(&store.read(&m.config)?)
         .map_err(|e| format!("shared configuration: {e}"))?;
-    with_shared(file, &shared).map_err(|errs| {
-        errs.iter()
-            .map(ToString::to_string)
-            .collect::<Vec<_>>()
-            .join("; ")
-    })
+    let (cfg, left_out) =
+        wayline_config::shared::with_shared_noting(file, &shared, accept_plugins).map_err(
+            |errs| {
+                errs.iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            },
+        )?;
+    warn_plugins_once(data_dir(file), (m.epoch, m.seq), &left_out);
+    Ok(cfg)
+}
+
+/// REQ: UPS-011, CLU-003 (ADR-251) — whether the shared configuration on this node is its own
+/// publication rather than what came from another node: a standalone node, a primary that has
+/// never applied another node's version (it publishes its files and entries), or one that reads
+/// a Git source. Only the other nodes' versions are held to `accept_shared_plugins`.
+pub(crate) fn shared_is_own(file: &Config) -> bool {
+    let Some(id) = identity(file) else {
+        return true;
+    };
+    matches!(id.meta.role, Some(node::Role::Primary))
+        && (file.cluster.git.is_some() || last_applied(file).is_none())
+}
+
+/// REQ: UPS-011, CLU-003 (ADR-251) — a candidate shared configuration (a simulation's) merged as
+/// this node would merge the version that comes after it: with the plugin upstreams left out on a
+/// node that takes its configuration from another one and doesn't accept them. Nothing is started
+/// either way: a simulation builds no plugin.
+pub(crate) fn with_shared_for_node(
+    file: &Config,
+    shared: &serde_json::Value,
+) -> Result<Config, Vec<wayline_config::ConfigError>> {
+    let accept = file.cluster.accept_shared_plugins || shared_is_own(file);
+    wayline_config::shared::with_shared_noting(file, shared, accept).map(|(c, _)| c)
+}
+
+/// REQ: UPS-011, CLU-003 (ADR-251) — whether `left_out` of `version` is news for the node whose
+/// data directory is `dir`: something was left out, and it wasn't said for this version yet.
+fn plugins_news(
+    dir: &Path,
+    version: (u64, u64),
+    left_out: &wayline_config::shared::PluginsLeftOut,
+) -> bool {
+    static LAST: std::sync::LazyLock<std::sync::Mutex<HashMap<PathBuf, (u64, u64)>>> =
+        std::sync::LazyLock::new(std::sync::Mutex::default);
+    let mut last = LAST
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if left_out.is_empty() {
+        // The next version that names one says it again, even if it is the same set.
+        last.remove(dir);
+        return false;
+    }
+    if last.get(dir) == Some(&version) {
+        return false;
+    }
+    last.insert(dir.to_path_buf(), version);
+    true
+}
+
+/// REQ: UPS-011, CLU-003 (ADR-251) — says once per version (every rebuild merges the same one
+/// again) which plugin upstreams of the cluster's configuration this node leaves out, and what that
+/// changed. One memory per data directory (tests run several nodes).
+fn warn_plugins_once(
+    dir: &Path,
+    version: (u64, u64),
+    left_out: &wayline_config::shared::PluginsLeftOut,
+) {
+    if !plugins_news(dir, version, left_out) {
+        return;
+    }
+    let (epoch, seq) = version;
+    warn!(
+        epoch,
+        seq,
+        upstreams = ?left_out.upstreams,
+        upstream_groups = ?left_out.upstream_groups,
+        client_groups = ?left_out.client_groups,
+        routes = left_out.routes,
+        "the cluster's configuration names plugin upstreams (exec://, unix://) that this node doesn't run; the rest of it applies. Set [cluster] accept_shared_plugins = true in this node's configuration to run them (ADR-251)"
+    );
 }
 
 /// Whether this node's own configuration comes from Git: rendered from a repository (the Helm
@@ -2551,5 +2642,162 @@ mod tests {
         // Another node keeps its own memory.
         assert!(say_once(b, Said::Replica(s(&["record"]))));
         assert!(!say_once(a, Said::CarriedOn((1, 32), s(&["record"]))));
+    }
+
+    // ---- ADR-251: the plugin upstreams of a version that came from another node ----
+
+    /// A primary's configuration with a plain upstream and a plugin one, both in the default group.
+    fn shared_with_plugin() -> Config {
+        wayline_config::Loader::new()
+            .toml_str(
+                "t.toml",
+                "[[upstream]]\nname = \"plain\"\nurl = \"udp://9.9.9.9\"\n[[upstream]]\nname = \"bridge\"\nurl = \"exec:///usr/local/bin/bridge\"\nargs = [\"--zone\", \"lab\"]\n[[upstream_group]]\nname = \"default\"\nmembers = [\"plain\", \"bridge\"]\n",
+            )
+            .env(Vec::<(String, String)>::new())
+            .load()
+            .unwrap()
+            .config
+    }
+
+    /// This node's own configuration, with its data directory at `dir`.
+    fn own_config(dir: &Path, toml: &str) -> Config {
+        let mut c = wayline_config::Loader::new()
+            .toml_str("t.toml", toml)
+            .env(Vec::<(String, String)>::new())
+            .load()
+            .unwrap()
+            .config;
+        c.node.data_dir = wayline_config::SafeString::new(dir.to_str().unwrap()).unwrap();
+        c
+    }
+
+    /// Makes `dir` a cluster member that last applied, as a replica, a version whose shared
+    /// sections are `shared`'s; with `primary`, it is the primary of epoch 2 since (a promotion).
+    fn applied_version(dir: &Path, shared: &Config, primary: bool) {
+        let mut id = node::Identity::init(
+            dir,
+            "home",
+            vec!["https://node.example.test:8443".into()],
+            "home",
+        )
+        .unwrap();
+        id.save_role(Role::Replica, 1).unwrap();
+        if primary {
+            id.save_role(Role::Primary, 2).unwrap();
+        }
+        let bytes = serde_json::to_vec(&shared_part(shared)).unwrap();
+        let blob = blob_ref("config.json", &bytes);
+        BlobStore::open(dir).unwrap().put(&blob, &bytes).unwrap();
+        let m = ClusterManifest {
+            cluster_id: id.meta.cluster_id.clone(),
+            epoch: 1,
+            seq: 7,
+            primary: "the-other-primary".into(),
+            config: blob,
+            authority: "api".into(),
+            schema: wayline_cluster::sync::SCHEMA,
+            ..ClusterManifest::default()
+        };
+        std::fs::write(
+            node::dir_of(dir).join(APPLIED),
+            serde_json::to_vec_pretty(&m).unwrap(),
+        )
+        .unwrap();
+    }
+
+    fn upstream_names(c: &Config) -> Vec<String> {
+        c.upstream.iter().map(|u| u.name.to_string()).collect()
+    }
+
+    // REQ: UPS-011, CLU-003 (ADR-251) — a replica that starts from the version it last applied
+    // (`applied.json`, before it contacts the primary) runs the plain upstream and leaves the plugin
+    // one out, and the group that named it keeps the plain one; with the key it runs both.
+    #[test]
+    fn ups_011_a_replica_starting_from_applied_json_leaves_out_shared_plugins() {
+        let dir = tempfile::tempdir().unwrap();
+        applied_version(dir.path(), &shared_with_plugin(), false);
+        let cfg = effective(&own_config(dir.path(), ""));
+        assert_eq!(upstream_names(&cfg), ["plain"]);
+        assert_eq!(cfg.upstream_group[0].members.len(), 1);
+        let cfg = effective(&own_config(
+            dir.path(),
+            "[cluster]\naccept_shared_plugins = true\n",
+        ));
+        assert_eq!(upstream_names(&cfg), ["plain", "bridge"]);
+    }
+
+    // REQ: UPS-011, CLU-003 (ADR-251) — a primary promoted from a replica carries on from a version
+    // that came from another node, so it is held to its own key too; a primary that never applied
+    // another node's version publishes its own files.
+    #[test]
+    fn ups_011_a_promoted_primary_is_held_to_its_key_and_a_first_primary_is_not() {
+        let dir = tempfile::tempdir().unwrap();
+        applied_version(dir.path(), &shared_with_plugin(), true);
+        let own = own_config(dir.path(), "");
+        assert!(!shared_is_own(&own));
+        assert_eq!(upstream_names(&effective(&own)), ["plain"]);
+        let allow = own_config(dir.path(), "[cluster]\naccept_shared_plugins = true\n");
+        assert_eq!(upstream_names(&effective(&allow)), ["plain", "bridge"]);
+
+        let first = tempfile::tempdir().unwrap();
+        let mut id = node::Identity::init(
+            first.path(),
+            "home",
+            vec!["https://node.example.test:8443".into()],
+            "home",
+        )
+        .unwrap();
+        id.save_role(Role::Primary, 1).unwrap();
+        let file = {
+            let mut c = shared_with_plugin();
+            c.node.data_dir =
+                wayline_config::SafeString::new(first.path().to_str().unwrap()).unwrap();
+            c
+        };
+        assert!(shared_is_own(&file));
+        assert_eq!(upstream_names(&effective(&file)), ["plain", "bridge"]);
+    }
+
+    // REQ: UPS-011, CLU-003 (ADR-251) — a candidate shared configuration is merged as the node
+    // would merge the version after it: a standalone node keeps its plugins, a replica leaves them
+    // out unless it accepts them.
+    #[test]
+    fn ups_011_a_candidate_is_merged_as_this_node_would_merge_it() {
+        let shared = shared_part(&shared_with_plugin());
+        let alone = tempfile::tempdir().unwrap();
+        let c = with_shared_for_node(&own_config(alone.path(), ""), &shared).unwrap();
+        assert_eq!(upstream_names(&c), ["plain", "bridge"]);
+        let replica = tempfile::tempdir().unwrap();
+        applied_version(replica.path(), &shared_with_plugin(), false);
+        let c = with_shared_for_node(&own_config(replica.path(), ""), &shared).unwrap();
+        assert_eq!(upstream_names(&c), ["plain"]);
+        let allow = own_config(replica.path(), "[cluster]\naccept_shared_plugins = true\n");
+        let c = with_shared_for_node(&allow, &shared).unwrap();
+        assert_eq!(upstream_names(&c), ["plain", "bridge"]);
+    }
+
+    // REQ: UPS-011, CLU-003 (ADR-251) — what a node leaves out is said once per version, again for
+    // the next one that names it, and not at all when nothing is left out. Each node keeps its own
+    // memory.
+    #[test]
+    fn ups_011_what_is_left_out_is_said_once_per_version() {
+        let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let shared = shared_part(&shared_with_plugin());
+        let (_, out) =
+            wayline_config::shared::with_shared_noting(&own_config(a.path(), ""), &shared, false)
+                .unwrap();
+        assert!(plugins_news(a.path(), (1, 7), &out));
+        assert!(
+            !plugins_news(a.path(), (1, 7), &out),
+            "a rebuild of the same version"
+        );
+        assert!(plugins_news(a.path(), (1, 8), &out), "the next version");
+        assert!(plugins_news(b.path(), (1, 8), &out), "another node");
+        let none = wayline_config::shared::PluginsLeftOut::default();
+        assert!(!plugins_news(a.path(), (1, 9), &none));
+        assert!(
+            plugins_news(a.path(), (1, 10), &out),
+            "named again after a version without"
+        );
     }
 }

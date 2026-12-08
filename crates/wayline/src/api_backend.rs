@@ -3578,9 +3578,11 @@ impl Backend for ApiBackend {
         }
         Box::pin(async move {
             let current = src.config.load_full();
-            let candidate = wayline_config::shared::with_shared(&src.file_config.load(), &config)
-                .map_err(|errs| {
-                    Problem::new(
+            // REQ: UPS-011 (ADR-251) — as this node would merge it (plugin upstreams included or not).
+            let candidate =
+                crate::replication::with_shared_for_node(&src.file_config.load(), &config)
+                    .map_err(|errs| {
+                        Problem::new(
                         Code::InvalidConfig,
                         errs.iter()
                             .map(ToString::to_string)
@@ -3590,7 +3592,7 @@ impl Backend for ApiBackend {
                     .hint(
                         "Send the shared sections as JSON, as a Git commit's shared TOML becomes.",
                     )
-                })?;
+                    })?;
             // REQ: OBS-024 (ADR-180) — below admin, refused before anything is read.
             if !by_admin && let Some(field) = crate::simulate::new_local_name(&current, &candidate)
             {
