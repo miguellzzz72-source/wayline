@@ -1475,12 +1475,19 @@ async fn agt_008_bad_bearer_tokens_refresh_discovery_at_most_once_per_window() {
     );
     let after_first = h.fetches.load(Ordering::SeqCst);
     assert!(after_first >= 1, "the first token fetched the provider");
-    // One after another.
+    // One after another, inside the window of the first fetch: nothing is asked of the provider.
     for n in 0..10 {
         let r = mcp_call(&h.app, &bad_token(&valid, n), list_tools()).await;
         assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
     }
-    // All at once.
+    assert_eq!(
+        h.fetches.load(Ordering::SeqCst),
+        after_first,
+        "no fetch inside the window"
+    );
+    // All at once, the moment the window has passed: ten tokens want a refresh, and the one fetch
+    // that runs (the others wait for it and are answered from it) is the only one.
+    h.advance(super::REFRESH_AFTER_SUCCESS.as_secs() + 1);
     let mut tasks = tokio::task::JoinSet::new();
     for n in 0..10 {
         let (app, token) = (h.app.clone(), bad_token(&valid, n));
@@ -1492,9 +1499,135 @@ async fn agt_008_bad_bearer_tokens_refresh_discovery_at_most_once_per_window() {
     // Discovery, the key set, and the logout endpoint's own document: one refresh is 3 requests.
     let extra = h.fetches.load(Ordering::SeqCst) - after_first;
     assert!(
-        extra <= 3,
-        "20 bad tokens made {extra} provider requests, more than one refresh"
+        (1..=3).contains(&extra),
+        "20 bad tokens made {extra} provider requests, not one refresh"
     );
+}
+
+/// The service with `fetch` as its only way to reach the provider (id `fake`, no MCP); the
+/// returned counter is the seconds its clock is ahead.
+fn app_with(fetch: Fetch) -> (Router, Arc<Auth>, Arc<AtomicU64>) {
+    let elapsed = Arc::new(AtomicU64::new(0));
+    let (start, ahead) = (std::time::Instant::now(), Arc::clone(&elapsed));
+    let state = Arc::new(wayline_store::state::State::in_memory().unwrap());
+    let auth = Arc::new(Auth::new(state, Settings::default()));
+    auth.set_oidc(Oidc::with_clock(
+        OidcSettings {
+            public_url: "https://dns.test".into(),
+            providers: vec![ProviderSettings {
+                id: "fake".into(),
+                name: "Fake IdP".into(),
+                issuer: ISSUER.into(),
+                client_id: "wayline".into(),
+                client_secret: None,
+                scopes: vec!["openid".into()],
+                username_claim: "preferred_username".into(),
+                groups_claim: "groups".into(),
+                roles: vec![],
+                default_role: Some(Role::Viewer),
+                require_verified_email: false,
+            }],
+            mcp: None,
+        },
+        fetch,
+        Arc::new(move || start + std::time::Duration::from_secs(ahead.load(Ordering::SeqCst))),
+    ));
+    auth.create_user("root", "correct horse battery", Role::Admin, false, 1)
+        .unwrap();
+    let app = crate::router(Arc::new(NoData), Arc::clone(&auth));
+    (app, auth, elapsed)
+}
+
+/// Where the browser is sent: the provider's page when it worked, the sign-in page's message when not.
+fn sent_to(r: &axum::http::Response<Body>) -> String {
+    r.headers()["location"].to_str().unwrap().to_owned()
+}
+
+/// REQ: API-004, AGT-008 (ADR-258) — a request that goes away while the provider is being fetched
+/// (its connection closed) still leaves the provider its window: the fetch ends on its own, the
+/// next request is answered from what it got, and the provider is not asked again inside the window.
+#[tokio::test]
+async fn agt_008_a_dropped_request_still_leaves_the_provider_its_window() {
+    let seen = Arc::new(AtomicUsize::new(0));
+    let open = Arc::new(tokio::sync::Semaphore::new(0));
+    let inner = fetch(idp(Codes::default(), Arc::new(AtomicBool::new(true))));
+    let slow: Fetch = {
+        let (seen, open) = (Arc::clone(&seen), Arc::clone(&open));
+        Arc::new(move |req: Request<Vec<u8>>| {
+            seen.fetch_add(1, Ordering::SeqCst);
+            let (inner, open) = (Arc::clone(&inner), Arc::clone(&open));
+            Box::pin(async move {
+                // The provider answers only when the test lets it.
+                let _turn = open.acquire().await.map_err(|e| e.to_string())?;
+                inner(req).await
+            })
+        })
+    };
+    let (app, _auth, _elapsed) = app_with(slow);
+    let first = {
+        let app = app.clone();
+        tokio::spawn(async move { start_from(&app, "192.168.1.10", None).await.status() })
+    };
+    while seen.load(Ordering::SeqCst) == 0 {
+        tokio::task::yield_now().await;
+    }
+    // The browser gives up while the provider is being asked.
+    first.abort();
+    let _ = first.await;
+    open.add_permits(100);
+    let second = start_from(&app, "192.168.1.11", None).await;
+    assert!(
+        !sent_to(&second).contains("loginError="),
+        "the next request is answered from the fetch that went on: {}",
+        sent_to(&second)
+    );
+    let after = seen.load(Ordering::SeqCst);
+    assert!(after <= 3, "one refresh is 3 requests, saw {after}");
+    for _ in 0..3 {
+        let _ = start_from(&app, "192.168.1.12", None).await;
+    }
+    assert_eq!(
+        seen.load(Ordering::SeqCst),
+        after,
+        "no second fetch inside the window"
+    );
+}
+
+/// REQ: API-004 (ADR-258) — with a document held, a provider that stops answering is asked again
+/// after a minute and the held document serves meanwhile; the sign-in goes on.
+#[tokio::test]
+async fn api_004_a_held_document_serves_while_the_provider_is_down() {
+    let seen = Arc::new(AtomicUsize::new(0));
+    let down = Arc::new(AtomicBool::new(false));
+    let inner = fetch(idp(Codes::default(), Arc::new(AtomicBool::new(true))));
+    let flaky: Fetch = {
+        let (seen, down) = (Arc::clone(&seen), Arc::clone(&down));
+        Arc::new(move |req: Request<Vec<u8>>| {
+            seen.fetch_add(1, Ordering::SeqCst);
+            let (inner, down) = (Arc::clone(&inner), Arc::clone(&down));
+            Box::pin(async move {
+                if down.load(Ordering::SeqCst) {
+                    return Err("connection refused".to_owned());
+                }
+                inner(req).await
+            })
+        })
+    };
+    let (app, _auth, elapsed) = app_with(flaky);
+    assert!(!sent_to(&start_from(&app, "192.168.1.10", None).await).contains("loginError="));
+    // The hour is over, the provider is gone: the document held is used.
+    elapsed.fetch_add(3601, Ordering::SeqCst);
+    down.store(true, Ordering::SeqCst);
+    let before = seen.load(Ordering::SeqCst);
+    assert!(!sent_to(&start_from(&app, "192.168.1.10", None).await).contains("loginError="));
+    assert_eq!(seen.load(Ordering::SeqCst), before + 1, "one try");
+    // Not again for a minute (the short wait is for when nothing is held).
+    elapsed.fetch_add(59, Ordering::SeqCst);
+    assert!(!sent_to(&start_from(&app, "192.168.1.10", None).await).contains("loginError="));
+    assert_eq!(seen.load(Ordering::SeqCst), before + 1, "no try at 59 s");
+    elapsed.fetch_add(2, Ordering::SeqCst);
+    let _ = start_from(&app, "192.168.1.10", None).await;
+    assert_eq!(seen.load(Ordering::SeqCst), before + 2, "a try at 61 s");
 }
 
 async fn start_from(
@@ -1703,12 +1836,11 @@ async fn agt_008_a_rotated_key_is_picked_up_after_the_refresh_window() {
     assert!(h.fetches.load(Ordering::SeqCst) > first);
 }
 
-/// REQ: API-004 (ADR-258) — a provider that doesn't answer is asked again once in the longer
-/// window, not on each request, and a start with nothing held says so.
+/// REQ: API-004 (ADR-258) — a provider that doesn't answer, with nothing held, is asked again once
+/// in ten seconds, not on each request, and what the people who wait are told is why it failed.
 #[tokio::test]
 async fn api_004_a_provider_that_is_down_is_not_asked_on_every_request() {
     let fetches = Arc::new(AtomicUsize::new(0));
-    let elapsed = Arc::new(AtomicU64::new(0));
     let down: Fetch = {
         let seen = Arc::clone(&fetches);
         Arc::new(move |_req: Request<Vec<u8>>| {
@@ -1716,50 +1848,28 @@ async fn api_004_a_provider_that_is_down_is_not_asked_on_every_request() {
             Box::pin(async { Err("connection refused".to_owned()) })
         })
     };
-    let (start, ahead) = (std::time::Instant::now(), Arc::clone(&elapsed));
-    let state = Arc::new(wayline_store::state::State::in_memory().unwrap());
-    let auth = Arc::new(Auth::new(state, Settings::default()));
-    auth.set_oidc(Oidc::with_clock(
-        OidcSettings {
-            public_url: "https://dns.test".into(),
-            providers: vec![ProviderSettings {
-                id: "fake".into(),
-                name: "Fake IdP".into(),
-                issuer: ISSUER.into(),
-                client_id: "wayline".into(),
-                client_secret: None,
-                scopes: vec!["openid".into()],
-                username_claim: "preferred_username".into(),
-                groups_claim: "groups".into(),
-                roles: vec![],
-                default_role: Some(Role::Viewer),
-                require_verified_email: false,
-            }],
-            mcp: None,
-        },
-        down,
-        Arc::new(move || start + std::time::Duration::from_secs(ahead.load(Ordering::SeqCst))),
-    ));
-    auth.create_user("root", "correct horse battery", Role::Admin, false, 1)
-        .unwrap();
-    let app = crate::router(Arc::new(NoData), auth);
+    let (app, auth, elapsed) = app_with(down);
     for _ in 0..5 {
         let r = start_from(&app, "192.168.1.10", None).await;
-        assert!(
-            r.headers()["location"]
-                .to_str()
-                .unwrap()
-                .contains("loginError=")
-        );
+        assert!(sent_to(&r).contains("loginError="));
     }
     assert_eq!(
         fetches.load(Ordering::SeqCst),
         1,
         "one try inside the window"
     );
-    elapsed.fetch_add(super::REFRESH_AFTER_FAILURE.as_secs(), Ordering::SeqCst);
+    // The reason is kept for the others, with when it will be tried again.
+    let who: std::net::IpAddr = "192.168.1.10".parse().unwrap();
+    let oidc = auth.oidc().unwrap();
+    let told = oidc.start("fake", "/#/", who).await.unwrap_err().detail;
+    assert!(told.contains("connection refused"), "{told}");
+    assert!(told.contains("trying again in"), "{told}");
+    elapsed.fetch_add(9, Ordering::SeqCst);
     let _ = start_from(&app, "192.168.1.10", None).await;
-    assert_eq!(fetches.load(Ordering::SeqCst), 2, "another after it");
+    assert_eq!(fetches.load(Ordering::SeqCst), 1, "not at 9 s");
+    elapsed.fetch_add(1, Ordering::SeqCst);
+    let _ = start_from(&app, "192.168.1.10", None).await;
+    assert_eq!(fetches.load(Ordering::SeqCst), 2, "another at 10 s");
 }
 
 /// REQ: API-004 (ADR-258) — a sign-in that was not finished stops counting after ten minutes.
@@ -1787,5 +1897,59 @@ async fn api_004_an_unfinished_sign_in_stops_counting_after_ten_minutes() {
     assert_eq!(
         start_from(&h.app, "192.168.1.10", None).await.status(),
         StatusCode::FOUND
+    );
+}
+
+/// REQ: API-004 (ADR-258) — a loopback or unspecified address is not counted for the per-client
+/// limit (a proxy on this host that isn't listed would make everyone one client); the table's
+/// own bound of 1,000 still applies.
+#[tokio::test]
+async fn api_004_the_flow_cap_does_not_count_a_loopback_address() {
+    let h = harness(Settings::default());
+    for peer in ["127.0.0.1", "::1", "::ffff:127.0.0.1", "0.0.0.0"] {
+        for _ in 0..25 {
+            let r = start_from(&h.app, peer, None).await;
+            assert_eq!(r.status(), StatusCode::FOUND, "{peer}");
+            assert!(!sent_to(&r).contains("loginError="), "{peer}");
+        }
+    }
+    // 100 are in progress; fill the rest of the table from loopback and see the bound.
+    for _ in 0..900 {
+        assert!(!sent_to(&start_from(&h.app, "127.0.0.1", None).await).contains("loginError="));
+    }
+    let full = start_from(&h.app, "127.0.0.1", None).await;
+    assert!(sent_to(&full).contains("loginError="), "the table is full");
+}
+
+/// REQ: API-004 (ADR-258) — a refused start is logged once a minute (the line names the proxy
+/// setting), and nothing is logged for a start that was not refused.
+#[tokio::test]
+async fn api_004_a_refused_start_is_noted_once_a_minute() {
+    let h = harness(Settings::default());
+    let oidc = Arc::clone(h.auth.oidc().unwrap());
+    for _ in 0..20 {
+        let _ = start_from(&h.app, "192.168.1.10", None).await;
+    }
+    // Nobody was refused, so the slot is free (this call takes it; the next harness starts clean).
+    assert!(oidc.refusal_due((oidc.now)()));
+    let h = harness(Settings::default());
+    let oidc = Arc::clone(h.auth.oidc().unwrap());
+    for _ in 0..20 {
+        let _ = start_from(&h.app, "192.168.1.10", None).await;
+    }
+    assert_eq!(
+        start_from(&h.app, "192.168.1.10", None).await.status(),
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    assert!(
+        !oidc.refusal_due((oidc.now)()),
+        "the refusal was noted just now"
+    );
+    h.advance(59);
+    assert!(!oidc.refusal_due((oidc.now)()));
+    h.advance(2);
+    assert!(
+        oidc.refusal_due((oidc.now)()),
+        "a minute later it may be noted again"
     );
 }

@@ -43,8 +43,8 @@ const FLOW_TTL: Duration = Duration::from_secs(600);
 const MAX_FLOWS: usize = 1000;
 /// REQ: API-004 (ADR-258) — how many sign-ins one client may have in flight. A person has one or
 /// two (a second tab, a retry); 20 leaves room for several people behind one address (an office
-/// NAT, a proxy that isn't listed in `[api] trusted_proxies`) and keeps 50 clients' worth of the
-/// whole table.
+/// NAT, a proxy that isn't listed in `[api] trusted_proxies`); it takes 50 clients to fill the
+/// table. A loopback or unspecified address is not counted (see [`Oidc::start`]).
 const MAX_FLOWS_PER_CLIENT: usize = 20;
 /// Discovery (including the signing keys) is refreshed this often, or when a token's
 /// signature doesn't verify (key rotation).
@@ -52,12 +52,18 @@ const DISCOVERY_TTL: Duration = Duration::from_secs(3600);
 /// REQ: API-004, AGT-008 (ADR-258) — the least time between two fetches of a provider's discovery
 /// document and key set, after a fetch that worked. A provider that rotates its keys publishes
 /// the new key before it signs with it, so a token signed with a key this node hasn't seen
-/// is checked again within this time. Within it, a refresh asked for is answered from what is
-/// held: 30 s is 3 requests per provider per 30 s at most, however many tokens arrive.
+/// is refused until this long after the last fetch and checked against a fresh key set after it.
+/// Within it, a refresh asked for is answered from what is held: 30 s is 3 requests per provider
+/// per 30 s at most, however many tokens arrive.
 pub const REFRESH_AFTER_SUCCESS: Duration = Duration::from_secs(30);
-/// The same after a fetch that failed (the provider is down or answered something unusable): a
-/// provider that is down is asked again once a minute, not once per request.
+/// The same after a fetch that failed (the provider is down or answered something unusable) while a
+/// document is held: a provider that is down is asked again once a minute, not once per request.
 pub const REFRESH_AFTER_FAILURE: Duration = Duration::from_secs(60);
+/// The same after a fetch that failed when nothing is held (a cold start with the provider down,
+/// or one that came up after this node): shorter, since no sign-in works until it answers.
+pub const REFRESH_AFTER_FAILURE_EMPTY: Duration = Duration::from_secs(10);
+/// A refused sign-in start is logged at most this often.
+const REFUSAL_NOTE_EVERY: Duration = Duration::from_secs(60);
 pub const FLOW_COOKIE: &str = "wayline_oidc";
 
 /// One configured provider.
@@ -107,7 +113,14 @@ struct Discovered {
 /// which is what lets one fetch run at a time).
 #[derive(Debug, Default)]
 struct Refresh {
-    last: Option<(Instant, bool)>,
+    last: Option<Attempt>,
+}
+
+/// One fetch of a provider: when it ended (or, before it ends, began) and why it failed, if it did.
+#[derive(Debug)]
+struct Attempt {
+    at: Instant,
+    failure: Option<String>,
 }
 
 /// The time source (a test moves it by hand).
@@ -145,10 +158,12 @@ fn client_key(ip: IpAddr) -> IpAddr {
 pub struct Oidc {
     settings: OidcSettings,
     fetch: Fetch,
-    discovered: Mutex<HashMap<String, Arc<Discovered>>>,
+    discovered: Arc<Mutex<HashMap<String, Arc<Discovered>>>>,
     /// One per provider: held while the provider is fetched, so there is one fetch at a time.
     refresh: Mutex<HashMap<String, Arc<tokio::sync::Mutex<Refresh>>>>,
     flows: Mutex<HashMap<String, Flow>>,
+    /// When a refused start was last logged ([`REFUSAL_NOTE_EVERY`]).
+    refusal_noted: Mutex<Option<Instant>>,
     now: Clock,
 }
 
@@ -217,6 +232,50 @@ pub fn safe_return(r: Option<&str>) -> String {
     }
 }
 
+/// The error and what caused it, one after the other (the library's own text for a failed request is
+/// only "Request failed").
+fn with_causes(e: &(dyn std::error::Error + 'static)) -> String {
+    let mut out = e.to_string();
+    let mut next = e.source();
+    while let Some(cause) = next {
+        out.push_str(": ");
+        out.push_str(&cause.to_string());
+        next = cause.source();
+    }
+    out
+}
+
+/// Asks the provider (3 requests); the error is what to tell a person.
+async fn fetch_provider(
+    fetch: &Fetch,
+    now: &Clock,
+    p: &ProviderSettings,
+) -> Result<Discovered, String> {
+    let http = Client(Arc::clone(fetch));
+    let issuer = IssuerUrl::new(p.issuer.clone()).map_err(|e| e.to_string())?;
+    let metadata = CoreProviderMetadata::discover_async(issuer, &http)
+        .await
+        .map_err(|e| with_causes(&e))?;
+    // `end_session_endpoint` (RP-initiated logout) isn't in the core metadata type.
+    let doc_url = format!(
+        "{}/.well-known/openid-configuration",
+        p.issuer.trim_end_matches('/')
+    );
+    let end_session = match axum::http::Request::get(&doc_url).body(Vec::new()) {
+        Ok(req) => fetch(req)
+            .await
+            .ok()
+            .and_then(|r| serde_json::from_slice::<Value>(r.body()).ok())
+            .and_then(|v| v.get("end_session_endpoint")?.as_str().map(str::to_owned)),
+        Err(_) => None,
+    };
+    Ok(Discovered {
+        metadata,
+        end_session,
+        at: now(),
+    })
+}
+
 impl Oidc {
     pub fn new(settings: OidcSettings, fetch: Fetch) -> Self {
         Self::with_clock(settings, fetch, Arc::new(Instant::now))
@@ -226,9 +285,10 @@ impl Oidc {
         Self {
             settings,
             fetch,
-            discovered: Mutex::new(HashMap::new()),
+            discovered: Arc::default(),
             refresh: Mutex::new(HashMap::new()),
             flows: Mutex::new(HashMap::new()),
+            refusal_noted: Mutex::new(None),
             now,
         }
     }
@@ -261,10 +321,13 @@ impl Oidc {
     /// them again now (a token's signature didn't verify: maybe the keys rotated).
     ///
     /// REQ: API-004, AGT-008 (ADR-258) — every fetch goes through one gate per provider: one at a
-    /// time, and not within [`REFRESH_AFTER_SUCCESS`] of one that worked or
-    /// [`REFRESH_AFTER_FAILURE`] of one that failed. Inside the window the caller gets what is held
-    /// (even past its age: a provider that is down doesn't end sign-ins that need no new keys), or,
-    /// with nothing held, the error of the last fetch.
+    /// time, and not within [`REFRESH_AFTER_SUCCESS`] of one that worked, [`REFRESH_AFTER_FAILURE`]
+    /// of one that failed with a document held, or [`REFRESH_AFTER_FAILURE_EMPTY`] of one that
+    /// failed with none. Inside the window the caller gets what is held (even past its age: a
+    /// provider that is down doesn't end sign-ins that need no new keys), or, with nothing held,
+    /// the reason the last fetch failed. The fetch runs in a task of its own that records its
+    /// outcome in the gate, so a caller that goes away (its connection closed) doesn't leave the
+    /// provider without a window.
     async fn discover(
         &self,
         p: &ProviderSettings,
@@ -290,59 +353,101 @@ impl Oidc {
                 .entry(p.id.clone())
                 .or_default(),
         );
-        let mut gate = gate.lock().await;
+        let mut gate = gate.lock_owned().await;
         // Someone ahead of us may have just fetched.
-        if let Some((at, worked)) = gate.last {
-            let window = if worked {
-                REFRESH_AFTER_SUCCESS
-            } else {
-                REFRESH_AFTER_FAILURE
+        if let Some(last) = &gate.last {
+            let doc = held(self);
+            let window = match (&last.failure, &doc) {
+                (None, _) => REFRESH_AFTER_SUCCESS,
+                (Some(_), Some(_)) => REFRESH_AFTER_FAILURE,
+                (Some(_), None) => REFRESH_AFTER_FAILURE_EMPTY,
             };
-            if (self.now)().saturating_duration_since(at) < window {
-                return match held(self) {
-                    Some(d) => Ok(d),
-                    None => Err(provider_down(
+            let age = (self.now)().saturating_duration_since(last.at);
+            if age < window {
+                return match (doc, &last.failure) {
+                    (Some(d), _) => Ok(d),
+                    (None, why) => Err(provider_down(
                         &p.id,
-                        "it didn't answer a moment ago; trying again shortly",
+                        format!(
+                            "it didn't answer {} s ago ({}); trying again in {} s",
+                            age.as_secs(),
+                            why.as_deref().unwrap_or("no answer"),
+                            window.saturating_sub(age).as_secs().max(1)
+                        ),
                     )),
                 };
             }
         }
-        let fetched = self.fetch_provider(p).await;
-        gate.last = Some(((self.now)(), fetched.is_ok()));
-        fetched
+        let (fetch, now, discovered, settings) = (
+            Arc::clone(&self.fetch),
+            Arc::clone(&self.now),
+            Arc::clone(&self.discovered),
+            p.clone(),
+        );
+        let task = tokio::spawn(async move {
+            // The window starts now; the outcome replaces it when the fetch ends.
+            gate.last = Some(Attempt {
+                at: now(),
+                failure: Some("the fetch did not finish".to_owned()),
+            });
+            match fetch_provider(&fetch, &now, &settings).await {
+                Ok(d) => {
+                    let d = Arc::new(d);
+                    discovered
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .insert(settings.id, Arc::clone(&d));
+                    gate.last = Some(Attempt {
+                        at: now(),
+                        failure: None,
+                    });
+                    Ok(d)
+                }
+                Err(e) => {
+                    let wait = if discovered
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .contains_key(&settings.id)
+                    {
+                        REFRESH_AFTER_FAILURE
+                    } else {
+                        REFRESH_AFTER_FAILURE_EMPTY
+                    };
+                    tracing::warn!(
+                        "couldn't fetch the discovery document and keys of sign-in provider `{}`: \
+                         {e}; it is asked again in {} s at the earliest",
+                        settings.id,
+                        wait.as_secs()
+                    );
+                    gate.last = Some(Attempt {
+                        at: now(),
+                        failure: Some(e.clone()),
+                    });
+                    Err(e)
+                }
+            }
+        });
+        let failed = match task.await {
+            Ok(Ok(d)) => return Ok(d),
+            Ok(Err(e)) => e,
+            Err(_) => "the fetch did not finish".to_owned(),
+        };
+        // A document held still serves, as it does inside the window.
+        held(self).ok_or_else(|| provider_down(&p.id, failed))
     }
 
-    /// Asks the provider (3 requests) and keeps the answer.
-    async fn fetch_provider(&self, p: &ProviderSettings) -> Result<Arc<Discovered>, Problem> {
-        let http = Client(Arc::clone(&self.fetch));
-        let issuer = IssuerUrl::new(p.issuer.clone()).map_err(|e| provider_down(&p.id, e))?;
-        let metadata = CoreProviderMetadata::discover_async(issuer, &http)
-            .await
-            .map_err(|e| provider_down(&p.id, e))?;
-        // `end_session_endpoint` (RP-initiated logout) isn't in the core metadata type.
-        let doc_url = format!(
-            "{}/.well-known/openid-configuration",
-            p.issuer.trim_end_matches('/')
-        );
-        let end_session = match axum::http::Request::get(&doc_url).body(Vec::new()) {
-            Ok(req) => (self.fetch)(req)
-                .await
-                .ok()
-                .and_then(|r| serde_json::from_slice::<Value>(r.body()).ok())
-                .and_then(|v| v.get("end_session_endpoint")?.as_str().map(str::to_owned)),
-            Err(_) => None,
-        };
-        let d = Arc::new(Discovered {
-            metadata,
-            end_session,
-            at: (self.now)(),
-        });
-        self.discovered
+    /// Whether a refused start should be logged now (once in [`REFUSAL_NOTE_EVERY`]); says yes and
+    /// starts the wait when it does.
+    fn refusal_due(&self, now: Instant) -> bool {
+        let mut last = self
+            .refusal_noted
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(p.id.clone(), Arc::clone(&d));
-        Ok(d)
+            .unwrap_or_else(PoisonError::into_inner);
+        if last.is_some_and(|t| now.saturating_duration_since(t) < REFUSAL_NOTE_EVERY) {
+            return false;
+        }
+        *last = Some(now);
+        true
     }
 
     /// Begins a sign-in with provider `id`; afterwards the browser returns to `return_to`.
@@ -350,6 +455,7 @@ impl Oidc {
     /// REQ: API-004 (ADR-258) — `who` (the address the API uses for sign-in limits) may have
     /// [`MAX_FLOWS_PER_CLIENT`] sign-ins in progress; beyond that it waits (`Retry-After`) for the
     /// oldest of its own to finish or expire. Other clients' sign-ins are never given up for it.
+    /// A loopback or unspecified `who` is not counted (only the table's own bound applies).
     pub async fn start(&self, id: &str, return_to: &str, who: IpAddr) -> Result<Started, Problem> {
         let p = self.provider(id)?;
         let d = self.discover(p, false).await?;
@@ -376,6 +482,13 @@ impl Oidc {
         let mut flows = self.flows.lock().unwrap_or_else(PoisonError::into_inner);
         let now = (self.now)();
         flows.retain(|_, f| now.saturating_duration_since(f.started) < FLOW_TTL);
+        // A loopback or unspecified address is a proxy on this host that isn't listed in
+        // `[api] trusted_proxies` (or no address at all): everyone would share it, so the limit
+        // for one client would be the limit for the site. The table's own bound still applies.
+        let counted = !{
+            let canonical = who.to_canonical();
+            canonical.is_loopback() || canonical.is_unspecified()
+        };
         let who = client_key(who);
         let (mine, oldest) = flows
             .values()
@@ -383,7 +496,15 @@ impl Oidc {
             .fold((0_usize, now), |(n, oldest), f| {
                 (n + 1, oldest.min(f.started))
             });
-        if mine >= MAX_FLOWS_PER_CLIENT {
+        if counted && mine >= MAX_FLOWS_PER_CLIENT {
+            if self.refusal_due(now) {
+                tracing::info!(
+                    "{who} has {MAX_FLOWS_PER_CLIENT} sign-ins in progress, so a further start from it is \
+                     refused for now; if this server is behind a reverse proxy, list the proxy in \
+                     `[api] trusted_proxies` so each person counts on their own address (see the Users \
+                     and sign-in guide, docs/running/users-and-sign-in.md; logged at most once a minute)"
+                );
+            }
             let wait = FLOW_TTL
                 .saturating_sub(now.saturating_duration_since(oldest))
                 .as_secs()
