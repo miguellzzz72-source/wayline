@@ -82,11 +82,22 @@ fn load_files_logging(files: &[PathBuf], warnings: bool) -> Option<Config> {
             Some(l.config)
         }
         Err(errors) => {
-            for e in &errors {
-                error!("config: {e}");
-            }
+            log_config_errors("config: ", &errors);
             None
         }
+    }
+}
+
+/// Logs each reason a configuration did not load, build or reload, one line each after `prefix`.
+///
+/// REQ: API-002, UPS-011 (ADR-261) — a reason can quote an address as it was written (an upstream
+/// that does not build names its address): the line says it without the login and the token.
+pub(crate) fn log_config_errors<E: std::fmt::Display>(prefix: &str, errs: &[E]) {
+    for e in errs {
+        error!(
+            "{prefix}{}",
+            wayline_api::secret_fields::hide_urls_in_text(&e.to_string())
+        );
     }
 }
 
@@ -179,7 +190,12 @@ pub(crate) fn build_dynamic(
             .collect());
     }
     for up in router.upstreams() {
-        info!(name = %up.name, endpoint = %up.endpoint, "upstream");
+        // REQ: API-002, FLT-004 (ADR-261) — the log goes into a support package: no token in the query.
+        info!(
+            name = %up.name,
+            endpoint = %wayline_api::secret_fields::hide_url_credentials(&up.endpoint.to_string()),
+            "upstream"
+        );
     }
     if !local.is_empty() {
         info!(records = local.len(), "local records loaded");
@@ -1702,9 +1718,7 @@ pub(crate) async fn serve(files: Vec<PathBuf>, cfg: Config) -> io::Result<()> {
     wayline_upstream::set_node_tag(rand::random());
     let workers = workers(&cfg);
     let (router, policy) = build_dynamic(&cfg, None).map_err(|errs| {
-        for e in &errs {
-            error!("{e}");
-        }
+        log_config_errors("", &errs);
         io::Error::other("invalid configuration")
     })?;
     let mut health = spawn_health_checks(&router);
@@ -2376,9 +2390,7 @@ async fn reload(
     let (router, policy) = match built {
         Ok(v) => v,
         Err(errs) => {
-            for e in &errs {
-                error!("{e}");
-            }
+            log_config_errors("", &errs);
             error!("reload failed; still serving the previous configuration");
             return false;
         }
@@ -2558,6 +2570,44 @@ mod tests {
 
     use super::*;
     use crate::pipeline::{Handler, Policy};
+
+    /// REQ: API-002, UPS-011 (ADR-261) — the lines logged for a configuration that doesn't load,
+    /// build or reload name an address a reason quotes without its login and its token: one line
+    /// per reason, with the prefix, and a reason that quotes no address as it was.
+    #[test]
+    fn api_002_the_config_error_lines_name_no_credentials() {
+        let reasons = [
+            "upstreams: upstream `u`: `https://gu:SECRET_G1@dns.example:99999/dns-query?token=SECRET_G2`: invalid port `99999`".to_owned(),
+            "upstreams: upstream `v`: `tls://9.9.9.9:853`: no problem here".to_owned(),
+            "local records: `nas.home.arpa` is defined twice".to_owned(),
+        ];
+        let ((), lines) =
+            crate::test_log::said(|| log_config_errors("config made in the UI/API: ", &reasons));
+        assert_eq!(lines.len(), 3, "{lines:?}");
+        for (level, line) in &lines {
+            assert_eq!(*level, tracing::Level::ERROR);
+            assert!(line.starts_with("config made in the UI/API: "), "{line}");
+            assert!(!line.contains("SECRET"), "{line}");
+        }
+        assert!(
+            lines[0]
+                .1
+                .contains("https://gu:(hidden)@dns.example:99999/dns-query?token=(hidden)"),
+            "{}",
+            lines[0].1
+        );
+        assert!(lines[0].1.ends_with("invalid port `99999`"));
+        assert!(lines[1].1.ends_with("tls://9.9.9.9:853`: no problem here"));
+        assert!(
+            lines[2]
+                .1
+                .ends_with("local records: `nas.home.arpa` is defined twice")
+        );
+        // With no prefix, a line is the reason.
+        let ((), lines) = crate::test_log::said(|| log_config_errors("", &["x".to_owned()]));
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].1, "x");
+    }
 
     /// REQ: DNS-009, DNS-011 — a cache dump is loaded only under the DNSSEC setting it was taken
     /// under: the mode and the negative trust anchors are part of its fingerprint, and equal

@@ -485,10 +485,19 @@ pub(crate) fn list_audit(cfg: &Config, limit: usize, action: Option<&str>) -> io
             .reason
             .map(|r| format!("  reason: {r}"))
             .unwrap_or_default();
+        // REQ: API-002, FLT-004 (ADR-261) — an entry's credentials are left out here as in the API
+        // (the output is pasted into bug reports).
+        let (target, detail) = match serde_json::from_str::<serde_json::Value>(&e.detail) {
+            Ok(mut d) => {
+                let t = wayline_api::secret_fields::hide_audit(&e.action, &e.target, &mut d);
+                (t, d.to_string())
+            }
+            Err(_) => (e.target.clone(), e.detail.clone()),
+        };
         writeln!(
             out,
-            "{:>6}  {when}  {} ({})  {}  {}  {}{reason}",
-            e.seq, e.actor, e.actor_kind, e.action, e.target, e.detail
+            "{:>6}  {when}  {} ({})  {}  {target}  {detail}{reason}",
+            e.seq, e.actor, e.actor_kind, e.action
         )?;
     }
     Ok(true)

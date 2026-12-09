@@ -72,6 +72,8 @@ async fn rollout_status(State(backend): State<Shared>, ext: axum::http::Extensio
                     crate::mask_router_diff(&mut p.diff);
                 }
                 crate::mask_outbound_diff(&mut p.diff);
+                // REQ: API-002, FLT-004 (ADR-261) — nor an upstream's or a list's credentials.
+                crate::secret_fields::hide_diff(&mut p.diff);
             }
             Json(s).into_response()
         }
@@ -124,6 +126,8 @@ async fn run(
                 crate::mask_router_diff(&mut r.diff);
             }
             crate::mask_outbound_diff(&mut r.diff);
+            // REQ: API-002, FLT-004 (ADR-261) — nor an upstream's or a list's credentials.
+            crate::secret_fields::hide_diff(&mut r.diff);
             if !dry {
                 auth.record(
                     &actor,

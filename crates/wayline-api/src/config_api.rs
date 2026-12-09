@@ -985,6 +985,11 @@ pub(crate) async fn test_alert_destination(
 ) -> Result<Json<crate::model::AlertTest>, Problem> {
     let p = principal(&ext)?;
     let mut r = backend.alert_test(&name, by_admin(&p)).await?;
+    // REQ: API-002, OBS-010 (ADR-261) — the error can quote the address the message was sent to: its
+    // credentials (a token in the query, a login) are not repeated, to the caller or in the log.
+    if let Some(e) = r.error.as_mut() {
+        *e = crate::secret_fields::hide_urls_in_text(e);
+    }
     let actor = auth.actor(&p, remote(&auth, &ext, &headers), reason(&headers));
     auth.record(
         &actor,
@@ -2094,6 +2099,14 @@ impl Op {
     fn deleting(&self) -> bool {
         matches!(self, Self::Client(None) | Self::Managed(_, None))
     }
+    /// REQ: API-002, FLT-004 (ADR-261) — the kind of definition whose credentials the answer to
+    /// this write doesn't show (`secret_fields`), if it is one.
+    fn credential_kind(&self) -> Option<&'static str> {
+        match self {
+            Self::Managed(kind, _) => kind.credential_kind(),
+            Self::Client(_) => None,
+        }
+    }
 }
 
 fn dry(q: &DryRun) -> WriteOpts {
@@ -2677,6 +2690,7 @@ async fn write(
         if op.deleting() { "delete" } else { "put" }
     );
     let local_version = matches!(op, Op::Managed(ManagedKind::ListenInterfaces, _));
+    let hide_kind = op.credential_kind();
     let work = {
         let (backend, auth) = (Arc::clone(&backend), Arc::clone(&auth));
         async move {
@@ -2746,8 +2760,16 @@ async fn write(
                     }
                     // REQ: OPS-004, FLT-004 (ADR-240) — proxy credentials are never shown in diffs.
                     crate::mask_outbound_diff(d);
+                    // REQ: API-002, FLT-004 (ADR-261) — nor those of an upstream or a list.
+                    crate::secret_fields::hide_diff(d);
                 }
                 e
+            });
+            // REQ: API-002, FLT-004 (ADR-261) — the entry before and after, as the answer, the
+            // audit entry and the replay of this request's key say it: without credentials.
+            let result = result.map(|mut c| {
+                crate::secret_fields::hide_change(hide_kind, &mut c);
+                c
             });
             // REQ: AGT-004, API-010 (ADR-064, ADR-191) — the audit entry records the whole answer;
             // a caller that may not read every device is shown of a device delete's answer only

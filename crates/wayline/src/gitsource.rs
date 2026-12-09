@@ -205,7 +205,54 @@ fn auth_header(path: &str) -> Result<String, String> {
 }
 
 /// One poll: fetch, check, and keep the result. Returns whether the commit in use changed.
+///
+/// REQ: API-002, CLU-003 (ADR-261) — a failure's text names the repository (and the one the cluster
+/// is pinned to) as the Cluster page shows it: with no login and no key in the address. It is hidden
+/// here, where the text is made, so the status, the node's log, the cluster's event list and the page
+/// all hold the hidden form.
 async fn poll(cfg: &Config, g: &GitSourceConfig) -> Result<bool, (String, bool)> {
+    fetch_and_keep(cfg, g)
+        .await
+        .map_err(|(text, refused)| (hide_failure(cfg, &text), refused))
+}
+
+/// REQ: API-002, CLU-003 (ADR-261) — a failure's text with the repository's address and the one the
+/// cluster is pinned to, exactly as they are written (and without the `/` they may end in, which is
+/// how the transport names the repository), replaced by how they read hidden, and then any other
+/// address in the text hidden. The exact replacement comes first: the scan for addresses in a text
+/// ends an address at a space, a quote, a backtick or an angle bracket, which a password may hold.
+fn hide_failure(cfg: &Config, text: &str) -> String {
+    let mut known: Vec<String> = cfg
+        .cluster
+        .git
+        .iter()
+        .map(|g| g.repo.as_str().to_owned())
+        .chain(pin(cfg).map(|(repo, _, _)| repo))
+        .filter(|r| !r.is_empty())
+        .collect();
+    // The form without the closing `/`, as the transport names the repository.
+    let trimmed: Vec<String> = known
+        .iter()
+        .map(|r| r.trim_end_matches('/'))
+        .filter(|r| !r.is_empty() && !known.iter().any(|k| k == r))
+        .map(ToOwned::to_owned)
+        .collect();
+    known.extend(trimmed);
+    // The longer first, so an address that holds another is replaced whole (the address as it is
+    // configured goes before its form without the `/`).
+    known.sort_by_key(|r| std::cmp::Reverse(r.len()));
+    let mut out = text.to_owned();
+    for repo in &known {
+        let hidden = shown(repo);
+        if hidden != *repo {
+            out = out.replace(repo.as_str(), &hidden);
+        }
+    }
+    wayline_api::secret_fields::hide_urls_in_text(&out)
+}
+
+/// [`poll`], with the failure text as it was made.
+async fn fetch_and_keep(cfg: &Config, g: &GitSourceConfig) -> Result<bool, (String, bool)> {
     // A promoted node fetches only from the source the cluster is pinned to.
     if let Some((repo, git_ref, path)) = pin(cfg)
         && (repo.as_str(), git_ref.as_str(), path.as_str())
@@ -346,7 +393,7 @@ pub(crate) async fn run(
                         &wayline_api::auth::Actor::system("git"),
                         "config.git",
                         s.commit.as_deref().unwrap_or(""),
-                        &serde_json::json!({ "author": s.author, "subject": s.subject, "signedBy": s.signed_by, "repo": g.repo.as_str() }),
+                        &serde_json::json!({ "author": s.author, "subject": s.subject, "signedBy": s.signed_by, "repo": shown(g.repo.as_str()) }),
                     );
                 }
                 // REQ: OBS-033 — the marker says Git, and the commit's author.
@@ -364,24 +411,34 @@ pub(crate) async fn run(
                 }
             }
             Ok(false) => {}
-            Err((e, refused)) => {
-                let mut st = status(&cfg).unwrap_or_default();
-                let fresh = st.error.as_deref() != Some(e.as_str());
-                st.checked_ms = now_ms();
-                st.error = Some(e.clone());
-                st.refused = refused;
-                save_status(&cfg, &st);
-                if fresh {
-                    warn!(refused, "cluster: Git source: {e}");
-                    cluster.event(
-                        if refused { "git_refused" } else { "git_failed" },
-                        &cluster.identity.meta.node_id,
-                        e,
-                    );
-                }
-            }
+            Err((e, refused)) => failed(&cfg, &cluster, e, refused),
         }
     }
+}
+
+/// What a failed poll leaves: the status keeps the failure's text, and when it is a new one the node
+/// logs it and the cluster's event list gets it.
+fn failed(cfg: &Config, cluster: &Cluster, e: String, refused: bool) {
+    let mut st = status(cfg).unwrap_or_default();
+    let fresh = st.error.as_deref() != Some(e.as_str());
+    st.checked_ms = now_ms();
+    st.error = Some(e.clone());
+    st.refused = refused;
+    save_status(cfg, &st);
+    if fresh {
+        warn!(refused, "cluster: Git source: {e}");
+        cluster.event(
+            if refused { "git_refused" } else { "git_failed" },
+            &cluster.identity.meta.node_id,
+            e,
+        );
+    }
+}
+
+/// REQ: API-002, CLU-003 (ADR-261) — the repository's address as the Cluster page, the audit log
+/// and the API show it: the password of a user part and the values of a query are `(hidden)`.
+fn shown(repo: &str) -> String {
+    wayline_api::secret_fields::hide_url_credentials(repo)
 }
 
 /// The Git source as the Cluster page shows it: from this primary's polls, or from the
@@ -395,7 +452,7 @@ pub(crate) fn view(cfg: &Config, primary: bool) -> Option<wayline_api::model::Cl
     if primary && let Some(g) = &cfg.cluster.git {
         let s = status(cfg).unwrap_or_default();
         return Some(wayline_api::model::ClusterSource {
-            repo: g.repo.to_string(),
+            repo: shown(g.repo.as_str()),
             git_ref: g.git_ref.to_string(),
             path: g.path.to_string(),
             commit: s.commit.clone(),
@@ -404,13 +461,13 @@ pub(crate) fn view(cfg: &Config, primary: bool) -> Option<wayline_api::model::Cl
             subject: s.commit.as_ref().map(|_| s.subject.clone()),
             signed_by: s.signed_by,
             checked_at: at(s.checked_ms),
-            error: s.error,
+            error: s.error.map(|e| hide_failure(cfg, &e)),
             refused: s.refused,
         });
     }
     let m = crate::replication::last_applied(cfg)?.source?;
     Some(wayline_api::model::ClusterSource {
-        repo: m.repo,
+        repo: shown(&m.repo),
         git_ref: m.git_ref,
         path: m.path,
         commit: Some(m.commit),
@@ -451,6 +508,190 @@ pub(crate) fn webhook_ok(cfg: &Config, signature: Option<&str>, body: &[u8]) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// REQ: API-002, CLU-003 (ADR-261) — the repository's address as the Cluster page shows it: the
+    /// password of a user part and the values of a query are `(hidden)`; the configuration holds the
+    /// address as written.
+    #[test]
+    fn api_002_the_git_source_view_shows_no_credentials_of_its_address() {
+        let mut cfg = Config::default();
+        cfg.cluster.git = Some(GitSourceConfig {
+            repo: "https://gu:SECRET_R1@git.example/r.git?token=SECRET_R2".into(),
+            git_ref: "main".into(),
+            path: "t.toml".into(),
+            credentials_file: None,
+            poll_secs: 60,
+            require_signed: false,
+            allowed_signers_file: None,
+            allow_rewind: false,
+            max_bytes: wayline_config::ByteSize::mib(1),
+            webhook_secret_file: None,
+        });
+        let v = view(&cfg, true).expect("the source of a primary with a repository");
+        assert_eq!(
+            v.repo,
+            "https://gu:(hidden)@git.example/r.git?token=(hidden)"
+        );
+        assert!(!format!("{v:?}").contains("SECRET_R"), "{v:?}");
+        assert_eq!(
+            shown("https://git.example/r.git"),
+            "https://git.example/r.git"
+        );
+    }
+
+    /// REQ: API-002, CLU-003 (ADR-261) — a poll that fails (here, as it does without a network: the
+    /// cluster is pinned to another source) says so with the repository's addresses as the Cluster
+    /// page shows them: the failure text, the status, the node's log line and the cluster's event
+    /// list hold no login and no key.
+    #[tokio::test]
+    async fn api_002_a_failed_git_poll_leaves_no_credentials_in_the_status_the_log_or_the_events() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = Config::default();
+        cfg.node.data_dir =
+            wayline_config::SafeString::new(tmp.path().to_string_lossy().into_owned()).unwrap();
+        let git = GitSourceConfig {
+            repo: "https://gu:SECRET_R1@git.example/r.git?token=SECRET_R2".into(),
+            git_ref: "main".into(),
+            path: "t.toml".into(),
+            credentials_file: None,
+            poll_secs: 60,
+            require_signed: false,
+            allowed_signers_file: None,
+            allow_rewind: false,
+            max_bytes: wayline_config::ByteSize::mib(1),
+            webhook_secret_file: None,
+        };
+        cfg.cluster.git = Some(git.clone());
+        std::fs::create_dir_all(cluster_dir(&cfg)).unwrap();
+        save_pin(
+            &cfg,
+            "https://pu:SECRET_R3@git2.example/r.git?key=SECRET_R4",
+            "main",
+            "t.toml",
+        );
+        let clean = |what: &str, text: &str| {
+            for secret in ["SECRET_R1", "SECRET_R2", "SECRET_R3", "SECRET_R4"] {
+                assert!(!text.contains(secret), "{what} shows {secret}: {text}");
+            }
+        };
+        let (e, refused) = poll(&cfg, &git).await.unwrap_err();
+        assert!(refused && e.contains("not fetching"), "{e}");
+        clean("the failure text", &e);
+        assert!(
+            e.contains("git.example/r.git?token=(hidden)")
+                && e.contains("git2.example/r.git?key=(hidden)"),
+            "it still says which addresses: {e}"
+        );
+        let id = wayline_cluster::node::Identity::init_with(
+            tmp.path(),
+            "home",
+            vec!["https://p:8443".into()],
+            "k8s",
+            "gitops",
+        )
+        .unwrap();
+        let cluster = Cluster::new(id, "0.1.0");
+        let ((), log) = crate::test_log::said(|| failed(&cfg, &cluster, e.clone(), refused));
+        let line = log
+            .iter()
+            .find(|(_, l)| l.contains("cluster: Git source"))
+            .map(|(_, l)| l.clone())
+            .expect("the failure is logged");
+        clean("the log line", &line);
+        let events = crate::cluster::events_view(&cluster);
+        assert!(
+            events.iter().any(|ev| ev.kind == "git_refused"),
+            "{events:?}"
+        );
+        clean("the event list", &format!("{events:?}"));
+        let st = status(&cfg).unwrap();
+        clean("the status", &format!("{st:?}"));
+        let shown = view(&cfg, true).unwrap();
+        clean("the Cluster page's source", &format!("{shown:?}"));
+        assert!(shown.error.is_some_and(|e| e.contains("not fetching")));
+    }
+
+    /// REQ: API-002, CLU-003 (ADR-261) — a repository address whose login holds a quote, a backtick or
+    /// an angle bracket, or whose query value holds a `'`, is replaced as it is configured (and as
+    /// the cluster is pinned to it), so a failure's text, the status and the Cluster page hold no part
+    /// of the login or the key, even where a text's scan for addresses would end the address early.
+    #[tokio::test]
+    async fn api_002_a_git_failure_hides_an_address_whose_login_holds_a_quote() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = Config::default();
+        cfg.node.data_dir =
+            wayline_config::SafeString::new(tmp.path().to_string_lossy().into_owned()).unwrap();
+        let repo = "https://gu:pa\"ss_SECRET_R5@git.example/r.git?key=SEC'RET_R6";
+        let git = GitSourceConfig {
+            repo: wayline_config::SafeString::new(repo).unwrap(),
+            git_ref: "main".into(),
+            path: "t.toml".into(),
+            credentials_file: None,
+            poll_secs: 60,
+            require_signed: false,
+            allowed_signers_file: None,
+            allow_rewind: false,
+            max_bytes: wayline_config::ByteSize::mib(1),
+            webhook_secret_file: None,
+        };
+        cfg.cluster.git = Some(git.clone());
+        std::fs::create_dir_all(cluster_dir(&cfg)).unwrap();
+        let pinned = "https://pu:pa`ss_SECRET_R7<SECRET_R8@git2.example/r.git?k=a<b>SECRET_R9";
+        save_pin(&cfg, pinned, "main", "t.toml");
+        let clean = |what: &str, text: &str| {
+            for part in ["SECRET_R5", "RET_R6", "SECRET_R7", "SECRET_R8", "SECRET_R9"] {
+                assert!(!text.contains(part), "{what} shows {part}: {text}");
+            }
+        };
+        let (e, refused) = poll(&cfg, &git).await.unwrap_err();
+        assert!(refused && e.contains("not fetching"), "{e}");
+        clean("the failure text", &e);
+        assert!(
+            e.contains("git.example/r.git?key=(hidden)")
+                && e.contains("git2.example/r.git?k=(hidden)"),
+            "it still says which addresses: {e}"
+        );
+        // A status an earlier text was kept in, with the address as it is written, is shown hidden.
+        let mut st = status(&cfg).unwrap_or_default();
+        st.error = Some(format!("{repo}: HTTP 404"));
+        save_status(&cfg, &st);
+        let shown = view(&cfg, true).unwrap();
+        clean("the Cluster page's source", &format!("{shown:?}"));
+        let said = shown.error.expect("the status keeps the failure");
+        assert!(
+            said.contains("git.example/r.git?key=(hidden)") && said.contains("HTTP 404"),
+            "{said}"
+        );
+        // A configured address that ends in `/`: the transport names the repository without it (the
+        // request is made for the trimmed address), so the trimmed form is replaced as it is
+        // configured too, whatever the login holds.
+        let tmp = tempfile::tempdir().unwrap();
+        for c in ['\'', '"', '`', '<', ' ', 'x'] {
+            let slashed = format!("https://gu:pa{c}ss_SECRET_R10@git.example/r.git/");
+            let trimmed = slashed.trim_end_matches('/');
+            let mut cfg = Config::default();
+            cfg.node.data_dir =
+                wayline_config::SafeString::new(tmp.path().to_string_lossy().into_owned())
+                    .unwrap();
+            cfg.cluster.git = Some(GitSourceConfig {
+                repo: wayline_config::SafeString::new(slashed.as_str()).unwrap(),
+                ..git.clone()
+            });
+            for text in [
+                format!("{trimmed}: HTTP 404"),
+                format!("{slashed} didn't answer within 30s"),
+                format!("{trimmed}/info/refs?service=git-upload-pack: HTTP 404"),
+                format!("{slashed}: HTTP 404"),
+            ] {
+                let said = hide_failure(&cfg, &text);
+                assert!(
+                    !said.contains("SECRET_R10"),
+                    "a login with {c:?}, `{text}` is said as `{said}`"
+                );
+                assert!(said.contains("git.example/r.git"), "{said}");
+            }
+        }
+    }
 
     // REQ: CLU-003 — a commit's file must load and validate before it's used.
     #[test]

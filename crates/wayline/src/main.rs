@@ -72,6 +72,8 @@ mod support_cli;
 mod support_log;
 mod tail;
 mod technitium;
+#[cfg(test)]
+mod test_log;
 mod tls_policy;
 mod traces;
 mod updates;

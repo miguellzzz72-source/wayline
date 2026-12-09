@@ -1442,9 +1442,19 @@ export interface paths {
          *     from (ADR-069): `file`, `added` (made through the UI or API), `override` (replaces the
          *     config files' entry of the same name), or `hidden` (the files' entry is left out; listed so
          *     it can be brought back). `DELETE` on an override's or a hidden entry's path brings the
-         *     files' version back. Secrets aren't part of these sections. A router's key-file paths and
-         *     `username` are shown to an administrator only (their own sign-in or an admin API token);
-         *     everyone gets each router's `credentials` status.
+         *     files' version back. Credentials in a definition are not shown back, to anyone, an
+         *     administrator included: an upstream's `headers` values and `args` read `(hidden)` (the names
+         *     and the number of arguments stay), and the password of the user part and every query value of
+         *     an upstream's `url`, `proxy` and `relay`, of a list's or an alert destination's `url` and of a
+         *     forwarded domain's servers read `(hidden)` (scheme, host, port and path stay). Writing a
+         *     definition back as it was read keeps the stored value of each, while the definition still goes
+         *     where the stored one went (each address keeps its scheme, host, port and path, and every field
+         *     that only tunes it, such as a weight or a timeout, may change; the resolver, proxy, relay and
+         *     TLS fields may not; the headers that name the site on a server stay as stored, and a header is
+         *     added or renamed by writing the hidden values again); a `(hidden)` with nothing stored to keep, or in a definition that moved, is
+         *     refused (422) and the answer names the field. A
+         *     router's key-file paths and `username` are shown to an administrator only (their own sign-in or
+         *     an admin API token); everyone gets each router's `credentials` status.
          */
         get: operations["config_entries"];
         put?: never;

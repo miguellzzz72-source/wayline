@@ -1181,9 +1181,7 @@ pub(crate) fn effective_with(file: &Config, override_base: bool) -> Config {
     match merge_with(file, &stored, override_base) {
         Ok(c) => c,
         Err(errs) => {
-            for e in &errs {
-                error!("config made in the UI/API: {e}");
-            }
+            crate::server::log_config_errors("config made in the UI/API: ", &errs);
             error!(
                 "{}",
                 fallback_line_with(file, &stored, &errs, override_base)

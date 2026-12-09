@@ -1141,9 +1141,15 @@ pub fn write_tools() -> Vec<WriteTool> {
                     method: "PUT",
                     path: format!("/api/v1/forwards/{}", enc(&domain)),
                     body: Some(json!({"servers": servers, "stub": stub})),
+                    // REQ: API-002, FLT-004 (ADR-261) — the summary is shown to everyone who reads
+                    // the plans: the servers' addresses without a token or a password in them.
                     summary: format!(
                         "Send questions under {domain} to {}{how}",
-                        servers.join(", ")
+                        servers
+                            .iter()
+                            .map(|s| crate::secret_fields::hide_url_credentials(s))
+                            .collect::<Vec<_>>()
+                            .join(", ")
                     ),
                     merge: None,
                 })
@@ -1178,7 +1184,11 @@ pub fn write_tools() -> Vec<WriteTool> {
                 if !body.contains_key("url") && !body.contains_key("rules") {
                     return Err("give `url` or `rules`".into());
                 }
-                let from = s(a, "url").unwrap_or_else(|| "inline rules".into());
+                // REQ: API-002, FLT-004 (ADR-261) — as the forward's summary, above.
+                let from = s(a, "url").map_or_else(
+                    || "inline rules".into(),
+                    |u| crate::secret_fields::hide_url_credentials(&u),
+                );
                 Ok(Write {
                     method: "PUT",
                     path: format!("/api/v1/lists/{}", enc(&name)),
@@ -1653,7 +1663,12 @@ pub fn write_tools() -> Vec<WriteTool> {
                 Ok(Write {
                     method: "POST",
                     path: "/api/v1/checks/upstream".into(),
-                    summary: format!("Check the upstream {url}"),
+                    // REQ: API-002, FLT-004 (ADR-261) — the summary is shown to every reader of the
+                    // audit log and the plans: the address without a token or a password in it.
+                    summary: format!(
+                        "Check the upstream {}",
+                        crate::secret_fields::hide_url_credentials(&url)
+                    ),
                     body: Some(u),
                     merge: None,
                 })
@@ -1676,10 +1691,11 @@ pub fn write_tools() -> Vec<WriteTool> {
                     .filter(|v| v.is_object())
                     .cloned()
                     .ok_or("`list` (an object with `url` or `rules`) is required")?;
-                let what = l
-                    .get("url")
-                    .and_then(Value::as_str)
-                    .map_or_else(|| "inline rules".to_owned(), ToOwned::to_owned);
+                let what = l.get("url").and_then(Value::as_str).map_or_else(
+                    || "inline rules".to_owned(),
+                    // REQ: API-002, FLT-004 (ADR-261) — as for an upstream, above.
+                    crate::secret_fields::hide_url_credentials,
+                );
                 Ok(Write {
                     method: "POST",
                     path: "/api/v1/checks/list".into(),
@@ -1960,7 +1976,7 @@ pub fn resources() -> Vec<Resource> {
             uri: "wayline://config",
             name: "config",
             title: "Configuration (redacted)",
-            description: "The running configuration as the API shows it, without secrets: upstreams, upstream groups, lists, and groups (with where each comes from), devices, local names, forwarded domains, and quick rules.",
+            description: "The running configuration as the API shows it, without secrets (a header's value, a plugin's argument, and the password and query values in an address read `(hidden)`): upstreams, upstream groups, lists, and groups (with where each comes from), devices, local names, forwarded domains, and quick rules.",
             reads: &[
                 ("entries", "/api/v1/config/entries"),
                 ("devices", "/api/v1/clients"),
@@ -3126,6 +3142,44 @@ mod tests {
             committed == now,
             "docs/api/mcp-tools.json is out of date: run UPDATE_MCP=1 cargo test -p wayline-api agt_006_committed"
         );
+    }
+
+    // REQ: API-002, FLT-004 (ADR-261) — the summary of a plan, which every reader of the plans and
+    // the audit log sees, names an address without a token or a password in it.
+    #[test]
+    fn api_002_a_plan_summary_names_no_credentials() {
+        let secret = "https://u:SECRET4@dns.example/dns-query?token=SECRET5";
+        let cases = [
+            (
+                "check_upstream",
+                json!({"upstream": {"url": secret}, "reason": "r"}),
+            ),
+            (
+                "check_list",
+                json!({"list": {"url": secret}, "reason": "r"}),
+            ),
+            (
+                "plan_add_list",
+                json!({"name": "ads", "url": secret, "reason": "r"}),
+            ),
+            (
+                "plan_forward_domain",
+                json!({"domain": "corp.example", "servers": ["10.0.0.53", secret], "reason": "r"}),
+            ),
+        ];
+        let tools = write_tools();
+        for (name, a) in cases {
+            let tool = tools
+                .iter()
+                .find(|t| t.name == name)
+                .unwrap_or_else(|| panic!("no tool {name}"));
+            let w = (tool.write)(&a).unwrap();
+            assert!(
+                !w.summary.contains("SECRET") && w.summary.contains("(hidden)"),
+                "{name}: {}",
+                w.summary
+            );
+        }
     }
 
     // REQ: AGT-005, OBS-038 (ADR-186) — plan_set_anomaly_mute offers every kind of finding the

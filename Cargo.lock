@@ -3634,6 +3634,7 @@ dependencies = [
  "rust-embed",
  "serde",
  "serde_json",
+ "wayline-config",
  "wayline-store",
  "wayline-telemetry",
  "tokio",
