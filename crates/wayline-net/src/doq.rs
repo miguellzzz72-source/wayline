@@ -15,11 +15,11 @@ use std::time::Duration;
 
 use quinn::crypto::rustls::QuicServerConfig;
 use tokio::sync::{Semaphore, watch};
-use tokio::task::{JoinHandle, JoinSet};
+use tokio::task::JoinHandle;
 use tracing::debug;
 
 use crate::handler::{ClientId, QueryHandler, RequestMeta, Response, Transport};
-use crate::quic_limits::{self, Handshake};
+use crate::quic_limits::{self, Handshake, IdleCheck, Streams};
 use crate::tls::CertStore;
 
 /// RFC 9250 §4.3 error codes.
@@ -258,39 +258,34 @@ async fn serve_conn<H: QueryHandler>(
         transport: Transport::Doq,
         client_id,
     };
-    // The streams of this connection: they end with it (the set aborts them when it is dropped),
-    // and a connection with none open for `limit` is idle.
-    let mut streams = JoinSet::new();
+    // The streams of this connection: they end with it (dropping `streams` aborts them), and a
+    // connection with none open for `limit` is idle. One timer serves the whole connection: it is
+    // not moved at each stream (that was a per-query cost), it is looked at when it fires.
+    let mut streams = Streams::new();
+    let idle = tokio::time::sleep(limit);
+    tokio::pin!(idle);
     loop {
         let accept = conn.accept_bi();
         tokio::pin!(accept);
-        let idle = tokio::time::sleep(limit);
-        tokio::pin!(idle);
         let (send, recv) = loop {
             tokio::select! {
+                biased;
                 r = &mut accept => match r {
                     Ok(bi) => break bi,
                     Err(_) => return,
                 },
                 // REQ: DNS-004 (ADR-259) — quinn's own idle timer restarts on every packet, a
                 // PING included, so a connection with nothing open is closed here.
-                () = &mut idle => {
-                    while streams.try_join_next().is_some() {}
-                    if streams.is_empty() {
+                () = &mut idle => match streams.idle_check(limit) {
+                    IdleCheck::Close => {
                         stats.idle_closed.fetch_add(1, Ordering::Relaxed);
                         conn.close(quinn::VarInt::from_u32(DOQ_NO_ERROR), b"idle");
                         return;
                     }
-                    idle.as_mut().reset(tokio::time::Instant::now() + limit);
-                }
-                Some(_) = streams.join_next(), if !streams.is_empty() => {
-                    idle.as_mut().reset(tokio::time::Instant::now() + limit);
-                }
+                    IdleCheck::Until(at) => idle.as_mut().reset(tokio::time::Instant::from_std(at)),
+                },
             }
         };
-        // Finished stream tasks are taken out of the set before another one is added, so it holds
-        // the streams that are open and no more.
-        while streams.try_join_next().is_some() {}
         let (conn, handler, stats) = (conn.clone(), Arc::clone(&handler), Arc::clone(&stats));
         streams.spawn(async move {
             if serve_stream(send, recv, &meta, handler.as_ref(), &stats, limit)
