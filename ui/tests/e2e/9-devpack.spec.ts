@@ -583,8 +583,10 @@ test('api_013 a second sign-out while the first waits for its answer leaves the 
   // server). The first answer gives a provider's address, and the provider's page is slow to come; an answer to a
   // second request would come after it, with no address. The second click asks nothing and changes nothing: the page
   // reaches the provider's address, loads once (there), and that page is paused.
-  // The first answer is held until the test has made the second click (no time window the click has to land in, so
-  // how busy the machine is changes nothing); an answer to a second request would follow the first.
+  // The first request is held until the test has made the second click, and is only then sent to the server (no time
+  // window the click has to land in, so how busy the machine is changes nothing; and the session is still alive while
+  // the page runs its own requests, so none of them is answered with a 401 that would draw the sign-in page and take
+  // the Sign out button away before the second click); a second request would follow the first answer.
   const s = await fresh(browser, { signedOut: true });
   await storePack(s.page, FR_TEXT);
   await s.page.goto('/');
@@ -597,13 +599,14 @@ test('api_013 a second sign-out while the first waits for its answer leaves the 
   const answeredFirst = new Promise<void>((go) => (firstDone = go));
   await s.page.route('**/api/v1/auth/logout', async (r) => {
     const first = ++asked === 1;
-    const res = await r.fetch();
     if (first) {
       await clicked;
+      const res = await r.fetch();
       await r.fulfill({ response: res, status: 200, json: { logoutUrl: '/?devpack-test=provider-logout' } });
       firstDone();
     } else {
       await answeredFirst;
+      const res = await r.fetch();
       await r.fulfill({ response: res });
     }
   });
