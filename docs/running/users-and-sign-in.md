@@ -45,22 +45,27 @@ allow_insecure_basic = false
 
 Users, sessions, and tokens are kept in `<data_dir>/state.db` (SQLite). If it can't be opened, the API stays off and DNS keeps answering.
 
-**Lost the admin password.** If another admin can still sign in, they set a new password for you in **Settings → Users**. If no admin can, there is no reset command: the setup token and `WAYLINE_BOOTSTRAP_ADMIN_*` only work while no user exists. Instead, write a new password hash into `state.db` while the server is stopped. In a cluster, do it on the primary; the other nodes take their users from it. You need the `sqlite3` tool on the host (the container image has none).
-1. Make the hash. `wayline auth hash-password` reads one line from standard input, checks the same rules as the web UI (at least 10 characters), and prints an Argon2id hash. `read -s` keeps the password off the screen and out of the shell history:
+**Lost the admin password.** If another admin can still sign in, they set a new password for you in **Settings → Users**. If no admin can, there is no reset command: the setup token and `WAYLINE_BOOTSTRAP_ADMIN_*` only work while no user exists. Instead, write a new password hash into `state.db` while the server is stopped. In a cluster, do it on the primary; the other nodes take their users from it. You need the `sqlite3` tool on the host (the container image has none). This is a stop-gap: the file edit isn't recorded in the audit log, and a reset command is a possible later feature.
+1. Make the hash, in bash or zsh (`read -s` isn't in plain `sh`). `wayline auth hash-password` reads one line from standard input, checks the same rules as the web UI (at least 10 characters), and prints an Argon2id hash. `read -s` keeps the password off the screen and out of the shell history. Check that the line printed starts with `$argon2id$` before you go on:
    ```sh
    read -rs P && H=$(printf '%s\n' "$P" | wayline auth hash-password) && unset P && echo "$H"
    # in Docker or Compose: ... | docker exec -i <container> wayline auth hash-password
    ```
 2. Stop the server, and back up the data directory. DNS doesn't answer while it's stopped.
-3. Check the account name, then write the hash. The second command prints `1` when it changed one account:
+3. In the same shell as step 1 (`H` is a shell variable), check the account name, then write the hash. Pick an account whose `oidc_provider` is empty: accounts that sign in with a provider have no password here. The second command writes nothing unless `H` is set, and prints `1` when it changed one account; the third ends the account's sessions, as setting a password in Settings does:
    ```sh
-   sqlite3 <data_dir>/state.db "SELECT id, username, role, disabled, totp_enabled FROM users;"
-   sqlite3 <data_dir>/state.db "UPDATE users SET password_hash = '$H', password_changed = strftime('%s','now') WHERE username = 'admin'; SELECT changes();"
+   sqlite3 <data_dir>/state.db "SELECT id, username, role, disabled, totp_enabled, oidc_provider FROM users;"
+   [ -n "$H" ] && sqlite3 <data_dir>/state.db "UPDATE users SET password_hash = '$H', password_changed = strftime('%s','now') WHERE username = 'admin'; SELECT changes();"
+   sqlite3 <data_dir>/state.db "DELETE FROM sessions WHERE display_token IS NULL AND user_id = (SELECT id FROM users WHERE username = 'admin');"
    ```
-   If you have also lost two-factor sign-in and its recovery codes, add `totp_enabled = 0, totp_secret = NULL` to the `SET`, and enrol again after you sign in.
-4. Start the server and sign in with the new password. A restart also clears the lockout count.
+   If you have also lost two-factor sign-in and its recovery codes, clear all of it, then enrol again after you sign in:
+   ```sh
+   sqlite3 <data_dir>/state.db "UPDATE users SET totp_enabled = 0, totp_secret = NULL, totp_last_step = 0 WHERE username = 'admin'; DELETE FROM recovery_codes WHERE user_id = (SELECT id FROM users WHERE username = 'admin');"
+   ```
+   If `[auth] totp_required_roles` lists `admin`, take `admin` out of the list for now and restart: with the role required and no code set up, the sign-in is refused and you can't reach Settings to enrol. Put it back after you have enrolled.
+4. Start the server and sign in with the new password. A restart also clears the lockout count. With `disable_local_login = true` the password works only from `allowed_admin_networks` (see **Break-glass sign-in** below); if the admin signs in with a provider, use that instead.
 
-Run the `sqlite3` commands as the user that owns the data directory (`wayline` for a native install; root, or the container's user, for the Compose bundle), so the file keeps its owner. Editing the file by hand isn't recorded in the audit log.
+Run the `sqlite3` commands as the user that owns the data directory (`wayline` for a native install; root, or the container's user, for the Compose bundle), so the file keeps its owner.
 
 **Sign in with Keycloak, Authentik, or another OpenID Connect provider.** Each provider gets a "Sign in with ..." button. People are created in Wayline the first time they sign in, and their role comes from their groups at every sign-in:
 ```toml
