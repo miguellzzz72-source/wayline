@@ -14,6 +14,8 @@
   import ErrorNote from '../lib/components/ErrorNote.svelte';
   import HelpButton from '../lib/components/HelpButton.svelte';
   import ShareBar from '../lib/components/ShareBar.svelte';
+  import SortTh from '../lib/components/SortTh.svelte';
+  import { sortBy, toggleSort, type SortState } from '../lib/sort';
   import { tr, own } from '../lib/i18n';
   import T from '../lib/i18n/T.svelte';
   const { t, tn } = tr('cache');
@@ -185,6 +187,22 @@
   // REQ: OBS-021 — the size advice's verdicts.
   const sizingLabel: Record<string, string> = { grow: t('could grow'), shrink: t('could shrink'), ok: t('right size'), learning: t('learning') };
   const sizingTone: Record<string, string> = { grow: 'warn', shrink: 'info', ok: 'ok', learning: '' };
+  // REQ: API-005 (ADR-246, GitHub issue #152) — client-side column sort on top cached entries.
+  type TopCol = 'name' | 'qtype' | 'answer' | 'ttl' | 'nodes' | 'hits' | 'bytes';
+  let topSort = $state<SortState<TopCol>>(null);
+  const numTopCols = new Set<TopCol>(['nodes', 'hits', 'bytes']);
+  const onTopSort = (k: TopCol) => (topSort = toggleSort(topSort, k, numTopCols.has(k) ? 'desc' : 'asc'));
+  const sortedMerged = $derived(
+    sortBy(merged, topSort, {
+      name: (m) => m.name,
+      qtype: (m) => m.qtype,
+      answer: (m) => `${m.rcode}:${m.answers}`,
+      ttl: (m) => m.ttlMin,
+      nodes: (m) => m.nodes.length,
+      hits: (m) => m.hits,
+      bytes: (m) => m.bytes,
+    }),
+  );
 </script>
 
 {#snippet cachekey()}<span class="mono" translate="no">[cache]</span>{/snippet}
@@ -358,13 +376,17 @@
           <table class="compact">
             <thead>
               <tr>
-                <th>{t('Name')}</th><th>{t('Type')}</th><th>{t('Answer')}</th><th>{t('Fresh')}</th>
-                {#if multi}<th>{t('Nodes')}</th>{/if}
-                <th class="num">{t('Hits')}</th><th class="num">{t('Size')}</th>
+                <SortTh key="name" label={t('Name')} sort={topSort} onsort={onTopSort} />
+                <SortTh key="qtype" label={t('Type')} sort={topSort} onsort={onTopSort} />
+                <SortTh key="answer" label={t('Answer')} sort={topSort} onsort={onTopSort} />
+                <SortTh key="ttl" label={t('Fresh')} sort={topSort} onsort={onTopSort} />
+                {#if multi}<SortTh key="nodes" label={t('Nodes')} sort={topSort} onsort={onTopSort} />{/if}
+                <SortTh key="hits" label={t('Hits')} sort={topSort} onsort={onTopSort} num />
+                <SortTh key="bytes" label={t('Size')} sort={topSort} onsort={onTopSort} num />
               </tr>
             </thead>
             <tbody>
-              {#each merged as m (m.key)}
+              {#each sortedMerged as m (m.key)}
                 <tr class:open={expanded === m.key}>
                   <td class="mono"><button class="link" onclick={() => (lookupName = m.name)} title={rowWords.lookItUp}><span translate="no">{m.name}</span></button></td>
                   <td><span translate="no">{m.qtype}</span>{#if m.dnssecOk}<span class="muted small">{rowWords.dnssecOk}</span>{/if}</td>

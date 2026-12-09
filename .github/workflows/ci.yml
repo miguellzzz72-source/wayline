@@ -20,7 +20,7 @@ jobs:
   fmt:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@1.99.0
         with: { components: rustfmt }
       - run: cargo fmt --all --check
@@ -28,7 +28,7 @@ jobs:
   clippy:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@1.99.0
         with: { components: clippy }
       - uses: Swatinem/rust-cache@v2
@@ -40,7 +40,7 @@ jobs:
         os: [ubuntu-latest, ubuntu-24.04-arm]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@1.99.0
       - uses: Swatinem/rust-cache@v2
       - name: cargo test --workspace
@@ -72,7 +72,7 @@ jobs:
   deny:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: EmbarkStudios/cargo-deny-action@v2
 
   # REQ: NFR-001 — the harness runs end to end. Hosted runners are too noisy for the 5%
@@ -81,7 +81,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@1.99.0
       - uses: Swatinem/rust-cache@v2
       - run: sh .github/scripts/apt-install.sh dnsperf
@@ -100,7 +100,7 @@ jobs:
   site:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - run: python3 site/build.py --check
       - run: python3 docs/index.py --check
       - run: python3 site/build.py --selftest
@@ -120,7 +120,7 @@ jobs:
       run:
         working-directory: ui
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           # REQ: API-012 — the i18n report compares a locale file with HEAD^1 (sensitive and swap lines).
           fetch-depth: 2
@@ -162,7 +162,7 @@ jobs:
       run:
         working-directory: ui
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Start Keycloak and Authentik
         run: docker compose -f tests/oidc/compose.yml up -d --wait --wait-timeout 300
       - uses: actions/setup-node@v7
@@ -214,7 +214,7 @@ jobs:
           - { runner: ubuntu-24.04-arm, tool: k3d }
     runs-on: ${{ matrix.runner }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with: { fetch-depth: 0 }
       - uses: azure/setup-helm@v5
       - uses: actions/setup-python@v7
@@ -236,6 +236,9 @@ jobs:
       # REQ: OPS-002 (ADR-239) — resolvers.kind renders and refusals.
       - name: Resolver pods as a Deployment or a DaemonSet
         run: bash deploy/helm/resolvers-kind-test.sh
+      # REQ: OPS-002, OPS-003, CLU-009 (ADR-241) — service.dns.includeController renders and refusals.
+      - name: DNS Service without the controller
+        run: bash deploy/helm/include-controller-test.sh
       # REQ: OPS-014 — the upgrade hook renders as a pre-upgrade Job only when asked for.
       - name: Upgrade hook
         run: bash deploy/helm/upgrade-hook-test.sh
@@ -271,7 +274,7 @@ jobs:
     # The cluster e2e's maintenance steps (T13.4) add about six minutes.
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@1.99.0
       - uses: Swatinem/rust-cache@v2
       # `wedge-test` is the watchdog e2e's hook (OPS-012): inert without WAYLINE_WEDGE_AFTER_SECS.
@@ -379,7 +382,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@1.99.0
       - uses: Swatinem/rust-cache@v2
       - run: cargo build --profile bench-fast -p wayline
@@ -409,6 +412,10 @@ jobs:
       # REQ: T8.2 — router integrations against fake UniFi, OPNsense, and MikroTik APIs.
       - name: Router integrations
         run: bash deploy/routers-e2e.sh target/bench-fast/wayline
+      # REQ: T8.2 (issue 150) — a DHCP server on another host pushes its leases: who may, bad
+      # input, names shown, a push that clears, the audit row.
+      - name: DHCP lease push
+        run: bash deploy/dhcp-push-e2e.sh target/bench-fast/wayline
       # REQ: FLT-006, DNS-014, DNS-015 (ADR-238) — clients named by a trusted forwarder's ECS,
       # behind real CoreDNS, dnsmasq, nginx and HAProxy.
       - name: ECS from DNS forwarders

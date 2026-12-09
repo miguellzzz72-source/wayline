@@ -73,6 +73,11 @@ pub const SCOPES: &[(&str, &str)] = &[
         "config:write:simulate",
         "change the change-simulation settings (on/off, bounds, plans simulating by default)",
     ),
+    // REQ: T8.2, API-010, AGT-004 (ADR-248) — the credential of a DHCP host: one route, nothing else.
+    (
+        "dhcp:push",
+        "push the leases of a DHCP server on another host (POST /api/v1/dhcp/leases), and nothing else",
+    ),
     ("ops:pause", "pause and resume blocking"),
     ("ops:cache", "flush the cache"),
     (
@@ -108,8 +113,9 @@ pub const DEFAULT_SCOPES: &[&str] = &["analytics:read", "config:read"];
 /// token for MCP may not: they are neither advertised (`scopes_supported`) nor taken from an
 /// identity provider's token. `cluster:upgrade` makes a root service install a build on the
 /// native nodes; it is for a token an admin made for that job (the chart's upgrade hook), not
-/// for an assistant signed in through a provider.
-pub const NOT_FOR_OAUTH: &[&str] = &["cluster:upgrade"];
+/// for an assistant signed in through a provider. `dhcp:push` (ADR-248) is the credential of a
+/// DHCP host that pushes its leases: machine ingest, no assistant's business either.
+pub const NOT_FOR_OAUTH: &[&str] = &["cluster:upgrade", "dhcp:push"];
 
 /// REQ: AGT-008 (ADR-182) — whether an OAuth access token for MCP may carry `scope`.
 pub fn oauth_scope(scope: &str) -> bool {
@@ -120,7 +126,10 @@ pub fn oauth_scope(scope: &str) -> bool {
 fn scope_role(scope: &str) -> Role {
     if scope == "cluster:admin" || scope == "cluster:upgrade" {
         Role::Admin
-    } else if scope.starts_with("config:write:") || scope.starts_with("ops:") {
+    } else if scope.starts_with("config:write:")
+        || scope.starts_with("ops:")
+        || scope == "dhcp:push"
+    {
         Role::Operator
     } else {
         Role::Viewer
@@ -287,6 +296,10 @@ pub fn required(method: &Method, path: &str) -> Need {
         if under("/api/v1/listen-interfaces") {
             return Need::Forbidden;
         }
+        // REQ: OPS-004, FLT-004 (ADR-240) — outbound proxy carries update/list traffic and credentials: admin-only.
+        if under("/api/v1/outbound-proxy") {
+            return Need::Forbidden;
+        }
         // REQ: CLU-013 (T13.2) — what every node serves.
         if under("/api/v1/cluster/rollout-settings") {
             return Need::Scope("cluster:admin");
@@ -417,6 +430,8 @@ fn post_need(p: &str) -> Option<Need> {
         "/api/v1/analytics/anomalies/acknowledge" | "/api/v1/analytics/anomalies/unacknowledge" => {
             Need::Scope("ops:anomalies")
         }
+        // REQ: T8.2, API-010 (ADR-248) — a DHCP host's own scope: this route and no other.
+        "/api/v1/dhcp/leases" => Need::Scope("dhcp:push"),
         "/api/v1/cluster/promote" => Need::Scope("cluster:admin"),
         // REQ: OBS-033 — a note on the time charts is an immediate, append-only op.
         "/api/v1/annotations" => Need::Scope("ops:annotate"),
@@ -696,6 +711,120 @@ mod tests {
             Scope("config:write:rules")
         );
         assert_eq!(required(&Method::PUT, "/api/v1/rules"), Forbidden);
+    }
+
+    /// REQ: T8.2, API-010, AGT-004 (ADR-248) — the lease push has a scope of its own, `dhcp:push`:
+    /// an operator-level scope (a viewer can't make the token), not part of `config:write:*`, not
+    /// a default, and not for an OAuth sign-in for MCP. Reading the leases maps to nothing.
+    #[test]
+    fn agt_004_the_lease_push_needs_its_own_scope() {
+        assert_eq!(
+            required(&Method::POST, "/api/v1/dhcp/leases"),
+            Need::Scope("dhcp:push")
+        );
+        assert_eq!(
+            required(&Method::POST, "/api/v1/dhcp/leases/"),
+            Need::Scope("dhcp:push")
+        );
+        // (Reading the leases isn't mapped either, today.)
+        for m in [Method::GET, Method::PUT, Method::DELETE, Method::PATCH] {
+            assert_eq!(required(&m, "/api/v1/dhcp/leases"), Need::Forbidden, "{m}");
+        }
+        let scopes = parse_scopes(&["dhcp:push".into()]).unwrap();
+        assert_eq!(implied_role(&scopes), Role::Operator);
+        assert!(!DEFAULT_SCOPES.contains(&"dhcp:push"));
+        assert!(
+            !parse_scopes(&["config:write:*".into()])
+                .unwrap()
+                .contains("dhcp:push"),
+            "config:write:* is the write areas, not the push"
+        );
+        assert!(!oauth_scope("dhcp:push"));
+        assert!(SCOPES.iter().any(|(n, _)| *n == "dhcp:push"));
+    }
+
+    /// REQ: T8.2, API-010, AGT-004 (ADR-248) — each way in is refused: another scope, a switched-off
+    /// agent policy, a token restricted to a group, a push with no reason.
+    #[test]
+    fn agt_004_the_lease_push_is_refused_without_the_scope_or_a_reason() {
+        let policy = Policy::default();
+        let push = |g: &super::super::AgentGrant, why: Option<&str>| {
+            check(
+                &policy,
+                g,
+                "tok",
+                &Method::POST,
+                "/api/v1/dhcp/leases",
+                why,
+                None,
+            )
+        };
+        assert!(push(&grant(&["dhcp:push"], None), Some("lease event")).is_ok());
+        let other = grant(
+            &[
+                "analytics:read",
+                "config:read",
+                "config:write:clients",
+                "ops:cache",
+                "cluster:admin",
+                "cluster:upgrade",
+            ],
+            None,
+        );
+        let e = push(&other, Some("lease event")).unwrap_err();
+        assert!(format!("{e:?}").contains("dhcp:push"), "{e:?}");
+        let e = push(&grant(&["dhcp:push"], Some("kids")), Some("lease event")).unwrap_err();
+        assert!(format!("{e:?}").contains("restricted to group"), "{e:?}");
+        let e = push(&grant(&["dhcp:push"], None), None).unwrap_err();
+        assert!(format!("{e:?}").contains("say why"), "{e:?}");
+        let e = push(&grant(&["dhcp:push"], None), Some("  ")).unwrap_err();
+        assert!(format!("{e:?}").contains("say why"), "{e:?}");
+        policy.set(false, 120);
+        let e = push(&grant(&["dhcp:push"], None), Some("lease event")).unwrap_err();
+        assert!(format!("{e:?}").contains("switched off"), "{e:?}");
+    }
+
+    /// REQ: T8.2, API-010, AGT-004 (ADR-248) — a token that holds only `dhcp:push` is refused on
+    /// every other route of the API: the whole OpenAPI document is walked (every path and method),
+    /// with each parameter filled in, and the push is the only route that takes it (besides the
+    /// two that every agent may read, who it is). Neither MCP tool nor REST call behind one needs it.
+    #[test]
+    fn agt_004_the_dhcp_push_scope_allows_nothing_else() {
+        use utoipa::OpenApi;
+        let doc = serde_json::to_value(crate::ApiDoc::openapi()).unwrap();
+        let g = grant(&["dhcp:push"], None);
+        let policy = Policy::default();
+        let (mut walked, mut allowed) = (0, Vec::new());
+        for (path, item) in doc["paths"].as_object().unwrap() {
+            let concrete = path
+                .split('/')
+                .map(|seg| if seg.starts_with('{') { "x" } else { seg })
+                .collect::<Vec<_>>()
+                .join("/");
+            for verb in item.as_object().unwrap().keys() {
+                let method = match verb.as_str() {
+                    "get" => Method::GET,
+                    "head" => Method::HEAD,
+                    "post" => Method::POST,
+                    "put" => Method::PUT,
+                    "delete" => Method::DELETE,
+                    "patch" => Method::PATCH,
+                    _ => continue,
+                };
+                walked += 1;
+                if required(&method, &concrete) == Need::Any {
+                    continue;
+                }
+                if check(&policy, &g, "tok", &method, &concrete, Some("why"), None).is_ok() {
+                    allowed.push(format!("{method} {path}"));
+                }
+            }
+        }
+        assert!(walked > 150, "the document lists the routes: {walked}");
+        assert_eq!(allowed, ["POST /api/v1/dhcp/leases"]);
+        // And the MCP endpoint itself is open to any agent, but no tool's REST call is: a tool
+        // reads or plans through the paths above, none of which the scope allows.
+        assert_eq!(required(&Method::POST, "/mcp"), Need::Any);
     }
 
     /// REQ: AGT-004 (T6.13) — looking at the cache is analytics; flushing needs `ops:cache`.
@@ -984,6 +1113,19 @@ mod tests {
         );
         assert_eq!(
             required(&Method::DELETE, "/api/v1/listen-interfaces/default"),
+            Need::Forbidden
+        );
+    }
+
+    // REQ: OPS-004, FLT-004 (ADR-240) — agents may never change `/outbound-proxy/*`.
+    #[test]
+    fn ops_004_agent_scope_for_outbound_proxy() {
+        assert_eq!(
+            required(&Method::PUT, "/api/v1/outbound-proxy/default"),
+            Need::Forbidden
+        );
+        assert_eq!(
+            required(&Method::DELETE, "/api/v1/outbound-proxy/default"),
             Need::Forbidden
         );
     }

@@ -79,7 +79,7 @@ async function stubRecognition(page: Page, stub: () => Stub, addr = ADDR) {
 /** The Why? drawer of `addr`'s row, open, with its quick rule form shown (with `bare`: checked to be the form for a bare address). */
 async function whyDrawer(page: Page, addr = ADDR, bare = addr === ADDR) {
   await page.goto(`/#/queries?client=${addr}&name=${NAME}&match=exact`);
-  const why = page.getByRole('button', { name: 'Why?' }).first();
+  const why = page.getByRole('button', { name: 'Explain & rule' }).first();
   await expect(async () => {
     await page.reload();
     await expect(why).toBeVisible({ timeout: 2000 });

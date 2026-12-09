@@ -3,7 +3,8 @@
   // cursor, a stage-timing bar per row, and "Why?" (explain, FLT-013) in a drawer.
   import { api, type S } from '../lib/api';
   import { route, navigate } from '../lib/router.svelte';
-  import { logDate, logTime, ms, num } from '../lib/format';
+  import { logDate, logDateTimeTz, logDayKey, logDayLabel, logTime, ms, num } from '../lib/format';
+  import { browserTz, displayTz, ianaTimeZones, setDisplayTz } from '../lib/tz.svelte';
   import Drawer from '../lib/components/Drawer.svelte';
   import ErrorNote from '../lib/components/ErrorNote.svelte';
   import ExplainView from '../lib/components/ExplainView.svelte';
@@ -12,6 +13,8 @@
   import HelpButton from '../lib/components/HelpButton.svelte';
   import QuickRuleForm from '../lib/components/QuickRuleForm.svelte';
   import CacheCard from '../lib/components/CacheCard.svelte';
+  import SortTh from '../lib/components/SortTh.svelte';
+  import { sortBy, toggleSort, type SortState } from '../lib/sort';
   import { can } from '../lib/session.svelte';
   import { mayBeAt } from '../lib/deviceKeys';
   import { relabelRows } from '../lib/queryRows';
@@ -30,10 +33,17 @@
     { v: '-168h', l: t('7 days') },
     { v: '', l: t('All') },
   ];
-  // The live badge's words and the two constant texts of every row, read once for the page's life.
+  // The live badge's words and the constant texts of every row, read once for the page's life.
   const liveText = { open: t('streaming'), connecting: t('connecting'), retrying: t('retrying') };
   const nodeTip = t('The cluster node that answered');
-  const whyText = t('Why?');
+  const upstreamTip = t('The upstream whose answer was used');
+  // REQ: FLT-005, FLT-013 (ADR-245, GitHub issue #151) — name tells operators both actions behind it.
+  const whyText = t('Explain & rule');
+  const allowText = t('Allow');
+  const allowingText = t('Allowing…');
+  const allowedText = t('Allowed');
+  const localTz = browserTz();
+  const tzZones = ianaTimeZones();
   const PAGE = 100;
 
   // The form mirrors the URL; "Search" writes it, and the URL drives loading.
@@ -377,6 +387,72 @@
   }
 
   const maxMs = $derived(Math.max(1, ...rows.map((r) => r.totalMs)));
+  const canOperate = $derived(can('operator'));
+  // REQ: FLT-005 (ADR-245, GitHub issue #151) — one-click global Allow on blocked rows, with inline
+  // status feedback and one-click Undo.
+  let allowBusy = $state<Record<string, boolean>>({});
+  let allowedIds = $state<Record<string, string>>({});
+  let allowNotice = $state<{ domain: string; id: string; text: string } | null>(null);
+  let allowError = $state<unknown>(null);
+
+  async function quickAllow(domain: string) {
+    if (allowBusy[domain] || allowedIds[domain]) return;
+    allowBusy = { ...allowBusy, [domain]: true };
+    allowError = null;
+    const id = `r-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+    try {
+      const c = await api.putRule(id, {
+        action: 'allow',
+        domain,
+        devices: [],
+        groups: [],
+        note: 'Allowed from query log',
+      });
+      allowedIds = { ...allowedIds, [domain]: id };
+      allowNotice = { domain, id, text: c.impact ?? t('Allowed {domain} for everyone.', { domain }) };
+    } catch (e) {
+      allowError = e;
+    } finally {
+      allowBusy = { ...allowBusy, [domain]: false };
+    }
+  }
+
+  async function undoQuickAllow(domain: string, id: string) {
+    allowError = null;
+    try {
+      await api.deleteRule(id);
+      const next = { ...allowedIds };
+      delete next[domain];
+      allowedIds = next;
+      if (allowNotice?.id === id) allowNotice = null;
+    } catch (e) {
+      allowError = e;
+    }
+  }
+
+  // REQ: API-005 (ADR-246, GitHub issue #152) — client-side sort of the loaded query log page.
+  type LogCol = 'time' | 'client' | 'name' | 'qtype' | 'status' | 'rule' | 'totalMs';
+  let logSort = $state<SortState<LogCol>>(null);
+  const numLogCols = new Set<LogCol>(['time', 'totalMs']);
+  const onLogSort = (k: LogCol) => (logSort = toggleSort(logSort, k, numLogCols.has(k) ? 'desc' : 'asc'));
+  const shownRows = $derived(
+    sortBy(rows, logSort, {
+      time: (r) => r.tsUnixMicros,
+      client: (r) => r.clientName ?? r.client,
+      name: (r) => r.name,
+      qtype: (r) => r.qtype,
+      status: (r) => r.status,
+      rule: (r) => r.list ?? '',
+      totalMs: (r) => r.totalMs,
+    }),
+  );
+
+  // REQ: OBS-003 (ADR-244, GitHub issue #161) — day separator rows appear whenever the loaded
+  // rows span more than one calendar day in the active display timezone (and rows are in time order).
+  const rowDays = $derived(shownRows.map((r) => logDayKey(r.time, displayTz.value)));
+  const multiDay = $derived(
+    (!logSort || logSort.key === 'time') && rowDays.length > 1 && new Set(rowDays).size > 1,
+  );
 </script>
 
 {#snippet strong(x: string)}<strong translate="no">{x}</strong>{/snippet}
@@ -481,9 +557,17 @@
         <select name="from" bind:value={from} onchange={() => search()}>
           <!-- REQ: OBS-028 (ADR-219) — a start from a link (an RFC 3339 time) is one of the choices. -->
           {#if from && !RANGES.some((r) => r.v === from)}
-            <option value={from}>{t('from {time}', { time: Number.isNaN(Date.parse(from)) ? from : logDate(from) })}</option>
+            <option value={from}>{t('from {time}', { time: Number.isNaN(Date.parse(from)) ? from : logDate(from, displayTz.value) })}</option>
           {/if}
           {#each RANGES as r (r.v)}<option value={r.v}>{r.l}</option>{/each}
+        </select>
+      </label>
+      <!-- REQ: OBS-003 (ADR-244, GitHub issue #161) — display timezone for the query log, persisted in this browser. -->
+      <label class="field">{t('Timezone')}
+        <select name="tz" data-testid="qlog-tz" value={displayTz.value} onchange={(e) => setDisplayTz((e.currentTarget as HTMLSelectElement).value)}>
+          <option value="">{t('Local ({tz})', { tz: localTz })}</option>
+          <option value="UTC" translate="no">UTC</option>
+          {#each tzZones as z (z)}<option value={z} translate="no">{z}</option>{/each}
         </select>
       </label>
     </div>
@@ -499,6 +583,17 @@
   </form>
 
   <ErrorNote {error} />
+  <ErrorNote error={allowError} />
+  {#if allowNotice}
+    <!-- REQ: FLT-005 (ADR-245, GitHub issue #151) — confirmation with Undo and link to Quick rules. -->
+    <div class="notice ok small row" role="status" data-testid="quick-allow-notice">
+      <span>{allowNotice.text}</span>
+      <span class="spacer"></span>
+      <button type="button" class="link" onclick={() => allowNotice && undoQuickAllow(allowNotice.domain, allowNotice.id)}>{t('Undo')}</button>
+      <a href="#/rules">{t('Quick rules')}</a>
+      <button type="button" class="link" onclick={() => (allowNotice = null)}>{t('Dismiss')}</button>
+    </div>
+  {/if}
 
   <section class="card">
     {#if rows.length === 0 && !loading}
@@ -508,15 +603,26 @@
         <table class="log">
           <thead>
             <tr>
-              <th>{t('Time')}</th><th>{t('Client')}</th><th>{t('Name')}</th><th>{t('Type')}</th><th>{t('Status')}</th><th>{t('Rule')}</th>
-              <th class="num">{t('Time taken')}</th><th></th>
+              <SortTh key="time" label={t('Time')} sort={logSort} onsort={onLogSort} />
+              <SortTh key="client" label={t('Client')} sort={logSort} onsort={onLogSort} />
+              <SortTh key="name" label={t('Name')} sort={logSort} onsort={onLogSort} />
+              <SortTh key="qtype" label={t('Type')} sort={logSort} onsort={onLogSort} />
+              <SortTh key="status" label={t('Status')} sort={logSort} onsort={onLogSort} />
+              <SortTh key="rule" label={t('Rule')} sort={logSort} onsort={onLogSort} />
+              <SortTh key="totalMs" label={t('Time taken')} sort={logSort} onsort={onLogSort} num />
+              <th></th>
             </tr>
           </thead>
           <tbody>
-            {#each rows as r, i (r.tsUnixMicros + ':' + i)}
+            {#each shownRows as r, i (r.tsUnixMicros + ':' + i)}
+              {#if multiDay && (i === 0 || rowDays[i] !== rowDays[i - 1])}
+                <tr class="day-sep" data-testid="day-sep">
+                  <td colspan="8">{logDayLabel(r.time, displayTz.value)}{#if displayTz.value} <span class="muted" translate="no">· {displayTz.value}</span>{/if}</td>
+                </tr>
+              {/if}
               <tr>
-                <td class="nowrap" title={logDate(r.time)}>
-                  {logTime(r.time)}
+                <td class="nowrap" title={logDateTimeTz(r.time, displayTz.value)}>
+                  {logTime(r.time, displayTz.value)}
                   {#if r.node}<div class="muted small" title={nodeTip}><span translate="no">{r.node}</span></div>{/if}
                 </td>
                 <td class="nowrap">
@@ -530,6 +636,8 @@
                 <td translate="no">
                   <StatusBadge value={r.status} />
                   {#if r.rcode && r.rcode !== 'NOERROR'}<div><StatusBadge value={r.rcode} /></div>{/if}
+                  <!-- REQ: OBS-001, OBS-003 (ADR-244) — the winning upstream whose answer was used. -->
+                  {#if r.upstream}<div class="muted small" data-testid="row-upstream" title={upstreamTip}>{r.upstream}</div>{/if}
                 </td>
                 <td class="small" translate="no">{#if r.list}{r.list}<div class="muted">{r.rule}</div>{:else}<span class="muted">–</span>{/if}</td>
                 <td class="num">
@@ -539,7 +647,25 @@
                     <span class="up" style:width={`${(r.upstreamMs / maxMs) * 100}%`}></span>
                   </div>
                 </td>
-                <td><button class="link" onclick={() => explain(r)}>{whyText}</button></td>
+                <td class="nowrap">
+                  <span class="row-actions">
+                    <button class="link" onclick={() => explain(r)}>{whyText}</button>
+                    {#if canOperate && r.status === 'blocked'}
+                      {#if allowedIds[r.name]}
+                        <span class="badge ok" data-testid="quick-allowed">{allowedText}</span>
+                      {:else}
+                        <button
+                          type="button"
+                          class="small"
+                          data-testid="quick-allow"
+                          disabled={!!allowBusy[r.name]}
+                          title={t('Allow {name} for everyone', { name: r.name })}
+                          onclick={() => quickAllow(r.name)}
+                        >{allowBusy[r.name] ? allowingText : allowText}</button>
+                      {/if}
+                    {/if}
+                  </span>
+                </td>
               </tr>
             {/each}
           </tbody>
@@ -563,7 +689,7 @@
 </div>
 
 {#if why}
-  <Drawer title={t('Why: {name}', { name: why.name })} onclose={() => (why = null)}>
+  <Drawer title={t('Explain & rule: {name}', { name: why.name })} onclose={() => (why = null)}>
     <ErrorNote error={whyError} />
     {#if why.byClientId}
       <!-- REQ: FLT-005, OBS-001 (ADR-231) — no explanation (the address may be a proxy's: the row says the device has a
@@ -590,9 +716,11 @@
     {:else if explained}
       <p class="muted small">
         {#if why.list}
-          <T ctx="queries" msg={'Explains how this query would be handled now; lists or settings may have changed since {time}. Logged as <strong>{status}</strong> by {list}.'} params={{ time: logTime(why.time), status: why.status, list: why.list }} {strong} />
+          <T ctx="queries" msg={'Explains how this query would be handled now; lists or settings may have changed since {time}. Logged as <strong>{status}</strong> by {list}.'} params={{ time: logDateTimeTz(why.time, displayTz.value), status: why.status, list: why.list }} {strong} />
+        {:else if why.upstream}
+          <T ctx="queries" msg={'Explains how this query would be handled now; lists or settings may have changed since {time}. Logged as <strong>{status}</strong> via {upstream}.'} params={{ time: logDateTimeTz(why.time, displayTz.value), status: why.status, upstream: why.upstream }} {strong} />
         {:else}
-          <T ctx="queries" msg={'Explains how this query would be handled now; lists or settings may have changed since {time}. Logged as <strong>{status}</strong>.'} params={{ time: logTime(why.time), status: why.status }} {strong} />
+          <T ctx="queries" msg={'Explains how this query would be handled now; lists or settings may have changed since {time}. Logged as <strong>{status}</strong>.'} params={{ time: logDateTimeTz(why.time, displayTz.value), status: why.status }} {strong} />
         {/if}
       </p>
       <ExplainView x={explained} />
@@ -696,8 +824,20 @@
   .log td {
     font-size: 13px;
   }
+  .log tr.day-sep td {
+    background: var(--bg-soft, var(--surface-2, rgba(128, 128, 128, 0.08)));
+    font-size: 12px;
+    font-weight: 600;
+    padding: 6px 10px;
+    color: var(--text);
+  }
   .nowrap {
     white-space: nowrap;
+  }
+  .row-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
   }
   .name {
     word-break: break-all;

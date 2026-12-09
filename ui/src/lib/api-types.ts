@@ -17,8 +17,9 @@ export interface paths {
          *     error, if it failed). Rules are checked on the cluster's primary; on another node
          *     `evaluating` is false. The destinations and rules themselves are configuration:
          *     `GET /api/v1/config/entries?kind=alert_destination` and `kind=alert_rule`. An agent reads a
-         *     failing list's alert without the text of a line it quotes (AGT-009); the messages sent to the
-         *     destinations are unchanged.
+         *     failing list's alert without the text of a line it quotes (AGT-009), and a failed delivery as
+         *     "not delivered" without the error (ADR-255); the messages sent to the destinations are
+         *     unchanged.
          */
         get: operations["alerts_status"];
         put?: never;
@@ -79,8 +80,10 @@ export interface paths {
          * Send a test alert to one destination (OBS-010, T9.6).
          * @description Sends a message marked as a test, from this node, and answers with what happened: `ok`, or
          *     the destination's error (a wrong password, an unreachable server). Nothing is stored, but
-         *     the test is audited. Needs the operator role. When the private CA file (`tls_ca`) can't be
-         *     used, only an administrator is told why; anyone else gets that it couldn't be (ADR-180).
+         *     the test is audited. Needs the operator role (agents: `config:write:alerts`). An agent is
+         *     told only that the message wasn't delivered, not why (ADR-255); the audit log keeps the
+         *     reason. When the private CA file (`tls_ca`) can't be used, only an administrator is told why;
+         *     anyone else gets that it couldn't be (ADR-180).
          */
         post: operations["test_alert_destination"];
         delete?: never;
@@ -713,6 +716,8 @@ export interface paths {
          *     `wayline backup restore FILE` on the new machine.
          *
          *     The file holds password hashes: keep it private. Admin only; audited as `backup.create`.
+         *     Needs a signed-in session: API tokens and Basic credentials get 403 (for scripts and cron, run
+         *     `wayline backup create` on the node).
          */
         get: operations["backup_download"];
         put?: never;
@@ -1108,10 +1113,11 @@ export interface paths {
          * Create, rename, or change a device (API-010).
          * @description Names devices across every view: the query log, live tail, charts, and history (names
          *     are resolved when read, so earlier queries are relabelled too). To rename, send the new
-         *     `name` in the body. Devices defined in the config files are read-only here (409), and so,
-         *     on a primary promoted from replica, are those of the cluster version it builds on. The
-         *     change is checked against the configuration the node applies (ADR-040, ADR-191): those
-         *     files or that version, every device and setting made through the API, and the change.
+         *     `name` in the body. Devices defined in the config files are read-only here (409); on a
+         *     primary promoted from replica, devices inherited from the cluster version it builds on can
+         *     be edited or renamed through the API (ADR-243). The change is checked against the
+         *     configuration the node applies (ADR-040, ADR-191): those files or that version, every
+         *     device and setting made through the API, and the change.
          *     Needs the operator role (or a `write` token).
          */
         put: operations["put_client"];
@@ -1119,12 +1125,12 @@ export interface paths {
         /**
          * Delete a device named through the API.
          * @description Its queries, past and future, go back to showing the address, and it leaves its groups
-         *     (the `default` group applies). Devices from the config files can't be deleted here (409),
-         *     nor, on a primary promoted from replica, those of the cluster version it builds on. A device
-         *     stored through the API that isn't in effect (the files or that version have a device of its
-         *     name, or the devices and settings made through the API don't apply) is removed too, even
-         *     while they still don't apply after it (`warnings` then say why, ADR-191). Needs the operator
-         *     role (or a `write` token).
+         *     (the `default` group applies). Devices from the config files can't be deleted here (409);
+         *     on a primary promoted from replica, devices inherited from the cluster version it builds on
+         *     can be deleted through the API (ADR-243). A device stored through the API that isn't in
+         *     effect (the config files have a device of its name, or the devices and settings made
+         *     through the API don't apply) is removed too, even while they still don't apply after it
+         *     (`warnings` then say why, ADR-191). Needs the operator role (or a `write` token).
          */
         delete: operations["delete_client"];
         options?: never;
@@ -1465,7 +1471,29 @@ export interface paths {
          */
         get: operations["dhcp_leases"];
         put?: never;
-        post?: never;
+        /**
+         * Push a DHCP server's leases.
+         * @description For a DHCP server on another host than this node (a `dnsmasq` Wayline can't read). Replaces
+         *     everything `source` pushed before with `leases` (so ended leases drop out; an empty list clears
+         *     the source) and names those devices in the query log and the clients list, below the routers
+         *     Wayline reads itself. At most 8 sources hold a set at once, at most 2,048 leases across all
+         *     of them, and a body is at most 1 MiB. A host name always names a device; the MAC addresses of a
+         *     source may identify devices (as a router's do) only when `[clients] dhcp_push_sources` lists it:
+         *     the answer says which (`identifies`, also `false` while `router_macs` is off). The list names
+         *     sources; it does not tie a token to one: any token that may push can push under any source name,
+         *     replace or clear that source's set, and take up the 8 source slots, so give each DHCP host its
+         *     own token and trust it as much as that host. A listed source can bind any IPv4 address, as a
+         *     `[[router]]` can. A lease stops naming its address when it ends; a set not
+         *     pushed again within 15 minutes stops identifying devices, and one not pushed within an hour is
+         *     forgotten, as is every set when the node restarts: push on every lease event and at least every
+         *     5 to 10 minutes. The set is held on the node that gets the push; the other cluster members learn
+         *     the names from it through the device-name exchange within about a minute (a full member also
+         *     takes the MACs of a listed source, for up to 15 minutes after that node last answers), so push to
+         *     one full member, such as the primary's address. Needs the operator role, or an agent token with
+         *     the `dhcp:push` scope (which allows nothing else; send `X-Wayline-Reason`). Audit-logged as
+         *     `dhcp.push` when the set changed.
+         */
+        post: operations["dhcp_leases_push"];
         delete?: never;
         options?: never;
         head?: never;
@@ -2146,6 +2174,34 @@ export interface paths {
          */
         post: operations["node_update_request"];
         delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/outbound-proxy/default": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Set the outbound HTTP/SOCKS5 proxy used for update checks and URL blocklist downloads.
+         * @description The body holds `{ "proxy": "http://proxy.example:3128" }` (or `{}` to connect directly).
+         *     Supports `http://` (HTTP CONNECT) and `socks5://` / `socks5h://`, with optional `user:password@`
+         *     credentials sent verbatim. Credentials are never logged, shown in the UI, or echoed back in API
+         *     responses or diffs. Applies live on every cluster node without a restart. Admins only.
+         */
+        put: operations["put_outbound_proxy"];
+        post?: never;
+        /**
+         * Go back to the config file's `[outbound] proxy` setting.
+         * @description Removes what the API or UI stored, so `[outbound] proxy` in the config files (or direct
+         *     connections by default) applies again. 404 when nothing was stored.
+         */
+        delete: operations["delete_outbound_proxy"];
         options?: never;
         head?: never;
         patch?: never;
@@ -3194,6 +3250,7 @@ export interface paths {
         /**
          * Add a user (admin).
          * @description `role` is `viewer`, `operator`, or `admin`. The password needs at least 10 characters.
+         *     Needs a signed-in session: API tokens and Basic credentials get 403.
          */
         post: operations["create_user"];
         delete?: never;
@@ -3215,6 +3272,7 @@ export interface paths {
         /**
          * Delete a user (admin).
          * @description Also deletes their sessions and tokens. The last enabled admin can't be deleted.
+         *     Needs a signed-in session: API tokens and Basic credentials get 403.
          */
         delete: operations["delete_user"];
         options?: never;
@@ -3223,6 +3281,7 @@ export interface paths {
          * Change a user (admin).
          * @description Role, disabled, HTTP Basic opt-in, a new password (ends their sessions), or a TOTP reset.
          *     The last enabled admin can't be demoted or disabled.
+         *     Needs a signed-in session: API tokens and Basic credentials get 403.
          */
         patch: operations["update_user"];
         trace?: never;
@@ -3346,6 +3405,10 @@ export interface components {
         /** @description REQ: OBS-010 (T9.6) — the last delivery to a destination. */
         AlertDelivery: {
             destination: string;
+            /**
+             * @description Why it failed (the destination's own message where there is one). An agent is told only
+             *     that it wasn't delivered (ADR-255).
+             */
             error?: string | null;
             ok: boolean;
             /** Format: int64 */
@@ -3353,7 +3416,10 @@ export interface components {
         };
         /** @description REQ: OBS-010 (T9.6) — the result of a test alert. */
         AlertTest: {
-            /** @description Why it wasn't delivered (the destination's own message where there is one). */
+            /**
+             * @description Why it wasn't delivered (the destination's own message where there is one). An agent is
+             *     told only that it wasn't delivered (ADR-255).
+             */
             error?: string | null;
             ok: boolean;
         };
@@ -3571,6 +3637,20 @@ export interface components {
             windowSeconds: number;
             /** @description The window examined (RFC 3339 start, and length in seconds). */
             windowStart: string;
+        };
+        /**
+         * @description REQ: DNS-006, FLT-013 (ADR-246, GitHub issue #152) — one decoded DNS resource record from a
+         *     cached or local answer.
+         */
+        AnswerRecord: {
+            /** @example example.com */
+            name: string;
+            /** @example A */
+            rtype: string;
+            /** Format: int32 */
+            ttl: number;
+            /** @example 93.184.216.34 */
+            value: string;
         };
         /** @description REQ: OBS-027 — the budget over the window. */
         AttributionBudget: {
@@ -3800,6 +3880,11 @@ export interface components {
             qtype: string;
             /** @example NOERROR */
             rcode: string;
+            /**
+             * @description REQ: DNS-006 (ADR-246, GitHub issue #152) — decoded answer records from the cached
+             *     response (absent for negative/NODATA entries or answers from older nodes).
+             */
+            records?: components["schemas"]["AnswerRecord"][];
             /**
              * Format: int64
              * @description Seconds until it goes stale; negative: how long it has been stale.
@@ -4770,7 +4855,8 @@ export interface components {
              * @description Agent tokens: any of `analytics:read`, `querylog:read`, `config:read`,
              *     `config:write:clients`, `config:write:records`, `config:write:forwards`
              *     (`config:write:*` for all three), `ops:pause`, `ops:cache`, `ops:anomalies`,
-             *     `cluster:admin`, `cluster:upgrade`.
+             *     `cluster:admin`, `cluster:upgrade`, `dhcp:push` (the credential of a DHCP host: it pushes
+             *     that host's leases and nothing else).
              *     Default: `analytics:read` and `config:read` (read-only, no query log). Each needs a
              *     role you have.
              */
@@ -4935,6 +5021,57 @@ export interface components {
              * @description `router` (read from a `[[router]]`) or `mdns` (the name the device announces,
              *     `[clients] mdns`; no MAC).
              */
+            source: string;
+        };
+        /** @description One lease of a pushed set (`POST /api/v1/dhcp/leases`). */
+        DhcpLeaseIn: {
+            /**
+             * Format: int64
+             * @description When the lease ends (Unix seconds; 0 or left out when unknown). An ended one is skipped.
+             */
+            expiresUnixSeconds?: number;
+            /** @description Its host name; empty or `*` (dnsmasq's "none") means it has none. */
+            hostname?: string | null;
+            /** @description Its IPv4 address. */
+            ip: string;
+            /** @description The device's MAC (`aa:bb:cc:dd:ee:ff` or `aa-bb-..`). */
+            mac: string;
+        };
+        /** @description The leases one DHCP server holds, pushed from another host (REQ: T8.2, issue 150). */
+        DhcpLeasePush: {
+            /**
+             * @description All the server's current leases (at most 2,048, and at most 2,048 across all sources); an
+             *     empty list clears the source.
+             */
+            leases: components["schemas"]["DhcpLeaseIn"][];
+            /**
+             * @description Who pushes: 1 to 64 of letters, digits, `.`, `_`, `-` (for example `dnsmasq-main`). Each
+             *     push replaces everything this source pushed before. At most 8 sources hold a set at once.
+             */
+            source: string;
+        };
+        /** @description What a lease push kept. */
+        DhcpLeasePushed: {
+            /** @description Leases now held for the source. */
+            accepted: number;
+            /**
+             * @description Whether the set differs from the source's last one (a repeat of the same list only
+             *     refreshes its clock).
+             */
+            changed: boolean;
+            /**
+             * @description Whether this source's MAC addresses may identify devices: it is listed in `[clients]
+             *     dhcp_push_sources` (and `router_macs` is on). `false`: its host names name devices, and
+             *     nothing else of it is used.
+             */
+            identifies: boolean;
+            /** @description Leases left out because they had already ended. */
+            skippedExpired: number;
+            /**
+             * @description Leases left out because no device can have them: a loopback, unspecified, multicast or
+             *     broadcast address, or a MAC that is all zero or multicast.
+             */
+            skippedUnusable: number;
             source: string;
         };
         /** @description REQ: OBS-035 (T14.13) — a wall display token, as an admin sees it (never its secret). */
@@ -5311,6 +5448,12 @@ export interface components {
              */
             pausedUntilUnixSeconds?: number | null;
             qtype: string;
+            /**
+             * @description REQ: FLT-013 (ADR-246, GitHub issue #152) — decoded answer records currently known for
+             *     this name and type (from local records/zones or this node's cache; absent when blocked,
+             *     refused, or not cached).
+             */
+            records?: components["schemas"]["AnswerRecord"][];
             route?: components["schemas"]["ExplainRoute"] | null;
             /** @description One sentence for people. */
             summary: string;
@@ -5599,7 +5742,8 @@ export interface components {
              * @description Stable: `upstream_down`, `upstream_group_down`, `not_serving`, `node_down`,
              *     `sync_lag`, `list_failing`, `list_stale`, `rate_limited`, `servfail_rate`, `disk_full`,
              *     `slo_burn`, `probe_failing`, `cert_expiring`, `cert_expired`, `cluster_pinned`,
-             *     `rollout_stuck`, `kubernetes_stale`, `history_unavailable` (a node's history store fails:
+             *     `rollout_stuck`, `kubernetes_stale`, `kubernetes_table_missing` (a resolver pod turned
+             *     ready without the cluster's workload table), `history_unavailable` (a node's history store fails:
              *     degraded, never severe), `site_differs` (a node's groups follow the site it announced, not
              *     the one `[cluster] site` says now), `site_empty` (`WAYLINE_CLUSTER_SITE` is empty, or unset
              *     where a site is required: the node uses its `[cluster] site`).
@@ -8287,6 +8431,11 @@ export interface components {
             totalMs: number;
             /** Format: int64 */
             tsUnixMicros: number;
+            /**
+             * @description REQ: OBS-001, OBS-003 (ADR-244) — the upstream whose answer won for this query, resolved
+             *     from the logged upstream ID (absent when no upstream answered or the ID is unknown).
+             */
+            upstream?: string | null;
             /** Format: double */
             upstreamMs: number;
         };
@@ -10796,6 +10945,15 @@ export interface operations {
                     "application/json": components["schemas"]["Problem"];
                 };
             };
+            /** @description This client already has the most sign-ins in progress that one address may have: wait for Retry-After seconds, or finish one. */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
             /** @description Not available on this node right now. */
             503: {
                 headers: {
@@ -11009,6 +11167,15 @@ export interface operations {
                 };
                 content: {
                     "application/octet-stream": number[];
+                };
+            };
+            /** @description Signed in, but not allowed to do this (role, token scope, or agent restriction). */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
                 };
             };
             /** @description Backups aren't available on this node. */
@@ -11545,7 +11712,7 @@ export interface operations {
                     "application/json": components["schemas"]["ClientChange"];
                 };
             };
-            /** @description Defined in the config files (or in the cluster version a promoted primary builds on), or an Idempotency-Key reused for another request; or the Idempotency-Key's first request is still running (`change_in_progress`, with `Retry-After`: retry shortly for its answer). */
+            /** @description Defined in the config files, or an Idempotency-Key reused for another request; or the Idempotency-Key's first request is still running (`change_in_progress`, with `Retry-After`: retry shortly for its answer). */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -11628,7 +11795,7 @@ export interface operations {
                     "application/json": components["schemas"]["Problem"];
                 };
             };
-            /** @description Defined in the config files (or in the cluster version a promoted primary builds on); or the Idempotency-Key's first request is still running (`change_in_progress`, with `Retry-After`: retry shortly for its answer). */
+            /** @description Defined in the config files; or the Idempotency-Key's first request is still running (`change_in_progress`, with `Retry-After`: retry shortly for its answer). */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -12314,6 +12481,48 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["Items_DhcpLease"];
+                };
+            };
+        };
+    };
+    dhcp_leases_push: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DhcpLeasePush"];
+            };
+        };
+        responses: {
+            /** @description What was kept. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DhcpLeasePushed"];
+                };
+            };
+            /** @description A bad source name, MAC, address, or host name, more than 2,048 leases, a ninth source, more than 2,048 across all sources, or a body over 1 MiB. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Signed in, but not allowed to do this (role, token scope, or agent restriction). */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
                 };
             };
         };
@@ -14140,6 +14349,143 @@ export interface operations {
                 };
             };
             /** @description The node isn't reachable over the cluster channel (`node_unreachable`). */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    put_outbound_proxy: {
+        parameters: {
+            query?: {
+                /** @description Validate and report the change without applying it. */
+                dryRun?: boolean;
+                /**
+                 * @description REQ: OBS-024 — with `dryRun=true`: replay the query log over this window (`24h`,
+                 *     `7d`; at most 7 days; `true` for `[simulate] default_window`) and report what the
+                 *     change would have done to those queries (`simulation`). `auto`: only when
+                 *     `[simulate] plans_by_default` is on.
+                 */
+                simulate?: string;
+                /**
+                 * @description REQ: OBS-024 — where the simulated window ends: RFC 3339 or relative (`-24h`).
+                 *     Default now.
+                 */
+                simulateUntil?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": Record<string, never>;
+            };
+        };
+        responses: {
+            /** @description Applied (or, with dryRun, what would change). */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConfigChange"];
+                };
+            };
+            /** @description The Idempotency-Key was used for another request, or its first request is still running (`change_in_progress`, with `Retry-After`: retry shortly for its answer). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The configuration changed since the If-Match version: re-read it and retry. */
+            412: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The proxy URL is malformed or uses an unsupported scheme. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Too many configuration changes are running at once (`Retry-After`: retry shortly). */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    delete_outbound_proxy: {
+        parameters: {
+            query?: {
+                /** @description Validate and report the change without applying it. */
+                dryRun?: boolean;
+                /**
+                 * @description REQ: OBS-024 — with `dryRun=true`: replay the query log over this window (`24h`,
+                 *     `7d`; at most 7 days; `true` for `[simulate] default_window`) and report what the
+                 *     change would have done to those queries (`simulation`). `auto`: only when
+                 *     `[simulate] plans_by_default` is on.
+                 */
+                simulate?: string;
+                /**
+                 * @description REQ: OBS-024 — where the simulated window ends: RFC 3339 or relative (`-24h`).
+                 *     Default now.
+                 */
+                simulateUntil?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The result. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConfigChange"];
+                };
+            };
+            /** @description Nothing was changed through the API: the file's outbound proxy setting is in effect already. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The Idempotency-Key was used for another request, or its first request is still running (`change_in_progress`, with `Retry-After`: retry shortly for its answer). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Too many configuration changes are running at once (`Retry-After`: retry shortly). */
             503: {
                 headers: {
                     [name: string]: unknown;
@@ -16641,6 +16987,15 @@ export interface operations {
                     "application/json": components["schemas"]["UserInfo"];
                 };
             };
+            /** @description Signed in, but not allowed to do this (role, token scope, or agent restriction). */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
             /** @description Conflicts with the current state: problem+json says what to change. */
             409: {
                 headers: {
@@ -16670,6 +17025,15 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+            /** @description Signed in, but not allowed to do this (role, token scope, or agent restriction). */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
             };
             /** @description Not found. */
             404: {
@@ -16714,6 +17078,15 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["UserInfo"];
+                };
+            };
+            /** @description Signed in, but not allowed to do this (role, token scope, or agent restriction). */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
                 };
             };
             /** @description Not found. */

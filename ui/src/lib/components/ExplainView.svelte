@@ -157,6 +157,28 @@
     </section>
   {/if}
 
+  {#if x.records?.length}
+    <!-- REQ: FLT-013 (ADR-246, GitHub issue #152) — decoded local or cached answer records. -->
+    <section class="card" data-testid="explain-records">
+      <h3>{t('Answer records')}</h3>
+      <div class="table-wrap">
+        <table class="compact">
+          <thead><tr><th>{t('Name')}</th><th>{t('Type')}</th><th class="num">{t('TTL')}</th><th>{t('Value')}</th></tr></thead>
+          <tbody>
+            {#each x.records as r, i (i)}
+              <tr translate="no">
+                <td class="mono">{r.name}</td>
+                <td>{r.rtype}</td>
+                <td class="num small">{r.ttl}s</td>
+                <td class="mono rr-val">{r.value}</td>
+              </tr>
+            {/each}
+          </tbody>
+        </table>
+      </div>
+    </section>
+  {/if}
+
   {#each x.notes as n, i (i)}<p class="muted small">{n}</p>{/each}
 </div>
 
@@ -203,6 +225,9 @@
   }
   .line {
     margin-top: 4px;
+    word-break: break-all;
+  }
+  .rr-val {
     word-break: break-all;
   }
 </style>

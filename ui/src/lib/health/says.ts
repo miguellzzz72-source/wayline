@@ -82,6 +82,8 @@ const REASONS: Table = {
       ? tn("List {list} hasn't changed in {days} day", "List {list} hasn't changed in {days} days", count(p.days), { list: s(p.list), days: n(p.days) })
       : undefined,
   kubernetes_stale: (p) => (has(p, 'seconds') ? t("The Kubernetes workload table hasn't updated for {age}", { age: age(p.seconds) }) : undefined),
+  // REQ: FLT-017, OBS-040 (ADR-249) — a resolver pod that turned ready without the cluster's workload table.
+  kubernetes_table_missing: (p) => (has(p, 'seconds') ? t('No Kubernetes workload table has come from the cluster for {age}', { age: age(p.seconds) }) : undefined),
   node_down: (p) => (has(p, 'node', 'seconds') ? t("{node} hasn't been heard from for {age}", { node: s(p.node), age: age(p.seconds) }) : undefined),
   sync_lag: (p) =>
     has(p, 'node', 'versions', 'seconds')
@@ -235,6 +237,7 @@ const CHECKS: Table = {
   config_ok: () => t("Every node takes the primary's configuration"),
   clock_offset: (p) => (has(p, 'offsetMs', 'node') ? t('Largest clock offset: {offsetMs} ms ({node})', { offsetMs: n(p.offsetMs), node: s(p.node) }) : undefined),
   kubernetes_stale: () => t('The Kubernetes workload table is stale'),
+  kubernetes_table_missing: () => t('A resolver pod has no Kubernetes workload table from the cluster'),
 };
 
 // ---- Notes (the clients signal's, a node's history)

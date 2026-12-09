@@ -46,7 +46,7 @@ fn answer(req: &[u8]) -> Option<Vec<u8>> {
 }
 
 fn acceptor(c: &Cert, alpn: &[&[u8]]) -> tokio_rustls::TlsAcceptor {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let mut cfg = rustls::ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .unwrap()
@@ -543,7 +543,7 @@ async fn ups_011_client_certificates() {
     let client_der = client.cert.der().clone();
     let client_key =
         PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(client.signing_key.serialize_der()));
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let mut roots = rustls::RootCertStore::empty();
     roots.add(client_der.clone()).unwrap();
     let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
@@ -609,4 +609,112 @@ async fn ups_011_doh_get() {
         GETS.load(std::sync::atomic::Ordering::Relaxed) > before,
         "sent as GET"
     );
+}
+
+// ---- Key exchange: the hybrid post-quantum group, with a classic fallback (ADR-247). ----
+
+/// A server config from the crypto provider the build selects; with `classic_only` its provider
+/// offers X25519 and nothing else, as a server without ML-KEM does.
+fn default_acceptor(c: &Cert, classic_only: bool) -> tokio_rustls::TlsAcceptor {
+    let usual = rustls::ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(vec![c.der.clone()], c.key.clone_key())
+        .unwrap();
+    let cfg = if classic_only {
+        let mut provider = (**usual.crypto_provider()).clone();
+        provider
+            .kx_groups
+            .retain(|g| g.name() == rustls::NamedGroup::X25519);
+        assert_eq!(provider.kx_groups.len(), 1);
+        rustls::ServerConfig::builder_with_provider(Arc::new(provider))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![c.der.clone()], c.key.clone_key())
+            .unwrap()
+    } else {
+        usual
+    };
+    tokio_rustls::TlsAcceptor::from(Arc::new(cfg))
+}
+
+/// What a server saw of one handshake: the key-exchange group and whether it took a
+/// `HelloRetryRequest` round trip.
+type Negotiated = (rustls::NamedGroup, Option<rustls::HandshakeKind>);
+
+/// A DoT server that records the key-exchange group and handshake kind of each handshake and
+/// answers one query per connection.
+async fn dot_server_recording(
+    tls: tokio_rustls::TlsAcceptor,
+    groups: Arc<std::sync::Mutex<Vec<Negotiated>>>,
+) -> SocketAddr {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((tcp, _)) = l.accept().await {
+            let (tls, groups) = (tls.clone(), Arc::clone(&groups));
+            tokio::spawn(async move {
+                let Ok(mut s) = tls.accept(tcp).await else {
+                    return;
+                };
+                if let Some(g) = s.get_ref().1.negotiated_key_exchange_group() {
+                    groups
+                        .lock()
+                        .unwrap()
+                        .push((g.name(), s.get_ref().1.handshake_kind()));
+                }
+                let mut len = [0u8; 2];
+                if s.read_exact(&mut len).await.is_err() {
+                    return;
+                }
+                let mut req = vec![0; usize::from(u16::from_be_bytes(len))];
+                if s.read_exact(&mut req).await.is_err() {
+                    return;
+                }
+                let resp = answer(&req).unwrap();
+                let mut f = (resp.len() as u16).to_be_bytes().to_vec();
+                f.extend(resp);
+                let _ = s.write_all(&f).await;
+                let _ = s.flush().await;
+            });
+        }
+    });
+    addr
+}
+
+/// REQ: UPS-001 (ADR-247) — the outbound DoT client offers X25519MLKEM768 first and, with a
+/// server that doesn't have it, falls back to classic X25519 on the same handshake, with no
+/// `HelloRetryRequest` (the server reports a plain full handshake): the query is answered either
+/// way.
+#[tokio::test]
+async fn ups_001_dot_negotiates_the_hybrid_key_exchange_with_a_classic_fallback() {
+    use rustls::{HandshakeKind, NamedGroup};
+    let c = cert();
+    for (classic_only, want) in [
+        (false, NamedGroup::X25519MLKEM768),
+        (true, NamedGroup::X25519),
+    ] {
+        let groups = Arc::default();
+        let addr =
+            dot_server_recording(default_acceptor(&c, classic_only), Arc::clone(&groups)).await;
+        let ep = Endpoint::parse(&format!("tls://{addr}")).unwrap();
+        let trusted = TlsOptions {
+            extra_roots: vec![c.der.clone()],
+        };
+        let up = Upstream::build(1, "dot", ep, &opts("dns.test"), &trusted).unwrap();
+        let resp = up
+            .exchange(&question("example.com"), Duration::from_secs(3))
+            .await
+            .unwrap();
+        assert_eq!(
+            summarize(&resp).unwrap().answers,
+            1,
+            "classic_only={classic_only}"
+        );
+        assert_eq!(
+            *groups.lock().unwrap(),
+            vec![(want, Some(HandshakeKind::Full))],
+            "classic_only={classic_only}"
+        );
+    }
 }

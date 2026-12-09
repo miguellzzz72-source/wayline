@@ -59,6 +59,7 @@ wayline 0.1.0-edge.64 (commit 3f46fd4, built 2026-10-05T12:00:00Z, channel edge,
     <li><b>How:</b> the node reads its channel's <code>releases.json</code>, which is published with every release and signed with the release key. An index whose signature doesn't verify is ignored.</li>
     <li><b>The result</b> is <code>up_to_date</code>, <code>available</code>, <code>newer</code> (a dev build), or <code>unknown</code> (not checked yet, or failing).</li>
     <li><b>Where it shows:</b> an <b>update</b> pill next to the version in the sidebar, the <b>Version and updates</b> panel (with the step for your install), each node's version on the <b>Cluster</b> page, and <code>wayline_update_available</code> (1 when an update exists).</li>
+    <li><b>Behind a proxy:</b> <code>[outbound] proxy</code> (or <b>Settings → System → Outbound proxy</b>) sends the check (and URL blocklist downloads) through an HTTP CONNECT (<code>http://proxy.example:3128</code>) or SOCKS5 (<code>socks5://…</code>) proxy, with credentials in the URL if the proxy needs them (sent verbatim, never shown back in the UI). The index stays signed and verified; the key covers the check, <b>Check now</b>, and every URL list fetch, and takes effect on reload without a restart.</li>
   </ul>
   <p><b>To look now</b>, an admin clicks <b>Check now</b> under <b>Settings → System → Version and updates</b> (or <code>POST /api/v1/system/update-check</code>). Clicks less than a minute apart show the last result without fetching again.</p>
   <div class="callout"><p><b>Air-gapped?</b> <code>[updates] check = false</code> means nothing leaves the node. <code>[updates] index_url</code> points at a mirror, which is still verified with the built-in key. See the <a href="config.html">configuration reference</a>.</p></div>
@@ -136,9 +137,9 @@ wayline ctl --url https://dns.example.com upgrade --to 0.8.0</code></pre>
   <h2>Back up</h2>
   <p>A backup is one file. Make one before a big change, and whenever you'd hate to set things up again.</p>
   <ul>
-    <li><b>In the web UI:</b> an admin clicks <b>Settings → System → Download a backup</b>.</li>
-    <li><b>Through the API:</b> <code>GET /api/v1/backup</code>.</li>
-    <li><b>On the server</b>, safe while Wayline runs:</li>
+    <li><b>In the web UI:</b> an admin signs in and clicks <b>Settings → System → Download a backup</b>.</li>
+    <li><b>Through the API:</b> <code>GET /api/v1/backup</code> from a signed-in session (the session cookie). A backup holds the user database, so, like the other account changes, an API token or HTTP Basic gets <code>403</code>.</li>
+    <li><b>On the server</b>, safe while Wayline runs, and the way to take one from a script or cron:</li>
   </ul>
 <pre><code>wayline backup create -o pi.ttbk                 # settings, users, history
 wayline backup create --include-qlog -o pi.ttbk  # also the query log (can be large)
@@ -218,7 +219,7 @@ wayline backup show pi.ttbk                      # check it and list what's in i
   <div class="table-wrap"><table class="std wrap">
     <thead><tr><th>What you see</th><th>What to do</th></tr></thead>
     <tbody>
-      <tr><td>The update status is <code>unknown</code></td><td>The node hasn't checked yet, or the check is failing; a failed check is retried after an hour. On a network with no internet access, set <code>[updates] index_url</code> to a mirror, or <code>[updates] check = false</code>.</td></tr>
+      <tr><td>The update status is <code>unknown</code></td><td>The node hasn't checked yet, or the check is failing; a failed check is retried after an hour. On a network with no internet access, set <code>[updates] index_url</code> to a mirror, or <code>[updates] check = false</code>. Through an egress proxy, set <code>[outbound] proxy</code> (the status's error names a refused tunnel or a bad URL).</td></tr>
       <tr><td><code>wayline self-update</code> refuses to run</td><td>It doesn't run in containers. Pull a new image instead: <code>docker compose pull &amp;&amp; docker compose up -d</code>.</td></tr>
       <tr><td>A replica's sync status says to upgrade it</td><td>The primary uses settings the replica's version doesn't know. The replica keeps serving its last version; upgrade it.</td></tr>
       <tr><td><code>backup restore</code> refuses to start</td><td>Wayline is running on that data directory. Stop the service first.</td></tr>

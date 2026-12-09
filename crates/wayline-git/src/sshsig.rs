@@ -11,8 +11,9 @@ fn take_string<'a>(b: &mut &'a [u8]) -> Result<&'a [u8], String> {
         .try_into()
         .map_err(|_| "sig")?;
     let n = u32::from_be_bytes(len) as usize;
-    let s = b.get(4..4 + n).ok_or("truncated signature")?;
-    *b = &b[4 + n..];
+    let end = n.checked_add(4).ok_or("truncated signature")?;
+    let s = b.get(4..end).ok_or("truncated signature")?;
+    *b = &b[end..];
     Ok(s)
 }
 
@@ -91,8 +92,8 @@ impl AllowedSigners {
         }
         let sig = take_string(&mut sig)?;
         let digest = match hash_alg {
-            b"sha512" => ring::digest::digest(&ring::digest::SHA512, payload),
-            b"sha256" => ring::digest::digest(&ring::digest::SHA256, payload),
+            b"sha512" => aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA512, payload),
+            b"sha256" => aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, payload),
             _ => return Err("unsupported signature hash".into()),
         };
         let mut signed = b"SSHSIG".to_vec();
@@ -100,9 +101,57 @@ impl AllowedSigners {
         put_string(&mut signed, reserved);
         put_string(&mut signed, hash_alg);
         put_string(&mut signed, digest.as_ref());
-        ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, pk)
+        aws_lc_rs::signature::UnparsedPublicKey::new(&aws_lc_rs::signature::ED25519, pk)
             .verify(&signed, sig)
             .map_err(|_| "the signature doesn't verify".to_owned())?;
         Ok(who)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// REQ: CLU-003, NFR-005 — signatures made by OpenSSH (`ssh-keygen -Y sign -n git`), an
+    /// independent implementation, with the `sha512` and the `sha256` hash. The public key is the
+    /// one line of an allowed-signers file.
+    const SIGNER: &str = "ada@example.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIKvJjUVslGFYYThoH0o7jjbYJyZZuJZTgWG3v0d30n08 kat";
+    const PAYLOAD: &[u8] = b"tree 4b825dc642cb6eb9a060e54bf8d69288fbee4904\nauthor A <a@example.com> 1700000000 +0000\ncommitter A <a@example.com> 1700000000 +0000\n\nsigned\n";
+    const SIG_SHA512: &str = "-----BEGIN SSH SIGNATURE-----
+U1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAgq8mNRWyUYVhhOGgfSjuONtgnJl
+m4llOBYbe/R3fSfTwAAAADZ2l0AAAAAAAAAAZzaGE1MTIAAABTAAAAC3NzaC1lZDI1NTE5
+AAAAQGML6sO/ATTFE1Rn/7mckmipoCo2nS26Uk/UUKi/GhggbHDpBdCk+x99YJIStFVs47
+X66rGe6hHDS8CQdJsFUgI=
+-----END SSH SIGNATURE-----
+";
+    const SIG_SHA256: &str = "-----BEGIN SSH SIGNATURE-----
+U1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAgq8mNRWyUYVhhOGgfSjuONtgnJl
+m4llOBYbe/R3fSfTwAAAADZ2l0AAAAAAAAAAZzaGEyNTYAAABTAAAAC3NzaC1lZDI1NTE5
+AAAAQOaqm6cezUhT2Qr6wpRuHgvQ8/Fi1f6todflY8Q7guzpBeoO+fcEzHIaIlS07XJD9O
+3qEirJQJIct10v733FVQc=
+-----END SSH SIGNATURE-----
+";
+
+    #[test]
+    fn clu_003_ssh_signatures_made_by_openssh_verify() {
+        let signers = AllowedSigners::parse(SIGNER);
+        for sig in [SIG_SHA512, SIG_SHA256] {
+            assert_eq!(signers.verify(sig, PAYLOAD).unwrap(), "ada@example.com");
+        }
+    }
+
+    #[test]
+    fn clu_003_ssh_signatures_over_other_bytes_or_by_other_keys_are_refused() {
+        let signers = AllowedSigners::parse(SIGNER);
+        let mut other = PAYLOAD.to_vec();
+        other[5] ^= 1;
+        for sig in [SIG_SHA512, SIG_SHA256] {
+            assert!(signers.verify(sig, &other).is_err(), "changed payload");
+        }
+        let stranger = AllowedSigners::parse(
+            "bob@example.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIXCwX7Q6iaDpC1PDA414VHOOmHPUf+JXJczjMkshdGa other",
+        );
+        assert!(!stranger.is_empty());
+        assert!(stranger.verify(SIG_SHA512, PAYLOAD).is_err(), "unknown key");
     }
 }

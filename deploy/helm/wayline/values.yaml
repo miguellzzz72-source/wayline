@@ -54,7 +54,8 @@ resolvers:
   # `Deployment`: `replicas` pods placed by the scheduler.
   # `DaemonSet`: one pod on every node that `nodeSelector`, `affinity` and `tolerations` allow.
   # Changing it on an installed release replaces the object: until the new pods have joined,
-  # only the controller answers DNS.
+  # only the controller answers DNS (or the DNS Service has no endpoints when
+  # `service.dns.includeController` is `false`).
   kind: Deployment
   # How many resolver pods the Deployment runs. Not used with `kind: DaemonSet`.
   replicas: 2
@@ -166,6 +167,14 @@ service:
     loadBalancerClass: ""
     # e.g. metallb.universe.tf/loadBalancerIPs, io.cilium/lb-ipam-ips, kube-vip.io/loadbalancerIPs
     annotations: {}
+    # REQ: OPS-002, OPS-003, CLU-009 (ADR-241) — include the controller pod in the DNS Service in
+    # `mode: scaled`. Set to `false` so the DNS Service selects only the resolver pods and the
+    # controller stays dedicated to the web UI, API, filter lists, and storage (no effect in
+    # `mode: allInOne`). Refused when `service.dns.alsoServe.api` or `.cluster` is true, or with
+    # `resolvers.kind: Deployment` and `resolvers.replicas: 0`. When `false`, changing
+    # `resolvers.kind` on an installed release briefly leaves the DNS Service without endpoints
+    # while the new resolver pods start and join.
+    includeController: true
     # REQ: OPS-003 (T6.14) — one address for everything: the DNS Service also carries the UI/API
     # port and (scaled) the cluster port. Only the controller has those ports, so only it gets
     # that traffic. Use this instead of giving the api or cluster Service the DNS Service's IP:

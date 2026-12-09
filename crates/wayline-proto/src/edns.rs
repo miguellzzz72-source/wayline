@@ -119,6 +119,43 @@ fn validate_options(mut rdata: &[u8]) -> Result<(), ParseError> {
     Ok(())
 }
 
+/// First valid Extended DNS Error info code (RFC 8914) in an OPT record's RDATA, if any.
+///
+/// Ignores other EDNS options, stops on malformed/truncated framing, and skips any EDE option
+/// shorter than the mandatory 2-byte INFO-CODE. Allocation-free.
+///
+/// REQ: DNS-013, DNS-005 (ADR-242).
+pub fn ede_from_opt_rdata(mut rdata: &[u8]) -> Option<u16> {
+    while let [c0, c1, l0, l1, rest @ ..] = rdata {
+        let code = u16::from_be_bytes([*c0, *c1]);
+        let len = usize::from(u16::from_be_bytes([*l0, *l1]));
+        let body = rest.get(..len)?;
+        if code == opt::EDE
+            && let [i0, i1, ..] = body
+        {
+            return Some(u16::from_be_bytes([*i0, *i1]));
+        }
+        rdata = &rest[len..];
+    }
+    None
+}
+
+/// First valid Extended DNS Error info code (RFC 8914) in a DNS message's OPT record, if any.
+///
+/// Walks the message without allocating and inspects the OPT pseudo-record in the additional
+/// section. Returns only the numeric INFO-CODE (never EXTRA-TEXT).
+///
+/// REQ: DNS-013, DNS-005 (ADR-242).
+pub fn first_ede(msg: &[u8]) -> Option<u16> {
+    for r in crate::record::records(msg).ok()? {
+        let r = r.ok()?;
+        if r.section == crate::record::Section::Additional && r.is_opt() {
+            return ede_from_opt_rdata(r.rdata(msg));
+        }
+    }
+    None
+}
+
 /// EDNS parameters for a response we write.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EdnsOut<'a> {
@@ -190,5 +227,95 @@ mod tests {
             Err(ParseError::BadOption)
         );
         assert_eq!(Edns::from_parts(100, 0, &[]).unwrap().udp_payload, 512);
+    }
+
+    // REQ: DNS-013, DNS-005 (ADR-242) — zero-allocation EDE parsing handles extra text, other
+    // EDNS options, multiple EDE options, short EDE options, and truncated framing.
+    #[test]
+    fn dns_013_ede_from_opt_rdata_handles_edge_cases() {
+        // Empty RDATA -> None.
+        assert_eq!(ede_from_opt_rdata(&[]), None);
+        // Single EDE (code only, 6 = DNSSEC Bogus).
+        assert_eq!(ede_from_opt_rdata(&[0, 15, 0, 2, 0, 6]), Some(6));
+        // Single EDE with extra text -> returns only the numeric code.
+        assert_eq!(
+            ede_from_opt_rdata(&[0, 15, 0, 7, 0, 17, b'h', b'e', b'l', b'l', b'o']),
+            Some(17)
+        );
+        // Other EDNS options before and after EDE are ignored.
+        let mixed = [
+            0, 3, 0, 2, b'n', b'1', // NSID
+            0, 15, 0, 4, 0, 9, b'o', b'k', // EDE 9
+            0, 12, 0, 2, 0, 0, // PADDING
+        ];
+        assert_eq!(ede_from_opt_rdata(&mixed), Some(9));
+        // Multiple EDE options -> takes the first valid one.
+        let multi = [
+            0, 15, 0, 2, 0, 6, // EDE 6
+            0, 15, 0, 2, 0, 17, // EDE 17
+        ];
+        assert_eq!(ede_from_opt_rdata(&multi), Some(6));
+        // Short EDE (< 2 bytes) alone -> None; followed by a valid EDE -> takes the valid one.
+        assert_eq!(ede_from_opt_rdata(&[0, 15, 0, 0]), None);
+        assert_eq!(ede_from_opt_rdata(&[0, 15, 0, 1, 0x06]), None);
+        let short_then_valid = [
+            0, 15, 0, 1, 0x06, // invalid 1-byte EDE
+            0, 15, 0, 2, 0, 22, // valid EDE 22
+        ];
+        assert_eq!(ede_from_opt_rdata(&short_then_valid), Some(22));
+        // Truncated option header or declared length past end -> None.
+        assert_eq!(ede_from_opt_rdata(&[0, 15, 0]), None);
+        assert_eq!(ede_from_opt_rdata(&[0, 15, 0, 5, 0, 6]), None);
+        assert_eq!(
+            ede_from_opt_rdata(&[0, 3, 0, 9, b'x', 0, 15, 0, 2, 0, 6]),
+            None
+        );
+    }
+
+    // REQ: DNS-013, DNS-005 (ADR-242) — `first_ede` extracts the code from a wire response
+    // without allocating, and returns `None` when there is no OPT or no EDE.
+    #[test]
+    fn dns_013_first_ede_reads_response_opt() {
+        let name = crate::NameBuf::from_presentation("broken.example").unwrap();
+        let mut req = [0u8; 512];
+        let qlen = crate::build_query(
+            &mut req,
+            42,
+            &name,
+            crate::rtype::A,
+            crate::class::IN,
+            true,
+            Some(EdnsOut::new(1232)),
+        )
+        .unwrap();
+        let q = crate::parse_query(&req[..qlen]).unwrap();
+
+        let mut resp = [0u8; 512];
+        let len = crate::ResponseBuilder::new(&q, &mut resp, crate::rcode::SERVFAIL)
+            .unwrap()
+            .finish(Some(EdnsOut {
+                udp_payload: 1232,
+                dnssec_ok: false,
+                ede: Some((crate::ede::DNSSEC_BOGUS, "secret upstream detail")),
+            }))
+            .unwrap();
+        assert_eq!(first_ede(&resp[..len]), Some(crate::ede::DNSSEC_BOGUS));
+
+        // No OPT -> None.
+        let len_no_opt = crate::ResponseBuilder::new(&q, &mut resp, crate::rcode::SERVFAIL)
+            .unwrap()
+            .finish(None)
+            .unwrap();
+        assert_eq!(first_ede(&resp[..len_no_opt]), None);
+
+        // OPT without EDE -> None.
+        let len_opt = crate::ResponseBuilder::new(&q, &mut resp, crate::rcode::NOERROR)
+            .unwrap()
+            .finish(Some(EdnsOut::new(1232)))
+            .unwrap();
+        assert_eq!(first_ede(&resp[..len_opt]), None);
+
+        // Malformed/truncated message -> None.
+        assert_eq!(first_ede(&[0, 1, 2]), None);
     }
 }

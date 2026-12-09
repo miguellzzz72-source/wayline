@@ -86,6 +86,9 @@ pub(crate) struct Local<'a> {
     /// REQ: FLT-017 — this node watches Kubernetes and its table is this many seconds old
     /// (`None`: it doesn't watch, or the table is fresh).
     pub(crate) kubernetes_stale_s: Option<u64>,
+    /// REQ: FLT-017 (ADR-249) — a resolver pod that stopped waiting for the cluster's workload
+    /// table has gone this many seconds without one (`None`: it has one, or never waited).
+    pub(crate) kubernetes_missing_s: Option<u64>,
     /// REQ: OBS-040 (ADR-225) — its history store fails (`None`: it works).
     pub(crate) history: Option<crate::rollup_errors::Unavailable>,
 }
@@ -290,6 +293,21 @@ pub(crate) fn local_reasons(l: &Local<'_>) -> Vec<HealthReason> {
                 format!(
                     "the Kubernetes workload table is {} minutes old: pods may be named by address until the API server is reachable",
                     s / 60
+                ),
+                "#/clients?tab=workloads",
+            ),
+            [("seconds", s.into())],
+        ));
+    }
+    // REQ: FLT-017 (ADR-249) — a resolver pod that turned ready without the workload table:
+    // pod addresses are no workloads until it comes. DNS is unaffected.
+    if let Some(s) = l.kubernetes_missing_s {
+        out.push(with(
+            reason(
+                DEGRADED,
+                "kubernetes_table_missing",
+                format!(
+                    "no Kubernetes workload table from the cluster for {s} seconds: pods are named by address, in their network's group, until it arrives"
                 ),
                 "#/clients?tab=workloads",
             ),
@@ -654,6 +672,7 @@ mod tests {
             probes: &[],
             cert_warn_days: 14,
             kubernetes_stale_s: None,
+            kubernetes_missing_s: None,
             history: None,
         }
     }
@@ -720,6 +739,7 @@ mod tests {
         l.lists = Some(&lists);
         l.probes = &probes;
         l.kubernetes_stale_s = Some(1_200);
+        l.kubernetes_missing_s = Some(45);
         l.disk_used_percent = Some(93.46);
         let mut all = local_reasons(&l);
         // The cluster's own: a node down, one behind, a pin, a stuck rollout.
@@ -801,6 +821,7 @@ mod tests {
                 vec![("days", 30_u64.into()), ("list", "old".into())],
             ),
             ("kubernetes_stale", vec![("seconds", 1_200_u64.into())]),
+            ("kubernetes_table_missing", vec![("seconds", 45_u64.into())]),
             ("disk_full", vec![("pct", 93.5.into())]),
             (
                 "probe_failing",
@@ -943,7 +964,7 @@ mod tests {
         let mut codes: Vec<&str> = all.iter().map(|r| r.code.as_str()).collect();
         codes.sort_unstable();
         codes.dedup();
-        assert_eq!(codes.len(), 20, "every code of OBS-015: {codes:?}");
+        assert_eq!(codes.len(), 21, "every code of OBS-015: {codes:?}");
         for code in codes {
             let row = docs
                 .lines()

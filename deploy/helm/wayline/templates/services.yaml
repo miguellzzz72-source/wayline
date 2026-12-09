@@ -1,4 +1,13 @@
 {{- $dns := .Values.service.dns }}
+{{- /* REQ: OPS-002, OPS-003, CLU-009 (ADR-241) — DNS Service without the controller in mode: scaled. */}}
+{{- if and (include "wayline.scaled" .) (not $dns.includeController) }}
+{{- if or $dns.alsoServe.api $dns.alsoServe.cluster }}
+{{- fail "service.dns.includeController: false cannot be combined with service.dns.alsoServe.api or service.dns.alsoServe.cluster: only the controller serves the API and cluster ports" }}
+{{- end }}
+{{- if and (ne .Values.resolvers.kind "DaemonSet") (le (int .Values.resolvers.replicas) 0) }}
+{{- fail "service.dns.includeController: false with resolvers.kind: Deployment needs resolvers.replicas >= 1 (otherwise the DNS Service has no endpoints)" }}
+{{- end }}
+{{- end }}
 # REQ: OPS-003 — one Service with UDP and TCP 53; externalTrafficPolicy Local keeps client IPs.
 apiVersion: v1
 kind: Service
@@ -27,7 +36,12 @@ spec:
   {{- end }}
   selector:
     {{- if include "wayline.scaled" . }}
+    {{- if $dns.includeController }}
     {{- include "wayline.podLabels" . | nindent 4 }}
+    {{- else }}
+    {{- /* REQ: OPS-002, OPS-003, CLU-009 (ADR-241) — resolver pods only. */}}
+    {{- include "wayline.resolverLabels" . | nindent 4 }}
+    {{- end }}
     {{- else }}
     {{- include "wayline.selectorLabels" . | nindent 4 }}
     {{- end }}

@@ -39,7 +39,7 @@
       "reqs": [
         "DNS-013"
       ],
-      "summary": "Every unusual answer says why: stale answer, blocked, not ready, no reachable upstream, overloaded.",
+      "summary": "Every unusual answer says why: stale answer, blocked, not ready, no reachable upstream, overloaded, and upstream EDE info codes passed on (code only, no upstream text) to EDNS clients.",
       "diagram": "rfc8914"
     },
     {

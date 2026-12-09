@@ -60,7 +60,7 @@
   <h2>Pods ask Wayline directly</h2>
   <ol class="steps">
     <li class="step"><b>The controller watches pods and namespaces</b> (read-only) and maps each pod address to its workload from the pod's owner: a ReplicaSet's Deployment, a StatefulSet, a DaemonSet, a Job or its CronJob, or the pod itself.</li>
-    <li class="step"><b>Every node gets the table</b> over the cluster channel within a couple of seconds, and asks again every minute, so resolver pods recognize pods on the query path and a Pi in the cluster names the rows it ships.</li>
+    <li class="step"><b>Every node gets the table</b> over the cluster channel within a couple of seconds, and asks again every minute, so resolver pods recognize pods on the query path and a Pi in the cluster names the rows it ships. A resolver pod that starts reports ready only once it has the table (30 seconds at most), so no pod's queries land in the wrong group while it waits.</li>
     <li class="step"><b>Pods send their DNS to Wayline</b>: the kubelet's cluster DNS for the whole cluster, or a workload's own <code>dnsConfig</code>. Wayline sends <code>cluster.local</code> on to CoreDNS, so Service names work as before.</li>
   </ol>
   <div class="callout"><p>Through CoreDNS forwarding, every pod would look like CoreDNS (unless it <a href="guide-devices.html#reach">sends each pod's address</a>): pods have to ask Wayline themselves. The <a href="guide-kubernetes.html#cluster-dns">guide</a> shows both ways, with the k3s setting.</p></div>

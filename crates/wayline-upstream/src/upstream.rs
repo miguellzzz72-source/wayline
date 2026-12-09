@@ -1096,7 +1096,16 @@ impl Upstream {
                 tokio::time::timeout(timeout, doq.exchange(query, timeout, doq_conn_id)).await,
             )?,
             Transport::H3(h3) => timed(tokio::time::timeout(timeout, h3.exchange(query)).await)?,
-            Transport::DnsCrypt(d) => d.exchange(query, timeout).await?,
+            // REQ: UPS-003 (T39.4) — like the other transports, the whole exchange ends at a
+            // deadline, as a timeout. As over UDP, the adaptive timeout bounds the first
+            // round only; the certificate fetch (a set too large for UDP goes over TCP) and
+            // a truncated answer's TCP retry get the configured timeout (or the query's,
+            // when longer): the phases' bounds, added, are the bound of the whole.
+            Transport::DnsCrypt(d) => {
+                let budget = self.timeout.max(timeout);
+                let whole = budget.saturating_mul(2).saturating_add(timeout);
+                timed(tokio::time::timeout(whole, d.exchange(query, timeout, budget)).await)?
+            }
             Transport::Recursive(r) => tokio::time::timeout(timeout, r.answer(query))
                 .await
                 .map_err(|_| ExchangeError::Timeout)?
@@ -1412,7 +1421,7 @@ mod tests {
         let der = cert.cert.der().clone();
         let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der()));
         let mut tls = rustls::ServerConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
+            rustls::crypto::aws_lc_rs::default_provider(),
         ))
         .with_protocol_versions(&[&rustls::version::TLS13])
         .unwrap()

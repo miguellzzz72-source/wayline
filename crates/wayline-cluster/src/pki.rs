@@ -146,7 +146,7 @@ pub fn trust_fp(bundle: &str) -> String {
         .collect();
     fps.sort_unstable();
     let joined: Vec<u8> = fps.concat();
-    hex(&ring::digest::digest(&ring::digest::SHA256, &joined).as_ref()[..16])
+    hex(&aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &joined).as_ref()[..16])
 }
 
 /// The fingerprint (hex) of the CA in `bundle` that issued `cert_pem`, if any.
@@ -186,8 +186,8 @@ fn verify_one(cert_pem: &str, ca_pem: &str) -> Result<(), PkiError> {
     if cert.issuer() != ca.subject() {
         return Err(bad("not issued by this cluster's CA"));
     }
-    let key = ring::signature::UnparsedPublicKey::new(
-        &ring::signature::ED25519,
+    let key = aws_lc_rs::signature::UnparsedPublicKey::new(
+        &aws_lc_rs::signature::ED25519,
         ca.public_key().subject_public_key.data.as_ref(),
     );
     key.verify(
@@ -203,7 +203,7 @@ fn verify_one(cert_pem: &str, ca_pem: &str) -> Result<(), PkiError> {
 
 /// The node ID for a public key: the first 16 hex digits of its SHA-256.
 pub fn node_id(public_key_der: &[u8]) -> String {
-    hex(&ring::digest::digest(&ring::digest::SHA256, public_key_der).as_ref()[..8])
+    hex(&aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, public_key_der).as_ref()[..8])
 }
 
 /// Signs a node's CSR: the names are chosen here (cluster name, node ID name, and the node's
@@ -252,7 +252,7 @@ pub fn issue(
 /// SHA-256 of a PEM certificate's DER (what join tokens pin).
 pub fn fingerprint(cert_pem: &str) -> Result<[u8; 32], PkiError> {
     let der = der_of(cert_pem)?;
-    let d = ring::digest::digest(&ring::digest::SHA256, &der);
+    let d = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &der);
     let mut out = [0u8; 32];
     out.copy_from_slice(d.as_ref());
     Ok(out)

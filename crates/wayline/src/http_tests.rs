@@ -18,6 +18,17 @@ pub(crate) fn sources() -> Sources {
     s
 }
 
+/// The running configuration with `[access] allowed_networks` set to `nets` (what a reload of
+/// `[access]` stores).
+fn allow_only(src: &Sources, nets: &[&str]) {
+    let mut cfg = wayline_config::Config::clone(&src.config.load());
+    cfg.access.allowed_networks = nets
+        .iter()
+        .map(|n| wayline_config::Cidr::parse(n).unwrap())
+        .collect();
+    src.config.store(Arc::new(cfg));
+}
+
 /// REQ: CLU-014 — sources whose data directory (and configuration's) is `dir`: a second call
 /// with the same directory is the node after a restart.
 pub(crate) fn sources_in(dir: &std::path::Path) -> Sources {
@@ -66,6 +77,7 @@ pub(crate) fn sources_in(dir: &std::path::Path) -> Sources {
         lists: ArcSwapOption::empty(),
         qlog: None,
         config: ArcSwap::from_pointee(cfg),
+        running: ArcSwapOption::empty(),
         file_config: ArcSwap::from_pointee(wayline_config::Config::default()),
         managed_base: ArcSwapOption::empty(),
         files_unread: std::sync::atomic::AtomicBool::new(false),
@@ -85,7 +97,6 @@ pub(crate) fn sources_in(dir: &std::path::Path) -> Sources {
         git_poke: Arc::default(),
         reload: tokio::sync::mpsc::channel(1).0,
         config_writes: tokio::sync::Mutex::new(()),
-        allowed: Vec::new(),
         probes: Arc::default(),
         shadow: Arc::new(crate::shadow::Shadow::new(0, 0)),
         traces: Arc::default(),
@@ -102,7 +113,7 @@ async fn ops_006_health_endpoints() {
     let mut src = sources();
     src.readiness = Arc::new(crate::readiness::Readiness::new(true));
     // The listener answers only `allowed_networks`; the test asks from loopback.
-    src.allowed = vec![wayline_config::Cidr::parse("127.0.0.0/8").unwrap()];
+    allow_only(&src, &["127.0.0.0/8"]);
     let src = Arc::new(src);
     let get = |path: &'static str| {
         let app = router(Arc::clone(&src));
@@ -195,6 +206,102 @@ async fn ops_010_readyz_reasons_and_metrics() {
     );
 }
 
+/// REQ: FLT-017, CLU-009, OPS-006 (ADR-249) — `/readyz` over HTTP is 503 `workloads_pending`
+/// while a resolver pod waits for the workload table (the startup view ignores it, so the
+/// kubelet never restarts the pod for it), and 200 once the wait is cleared.
+#[tokio::test]
+async fn flt_017_readyz_says_workloads_pending_and_the_startup_view_ignores_it() {
+    use tower::ServiceExt as _;
+    let mut src = sources();
+    src.readiness = Arc::new(crate::readiness::Readiness::new(true));
+    allow_only(&src, &["127.0.0.0/8"]);
+    let src = Arc::new(src);
+    let get = |path: &'static str| {
+        let app = router(Arc::clone(&src));
+        async move {
+            let req = axum::http::Request::builder()
+                .uri(path)
+                .extension(axum::extract::ConnectInfo(std::net::SocketAddr::from((
+                    [127, 0, 0, 1],
+                    40000,
+                ))))
+                .body(axum::body::Body::empty())
+                .unwrap();
+            let r = app.oneshot(req).await.unwrap();
+            let status = r.status().as_u16();
+            let body = axum::body::to_bytes(r.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            (status, String::from_utf8(body.to_vec()).unwrap())
+        }
+    };
+    src.readiness.set_bound();
+    src.readiness.set_workloads_pending();
+    src.readiness.set_synced();
+    assert_eq!(
+        get("/readyz").await,
+        (
+            503,
+            "{\"ready\":false,\"reason\":\"workloads_pending\"}\n".into()
+        )
+    );
+    assert_eq!(
+        get("/readyz?startup=1").await.0,
+        200,
+        "the startup probe ignores the wait"
+    );
+    assert!(src.readiness.clear_workloads_pending());
+    assert_eq!(get("/readyz").await, (200, "{\"ready\":true}\n".into()));
+}
+
+/// REQ: OPS-009, API-003 (ADR-029) — the metrics listener and the API listener answer the
+/// networks of the running `[access] allowed_networks`: a reload that narrows or widens the
+/// list changes who they answer from the next request on, as it does for DNS.
+#[tokio::test]
+async fn ops_009_http_allowed_networks_follows_a_reload() {
+    use tower::ServiceExt as _;
+    let src = Arc::new(sources());
+    let state = Arc::new(wayline_store::state::State::in_memory().unwrap());
+    let auth = Arc::new(wayline_api::auth::Auth::new(
+        state,
+        wayline_api::auth::Settings::default(),
+    ));
+    // The status of `/livez` on the metrics listener and on the API listener, from `peer`.
+    let ask = |peer: [u8; 4]| {
+        let metrics = router(Arc::clone(&src));
+        let api = api_router(Arc::clone(&src), Arc::clone(&auth));
+        async move {
+            let mut out = Vec::new();
+            for app in [metrics, api] {
+                let req = axum::http::Request::builder()
+                    .uri("/livez")
+                    .extension(axum::extract::ConnectInfo(std::net::SocketAddr::from((
+                        peer, 40000,
+                    ))))
+                    .body(axum::body::Body::empty())
+                    .unwrap();
+                out.push(app.oneshot(req).await.unwrap().status().as_u16());
+            }
+            out
+        }
+    };
+    let (here, there) = ([127, 0, 0, 1], [10, 1, 2, 3]);
+
+    allow_only(&src, &["127.0.0.0/8"]);
+    assert_eq!(ask(here).await, [200, 200], "the loopback client is listed");
+    assert_eq!(ask(there).await, [403, 403], "the other network is not");
+
+    // Reload to a list without the loopback client: refused from the next request on.
+    allow_only(&src, &["10.0.0.0/8"]);
+    assert_eq!(ask(here).await, [403, 403], "removed from the list");
+    assert_eq!(ask(there).await, [200, 200], "added to the list");
+
+    // And back.
+    allow_only(&src, &["127.0.0.0/8"]);
+    assert_eq!(ask(here).await, [200, 200]);
+    assert_eq!(ask(there).await, [403, 403]);
+}
+
 /// REQ: OBS-017 (T11.6) — `/metrics` answers OpenMetrics (ending in `# EOF`) to a scraper
 /// that asks for it, the Prometheus text format otherwise or with `exemplars = false`.
 #[tokio::test]
@@ -248,6 +355,10 @@ fn obs_005_render_includes_core_families() {
         "wayline_tcp_stalled_closed_total",
         "wayline_doh_stalled_closed_total",
         "wayline_doh_idle_closed_total",
+        "wayline_doh_retries_total",
+        "wayline_doq_handshake_timeouts_total",
+        "wayline_doq_idle_closed_total",
+        "wayline_doq_retries_total",
     ] {
         assert!(
             text.contains(&format!("# TYPE {family} ")),
@@ -497,6 +608,33 @@ async fn clu_009_join_refusals_are_exported_by_reason() {
     for (reason, want) in [("secret", 2), ("limit", 0), ("request", 1)] {
         let series = format!("wayline_cluster_join_refused_total{{reason=\"{reason}\"}}");
         assert_eq!(sample_value(&text, &series), Some(want), "{series}");
+    }
+}
+
+/// REQ: CLU-004, OBS-005 (ADR-252) — the requests a node answered busy are in `/metrics` by lane,
+/// every lane from the start at 0.
+#[test]
+fn clu_004_rpc_busy_answers_are_exported_by_lane() {
+    use wayline_cluster::node::Identity;
+    let dir = tempfile::tempdir().unwrap();
+    let id = Identity::init(
+        dir.path(),
+        "home",
+        vec!["https://127.0.0.1:1".into()],
+        "home",
+    )
+    .unwrap();
+    let cluster = wayline_cluster::net::Cluster::new(id, "0.1.0");
+    let mut src = sources();
+    src.cluster = Some(cluster);
+    let text = render(&src);
+    assert!(
+        text.contains("# TYPE wayline_cluster_rpc_busy_total counter\n"),
+        "{text}"
+    );
+    for lane in ["reads", "control", "leave"] {
+        let series = format!("wayline_cluster_rpc_busy_total{{lane=\"{lane}\"}}");
+        assert_eq!(sample_value(&text, &series), Some(0), "{series}");
     }
 }
 
@@ -1808,5 +1946,57 @@ fn clu_009_the_site_fallback_is_a_metric() {
     assert!(
         render(&sources()).contains("wayline_cluster_site_empty "),
         "rendered with the rest"
+    );
+}
+
+/// REQ: OBS-011 (ADR-244) — `wayline_upstream_won_total` counts winning answers per upstream.
+#[test]
+fn obs_011_metrics_include_upstream_won_total() {
+    let src = sources();
+    let cfg = wayline_config::Loader::new()
+        .toml_str(
+            "t.toml",
+            "[[upstream]]\nname = \"quad9\"\nurl = \"udp://192.0.2.9:53\"\n\
+             [[upstream]]\nname = \"cloudflare\"\nurl = \"udp://192.0.2.1:53\"\n\
+             [[upstream_group]]\nname = \"default\"\nmembers = [\"quad9\", \"cloudflare\"]\n",
+        )
+        .env(Vec::<(String, String)>::new())
+        .load()
+        .unwrap()
+        .config;
+    src.pipeline.reload(
+        Arc::new(Router::from_config(&cfg).unwrap()),
+        crate::pipeline::Policy::from_config(&cfg, wayline_policy::LocalData::default()),
+    );
+    let router = std::sync::Arc::clone(&src.pipeline.current().router);
+    let q9 = router
+        .upstreams()
+        .iter()
+        .find(|u| u.name == "quad9")
+        .unwrap()
+        .id;
+    let cf = router
+        .upstreams()
+        .iter()
+        .find(|u| u.name == "cloudflare")
+        .unwrap()
+        .id;
+    router.record_win(q9);
+    router.record_win(q9);
+    router.record_win(cf);
+    router.record_win(0); // ignored
+    let text = render(&src);
+    assert_eq!(
+        sample_value(&text, "wayline_upstream_won_total{upstream=\"quad9\"}"),
+        Some(2),
+        "{text}"
+    );
+    assert_eq!(
+        sample_value(
+            &text,
+            "wayline_upstream_won_total{upstream=\"cloudflare\"}"
+        ),
+        Some(1),
+        "{text}"
     );
 }

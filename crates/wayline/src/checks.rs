@@ -148,12 +148,22 @@ pub(crate) async fn list(cfg: &Config, body: serde_json::Value) -> Result<CheckR
     let l: FilterList = draft(body, "list")?;
     let started = Instant::now();
     let data: Vec<u8> = if let Some(url) = &l.url {
+        // REQ: OPS-004, FLT-004 (ADR-240) — the draft check uses the same outbound proxy as the
+        // fetcher, so "Test it" sees what the schedule will.
+        let proxy = cfg
+            .outbound
+            .proxy
+            .as_ref()
+            .map(|p| wayline_filter::fetch::Proxy::parse(p.as_str()))
+            .transpose()
+            .map_err(|e| Problem::internal(format!("[outbound] proxy: {e}")))?;
         let client = wayline_filter::fetch::Client::new(
             std::sync::Arc::new(wayline_filter::fetch::SystemResolver),
             &[],
         )
         .map_err(|e| Problem::internal(format!("the download client: {e}")))?
-        .allow_link_local(cfg.filter.allow_link_local_urls);
+        .allow_link_local(cfg.filter.allow_link_local_urls)
+        .with_proxy(proxy);
         let max = l.max_bytes.unwrap_or(cfg.filter.max_list_bytes).bytes();
         let timeout = Duration::from_secs(u64::from(cfg.filter.fetch_timeout_secs.max(1)));
         let got = tokio::time::timeout(
@@ -335,5 +345,48 @@ mod tests {
         .await
         .unwrap();
         assert!(!r.ok && r.detail == "not downloaded", "{r:?}");
+    }
+
+    /// REQ: OPS-004, FLT-004 (ADR-240) — "Test it" for a URL list uses `[outbound] proxy`,
+    /// the same egress as the schedule that will fetch it.
+    #[tokio::test]
+    async fn ops_004_check_list_uses_the_outbound_proxy() {
+        use tokio::io::AsyncWriteExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            read_head(&mut s).await;
+            s.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await.unwrap();
+            read_head(&mut s).await;
+            let body = b"||ads.example.com^\n";
+            let resp = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len());
+            s.write_all(resp.as_bytes()).await.unwrap();
+            s.write_all(body).await.unwrap();
+        });
+        let mut c = cfg();
+        c.outbound.proxy =
+            Some(wayline_config::SafeString::new(format!("http://{addr}")).expect("test proxy"));
+        let r = list(
+            &c,
+            serde_json::json!({ "url": "http://lists.example/ads.txt" }),
+        )
+        .await
+        .unwrap();
+        assert!(r.ok, "{r:?}");
+        assert_eq!(r.rules, Some(1), "{r:?}");
+        server.await.unwrap();
+    }
+
+    /// The request head (up to the blank line) of one connection.
+    async fn read_head(s: &mut tokio::net::TcpStream) -> String {
+        use tokio::io::AsyncReadExt as _;
+        let mut head = Vec::new();
+        let mut b = [0u8; 1];
+        while !head.ends_with(b"\r\n\r\n") {
+            s.read_exact(&mut b).await.unwrap();
+            head.push(b[0]);
+        }
+        String::from_utf8(head).unwrap()
     }
 }

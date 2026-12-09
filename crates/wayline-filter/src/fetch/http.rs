@@ -5,7 +5,7 @@
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError, RwLock};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -94,8 +94,10 @@ impl HttpError {
 
 impl std::fmt::Debug for Client {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let proxy = self.proxy.read().unwrap_or_else(PoisonError::into_inner);
         f.debug_struct("Client")
             .field("user_agent", &self.user_agent)
+            .field("proxy", &*proxy)
             .finish_non_exhaustive()
     }
 }
@@ -111,6 +113,9 @@ pub struct Client {
     /// The name the server's certificate is checked against, instead of the URL's host
     /// ([`Client::with_server_name`]).
     server_name: Option<String>,
+    /// REQ: OPS-004 (ADR-240) — an outbound proxy for every request this client makes
+    /// ([`Client::with_proxy`], updated live on reload via [`Client::set_proxy`]); none by default.
+    proxy: Arc<RwLock<Option<super::proxy::Proxy>>>,
 }
 
 /// REQ: API-002, AGT-009 (review 06 q5) — addresses no list or integration needs and a
@@ -127,6 +132,15 @@ pub(super) fn link_local(ip: IpAddr) -> bool {
     }
 }
 
+/// REQ: OBS-010, API-002 (ADR-255) — whether `ip` is of the class a fetcher or a mail client
+/// that takes its host from the configuration or an API doesn't connect to (the one [`Client`]
+/// refuses unless `allow_link_local`): link-local, and the cloud metadata address. Loopback and
+/// private ranges are not in it.
+#[must_use]
+pub fn is_link_local_or_metadata(ip: IpAddr) -> bool {
+    link_local(ip)
+}
+
 impl Client {
     /// Trusts the built-in Mozilla roots (no CA files needed in a scratch image) plus
     /// `extra_roots` (private list servers, tests).
@@ -134,7 +148,28 @@ impl Client {
         resolver: Arc<dyn Resolve>,
         extra_roots: &[CertificateDer<'static>],
     ) -> Result<Self, String> {
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        Self::with_provider(resolver, extra_roots, wayline_net::tls::process_provider())
+    }
+
+    /// REQ: FLT-004, UPS-001 (ADR-247) — [`Client::new`] with the hybrid post-quantum key exchange
+    /// on or off, whatever the process default is.
+    pub fn new_with(
+        resolver: Arc<dyn Resolve>,
+        extra_roots: &[CertificateDer<'static>],
+        post_quantum: bool,
+    ) -> Result<Self, String> {
+        Self::with_provider(
+            resolver,
+            extra_roots,
+            wayline_net::tls::crypto_provider(post_quantum),
+        )
+    }
+
+    fn with_provider(
+        resolver: Arc<dyn Resolve>,
+        extra_roots: &[CertificateDer<'static>],
+        provider: Arc<rustls::crypto::CryptoProvider>,
+    ) -> Result<Self, String> {
         let mut roots = RootCertStore::empty();
         roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
         for der in extra_roots {
@@ -155,6 +190,7 @@ impl Client {
             ),
             link_local: false,
             server_name: None,
+            proxy: Arc::new(RwLock::new(None)),
         })
     }
 
@@ -174,6 +210,21 @@ impl Client {
     pub fn with_server_name(mut self, name: Option<&str>) -> Self {
         self.server_name = name.map(str::to_owned);
         self
+    }
+
+    /// REQ: OPS-004 (ADR-240) — sends every request through `proxy` (an HTTP CONNECT or
+    /// SOCKS5 proxy). The update check and the list fetcher set this from `[outbound] proxy`; other callers leave
+    /// it unset and connect directly.
+    #[must_use]
+    pub fn with_proxy(self, proxy: Option<super::proxy::Proxy>) -> Self {
+        self.set_proxy(proxy);
+        self
+    }
+
+    /// REQ: OPS-004, FLT-004 (ADR-240) — updates the outbound proxy for subsequent requests
+    /// (used on config reload and cluster sync so the list fetcher doesn't need a restart).
+    pub fn set_proxy(&self, proxy: Option<super::proxy::Proxy>) {
+        *self.proxy.write().unwrap_or_else(PoisonError::into_inner) = proxy;
     }
 
     /// The TLS name for a connection to `bare_host`.
@@ -207,7 +258,7 @@ impl Client {
             .map_err(|e| format!("{path}: {e}"))?
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| format!("{path}: {e}"))?;
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = wayline_net::tls::process_provider();
         let mut roots = RootCertStore::empty();
         roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
         for der in &pins {
@@ -236,7 +287,7 @@ impl Client {
     /// handshake is sound, but not the server's identity): only for the explicit
     /// `tls_insecure_skip_verify` of router integrations with self-signed consoles.
     pub fn insecure(resolver: Arc<dyn Resolve>) -> Result<Self, String> {
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = wayline_net::tls::process_provider();
         let mut cfg = ClientConfig::builder_with_provider(Arc::clone(&provider))
             .with_safe_default_protocol_versions()
             .map_err(|e| e.to_string())?
@@ -253,6 +304,7 @@ impl Client {
             ),
             link_local: false,
             server_name: None,
+            proxy: Arc::new(RwLock::new(None)),
         })
     }
 
@@ -466,6 +518,49 @@ impl Client {
     }
 
     async fn connect(&self, host: &str, port: u16) -> Result<TcpStream, HttpError> {
+        // REQ: OPS-004 (ADR-240) — through the configured proxy, which resolves a destination
+        // name itself (so no lookup of it leaks here). A literal link-local target is still
+        // refused; a name is left to the proxy, as a SOCKS5 proxy may resolve what this host
+        // cannot.
+        let proxy = self
+            .proxy
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        if let Some(proxy) = proxy {
+            if !self.link_local && host.parse::<IpAddr>().is_ok_and(link_local) {
+                return Err(HttpError::fatal(format!(
+                    "{host} is a link-local or cloud-metadata address: refused (set [filter] allow_link_local_urls = true for a list hosted there)"
+                )));
+            }
+            let tcp = self
+                .connect_direct(proxy.host(), proxy.port(), false)
+                .await?;
+            return match tokio::time::timeout(CONNECT_TIMEOUT, proxy.tunnel(tcp, host, port)).await
+            {
+                Ok(Ok(s)) => Ok(s),
+                Ok(Err(e)) => Err(HttpError::retry(format!(
+                    "proxy {}: {e}",
+                    proxy_debug_host(&proxy)
+                ))),
+                Err(_) => Err(HttpError::retry(format!(
+                    "proxy {}: the tunnel timed out",
+                    proxy_debug_host(&proxy)
+                ))),
+            };
+        }
+        self.connect_direct(host, port, !self.link_local).await
+    }
+
+    /// Connects to `host:port` directly, resolving it here. `guard_link_local`: refuse the
+    /// link-local and cloud-metadata addresses of [`link_local`] (not for the proxy itself,
+    /// which the operator chose).
+    async fn connect_direct(
+        &self,
+        host: &str,
+        port: u16,
+        guard_link_local: bool,
+    ) -> Result<TcpStream, HttpError> {
         let mut ips = match host.parse::<IpAddr>() {
             Ok(ip) => vec![ip],
             Err(_) => self
@@ -479,7 +574,7 @@ impl Client {
         }
         // REQ: API-002, AGT-009 (review 06 q5) — checked on the resolved address, at every
         // redirect hop, so neither a name nor a redirect gets around it.
-        if !self.link_local {
+        if guard_link_local {
             ips.retain(|ip| !link_local(*ip));
             if ips.is_empty() {
                 return Err(HttpError::fatal(format!(
@@ -560,6 +655,15 @@ fn refuse_compressed(encoding: Option<String>) -> Result<(), HttpError> {
     }
 }
 
+/// `proxy` for an error message: its host and port, never its credentials.
+fn proxy_debug_host(proxy: &super::proxy::Proxy) -> String {
+    if proxy.host().parse::<std::net::Ipv6Addr>().is_ok() {
+        format!("[{}]:{}", proxy.host(), proxy.port())
+    } else {
+        format!("{}:{}", proxy.host(), proxy.port())
+    }
+}
+
 fn too_big(max: u64) -> String {
     format!("larger than the {max}-byte limit (raise max_bytes for this list)")
 }
@@ -617,6 +721,16 @@ mod tests {
             "a LAN list is fine"
         );
         assert!(!link_local("fd00::5".parse().unwrap()));
+        // The public name of the same test (a mail client uses it): the same class, no wider.
+        assert!(is_link_local_or_metadata(
+            "169.254.169.254".parse().unwrap()
+        ));
+        assert!(is_link_local_or_metadata(
+            "::ffff:169.254.169.254".parse().unwrap()
+        ));
+        assert!(!is_link_local_or_metadata("127.0.0.1".parse().unwrap()));
+        assert!(!is_link_local_or_metadata("10.0.0.5".parse().unwrap()));
+        assert!(!is_link_local_or_metadata("::1".parse().unwrap()));
         let client = Client::new(Arc::new(Metadata), &[]).unwrap();
         let e = client
             .get(
@@ -657,7 +771,7 @@ mod tests {
             params.self_signed(&key).unwrap().der().clone()
         };
         let (pinned, other) = (ca_cert(), ca_cert());
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let mut roots = RootCertStore::empty();
         roots.add(pinned.clone()).unwrap();
         let chain =

@@ -607,6 +607,7 @@ mod tests {
             proto: "udp".into(),
             list: None,
             rule: None,
+            upstream: None,
             total_ms: 1.0,
             upstream_ms: 0.5,
             response_bytes: 40,

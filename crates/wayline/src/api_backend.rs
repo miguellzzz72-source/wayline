@@ -1166,6 +1166,7 @@ impl ApiBackend {
         std::collections::HashMap<String, Vec<String>>,
     ) {
         let managed = managed_names(&self.src);
+        let inherited = self.src.managed_base.load().is_some();
         let state = self.src.pipeline.current();
         let clients = &state.policy.clients;
         // REQ: OBS-025 — what each named device looks like (its first address seen).
@@ -1181,7 +1182,7 @@ impl ApiBackend {
         let mut looked_up = std::collections::HashMap::new();
         let mut rows = Vec::with_capacity(cfg.client.len());
         for c in &cfg.client {
-            let mut info = client_info(c, &managed);
+            let mut info = client_info(c, &managed, inherited);
             // ADR-050 — a device without its own groups takes its network's.
             let (effective, from, by_site) = effective_groups(clients, c);
             info.effective_groups = effective;
@@ -1378,6 +1379,7 @@ impl ApiBackend {
         } else {
             None
         };
+        let upstreams = crate::rollups::upstream_names(&self.src.pipeline);
         let items = page
             .rows
             .iter()
@@ -1386,6 +1388,11 @@ impl ApiBackend {
                 let device = row_names
                     .as_ref()
                     .and_then(|n| n.name(r.client_ref, r.ts_us));
+                // REQ: OBS-001, OBS-003 (ADR-244) — resolve the winning upstream ID to its name.
+                let upstream = upstreams
+                    .get(usize::from(r.upstream))
+                    .filter(|s| !s.is_empty())
+                    .cloned();
                 QueryRow {
                     time: format_us(r.ts_us),
                     ts_unix_micros: r.ts_us,
@@ -1405,6 +1412,7 @@ impl ApiBackend {
                     proto: r.proto.label().to_owned(),
                     list,
                     rule,
+                    upstream,
                     total_ms: ms(u64::from(r.t_total_us)),
                     upstream_ms: ms(u64::from(r.t_upstream_us)),
                     response_bytes: r.resp_size,
@@ -1425,6 +1433,69 @@ impl ApiBackend {
             client_truncated: false,
             client_unresolved: false,
         })
+    }
+
+    /// REQ: FLT-013 (ADR-246, GitHub issue #152) — answer records currently known for an
+    /// explained query, from local records/zones or this node's cache (off the hot path).
+    fn explain_records(
+        &self,
+        name: &str,
+        qtype: u16,
+        outcome: crate::explain::Outcome,
+        groups: &[String],
+    ) -> Vec<wayline_api::model::AnswerRecord> {
+        use crate::explain::Outcome;
+        let Ok(n) = wayline_proto::NameBuf::from_presentation(name.trim()) else {
+            return Vec::new();
+        };
+        match outcome {
+            Outcome::Local => {
+                let mut qbuf = [0u8; 512];
+                let Ok(qlen) = wayline_proto::build_query(
+                    &mut qbuf,
+                    0,
+                    &n,
+                    qtype,
+                    wayline_proto::class::IN,
+                    false,
+                    None,
+                ) else {
+                    return Vec::new();
+                };
+                let Ok(q) = wayline_proto::parse_query(&qbuf[..qlen]) else {
+                    return Vec::new();
+                };
+                let cur = self.src.pipeline.current();
+                let mut out = [0u8; 4096];
+                if let Some(len) = cur.policy.local.answer(&q, &mut out, None) {
+                    return crate::records::decode_answers(&out[..len], 0);
+                }
+                if let Some(z) = cur.policy.zones.iter().find(|z| {
+                    q.qname.is_subdomain_of(&z.apex)
+                        && (z.groups.is_empty()
+                            || z.groups
+                                .iter()
+                                .any(|g| groups.iter().any(|cg| cg == g.as_ref())))
+                }) && let Some(len) = z.data.answer(&q, &mut out, None)
+                {
+                    return crate::records::decode_answers(&out[..len], 0);
+                }
+                Vec::new()
+            }
+            Outcome::Resolved | Outcome::Allowed => {
+                let now = std::time::Instant::now();
+                let entries = self.src.cache.inspect_with_wire(&n, now);
+                let chosen = entries
+                    .iter()
+                    .find(|(e, _)| e.qtype == qtype && !e.dnssec_ok && !e.checking_disabled)
+                    .or_else(|| entries.iter().find(|(e, _)| e.qtype == qtype));
+                match chosen {
+                    Some((e, wire)) => crate::records::decode_answers(wire, e.age_secs),
+                    None => Vec::new(),
+                }
+            }
+            Outcome::Refused | Outcome::Special | Outcome::Blocked => Vec::new(),
+        }
     }
 
     /// This node's query log plus the logs shipped to it, newest first, paged with a
@@ -2257,12 +2328,22 @@ impl Backend for ApiBackend {
             filter,
             move |t| {
                 let e = &t.ev;
+                let cur = src.pipeline.current();
                 let (list, rule) = rule_labels(
                     e.rule,
                     &lists,
-                    &src.pipeline.current().policy.quick,
+                    &cur.policy.quick,
                     &src.pipeline.schedules.load().names,
                 );
+                let upstream = (e.upstream != 0)
+                    .then(|| {
+                        cur.router
+                            .upstreams()
+                            .iter()
+                            .find(|u| u.id == e.upstream)
+                            .map(|u| u.name.clone())
+                    })
+                    .flatten();
                 QueryRow {
                     time: format_us(e.ts_us),
                     ts_unix_micros: e.ts_us,
@@ -2277,6 +2358,7 @@ impl Backend for ApiBackend {
                     proto: e.proto.label().to_owned(),
                     list,
                     rule,
+                    upstream,
                     total_ms: ms(u64::from(e.t_total_us)),
                     upstream_ms: ms(u64::from(e.t_upstream_us)),
                     response_bytes: e.resp_size,
@@ -2385,6 +2467,9 @@ impl Backend for ApiBackend {
         // the node's own knowledge of the client's MAC isn't shown, as the identity's `recognition`
         // isn't; a MAC the caller gave is theirs and comes back.
         let hide_mac = mac.is_none() && cfg.telemetry.qlog.privacy_level >= 2;
+        // REQ: FLT-013 (ADR-246, GitHub issue #152) — live answer records from local data or
+        // this node's cache.
+        let records = self.explain_records(&e.name, e.qtype, e.outcome, &e.client.groups);
         Ok(Explanation {
             name: e.name,
             qtype: qtype_name(e.qtype),
@@ -2450,6 +2535,7 @@ impl Backend for ApiBackend {
                 // REQ: API-011 (ADR-199)
                 source: r.source.to_owned(),
             }),
+            records,
             notes: e.notes,
         })
     }
@@ -3138,6 +3224,8 @@ impl Backend for ApiBackend {
                 let k = &self.src.pipeline.kube;
                 k.stale(now).then(|| k.age_s(now).unwrap_or(0))
             },
+            // REQ: FLT-017 (ADR-249) — turned ready without the cluster's workload table.
+            kubernetes_missing_s: self.src.pipeline.kube.missing_s(crate::kubernetes::now_s()),
             // REQ: OBS-040 (ADR-225) — its history store failing.
             history: crate::rollup_errors::unavailable_now(),
         });
@@ -3343,6 +3431,50 @@ impl Backend for ApiBackend {
         v
     }
 
+    // REQ: T8.2, API-010, FLT-006 (ADR-248) — a DHCP server on another host pushes its leases.
+    fn dhcp_leases_push(
+        &self,
+        push: wayline_api::model::DhcpLeasePush,
+    ) -> Result<wayline_api::model::DhcpLeasePushed, Problem> {
+        use crate::routers::{Refused, check_push, pushed::MAX_ENTRIES, pushed::MAX_SOURCES};
+        if !wayline_config::valid_push_source(&push.source) {
+            return Err(Problem::invalid(
+                "`source`: 1 to 64 of letters, digits, `.`, `_`, `-`",
+            ));
+        }
+        let now = std::time::Instant::now();
+        let checked = check_push(&push.leases, self.now_unix_seconds(), now)?;
+        let accepted = checked.rows.len();
+        let changed = self
+            .src
+            .pipeline
+            .pushed_leases
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .replace(&push.source, checked.rows, now)
+            .map_err(|why| match why {
+                Refused::Sources => Problem::invalid(format!(
+                    "`source`: at most {MAX_SOURCES} sources hold leases at once; push an empty list for one of them first"
+                )),
+                Refused::Entries { elsewhere } => Problem::invalid(format!(
+                    "`leases`: at most {MAX_ENTRIES} entries across all sources ({elsewhere} are held by the other sources)"
+                )),
+            })?;
+        // REQ: API-010, FLT-006 (ADR-248) — what will really happen: a listed source's MACs
+        // identify devices only while `[clients] router_macs` is on.
+        let config = self.src.config.load();
+        let identifies =
+            config.clients.router_macs && config.clients.dhcp_push_sources.contains(&push.source);
+        Ok(wayline_api::model::DhcpLeasePushed {
+            source: push.source,
+            accepted,
+            skipped_expired: checked.skipped_expired,
+            skipped_unusable: checked.skipped_unusable,
+            identifies,
+            changed,
+        })
+    }
+
     // REQ: OBS-010 (T9.6) — what the alert task last saw and sent.
     fn alerts_status(&self) -> wayline_api::model::AlertsStatus {
         self.src
@@ -3445,9 +3577,11 @@ impl Backend for ApiBackend {
             }
         }
         Box::pin(async move {
-            let current = src.config.load_full();
-            let candidate = wayline_config::shared::with_shared(&src.file_config.load(), &config)
-                .map_err(|errs| {
+            // REQ: UPS-011 (ADR-251) — this node replays the candidate as it would run it (plugin
+            // upstreams left out or not); the peers are sent the shared parts as the cluster holds
+            // them, as the dry-run path does.
+            let (current, candidate, peers) =
+                crate::simulate::for_post(&src, &config).map_err(|errs| {
                     Problem::new(
                         Code::InvalidConfig,
                         errs.iter()
@@ -3464,7 +3598,7 @@ impl Backend for ApiBackend {
             {
                 return Err(crate::simulate::local_name_refused(&field));
             }
-            crate::simulate::simulate(&src, current, Arc::new(candidate), &opts)
+            crate::simulate::simulate_with(&src, current, Arc::new(candidate), Some(peers), &opts)
                 .await
                 .map(Option::unwrap_or_default)
         })
@@ -3890,6 +4024,21 @@ impl Backend for ApiBackend {
                 credentials: None,
             });
         }
+        // REQ: OPS-004, FLT-004 (ADR-240) — `[outbound]` proxy (credentials always redacted).
+        if want("outbound_proxy") {
+            out.push(wayline_api::model::ConfigEntry {
+                kind: "outbound_proxy".to_owned(),
+                name: "default".to_owned(),
+                source: if e.outbound_proxy.is_some() {
+                    "override"
+                } else {
+                    "file"
+                }
+                .to_owned(),
+                definition: Some(redacted_outbound_json(&cfg.outbound)),
+                credentials: None,
+            });
+        }
         // REQ: OBS-024 (T13.1) — likewise, the simulation settings.
         if want("simulate") {
             out.push(wayline_api::model::ConfigEntry {
@@ -3963,6 +4112,7 @@ impl Backend for ApiBackend {
             Arc::clone(&self.src.update),
             cfg.updates.check,
             cfg.updates.index_url.as_ref().map(ToString::to_string),
+            cfg.outbound.proxy.as_ref().map(ToString::to_string),
         );
         Box::pin(async move { Ok(fut.await) })
     }
@@ -4101,9 +4251,9 @@ impl Backend for ApiBackend {
         Ok(self
             .src
             .cache
-            .inspect(&n, now)
+            .inspect_with_wire(&n, now)
             .into_iter()
-            .map(|e| wayline_api::model::CacheEntry {
+            .map(|(e, wire)| wayline_api::model::CacheEntry {
                 node: None,
                 qtype: qtype_name(e.qtype),
                 rcode: rcode_name(e.rcode),
@@ -4115,6 +4265,8 @@ impl Backend for ApiBackend {
                 age_seconds: u64::from(e.age_secs),
                 bytes: e.bytes as u64,
                 hits: e.hits,
+                // REQ: DNS-006 (ADR-246, GitHub issue #152) — decode cached answer RRs off the hot path.
+                records: crate::records::decode_answers(&wire, e.age_secs),
             })
             .collect())
     }
@@ -4143,9 +4295,11 @@ impl Backend for ApiBackend {
     // REQ: FLT-005 (T6.12) — quick rules in effect, with how long each has left.
     fn rules(&self) -> Vec<wayline_api::model::RuleInfo> {
         let cfg = self.src.config.load();
-        // REQ: CLU-003 (GitHub issue #113) — on a primary promoted from replica, the rules of the
-        // version it builds on are that version's (`file`), not the API's: not offered for editing,
-        // and left alone by the expiry sweep.
+        // REQ: CLU-003 (ADR-243; GitHub issue #164) — on a primary promoted from replica, rules
+        // inherited from the cluster version can be edited, deleted, and expired via the API
+        // (`source = "api"`). On a standalone node or first primary, rules from the config files
+        // stay `file`.
+        let inherited = self.src.managed_base.load().is_some();
         let file = managed_base(&self.src);
         let now = unix_now_secs();
         let mut out: Vec<wayline_api::model::RuleInfo> = cfg
@@ -4172,7 +4326,7 @@ impl Backend for ApiBackend {
                     note: r.note.as_ref().map(ToString::to_string),
                     created_by: r.created_by.as_ref().map(ToString::to_string),
                     created: r.created.as_ref().map(ToString::to_string),
-                    source: if file.rule.iter().any(|f| f.id == r.id) {
+                    source: if !inherited && file.rule.iter().any(|f| f.id == r.id) {
                         "file"
                     } else {
                         "api"
@@ -4219,6 +4373,7 @@ impl Backend for ApiBackend {
     }
 
     // REQ: API-002, API-010 — devices named through the API (ADR-040).
+    #[allow(clippy::too_many_lines)] // one device write: plan, dry-run/simulate, persist, reload
     fn write_client(&self, w: ClientWrite) -> BoxFuture<Result<ClientChange, Problem>> {
         if let Some(p) = self.replica_read_only() {
             return Box::pin(async move { Err(p) });
@@ -4259,7 +4414,7 @@ impl Backend for ApiBackend {
                 after: plan
                     .after
                     .as_ref()
-                    .map(|c| client_info(c, &[c.name.to_string()])),
+                    .map(|c| client_info(c, &[c.name.to_string()], false)),
                 recent_queries: plan.recent_queries,
                 impact: plan.impact.clone(),
                 warnings: plan.warnings.clone(),
@@ -4287,7 +4442,12 @@ impl Backend for ApiBackend {
                 return Ok(out);
             }
             let stored = {
-                let (state, w, after) = (Arc::clone(&state), w.clone(), plan.after.clone());
+                let (state, w, after, hide_from) = (
+                    Arc::clone(&state),
+                    w.clone(),
+                    plan.after.clone(),
+                    plan.hide_from,
+                );
                 tokio::task::spawn_blocking(move || {
                     let now = std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)
@@ -4295,17 +4455,47 @@ impl Backend for ApiBackend {
                     match &after {
                         Some(c) => {
                             let body = serde_json::to_string(c).unwrap_or_default();
-                            let from = (c.name.as_str() != w.name).then_some(w.name.as_str());
-                            state.put_managed(
-                                crate::managed::CLIENT,
-                                c.name.as_str(),
-                                &body,
-                                from,
-                                w.expect,
-                                now,
-                                &w.by,
-                            )
+                            if hide_from && c.name.as_str() != w.name {
+                                state.put_managed(
+                                    crate::managed::CLIENT,
+                                    &w.name,
+                                    crate::managed::HIDDEN,
+                                    None,
+                                    w.expect,
+                                    now,
+                                    &w.by,
+                                )?;
+                                state.put_managed(
+                                    crate::managed::CLIENT,
+                                    c.name.as_str(),
+                                    &body,
+                                    None,
+                                    None,
+                                    now,
+                                    &w.by,
+                                )
+                            } else {
+                                let from = (c.name.as_str() != w.name).then_some(w.name.as_str());
+                                state.put_managed(
+                                    crate::managed::CLIENT,
+                                    c.name.as_str(),
+                                    &body,
+                                    from,
+                                    w.expect,
+                                    now,
+                                    &w.by,
+                                )
+                            }
                         }
+                        None if hide_from => state.put_managed(
+                            crate::managed::CLIENT,
+                            &w.name,
+                            crate::managed::HIDDEN,
+                            None,
+                            w.expect,
+                            now,
+                            &w.by,
+                        ),
                         None => state.delete_managed(crate::managed::CLIENT, &w.name, w.expect),
                     }
                 })
@@ -4386,21 +4576,30 @@ fn failure_kinds(counts: [u64; wayline_upstream::health::FAILURE_KINDS]) -> Fail
     k
 }
 
-/// Names of the devices stored through the API.
+/// Names of the devices stored through the API (excluding `{"hidden":true}` tombstones).
 fn managed_names(src: &Sources) -> Vec<String> {
     src.auth
         .get()
         .and_then(|a| a.state().managed(crate::managed::CLIENT).ok())
-        .map(|m| m.into_iter().map(|e| e.name).collect())
+        .map(|m| {
+            m.into_iter()
+                .filter(|e| !is_hidden_body(&e.body))
+                .map(|e| e.name)
+                .collect()
+        })
         .unwrap_or_default()
 }
 
-fn client_info(c: &wayline_config::ClientConfig, managed: &[String]) -> ClientInfo {
+fn client_info(
+    c: &wayline_config::ClientConfig,
+    managed: &[String],
+    inherited: bool,
+) -> ClientInfo {
     ClientInfo {
         name: c.name.to_string(),
         matches: c.match_keys.iter().map(ToString::to_string).collect(),
         groups: c.groups.iter().map(ToString::to_string).collect(),
-        source: if managed.iter().any(|m| m == c.name.as_str()) {
+        source: if inherited || managed.iter().any(|m| m == c.name.as_str()) {
             "api".to_owned()
         } else {
             "file".to_owned()
@@ -4614,7 +4813,7 @@ fn device_in_group(
     c: &wayline_config::ClientConfig,
     group: &str,
 ) -> bool {
-    let mut info = client_info(c, &[]);
+    let mut info = client_info(c, &[], false);
     let (effective, _, by_site) = effective_groups(clients, c);
     info.effective_groups = effective;
     info.groups_by_site = by_site;
@@ -4696,6 +4895,9 @@ struct ClientPlan {
     before: Option<ClientInfo>,
     /// `None` deletes.
     after: Option<wayline_config::ClientConfig>,
+    /// REQ: CLU-003 (ADR-243) — write `{"hidden":true}` for `w.name` when deleting or renaming a
+    /// device inherited from the cluster version on a promoted primary.
+    hide_from: bool,
     recent_queries: u64,
     impact: String,
     warnings: Vec<String>,
@@ -4804,14 +5006,16 @@ fn write_base(src: &Sources) -> WriteBase {
     }
 }
 
-/// REQ: OBS-024, API-002 (GitHub issue #113) — what a dry run's simulation compares a change with,
-/// for a device change as for any other kind: what the stored entries make on the base the change
-/// was planned on, or, while they don't apply, the base alone (what is in effect then).
+/// REQ: OBS-024, API-002 (GitHub issue #113, ADR-243) — what a dry run's simulation compares a
+/// change with, for a device change as for any other kind: what the stored entries make on the
+/// base the change was planned on, or, while they don't apply, the base alone (what is in effect
+/// then).
 fn dry_run_baseline(
     base: &Arc<wayline_config::Config>,
     state: &wayline_store::state::State,
+    inherited: bool,
 ) -> Arc<wayline_config::Config> {
-    match crate::managed::merge(base, &crate::managed::entries(state)) {
+    match crate::managed::merge_with(base, &crate::managed::entries(state), inherited) {
         Ok(c) => Arc::new(c),
         Err(_) => Arc::clone(base),
     }
@@ -4837,10 +5041,13 @@ fn defined_in_base(name: &str, inherited: bool) -> Problem {
     }
 }
 
-/// REQ: API-010 (GitHub issue #113) — the device of `base` that already holds one of `c`'s match
-/// keys, and that key as `c` writes it.
+/// REQ: API-010 (GitHub issue #113, ADR-243) — the untouched device of `base` that already holds
+/// one of `c`'s match keys, and that key as `c` writes it. When `inherited` is true, base devices
+/// overridden or hidden in `entries` are skipped because they are no longer in effect.
 fn base_holder<'a>(
     base: &'a wayline_config::Config,
+    entries: &crate::managed::Entries,
+    inherited: bool,
     c: &wayline_config::ClientConfig,
 ) -> Option<(String, &'a str)> {
     use wayline_config::MatchKey;
@@ -4850,6 +5057,9 @@ fn base_holder<'a>(
         .filter_map(|k| MatchKey::parse(k).ok().map(|p| (k.as_str(), p)))
         .collect();
     base.client.iter().find_map(|b| {
+        if inherited && entries.clients.iter().any(|(n, _)| n == b.name.as_str()) {
+            return None;
+        }
         b.match_keys
             .iter()
             .filter_map(|k| MatchKey::parse(k).ok())
@@ -4875,6 +5085,7 @@ struct DeviceRefused<'a> {
 /// hint says that, not where the groups are.
 fn device_refusal(
     base: &wayline_config::Config,
+    entries: &crate::managed::Entries,
     inherited: bool,
     after: Option<&wayline_config::ClientConfig>,
     errs: &[String],
@@ -4889,7 +5100,7 @@ fn device_refusal(
             crate::managed::quoted(why.named)
         )
     };
-    if let Some((key, holder)) = after.and_then(|c| base_holder(base, c)) {
+    if let Some((key, holder)) = after.and_then(|c| base_holder(base, entries, inherited, c)) {
         let from = if inherited {
             "in the cluster version this node builds on (the one it last applied as a replica)"
         } else {
@@ -4920,27 +5131,44 @@ fn device_refusal(
     }
 }
 
+fn is_hidden_body(body: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(body)
+        .ok()
+        .and_then(|v| v.get("hidden").and_then(serde_json::Value::as_bool))
+        == Some(true)
+}
+
 /// The stored devices as a write leaves them: the row `from`, and the one `after` is stored as,
-/// replaced by `after`, in the store's order (by name), as a reload reads them back.
+/// replaced by `after` (and `from` marked hidden when `hide_from` is true), in the store's order
+/// (by name), as a reload reads them back.
 fn with_device_change(
     rows: &[wayline_store::state::Managed],
     from: &str,
     after: Option<&wayline_config::ClientConfig>,
-) -> Vec<wayline_config::ClientConfig> {
-    let mut kept: Vec<(&str, wayline_config::ClientConfig)> = rows
+    hide_from: bool,
+) -> Vec<(String, crate::managed::Ovr<wayline_config::ClientConfig>)> {
+    use crate::managed::Ovr;
+    let mut kept: Vec<(String, Ovr<wayline_config::ClientConfig>)> = rows
         .iter()
         .filter(|m| m.name != from && after.is_none_or(|c| m.name != c.name.as_str()))
         .filter_map(|m| {
-            serde_json::from_str(&m.body)
-                .ok()
-                .map(|c| (m.name.as_str(), c))
+            if is_hidden_body(&m.body) {
+                Some((m.name.clone(), Ovr::Hidden))
+            } else {
+                serde_json::from_str(&m.body)
+                    .ok()
+                    .map(|c| (m.name.clone(), Ovr::Set(c)))
+            }
         })
         .collect();
-    if let Some(c) = after {
-        kept.push((c.name.as_str(), c.clone()));
-        kept.sort_by(|a, b| a.0.cmp(b.0));
+    if hide_from {
+        kept.push((from.to_owned(), Ovr::Hidden));
     }
-    kept.into_iter().map(|(_, c)| c).collect()
+    if let Some(c) = after {
+        kept.push((c.name.to_string(), Ovr::Set(c.clone())));
+    }
+    kept.sort_by(|a, b| a.0.cmp(&b.0));
+    kept
 }
 
 /// What a device write leaves: the configuration (for `simulate`), its warnings, and whether the
@@ -4959,6 +5187,7 @@ struct DeviceCandidate {
 /// and such rows must be removable one at a time, so the delete is accepted even when they still
 /// don't apply after it, with warnings that say why. Without a base (the files couldn't be read
 /// at start-up), the running configuration `cfg` with the change, as before.
+#[allow(clippy::too_many_arguments)]
 fn device_candidate(
     state: &wayline_store::state::State,
     rows: &[wayline_store::state::Managed],
@@ -4967,6 +5196,7 @@ fn device_candidate(
     inherited: bool,
     from: &str,
     after: Option<&wayline_config::ClientConfig>,
+    hide_from: bool,
 ) -> Result<DeviceCandidate, Problem> {
     let Some(base) = base else {
         let mut candidate = cfg.clone();
@@ -4994,8 +5224,11 @@ fn device_candidate(
         });
     };
     let mut entries = crate::managed::entries(state);
-    let now = std::mem::replace(&mut entries.clients, with_device_change(rows, from, after));
-    match crate::managed::merge(base, &entries) {
+    let now = std::mem::replace(
+        &mut entries.clients,
+        with_device_change(rows, from, after, hide_from),
+    );
+    match crate::managed::merge_with(base, &entries, inherited) {
         Ok(merged) => Ok(DeviceCandidate {
             warnings: wayline_config::validate_config(&merged).unwrap_or_default(),
             config: merged,
@@ -5004,12 +5237,17 @@ fn device_candidate(
         Err(errs) => {
             // REQ: API-010 (ADR-191; GitHub issue #113) — the stored devices the reasons name, by
             // name, for the refusal (the changed one is the change's own).
-            let mut named = crate::managed::stored_devices_named(base, &entries, &errs);
+            let mut named =
+                crate::managed::stored_devices_named_with(base, &entries, &errs, inherited);
             named.retain(|n| after.is_none_or(|c| c.name.as_str() != n));
-            let deletes_a_row = after.is_none() && rows.iter().any(|m| m.name == from);
+            let deletes_a_row = after.is_none()
+                && rows
+                    .iter()
+                    .any(|m| m.name == from && !is_hidden_body(&m.body));
+            let after_entries = entries.clone();
             entries.clients = now;
-            let applied_before = crate::managed::merge(base, &entries).is_ok();
-            if deletes_a_row && !applied_before {
+            let applied_before = crate::managed::merge_with(base, &entries, inherited).is_ok();
+            if deletes_a_row && !applied_before && !hide_from {
                 return Ok(DeviceCandidate {
                     config: base.clone(),
                     // REQ: AGT-004 (ADR-191) — the node that answers cuts this warning back to its
@@ -5024,6 +5262,7 @@ fn device_candidate(
             }
             Err(device_refusal(
                 base,
+                &after_entries,
                 inherited,
                 after,
                 &errs,
@@ -5036,9 +5275,10 @@ fn device_candidate(
     }
 }
 
-/// REQ: API-010 (GitHub issue #113) — what deleting the stored device `name` does when it isn't
-/// in effect: `base` has a device of its name, or the stored entries don't apply (`applies`: they
-/// do once it's gone). `None`: it is in effect, and the usual sentence says what deleting it does.
+/// REQ: API-010 (GitHub issue #113, ADR-243) — what deleting the stored device `name` does when it
+/// isn't in effect: on a node whose base is its own files (`!inherited`), `base` has a device of
+/// its name; or the stored entries don't apply (`applies`: they do once it's gone). `None`: it is
+/// in effect, and the usual sentence says what deleting it does.
 fn unused_device_impact(
     state: &wayline_store::state::State,
     base: &wayline_config::Config,
@@ -5046,17 +5286,12 @@ fn unused_device_impact(
     name: &str,
     applies: bool,
 ) -> Option<String> {
-    if base.client.iter().any(|c| c.name.as_str() == name) {
-        let from = if inherited {
-            "the cluster version this node builds on"
-        } else {
-            "the config files"
-        };
+    if !inherited && base.client.iter().any(|c| c.name.as_str() == name) {
         return Some(format!(
-            "Removes the stored `{name}`, which isn't in effect: the device of that name in {from} is, and stays."
+            "Removes the stored `{name}`, which isn't in effect: the device of that name in the config files is, and stays."
         ));
     }
-    if crate::managed::merge(base, &crate::managed::entries(state)).is_ok() {
+    if crate::managed::merge_with(base, &crate::managed::entries(state), inherited).is_ok() {
         return None;
     }
     Some(if applies {
@@ -5073,11 +5308,12 @@ fn unused_device_impact(
     })
 }
 
-/// Checks a device write against the merge a reload applies (ADR-040, ADR-051): what it merges the
-/// stored devices onto (the config files, or on a primary promoted from replica the files plus the
-/// cluster version it builds on) wins, names are unique, and that base plus every stored entry
-/// with this change must validate. While the files couldn't be read at start-up (ADR-179), the
-/// running configuration stands in for them, as before.
+/// Checks a device write against the merge a reload applies (ADR-040, ADR-051, ADR-243): on a
+/// node's own files, files win; on a primary promoted from replica, inherited devices from the
+/// cluster version may be edited, renamed, or deleted via `state.db` overrides/tombstones. Names
+/// are unique, and the base plus every stored entry with this change must validate. While the
+/// files couldn't be read at start-up (ADR-179), the running configuration stands in for them.
+#[allow(clippy::too_many_lines)] // handles both file-owned and inherited device rules
 fn plan_client(
     src: &Sources,
     state: &wayline_store::state::State,
@@ -5086,7 +5322,11 @@ fn plan_client(
     let rows = state
         .managed(crate::managed::CLIENT)
         .map_err(|e| Problem::internal(e.to_string()))?;
-    let managed: Vec<String> = rows.iter().map(|m| m.name.clone()).collect();
+    let managed: Vec<String> = rows
+        .iter()
+        .filter(|m| !is_hidden_body(&m.body))
+        .map(|m| m.name.clone())
+        .collect();
     let cfg = src.config.load_full();
     // REQ: API-010, CLU-003 (ADR-191; GitHub issue #113) — what the reload merges the stored
     // devices onto, read now (this runs on a blocking thread).
@@ -5095,40 +5335,59 @@ fn plan_client(
         .then(|| Arc::clone(&written_on.base));
     let inherited = written_on.inherited;
     let is_managed = |n: &str| managed.iter().any(|m| m == n);
-    let in_files = |n: &str| match &base {
+    let is_hidden = |n: &str| rows.iter().any(|m| m.name == n && is_hidden_body(&m.body));
+    let in_base = |n: &str| match &base {
         Some(b) => b.client.iter().any(|c| c.name.as_str() == n),
         None => cfg.client.iter().any(|c| c.name.as_str() == n) && !is_managed(n),
     };
-    // A stored device with a name the base has isn't in effect (the base's is): the stored one can
-    // still be deleted, or renamed to another name, as before (the merge then decides).
+    let active_name = |n: &str| {
+        if inherited {
+            (in_base(n) && !is_hidden(n)) || is_managed(n)
+        } else {
+            in_base(n) || is_managed(n)
+        }
+    };
+    // On a node's own files (`!inherited`), a stored device with a name the files have isn't in
+    // effect (the files' is): the stored one can still be deleted or renamed to another name.
+    // On a promoted primary (`inherited`), devices of the inherited cluster version can be edited,
+    // renamed, or deleted directly (ADR-243).
     let removes_a_row = w.input.is_none() && is_managed(&w.name);
     let new_name = w
         .input
         .as_ref()
         .map(|i| i.name.as_deref().unwrap_or(&w.name).trim());
     let leaves_its_name = is_managed(&w.name) && new_name != Some(w.name.as_str());
-    if in_files(&w.name) && !leaves_its_name {
-        return Err(defined_in_base(&w.name, inherited));
+    if !inherited && in_base(&w.name) && !leaves_its_name {
+        return Err(defined_in_base(&w.name, false));
     }
     // REQ: API-010 (ADR-191; GitHub issue #113) — what a delete removes is the stored row: `before`
     // (and so the audit entry) is that row when the configuration in effect has no device of its
-    // name, or when a device of the base hides it (the base's device, in effect, stays).
+    // name, or (on a node's own files) when a device of the files hides it.
     let stored_row = || {
         rows.iter()
-            .find(|m| m.name == w.name)
+            .find(|m| m.name == w.name && !is_hidden_body(&m.body))
             .and_then(|m| serde_json::from_str::<wayline_config::ClientConfig>(&m.body).ok())
-            .map(|c| client_info(&c, &managed))
+            .map(|c| client_info(&c, &managed, inherited))
     };
-    let before = if removes_a_row && in_files(&w.name) {
+    let before = if !inherited && removes_a_row && in_base(&w.name) {
         stored_row()
     } else {
         cfg.client
             .iter()
             .find(|c| c.name.as_str() == w.name)
-            .map(|c| client_info(c, &managed))
+            .map(|c| client_info(c, &managed, inherited))
+            .or_else(|| {
+                if inherited && !is_hidden(&w.name) {
+                    base.as_deref()
+                        .and_then(|b| b.client.iter().find(|c| c.name.as_str() == w.name))
+                        .map(|c| client_info(c, &managed, true))
+                } else {
+                    None
+                }
+            })
             .or_else(|| if removes_a_row { stored_row() } else { None })
     };
-    let after = match &w.input {
+    let (after, hide_from) = match &w.input {
         None => {
             if before.is_none() && !removes_a_row {
                 return Err(Problem::not_found(format!(
@@ -5136,11 +5395,12 @@ fn plan_client(
                     w.name
                 )));
             }
-            None
+            let hide = inherited && in_base(&w.name);
+            (None, hide)
         }
         Some(input) => {
             let name = input.name.as_deref().unwrap_or(&w.name).trim().to_owned();
-            if name != w.name && (in_files(&name) || is_managed(&name)) {
+            if name != w.name && active_name(&name) {
                 return Err(Problem::new(
                     Code::Conflict,
                     format!("there is already a device named `{name}`"),
@@ -5155,7 +5415,8 @@ fn plan_client(
             let json = serde_json::json!({ "name": name, "match": input.matches, "groups": groups, "kind": input.kind });
             let c: wayline_config::ClientConfig = serde_json::from_value(json)
                 .map_err(|e| Problem::new(Code::InvalidConfig, format!("device: {e}")))?;
-            Some(c)
+            let hide = inherited && name != w.name && in_base(&w.name);
+            (Some(c), hide)
         }
     };
     let planned = device_candidate(
@@ -5166,12 +5427,14 @@ fn plan_client(
         inherited,
         &w.name,
         after.as_ref(),
+        hide_from,
     )?;
     let (mut recent_queries, mut impact) =
         client_impact(src, &w.name, before.as_ref(), after.as_ref());
     // REQ: AGT-002, API-010 (ADR-191; GitHub issue #113) — a stored device that isn't in effect
     // labels no query: deleting it relabels none (not its addresses', nor the base device's).
     if removes_a_row
+        && !hide_from
         && let Some(b) = &base
         && let Some(i) = unused_device_impact(state, b, inherited, &w.name, planned.applies)
     {
@@ -5181,13 +5444,14 @@ fn plan_client(
     Ok(ClientPlan {
         before,
         after,
+        hide_from,
         recent_queries,
         impact,
         warnings: planned.warnings,
         candidate: Arc::new(planned.config),
         // REQ: OBS-024 (GitHub issue #113) — read only by a dry run's simulation.
         baseline: if w.dry_run && w.simulate.is_some() {
-            dry_run_baseline(&written_on.base, state)
+            dry_run_baseline(&written_on.base, state, inherited)
         } else {
             cfg
         },
@@ -5215,6 +5479,7 @@ fn kind_name(k: ManagedKind) -> &'static str {
         ManagedKind::KubernetesMap => crate::managed::KUBERNETES_MAP,
         ManagedKind::Router => crate::managed::ROUTER,
         ManagedKind::ListenInterfaces => crate::managed::LISTEN_INTERFACES,
+        ManagedKind::OutboundProxy => crate::managed::OUTBOUND_PROXY,
     }
 }
 
@@ -5401,11 +5666,19 @@ fn rule_device_hint(
     src: &Sources,
     file: &wayline_config::Config,
     entries: &crate::managed::Entries,
+    inherited: bool,
     rule: &serde_json::Value,
     refusal: Problem,
 ) -> Problem {
-    let clients: Vec<&wayline_config::ClientConfig> =
-        file.client.iter().chain(&entries.clients).collect();
+    let clients: Vec<&wayline_config::ClientConfig> = file
+        .client
+        .iter()
+        .filter(|c| !inherited || !entries.clients.iter().any(|(n, _)| n == c.name.as_str()))
+        .chain(entries.clients.iter().filter_map(|(_, o)| match o {
+            crate::managed::Ovr::Set(c) => Some(c),
+            crate::managed::Ovr::Hidden => None,
+        }))
+        .collect();
     let known: std::collections::HashSet<String> = clients
         .iter()
         .map(|c| c.name.as_str().to_ascii_lowercase())
@@ -5668,6 +5941,8 @@ struct ManagedPlan {
     /// REQ: OBS-024, CLU-003 (ADR-191) — the base the change was planned on, which a dry run's
     /// simulation compares with.
     base: Arc<wayline_config::Config>,
+    /// REQ: CLU-003 (ADR-243) — whether `base` is an inherited cluster version.
+    inherited: bool,
 }
 
 /// Parses a records body into stored form.
@@ -5832,6 +6107,12 @@ fn managed_impact(src: &Sources, kind: ManagedKind, name: &str, setting: bool) -
         (ManagedKind::ListenInterfaces, false) => {
             "This node's config file [[listen]] settings (or all interfaces by default) apply again right away.".into()
         }
+        (ManagedKind::OutboundProxy, true) => {
+            "Applies to update checks and URL blocklist downloads right away on every node, with no restart. DNS answers aren't affected.".into()
+        }
+        (ManagedKind::OutboundProxy, false) => {
+            "The config file's [outbound] proxy (or direct connections by default) applies again right away.".into()
+        }
         (ManagedKind::KubernetesMap, true) => {
             "The workloads it matches use the group from their next query, and on the other nodes within a few seconds (a pod or namespace label still wins).".into()
         }
@@ -5842,14 +6123,75 @@ fn managed_impact(src: &Sources, kind: ManagedKind, name: &str, setting: bool) -
     (recent_queries, impact)
 }
 
-/// Checks a local-name, forward, or quick-rule write (ADR-042): files win, and the files plus
-/// every API entry with this change must validate, record values included.
+/// REQ: API-011, CLU-003 (ADR-243) — extracts an inherited local name's records from `file`.
+fn base_record(
+    file: &wayline_config::Config,
+    name: &str,
+) -> Option<Vec<crate::managed::RecordValue>> {
+    let recs: Vec<crate::managed::RecordValue> = file
+        .record
+        .iter()
+        .filter(|r| r.name.eq_ignore_ascii_case(name))
+        .map(|r| crate::managed::RecordValue {
+            rtype: r.rtype.to_ascii_uppercase(),
+            value: r.value.to_string(),
+            ttl: r.ttl,
+        })
+        .collect();
+    (!recs.is_empty()).then_some(recs)
+}
+
+/// REQ: API-011, CLU-003 (ADR-243) — extracts an inherited plain forwarded domain from `file`.
+fn base_forward(file: &wayline_config::Config, domain: &str) -> Option<crate::managed::Forward> {
+    let route = file.route.iter().find(|r| {
+        r.match_group.is_empty()
+            && r.match_qtype.is_empty()
+            && r.match_suffix
+                .iter()
+                .any(|s| s.eq_ignore_ascii_case(domain))
+    })?;
+    let servers_of = |name: &str| {
+        file.upstream
+            .iter()
+            .find(|u| u.name.as_str() == name)
+            .map(|u| {
+                if u.recursive.stub_zone.is_some() {
+                    let a = &u.recursive.stub_servers;
+                    (a.iter().map(ToString::to_string).collect(), true)
+                } else {
+                    (vec![u.url.to_string()], false)
+                }
+            })
+    };
+    let members: Vec<(Vec<String>, bool)> = file
+        .upstream_group
+        .iter()
+        .find(|g| g.name == route.upstream_group)
+        .map(|g| g.members.iter().filter_map(|m| servers_of(m)).collect())
+        .unwrap_or_default();
+    let stub = !members.is_empty() && members.iter().all(|(_, s)| *s);
+    let servers: Vec<String> = members.into_iter().flat_map(|(v, _)| v).collect();
+    Some(crate::managed::Forward { servers, stub })
+}
+
+/// REQ: FLT-005, CLU-003 (ADR-243) — extracts an inherited quick rule from `file`.
+fn base_rule(file: &wayline_config::Config, id: &str) -> Option<wayline_config::RuleConfig> {
+    file.rule
+        .iter()
+        .find(|r| r.id.eq_ignore_ascii_case(id))
+        .cloned()
+}
+
+/// Checks a local-name, forward, or quick-rule write (ADR-042, ADR-243): on a node's own files,
+/// files win; on a primary promoted from replica, inherited entries from the cluster version may
+/// be edited or deleted via `state.db` overrides/tombstones. The merged config must validate.
 #[allow(clippy::too_many_lines)] // one branch per kind of entry
 fn plan_managed(
     src: &Sources,
     state: &wayline_store::state::State,
     w: &ManagedWrite,
 ) -> Result<ManagedPlan, Problem> {
+    use crate::managed::Ovr;
     if matches!(
         w.kind,
         ManagedKind::RateLimit
@@ -5857,6 +6199,7 @@ fn plan_managed(
             | ManagedKind::Simulate
             | ManagedKind::Rollout
             | ManagedKind::ListenInterfaces
+            | ManagedKind::OutboundProxy
     ) {
         return plan_singleton(src, state, w);
     }
@@ -5879,11 +6222,12 @@ fn plan_managed(
     if name.is_empty() {
         return Err(Problem::invalid("the name is empty"));
     }
-    // REQ: API-002, CLU-003 (ADR-191; GitHub issue #113) — what the reload merges the entries onto,
-    // read now: the config files, or on a primary promoted from replica the files plus the version
-    // it builds on.
+    // REQ: API-002, CLU-003 (ADR-191, ADR-243) — what the reload merges the entries onto, read
+    // now: the config files, or on a primary promoted from replica the files plus the version it
+    // builds on.
     let written_on = write_base(src);
     let file = Arc::clone(&written_on.base);
+    let inherited = written_on.inherited;
     let defines = |cfg: &wayline_config::Config| match w.kind {
         ManagedKind::Record => cfg
             .record
@@ -5896,38 +6240,45 @@ fn plan_managed(
         ManagedKind::Rule => cfg.rule.iter().any(|r| r.id.eq_ignore_ascii_case(&name)),
         _ => false,
     };
-    if defines(&file) {
-        // REQ: CLU-003 (GitHub issue #113) — on a primary promoted from replica, an entry of the
-        // version it builds on that its own files don't define says where it comes from.
-        if written_on.inherited && !defines(&written_on.own) {
-            return Err(Problem::new(
-                Code::Conflict,
-                format!(
-                    "`{name}` is in the cluster version this node builds on as primary (the one it last applied as a replica)"
-                ),
-            )
-            .hint("The entries of that version can't be changed through the API on this node."));
-        }
+    if !inherited && defines(&file) {
         return Err(Problem::new(
             Code::Conflict,
             format!("`{name}` is defined in the config files"),
         )
         .hint("Change it in the config file."));
     }
+    if inherited
+        && w.kind == ManagedKind::Forward
+        && crate::managed::has_non_plain_route(&file, &name)
+    {
+        return Err(Problem::new(
+            Code::Conflict,
+            format!(
+                "`{name}` is used by a per-group or per-type route in the cluster version this node builds on"
+            ),
+        )
+        .hint("Per-group and per-type routes can't be changed through /api/v1/forwards."));
+    }
+    let in_base = inherited && defines(&file);
     let mut entries = crate::managed::entries(state);
     let (before, after) = match w.kind {
         ManagedKind::Record => {
-            let before = entries
-                .records
-                .iter()
-                .find(|(n, _)| *n == name)
-                .map(|(_, r)| r.clone());
+            let before = match entries.records.iter().find(|(n, _)| *n == name) {
+                Some((_, Ovr::Set(r))) => Some(r.clone()),
+                None if in_base => base_record(&file, &name),
+                Some((_, Ovr::Hidden)) | None => None,
+            };
             entries.records.retain(|(n, _)| *n != name);
             let after = match &w.body {
-                None => None,
+                None => {
+                    if in_base {
+                        entries.records.push((name.clone(), Ovr::Hidden));
+                    }
+                    None
+                }
                 Some(v) => {
                     let recs = record_values(v, &name)?;
-                    entries.records.push((name.clone(), recs.clone()));
+                    entries.records.push((name.clone(), Ovr::Set(recs.clone())));
                     Some(recs)
                 }
             };
@@ -5937,17 +6288,22 @@ fn plan_managed(
             )
         }
         ManagedKind::Forward => {
-            let before = entries
-                .forwards
-                .iter()
-                .find(|(n, _)| *n == name)
-                .map(|(_, f)| f.clone());
+            let before = match entries.forwards.iter().find(|(n, _)| *n == name) {
+                Some((_, Ovr::Set(f))) => Some(f.clone()),
+                None if in_base => base_forward(&file, &name),
+                Some((_, Ovr::Hidden)) | None => None,
+            };
             entries.forwards.retain(|(n, _)| *n != name);
             let after = match &w.body {
-                None => None,
+                None => {
+                    if in_base {
+                        entries.forwards.push((name.clone(), Ovr::Hidden));
+                    }
+                    None
+                }
                 Some(v) => {
                     let f = forward_of(v, &name)?;
-                    entries.forwards.push((name.clone(), f.clone()));
+                    entries.forwards.push((name.clone(), Ovr::Set(f.clone())));
                     Some(f)
                 }
             };
@@ -5957,17 +6313,28 @@ fn plan_managed(
             )
         }
         ManagedKind::Rule => {
-            let before = entries
+            let before = match entries
                 .rules
                 .iter()
-                .find(|r| r.id.as_str() == name)
-                .cloned();
-            entries.rules.retain(|r| r.id.as_str() != name);
+                .find(|(n, _)| n.eq_ignore_ascii_case(&name))
+            {
+                Some((_, Ovr::Set(r))) => Some(r.clone()),
+                None if in_base => base_rule(&file, &name),
+                Some((_, Ovr::Hidden)) | None => None,
+            };
+            entries
+                .rules
+                .retain(|(n, _)| !n.eq_ignore_ascii_case(&name));
             let after = match &w.body {
-                None => None,
+                None => {
+                    if in_base {
+                        entries.rules.push((name.clone(), Ovr::Hidden));
+                    }
+                    None
+                }
                 Some(v) => {
                     let r = rule_of(v, &name, &w.by, before.as_ref())?;
-                    entries.rules.push(r.clone());
+                    entries.rules.push((name.clone(), Ovr::Set(r.clone())));
                     Some(r)
                 }
             };
@@ -5983,18 +6350,19 @@ fn plan_managed(
             "`{name}` wasn't created through the API"
         )));
     }
-    let merged = crate::managed::merge(&file, &entries).map_err(|errs| {
+    let merged = crate::managed::merge_with(&file, &entries, inherited).map_err(|errs| {
         let refusal = Problem::new(Code::InvalidConfig, errs.join("; "));
         match (w.kind, after.as_ref()) {
             // REQ: FLT-005 (GitHub issue #73) — a device a rule can't name says what to do.
             (ManagedKind::Rule, Some(rule)) => {
-                rule_device_hint(src, &file, &entries, rule, refusal)
+                rule_device_hint(src, &file, &entries, inherited, rule, refusal)
             }
             _ => refusal,
         }
     })?;
     let warnings = wayline_config::validate_config(&merged).unwrap_or_default();
     let body = match (w.kind, &after) {
+        (_, None) if in_base => Some(crate::managed::HIDDEN.to_owned()),
         (_, None) => None,
         (ManagedKind::Record, Some(a)) => Some(a["records"].to_string()),
         (ManagedKind::Forward, Some(a)) => {
@@ -6012,9 +6380,11 @@ fn plan_managed(
             .as_ref()
             .or(before.as_ref())
             .and_then(|v| serde_json::from_value::<wayline_config::RuleConfig>(v.clone()).ok());
-        rule.map_or((0, String::new()), |r| rule_impact(src, &r, body.is_some()))
+        rule.map_or((0, String::new()), |r| {
+            rule_impact(src, &r, after.is_some())
+        })
     } else {
-        managed_impact(src, w.kind, &name, body.is_some())
+        managed_impact(src, w.kind, &name, after.is_some())
     };
     Ok(ManagedPlan {
         name,
@@ -6027,6 +6397,7 @@ fn plan_managed(
         also: Vec::new(),
         candidate: merged,
         base: written_on.base,
+        inherited,
     })
 }
 
@@ -6040,6 +6411,14 @@ struct SingletonChange {
     merged: wayline_config::Config,
 }
 
+/// REQ: OPS-004, FLT-004 (ADR-240) — `[outbound]` as JSON with any `user:password@` credentials
+/// stripped so secrets never leave the node via API responses, diffs, audit logs, or the UI.
+fn redacted_outbound_json(o: &wayline_config::OutboundConfig) -> serde_json::Value {
+    let mut v = serde_json::to_value(o).unwrap_or_default();
+    wayline_api::redact_outbound_value(&mut v);
+    v
+}
+
 /// The section a one-of kind replaces, as JSON.
 fn singleton_section(kind: ManagedKind, cfg: &wayline_config::Config) -> serde_json::Value {
     match kind {
@@ -6049,6 +6428,7 @@ fn singleton_section(kind: ManagedKind, cfg: &wayline_config::Config) -> serde_j
         ManagedKind::ListenInterfaces => {
             serde_json::to_value(crate::managed::effective_listen_interfaces(cfg))
         }
+        ManagedKind::OutboundProxy => return redacted_outbound_json(&cfg.outbound),
         _ => serde_json::to_value(&cfg.ratelimit),
     }
     .unwrap_or_default()
@@ -6061,6 +6441,7 @@ fn singleton_noun(kind: ManagedKind) -> &'static str {
         ManagedKind::Simulate => "simulation settings",
         ManagedKind::Rollout => "rollout settings",
         ManagedKind::ListenInterfaces => "listening interfaces",
+        ManagedKind::OutboundProxy => "outbound proxy",
         _ => "rate limit",
     }
 }
@@ -6124,6 +6505,19 @@ fn singleton_store(
         let text = serde_json::to_string(&x).unwrap_or_default();
         entries.listen_interfaces = Some(x);
         text
+    } else if kind == ManagedKind::OutboundProxy {
+        let mut normalized = v.clone();
+        if let Some(o) = normalized.as_object_mut()
+            && o.get("proxy")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|s| s.trim().is_empty())
+        {
+            o.remove("proxy");
+        }
+        let x: wayline_config::OutboundConfig = serde_json::from_value(normalized).map_err(bad)?;
+        let text = serde_json::to_string(&x).unwrap_or_default();
+        entries.outbound_proxy = Some(x);
+        text
     } else {
         let r: wayline_config::RateLimitConfig = serde_json::from_value(v.clone()).map_err(bad)?;
         let text = serde_json::to_string(&r).unwrap_or_default();
@@ -6136,13 +6530,25 @@ fn singleton_store(
 /// the exclusions): `PUT` (`body` set) stores a whole section (fields left out take the
 /// defaults), `DELETE` removes it so the files' applies again. The merged configuration must
 /// validate.
+#[cfg(test)]
 fn singleton_change(
     kind: ManagedKind,
     file: &wayline_config::Config,
     entries: &mut crate::managed::Entries,
     body: Option<&serde_json::Value>,
 ) -> Result<SingletonChange, Problem> {
-    let before_cfg = crate::managed::merge(file, entries).unwrap_or_else(|_| file.clone());
+    singleton_change_with(kind, file, entries, body, false)
+}
+
+fn singleton_change_with(
+    kind: ManagedKind,
+    file: &wayline_config::Config,
+    entries: &mut crate::managed::Entries,
+    body: Option<&serde_json::Value>,
+    override_base: bool,
+) -> Result<SingletonChange, Problem> {
+    let before_cfg =
+        crate::managed::merge_with(file, entries, override_base).unwrap_or_else(|_| file.clone());
     let before = singleton_section(kind, &before_cfg);
     let stored = if let Some(v) = body {
         Some(singleton_store(kind, entries, v)?)
@@ -6152,6 +6558,7 @@ fn singleton_change(
             ManagedKind::Simulate => entries.simulate.take().is_some(),
             ManagedKind::Rollout => entries.rollout.take().is_some(),
             ManagedKind::ListenInterfaces => entries.listen_interfaces.take().is_some(),
+            ManagedKind::OutboundProxy => entries.outbound_proxy.take().is_some(),
             _ => entries.ratelimit.take().is_some(),
         };
         if !had {
@@ -6167,6 +6574,9 @@ fn singleton_change(
                 }
                 ManagedKind::ListenInterfaces => {
                     "listening interfaces weren't changed through the API or UI: the config file's [[listen]] entries are in effect"
+                }
+                ManagedKind::OutboundProxy => {
+                    "the outbound proxy wasn't changed through the API or UI: the config file's [outbound] setting is in effect"
                 }
                 _ => {
                     "the rate limit wasn't changed through the API or UI: the config file's is in effect"
@@ -6206,7 +6616,7 @@ fn singleton_change(
         })?;
         cfg
     } else {
-        crate::managed::merge(file, entries)
+        crate::managed::merge_with(file, entries, override_base)
             .map_err(|errs| Problem::new(Code::InvalidConfig, errs.join("; ")))?
     };
     let after = singleton_section(kind, &merged);
@@ -6232,14 +6642,15 @@ fn plan_singleton(
     }
     // REQ: DNS-001 (ADR-236) — `ListenInterfaces` is node-local: plan against this node's own
     // `[[listen]]` entries (never merging unrelated/stale shared rows from `state.db` on a replica).
-    let file = if w.kind == ManagedKind::ListenInterfaces {
+    let written_on = write_base(src);
+    let (file, inherited) = if w.kind == ManagedKind::ListenInterfaces {
         let mut base = src.config.load().as_ref().clone();
-        base.listen.clone_from(&write_base(src).own.listen);
-        Arc::new(base)
+        base.listen.clone_from(&written_on.own.listen);
+        (Arc::new(base), false)
     } else {
-        // REQ: API-002, CLU-003 (ADR-191; GitHub issue #113) — onto what the reload merges the
-        // entries onto, read now.
-        write_base(src).base
+        // REQ: API-002, CLU-003 (ADR-191, ADR-243) — onto what the reload merges the entries onto,
+        // read now.
+        (written_on.base, written_on.inherited)
     };
     let mut entries = if w.kind == ManagedKind::ListenInterfaces {
         crate::managed::Entries {
@@ -6249,7 +6660,7 @@ fn plan_singleton(
     } else {
         crate::managed::entries(state)
     };
-    let change = singleton_change(w.kind, &file, &mut entries, w.body.as_ref())?;
+    let change = singleton_change_with(w.kind, &file, &mut entries, w.body.as_ref(), inherited)?;
     let warnings = wayline_config::validate_config(&change.merged).unwrap_or_default();
     let (recent_queries, impact) = managed_impact(src, w.kind, "default", change.body.is_some());
     Ok(ManagedPlan {
@@ -6263,6 +6674,7 @@ fn plan_singleton(
         also: Vec::new(),
         candidate: change.merged,
         base: file,
+        inherited,
     })
 }
 
@@ -6760,9 +7172,9 @@ fn plan_override(
     let file = Arc::clone(&written_on.base);
     let mut entries = crate::managed::entries(state);
     let own_cfg = crate::managed::merge(&own, &entries).unwrap_or_else(|_| (*own).clone());
-    let base_cfg = written_on
-        .inherited
-        .then(|| crate::managed::merge(&file, &entries).unwrap_or_else(|_| (*file).clone()));
+    let base_cfg = written_on.inherited.then(|| {
+        crate::managed::merge_with(&file, &entries, true).unwrap_or_else(|_| (*file).clone())
+    });
     let before_cfg = base_cfg.as_ref().unwrap_or(&own_cfg);
     // REQ: API-002, T8.2 (ADR-181) — routers are an administrator's (checked again here, where
     // every write is planned; `do_write_managed` checks before a body's keys are looked at).
@@ -6909,16 +7321,17 @@ fn plan_override(
     }
     // REQ: UPS-011, API-002 (ADR-180) — the node's own files say which plugin upstreams exist.
     left_out_guard(w.kind, &name, &own, &entries)?;
-    let merged = crate::managed::merge(&file, &entries).map_err(|errs| {
-        // REQ: API-002, T8.2 (ADR-181) — correctness R4: a router written here names no key
-        // file; a missing key is said as what to paste.
-        let errs = if w.kind == ManagedKind::Router {
-            crate::router_secrets::paste_wording(errs)
-        } else {
-            errs
-        };
-        Problem::new(Code::InvalidConfig, errs.join("; "))
-    })?;
+    let merged =
+        crate::managed::merge_with(&file, &entries, written_on.inherited).map_err(|errs| {
+            // REQ: API-002, T8.2 (ADR-181) — correctness R4: a router written here names no key
+            // file; a missing key is said as what to paste.
+            let errs = if w.kind == ManagedKind::Router {
+                crate::router_secrets::paste_wording(errs)
+            } else {
+                errs
+            };
+            Problem::new(Code::InvalidConfig, errs.join("; "))
+        })?;
     let after = match w.kind {
         ManagedKind::Upstream => named_json(&merged.upstream, &name),
         ManagedKind::UpstreamGroup => named_json(&merged.upstream_group, &name),
@@ -6973,6 +7386,7 @@ fn plan_override(
         also,
         candidate: merged,
         base: written_on.base,
+        inherited: written_on.inherited,
     })
 }
 
@@ -7219,12 +7633,18 @@ impl ApiBackend {
             .auth
             .get()
             .and_then(|a| a.state().managed(kind).ok())
-            .map(|m| m.into_iter().map(|e| e.name).collect())
+            .map(|m| {
+                m.into_iter()
+                    .filter(|e| !is_hidden_body(&e.body))
+                    .map(|e| e.name)
+                    .collect()
+            })
             .unwrap_or_default()
     }
 
     pub(crate) fn list_local_names(&self) -> Vec<LocalName> {
         let api = self.managed_names_of(crate::managed::RECORD);
+        let inherited = self.src.managed_base.load().is_some();
         let cfg = self.src.config.load();
         let mut out: Vec<LocalName> = Vec::new();
         for r in &cfg.record {
@@ -7241,7 +7661,7 @@ impl ApiBackend {
                 None => out.push(LocalName {
                     name: r.name.to_ascii_lowercase(),
                     records: vec![rec],
-                    source: if api.iter().any(|a| a.eq_ignore_ascii_case(&r.name)) {
+                    source: if inherited || api.iter().any(|a| a.eq_ignore_ascii_case(&r.name)) {
                         "api".into()
                     } else {
                         "file".into()
@@ -7254,6 +7674,7 @@ impl ApiBackend {
 
     pub(crate) fn list_forwards(&self) -> Vec<ForwardInfo> {
         let api = self.managed_names_of(crate::managed::FORWARD);
+        let inherited = self.src.managed_base.load().is_some();
         let cfg = self.src.config.load();
         // A member's servers: its URL, or (REQ: DNS-022) a stub zone's addresses.
         let servers_of = |name: &str| {
@@ -7283,11 +7704,13 @@ impl ApiBackend {
             let stub = !members.is_empty() && members.iter().all(|(_, s)| *s);
             let servers: Vec<String> = members.into_iter().flat_map(|(v, _)| v).collect();
             for d in &r.match_suffix {
+                let editable = (inherited && !crate::managed::has_non_plain_route(&cfg, d))
+                    || api.iter().any(|a| a.eq_ignore_ascii_case(d));
                 out.push(ForwardInfo {
                     domain: d.to_ascii_lowercase(),
                     servers: servers.clone(),
                     stub,
-                    source: if api.iter().any(|a| a.eq_ignore_ascii_case(d)) {
+                    source: if editable {
                         "api".into()
                     } else {
                         "file".into()
@@ -7388,9 +7811,16 @@ async fn run_managed_write(
         // Other writes needn't wait for the replay.
         drop(one_at_a_time);
         if let Some(opts) = &w.simulate {
-            out.simulation =
-                dry_run_simulation(&src, &state, &plan.base, &plan.candidate, opts, w.by_admin)
-                    .await?;
+            out.simulation = dry_run_simulation(
+                &src,
+                &state,
+                &plan.base,
+                plan.inherited,
+                &plan.candidate,
+                opts,
+                w.by_admin,
+            )
+            .await?;
         }
         return Ok(out);
     }
@@ -7481,13 +7911,14 @@ async fn dry_run_simulation(
     src: &Arc<Sources>,
     state: &wayline_store::state::State,
     base: &Arc<wayline_config::Config>,
+    inherited: bool,
     candidate: &wayline_config::Config,
     opts: &wayline_api::SimulateOpts,
     by_admin: bool,
 ) -> Result<Option<wayline_api::model::Simulation>, Problem> {
-    // REQ: API-002, CLU-003 (GitHub issue #113) — on the base the candidate was merged onto (the
-    // base alone while the stored entries don't apply: what is in effect then).
-    let baseline = dry_run_baseline(base, state);
+    // REQ: API-002, CLU-003 (GitHub issue #113, ADR-243) — on the base the candidate was merged
+    // onto (the base alone while the stored entries don't apply: what is in effect then).
+    let baseline = dry_run_baseline(base, state, inherited);
     let candidate = Arc::new(candidate.clone());
     // REQ: OBS-024 (ADR-180) — the rule of `POST /api/v1/simulate`, before anything is read:
     // here the plan still answers, and its simulation says it wasn't run.
@@ -7614,6 +8045,7 @@ fn keep_in_git(
         ManagedKind::KubernetesMap => "kubernetes.map",
         ManagedKind::Router => "router",
         ManagedKind::ListenInterfaces => "listen",
+        ManagedKind::OutboundProxy => "outbound",
     };
     let head = "# Add to the configuration in Git (with the Helm chart: under `config:`).\n";
     // REQ: FLT-017 — a map rule: `[[kubernetes.map]]`, or a label on the namespace or pod.
@@ -7673,6 +8105,7 @@ fn keep_in_git(
             | ManagedKind::Exclusions
             | ManagedKind::Simulate
             | ManagedKind::Rollout
+            | ManagedKind::OutboundProxy
     ) {
         return singleton_in_git(head, section, body.is_some(), after);
     }
@@ -8394,6 +8827,81 @@ mod ratelimit_tests {
         assert!(entries.listen_interfaces.is_none());
     }
 
+    /// REQ: OPS-004, FLT-004, API-002 (ADR-240) — `[outbound] proxy` can be overridden through the
+    /// API/UI, credentials are stored for runtime fetches but redacted in `before`/`after`/TOML,
+    /// submitting the redacted placeholder (`***@`) is rejected, and DELETE reverts to the file.
+    #[test]
+    fn ops_004_outbound_proxy_managed_override_redacts_credentials_and_git_toml() {
+        let f = file("[outbound]\nproxy = \"http://file.example:3128\"\n");
+        let mut entries = crate::managed::Entries::default();
+
+        // Nothing stored yet -> 404 on DELETE.
+        let err = singleton_change(ManagedKind::OutboundProxy, &f, &mut entries, None).unwrap_err();
+        assert_eq!(err.status, 404);
+
+        // PUT with credentials stores real credentials in merged config, but redacts API output.
+        let put = singleton_change(
+            ManagedKind::OutboundProxy,
+            &f,
+            &mut entries,
+            Some(&serde_json::json!({ "proxy": "http://alice:s3cret@proxy.example:3128" })),
+        )
+        .unwrap();
+        assert_eq!(
+            put.merged.outbound.proxy.as_deref(),
+            Some("http://alice:s3cret@proxy.example:3128")
+        );
+        assert_eq!(
+            put.before,
+            serde_json::json!({ "proxy": "http://file.example:3128" })
+        );
+        assert_eq!(
+            put.after,
+            serde_json::json!({ "proxy": "http://***@proxy.example:3128" })
+        );
+        let toml_text = keep_in_git(
+            ManagedKind::OutboundProxy,
+            "default",
+            Some(&serde_json::json!({ "proxy": "http://alice:s3cret@proxy.example:3128" })),
+            Some(&put.after),
+        );
+        assert!(toml_text.contains("[outbound]"), "{toml_text}");
+        assert!(
+            toml_text.contains("http://***@proxy.example:3128"),
+            "{toml_text}"
+        );
+        assert!(!toml_text.contains("s3cret"), "{toml_text}");
+
+        // Submitting the redacted placeholder unchanged fails validation instead of overwriting.
+        let err = singleton_change(
+            ManagedKind::OutboundProxy,
+            &f,
+            &mut entries,
+            Some(&serde_json::json!({ "proxy": "http://***@proxy.example:3128" })),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, Code::InvalidConfig);
+
+        // Clearing proxy (`""` or `{}`) overrides to direct connections (`None`).
+        let cleared = singleton_change(
+            ManagedKind::OutboundProxy,
+            &f,
+            &mut entries,
+            Some(&serde_json::json!({ "proxy": "" })),
+        )
+        .unwrap();
+        assert_eq!(cleared.merged.outbound.proxy, None);
+        assert_eq!(cleared.after, serde_json::json!({}));
+
+        // DELETE restores the file's `[outbound] proxy`.
+        let back = singleton_change(ManagedKind::OutboundProxy, &f, &mut entries, None).unwrap();
+        assert_eq!(
+            back.merged.outbound.proxy.as_deref(),
+            Some("http://file.example:3128")
+        );
+        assert!(entries.outbound_proxy.is_none());
+    }
+
     /// REQ: DNS-014 (review 01 q1) — a write replaces the files' `[ratelimit]` as a whole (fields
     /// left out take the defaults), reports before and after, and a DELETE brings the files'
     /// back; there is nothing to delete until something was stored.
@@ -8829,3 +9337,8 @@ mod site_write_tests;
 #[cfg(test)]
 #[path = "api_backend_client_rows_tests.rs"]
 mod client_rows_tests;
+
+// REQ: T8.2 (issue 150) — what a node accepts when a DHCP server pushes its leases.
+#[cfg(test)]
+#[path = "api_backend_dhcp_push_tests.rs"]
+mod dhcp_push_tests;

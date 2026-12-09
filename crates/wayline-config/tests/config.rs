@@ -36,6 +36,36 @@ fn ops_005_example_config_is_valid() {
     assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
 }
 
+/// REQ: OPS-004, FLT-004 (ADR-240) — `[outbound] proxy` is config-as-code: HTTP CONNECT or SOCKS5,
+/// with credentials in the URL if needed; a scheme or shape the check can't use is an error at
+/// `outbound.proxy`, not a silent direct connection.
+#[test]
+fn ops_004_outbound_proxy_is_validated() {
+    let loaded = load_str("[outbound]\nproxy = \"http://proxy.example:3128\"\n").unwrap();
+    assert_eq!(
+        loaded.config.outbound.proxy.as_ref().unwrap().as_str(),
+        "http://proxy.example:3128"
+    );
+    let loaded = load_str("[outbound]\nproxy = \"socks5://alice:secret@[::1]:1080\"\n").unwrap();
+    assert_eq!(
+        loaded.config.outbound.proxy.as_ref().unwrap().as_str(),
+        "socks5://alice:secret@[::1]:1080"
+    );
+    for bad in [
+        "https://proxy.example:3128",
+        "http://proxy.example",
+        "http://:3128",
+        "http://proxy.example:0",
+        "http://proxy.example:notaport",
+        "http://u@127.0.0.1:3128",
+        "http://:p@127.0.0.1:3128",
+        "socks5://u@127.0.0.1:1080",
+    ] {
+        let errs = load_str(&format!("[outbound]\nproxy = \"{bad}\"\n")).unwrap_err();
+        assert_eq!(paths(&errs), vec!["outbound.proxy"], "{bad}");
+    }
+}
+
 #[test]
 fn ops_005_unknown_key_errors_with_path() {
     let errs = load_str("[cache]\nmax_ttl = 600\nbogus = 1\n").unwrap_err();
@@ -116,6 +146,38 @@ fn ops_005_env_override_bad_value_names_variable() {
         .load()
         .unwrap_err();
     assert_eq!(errs[0].path, "cache.max_ttl (from WAYLINE_CACHE_MAX_TTL)");
+}
+
+/// REQ: DNS-002, UPS-001, OPS-005 (ADR-247) — `[node] post_quantum_key_exchange` is on unless it is
+/// set to `false`, in the file or in the environment (`WAYLINE_POST_QUANTUM_KEY_EXCHANGE`, as every
+/// `[node]` key); a value that isn't a boolean is an error at the key.
+#[test]
+fn dns_002_post_quantum_key_exchange_defaults_on_and_false_parses() {
+    assert!(Config::default().node.post_quantum_key_exchange);
+    assert!(load_str("").unwrap().config.node.post_quantum_key_exchange);
+    assert!(
+        load_str("[node]\npost_quantum_key_exchange = true\n")
+            .unwrap()
+            .config
+            .node
+            .post_quantum_key_exchange
+    );
+    let off = load_str("[node]\npost_quantum_key_exchange = false\n").unwrap();
+    assert!(!off.config.node.post_quantum_key_exchange);
+    assert!(
+        !off.warnings
+            .iter()
+            .any(|w| w.contains("post_quantum") || w.contains("post-quantum")),
+        "an operator's choice is not a config warning: {:?}",
+        off.warnings
+    );
+    let from_env = Loader::new()
+        .env([("WAYLINE_POST_QUANTUM_KEY_EXCHANGE", "false")])
+        .load()
+        .unwrap();
+    assert!(!from_env.config.node.post_quantum_key_exchange);
+    let errs = load_str("[node]\npost_quantum_key_exchange = \"no\"\n").unwrap_err();
+    assert_eq!(paths(&errs), vec!["node.post_quantum_key_exchange"]);
 }
 
 #[test]
@@ -398,6 +460,41 @@ fn flt_006_trusted_ecs_forwarders_are_hosts() {
         let errs = load(&format!("[\"{net}\"]")).unwrap_err();
         assert_eq!(paths(&errs), ["clients.trust_edns_ecs_from[0]"], "{net}");
     }
+}
+
+// REQ: FLT-006, API-010, T8.2 (ADR-248) — `[clients] dhcp_push_sources` is empty by default (no
+// pushed MAC identifies anything), takes names a push can use, and refuses a bad name, a name
+// twice, and more than eight.
+#[test]
+fn flt_006_dhcp_push_sources_are_names_a_push_can_use() {
+    let load = |list: &str| load_str(&format!("[clients]\ndhcp_push_sources = {list}\n"));
+    let off = load_str("").unwrap().config;
+    assert_eq!(off.clients.dhcp_push_sources, Vec::<String>::new());
+    let ok = load(r#"["dnsmasq-main", "ap.upstairs", "A_1"]"#)
+        .unwrap()
+        .config;
+    assert_eq!(ok.clients.dhcp_push_sources.len(), 3);
+    let bad = load(r#"["has space", "", "dnsmasq-main", "dnsmasq-main"]"#).unwrap_err();
+    assert_eq!(
+        paths(&bad),
+        [
+            "clients.dhcp_push_sources[0]",
+            "clients.dhcp_push_sources[1]",
+            "clients.dhcp_push_sources[3]"
+        ]
+    );
+    let long = format!("[\"{}\"]", "s".repeat(65));
+    assert_eq!(
+        paths(&load(&long).unwrap_err()),
+        ["clients.dhcp_push_sources[0]"]
+    );
+    let nine: Vec<String> = (0..9).map(|i| format!("\"s{i}\"")).collect();
+    assert_eq!(
+        paths(&load(&format!("[{}]", nine.join(", "))).unwrap_err()),
+        ["clients.dhcp_push_sources"]
+    );
+    let eight = &nine[..8];
+    assert!(load(&format!("[{}]", eight.join(", "))).is_ok());
 }
 
 // REQ: FLT-005 (ADR-050) — a network can belong to one group; colors are #rrggbb.
@@ -3109,4 +3206,74 @@ fn dns_001_listener_interface_validation_and_serialization() {
             .any(|e| e.path == "listen[0].interface" && e.message.contains("unix socket")),
         "{unix_iface:?}"
     );
+}
+
+/// REQ: CLU-003 (ADR-253) — `cluster.git.max_bytes` is at most 64 MiB, because a fetch may inflate
+/// 16 times it.
+#[test]
+fn clu_003_git_max_bytes_has_a_ceiling() {
+    let load = |max: &str| {
+        load_str(&format!(
+            "[cluster.git]\nrepo = \"https://git.example/r\"\npath = \"wayline/shared.toml\"\nmax_bytes = \"{max}\"\n"
+        ))
+    };
+    for ok in ["1KiB", "1MiB", "32MiB", "64MiB"] {
+        assert!(load(ok).is_ok(), "{ok} should be accepted");
+    }
+    for bad in ["65MiB", "128MiB", "1GiB", "64GiB"] {
+        let errs = load(bad).unwrap_err();
+        assert_eq!(paths(&errs), ["cluster.git.max_bytes"], "{bad}");
+    }
+}
+
+/// REQ: CLU-003 (ADR-253) — `cluster.git.repo` may be plain `http://` only when the host is
+/// exactly this machine (`127.0.0.1`, `localhost` or `[::1]`, with an optional port): a longer
+/// name that starts the same way, or a name after user information, needs https.
+#[test]
+fn clu_003_plain_http_for_the_git_repo_is_for_this_machine_only() {
+    let load = |repo: &str| {
+        load_str(&format!(
+            "[cluster.git]\nrepo = \"{repo}\"\npath = \"wayline/shared.toml\"\n"
+        ))
+    };
+    for ok in [
+        "https://git.example/me/homelab",
+        "https://localhost.example/me/homelab",
+        "http://127.0.0.1",
+        "http://127.0.0.1/me/homelab",
+        "http://127.0.0.1:3000/me/homelab",
+        "http://localhost",
+        "http://localhost:8080/r.git",
+        "http://[::1]/r",
+        "http://[::1]:3000/r",
+    ] {
+        assert!(load(ok).is_ok(), "{ok} should be accepted");
+    }
+    for bad in [
+        "http://git.example/me/homelab",
+        "http://localhost.example/r",
+        "http://127.0.0.1.example/r",
+        "http://127.0.0.10/r",
+        "http://localhost@git.example/r",
+        "http://127.0.0.1:80@git.example/r",
+        "http://127.0.0.1@git.example/",
+        "http://user:pw@localhost/r",
+        "http://[::1]@git.example/r",
+        "http://[::1].example/r",
+        "http://[::2]/r",
+        "http://localhost:/r",
+        "http://localhost:99999/r",
+        "http://localhost:80x/r",
+        "http://localhost?x=1",
+        "http://localhost#x",
+        "http://",
+        "ftp://localhost/r",
+    ] {
+        let errs = load(bad).unwrap_err();
+        assert_eq!(
+            paths(&errs),
+            ["cluster.git.repo"],
+            "{bad} should be refused"
+        );
+    }
 }

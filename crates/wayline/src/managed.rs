@@ -54,6 +54,9 @@ pub(crate) const ROUTER: &str = "router";
 /// REQ: DNS-001 (ADR-236) — node-local DNS listening interfaces: one entry, `default`,
 /// restricting this node's wildcard `[[listen]]` entries to the named interfaces.
 pub(crate) const LISTEN_INTERFACES: &str = "listen_interfaces";
+/// REQ: OPS-004, FLT-004 (ADR-240) — `[outbound]` proxy: one entry, `default`, replacing
+/// `[outbound]`. Shared across a cluster.
+pub(crate) const OUTBOUND_PROXY: &str = "outbound_proxy";
 
 /// An API entry for a kind that can override the files (ADR-069): a definition, or the
 /// files' entry of that name left out.
@@ -207,10 +210,18 @@ pub(crate) fn apply_listen_interfaces(cfg: &mut Config, ovr: &ListenInterfaces) 
 /// Everything stored through the API.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct Entries {
-    pub(crate) clients: Vec<ClientConfig>,
-    pub(crate) records: Vec<(String, Vec<RecordValue>)>,
-    pub(crate) forwards: Vec<(String, Forward)>,
-    pub(crate) rules: Vec<wayline_config::RuleConfig>,
+    /// REQ: API-010, CLU-003 (ADR-040, ADR-243) — devices; `Ovr::Hidden` / overriding base
+    /// entries applies only when merging onto an inherited cluster version (`override_base`).
+    pub(crate) clients: Vec<(String, Ovr<ClientConfig>)>,
+    /// REQ: API-011, CLU-003 (ADR-042, ADR-243) — local names; overrides base only on an
+    /// inherited cluster version.
+    pub(crate) records: Vec<(String, Ovr<Vec<RecordValue>>)>,
+    /// REQ: API-011, CLU-003 (ADR-042, ADR-243) — forwarded domains; overrides base only on an
+    /// inherited cluster version.
+    pub(crate) forwards: Vec<(String, Ovr<Forward>)>,
+    /// REQ: FLT-005, CLU-003 (ADR-067, ADR-243) — quick rules; overrides base only on an
+    /// inherited cluster version.
+    pub(crate) rules: Vec<(String, Ovr<wayline_config::RuleConfig>)>,
     pub(crate) upstreams: Vec<(String, Ovr<Upstream>)>,
     pub(crate) upstream_groups: Vec<(String, Ovr<UpstreamGroup>)>,
     pub(crate) lists: Vec<(String, Ovr<FilterList>)>,
@@ -234,6 +245,8 @@ pub(crate) struct Entries {
     pub(crate) routers: Vec<(String, Ovr<wayline_config::RouterConfig>)>,
     /// REQ: DNS-001 (ADR-236) — node-local DNS listening interfaces (`listen_interfaces`).
     pub(crate) listen_interfaces: Option<ListenInterfaces>,
+    /// REQ: OPS-004, FLT-004 (ADR-240) — `[outbound]` set through the API or UI.
+    pub(crate) outbound_proxy: Option<wayline_config::OutboundConfig>,
 }
 
 /// Where the state database lives.
@@ -293,16 +306,10 @@ pub(crate) fn apply_ovr<T: Named + Clone>(items: &mut Vec<T>, over: &[(String, O
 /// Everything stored through the API, decoded (bad rows are skipped with a warning).
 pub(crate) fn entries(state: &State) -> Entries {
     Entries {
-        clients: decode::<ClientConfig>(state, CLIENT)
-            .into_iter()
-            .map(|(_, c)| c)
-            .collect(),
-        records: decode(state, RECORD),
-        forwards: decode(state, FORWARD),
-        rules: decode::<wayline_config::RuleConfig>(state, RULE)
-            .into_iter()
-            .map(|(_, r)| r)
-            .collect(),
+        clients: decode_ovr(state, CLIENT),
+        records: decode_ovr(state, RECORD),
+        forwards: decode_ovr(state, FORWARD),
+        rules: decode_ovr(state, RULE),
         upstreams: decode_ovr(state, UPSTREAM),
         upstream_groups: decode_ovr(state, UPSTREAM_GROUP),
         lists: decode_ovr(state, LIST),
@@ -330,6 +337,10 @@ pub(crate) fn entries(state: &State) -> Entries {
         kubernetes_map: decode_ovr(state, KUBERNETES_MAP),
         routers: decode_ovr(state, ROUTER),
         listen_interfaces: decode::<ListenInterfaces>(state, LISTEN_INTERFACES)
+            .into_iter()
+            .next()
+            .map(|(_, x)| x),
+        outbound_proxy: decode::<wayline_config::OutboundConfig>(state, OUTBOUND_PROXY)
             .into_iter()
             .next()
             .map(|(_, x)| x),
@@ -399,26 +410,9 @@ pub(crate) fn server_url(s: &str) -> String {
     }
 }
 
-/// REQ: UPS-011 (ADR-180) — an upstream URL that names a program the server starts (`exec://`)
-/// or a local socket it connects to (`unix://`): a plugin upstream.
-pub(crate) fn is_plugin_url(url: &str) -> bool {
-    url.trim_start()
-        .split_once("://")
-        .is_some_and(|(s, _)| s.eq_ignore_ascii_case("exec") || s.eq_ignore_ascii_case("unix"))
-}
-
-/// REQ: UPS-011, API-002 (ADR-180) — the field that makes an upstream a plugin one: its `url`, or
-/// `args` (a program's arguments). Plugin upstreams are defined in the config file, so a write
-/// through the API, or a pre-save check, that has one is refused.
-pub(crate) fn plugin_field(url: &str, has_args: bool) -> Option<&'static str> {
-    if is_plugin_url(url) {
-        Some("url")
-    } else if has_args {
-        Some("args")
-    } else {
-        None
-    }
-}
+// REQ: UPS-011 (ADR-180, ADR-251) — what makes an upstream a plugin one is defined once, in
+// `wayline-config`, where the cluster's shared configuration is merged.
+pub(crate) use wayline_config::shared::{is_plugin_url, plugin_field};
 
 /// REQ: UPS-011 (ADR-180) — something the merge changed in the entries made through the API
 /// because some of them name a program or a local socket: such an upstream, or such a server of a
@@ -499,7 +493,7 @@ fn without_plugins(file: &Config, e: &Entries) -> Option<Kept> {
         .any(|(_, o)| matches!(o, Ovr::Set(u) if is_plugin_url(u.url.as_str())))
         || e.forwards
             .iter()
-            .any(|(_, f)| f.servers.iter().any(plugin_server));
+            .any(|(_, o)| matches!(o, Ovr::Set(f) if f.servers.iter().any(plugin_server)));
     if !any {
         return None;
     }
@@ -568,7 +562,8 @@ fn forwards_without_plugins(
     notes: &mut Vec<LeftOut>,
 ) -> Vec<String> {
     let mut removed = Vec::new();
-    e.forwards.retain_mut(|(d, f)| {
+    e.forwards.retain_mut(|(d, o)| {
+        let Ovr::Set(f) = o else { return true };
         let group = forward_group(d);
         let plugins: Vec<usize> = f
             .servers
@@ -784,12 +779,89 @@ fn apply_one_of(cfg: &mut Config, e: &Entries) {
     if let Some(x) = &e.listen_interfaces {
         apply_listen_interfaces(cfg, x);
     }
+    if let Some(x) = &e.outbound_proxy {
+        cfg.outbound = x.clone();
+    }
+}
+
+/// REQ: API-011, CLU-003 (ADR-243) — whether `cfg` has a per-group or per-qtype `[[route]]`
+/// matching `domain`: `/api/v1/forwards` only manages plain domain-forwarding routes.
+pub(crate) fn has_non_plain_route(cfg: &Config, domain: &str) -> bool {
+    cfg.route.iter().any(|r| {
+        (!r.match_group.is_empty() || !r.match_qtype.is_empty())
+            && r.match_suffix
+                .iter()
+                .any(|s| s.eq_ignore_ascii_case(domain))
+    })
+}
+
+/// REQ: API-011, CLU-003 (ADR-243) — removes `domain` from plain routes in `cfg` and cleans up
+/// its generated `forward:<domain>` upstream group and upstreams if nothing else references them.
+fn remove_plain_forward(cfg: &mut Config, domain: &str) {
+    for r in &mut cfg.route {
+        if r.match_group.is_empty() && r.match_qtype.is_empty() {
+            r.match_suffix.retain(|s| !s.eq_ignore_ascii_case(domain));
+        }
+    }
+    cfg.route.retain(|r| !r.match_suffix.is_empty());
+    let group = forward_group(domain);
+    let group_used = cfg
+        .route
+        .iter()
+        .any(|r| r.upstream_group.eq_ignore_ascii_case(&group))
+        || cfg.group.iter().any(|g| {
+            g.upstreams
+                .as_ref()
+                .is_some_and(|u| u.eq_ignore_ascii_case(&group))
+        });
+    if group_used {
+        return;
+    }
+    let mut members: Vec<String> = Vec::new();
+    cfg.upstream_group.retain(|g| {
+        if g.name.eq_ignore_ascii_case(&group) {
+            members.extend(g.members.iter().map(ToString::to_string));
+            false
+        } else {
+            true
+        }
+    });
+    let prefix = format!("{group}#");
+    let prefix_len = prefix.len();
+    for m in members {
+        let generated = m
+            .get(..prefix_len)
+            .is_some_and(|p| p.eq_ignore_ascii_case(&prefix));
+        if !generated {
+            continue;
+        }
+        let still_used = cfg
+            .upstream_group
+            .iter()
+            .any(|g| g.members.iter().any(|u| u.eq_ignore_ascii_case(&m)));
+        if !still_used {
+            cfg.upstream.retain(|u| !u.name.eq_ignore_ascii_case(&m));
+        }
+    }
 }
 
 /// `file` plus the entries (names the files already use are skipped), if the result validates
 /// (including record values); otherwise `Err` with the reasons. Entries that name a program or a
 /// local socket are left out (REQ: UPS-011, ADR-180; [`without_plugins`]).
 pub(crate) fn merge(file: &Config, e: &Entries) -> Result<Config, Vec<String>> {
+    merge_with(file, e, false)
+}
+
+/// REQ: API-002, API-010, CLU-003 (ADR-040, ADR-051, ADR-243) — [`merge`], with `override_base`
+/// allowing `state.db` `Ovr::Set`/`Ovr::Hidden` entries to replace or hide `client`, `record`,
+/// `forward`, and `rule` entries of `file`. Set to `true` ONLY when `file` is an inherited cluster
+/// version carried on by a promoted primary (never for a node's own config files).
+#[allow(clippy::too_many_lines)] // one sequential merge across every config section
+pub(crate) fn merge_with(
+    file: &Config,
+    e: &Entries,
+    override_base: bool,
+) -> Result<Config, Vec<String>> {
     let kept = without_plugins(file, e);
     let e = kept.as_ref().map_or(e, |k| &k.entries);
     // REQ: API-002, T8.2 (ADR-181) — and the routers whose mounted key the files don't vouch for.
@@ -809,24 +881,48 @@ pub(crate) fn merge(file: &Config, e: &Entries) -> Result<Config, Vec<String>> {
     apply_ovr(&mut cfg.router, &e.routers);
     apply_kubernetes_map(&mut cfg, &e.kubernetes_map);
     apply_one_of(&mut cfg, e);
-    for c in added_clients(file, e) {
-        cfg.client.push(c.clone());
+    if override_base {
+        for (name, o) in &e.clients {
+            cfg.client.retain(|c| c.name.as_str() != name);
+            if let Ovr::Set(c) = o {
+                cfg.client.retain(|x| x.name.as_str() != c.name.as_str());
+                cfg.client.push(c.clone());
+            }
+        }
+    } else {
+        for c in added_clients(file, e) {
+            cfg.client.push(c.clone());
+        }
     }
-    // A rule ID the files use wins (ADR-067).
-    for r in &e.rules {
-        if !cfg.rule.iter().any(|f| f.id == r.id) {
-            cfg.rule.push(r.clone());
+    // A rule ID the files use wins (ADR-067), unless overriding an inherited cluster version (ADR-243).
+    if override_base {
+        for (id, o) in &e.rules {
+            cfg.rule.retain(|f| !f.id.eq_ignore_ascii_case(id));
+            if let Ovr::Set(r) = o {
+                cfg.rule.retain(|f| !f.id.eq_ignore_ascii_case(&r.id));
+                cfg.rule.push(r.clone());
+            }
+        }
+    } else {
+        for (_, o) in &e.rules {
+            let Ovr::Set(r) = o else { continue };
+            if !cfg.rule.iter().any(|f| f.id == r.id) {
+                cfg.rule.push(r.clone());
+            }
         }
     }
     let mut errs = Vec::new();
-    for (name, recs) in &e.records {
-        if file
+    for (name, o) in &e.records {
+        if override_base {
+            cfg.record.retain(|r| !r.name.eq_ignore_ascii_case(name));
+        } else if file
             .record
             .iter()
             .any(|r| r.name.eq_ignore_ascii_case(name))
         {
             continue;
         }
+        let Ovr::Set(recs) = o else { continue };
         for r in recs {
             match (safe(name), safe(&r.rtype), safe(&r.value)) {
                 (Ok(n), Ok(t), Ok(v)) => cfg.record.push(LocalRecord {
@@ -840,15 +936,23 @@ pub(crate) fn merge(file: &Config, e: &Entries) -> Result<Config, Vec<String>> {
             }
         }
     }
-    for (domain, f) in &e.forwards {
-        let taken = file.route.iter().any(|r| {
-            r.match_suffix
-                .iter()
-                .any(|s| s.eq_ignore_ascii_case(domain))
-        });
-        if taken {
-            continue;
+    for (domain, o) in &e.forwards {
+        if override_base {
+            if has_non_plain_route(file, domain) {
+                continue;
+            }
+            remove_plain_forward(&mut cfg, domain);
+        } else {
+            let taken = file.route.iter().any(|r| {
+                r.match_suffix
+                    .iter()
+                    .any(|s| s.eq_ignore_ascii_case(domain))
+            });
+            if taken {
+                continue;
+            }
         }
+        let Ovr::Set(f) = o else { continue };
         let group = forward_group(domain);
         let members = forward_upstreams(&mut cfg, domain, &group, f, &mut errs);
         match (safe(&group), safe(domain)) {
@@ -885,7 +989,8 @@ pub(crate) fn merge(file: &Config, e: &Entries) -> Result<Config, Vec<String>> {
 fn added_clients<'e>(file: &Config, e: &'e Entries) -> Vec<&'e ClientConfig> {
     let mut taken: Vec<&str> = file.client.iter().map(|c| c.name.as_str()).collect();
     let mut added = Vec::new();
-    for c in &e.clients {
+    for (_, o) in &e.clients {
+        let Ovr::Set(c) = o else { continue };
         if !taken.contains(&c.name.as_str()) {
             taken.push(c.name.as_str());
             added.push(c);
@@ -894,19 +999,47 @@ fn added_clients<'e>(file: &Config, e: &'e Entries) -> Vec<&'e ClientConfig> {
     added
 }
 
-/// REQ: API-010, CLU-003 (ADR-191; GitHub issue #113) — the devices made through the API that
-/// `errs`, the reasons a [`merge`] of `e` onto `file` gave, name by their place in its list of
-/// devices (`client[3]`): the stored rows to change or delete, which the API's lists don't show
-/// while they aren't in effect. The merge lists `file`'s devices first, so a place after them is a
-/// stored device ([`added_clients`]). In the order the reasons name them, each once.
-pub(crate) fn stored_devices_named(file: &Config, e: &Entries, errs: &[String]) -> Vec<String> {
-    let added = added_clients(file, e);
+/// REQ: API-010, CLU-003 (ADR-191, ADR-243) — the devices in the exact order [`merge_with`] builds
+/// `cfg.client`, paired with whether each entry came from a stored row (`true`) or `file` (`false`).
+fn merged_client_slots(file: &Config, e: &Entries, override_base: bool) -> Vec<(String, bool)> {
+    let mut slots: Vec<(String, bool)> = file
+        .client
+        .iter()
+        .map(|c| (c.name.to_string(), false))
+        .collect();
+    if override_base {
+        for (name, o) in &e.clients {
+            slots.retain(|(n, _)| n != name);
+            if let Ovr::Set(c) = o {
+                slots.retain(|(n, _)| n != c.name.as_str());
+                slots.push((c.name.to_string(), true));
+            }
+        }
+    } else {
+        for c in added_clients(file, e) {
+            slots.push((c.name.to_string(), true));
+        }
+    }
+    slots
+}
+
+/// REQ: API-010, CLU-003 (ADR-191, ADR-243) — the devices made through the API that `errs`, the
+/// reasons a [`merge_with`] of `e` onto `file` gave, name by their place in its list of devices
+/// (`client[3]`): the stored rows to change or delete, which the API's lists don't show while they
+/// aren't in effect. In the order the reasons name them, each once.
+pub(crate) fn stored_devices_named_with(
+    file: &Config,
+    e: &Entries,
+    errs: &[String],
+    override_base: bool,
+) -> Vec<String> {
+    let slots = merged_client_slots(file, e, override_base);
     let mut named: Vec<String> = Vec::new();
     for at in errs.iter().flat_map(|r| client_places(r)) {
-        if let Some(c) = at.checked_sub(file.client.len()).and_then(|i| added.get(i))
-            && !named.iter().any(|n| n == c.name.as_str())
+        if let Some((name, true)) = slots.get(at)
+            && !named.iter().any(|n| n == name)
         {
-            named.push(c.name.to_string());
+            named.push(name.clone());
         }
     }
     named
@@ -1005,7 +1138,10 @@ pub(crate) fn merge_clients(
     merge(
         file,
         &Entries {
-            clients: extra,
+            clients: extra
+                .into_iter()
+                .map(|c| (c.name.to_string(), Ovr::Set(c)))
+                .collect(),
             ..Entries::default()
         },
     )
@@ -1014,6 +1150,12 @@ pub(crate) fn merge_clients(
 /// The effective config: `file` plus what the API stored. Opens `state.db` briefly; any
 /// problem falls back to `file`.
 pub(crate) fn effective(file: &Config) -> Config {
+    effective_with(file, false)
+}
+
+/// REQ: API-002, API-010, CLU-003 (ADR-051, ADR-243) — [`effective`] with `override_base` matching
+/// [`merge_with`] (`true` on a promoted primary carrying on from `applied.json`).
+pub(crate) fn effective_with(file: &Config, override_base: bool) -> Config {
     let path = state_path(file);
     if !path.exists() {
         return file.clone();
@@ -1036,13 +1178,16 @@ pub(crate) fn effective(file: &Config) -> Config {
             .unwrap_or_default(),
     );
     warn_left_out(file, &left);
-    match merge(file, &stored) {
+    match merge_with(file, &stored, override_base) {
         Ok(c) => c,
         Err(errs) => {
             for e in &errs {
                 error!("config made in the UI/API: {e}");
             }
-            error!("{}", fallback_line(file, &stored, &errs));
+            error!(
+                "{}",
+                fallback_line_with(file, &stored, &errs, override_base)
+            );
             file.clone()
         }
     }
@@ -1052,10 +1197,21 @@ pub(crate) fn effective(file: &Config) -> Config {
 /// merge of `e` onto `file` fails with `errs` and the node uses `file` alone. It names the stored
 /// devices the reasons give only by their place in a list, by their names, with the request that
 /// removes one: the way back names itself.
+#[cfg(test)]
 pub(crate) fn fallback_line(file: &Config, e: &Entries, errs: &[String]) -> String {
+    fallback_line_with(file, e, errs, false)
+}
+
+/// [`fallback_line`] with `override_base` matching [`merge_with`].
+pub(crate) fn fallback_line_with(
+    file: &Config,
+    e: &Entries,
+    errs: &[String],
+    override_base: bool,
+) -> String {
     const LINE: &str =
         "ignoring config made in the UI until this is fixed; using the config files only";
-    let named = stored_devices_named(file, e, errs);
+    let named = stored_devices_named_with(file, e, errs, override_base);
     if named.is_empty() {
         return LINE.to_owned();
     }
@@ -1235,16 +1391,19 @@ mod tests {
             records: vec![
                 (
                     "nas.home.arpa".into(),
-                    vec![rv("A", "192.168.1.10"), rv("AAAA", "fd00::10")],
+                    Ovr::Set(vec![rv("A", "192.168.1.10"), rv("AAAA", "fd00::10")]),
                 ),
-                ("router.home.arpa".into(), vec![rv("A", "10.9.9.9")]), // the file's: ignored
+                (
+                    "router.home.arpa".into(),
+                    Ovr::Set(vec![rv("A", "10.9.9.9")]),
+                ), // the file's: ignored
             ],
             forwards: vec![(
                 "corp.example".into(),
-                Forward {
+                Ovr::Set(Forward {
                     servers: vec!["10.0.0.53".into(), "tls://10.0.0.54".into()],
                     stub: false,
-                },
+                }),
             )],
             ..Entries::default()
         };
@@ -1277,7 +1436,10 @@ mod tests {
     #[test]
     fn api_011_bad_values_are_refused_with_reasons() {
         let bad_record = Entries {
-            records: vec![("nas.home.arpa".into(), vec![rv("A", "not-an-address")])],
+            records: vec![(
+                "nas.home.arpa".into(),
+                Ovr::Set(vec![rv("A", "not-an-address")]),
+            )],
             ..Entries::default()
         };
         let errs = merge(&base(), &bad_record).unwrap_err();
@@ -1288,10 +1450,10 @@ mod tests {
         let bad_server = Entries {
             forwards: vec![(
                 "corp.example".into(),
-                Forward {
+                Ovr::Set(Forward {
                     servers: vec!["ftp://x".into()],
                     stub: false,
-                },
+                }),
             )],
             ..Entries::default()
         };
@@ -1305,10 +1467,10 @@ mod tests {
         let e = Entries {
             forwards: vec![(
                 "corp.example".into(),
-                Forward {
+                Ovr::Set(Forward {
                     servers: vec!["10.0.0.53".into(), "udp://10.0.0.54".into()],
                     stub: true,
-                },
+                }),
             )],
             ..Entries::default()
         };
@@ -1330,10 +1492,10 @@ mod tests {
         let bad = Entries {
             forwards: vec![(
                 "corp.example".into(),
-                Forward {
+                Ovr::Set(Forward {
                     servers: vec!["tls://10.0.0.53".into()],
                     stub: true,
-                },
+                }),
             )],
             ..Entries::default()
         };

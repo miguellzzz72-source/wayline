@@ -102,6 +102,7 @@ ARG WAYLINE_BUILD_CHANNEL=dev
 # REQ: NFR-005 (T10.10) — reproducible builds: C code compiled into the binary (mimalloc,
 # zstd) takes `__DATE__`/`__TIME__` from this instead of the clock (CI passes the commit's
 # time); BuildKit stamps the image layers with it too. Unset, a local build uses the clock.
+# aws-lc-sys (C) is compiled in the same step; its sources contain no `__DATE__` or `__TIME__`.
 ARG SOURCE_DATE_EPOCH
 COPY . .
 COPY --from=ui /ui/dist /src/ui/dist

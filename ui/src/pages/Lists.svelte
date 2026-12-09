@@ -7,9 +7,11 @@
   import StatusBadge from '../lib/components/StatusBadge.svelte';
   import HelpButton from '../lib/components/HelpButton.svelte';
   import ShareBar from '../lib/components/ShareBar.svelte';
+  import SortTh from '../lib/components/SortTh.svelte';
+  import { sortBy, toggleSort, type SortState } from '../lib/sort';
   import { currentMode } from '../lib/mode.svelte';
   import { can } from '../lib/session.svelte';
-  import ConfigEditor, { type Field } from '../lib/components/ConfigEditor.svelte';
+  import ConfigEditor, { type Field, type PresetOption } from '../lib/components/ConfigEditor.svelte';
   import { tr } from '../lib/i18n';
   import T from '../lib/i18n/T.svelte';
   const { t, tn } = tr('lists');
@@ -30,6 +32,25 @@
   ];
 
   let lists = $state<S['ListInfo'][]>([]);
+  // REQ: API-005 (ADR-246, GitHub issue #152) — sortable table columns.
+  type ListCol = 'name' | 'kind' | 'state' | 'entries' | 'unique' | 'hits' | 'lines' | 'bytes' | 'checked' | 'changed';
+  let listSort = $state<SortState<ListCol>>(null);
+  const numListCols = new Set<ListCol>(['entries', 'unique', 'hits', 'lines', 'bytes', 'checked', 'changed']);
+  const onListSort = (k: ListCol) => (listSort = toggleSort(listSort, k, numListCols.has(k) ? 'desc' : 'asc'));
+  const sortedLists = $derived(
+    sortBy(lists, listSort, {
+      name: (l) => l.name,
+      kind: (l) => l.kind,
+      state: (l) => l.state,
+      entries: (l) => l.entries,
+      unique: (l) => l.unique,
+      hits: (l) => l.hits,
+      lines: (l) => l.lines,
+      bytes: (l) => l.bytes,
+      checked: (l) => l.lastCheckedUnixSeconds ?? 0,
+      changed: (l) => l.lastChangedUnixSeconds ?? 0,
+    }),
+  );
   let info = $state<S['SystemInfo'] | null>(null);
   // REQ: OBS-018 — what shadow lists would have blocked, and likely over-blocking.
   let shadow = $state<S['ShadowListStats'][]>([]);
@@ -74,22 +95,51 @@
   type NowOp = 'check' | 'refresh';
   const writable = $derived(can('operator'));
   let presets = $state<S['ListPreset'][]>([]);
+  let presetsLoaded = $state(false);
+  let authorityChecked = $state(false);
   let presetError = $state<unknown>(null);
   let presetBusy = $state(false);
   let presetWritable = $state(false);
   let editorRevision = $state(0);
+  let editor = $state<ConfigEditor | null>(null);
   const configured = (p: S['ListPreset']) => lists.some(l => l.name === p.name || l.source === p.url);
+  const presetOptions = $derived<PresetOption[]>(
+    presets.map((p) => ({
+      name: p.name,
+      title: p.title,
+      url: p.url,
+      description: p.description,
+      configured: configured(p),
+      values: { kind: 'block', mode: 'enforce', enabled: true },
+    })),
+  );
 
-  async function loadPresets(event: ToggleEvent) {
-    if (event.newState !== 'open') return;
-    presetWritable = false;
+  async function ensurePresets() {
     presetError = null;
     try {
-      presets = await api.listPresets();
-      if (writable) presetWritable = (await api.cluster()).authority !== 'gitops';
+      if (!presetsLoaded) {
+        presets = await api.listPresets();
+        presetsLoaded = true;
+      }
+      if (!writable) {
+        presetWritable = false;
+        authorityChecked = false;
+      } else if (!authorityChecked) {
+        presetWritable = (await api.cluster()).authority !== 'gitops';
+        authorityChecked = true;
+      }
     } catch (e) {
       presetError = e;
     }
+  }
+
+  $effect(() => {
+    void writable;
+    void ensurePresets();
+  });
+
+  function customizePreset(p: S['ListPreset']) {
+    editor?.openDraft(p.name, { url: p.url, kind: 'block', mode: 'enforce', enabled: true }, p.name);
   }
 
   async function addPreset(p: S['ListPreset'], mode: 'enforce' | 'shadow') {
@@ -183,10 +233,23 @@
       <div class="table-wrap">
         <table>
           <thead>
-            <tr><th>{t('List')}</th><th>{t('Kind')}<HelpButton id="list-kind" /></th><th>{t('State')}<HelpButton id="list-refresh" /></th><th class="num">{t('Names used')}</th><th class="num">{t('Unique')}<HelpButton id="list-overlap" /></th><th class="num">{t('Hits')}</th>{#if advanced}<th class="num">{t('Lines')}</th><th class="num">{t('Size')}</th>{/if}<th>{t('Checked')}</th><th>{t('Changed')}</th></tr>
+            <tr>
+              <SortTh key="name" label={t('List')} sort={listSort} onsort={onListSort} />
+              <SortTh key="kind" label={t('Kind')} sort={listSort} onsort={onListSort}><HelpButton id="list-kind" /></SortTh>
+              <SortTh key="state" label={t('State')} sort={listSort} onsort={onListSort}><HelpButton id="list-refresh" /></SortTh>
+              <SortTh key="entries" label={t('Names used')} sort={listSort} onsort={onListSort} num />
+              <SortTh key="unique" label={t('Unique')} sort={listSort} onsort={onListSort} num><HelpButton id="list-overlap" /></SortTh>
+              <SortTh key="hits" label={t('Hits')} sort={listSort} onsort={onListSort} num />
+              {#if advanced}
+                <SortTh key="lines" label={t('Lines')} sort={listSort} onsort={onListSort} num />
+                <SortTh key="bytes" label={t('Size')} sort={listSort} onsort={onListSort} num />
+              {/if}
+              <SortTh key="checked" label={t('Checked')} sort={listSort} onsort={onListSort} />
+              <SortTh key="changed" label={t('Changed')} sort={listSort} onsort={onListSort} />
+            </tr>
           </thead>
           <tbody>
-            {#each lists as l (l.name)}
+            {#each sortedLists as l (l.name)}
               <tr class:off={!l.enabled}>
                 <td>
                   <strong translate="no">{l.name}</strong>{#if !l.enabled} <span class="badge">{words.off}</span>{/if}{#if l.mode === 'shadow'} <span class="badge info" title={words.shadowTip}>{words.shadow}</span>{/if}
@@ -212,7 +275,7 @@
                 <!-- REQ: OBS-009 (T7.14) — unique contribution, overlap, hits. -->
                 <td class="num" data-testid="list-unique">
                   {num(l.unique)}
-                  {#if l.entries > 0 && l.overlap.length && l.overlap[0].names / l.entries >= 0.95}
+                  {#if l.entries > 0 && l.overlap?.length && l.overlap[0].names / l.entries >= 0.95}
                     <div class="small warn-text">{t('{pct}% also in {list}', { pct: Math.round((l.overlap[0].names / l.entries) * 100), list: l.overlap[0].list })}</div>
                   {/if}
                 </td>
@@ -296,36 +359,85 @@
       <p class="muted small">{t('"Allowed soon after" counts devices that got the name within 10 minutes of a block (a pause or an allow): someone wanted it. Retry bursts are apps asking 10+ times a minute; ad libraries do that too.')}</p>
     </section>
   {/if}
-  <details class="card suggestions" ontoggle={loadPresets}>
-    <summary>{t('Suggested lists')}</summary>
+  {#snippet suggestedTab()}
     <ErrorNote error={presetError} />
-    {#each presets as p (p.name)}
-      <div class="suggestion">
-        <strong translate="no">{p.title}</strong>
-        <p>{p.description}</p>
-        <code>{p.url}</code>
-        {#if configured(p)}
-          <span class="badge">{t('Already configured')}</span>
-        {:else if writable && presetWritable}
-          <div class="actions">
-            <button disabled={!loaded || presetBusy} onclick={() => addPreset(p, 'enforce')}>{t('Add')}</button>
-            <button disabled={!loaded || presetBusy} onclick={() => addPreset(p, 'shadow')}>{t('Add in shadow mode')}</button>
+    {#if presetsLoaded && presets.length === 0 && !presetError}
+      <p class="empty muted">{t('No suggested lists available.')}</p>
+    {:else}
+      <div class="suggestions">
+        {#each presets as p (p.name)}
+          <div class="suggestion" data-testid="suggested-list">
+            <div class="suggestion-info">
+              <strong translate="no">{p.title}</strong>
+              <p class="small muted">{p.description}</p>
+              <code class="small muted" translate="no">{p.url}</code>
+            </div>
+            <div class="suggestion-actions">
+              {#if configured(p)}
+                <span class="badge ok">{t('Already configured')}</span>
+              {:else if writable && presetWritable}
+                <button type="button" class="primary small" disabled={!loaded || presetBusy} onclick={() => addPreset(p, 'enforce')}>{t('Add')}</button>
+                <button type="button" class="small" disabled={!loaded || presetBusy} onclick={() => addPreset(p, 'shadow')}>{t('Add in shadow mode')}</button>
+                <button type="button" class="link small" disabled={!loaded || presetBusy} onclick={() => customizePreset(p)}>{t('Customize…')}</button>
+              {/if}
+            </div>
           </div>
-        {/if}
+        {/each}
       </div>
-    {/each}
-  </details>
-  <ConfigEditor revision={editorRevision} kind="list" path="lists" title={t('Manage lists')} noun={t('list')} fields={listFields}
+    {/if}
+  {/snippet}
+  <ConfigEditor
+    bind:this={editor}
+    revision={editorRevision}
+    kind="list"
+    path="lists"
+    title={t('Manage lists')}
+    noun={t('list')}
+    fields={listFields}
+    presets={presetOptions}
+    onopen={ensurePresets}
+    extraTab={{ id: 'suggested', label: t('Suggested lists'), count: presetsLoaded ? presets.length : null, onselect: ensurePresets, content: suggestedTab }}
     summary={(d) => `${String(d.kind ?? 'block')} · ${d.url ? String(d.url) : t('{n} rules', { n: ((d.rules as string[]) ?? []).length })}${d.enabled === false ? ` · ${words.off}` : ''}`}
-    onchanged={async () => (lists = (await api.lists()).items)} formAction={tryList} />
+    onchanged={async () => (lists = (await api.lists()).items)}
+    formAction={tryList}
+  />
   <p class="muted small">{t('"Names used" counts the names this list puts in the active snapshot; "Unique" the ones no other list has (what removing it would lose). "Hits" counts the queries it decided since each node started, across the cluster.')}</p>
 </div>
 
 <style>
-  .suggestions summary { cursor: pointer; font-weight: 600; }
-  .suggestion { display: grid; justify-items: start; gap: .35rem; margin-top: 1rem; }
-  .suggestion p { margin: 0; }
-  .suggestion code { overflow-wrap: anywhere; }
+  .suggestions {
+    display: grid;
+  }
+  .suggestion {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    align-items: center;
+    gap: 10px 16px;
+    padding: 10px 0;
+    border-bottom: 1px solid var(--border);
+  }
+  .suggestion:last-child {
+    border-bottom: 0;
+    padding-bottom: 0;
+  }
+  .suggestion-info {
+    display: grid;
+    gap: 2px;
+    min-width: 0;
+  }
+  .suggestion-info p {
+    margin: 0;
+  }
+  .suggestion-info code {
+    overflow-wrap: anywhere;
+  }
+  .suggestion-actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+  }
 
   .src {
     word-break: break-all;

@@ -610,6 +610,10 @@ pub struct QueryRow {
     /// `domain`, `modifier`, `regex`, `cname`, or `allow`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rule: Option<String>,
+    /// REQ: OBS-001, OBS-003 (ADR-244) — the upstream whose answer won for this query, resolved
+    /// from the logged upstream ID (absent when no upstream answered or the ID is unknown).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream: Option<String>,
     pub total_ms: f64,
     pub upstream_ms: f64,
     pub response_bytes: u16,
@@ -697,6 +701,11 @@ pub struct Explanation {
     /// Where a forwarded query goes.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub route: Option<ExplainRoute>,
+    /// REQ: FLT-013 (ADR-246, GitHub issue #152) — decoded answer records currently known for
+    /// this name and type (from local records/zones or this node's cache; absent when blocked,
+    /// refused, or not cached).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub records: Vec<AnswerRecord>,
     pub notes: Vec<String>,
 }
 
@@ -1403,7 +1412,8 @@ pub enum TailItem {
 #[serde(rename_all = "camelCase")]
 pub struct AlertTest {
     pub ok: bool,
-    /// Why it wasn't delivered (the destination's own message where there is one).
+    /// Why it wasn't delivered (the destination's own message where there is one). An agent is
+    /// told only that it wasn't delivered (ADR-255).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
@@ -1513,6 +1523,8 @@ pub struct AlertDelivery {
     pub destination: String,
     pub unix_seconds: u64,
     pub ok: bool,
+    /// Why it failed (the destination's own message where there is one). An agent is told only
+    /// that it wasn't delivered (ADR-255).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
@@ -1854,6 +1866,20 @@ pub struct BlockingNode {
     pub error: Option<String>,
 }
 
+/// REQ: DNS-006, FLT-013 (ADR-246, GitHub issue #152) — one decoded DNS resource record from a
+/// cached or local answer.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AnswerRecord {
+    #[schema(example = "example.com")]
+    pub name: String,
+    #[schema(example = "A")]
+    pub rtype: String,
+    pub ttl: u32,
+    #[schema(example = "93.184.216.34")]
+    pub value: String,
+}
+
 /// One cached answer for a name.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
@@ -1876,6 +1902,10 @@ pub struct CacheEntry {
     pub age_seconds: u64,
     pub bytes: u64,
     pub hits: u32,
+    /// REQ: DNS-006 (ADR-246, GitHub issue #152) — decoded answer records from the cached
+    /// response (absent for negative/NODATA entries or answers from older nodes).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub records: Vec<AnswerRecord>,
 }
 
 /// What the cache holds for a name.
@@ -2127,6 +2157,55 @@ pub struct SimulateRequest {
     /// The end of the window (RFC 3339 or relative, e.g. `-1h`); default now.
     #[serde(default)]
     pub until: Option<String>,
+}
+
+/// One lease of a pushed set (`POST /api/v1/dhcp/leases`).
+#[derive(Debug, Clone, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DhcpLeaseIn {
+    /// The device's MAC (`aa:bb:cc:dd:ee:ff` or `aa-bb-..`).
+    pub mac: String,
+    /// Its IPv4 address.
+    pub ip: String,
+    /// Its host name; empty or `*` (dnsmasq's "none") means it has none.
+    #[serde(default)]
+    pub hostname: Option<String>,
+    /// When the lease ends (Unix seconds; 0 or left out when unknown). An ended one is skipped.
+    #[serde(default)]
+    pub expires_unix_seconds: u64,
+}
+
+/// The leases one DHCP server holds, pushed from another host (REQ: T8.2, issue 150).
+#[derive(Debug, Clone, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DhcpLeasePush {
+    /// Who pushes: 1 to 64 of letters, digits, `.`, `_`, `-` (for example `dnsmasq-main`). Each
+    /// push replaces everything this source pushed before. At most 8 sources hold a set at once.
+    pub source: String,
+    /// All the server's current leases (at most 2,048, and at most 2,048 across all sources); an
+    /// empty list clears the source.
+    pub leases: Vec<DhcpLeaseIn>,
+}
+
+/// What a lease push kept.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct DhcpLeasePushed {
+    pub source: String,
+    /// Leases now held for the source.
+    pub accepted: usize,
+    /// Leases left out because they had already ended.
+    pub skipped_expired: usize,
+    /// Leases left out because no device can have them: a loopback, unspecified, multicast or
+    /// broadcast address, or a MAC that is all zero or multicast.
+    pub skipped_unusable: usize,
+    /// Whether this source's MAC addresses may identify devices: it is listed in `[clients]
+    /// dhcp_push_sources` (and `router_macs` is on). `false`: its host names name devices, and
+    /// nothing else of it is used.
+    pub identifies: bool,
+    /// Whether the set differs from the source's last one (a repeat of the same list only
+    /// refreshes its clock).
+    pub changed: bool,
 }
 
 /// A device named by a router's DHCP or by mDNS (REQ: API-010; T8.2, T8.3).
@@ -3180,7 +3259,8 @@ pub struct HealthReason {
     /// Stable: `upstream_down`, `upstream_group_down`, `not_serving`, `node_down`,
     /// `sync_lag`, `list_failing`, `list_stale`, `rate_limited`, `servfail_rate`, `disk_full`,
     /// `slo_burn`, `probe_failing`, `cert_expiring`, `cert_expired`, `cluster_pinned`,
-    /// `rollout_stuck`, `kubernetes_stale`, `history_unavailable` (a node's history store fails:
+    /// `rollout_stuck`, `kubernetes_stale`, `kubernetes_table_missing` (a resolver pod turned
+    /// ready without the cluster's workload table), `history_unavailable` (a node's history store fails:
     /// degraded, never severe), `site_differs` (a node's groups follow the site it announced, not
     /// the one `[cluster] site` says now), `site_empty` (`WAYLINE_CLUSTER_SITE` is empty, or unset
     /// where a site is required: the node uses its `[cluster] site`).
