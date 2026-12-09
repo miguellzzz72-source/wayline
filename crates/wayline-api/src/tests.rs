@@ -1933,7 +1933,8 @@ async fn api_001_openapi_is_served_and_documents_every_route() {
     // 121 with OBS-045's /health/overview; 123 with DNS-001 (ADR-236)'s /system/interfaces and
     // /listen-interfaces/default.
     // 124 with API-002's /presets/lists; 125 with OPS-004 (ADR-240)'s /outbound-proxy/default.
-    assert_eq!(paths.len(), 125);
+    // 126 with API-007's /config/export.
+    assert_eq!(paths.len(), 126);
     for (path, ops) in paths {
         for (method, op) in ops.as_object().unwrap() {
             // AGT-001: every operation has a summary and a description for agents.
@@ -5745,4 +5746,49 @@ async fn agt_001_no_mcp_tool_pushes_leases() {
             "{name} ran with only dhcp:push: {v}"
         );
     }
+}
+
+// REQ: API-007 (GitHub issue #196) — the configuration export holds only the sections asked for
+// (`all` by default), is an attachment, is admin only, and is audited; an unknown section is a 400.
+#[tokio::test]
+async fn api_007_config_export_holds_the_chosen_sections_for_admins() {
+    let (app, _) = app();
+    let get = |bearer: &str, q: &str| {
+        Request::get(format!("/api/v1/config/export{q}"))
+            .header("authorization", format!("Bearer {bearer}"))
+            .body(Body::empty())
+            .unwrap()
+    };
+    let (s, h, v) = send(&app, get(&app.bearer, "?sections=rules,groups")).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["format"], "wayline-config-export");
+    let got: Vec<&str> = v["sections"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(got, ["groups", "rules"], "{v}");
+    assert!(
+        h["content-disposition"]
+            .to_str()
+            .unwrap()
+            .starts_with("attachment; filename=\"wayline-config-")
+    );
+    let (_, _, all) = send(&app, get(&app.bearer, "")).await;
+    assert_eq!(
+        all["sections"].as_object().unwrap().len(),
+        crate::config_export::SECTIONS.len()
+    );
+    let (s, _, v) = send(&app, get(&app.bearer, "?sections=users")).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    let viewer = bearer_for(&app, "vic", auth::Role::Viewer, "read");
+    let (s, _, _) = send(&app, get(&viewer, "?sections=rules")).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    let audited = app
+        .auth
+        .state()
+        .audit_page(None, 20, Some("config.export"), None)
+        .unwrap();
+    assert_eq!(audited.len(), 2);
 }

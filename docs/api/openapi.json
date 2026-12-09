@@ -3586,6 +3586,49 @@
         }
       }
     },
+    "/api/v1/config/export": {
+      "get": {
+        "tags": [
+          "config"
+        ],
+        "summary": "Download part of the configuration as JSON.",
+        "description": "`sections` picks what is in the file: `rules` (quick rules), `clients` (devices), `groups`,\n`lists`, `upstreams`, `upstream_groups`, `records` (local names), `zones`, `forwards`, or\n`all` (the default). It is a copy of what is in effect, to keep or compare: it has no\nusers, tokens, or passwords, and nothing in it can be restored with a command (use\n`wayline backup create` for a restorable backup). Admin only; audited as `config.export`.",
+        "operationId": "export",
+        "parameters": [
+          {
+            "name": "sections",
+            "in": "query",
+            "description": "Comma-separated sections: `rules`, `clients`, `groups`, `lists`, `upstreams`,\n`upstream_groups`, `records`, `zones`, `forwards`, or `all` (the default).",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The export, as an attachment named `wayline-config-<time>.json`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "A section is unknown.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/dhcp/leases": {
       "get": {
         "tags": [
