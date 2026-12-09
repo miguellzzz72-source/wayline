@@ -5792,3 +5792,113 @@ async fn api_007_config_export_holds_the_chosen_sections_for_admins() {
         .unwrap();
     assert_eq!(audited.len(), 2);
 }
+
+/// REQ: API-007 — [`Fake`]'s reads, with upstreams and lists that carry planted credentials.
+struct SecretsBackend {
+    inner: Fake,
+}
+
+impl Backend for SecretsBackend {
+    fake_reads!();
+    fn config_entries(&self, kind: Option<&str>) -> Vec<ConfigEntry> {
+        let entry = |kind: &str, name: &str, def: serde_json::Value| ConfigEntry {
+            kind: kind.into(),
+            name: name.into(),
+            source: "file".into(),
+            definition: Some(def),
+            credentials: None,
+        };
+        let all = vec![
+            entry(
+                "upstream",
+                "doh",
+                serde_json::json!({"name": "doh", "url": "https://dns.example.test/dns-query",
+                    "headers": {"Authorization": "Bearer planted-header-secret"},
+                    "args": ["--key=planted-plugin-arg"]}),
+            ),
+            entry(
+                "upstream",
+                "via",
+                serde_json::json!({"name": "via", "url": "udp://9.9.9.9",
+                    "proxy": "socks5://planted-user:planted-pass@10.0.0.1:1080"}),
+            ),
+            entry(
+                "list",
+                "ads",
+                serde_json::json!({"name": "ads",
+                    "url": "https://lists.example.test/ads.txt?token=planted-list-token"}),
+            ),
+        ];
+        all.into_iter()
+            .filter(|e| kind.is_none_or(|k| e.kind == k))
+            .collect()
+    }
+    fn forwards(&self) -> Vec<ForwardInfo> {
+        vec![ForwardInfo {
+            domain: "corp.test".into(),
+            servers: vec![
+                "https://planted-fwd-user:planted-fwd-pass@ns.corp.test/dns-query".into(),
+            ],
+            stub: false,
+            source: "file".into(),
+        }]
+    }
+}
+
+// REQ: API-007 (issue #196) — the export drops credentials by the support package's
+// classification (a DoH `headers`, a plugin's `args`, `user:pass@` and `?token=` in upstream,
+// proxy, list and forward URLs), lists what it removed, keeps names and hosts, drops a device's
+// `identity`, is indented, and names the configuration version.
+#[tokio::test]
+async fn api_007_config_export_holds_no_credentials() {
+    let inner = Fake::default();
+    let mut tv = device("tv", &["kids"], "file", &[]);
+    tv.identity = Some(crate::model::DeviceIdentity {
+        client: "192.168.1.20".into(),
+        available: true,
+        product: Some("planted-identity".into()),
+        ..Default::default()
+    });
+    *inner.devices.lock().unwrap() = vec![tv];
+    let app = app_over(Arc::new(SecretsBackend { inner }));
+    let resp = app
+        .router
+        .clone()
+        .oneshot(
+            Request::get("/api/v1/config/export")
+                .header("authorization", format!("Bearer {}", app.bearer))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let text = String::from_utf8(bytes.to_vec()).unwrap();
+    for gone in [
+        "planted-header-secret",
+        "planted-plugin-arg",
+        "planted-user",
+        "planted-pass",
+        "planted-list-token",
+        "planted-fwd-user",
+        "planted-fwd-pass",
+        "planted-identity",
+    ] {
+        assert!(!text.contains(gone), "{gone} is in the export: {text}");
+    }
+    assert!(text.contains("\n  \"sections\""), "not indented: {text}");
+    let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(v["configVersion"], 0);
+    let removed = v["removed"].to_string();
+    assert!(removed.contains("upstream[].headers"), "{removed}");
+    assert!(removed.contains("upstream[].args[]"), "{removed}");
+    // Names and hosts stay.
+    assert_eq!(v["sections"]["upstreams"][0]["name"], "doh");
+    assert!(text.contains("dns.example.test"));
+    assert!(text.contains("ns.corp.test"));
+    assert_eq!(v["sections"]["clients"][0]["name"], "tv");
+    assert!(v["sections"]["clients"][0].get("identity").is_none());
+}

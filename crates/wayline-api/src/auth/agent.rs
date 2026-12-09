@@ -680,6 +680,8 @@ mod tests {
             (Method::POST, "/api/v1/tokens"),
             (Method::GET, "/api/v1/tokens"),
             (Method::GET, "/api/v1/backup"),
+            // REQ: API-007 (issue #196) — the configuration export is for people.
+            (Method::GET, "/api/v1/config/export"),
             // REQ: OPS-011 (ADR-156) — a support package reads logs and state: for people.
             (Method::POST, "/api/v1/system/support-package"),
             (Method::GET, "/api/v1/system/support-package/abc/map"),
