@@ -22,6 +22,20 @@
   import T from '../lib/i18n/T.svelte';
   const { t, tn } = tr('settings');
 
+  // REQ: API-007 (issue #196) — a partial configuration export: tick the sections, download JSON.
+  const exportSections = [
+    { id: 'rules', label: t('Quick rules') },
+    { id: 'clients', label: t('Devices') },
+    { id: 'groups', label: t('Groups') },
+    { id: 'lists', label: t('Lists') },
+    { id: 'upstreams', label: t('Upstreams') },
+    { id: 'upstream_groups', label: t('Upstream groups') },
+    { id: 'records', label: t('Local names') },
+    { id: 'zones', label: t('Zones') },
+    { id: 'forwards', label: t('Forwarded domains') },
+  ];
+  let exportPicked = $state(exportSections.map((x) => x.id));
+
   // The words of the table rows below, read once here (never at module level, never per row).
   const words = {
     agent: t('agent'), never: t('never'), revoke: t('Revoke'),
@@ -1078,6 +1092,24 @@
         <p><a class="button" href="/api/v1/backup" download>{t('Download a backup')}</a></p>
         <p class="muted small">
           <T ctx="settings" msg={"It holds password hashes, so keep it private. The query log isn't included; for that, run <createcmd/> on the server."} {createcmd} />
+        </p>
+      </section>
+      <!-- REQ: API-007 (issue #196) — pick sections of the configuration and download them. -->
+      <section class="card">
+        <h2>{t('Export settings')}</h2>
+        <p>{t('Pick what to include and download it as one JSON file: a readable copy to keep or compare. It has no users, API tokens or passwords, and it cannot be restored; for that, use a backup.')}</p>
+        <fieldset>
+          <legend>{t('Include')}</legend>
+          {#each exportSections as x (x.id)}
+            <label><input type="checkbox" value={x.id} bind:group={exportPicked} data-testid="export-{x.id}" /> {x.label}</label>
+          {/each}
+        </fieldset>
+        <p>
+          {#if exportPicked.length}
+            <a class="button" href="/api/v1/config/export?sections={exportPicked.join(',')}" download data-testid="export-download">{t('Download settings')}</a>
+          {:else}
+            <button disabled>{t('Download settings')}</button>
+          {/if}
         </p>
       </section>
       <!-- REQ: OPS-011 (ADR-156) — one redacted file for a bug report. -->
