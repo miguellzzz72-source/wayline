@@ -105,7 +105,7 @@ sudo systemctl reload wayline                       # applied with no dropped qu
   name = "quad9"
   url = "tls://9.9.9.9"
   tls_server_name = "dns.quad9.net"</code></pre>
-      <p><b>Changes in the UI still work, at once.</b> After <b>Apply</b>, the UI shows the TOML to add to your repository (under <code>config:</code>) with a <b>Copy</b> button. Once Git has it, <b>Revert to the file</b> removes the UI's copy, so the next rebuild from Git doesn't lose anything. The API returns the same text as <code>keepInGit</code>.</p>
+      <p><b>Changes in the UI still work, at once.</b> After <b>Apply</b>, the UI shows the TOML to add to your repository (under <code>config:</code>) with a <b>Copy</b> button. Once Git has it, <b>Revert to the file</b> removes the UI's copy, so the next rebuild from Git doesn't lose anything. The API returns the same text as <code>keepInGit</code>. A credential in an upstream, a list or a forwarded domain reads <code>(hidden)</code> in it: write the real value in when you add it to the repository.</p>
       <p class="muted">The <a href="guide-kubernetes.html">Kubernetes guide</a> covers the rest of the chart.</p>
     </div>
 
@@ -146,6 +146,7 @@ path = "wayline/shared.toml"
     <li class="step"><b>In a cluster, the primary.</b> Its shared settings replace the shared sections of every other node's own files.</li>
   </ol>
   <p class="muted"><code>wayline config check wayline.toml --print</code> shows layers 1 to 4 merged. The UI's entries are listed with their source by <code>GET /api/v1/config/entries</code>.</p>
+  <p class="muted">Credentials in an upstream's, a list's, an alert destination's or a forwarded domain's definition (a header's value, a login or a token in an address) are not shown back, to an administrator either: the API, the audit log, the plans and the MCP resources show <code>(hidden)</code> in their place, and the host and path stay. Writing a definition back as you read it keeps what is stored while the definition still goes where it went (the same address, resolver, proxy and TLS settings); a <code>(hidden)</code> with nothing stored to keep, or in a definition where one of those changed, is refused with <code>422</code>. The files and Git hold the values.</p>
 </section>
 
 <section id="shared">

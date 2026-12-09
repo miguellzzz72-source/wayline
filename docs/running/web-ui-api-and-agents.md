@@ -130,9 +130,9 @@ Each change is checked first: **Check** shows what it will do and any warnings (
 
 Changes are stored in `state.db`, next to named devices and local names. **The config files are never rewritten**: what's in the files stays as written, and `wayline config check` on the files alone still shows the file configuration. Simple view shows the common fields; switch to Advanced for timeouts, TLS names, refresh intervals, blocked-answer modes, priorities, and colors.
 
-**Keep it in Git.** On a node whose configuration comes from Git (`[cluster] config_source = "gitops"`, as with the Helm chart and Argo CD or Flux), the change works at once, but a rebuild from Git won't have it. After **Apply** the UI shows the TOML to add to the repository (with the Helm chart: under `config:` in the values) with a **Copy** button, or which block to remove. Once Git has it, **Revert to the file** removes the UI's copy. The API returns the same text as `keepInGit`.
+**Keep it in Git.** On a node whose configuration comes from Git (`[cluster] config_source = "gitops"`, as with the Helm chart and Argo CD or Flux), the change works at once, but a rebuild from Git won't have it. After **Apply** the UI shows the TOML to add to the repository (with the Helm chart: under `config:` in the values) with a **Copy** button, or which block to remove. Once Git has it, **Revert to the file** removes the UI's copy. The API returns the same text as `keepInGit`. Credentials in an upstream, a list or a forwarded domain read `(hidden)` in that text: write the real values in when you add it to the repository.
 
-The same through the API: `PUT` or `DELETE` on `/api/v1/upstreams/{name}`, `/api/v1/upstream-groups/{name}`, `/api/v1/lists/{name}`, and `/api/v1/groups/{name}`, with `?dryRun=true` to preview. The body has the same fields as the TOML section. `GET /api/v1/config/entries?kind=list` lists the entries with their sources. Plugin upstreams (`exec://`, `unix://`) aren't made here: they're defined in the config file ([Plugin upstreams](../running.md#plugin-upstreams)).
+The same through the API: `PUT` or `DELETE` on `/api/v1/upstreams/{name}`, `/api/v1/upstream-groups/{name}`, `/api/v1/lists/{name}`, and `/api/v1/groups/{name}`, with `?dryRun=true` to preview. The body has the same fields as the TOML section. `GET /api/v1/config/entries?kind=list` lists the entries with their sources. Credentials in an upstream's, a list's, an alert destination's or a forwarded domain's definition (a header's value, a plugin's `args`, the password and the query values of an address) are not shown back, to an administrator either: they read `(hidden)`, and writing the definition back as it was read keeps the stored values while the definition still goes where it went; a `(hidden)` with nothing to keep, or in a definition whose resolver, proxy, relay or TLS settings changed, is refused with `422` ([Configuration](../configuration.md#credentials-in-definitions)). Plugin upstreams (`exec://`, `unix://`) aren't made here: they're defined in the config file ([Plugin upstreams](../running.md#plugin-upstreams)).
 
 ## API
 A REST API (JSON) listens on `0.0.0.0:8053` by default and also serves `/metrics` and the health probes:
@@ -312,7 +312,7 @@ mcp_provider = "keycloak"            # one of your [[auth.oidc.provider]] ids
 | Resource | What it holds |
 |---|---|
 | `wayline://cluster/status` | members, roles, sync, versions, checks, each node's machine |
-| `wayline://config` | the running configuration without secrets: upstreams, lists, groups (with their sources), devices, local names, forwarded domains, quick rules |
+| `wayline://config` | the running configuration without secrets (a header's value, a plugin's argument, and the password and query values of an address read `(hidden)`): upstreams, lists, groups (with their sources), devices, local names, forwarded domains, quick rules |
 | `wayline://reports/daily` | the last 24 hours: totals, top domains, blocked names and clients, upstream health, anomalies |
 
 | Prompt | Arguments | What it does |
