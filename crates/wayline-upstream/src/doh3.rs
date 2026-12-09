@@ -40,7 +40,7 @@ pub(crate) struct Doh3 {
 impl std::fmt::Debug for Doh3 {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Doh3")
-            .field("uri", &self.uri)
+            .field("uri", &self.shown_uri())
             .finish_non_exhaustive()
     }
 }
@@ -119,6 +119,12 @@ impl Doh3 {
         })
     }
 
+    /// REQ: API-002, UPS-011 (ADR-261) — the address as a log line or a `Debug` print says it: the
+    /// values of its query (a token there is a credential) are hidden.
+    fn shown_uri(&self) -> String {
+        wayline_config::url_secrets::hide_url(&self.uri, wayline_config::url_secrets::Shape::Web)
+    }
+
     /// The open HTTP/3 session and `true` (reused), or a new one and `false`, with its
     /// connection's id (for [`Self::forget`]).
     async fn sender(&self) -> Result<(Sender, usize, bool), ExchangeError> {
@@ -172,7 +178,7 @@ impl Doh3 {
                     // same query, once more, on a new connection, within this attempt's time.
                     retried = true;
                     tracing::debug!(
-                        uri = %self.uri,
+                        uri = %self.shown_uri(),
                         error = %e,
                         "DoH3: the reused connection was gone; sending the query again on a new connection"
                     );

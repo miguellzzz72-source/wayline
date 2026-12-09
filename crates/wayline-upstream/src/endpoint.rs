@@ -3,6 +3,8 @@
 use std::fmt;
 use std::net::{IpAddr, SocketAddr};
 
+use wayline_config::url_secrets::is_plain_scheme;
+
 /// Upstream wire protocol.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Protocol {
@@ -76,9 +78,13 @@ impl Endpoint {
     /// Parses `udp://1.1.1.1`, `tcp://[2606:4700::1111]:53`, `tls://dns.quad9.net`,
     /// `https://dns.google/dns-query`, ...
     pub fn parse(url: &str) -> Result<Self, String> {
+        // REQ: API-002, UPS-011 (ADR-261) — a reason quotes the address whole (as `scheme://…`,
+        // where a reader finds it and hides its login) or not at all, and never a piece of it (its
+        // host, its port, what stands after an IPv6 address): a text with no scheme, or whose text
+        // before `://` is no plain scheme name, is not found as an address, so it is not quoted.
         let (scheme, rest) = url
             .split_once("://")
-            .ok_or_else(|| format!("`{url}`: missing scheme (e.g. udp://9.9.9.9)"))?;
+            .ok_or("missing scheme (e.g. udp://9.9.9.9)")?;
         // REQ: UPS-011 — `unix:///path.sock` and `exec:///path/to/program`: an absolute path.
         if scheme == "unix" || scheme == "exec" {
             if !rest.starts_with('/') || rest.len() < 2 {
@@ -117,7 +123,18 @@ impl Endpoint {
             "https" => Protocol::Https,
             "quic" => Protocol::Quic,
             "h3" => Protocol::H3,
-            other => return Err(format!("`{url}`: scheme `{other}://` is not supported yet")),
+            // The address is quoted whole when its scheme is a plain scheme name, where a reader
+            // finds it and hides its login; a text before `://` that is no scheme (it holds a
+            // login, a path or a query) is not found as an address, so it is not quoted.
+            _ => {
+                let what =
+                    "this scheme is not supported yet (use udp, tcp, tls, https, quic or h3)";
+                return Err(if is_plain_scheme(scheme) {
+                    format!("`{url}`: {what}")
+                } else {
+                    what.to_owned()
+                });
+            }
         };
         let (authority, path) = match rest.find('/') {
             Some(i) => (&rest[..i], &rest[i..]),
@@ -133,7 +150,11 @@ impl Endpoint {
         let host = match host.parse::<IpAddr>() {
             Ok(ip) => Host::Ip(ip),
             Err(_) if is_hostname(host) => Host::Name(host.to_ascii_lowercase()),
-            Err(_) => return Err(format!("`{url}`: invalid host `{host}`")),
+            Err(_) => {
+                return Err(format!(
+                    "`{url}`: invalid host (an IP address or a host name)"
+                ));
+            }
         };
         Ok(Self {
             protocol,
@@ -180,13 +201,18 @@ impl fmt::Display for Endpoint {
 }
 
 fn split_host_port(a: &str) -> Result<(&str, Option<u16>), String> {
-    let parse_port = |p: &str| p.parse::<u16>().map_err(|_| format!("invalid port `{p}`"));
+    // REQ: API-002, UPS-011 (ADR-261) — these reasons say what is wrong without the piece of the
+    // address that is wrong: the piece may be a login.
+    let parse_port = |p: &str| {
+        p.parse::<u16>()
+            .map_err(|_| "invalid port (a number from 0 to 65535)".to_owned())
+    };
     if let Some(rest) = a.strip_prefix('[') {
         let (host, after) = rest.split_once(']').ok_or("unterminated `[`")?;
         return match after.strip_prefix(':') {
             Some(p) => Ok((host, Some(parse_port(p)?))),
             None if after.is_empty() => Ok((host, None)),
-            None => Err(format!("unexpected `{after}` after IPv6 address")),
+            None => Err("unexpected text after the IPv6 address".to_owned()),
         };
     }
     match a.rsplit_once(':') {
@@ -242,5 +268,108 @@ mod tests {
             (e.protocol, e.port, e.path.as_str()),
             (Protocol::H3, 443, "/dns-query")
         );
+    }
+
+    /// REQ: API-002, UPS-011 (ADR-261) — the reason an address does not parse says what is wrong
+    /// without quoting a piece of the address (its host, its port, what stands after an IPv6
+    /// address): the address is quoted whole, where a reader can find and hide it, or not at all.
+    #[test]
+    fn api_002_an_endpoint_error_quotes_no_piece_of_the_address() {
+        // (the address, what the reason says, whether the reason quotes the address whole)
+        for (url, wants, whole) in [
+            (
+                "https://gu:SECRET_G1@dns3.example/dns-query?token=SECRET_G2",
+                "invalid port",
+                true,
+            ),
+            ("https://TOKEN_G3@dns3.example/", "invalid host", true),
+            (
+                "https://gu:SECRET_G4@dns3.example:443/dns-query",
+                "invalid host",
+                true,
+            ),
+            ("tls://TOKEN_G3@dns3.example:853", "invalid host", true),
+            ("udp://9.9.9.9:SECRET_G1", "invalid port", true),
+            (
+                "tcp://[::1]x:SECRET_G5@dns3.example",
+                "after the IPv6 address",
+                true,
+            ),
+            ("https://[::1]SECRET_G5", "after the IPv6 address", true),
+            (
+                "https//gu:SECRET_G6@dns3.example/dns-query?token=SECRET_G7",
+                "missing scheme",
+                false,
+            ),
+            ("TOKEN_G3@dns3.example", "missing scheme", false),
+            // The text before `://` is no scheme: a reader does not find the address, so the reason
+            // does not quote it.
+            (
+                "gu:SECRET_G9@dns3.example://dns-query",
+                "scheme is not supported",
+                false,
+            ),
+        ] {
+            let e = Endpoint::parse(url).unwrap_err();
+            assert!(e.contains(wants), "{url}: {e}");
+            assert_eq!(e.contains(url), whole, "{url}: {e}");
+            // What is left of the message once the whole address, where it is quoted, is taken out.
+            let rest = if whole { e.replace(url, "") } else { e.clone() };
+            assert!(
+                !rest.contains("SECRET") && !rest.contains("TOKEN"),
+                "{url}: a piece of the address is quoted: {e}"
+            );
+        }
+    }
+
+    /// REQ: API-002, UPS-011 (ADR-261) — the reason for a scheme that is not supported quotes the
+    /// address when its scheme is a plain scheme name (a mistyped one still gets its address back
+    /// and the list of schemes), and says it without the quote otherwise: a text with a login, a
+    /// path or a query before a later `://` is not found as an address, so nothing of it is quoted.
+    #[test]
+    fn api_002_an_unsupported_scheme_is_quoted_only_when_it_is_a_scheme() {
+        use wayline_config::url_secrets::hide_urls_in_text;
+        let supported = "use udp, tcp, tls, https, quic or h3";
+        // Not a scheme before the `://`.
+        for url in [
+            "gu:SECRET_G9@dns3.example://dns-query",
+            "dns.example/dns-query?token=SECRET_T&next=https://x.example",
+            "TOKEN_G3@dns3.example/x://y",
+            "gu:SECRET_G9@dns3.example:443://dns-query",
+            "9dns.example://x",
+            "://x",
+        ] {
+            let e = Endpoint::parse(url).unwrap_err();
+            assert!(
+                e.contains("scheme is not supported") && e.contains(supported),
+                "{url}: {e}"
+            );
+            let shown = hide_urls_in_text(&format!("upstream `bad`: {e}"));
+            for text in [&e, &shown] {
+                assert!(
+                    !text.contains("SECRET") && !text.contains("TOKEN") && !text.contains("dns3"),
+                    "{url}: the reason shows a piece of the text: {text}"
+                );
+            }
+        }
+        // A scheme: the address is quoted whole, and what a reader hides from an address is hidden.
+        for (url, shown) in [
+            ("htps://dns.example/x", "htps://dns.example/x"),
+            ("ftp://x", "ftp://x"),
+            ("sdns+x.y-z://h", "sdns+x.y-z://h"),
+            (
+                "ftp://gu:SECRET_G1@dns3.example/x?token=SECRET_G2",
+                "ftp://gu:(hidden)@dns3.example/x?token=(hidden)",
+            ),
+        ] {
+            let e = Endpoint::parse(url).unwrap_err();
+            assert!(
+                e.contains(&format!("`{url}`")) && e.contains(supported),
+                "{url}: {e}"
+            );
+            let line = hide_urls_in_text(&format!("upstream `bad`: {e}"));
+            assert!(line.contains(&format!("`{shown}`")), "{url}: {line}");
+            assert!(!line.contains("SECRET"), "{url}: {line}");
+        }
     }
 }

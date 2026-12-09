@@ -9,6 +9,7 @@ use std::fmt::Write as _;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 
+use wayline_config::url_secrets::is_plain_scheme;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
 
@@ -72,13 +73,26 @@ impl Proxy {
             Some((a, h)) => (Some(a), h),
             None => (None, rest),
         };
+        // REQ: API-002, UPS-011 (ADR-261) — a reason names the text before `://` only when it is a
+        // plain scheme name: a reader finds an address that starts with one, and does not find a
+        // text whose first part holds a login, a path or a query, so that is not quoted.
+        let named = || {
+            if is_plain_scheme(scheme) {
+                format!("proxy `{scheme}://…`")
+            } else {
+                "proxy".to_owned()
+            }
+        };
         let addr = match hostport.rsplit_once(':') {
             Some(("localhost", p)) => p
                 .parse::<u16>()
                 .map(|p| SocketAddr::new(IpAddr::from([127, 0, 0, 1]), p))
-                .map_err(|_| format!("proxy `{scheme}://…`: bad port"))?,
+                .map_err(|_| format!("{}: bad port", named()))?,
             _ => hostport.parse::<SocketAddr>().map_err(|_| {
-                format!("proxy `{scheme}://…`: use an IP address and port (e.g. 127.0.0.1:9050)")
+                format!(
+                    "{}: use an IP address and port (e.g. 127.0.0.1:9050)",
+                    named()
+                )
             })?,
         };
         match scheme {
@@ -101,9 +115,10 @@ impl Proxy {
                 addr,
                 auth: auth.map(str::to_owned),
             }),
-            other => Err(format!(
+            other if is_plain_scheme(other) => Err(format!(
                 "proxy scheme `{other}://` isn't supported (socks5:// or http://)"
             )),
+            _ => Err("proxy scheme isn't supported (socks5:// or http://)".to_owned()),
         }
     }
 
@@ -407,6 +422,52 @@ mod tests {
         );
         assert_eq!(base64(b"user:pass"), "dXNlcjpwYXNz");
         assert_eq!(base64(b"ab"), "YWI=");
+    }
+
+    /// REQ: API-002, UPS-011 (ADR-261) — a proxy reason quotes the text before `://` only when it
+    /// is a plain scheme name (a mistyped scheme still names itself); a text with a login or a
+    /// path before a later `://` is not found as an address by a reader, so nothing of it is quoted.
+    #[test]
+    fn api_002_a_proxy_error_quotes_the_text_before_the_separator_only_when_it_is_a_scheme() {
+        use wayline_config::url_secrets::hide_urls_in_text;
+        // Not a scheme before the `://`, a text for each of the three reasons.
+        for (url, wants) in [
+            (
+                "gu:SECRET_G9@10.0.0.1:1080://x",
+                "use an IP address and port",
+            ),
+            ("gu:SECRET_G9@h://u:p@localhost:x", "bad port"),
+            ("gu:SECRET_G9@h://127.0.0.1:1080", "isn't supported"),
+            (
+                "x/y?token=SECRET_T&n=socks5://127.0.0.1:1080",
+                "isn't supported",
+            ),
+            ("gu:SECRET_G9@10.0.0.1:1080/p://localhost:x", "bad port"),
+        ] {
+            let e = Proxy::parse(url).unwrap_err();
+            assert!(e.contains(wants), "{url}: {e}");
+            let shown = hide_urls_in_text(&format!("upstream `bad`: {e}"));
+            for text in [&e, &shown] {
+                assert!(
+                    !text.contains("SECRET") && !text.contains("10.0.0.1"),
+                    "{url}: the reason shows a piece of the text: {text}"
+                );
+            }
+        }
+        // A scheme: named.
+        for (url, said) in [
+            (
+                "socks4://1.2.3.4:x",
+                "proxy `socks4://…`: use an IP address and port (e.g. 127.0.0.1:9050)",
+            ),
+            ("socks4://localhost:x", "proxy `socks4://…`: bad port"),
+            (
+                "ftp://127.0.0.1:1080",
+                "proxy scheme `ftp://` isn't supported (socks5:// or http://)",
+            ),
+        ] {
+            assert_eq!(Proxy::parse(url).unwrap_err(), said, "{url}");
+        }
     }
 
     /// A fake SOCKS5 proxy: no auth, UDP ASSOCIATE, a relay socket that unwraps and forwards.

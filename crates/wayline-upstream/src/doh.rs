@@ -26,8 +26,16 @@ pub(crate) struct Doh {
 
 impl std::fmt::Debug for Doh {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // REQ: API-002, UPS-011 (ADR-261) — the address, with the values of its query hidden (a token
+        // there is a credential).
         f.debug_struct("Doh")
-            .field("uri", &self.uri)
+            .field(
+                "uri",
+                &wayline_config::url_secrets::hide_url(
+                    &self.uri,
+                    wayline_config::url_secrets::Shape::Web,
+                ),
+            )
             .finish_non_exhaustive()
     }
 }
@@ -159,4 +167,38 @@ fn b64url(data: &[u8]) -> String {
 enum SendError {
     Connection(ExchangeError),
     Other(ExchangeError),
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::Doh;
+
+    fn never_connects() -> crate::conn::ConnectFuture {
+        Box::pin(async {
+            Err::<crate::conn::BoxIo, _>(std::io::Error::other("not connected in this test"))
+        })
+    }
+
+    /// REQ: API-002, UPS-011 (ADR-261) — a DoH upstream prints its address with the values of its
+    /// query hidden, so a token there is not in a `Debug` print or a log line built from one.
+    #[test]
+    fn api_002_a_doh_upstream_prints_its_address_without_the_query_values() {
+        let connector: crate::conn::Connector = Arc::new(never_connects);
+        let doh = Doh::new(
+            connector,
+            "dns.example",
+            "/dns-query?token=SECRET_D1&k=SECRET_D2",
+            &[],
+            false,
+        )
+        .expect("a DoH upstream with no headers is built");
+        let printed = format!("{doh:?}");
+        assert!(!printed.contains("SECRET"), "{printed}");
+        assert!(
+            printed.contains("https://dns.example/dns-query?token=(hidden)&k=(hidden)"),
+            "{printed}"
+        );
+    }
 }
