@@ -34,7 +34,8 @@
 <section id="add">
   <h2>Add a blocklist</h2>
   <p class="muted">A list can be a URL, a local file, or rules you type in. Downloads run in the background: DNS answers while they run, and a failed download never affects answers.</p>
-  <p>Open <b>Lists → Suggested lists</b> and choose <b>Add</b> or <b>Add in shadow mode</b>. Lists already configured by name or URL are marked. In a GitOps cluster, use the displayed URL in a <code>[[list]]</code> entry in Git.</p>
+  <p>Open <b>Lists → Manage lists → Suggested lists</b> and choose <b>Add</b>, <b>Add in shadow mode</b>, or <b>Customize…</b> — or pick a starter list directly from <b>Start from a suggested list</b> inside <b>Add list</b>. Lists already configured by name or URL are marked. In a GitOps cluster, use the displayed URL in a <code>[[list]]</code> entry in Git.</p>
+  <div class="callout"><p><b>Behind an egress proxy?</b> <code>[outbound] proxy</code> (or <b>Settings → System → Outbound proxy</b>) carries URL list downloads (and the update check) through an HTTP CONNECT or SOCKS5 proxy, with credentials in the URL if the proxy needs them (sent verbatim, not percent-decoded, and never shown back in the UI), and takes effect on reload without a restart. Because <code>http://</code> proxies tunnel via <code>CONNECT</code>, prefer <code>https://</code> list URLs (or allow <code>CONNECT</code> on the target port). Inline rules and local files are unaffected. See the <a href="config.html">configuration reference</a>.</p></div>
   <div class="tabs">
     <div role="tablist" aria-label="Add a blocklist">
       <button role="tab" type="button">Web UI</button>
@@ -138,7 +139,7 @@ ede_text = true             # name the list in the EDE text (false hides list na
 
     <div class="panel" id="quick-ui"><h3>Web UI</h3>
       <ul>
-        <li>In the <b>query log</b>, press <b>Why?</b> on a query and use <b>Make a quick rule</b>. The site is filled in, and so is who it's for: the device Wayline recognizes at the address; when it recognizes none, a device you named that the log names, but only if its own IP or network holds the address or its MAC address could be this one (where Wayline can tell, a name that only matches another device's name doesn't count); otherwise the address itself. For a Kubernetes workload the rule starts for its group, as it is now, only when an operator placed the workload in one (a pod or namespace label, or a rule); otherwise it starts from the pod's address, and <b>Add to group…</b> on the workload's name puts all its pods in a group first.</li>
+        <li>In the <b>query log</b>, press <b>Allow</b> on a blocked row to allow it for everyone right away (with one-click <b>Undo</b>), or press <b>Explain &amp; rule</b> on any query to see why it was decided, inspect cached or local answer records, and use <b>Make a quick rule</b>. The site is filled in, and so is who it's for: the device Wayline recognizes at the address; when it recognizes none, a device you named that the log names, but only if its own IP or network holds the address or its MAC address could be this one (where Wayline can tell, a name that only matches another device's name doesn't count); otherwise the address itself. For a Kubernetes workload the rule starts for its group, as it is now, only when an operator placed the workload in one (a pod or namespace label, or a rule); otherwise it starts from the pod's address, and <b>Add to group…</b> on the workload's name puts all its pods in a group first.</li>
         <li>Or open the <b>Quick rules</b> page (Filtering &amp; DNS). It also lists the rules in effect with a countdown, who made each, and Edit and Remove buttons.</li>
       </ul>
     </div>
@@ -267,7 +268,7 @@ mode = "shadow"          # enforce (the default) or shadow</code></pre>
 
     <div class="panel" id="explain-ui"><h3>Web UI</h3>
       <ul>
-        <li>In the <b>query log</b>, press <b>Why?</b> on any query. From there, <b>Make a quick rule</b> fixes it.</li>
+        <li>In the <b>query log</b>, press <b>Allow</b> on a blocked row, or <b>Explain &amp; rule</b> on any query and use <b>Make a quick rule</b>.</li>
         <li>The <b>Explain</b> page answers for any name and any device.</li>
       </ul>
     </div>
@@ -296,7 +297,7 @@ mode = "shadow"          # enforce (the default) or shadow</code></pre>
   <div class="table-wrap"><table class="std wrap">
     <thead><tr><th>What you see</th><th>What to do</th></tr></thead>
     <tbody>
-      <tr><td>A site is blocked that shouldn't be</td><td>Press <b>Why?</b> in the query log to see which list and line blocked it, then <b>Make a quick rule</b> to allow it. For a lasting fix, add it to an allow list, or drop a list that keeps over-blocking.</td></tr>
+      <tr><td>A site is blocked that shouldn't be</td><td>Press <b>Allow</b> on the blocked row in the query log for a one-click allow rule, or press <b>Explain &amp; rule</b> to see which list and line blocked it and make a scoped quick rule. For a lasting fix, add it to an allow list, or drop a list that keeps over-blocking.</td></tr>
       <tr><td>A device still reaches a blocked site</td><td>Devices keep answers they already have for a few minutes. Mobile data, a VPN, a hard-coded DNS server, or a browser's own encrypted DNS go around Wayline: have your router block outgoing DNS (ports 53 and 853) to anything but Wayline.</td></tr>
       <tr><td>A rule for one device doesn't apply</td><td>Check who Explain says the device is. Give it a fixed address (a DHCP reservation), or turn off its private Wi-Fi address for your network.</td></tr>
       <tr><td>Nothing is blocked for a group</td><td>Its blocking may be paused: a paused group gets no blocks from lists, quick rules, or schedules. Pauses resume on their own. A pause is kept in each node's memory, so a node that restarts blocks again while the others are still paused.</td></tr>

@@ -91,7 +91,7 @@ kubectl -n wayline get svc wayline-dns     # EXTERNAL-IP: hand this out in DHCP<
 
 <section id="ip">
   <h2>One IP for DNS, the web UI, and the cluster port</h2>
-  <p>With <code>externalTrafficPolicy: Local</code>, two Services can share an IP only if they select the same pods. In <code>mode: scaled</code> the DNS Service also selects the resolver pods, so don't give the API Service the DNS Service's IP with a sharing key: DNS would stop on that address. Let the DNS Service carry the other ports instead:</p>
+  <p>With <code>externalTrafficPolicy: Local</code>, two Services can share an IP only if they select the same pods. In <code>mode: scaled</code> the DNS Service also selects the resolver pods, so don't give the API Service the DNS Service's IP with a sharing key: DNS would stop on that address. Let the DNS Service carry the other ports instead (requires <code>service.dns.includeController: true</code>, the default):</p>
 <pre><code>service:
   dns:
     alsoServe:
@@ -134,6 +134,7 @@ config: |
 resolvers:
   replicas: 3</code></pre>
   <ul>
+    <li><b>Keep the controller off the DNS Service:</b> by default, DNS queries go to the controller and every resolver pod. Set <code>service.dns.includeController: false</code> to select only the resolver pods (<code>app.kubernetes.io/component: resolver</code>) so the controller stays dedicated to the web UI, API, filter lists, and storage. It has no effect in <code>mode: allInOne</code>, and is refused with <code>service.dns.alsoServe.api</code>/<code>.cluster</code> or with a <code>Deployment</code> of <code>resolvers.replicas: 0</code>.</li>
     <li><b>Spread them:</b> with <code>externalTrafficPolicy: Local</code>, each Kubernetes node sends queries only to its own pods. Use <code>resolvers.affinity</code> (podAntiAffinity on <code>app.kubernetes.io/component: resolver</code>) to put them on different nodes. The Cluster page's <b>Load balance</b> check flags a pod taking more than twice its share.</li>
     <li><b>The resolver pods' site:</b> <code>resolvers.site</code> takes a fixed <code>value</code> or a <code>valueFrom</code> read for each pod, as a container's environment variable does: <code>fieldRef: { fieldPath: spec.nodeName }</code> makes each node its own site, <code>fieldRef: { fieldPath: "metadata.labels['topology.kubernetes.io/zone']" }</code> gives every node of a zone the zone's site (Kubernetes 1.35 copies the node's zone label onto the pod). The controller keeps <code>cluster.site</code>. Groups with <code>nodes = ["site:&lt;name&gt;"]</code> follow the site of the pod that answers. A pod's site also decides its canary and <code>scope=site:</code> matches, a shipped log's <code>to</code>, and the <code>site</code> label of its alerts and metrics. A <code>valueFrom</code> that resolves to nothing falls back to <code>value</code>, else <code>cluster.site</code> (health reason <code>site_empty</code>), or, with <code>required: true</code>, keeps the pod from becoming ready.</li>
     <li><b>Each pod has its own cache and rate limits.</b> A new pod starts cold, and a client spread over three pods can send three times the per-client limit.</li>
@@ -156,9 +157,9 @@ service:
     <li><b>Which nodes:</b> every node that <code>resolvers.nodeSelector</code>, <code>resolvers.affinity</code> and <code>resolvers.tolerations</code> allow. Control-plane nodes usually need a toleration. <code>resolvers.replicas</code> is not used. Leave out a required podAntiAffinity between resolver pods: it would leave a rollout's new pod pending.</li>
     <li><b>The same pods:</b> they join the controller and are selected by the DNS Service exactly as a Deployment's pods are. They are not on the host network, so a namespace under the <code>restricted</code> Pod Security Standard can run them.</li>
     <li><b>An address per site:</b> with <code>externalTrafficPolicy: Local</code>, each node answers with its own pods and devices keep their addresses. For one address per site, add a LoadBalancer Service of your own for each site, with the selector of the chart's DNS Service and <code>externalTrafficPolicy: Local</code>, announced from that site's nodes only.</li>
-    <li><b>Rollouts, the new pod first:</b> a rollout goes one node at a time, and the node's new pod starts and joins before the old one stops, so every node has a ready resolver pod throughout. A node runs two resolver pods for a few seconds.</li>
+    <li><b>Rollouts, the new pod first:</b> a rollout goes one node at a time, and the node's new pod starts and joins before the old one stops, so every node has a ready resolver pod throughout. A node runs two resolver pods for a few seconds. With <code>kubernetes.enabled</code>, a new pod reports ready once it has the workload table (<code>/readyz</code> says <code>workloads_pending</code> meanwhile, 30 seconds at most).</li>
     <li><b>Node maintenance:</b> <code>kubectl drain --ignore-daemonsets</code> leaves DaemonSet pods in place; put the node's pod in maintenance, or label the node out of <code>resolvers.nodeSelector</code>, to take its DNS away first.</li>
-    <li><b>Changing the kind of an installed release:</b> Helm deletes the one object and creates the other, so for a moment only the controller answers DNS.</li>
+    <li><b>Changing the kind of an installed release:</b> Helm deletes the one object and creates the other, so for a moment only the controller answers DNS — or, with <code>service.dns.includeController: false</code>, the DNS Service briefly has no endpoints until the new resolver pods start and join.</li>
   </ul>
   <p class="muted">More in <a href="https://github.com/miguellzzz72-source/wayline/blob/main/docs/running/kubernetes.md#scaling-in-kubernetes">Scaling in Kubernetes</a>.</p>
 </section>

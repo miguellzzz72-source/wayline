@@ -169,6 +169,22 @@ impl wayline_git::Transport for Https {
             self.send(req, body).await
         })
     }
+    // REQ: CLU-003 (ADR-253) — inflating and resolving a pack is CPU work: it runs on a thread
+    // for blocking work, so a large pack never holds up the tasks on a runtime worker.
+    fn read_pack(
+        &self,
+        pack: Vec<u8>,
+        budget: wayline_git::pack::Budget,
+    ) -> wayline_git::BoxFut<
+        '_,
+        Result<std::collections::HashMap<String, wayline_git::pack::Object>, String>,
+    > {
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || wayline_git::pack::read_within(&pack, budget))
+                .await
+                .map_err(|e| format!("reading the pack failed: {e}"))?
+        })
+    }
 }
 
 /// `Authorization` from a credentials file: `user:password`, or a bare token (GitHub's
@@ -428,8 +444,8 @@ pub(crate) fn webhook_ok(cfg: &Config, signature: Option<&str>, body: &[u8]) -> 
         *b = u8::from_str_radix(sig.get(i * 2..i * 2 + 2).unwrap_or("zz"), 16)
             .map_err(|_| "bad signature")?;
     }
-    let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, secret.trim().as_bytes());
-    ring::hmac::verify(&key, body, &want).map_err(|_| "the signature doesn't match".to_owned())
+    let key = aws_lc_rs::hmac::Key::new(aws_lc_rs::hmac::HMAC_SHA256, secret.trim().as_bytes());
+    aws_lc_rs::hmac::verify(&key, body, &want).map_err(|_| "the signature doesn't match".to_owned())
 }
 
 #[cfg(test)]
@@ -485,8 +501,8 @@ mod tests {
                 wayline_config::SafeString::new(secret.to_string_lossy().into_owned()).unwrap(),
             ),
         });
-        let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, b"s3cret");
-        let tag = ring::hmac::sign(&key, b"{}");
+        let key = aws_lc_rs::hmac::Key::new(aws_lc_rs::hmac::HMAC_SHA256, b"s3cret");
+        let tag = aws_lc_rs::hmac::sign(&key, b"{}");
         let hex = tag.as_ref().iter().fold(String::new(), |mut s, b| {
             use std::fmt::Write as _;
             let _ = write!(s, "{b:02x}");
@@ -495,5 +511,33 @@ mod tests {
         assert!(webhook_ok(&cfg, Some(&format!("sha256={hex}")), b"{}").is_ok());
         assert!(webhook_ok(&cfg, Some(&format!("sha256={hex}")), b"{\"x\":1}").is_err());
         assert!(webhook_ok(&cfg, None, b"{}").is_err());
+    }
+
+    /// REQ: CLU-003, NFR-005 — known answer: the documented `X-Hub-Signature-256` example (secret
+    /// `It's a Secret to Everybody`, body `Hello, World!`), computed outside this project.
+    #[test]
+    fn clu_003_webhook_signature_known_answer() {
+        let tmp = tempfile::tempdir().unwrap();
+        let secret = tmp.path().join("hook");
+        std::fs::write(&secret, "It's a Secret to Everybody\n").unwrap();
+        let mut cfg = Config::default();
+        cfg.cluster.git = Some(GitSourceConfig {
+            repo: "https://example.com/r".into(),
+            git_ref: "main".into(),
+            path: "t.toml".into(),
+            credentials_file: None,
+            poll_secs: 60,
+            require_signed: false,
+            allowed_signers_file: None,
+            allow_rewind: false,
+            max_bytes: wayline_config::ByteSize::mib(1),
+            webhook_secret_file: Some(
+                wayline_config::SafeString::new(secret.to_string_lossy().into_owned()).unwrap(),
+            ),
+        });
+        let sig = "sha256=757107ea0eb2509fc211221cce984b8a37570b6d7586c22c46f4379c8b043e17";
+        assert!(webhook_ok(&cfg, Some(sig), b"Hello, World!").is_ok());
+        assert!(webhook_ok(&cfg, Some(sig), b"Hello, World?").is_err());
+        assert!(webhook_ok(&cfg, Some(&sig.replace("7571", "7572")), b"Hello, World!").is_err());
     }
 }

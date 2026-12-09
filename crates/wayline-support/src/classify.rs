@@ -79,6 +79,7 @@ const TABLE: &[(&str, Class)] = &[
     ("client[].groups[]", Name(C::Group)),
     ("client[].match[]", NameOrAddress(C::Device)),
     ("client[].name", Name(C::Device)),
+    ("clients.dhcp_push_sources[]", Plain),
     ("clients.infrastructure[]", Scan),
     ("clients.trust_edns_ecs_from[]", Scan),
     ("clients.trust_edns_mac_from[]", Scan),
@@ -208,6 +209,8 @@ const TABLE: &[(&str, Class)] = &[
     ("telemetry.sink[].token_scheme", Plain),
     ("telemetry.sink[].url", Url),
     ("updates.index_url", Url),
+    // REQ: OPS-004, FLT-004 (ADR-240) — outbound proxy URL; credentials removed, host pseudonymized.
+    ("outbound.proxy", Url),
     ("upstream[].args[]", Secret),
     ("upstream[].bootstrap[]", Scan),
     ("upstream[].ecs", Scan),

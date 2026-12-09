@@ -1891,6 +1891,13 @@ pub(crate) async fn serve(files: Vec<PathBuf>, cfg: Config) -> io::Result<()> {
     } else {
         crate::replication::managed_base(&own_files).map(Arc::new)
     };
+    // REQ: UPS-011, CLU-003 (ADR-251) — what this node holds as received when it runs less of it.
+    let received_shared = if files_unread {
+        None
+    } else {
+        crate::replication::effective_and_received(&own_files).1
+    };
+    let running_config = Arc::new(cfg.clone());
     let sources = Arc::new(http::Sources {
         metrics: Arc::clone(&pipeline.metrics),
         cache: Arc::clone(&cache),
@@ -1907,10 +1914,13 @@ pub(crate) async fn serve(files: Vec<PathBuf>, cfg: Config) -> io::Result<()> {
         ))),
         rollout: Arc::default(),
         started: std::time::Instant::now(),
-        allowed: cfg.access.allowed_networks.clone(),
         lists: ArcSwapOption::empty(),
         qlog: qlog_stats,
-        config: ArcSwap::from_pointee(cfg.clone()),
+        config: ArcSwap::new(Arc::clone(&running_config)),
+        running: ArcSwapOption::from_pointee(crate::http::Running {
+            config: running_config,
+            received_shared,
+        }),
         file_config: ArcSwap::from_pointee(own_files),
         managed_base: ArcSwapOption::new(managed_base),
         files_unread: std::sync::atomic::AtomicBool::new(files_unread),
@@ -2064,11 +2074,11 @@ pub(crate) async fn serve(files: Vec<PathBuf>, cfg: Config) -> io::Result<()> {
     crate::drill::spawn(Arc::clone(&sources), http_stopped.clone());
     // REQ: CLU-011 (T8.1) — warm the cache from the cluster's hot names.
     tokio::spawn(crate::warm::run(Arc::clone(&sources), http_stopped.clone()));
-    // REQ: OPS-004 (ADR-046) — a daily check of the signed release index (off: nothing leaves).
+    // REQ: OPS-004 (ADR-046, ADR-240) — a daily check of the signed release index (off: nothing leaves).
+    let update_sources = Arc::clone(&sources);
     tokio::spawn(crate::updates::run(
         Arc::clone(&sources.update),
-        cfg.updates.check,
-        cfg.updates.index_url.as_ref().map(ToString::to_string),
+        move || update_sources.config.load_full(),
         http_stopped.clone(),
     ));
     start_http(&cfg, &sources, &http_stopped).await?;
@@ -2097,13 +2107,19 @@ pub(crate) async fn serve(files: Vec<PathBuf>, cfg: Config) -> io::Result<()> {
     if let Some(c) = &sources.cluster
         && cfg.cluster.ephemeral
     {
-        let (c, readiness) = (Arc::clone(c), Arc::clone(&readiness));
+        let (c, readiness, sources) = (Arc::clone(c), Arc::clone(&readiness), Arc::clone(&sources));
         tokio::spawn(async move {
             while c.sync_status().applied_ms == 0 {
                 tokio::time::sleep(Duration::from_millis(200)).await;
             }
-            info!("cluster configuration applied: ready");
+            info!("cluster configuration applied");
+            // REQ: FLT-017 (ADR-249) — with `[kubernetes]` on (the configuration applied says),
+            // ready once the workload table is in too, or after a bounded wait.
+            let waits = crate::kubernetes::hold_for_table(&sources);
             readiness.set_synced();
+            if waits {
+                crate::kubernetes::await_table(&sources).await;
+            }
         });
     }
 
@@ -2348,7 +2364,7 @@ async fn reload(
         error!("reload failed: configuration invalid; still serving the previous configuration");
         return false;
     };
-    let new = crate::replication::effective(&file);
+    let (new, received) = crate::replication::effective_and_received(&file);
     // Unchanged upstream config keeps the running router: its health state, pooled
     // connections, and bootstrap cache survive the reload (T2.7).
     let same_upstreams = current.upstream == new.upstream
@@ -2445,7 +2461,9 @@ async fn reload(
     sources
         .files_unread
         .store(false, std::sync::atomic::Ordering::Release);
-    sources.config.store(Arc::new(new.clone()));
+    // REQ: UPS-011, CLU-003 (ADR-251) — what the node runs and the shared part it received go in
+    // as one value, so the publisher never reads one without the other.
+    sources.set_running(Arc::new(new.clone()), received);
     *current = new;
     // REQ: FLT-017 — a `[[kubernetes.map]]` rule or a group change reaches the workload table
     // before the next query, not on the watcher's next tick.

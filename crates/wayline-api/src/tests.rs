@@ -37,6 +37,24 @@ impl Backend for Fake {
     fn now_unix_seconds(&self) -> u64 {
         NOW
     }
+    fn dhcp_leases_push(
+        &self,
+        push: crate::model::DhcpLeasePush,
+    ) -> Result<crate::model::DhcpLeasePushed, Problem> {
+        self.seen
+            .lock()
+            .unwrap()
+            .push(format!("dhcp_push {}", push.source));
+        Ok(crate::model::DhcpLeasePushed {
+            accepted: push.leases.len(),
+            source: push.source,
+            skipped_expired: 0,
+            skipped_unusable: 0,
+            identifies: false,
+            // The first push of a source differs from nothing; a repeat does not.
+            changed: !push.leases.is_empty(),
+        })
+    }
     // REQ: FLT-017 — the map rule writes reach the backend as managed writes.
     fn write_managed(
         &self,
@@ -215,6 +233,7 @@ impl Backend for Fake {
             proto: "udp".into(),
             list: None,
             rule: None,
+            upstream: None,
             total_ms: 30.0,
             upstream_ms: 29.0,
             response_bytes: 60,
@@ -258,6 +277,7 @@ impl Backend for Fake {
             proto: "udp".into(),
             list: Some("ads".into()),
             rule: Some("domain".into()),
+            upstream: None,
             total_ms: 0.1,
             upstream_ms: 0.0,
             response_bytes: 60,
@@ -296,6 +316,7 @@ impl Backend for Fake {
             paused_until_unix_seconds: None,
             filter: None,
             route: None,
+            records: Vec::new(),
             notes: Vec::new(),
         })
     }
@@ -350,6 +371,12 @@ impl Backend for Fake {
     }
     fn upstreams(&self) -> Vec<UpstreamInfo> {
         Vec::new()
+    }
+    fn backup(&self) -> Result<(String, Vec<u8>), Problem> {
+        Ok((
+            "wayline-node-1-20261208T000000Z.ttbk".into(),
+            b"TTBK".to_vec(),
+        ))
     }
     fn support_package(
         &self,
@@ -1825,6 +1852,29 @@ async fn api_002_suggested_lists_cover_the_installer_and_oisd_big() {
     );
 }
 
+#[test]
+fn ops_004_outbound_proxy_url_and_diff_redaction() {
+    assert_eq!(
+        crate::redact_proxy_url("http://alice:s3cret@proxy.example:3128"),
+        "http://***@proxy.example:3128"
+    );
+    assert_eq!(
+        crate::redact_proxy_url("socks5://u:p@ss@[::1]:1080"),
+        "socks5://***@[::1]:1080"
+    );
+    assert_eq!(
+        crate::redact_proxy_url("http://proxy.example:3128"),
+        "http://proxy.example:3128"
+    );
+    let mut ops = vec![
+        serde_json::json!({ "op": "replace", "path": "/outbound/proxy", "value": "http://alice:s3cret@proxy.example:3128" }),
+        serde_json::json!({ "op": "add", "path": "/outbound", "value": { "proxy": "socks5://bob:pw@127.0.0.1:1080" } }),
+    ];
+    crate::mask_outbound_diff(&mut ops);
+    assert_eq!(ops[0]["value"], "http://***@proxy.example:3128");
+    assert_eq!(ops[1]["value"]["proxy"], "socks5://***@127.0.0.1:1080");
+}
+
 // REQ: OBS-003, API-001 (ADR-229) — the route's documentation lists the 404 that its `client` text
 // says, and the page says (`clientUnresolved`) what the 404 is made from.
 #[tokio::test]
@@ -1882,8 +1932,8 @@ async fn api_001_openapi_is_served_and_documents_every_route() {
     // /nodes/{id}/update; 120 with FLT-004's /lists/{name}/check and /lists/{name}/refresh.
     // 121 with OBS-045's /health/overview; 123 with DNS-001 (ADR-236)'s /system/interfaces and
     // /listen-interfaces/default.
-    // 124 with API-002's /presets/lists.
-    assert_eq!(paths.len(), 124);
+    // 124 with API-002's /presets/lists; 125 with OPS-004 (ADR-240)'s /outbound-proxy/default.
+    assert_eq!(paths.len(), 125);
     for (path, ops) in paths {
         for (method, op) in ops.as_object().unwrap() {
             // AGT-001: every operation has a summary and a description for agents.
@@ -2136,9 +2186,11 @@ async fn api_003_http_sign_in_csrf_tokens_and_roles() {
         (s, v["items"].as_array().map(Vec::len)),
         (StatusCode::OK, Some(2))
     );
+    // REQ: API-003 (T38.4, ADR-254) — changes to users come from the admin's signed-in session
+    // (the token is refused: `api_003_user_management_requires_a_signed_in_session`).
     let (s, _, v) = send(
         &app,
-        admin(
+        app.signed_in(
             "PATCH",
             "/api/v1/users/1",
             serde_json::json!({"role": "viewer"}),
@@ -2149,14 +2201,14 @@ async fn api_003_http_sign_in_csrf_tokens_and_roles() {
         (s, v["code"].as_str()),
         (StatusCode::CONFLICT, Some("conflict"))
     );
-    let (s, _, v) = send(&app, admin("POST", "/api/v1/users", serde_json::json!({"username": "ana", "password": "another long password", "role": "viewer"}))).await;
+    let (s, _, v) = send(&app, app.signed_in("POST", "/api/v1/users", serde_json::json!({"username": "ana", "password": "another long password", "role": "viewer"}))).await;
     assert_eq!(
         (s, v["code"].as_str()),
         (StatusCode::CONFLICT, Some("conflict"))
     );
     let (s, _, v) = send(
         &app,
-        admin(
+        app.signed_in(
             "POST",
             "/api/v1/users",
             serde_json::json!({"username": "bob"}),
@@ -2171,7 +2223,7 @@ async fn api_003_http_sign_in_csrf_tokens_and_roles() {
     // Disabling ana ends her session.
     let (s, _, _) = send(
         &app,
-        admin(
+        app.signed_in(
             "PATCH",
             "/api/v1/users/2",
             serde_json::json!({"disabled": true}),
@@ -2315,33 +2367,27 @@ async fn obs_008_live_tail_streams_server_sent_events() {
     );
 }
 
-/// API-006, AGT-005: changes are audited with who (token and owner), from where, why, and
-/// what changed; the chain verifies; only admins read it.
+/// API-006, AGT-005: changes are audited with who, from where, why, and what changed (this test
+/// makes its user changes from a signed-in session; the token and agent actor formats are asserted
+/// in other tests); the chain verifies; only admins read it.
 #[tokio::test]
 #[allow(clippy::too_many_lines)] // one story: changes, reading, verifying, paging, access
 async fn api_006_changes_are_audited_and_the_chain_verifies() {
     let (app, _) = app();
-    let req = |method: &str, uri: &str, body: serde_json::Value, reason: Option<&str>| {
-        let mut b = Request::builder()
-            .method(method)
-            .uri(uri)
-            .header("authorization", format!("Bearer {}", app.bearer))
-            .header("content-type", "application/json");
-        if let Some(r) = reason {
-            b = b.header("x-wayline-reason", r);
-        }
-        b.body(Body::from(body.to_string())).unwrap()
-    };
-    let (s, _, v) = send(&app, req("POST", "/api/v1/users", serde_json::json!({"username": "ana", "password": "another long password", "role": "viewer"}), Some("new family member"))).await;
+    // REQ: API-003 (T38.4, ADR-254) — user changes come from the admin's signed-in session.
+    let mut create = app.signed_in("POST", "/api/v1/users", serde_json::json!({"username": "ana", "password": "another long password", "role": "viewer"}));
+    create
+        .headers_mut()
+        .insert("x-wayline-reason", "new family member".parse().unwrap());
+    let (s, _, v) = send(&app, create).await;
     assert_eq!(s, StatusCode::CREATED, "{v}");
     let id = v["id"].as_i64().unwrap();
     let (s, _, _) = send(
         &app,
-        req(
+        app.signed_in(
             "PATCH",
             &format!("/api/v1/users/{id}"),
             serde_json::json!({"role": "operator", "password": "a different password"}),
-            None,
         ),
     )
     .await;
@@ -2380,10 +2426,10 @@ async fn api_006_changes_are_audited_and_the_chain_verifies() {
         ["token.revoke", "token.create", "user.update", "user.create"]
     );
     let create = &items[3];
-    assert_eq!(create["actor"], "token:tests (owner: root)");
+    assert_eq!(create["actor"], "root");
     assert_eq!(
         (create["actorKind"].as_str(), create["target"].as_str()),
-        (Some("token"), Some("ana"))
+        (Some("session"), Some("ana"))
     );
     assert_eq!(create["reason"], "new family member");
     assert_eq!(create["detail"]["role"], "viewer");
@@ -3639,6 +3685,259 @@ async fn api_003_account_changes_need_a_signed_in_session() {
         (StatusCode::TOO_MANY_REQUESTS, Some("rate_limited")),
         "locked, even with the right password: {v}"
     );
+}
+
+// REQ: API-003 (T38.4, ADR-254) — adding, changing and removing a user needs a signed-in
+// session, like the other account changes: an API token (even an admin's) and HTTP Basic get
+// the same 403, nothing changes, and reading the list stays open to an admin token.
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // one story: token, Basic, session
+async fn api_003_user_management_requires_a_signed_in_session() {
+    type Make<'a> = &'a dyn Fn(&str, &str, serde_json::Value) -> Request<Body>;
+    let (app, _) = app();
+    let ana = app
+        .auth
+        .create_user(
+            "ana",
+            "another long password",
+            auth::Role::Viewer,
+            false,
+            NOW,
+        )
+        .unwrap();
+    app.auth
+        .create_user(
+            "basic",
+            "correct horse battery",
+            auth::Role::Admin,
+            true,
+            NOW,
+        )
+        .unwrap();
+    let bearer = |method: &str, uri: &str, body: serde_json::Value| {
+        Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("authorization", format!("Bearer {}", app.bearer))
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap()
+    };
+    // HTTP Basic from a TLS terminator on this host (the way the forwarded-proto test reaches
+    // the Basic path): `basic:correct horse battery`.
+    let basic = |method: &str, uri: &str, body: serde_json::Value| {
+        let mut req = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(
+                "authorization",
+                "Basic YmFzaWM6Y29ycmVjdCBob3JzZSBiYXR0ZXJ5",
+            )
+            .header("x-forwarded-proto", "https")
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        req.extensions_mut()
+            .insert(axum::extract::ConnectInfo(std::net::SocketAddr::from((
+                [127, 0, 0, 1],
+                40_000,
+            ))));
+        req
+    };
+    let one = format!("/api/v1/users/{}", ana.id);
+    let writes = [
+        (
+            "POST",
+            "/api/v1/users".to_owned(),
+            serde_json::json!({"username": "eve", "password": "another long password",
+                "role": "admin"}),
+        ),
+        (
+            "PATCH",
+            one.clone(),
+            serde_json::json!({"role": "admin", "password": "a brand new password",
+                "resetTotp": true}),
+        ),
+        ("DELETE", one, serde_json::Value::Null),
+    ];
+    for (who, make) in [("token", &bearer as Make), ("basic", &basic as Make)] {
+        for (method, uri, body) in &writes {
+            let (s, _, v) = send(&app, make(method, uri, body.clone())).await;
+            assert_eq!(s, StatusCode::FORBIDDEN, "{who} {method} {uri}: {v}");
+            assert!(
+                v["detail"].as_str().unwrap().contains("signed-in session"),
+                "{who} {method} {uri}: {v}"
+            );
+        }
+    }
+    // Nothing changed.
+    assert_eq!(
+        app.auth.state().users().unwrap().len(),
+        3,
+        "no user was added or removed"
+    );
+    let after = app.auth.state().user(ana.id).unwrap().unwrap();
+    assert_eq!(
+        (after.role.as_str(), after.password_hash.as_str()),
+        ("viewer", ana.password_hash.as_str())
+    );
+
+    // Reading the list is still open to an admin token.
+    let (s, _, v) = send(
+        &app,
+        bearer("GET", "/api/v1/users", serde_json::Value::Null),
+    )
+    .await;
+    assert_eq!(
+        (s, v["items"].as_array().map(Vec::len)),
+        (StatusCode::OK, Some(3)),
+        "{v}"
+    );
+
+    // The signed-in session can add, change and remove.
+    let (s, _, v) = send(
+        &app,
+        app.signed_in("POST", "/api/v1/users", writes[0].2.clone()),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    let eve = v["id"].as_i64().unwrap();
+    let (s, _, v) = send(
+        &app,
+        app.signed_in(
+            "PATCH",
+            &format!("/api/v1/users/{eve}"),
+            serde_json::json!({"role": "operator"}),
+        ),
+    )
+    .await;
+    assert_eq!(
+        (s, v["role"].as_str()),
+        (StatusCode::OK, Some("operator")),
+        "{v}"
+    );
+    let (s, _, v) = send(
+        &app,
+        app.signed_in(
+            "DELETE",
+            &format!("/api/v1/users/{eve}"),
+            serde_json::Value::Null,
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "{v}");
+}
+
+// REQ: API-003, API-007 (T38.7, ADR-256) — a backup holds the user database, so downloading one
+// needs a signed-in session, like the other account changes: an API token (even an admin's) and
+// HTTP Basic get a 403 and no body, a signed-in admin gets the file (a plain GET, as the web UI
+// link sends it, with no CSRF header), and a signed-in viewer is refused as before. Nothing is
+// recorded for a refused request.
+#[tokio::test]
+async fn api_003_a_backup_download_requires_a_signed_in_session() {
+    let (app, _) = app();
+    app.auth
+        .create_user(
+            "basic",
+            "correct horse battery",
+            auth::Role::Admin,
+            true,
+            NOW,
+        )
+        .unwrap();
+    let vic = app
+        .auth
+        .create_user("vic", "a viewer password", auth::Role::Viewer, false, NOW)
+        .unwrap();
+    let uri = "/api/v1/backup";
+    let audited = |app: &TestApp| {
+        app.auth
+            .state()
+            .audit_page(None, 20, Some("backup.create"), None)
+            .unwrap()
+            .len()
+    };
+
+    // An admin API token.
+    let (s, _, v) = send(
+        &app,
+        Request::get(uri)
+            .header("authorization", format!("Bearer {}", app.bearer))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "token: {v}");
+    assert!(
+        v["detail"].as_str().unwrap().contains("signed-in session"),
+        "{v}"
+    );
+    assert!(
+        v["hint"]
+            .as_str()
+            .unwrap()
+            .contains("wayline backup create")
+    );
+
+    // HTTP Basic from a TLS terminator on this host (`basic:correct horse battery`).
+    let mut req = Request::get(uri)
+        .header(
+            "authorization",
+            "Basic YmFzaWM6Y29ycmVjdCBob3JzZSBiYXR0ZXJ5",
+        )
+        .header("x-forwarded-proto", "https")
+        .body(Body::empty())
+        .unwrap();
+    req.extensions_mut()
+        .insert(axum::extract::ConnectInfo(std::net::SocketAddr::from((
+            [127, 0, 0, 1],
+            40_000,
+        ))));
+    let (s, _, v) = send(&app, req).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "basic: {v}");
+    assert!(
+        v["detail"].as_str().unwrap().contains("signed-in session"),
+        "{v}"
+    );
+    assert_eq!(audited(&app), 0, "a refused request makes no backup");
+
+    // A viewer's session: refused as before (the role).
+    let (cookie, _) = app.session_for(&vic);
+    let (s, _, v) = send(
+        &app,
+        Request::get(uri)
+            .header("cookie", cookie)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "viewer session: {v}");
+    assert_eq!(audited(&app), 0);
+
+    // The admin's session: the file, as an attachment.
+    let resp = app
+        .router
+        .clone()
+        .oneshot(
+            Request::get(uri)
+                .header("cookie", &app.cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(
+        resp.headers()["content-disposition"]
+            .to_str()
+            .unwrap()
+            .starts_with("attachment; filename=\"wayline-node-1-")
+    );
+    let body = axum::body::to_bytes(resp.into_body(), 1 << 20)
+        .await
+        .unwrap();
+    assert_eq!(&body[..], b"TTBK");
+    assert_eq!(audited(&app), 1, "the download is audited");
 }
 
 // REQ: FLT-017 — the workload routes: off by default (409 with a hint), the status, and a map
@@ -5013,6 +5312,7 @@ fn api_001_a_query_row_names_by_client_id_only_when_true() {
         proto: "doh".into(),
         list: None,
         rule: None,
+        upstream: None,
         total_ms: 1.0,
         upstream_ms: 0.5,
         response_bytes: 60,
@@ -5027,6 +5327,43 @@ fn api_001_a_query_row_names_by_client_id_only_when_true() {
     assert!(!older.by_client_id, "a peer's row without the field");
     let newer: QueryRow = serde_json::from_value(on).unwrap();
     assert!(newer.by_client_id);
+}
+
+// REQ: OBS-001, OBS-003 (ADR-244) — `upstream` is omitted when absent and roundtrips across nodes.
+#[test]
+fn obs_003_query_row_upstream_is_omitted_when_none_and_roundtrips() {
+    use crate::model::QueryRow;
+    let mut row = QueryRow {
+        time: "2026-10-04T12:00:00.000Z".into(),
+        ts_unix_micros: 1_791_072_000_000_000,
+        client: "10.0.0.1".into(),
+        client_name: None,
+        by_client_id: false,
+        group: None,
+        name: "example.com".into(),
+        qtype: "A".into(),
+        status: "forwarded".into(),
+        rcode: Some("NOERROR".into()),
+        proto: "udp".into(),
+        list: None,
+        rule: None,
+        upstream: None,
+        total_ms: 1.0,
+        upstream_ms: 0.5,
+        response_bytes: 60,
+        answers: 1,
+        node: None,
+    };
+    let absent = serde_json::to_value(&row).unwrap();
+    assert!(absent.get("upstream").is_none(), "{absent}");
+    let back: QueryRow = serde_json::from_value(absent).unwrap();
+    assert_eq!(back.upstream, None);
+
+    row.upstream = Some("cloudflare".into());
+    let present = serde_json::to_value(&row).unwrap();
+    assert_eq!(present["upstream"], "cloudflare", "{present}");
+    let back: QueryRow = serde_json::from_value(present).unwrap();
+    assert_eq!(back.upstream.as_deref(), Some("cloudflare"));
 }
 
 // REQ: OBS-040, OBS-045 (ADR-225) — the Service health overview's tests, in their own file.
@@ -5182,4 +5519,230 @@ fn agt_001_plan_update_group_takes_nodes_and_explain_a_site() {
     )
     .unwrap();
     assert!(calls[0].1.contains("site=home2"), "{calls:?}");
+}
+
+/// `POST /api/v1/dhcp/leases` with `bearer` (none: unauthenticated) and a raw body.
+fn dhcp_push(bearer: Option<&str>, body: &str) -> Request<Body> {
+    let mut r = Request::post("/api/v1/dhcp/leases").header("content-type", "application/json");
+    if let Some(b) = bearer {
+        r = r.header("authorization", format!("Bearer {b}"));
+    }
+    r.body(Body::from(body.to_owned())).unwrap()
+}
+
+// REQ: T8.2, API-010 (ADR-248) — pushing leases needs the operator role (a viewer, an agent
+// without the `dhcp:push` scope and a caller with no credentials are refused), reaches the
+// backend, is audited as `dhcp.push` only when it changed the set, and a body that isn't valid
+// JSON, names an unknown field or is over the limit is a 400.
+#[tokio::test]
+async fn api_010_dhcp_lease_push_is_for_operators_and_audited() {
+    let (app, fake) = app();
+    let good =
+        r#"{"source":"dnsmasq-main","leases":[{"mac":"aa:bb:cc:dd:ee:ff","ip":"192.168.1.20"}]}"#;
+    let viewer = user_token(&app, "vic", auth::Role::Viewer);
+    let operator = user_token(&app, "olga", auth::Role::Operator);
+    let agent = agent_token(
+        &app,
+        "pusher",
+        &["config:write:*", "ops:cache", "config:read"],
+    )
+    .await;
+
+    let (s, _, _) = send(&app, dhcp_push(None, good)).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+    let (s, _, _) = send(&app, dhcp_push(Some(&viewer), good)).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "a viewer can't");
+    let (s, _, _) = send(&app, dhcp_push(Some(&agent), good)).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "no agent scope names the path");
+    assert!(
+        fake.seen.lock().unwrap().is_empty(),
+        "refused calls never reach the backend"
+    );
+
+    for bad in [
+        "{not json",
+        r#"{"source":"x","leases":[],"extra":1}"#,
+        r#"{"source":"x","leases":[{"mac":"aa:bb:cc:dd:ee:ff","ip":"1.2.3.4","bogus":1}]}"#,
+        r#"{"leases":[]}"#,
+    ] {
+        let (s, _, v) = send(&app, dhcp_push(Some(&operator), bad)).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{bad}: {v}");
+    }
+    assert!(fake.seen.lock().unwrap().is_empty());
+
+    let (s, _, v) = send(&app, dhcp_push(Some(&operator), good)).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(
+        (
+            v["source"].as_str(),
+            v["accepted"].as_u64(),
+            v["skippedExpired"].as_u64()
+        ),
+        (Some("dnsmasq-main"), Some(1), Some(0))
+    );
+    assert_eq!(*fake.seen.lock().unwrap(), ["dhcp_push dnsmasq-main"]);
+    let audit = app
+        .auth
+        .state()
+        .audit_page(None, 10, Some("dhcp.push"), None)
+        .unwrap();
+    assert_eq!(audit.len(), 1, "{audit:?}");
+    assert_eq!(audit[0].target, "dnsmasq-main");
+    assert!(audit[0].detail.contains("\"accepted\":1"), "{audit:?}");
+    assert!(
+        audit[0].detail.contains("\"identifies\":false"),
+        "{audit:?}"
+    );
+
+    // One byte over the body limit is a 400 and never reaches the backend.
+    let before = fake.seen.lock().unwrap().len();
+    let pad = " ".repeat(crate::dhcp_api::MAX_PUSH_BODY);
+    let (s, _, v) = send(&app, dhcp_push(Some(&operator), &format!("{good}{pad}"))).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    assert_eq!(fake.seen.lock().unwrap().len(), before);
+}
+
+// REQ: T8.2, API-010, AGT-004 (ADR-248) — a token that holds only `dhcp:push` pushes (with a reason),
+// is attributed as `agent:<name>` in the audit log, a push that does not change the set is not
+// audited, and the same token is refused on every other route it tries, a push with no reason, and
+// when agents are switched off. A user's `write` token or an operator's session still pushes.
+#[tokio::test]
+async fn agt_004_the_dhcp_push_scope_pushes_and_nothing_else() {
+    let (app, fake) = app();
+    let good =
+        r#"{"source":"dnsmasq-main","leases":[{"mac":"aa:bb:cc:dd:ee:ff","ip":"192.168.1.20"}]}"#;
+    let pusher = agent_token(&app, "dhcp-host", &["dhcp:push"]).await;
+    let with_reason = |bearer: &str, why: Option<&str>| {
+        let mut r = Request::post("/api/v1/dhcp/leases")
+            .header("content-type", "application/json")
+            .header("authorization", format!("Bearer {bearer}"));
+        if let Some(w) = why {
+            r = r.header("x-wayline-reason", w);
+        }
+        r.body(Body::from(good.to_owned())).unwrap()
+    };
+    let (s, _, v) = send(&app, with_reason(&pusher, None)).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "an agent says why: {v}");
+    assert!(fake.seen.lock().unwrap().is_empty());
+    let (s, _, v) = send(&app, with_reason(&pusher, Some("lease event"))).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(*fake.seen.lock().unwrap(), ["dhcp_push dnsmasq-main"]);
+    let audit = app
+        .auth
+        .state()
+        .audit_page(None, 10, Some("dhcp.push"), None)
+        .unwrap();
+    assert_eq!(audit.len(), 1, "{audit:?}");
+    assert!(
+        audit[0].actor.starts_with("agent:dhcp-host (owner: "),
+        "{audit:?}"
+    );
+    assert_eq!(audit[0].actor_kind, "agent");
+    assert_eq!(audit[0].reason.as_deref(), Some("lease event"));
+    assert_eq!(audit[0].target, "dnsmasq-main");
+    // An empty push of a source that holds nothing changes nothing: no audit row.
+    let empty = |bearer: &str| {
+        Request::post("/api/v1/dhcp/leases")
+            .header("content-type", "application/json")
+            .header("authorization", format!("Bearer {bearer}"))
+            .header("x-wayline-reason", "lease event")
+            .body(Body::from(r#"{"source":"gone","leases":[]}"#.to_owned()))
+            .unwrap()
+    };
+    let (s, _, v) = send(&app, empty(&pusher)).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let audit = app
+        .auth
+        .state()
+        .audit_page(None, 10, Some("dhcp.push"), None)
+        .unwrap();
+    assert_eq!(
+        audit.len(),
+        1,
+        "an unchanged push is not audited: {audit:?}"
+    );
+
+    // Everything else is refused for this token, whatever its method.
+    for (method, uri) in [
+        ("GET", "/api/v1/stats/summary"),
+        ("GET", "/api/v1/queries"),
+        ("GET", "/api/v1/clients"),
+        ("GET", "/api/v1/dhcp/leases"),
+        ("GET", "/api/v1/config/entries"),
+        ("PUT", "/api/v1/clients/tv"),
+        ("PUT", "/api/v1/records/nas.lan"),
+        ("DELETE", "/api/v1/clients/tv"),
+        ("POST", "/api/v1/cache/flush"),
+        ("POST", "/api/v1/blocking/pause"),
+        ("POST", "/api/v1/cluster/promote"),
+        ("POST", "/api/v1/tokens"),
+        ("GET", "/api/v1/users"),
+    ] {
+        let r = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("authorization", format!("Bearer {pusher}"))
+            .header("content-type", "application/json")
+            .header("x-wayline-reason", "lease event")
+            .body(Body::from("{}"))
+            .unwrap();
+        let (s, _, v) = send(&app, r).await;
+        assert_eq!(s, StatusCode::FORBIDDEN, "{method} {uri}: {v}");
+    }
+
+    // Switched off with the agents.
+    app.auth.agents().set(false, 120);
+    let (s, _, v) = send(&app, with_reason(&pusher, Some("lease event"))).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{v}");
+    app.auth.agents().set(true, 120);
+}
+
+// REQ: AGT-001, T8.2 (ADR-248) — no MCP tool takes a lease push, and a token that holds only
+// `dhcp:push` runs none of the tools: each one is refused by the REST call behind it.
+#[tokio::test]
+async fn agt_001_no_mcp_tool_pushes_leases() {
+    let (app, _) = app();
+    let pusher = agent_token(&app, "dhcp-host", &["dhcp:push"]).await;
+    let req = |method: &str, params: serde_json::Value| {
+        Request::post("/mcp")
+            .header("authorization", format!("Bearer {pusher}"))
+            .header("content-type", "application/json")
+            .header("accept", "application/json, text/event-stream")
+            .body(Body::from(
+                serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params})
+                    .to_string(),
+            ))
+            .unwrap()
+    };
+    let (_, _, v) = send(&app, req("tools/list", serde_json::json!({}))).await;
+    let tools = v["result"]["tools"].as_array().unwrap();
+    assert!(tools.len() > 20, "{v}");
+    for t in tools {
+        let text = format!("{} {}", t["name"], t["description"]).to_lowercase();
+        assert!(
+            !text.contains("dhcp") && !text.contains("lease"),
+            "a tool that names the push: {}",
+            t["name"]
+        );
+    }
+    for t in tools {
+        let name = t["name"].as_str().unwrap();
+        let (_, _, v) = send(
+            &app,
+            req(
+                "tools/call",
+                serde_json::json!({"name": name, "arguments": {}}),
+            ),
+        )
+        .await;
+        // `list_plans` reads `GET /api/v1/plans`, which every agent may call (and shows it only
+        // its own plans); it is the one tool a token with any scope runs.
+        if name == "list_plans" {
+            continue;
+        }
+        assert!(
+            v["error"].is_object() || v["result"]["isError"] == true,
+            "{name} ran with only dhcp:push: {v}"
+        );
+    }
 }

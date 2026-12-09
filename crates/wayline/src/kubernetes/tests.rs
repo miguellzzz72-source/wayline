@@ -982,3 +982,493 @@ async fn flt_017_a_deployment_is_one_device() {
     .items;
     assert_eq!(new.len(), 300);
 }
+
+/// A peer's table as the watcher sends it: the fixture's pods, built at `built_s`.
+fn table_body(built_s: u64) -> Vec<u8> {
+    let mut m = Model::default();
+    m.pod_list(None, &fixture(), built_s);
+    let t = m
+        .build(
+            &KubernetesConfig::default(),
+            &|_: &str| true,
+            &mut HashSet::new(),
+            built_s,
+        )
+        .table;
+    serde_json::to_vec(&to_wire(&t, built_s, "ctrl")).unwrap()
+}
+
+/// A node that watches (the controller), `watch_main`'s state at the start: nothing built.
+fn watcher_sources() -> Arc<crate::http::Sources> {
+    let src = peer_sources(true);
+    src.pipeline.kube.update(|s| s.role = Role::Watching);
+    src
+}
+
+/// The first pod list of `scope` as `pods_loop` leaves it: the pods in the model, the node
+/// synced, the builder woken (and not yet run).
+fn first_list(
+    src: &crate::http::Sources,
+    model: &Mutex<Model>,
+    scope: Option<&str>,
+    pods: &[PodObject],
+    now: u64,
+) {
+    model.lock().unwrap().pod_list(scope, pods, now);
+    src.pipeline.kube.synced(now);
+}
+
+/// A controller (a node that watches) as the real rebuild leaves it: its first build is done
+/// (stamped 1999, from an empty model), and the first pod list has completed and been built
+/// (`listed`, stamped 2000, which fills the table) or not.
+fn controller_sources(listed: bool) -> Arc<crate::http::Sources> {
+    let src = watcher_sources();
+    let (model, mut last, mut warned) = (Mutex::new(Model::default()), None, HashSet::new());
+    let cfg = src.config.load_full();
+    let none = [None];
+    rebuild(&src, &model, &cfg, &none, &mut last, &mut warned, 1_999);
+    if listed {
+        first_list(&src, &model, None, &fixture(), 1_999);
+        rebuild(&src, &model, &cfg, &none, &mut last, &mut warned, 2_000);
+    }
+    src
+}
+
+/// What the controller answers a pull with, as the pod receives it.
+fn controller_answer(controller: &crate::http::Sources) -> Vec<u8> {
+    handle(controller, &[], true).unwrap()
+}
+
+fn built_s_of(body: &[u8]) -> u64 {
+    serde_json::from_slice::<serde_json::Value>(body).unwrap()["built_s"]
+        .as_u64()
+        .unwrap()
+}
+
+/// A node with `[kubernetes]` on that takes the table from the cluster, listeners bound and
+/// configuration applied.
+fn peer_sources(enabled: bool) -> Arc<crate::http::Sources> {
+    let src = Arc::new(crate::http::tests::sources());
+    let mut cfg = Config::default();
+    cfg.kubernetes.enabled = enabled;
+    src.config.store(Arc::new(cfg));
+    src.pipeline.kube.update(|s| s.role = Role::Peer);
+    src
+}
+
+// REQ: FLT-017, CLU-009 (ADR-249) — a resolver pod with `[kubernetes]` on isn't ready until a
+// table that names the pods arrives: a watcher's empty table (not listed yet) keeps it waiting,
+// the first real one ends the wait; a node that has one already, or has `[kubernetes]` off,
+// doesn't wait.
+#[test]
+fn flt_017_a_resolver_pod_is_ready_once_the_workload_table_arrives() {
+    let src = peer_sources(true);
+    assert!(hold_for_table(&src), "waits");
+    assert_eq!(
+        (
+            src.readiness.ready(),
+            src.readiness.serving(),
+            src.readiness.reason()
+        ),
+        (false, true, Some("workloads_pending"))
+    );
+    // What a controller answers before its first pod list (it has built, from nothing).
+    let unlisted = controller_answer(&controller_sources(false));
+    handle(&src, &unlisted, true).unwrap();
+    assert_eq!(
+        src.readiness.reason(),
+        Some("workloads_pending"),
+        "an empty table names nothing"
+    );
+    handle(&src, &controller_answer(&controller_sources(true)), true).unwrap();
+    assert!(src.readiness.ready(), "the table is in");
+    assert!(src.pipeline.workloads.is_active());
+    assert!(!hold_for_table(&src), "a table in use: nothing to wait for");
+    assert!(src.readiness.ready());
+    let off = peer_sources(false);
+    assert!(
+        !hold_for_table(&off),
+        "[kubernetes] off: no table to wait for"
+    );
+    assert!(off.readiness.ready());
+}
+
+// REQ: FLT-017, CLU-009 (ADR-249) — the wait is bounded: after `TABLE_WAIT` without a table the
+// pod turns ready, with `table_missing` for health until a table comes.
+#[tokio::test(start_paused = true)]
+async fn flt_017_the_wait_for_the_workload_table_is_bounded() {
+    let src = peer_sources(true);
+    assert!(hold_for_table(&src));
+    let started = tokio::time::Instant::now();
+    await_table(&src).await;
+    assert!(started.elapsed() >= TABLE_WAIT);
+    assert!(src.readiness.ready(), "ready without the table");
+    let kube = &src.pipeline.kube;
+    assert!(kube.missing_s(now_s()).is_some());
+    handle(&src, &table_body(2_000), true).unwrap();
+    assert_eq!(kube.missing_s(now_s()), None, "the table came");
+    // A table before the deadline ends the wait at once, with nothing missing.
+    let src = peer_sources(true);
+    assert!(hold_for_table(&src));
+    let s = Arc::clone(&src);
+    let wait = tokio::spawn(async move { await_table(&s).await });
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    handle(&src, &table_body(2_000), true).unwrap();
+    wait.await.unwrap();
+    assert!(src.readiness.ready());
+    assert_eq!(src.pipeline.kube.missing_s(now_s()), None);
+}
+
+// REQ: FLT-017, CLU-009 (ADR-249) — a controller that hasn't listed the pods yet says so: its
+// first build is stamped, but it answers a pull with build time 0 (the same message, so an
+// older receiver takes the empty table as before) until the first list completes.
+#[test]
+fn flt_017_a_controller_before_its_first_pod_list_answers_a_table_built_at_zero() {
+    let before = controller_answer(&controller_sources(false));
+    assert_eq!(built_s_of(&before), 0, "built, but not from a list");
+    let after = controller_answer(&controller_sources(true));
+    assert_eq!(built_s_of(&after), 2_000, "listed: the real build time");
+    let w: Wire = serde_json::from_slice(&after).unwrap();
+    assert!(!w.workloads.is_empty(), "and the pods");
+}
+
+// REQ: FLT-017, CLU-009 (ADR-249) — a controller that never lists the pods (no RBAC, the API
+// server down at start) keeps the resolver pod waiting: the pod pulls every 2 s, gets an empty
+// table each time, and after the bound turns ready with `kubernetes_table_missing`. When the
+// controller finally lists, the next pull ends it.
+#[tokio::test(start_paused = true)]
+async fn flt_017_a_controller_without_a_first_list_keeps_the_resolver_waiting_until_the_bound() {
+    let controller = controller_sources(false);
+    let src = peer_sources(true);
+    assert!(hold_for_table(&src));
+    let s = Arc::clone(&src);
+    let wait = tokio::spawn(async move { await_table(&s).await });
+    let started = tokio::time::Instant::now();
+    while !wait.is_finished() {
+        tokio::time::sleep(PENDING_PULL_EVERY).await;
+        handle(&src, &controller_answer(&controller), true).unwrap();
+        if !wait.is_finished() {
+            assert_eq!(src.readiness.reason(), Some("workloads_pending"));
+        }
+    }
+    wait.await.unwrap();
+    assert!(started.elapsed() >= TABLE_WAIT, "waited the whole bound");
+    assert!(src.readiness.ready(), "ready after the bound");
+    let kube = &src.pipeline.kube;
+    assert!(
+        kube.missing_s(now_s()).is_some(),
+        "and says it has no table"
+    );
+    // The controller's first list completes: the next pull has the real table.
+    let listed = controller_sources(true);
+    handle(&src, &controller_answer(&listed), true).unwrap();
+    assert_eq!(kube.missing_s(now_s()), None, "the table came");
+    assert!(src.pipeline.workloads.is_active());
+}
+
+// REQ: FLT-017, CLU-009 (ADR-249) — the pace of the pulls: every 2 s while a resolver pod waits
+// for the table; after the wait ran out without one, 5 s, 10 s, 20 s, then 30 s for good; every
+// minute once a table is in use, and the sequence starts over when it is missing again.
+#[tokio::test(start_paused = true)]
+async fn flt_017_the_pull_pace_backs_off_after_the_wait_and_resets_with_a_table() {
+    let src = peer_sources(true);
+    let mut pace = PullPace::default();
+    let t0 = tokio::time::Instant::now();
+    assert!(pace.due(&src, t0), "the first pull is at once");
+    assert_eq!(pace.every(&src), PULL_EVERY, "nothing awaited");
+    assert!(hold_for_table(&src));
+    assert_eq!(pace.every(&src), PENDING_PULL_EVERY, "waiting");
+    let mut at = t0;
+    for _ in 0..14 {
+        at += PENDING_PULL_EVERY;
+        assert!(!pace.due(&src, at - Duration::from_millis(1)));
+        assert!(pace.due(&src, at), "every 2 s while waiting");
+    }
+    await_table(&src).await;
+    assert!(src.readiness.ready(), "the wait ran out");
+    assert!(src.pipeline.kube.missing_s(now_s()).is_some());
+    for secs in [5, 10, 20, 30, 30, 30] {
+        let every = Duration::from_secs(secs);
+        assert_eq!(pace.every(&src), every);
+        assert!(!pace.due(&src, at + every - Duration::from_millis(1)));
+        at += every;
+        assert!(pace.due(&src, at), "{secs} s after the last pull");
+    }
+    // The table comes: the minute, and a later miss starts the sequence over.
+    handle(&src, &table_body(2_000), true).unwrap();
+    assert_eq!(pace.every(&src), PULL_EVERY);
+    at += PULL_EVERY;
+    assert!(pace.due(&src, at));
+    src.pipeline.kube.missing_since_s.store(1, Ordering::SeqCst);
+    assert_eq!(pace.every(&src), LATE_PULL_EVERY[0], "starts over");
+}
+
+// REQ: FLT-017, CLU-009 (ADR-249) — through the task that follows the configuration (the call
+// site): a pod that waited for the table in vain asks 2 s apart for the 30 s of the wait, then
+// less and less often, so a table that never arrives costs the controller a pull every 30 s
+// from each pod; once it arrives the pace is the minute again.
+#[tokio::test(start_paused = true)]
+async fn flt_017_the_run_loop_asks_less_often_when_the_table_does_not_come() {
+    let src = peer_sources(true);
+    assert!(hold_for_table(&src));
+    let s = Arc::clone(&src);
+    let wait = tokio::spawn(async move { await_table(&s).await });
+    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let task = tokio::spawn(run(Arc::clone(&src), stop_rx));
+    let kube = Arc::clone(&src.pipeline.kube);
+    let started = tokio::time::Instant::now();
+    // Read half a second after each tick of the task, so a pull is seen at its own second.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let (mut seen, mut times) = (0, Vec::new());
+    for _ in 0..400 {
+        let n = kube.pulls.load(Ordering::Relaxed);
+        if n > seen {
+            seen = n;
+            times.push(started.elapsed().as_secs());
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    wait.await.unwrap();
+    assert!(kube.missing_s(now_s()).is_some(), "no table in 400 s");
+    let gaps: Vec<u64> = times.windows(2).map(|w| w[1] - w[0]).collect();
+    let first_late = gaps.iter().position(|g| *g > 2).expect("the pace changed");
+    assert!(
+        gaps[..first_late].iter().all(|g| *g == 2) && (28..=32).contains(&times[first_late]),
+        "2 s apart while waiting (about 30 s): {times:?}"
+    );
+    assert!(
+        (5..=6).contains(&gaps[first_late]),
+        "then 5 s after the last pull: {times:?}"
+    );
+    assert_eq!(
+        &gaps[first_late + 1..first_late + 5],
+        &[10, 20, 30, 30],
+        "and 10, 20, 30 s: {times:?}"
+    );
+    assert!(gaps[first_late + 5..].iter().all(|g| *g == 30), "{times:?}");
+    assert!(
+        times.len() < 40,
+        "{} pulls in 400 s: {times:?}",
+        times.len()
+    );
+    // The table arrives: from then on, a pull a minute.
+    handle(&src, &table_body(2_000), true).unwrap();
+    let before = kube.pulls.load(Ordering::Relaxed);
+    tokio::time::sleep(Duration::from_secs(200)).await;
+    let after = kube.pulls.load(Ordering::Relaxed) - before;
+    assert!((3..=4).contains(&after), "{after} pulls in 200 s");
+    stop_tx.send(true).unwrap();
+    task.await.unwrap();
+}
+
+// REQ: FLT-017, CLU-009 (ADR-249) — `[kubernetes]` turned off by a reload while a pod waits: when
+// the wait ends, no table is wanted, so none is missing (health says nothing about it).
+#[tokio::test(start_paused = true)]
+async fn flt_017_a_wait_that_ends_with_kubernetes_off_leaves_no_table_missing() {
+    let src = peer_sources(true);
+    assert!(hold_for_table(&src));
+    let mut cfg = Config::default();
+    cfg.kubernetes.enabled = false;
+    src.config.store(Arc::new(cfg));
+    await_table(&src).await;
+    assert!(src.readiness.ready());
+    assert_eq!(src.pipeline.kube.missing_s(now_s()), None);
+}
+
+// REQ: FLT-017, CLU-009 (ADR-249) — `[kubernetes]` turned off by a reload ends the wait when it
+// happens, not when the 30 s are up: the pod is ready and nothing is missing.
+#[tokio::test(start_paused = true)]
+async fn flt_017_turning_kubernetes_off_ends_the_wait_at_once() {
+    let src = peer_sources(true);
+    assert!(hold_for_table(&src));
+    let s = Arc::clone(&src);
+    let started = tokio::time::Instant::now();
+    let wait = tokio::spawn(async move { await_table(&s).await });
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert!(!wait.is_finished(), "waiting for the table");
+    assert!(src.readiness.workloads_pending());
+    let mut cfg = Config::default();
+    cfg.kubernetes.enabled = false;
+    src.config.store(Arc::new(cfg));
+    wait.await.unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "ended at the reload, not after {TABLE_WAIT:?}: {:?}",
+        started.elapsed()
+    );
+    assert!(src.readiness.ready());
+    assert_eq!(src.pipeline.kube.missing_s(now_s()), None);
+}
+
+// REQ: FLT-017, CLU-009 (ADR-249) — turning `[kubernetes]` off by a reload ends a resolver
+// pod's wait and clears every mark of it (the wait, the missing-table condition, the table
+// flag), through the task that follows the configuration.
+#[tokio::test(start_paused = true)]
+async fn flt_017_turning_kubernetes_off_by_a_reload_clears_the_wait_and_its_marks() {
+    let src = peer_sources(true);
+    assert!(hold_for_table(&src));
+    let kube = Arc::clone(&src.pipeline.kube);
+    kube.missing_since_s.store(5, Ordering::SeqCst);
+    kube.has_table.store(true, Ordering::SeqCst);
+    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let task = tokio::spawn(run(Arc::clone(&src), stop_rx));
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(kube.state().role, Role::Peer, "following the configuration");
+    assert!(src.readiness.workloads_pending(), "still waiting");
+    let mut cfg = Config::default();
+    cfg.kubernetes.enabled = false;
+    src.config.store(Arc::new(cfg));
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(kube.state().role, Role::Off);
+    assert!(!src.readiness.workloads_pending(), "no table to wait for");
+    assert_eq!(kube.missing_since_s.load(Ordering::SeqCst), 0);
+    assert!(!kube.has_table.load(Ordering::SeqCst));
+    assert!(src.readiness.ready());
+    stop_tx.send(true).unwrap();
+    task.await.unwrap();
+}
+
+// REQ: FLT-017, CLU-009 (ADR-249) — a pull answered between the first pod list and the build
+// that holds it reports build time 0: the table is still the one built from nothing. The
+// build after the list (even a list of no pods, which changes nothing in the model) is the
+// first to say its time.
+#[test]
+fn flt_017_a_pull_in_the_debounce_gap_after_the_first_list_reports_zero() {
+    let src = watcher_sources();
+    let (model, mut last, mut warned) = (Mutex::new(Model::default()), None, HashSet::new());
+    let cfg = src.config.load_full();
+    let none = [None];
+    rebuild(&src, &model, &cfg, &none, &mut last, &mut warned, 1_000);
+    assert_eq!(
+        built_s_of(&controller_answer(&src)),
+        0,
+        "built from nothing"
+    );
+    // `pods_loop` has put the list in the model and woken the builder; its 50 ms debounce runs.
+    first_list(&src, &model, None, &fixture(), 1_001);
+    assert_eq!(
+        built_s_of(&controller_answer(&src)),
+        0,
+        "the gap: the list is in the model, the build isn't made yet"
+    );
+    rebuild(&src, &model, &cfg, &none, &mut last, &mut warned, 1_002);
+    let answer = controller_answer(&src);
+    assert_eq!(built_s_of(&answer), 1_002, "the build after the list");
+    let w: Wire = serde_json::from_slice(&answer).unwrap();
+    assert!(!w.workloads.is_empty(), "and it holds the pods");
+    // A cluster with no pods: the list changes nothing in the model, and still ends it.
+    let src = watcher_sources();
+    let (model, mut last) = (Mutex::new(Model::default()), None);
+    rebuild(&src, &model, &cfg, &none, &mut last, &mut warned, 1_000);
+    first_list(&src, &model, None, &[], 1_001);
+    assert_eq!(built_s_of(&controller_answer(&src)), 0);
+    rebuild(&src, &model, &cfg, &none, &mut last, &mut warned, 1_002);
+    assert_eq!(
+        built_s_of(&controller_answer(&src)),
+        1_002,
+        "an empty list counts"
+    );
+}
+
+// REQ: FLT-017, CLU-009 (ADR-249) — with `[kubernetes] namespaces` set there is one pod list
+// per namespace: the table counts once every one of them has listed.
+#[test]
+fn flt_017_a_table_counts_once_every_namespace_scope_has_listed() {
+    let src = watcher_sources();
+    let (model, mut last, mut warned) = (Mutex::new(Model::default()), None, HashSet::new());
+    let cfg = src.config.load_full();
+    let scopes = [Some("media".to_owned()), Some("shop".to_owned())];
+    rebuild(&src, &model, &cfg, &scopes, &mut last, &mut warned, 1_000);
+    first_list(&src, &model, Some("media"), &fixture(), 1_001);
+    rebuild(&src, &model, &cfg, &scopes, &mut last, &mut warned, 1_002);
+    assert_eq!(
+        built_s_of(&controller_answer(&src)),
+        0,
+        "one of two scopes has listed"
+    );
+    first_list(&src, &model, Some("shop"), &[], 1_003);
+    rebuild(&src, &model, &cfg, &scopes, &mut last, &mut warned, 1_004);
+    assert_eq!(built_s_of(&controller_answer(&src)), 1_004, "both have");
+}
+
+// REQ: FLT-017, CLU-009 (ADR-249) — a node that is a resolver pod and also watches doesn't
+// count its own first build, made before the first list, as the table: it waits for the build
+// that holds the list. (The chart gives resolver pods no token; a setup that does reaches this.)
+#[test]
+fn flt_017_a_watching_resolver_pod_does_not_count_its_empty_first_build() {
+    let src = watcher_sources();
+    assert!(hold_for_table(&src), "waits");
+    let (model, mut last, mut warned) = (Mutex::new(Model::default()), None, HashSet::new());
+    let cfg = src.config.load_full();
+    let none = [None];
+    rebuild(&src, &model, &cfg, &none, &mut last, &mut warned, 1_000);
+    assert_eq!(
+        src.readiness.reason(),
+        Some("workloads_pending"),
+        "the empty first build names nothing"
+    );
+    assert!(!src.pipeline.kube.has_table.load(Ordering::SeqCst));
+    first_list(&src, &model, None, &fixture(), 1_001);
+    assert_eq!(
+        src.readiness.reason(),
+        Some("workloads_pending"),
+        "the list isn't built yet"
+    );
+    // The normal path: the build after the list ends the wait.
+    rebuild(&src, &model, &cfg, &none, &mut last, &mut warned, 1_002);
+    assert!(src.readiness.ready(), "the listed build ends the wait");
+    assert!(src.pipeline.kube.has_table.load(Ordering::SeqCst));
+    assert!(src.pipeline.workloads.is_active());
+}
+
+// REQ: FLT-017, CLU-009 (ADR-249) — the whole watcher against a fake API server: its first
+// build (from nothing) tells the peers build time 0 and doesn't end a wait; the build after the
+// first list does both.
+#[tokio::test]
+async fn flt_017_the_watcher_ends_a_wait_with_its_build_after_the_first_list() {
+    let state = Arc::new(FakeState::default());
+    *state.pods.lock().unwrap() = format!(
+        r#"{{"metadata":{{"resourceVersion":"10"}},"items":[{}]}}"#,
+        pod_json(
+            "web-abc12-x1",
+            "shop",
+            "web-abc12",
+            "abc12",
+            "10.42.1.1",
+            "9"
+        )
+    );
+    let (_tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let addr = fake_api(Arc::clone(&state), rx).await;
+    let dir = tempfile::tempdir().unwrap();
+    let token = dir.path().join("token");
+    std::fs::write(&token, "t\n").unwrap();
+    let client =
+        wayline_filter::fetch::Client::new(Arc::new(wayline_filter::fetch::SystemResolver), &[])
+            .unwrap();
+    let api = Arc::new(Api::new(
+        format!("http://{addr}"),
+        token,
+        Duration::ZERO,
+        client,
+    ));
+    let src = watcher_sources();
+    assert!(hold_for_table(&src));
+    let stop = Arc::new(AtomicBool::new(false));
+    let watcher = watch_main(
+        Arc::clone(&src),
+        Source::Api(api),
+        HashMap::new(),
+        Arc::clone(&stop),
+    );
+    tokio::pin!(watcher);
+    tokio::select! {
+        () = &mut watcher => panic!("the watcher ended"),
+        () = until("the wait to end", || !src.readiness.workloads_pending()) => {}
+    }
+    stop.store(true, Ordering::Relaxed);
+    let answer = controller_answer(&src);
+    assert!(built_s_of(&answer) > 0, "a build after the list has a time");
+    let w: Wire = serde_json::from_slice(&answer).unwrap();
+    assert_eq!(w.workloads.len(), 1, "and holds the listed pod");
+}

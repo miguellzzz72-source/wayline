@@ -98,6 +98,8 @@ pub struct Config {
     pub agents: AgentsConfig,
     /// Whether to check for newer builds (OPS-004, ADR-046).
     pub updates: UpdatesConfig,
+    /// REQ: OPS-004, FLT-004 (ADR-240) — outbound HTTP fetches: the update check and URL lists.
+    pub outbound: OutboundConfig,
     /// Telemetry, query log, and metrics.
     pub telemetry: TelemetryConfig,
     /// REQ: OBS-016 (T11.1) — service-level objectives: how reliably and how fast DNS should
@@ -161,6 +163,7 @@ impl Default for Config {
             dnssec: DnssecConfig::default(),
             agents: AgentsConfig::default(),
             updates: UpdatesConfig::default(),
+            outbound: OutboundConfig::default(),
             telemetry: TelemetryConfig::default(),
             slo: SloConfig::default(),
             probe: ProbeConfig::default(),
@@ -203,6 +206,17 @@ pub struct NodeConfig {
     /// seconds: 60 to 86400 (a day). Maintenance itself is started from the Cluster page,
     /// `wayline ctl maintenance start`, or the API; it's the node's state, not configuration.
     pub maintenance_default_secs: u32,
+    /// REQ: DNS-002, UPS-001 (ADR-247) — offer the hybrid post-quantum key exchange
+    /// (`X25519MLKEM768`) first in every TLS and QUIC handshake of this node: its DoT, DoH, DoQ
+    /// and DoH3 listeners, the API's HTTPS port, the cluster channel, and everything it dials
+    /// (encrypted upstreams, list downloads, the update check, webhooks, router consoles, mail and
+    /// syslog over TLS). A peer that doesn't know it still connects with a classic group (X25519,
+    /// P-256 or P-384). The hybrid hello is about 1.2 KiB larger, and a network device that
+    /// cannot take a hello of that size drops such connections: set `false` to take every ML-KEM
+    /// group out, so the node uses classic groups only. The cost: the keys of a recorded session
+    /// are not protected against a later decryption by a quantum computer. Node-local (never
+    /// replicated), read once at start-up: a change takes effect after a restart.
+    pub post_quantum_key_exchange: bool,
 }
 
 impl Default for NodeConfig {
@@ -214,6 +228,7 @@ impl Default for NodeConfig {
             data_dir: SafeString::from("/var/lib/wayline"),
             drain_delay_secs: 0,
             maintenance_default_secs: 3600,
+            post_quantum_key_exchange: true,
         }
     }
 }
@@ -256,6 +271,22 @@ pub struct ClusterConfig {
     /// fetches it, validates it, and publishes it to every node. Set it on every node that
     /// may become primary.
     pub git: Option<GitSourceConfig>,
+    /// REQ: UPS-011, CLU-003 (ADR-251) — run the plugin upstreams (`exec://`, `unix://`, or
+    /// any with `args`) that the cluster's shared configuration names. Off (the default): this
+    /// node runs one only when its own configuration file defines an upstream with the same
+    /// name, `url` and `args` (and not `node_only`); it leaves the others out of what it runs,
+    /// what named them is adjusted (an upstream group loses them as members, and a group left
+    /// without members, with the routes that named it, is left out: the names of those routes
+    /// are answered by the default upstream group, or by none if `default` itself is left out; a client group that named it uses the
+    /// default), and the rest of the shared configuration applies as usual. The same definition
+    /// only allows the plugin to run: the entry that runs is the cluster's, with its other fields.
+    /// What the node
+    /// publishes if it becomes primary still has them. Plugin upstreams in this node's own
+    /// configuration files that only it has (`node_only = true`), and on a primary or a single
+    /// node reading its own files or its Git source, run as before. Node-local: never sent to
+    /// other nodes. Set it, once every node runs a version that knows it, on every node that
+    /// should run the plugins the cluster publishes.
+    pub accept_shared_plugins: bool,
     /// REQ: CLU-013 (T13.2) — staged rollouts: new configuration reaches the canary nodes
     /// first and everyone else after a bake under a guard. Off until `canaries` is set. Shared
     /// by the whole cluster (the one part of `[cluster]` the primary replicates); also in
@@ -327,7 +358,7 @@ pub struct GitSourceConfig {
     /// Accept a commit that doesn't descend from the one in use (a force-push or rewind).
     #[serde(default)]
     pub allow_rewind: bool,
-    /// Largest file accepted.
+    /// Largest file accepted, at most 64 MiB. A fetch reads at most 16 times this in all.
     #[serde(default = "default_git_max")]
     pub max_bytes: ByteSize,
     /// A file with the secret for `POST /api/v1/hooks/git` (GitHub's `X-Hub-Signature-256`),
@@ -377,6 +408,7 @@ impl Default for ClusterConfig {
             ephemeral: false,
             ephemeral_ttl_secs: 600,
             git: None,
+            accept_shared_plugins: false,
             rollout: RolloutConfig::default(),
         }
     }
@@ -1718,6 +1750,30 @@ pub struct ClientsConfig {
     /// identifies nothing.
     #[serde(skip_serializing_if = "is_default_router_macs")]
     pub router_macs: bool,
+    /// REQ: FLT-006, API-010, T8.2 (ADR-248) — the names of the DHCP servers on other hosts
+    /// (`POST /api/v1/dhcp/leases`, its `source`) whose MAC addresses may identify devices, like
+    /// the MACs a `[[router]]` reports (`router_macs` must be on too). A pushed host name always
+    /// names a device; a source not listed here never identifies one by its MACs (the push says
+    /// so: `identifies: false`). Each name is 1 to 64 of letters, digits, `.`, `_` and `-`; at
+    /// most 8 names. Empty (the default) = no pushed MAC identifies anything. The cluster shares
+    /// it, and it is not written while it is empty: set it only once every node runs this
+    /// version (an older node refuses the key).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub dhcp_push_sources: Vec<String>,
+}
+
+/// REQ: API-010, T8.2 (ADR-248) — most DHCP servers on other hosts that may hold pushed leases at
+/// once (and so most names `[clients] dhcp_push_sources` may list).
+pub const MAX_PUSH_SOURCES: usize = 8;
+
+/// REQ: API-010, T8.2 (ADR-248) — whether `s` is a name a DHCP server on another host may push
+/// under (`source`): 1 to 64 of letters, digits, `.`, `_` and `-`.
+#[must_use]
+pub fn valid_push_source(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 64
+        && s.bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-'))
 }
 
 // REQ: FLT-006, CLU-010 (ADR-183) — not written while it is on, so a node that doesn't know the
@@ -1738,6 +1794,7 @@ impl Default for ClientsConfig {
             mdns: false,
             mdns_port: 5353,
             router_macs: true,
+            dhcp_push_sources: Vec::new(),
         }
     }
 }
@@ -2328,6 +2385,25 @@ impl Default for UpdatesConfig {
             index_url: None,
         }
     }
+}
+
+/// `[outbound]` (REQ: OPS-004, FLT-004, ADR-240) — the connections this node makes to fetch
+/// things: its channel's release index and URL blocklists. DNS upstreams have their own proxy
+/// setting (`[[upstream]] proxy`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields, default)]
+pub struct OutboundConfig {
+    /// Send outbound HTTP fetches through this proxy:
+    /// `http://[user:password@]host:port` (HTTP CONNECT) or
+    /// `socks5://[user:password@]host:port` (SOCKS5; `socks5h` is an alias). The host is an IP
+    /// address or a DNS name; the port is required. Credentials are sent verbatim (not
+    /// percent-decoded) and are never logged, shown in the UI, or included in a support package.
+    /// Omitted: a direct connection. Covers the update check (and Check now) and URL list
+    /// downloads, redirects included, and updates on reload without a restart. `http://` proxies
+    /// tunnel via `CONNECT`, so `https://` list URLs are recommended (or the proxy must permit
+    /// `CONNECT` on the target port).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub proxy: Option<SafeString>,
 }
 
 /// `[agents]` (REQ: AGT-009, ADR-064).

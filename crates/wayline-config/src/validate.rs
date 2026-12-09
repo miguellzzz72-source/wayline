@@ -50,6 +50,7 @@ pub(crate) fn validate(cfg: &Config, errors: &mut Vec<ConfigError>) -> Vec<Strin
     lists(cfg, &mut r);
     clients(cfg, &mut r);
     ecs_forwarders(cfg, &mut r);
+    dhcp_push_sources(cfg, &mut r);
     rules(cfg, &mut r);
     services(cfg, &mut r);
     schedules(cfg, &mut r);
@@ -67,6 +68,7 @@ pub(crate) fn validate(cfg: &Config, errors: &mut Vec<ConfigError>) -> Vec<Strin
     }
     upstream_check(cfg, &mut r);
     sinks(cfg, &mut r);
+    outbound(cfg, &mut r);
     routers(cfg, &mut r);
     rewrites(cfg, &mut r);
     zones(cfg, &mut r);
@@ -340,6 +342,35 @@ fn wide_or_public(net: &crate::Cidr) -> Option<&'static str> {
     } else {
         None
     }
+}
+
+/// The largest `cluster.git.max_bytes` (64 MiB). REQ: CLU-003 (ADR-253).
+const GIT_MAX_BYTES_CEILING: u64 = 64 * 1024 * 1024;
+
+/// Whether `url` is a plain `http://` URL whose host is this machine itself: exactly
+/// `127.0.0.1`, `localhost` or `[::1]`, with an optional port, then `/` or the end, and no
+/// user information. Anything else (a longer name that starts the same way, a name after an
+/// `@`) is not loopback. REQ: CLU-003 (ADR-253).
+fn is_loopback_http(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("http://") else {
+        return false;
+    };
+    let authority = rest.split_once('/').map_or(rest, |(a, _)| a);
+    let (host, tail) = if authority.starts_with('[') {
+        match authority.find(']') {
+            Some(i) => authority.split_at(i + 1),
+            None => return false,
+        }
+    } else {
+        authority
+            .find(':')
+            .map_or((authority, ""), |i| authority.split_at(i))
+    };
+    let port_ok = tail.is_empty()
+        || tail.strip_prefix(':').is_some_and(|p| {
+            !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) && p.parse::<u16>().is_ok()
+        });
+    matches!(host, "127.0.0.1" | "localhost" | "[::1]") && port_ok
 }
 
 /// Whether `url` is an origin: a scheme, a host and a port (a trailing `/` allowed), with no path,
@@ -716,6 +747,81 @@ fn otlp(cfg: &Config, r: &mut Report<'_>) {
     if d.buffer < 100 {
         r.err("telemetry.dnstap.buffer", "at least 100");
     }
+}
+
+/// REQ: OPS-004, FLT-004 (ADR-240) — `[outbound] proxy` is a URL this node can parse: a scheme
+/// it supports, a host, and a port. The full parse (and a connection) happens when a fetch runs.
+fn outbound(cfg: &Config, r: &mut Report<'_>) {
+    if let Some(p) = &cfg.outbound.proxy
+        && let Err(why) = proxy_url(p.as_str())
+    {
+        r.err("outbound.proxy", why);
+    }
+}
+
+/// The shape of a proxy URL (`http://`, `socks5://` or `socks5h://`), without storing it.
+fn proxy_url(s: &str) -> Result<(), &'static str> {
+    let (scheme, rest) = s
+        .split_once("://")
+        .ok_or("a proxy URL looks like http://proxy.example:3128 or socks5://127.0.0.1:1080")?;
+    let scheme = scheme.to_ascii_lowercase();
+    if !matches!(scheme.as_str(), "http" | "socks5" | "socks5h") {
+        return Err("the scheme is http://, socks5:// or socks5h://");
+    }
+    let rest = rest.trim_end_matches('/');
+    let (auth, hostport) = match rest.rsplit_once('@') {
+        Some((a, h)) => (Some(a), h),
+        None => (None, rest),
+    };
+    if let Some(a) = auth {
+        if matches!(scheme.as_str(), "socks5" | "socks5h") {
+            let (u, p) = a
+                .split_once(':')
+                .ok_or("SOCKS5 proxy credentials look like user:password")?;
+            if u.is_empty() || p.is_empty() || u.len() > 255 || p.len() > 255 {
+                return Err("SOCKS5 proxy credentials are user:password, 1 to 255 bytes each");
+            }
+        } else {
+            let (u, _) = a
+                .split_once(':')
+                .ok_or("HTTP proxy credentials look like user:password")?;
+            if u.is_empty() {
+                return Err("HTTP proxy credentials look like user:password");
+            }
+        }
+    }
+    let (host, port) = if let Some(v6) = hostport.strip_prefix('[') {
+        let (host, tail) = v6
+            .split_once(']')
+            .ok_or("a bracketed IPv6 address needs ]")?;
+        if host.parse::<std::net::Ipv6Addr>().is_err() {
+            return Err("the brackets hold an invalid IPv6 address");
+        }
+        (host, tail.strip_prefix(':').ok_or("a port is required")?)
+    } else {
+        let (host, port) = hostport.rsplit_once(':').ok_or("a port is required")?;
+        if host.contains(':') {
+            return Err("write an IPv6 address in brackets, e.g. [::1]:1080");
+        }
+        (host, port)
+    };
+    if host.is_empty() {
+        return Err("the host is empty");
+    }
+    if host.parse::<std::net::IpAddr>().is_err()
+        && !host
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+    {
+        return Err("the host is an IP address or a DNS name");
+    }
+    let port: u16 = port
+        .parse()
+        .map_err(|_| "the port is a number from 1 to 65535")?;
+    if port == 0 {
+        return Err("the port is a number from 1 to 65535");
+    }
+    Ok(())
 }
 
 fn sinks(cfg: &Config, r: &mut Report<'_>) {
@@ -1295,10 +1401,7 @@ fn cluster(cfg: &Config, r: &mut Report<'_>) {
     // REQ: CLU-003 (ADR-049) — the Git config source.
     if let Some(g) = &c.git {
         let repo = g.repo.as_str();
-        let local_http = ["http://127.0.0.1", "http://localhost", "http://[::1]"]
-            .iter()
-            .any(|p| repo.starts_with(p));
-        if !repo.starts_with("https://") && !local_http {
+        if !repo.starts_with("https://") && !is_loopback_http(repo) {
             r.err(
                 "cluster.git.repo",
                 "must be an https:// URL (plain http only on this host, for testing)",
@@ -1316,6 +1419,12 @@ fn cluster(cfg: &Config, r: &mut Report<'_>) {
         }
         if g.poll_secs < 5 {
             r.err("cluster.git.poll_secs", "must be at least 5");
+        }
+        // REQ: CLU-003 (ADR-253) — a fetch may inflate 16 times `max_bytes` in all, so the
+        // setting has a ceiling: 64 MiB for one file is far beyond a settings file, and 16 times
+        // it (1 GiB) still fits an address space of 32 bits.
+        if g.max_bytes.bytes() > GIT_MAX_BYTES_CEILING {
+            r.err("cluster.git.max_bytes", "must be at most 64MiB");
         }
         if g.require_signed && g.allowed_signers_file.is_none() {
             r.err(
@@ -2704,6 +2813,33 @@ fn ecs_forwarders(cfg: &Config, r: &mut Report<'_>) {
             r.warn(format!(
                 "clients.trust_edns_ecs_from[{i}]: `{n}` is a network, not one forwarder: every machine in it can name any client; list only your forwarders"
             ));
+        }
+    }
+}
+
+/// REQ: FLT-006, API-010, T8.2 (ADR-248) — the DHCP servers on other hosts whose pushed MACs may
+/// identify devices: each a name a push can use, none twice, at most [`crate::MAX_PUSH_SOURCES`].
+/// Like a router, a listed source says which hosts the admin trusts to bind a MAC to an address.
+fn dhcp_push_sources(cfg: &Config, r: &mut Report<'_>) {
+    let list = &cfg.clients.dhcp_push_sources;
+    if list.len() > crate::MAX_PUSH_SOURCES {
+        r.err(
+            "clients.dhcp_push_sources",
+            format!("at most {} sources", crate::MAX_PUSH_SOURCES),
+        );
+    }
+    let mut seen = HashSet::new();
+    for (i, s) in list.iter().enumerate() {
+        if !crate::valid_push_source(s) {
+            r.err(
+                format!("clients.dhcp_push_sources[{i}]"),
+                "1 to 64 of letters, digits, `.`, `_` and `-` (the `source` a push names)",
+            );
+        } else if !seen.insert(s.as_str()) {
+            r.err(
+                format!("clients.dhcp_push_sources[{i}]"),
+                format!("`{s}` is listed twice"),
+            );
         }
     }
 }

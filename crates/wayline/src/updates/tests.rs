@@ -78,9 +78,79 @@ async fn ops_004_check_now_respects_check_off() {
         Arc::clone(&status),
         false,
         Some("http://127.0.0.1:9/releases.json".into()),
+        None,
     )
     .await;
     assert_eq!(st.state, "off");
     assert_eq!(st.error, None);
     assert_eq!(st.checked_unix_seconds, None);
+}
+
+/// REQ: OPS-004 (ADR-240) — a proxy URL the check can't use is reported as the check's error,
+/// without fetching anything.
+#[tokio::test]
+async fn ops_004_bad_proxy_is_reported() {
+    let e = check_once(
+        Some("http://127.0.0.1:9/releases.json"),
+        Some("ftp://127.0.0.1:9"),
+    )
+    .await
+    .unwrap_err();
+    assert!(e.contains("[outbound] proxy"), "{e}");
+    assert!(e.contains("isn't supported"), "{e}");
+}
+
+/// REQ: OPS-004 (ADR-240) — the index and its signature are both read through `[outbound] proxy`,
+/// and only then verified: a proxy that carries the bytes changes nothing about trust.
+#[tokio::test]
+async fn ops_004_index_and_signature_are_read_through_the_proxy() {
+    use tokio::io::AsyncWriteExt;
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        for (path, body) in [
+            ("/releases.json", fixture("releases.json")),
+            ("/releases.json.minisig", fixture("releases.json.minisig")),
+        ] {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let head = read_head(&mut s).await;
+            assert!(
+                head.starts_with("CONNECT updates.example:80 HTTP/1.1\r\n"),
+                "{head}"
+            );
+            s.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await.unwrap();
+            let head = read_head(&mut s).await;
+            assert!(
+                head.starts_with(&format!("GET {path} HTTP/1.1\r\n")),
+                "{head}"
+            );
+            let resp = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len());
+            s.write_all(resp.as_bytes()).await.unwrap();
+            s.write_all(&body).await.unwrap();
+        }
+    });
+    let proxy = format!("http://{addr}");
+    let ix = check_once_with_key(
+        &test_key(),
+        Some("http://updates.example/releases.json"),
+        Some(&proxy),
+    )
+    .await
+    .unwrap();
+    assert_eq!(ix.version, "0.1.0-edge.60");
+    server.await.unwrap();
+}
+
+/// The request head (up to the blank line) of one connection.
+async fn read_head(s: &mut tokio::net::TcpStream) -> String {
+    use tokio::io::AsyncReadExt as _;
+    let mut head = Vec::new();
+    let mut b = [0u8; 1];
+    while !head.ends_with(b"\r\n\r\n") {
+        s.read_exact(&mut b).await.unwrap();
+        head.push(b[0]);
+    }
+    String::from_utf8(head).unwrap()
 }

@@ -348,8 +348,15 @@ async fn obs_010_a_tls_file_error_in_a_test_send_is_generic_below_admin() {
                     && !text.contains("No such file"),
                 "{who}: {v}"
             );
+            // REQ: AGT-009 (ADR-255) — an agent gets the reason every failed test gets; an
+            // operator's names the file's role.
+            let want = if who == "operator" {
+                "administrator"
+            } else {
+                "an operator can see why"
+            };
             assert!(
-                v["error"].as_str().unwrap_or("").contains("administrator"),
+                v["error"].as_str().unwrap_or("").contains(want),
                 "{who}: a generic reason: {v}"
             );
         }
@@ -373,6 +380,191 @@ async fn obs_010_a_tls_file_error_in_a_test_send_is_generic_below_admin() {
         assert!(
             v["error"].as_str().unwrap_or("").contains("os error"),
             "{who}: {v}"
+        );
+    }
+}
+
+/// REQ: AGT-009, OBS-010 (ADR-255) — a test send to a destination that can't be reached tells an
+/// agent only that it wasn't delivered, whatever the kind (a refused connection, a server that
+/// isn't an SMTP server, an HTTP destination); an operator and an administrator see why, and the
+/// audit log keeps the full reason of the agent's test.
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // one walk over three kinds of destination and every caller
+async fn agt_009_an_agent_gets_a_generic_reason_from_the_alert_test() {
+    let n = Node::new(wayline_config::Config::default());
+    // A server that isn't an SMTP server.
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let banner_port = l.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        use tokio::io::AsyncWriteExt as _;
+        // One task per connection, so each test send gets its banner at once.
+        while let Ok((mut s, _)) = l.accept().await {
+            tokio::spawn(async move {
+                let _ = s
+                    .write_all(b"SSH-2.0-OpenSSH_9.6 private-banner-text\r\n")
+                    .await;
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            });
+        }
+    });
+    let dests = [
+        (
+            "refused",
+            serde_json::json!({
+                "type": "email", "url": "smtp+insecure://127.0.0.1:9", "from": "dns@example.com",
+                "to": ["me@example.com"],
+            }),
+        ),
+        (
+            "banner",
+            serde_json::json!({
+                "type": "email", "url": format!("smtp+insecure://127.0.0.1:{banner_port}"),
+                "from": "dns@example.com", "to": ["me@example.com"],
+            }),
+        ),
+        (
+            "hook",
+            serde_json::json!({ "type": "webhook", "url": "http://127.0.0.1:9/hook" }),
+        ),
+    ];
+    for (name, body) in dests {
+        let (s, v) = n
+            .put(
+                &format!("/api/v1/alerts/destinations/{name}"),
+                &n.operator,
+                false,
+                body,
+            )
+            .await;
+        assert_eq!(s, StatusCode::OK, "{name}: {v}");
+    }
+    let send_test = |name: &str| format!("/api/v1/alerts/destinations/{name}/test");
+    for name in ["refused", "banner", "hook"] {
+        for (who, creds) in [
+            ("operator's agent", &n.operator_agent),
+            ("admin's agent", &n.admin_agent),
+        ] {
+            let (s, v) = n.send("POST", &send_test(name), creds, None).await;
+            assert_eq!(s, StatusCode::OK, "{who} {name}: {v}");
+            assert_eq!(v["ok"], false, "{who} {name}: {v}");
+            let text = v.to_string();
+            assert!(
+                v["error"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("an operator can see why"),
+                "{who} {name}: {v}"
+            );
+            for leak in [
+                "127.0.0.1",
+                "refused",
+                "os error",
+                "OpenSSH",
+                "banner",
+                "HTTP",
+            ] {
+                assert!(!text.contains(leak), "{who} {name}: `{leak}` in {v}");
+            }
+        }
+        for (who, creds) in [
+            ("operator", &n.operator),
+            ("admin token", &n.admin),
+            ("admin session", &n.admin_session),
+        ] {
+            let (_, v) = n.send("POST", &send_test(name), creds, None).await;
+            let e = v["error"].as_str().unwrap_or("");
+            assert!(
+                !e.is_empty() && !e.contains("an operator can see why"),
+                "{who} {name}: the full reason: {v}"
+            );
+        }
+    }
+    let (_, v) = n
+        .send("POST", &send_test("refused"), &n.operator_agent, None)
+        .await;
+    assert_eq!(v["ok"], false, "{v}");
+    let audit = n
+        .auth
+        .state()
+        .audit_page(None, 1000, None, None)
+        .unwrap()
+        .iter()
+        .map(|e| [e.action.as_str(), e.target.as_str(), e.detail.as_str()].join(" "))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        audit.contains("alert.test") && audit.contains("127.0.0.1:9"),
+        "the audit log keeps why: {audit}"
+    );
+}
+
+/// REQ: AGT-009, OBS-010 (ADR-255) — the error of the last delivery to a destination, as
+/// `GET /api/v1/alerts` shows it, reaches an agent only as "not delivered": a delivery that
+/// worked has none. An operator and an administrator read the whole error.
+#[tokio::test]
+async fn agt_009_an_agent_gets_a_generic_reason_for_a_failed_delivery() {
+    let n = Node::new(wayline_config::Config::default());
+    {
+        let mut s = n.src.alerts.lock().unwrap();
+        s.deliveries = vec![
+            wayline_api::model::AlertDelivery {
+                destination: "mail".into(),
+                unix_seconds: now(),
+                ok: false,
+                error: Some("127.0.0.1:9: Connection refused (os error 111)".into()),
+            },
+            wayline_api::model::AlertDelivery {
+                destination: "greeter".into(),
+                unix_seconds: now(),
+                ok: false,
+                error: Some("greeting: 421 private-banner-text".into()),
+            },
+            wayline_api::model::AlertDelivery {
+                destination: "fine".into(),
+                unix_seconds: now(),
+                ok: true,
+                error: None,
+            },
+        ];
+    }
+    for (who, creds) in [
+        ("operator's agent", &n.operator_agent),
+        ("admin's agent", &n.admin_agent),
+    ] {
+        let (s, v) = n.send("GET", "/api/v1/alerts", creds, None).await;
+        assert_eq!(s, StatusCode::OK, "{who}: {v}");
+        let text = v.to_string();
+        for leak in ["127.0.0.1", "refused", "os error", "banner", "greeting"] {
+            assert!(!text.contains(leak), "{who}: `{leak}` in {v}");
+        }
+        let d = v["deliveries"].as_array().unwrap();
+        assert_eq!(d.len(), 3, "{who}: {v}");
+        for x in d {
+            let failed = x["ok"] == false;
+            assert_eq!(x.get("error").is_some(), failed, "{who}: {x}");
+            if failed {
+                assert!(
+                    x["error"]
+                        .as_str()
+                        .unwrap_or("")
+                        .contains("an operator can see why"),
+                    "{who}: {x}"
+                );
+            }
+        }
+    }
+    for (who, creds) in [
+        ("operator", &n.operator),
+        ("admin token", &n.admin),
+        ("admin session", &n.admin_session),
+        ("viewer", &n.viewer),
+    ] {
+        let (s, v) = n.send("GET", "/api/v1/alerts", creds, None).await;
+        assert_eq!(s, StatusCode::OK, "{who}: {v}");
+        let text = v.to_string();
+        assert!(
+            text.contains("Connection refused") && text.contains("private-banner-text"),
+            "{who}: the full error: {v}"
         );
     }
 }

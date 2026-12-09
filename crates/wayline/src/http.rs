@@ -16,7 +16,6 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use wayline_cache::Cache;
-use wayline_config::Cidr;
 use wayline_filter::fetch::{Fetcher, ListMeta};
 
 use crate::lists::ListsShared;
@@ -52,13 +51,17 @@ pub(crate) struct Sources {
     /// it last reported.
     pub(crate) rollout: Arc<crate::rollout::Hub>,
     pub(crate) started: Instant,
-    pub(crate) allowed: Vec<Cidr>,
     /// The list fetcher and compiler, when this node handles lists.
     pub(crate) lists: ArcSwapOption<ListsShared>,
     /// Query-log write counters, when the query log is on.
     pub(crate) qlog: Option<Arc<wayline_store::qlog::Stats>>,
     /// The running configuration (replaced on reload), for the API.
     pub(crate) config: ArcSwap<wayline_config::Config>,
+    /// REQ: UPS-011, CLU-003 (ADR-251) — the running configuration together with the shared part
+    /// of it as this node received it (see [`Running`]): one value, so whoever reads it reads a
+    /// consistent pair. Written only by [`Sources::set_running`]; `None` until then (a `Sources`
+    /// built by hand), when [`Sources::running`] answers with `config` alone.
+    pub(crate) running: ArcSwapOption<Running>,
     /// The config files alone (what the API's entries are merged onto; ADR-040).
     pub(crate) file_config: ArcSwap<wayline_config::Config>,
     /// REQ: API-002, API-010, CLU-003 (ADR-040, ADR-051, ADR-191; GitHub issue #113) — what the
@@ -117,7 +120,44 @@ pub(crate) struct Sources {
     pub(crate) client_history: Arc<crate::client_ids::History>,
 }
 
+/// REQ: UPS-011, CLU-003 (ADR-251) — what a node runs and what it publishes, as one value: the
+/// configuration in effect, and the shared part of the configuration as the node received it when
+/// it runs less of it (it leaves out plugin upstreams its own configuration doesn't allow; `None`:
+/// what runs is what the node holds). A primary publishes the received one, so a replica promoted
+/// to primary keeps publishing what it inherited. The two are replaced together, so a reader never
+/// sees the new configuration with the old shared part, or the other way round.
+#[derive(Debug)]
+pub(crate) struct Running {
+    pub(crate) config: Arc<wayline_config::Config>,
+    pub(crate) received_shared: Option<serde_json::Value>,
+}
+
 impl Sources {
+    /// REQ: UPS-011, CLU-003 (ADR-251) — puts `config` into effect with the shared part `received`
+    /// (see [`Running`]): the pair first, then the plain configuration that the other readers load.
+    pub(crate) fn set_running(
+        &self,
+        config: Arc<wayline_config::Config>,
+        received: Option<serde_json::Value>,
+    ) {
+        self.running.store(Some(Arc::new(Running {
+            config: Arc::clone(&config),
+            received_shared: received,
+        })));
+        self.config.store(config);
+    }
+
+    /// REQ: UPS-011, CLU-003 (ADR-251) — the configuration in effect and its shared part as
+    /// received, from one load: what the primary's publisher reads.
+    pub(crate) fn running(&self) -> Arc<Running> {
+        self.running.load_full().unwrap_or_else(|| {
+            Arc::new(Running {
+                config: self.config.load_full(),
+                received_shared: None,
+            })
+        })
+    }
+
     /// REQ: OBS-010 (ADR-179), API-002, API-010, CLU-003 (ADR-040, ADR-051; GitHub issue #113) —
     /// keeps the config files a reload read, and what it merged the API's entries onto with them
     /// ([`crate::replication::managed_base`]).
@@ -210,7 +250,9 @@ async fn only_allowed(
     req: axum::extract::Request,
     next: Next,
 ) -> Response {
-    if wayline_policy::is_allowed(&src.allowed, peer.ip()) {
+    // REQ: OPS-009 — the running configuration's list, read on every request, so a reload of
+    // `[access]` reaches this listener as it reaches DNS (one atomic load; no copy kept here).
+    if wayline_policy::is_allowed(&src.config.load().access.allowed_networks, peer.ip()) {
         next.run(req).await
     } else {
         StatusCode::FORBIDDEN.into_response()
@@ -548,7 +590,22 @@ fn peer_maintenance_metrics(
 fn refusal_metrics(c: &wayline_cluster::net::Cluster, w: &mut PromWriter) {
     crate::federated::render_metrics(w);
     join_refusal_metrics(&c.join_refusals(), w);
+    rpc_busy_metrics(&c.rpc_busy(), w);
     port_metrics(c, w);
+}
+
+/// REQ: CLU-004, OBS-005 (ADR-252) — `wayline_cluster_rpc_busy_total{lane}`: the requests this
+/// node answered "busy" since it started, every lane (zeros included).
+fn rpc_busy_metrics(counts: &[(&str, u64)], w: &mut PromWriter) {
+    let name = "wayline_cluster_rpc_busy_total";
+    w.family(
+        name,
+        "counter",
+        "Requests from cluster peers this node answered busy since it started, by lane: reads (everything but the next two: reads, forwarded writes, shipped segments, drills; a peer's read lists this node as one that didn't answer), control (votes, lease renewals, handovers, certificate renewals), leave (a resolver pod leaving; the registry drops the pod after its time to live instead).",
+    );
+    for &(lane, n) in counts {
+        w.sample(name, &[("lane", lane)], n);
+    }
 }
 
 /// REQ: CLU-001, OBS-005 — `wayline_cluster_port_connections{kind}` (open now) and
@@ -1745,6 +1802,15 @@ fn render_upstreams(w: &mut PromWriter, router: &Router) {
             s.failures,
         );
     }
+    // REQ: OBS-011 (ADR-244) — queries whose winning answer came from each upstream.
+    w.family(
+        "wayline_upstream_won_total",
+        "counter",
+        "Queries whose winning answer came from this upstream (excluding lost hedged/raced attempts).",
+    );
+    for (name, s) in &snaps {
+        w.sample("wayline_upstream_won_total", &[("upstream", name)], s.won);
+    }
     // REQ: UPS-006, OBS-011 — the failures by kind, so a failure rate can be read.
     w.family(
         "wayline_upstream_failures_total",
@@ -2120,6 +2186,23 @@ fn write_doq_metrics(w: &mut PromWriter, src: &Sources) {
             "DoQ streams that broke RFC 9250 (the connection was closed).",
             qsum(|s| s.protocol_errors.load(Relaxed)),
         ),
+        // REQ: DNS-004, OBS-005 (ADR-259) — the life of a QUIC connection: handshakes given up,
+        // idle connections closed, and address validation.
+        (
+            "wayline_doq_handshake_timeouts_total",
+            "DoQ handshakes given up because they took longer than the handshake time limit.",
+            qsum(|s| s.handshake_timeouts.load(Relaxed)),
+        ),
+        (
+            "wayline_doq_idle_closed_total",
+            "DoQ connections closed after the idle limit with no stream open on them (PINGs included).",
+            qsum(|s| s.idle_closed.load(Relaxed)),
+        ),
+        (
+            "wayline_doq_retries_total",
+            "DoQ connections from an address not yet validated that were answered with a QUIC Retry (while at least half of the pending handshake places were in use).",
+            qsum(|s| s.retries.load(Relaxed)),
+        ),
     ] {
         w.family(name, "counter", help).sample(name, &[], v);
     }
@@ -2283,6 +2366,12 @@ fn write_doh_metrics(w: &mut PromWriter, src: &Sources) {
             "wayline_doh_idle_closed_total",
             "DoH connections closed after the idle limit with no open request on them.",
             dsum(|s| s.idle_closed.load(Relaxed)),
+        ),
+        // REQ: DNS-004, OBS-005 (ADR-259) — HTTP/3 only.
+        (
+            "wayline_doh_retries_total",
+            "DoH over HTTP/3: connections from an address not yet validated that were answered with a QUIC Retry (while at least half of the pending handshake places were in use).",
+            dsum(|s| s.retries.load(Relaxed)),
         ),
     ] {
         w.family(name, "counter", help).sample(name, &[], v);

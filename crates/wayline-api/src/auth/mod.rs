@@ -983,10 +983,10 @@ impl Auth {
         Ok(())
     }
 
-    /// REQ: API-003 (T10.7, ADR-142) — changes to the account itself (its password, two-factor
-    /// sign-in, its API tokens) come only from a signed-in session. A leaked token or Basic
-    /// credential can then use the account but can't take it over, mint more tokens to outlive
-    /// its own revocation, or delete the owner's other tokens.
+    /// REQ: API-003 (T10.7, ADR-142, ADR-254) — changes to accounts (an account's password,
+    /// two-factor sign-in and API tokens, and adding, changing or removing a user) come only from
+    /// a signed-in session. A token or Basic credential can use the account, but a change to an
+    /// account is made from a session.
     pub fn require_session(p: &Principal) -> Result<(), Problem> {
         if matches!(p.via, Via::Session { .. }) {
             return Ok(());
@@ -994,6 +994,20 @@ impl Auth {
         Err(
             Problem::new(Code::Forbidden, "account changes need a signed-in session")
                 .hint("Sign in (the web UI, or POST /api/v1/auth/login) and send the session cookie and X-CSRF-Token; API tokens and Basic credentials can't change the account."),
+        )
+    }
+
+    /// REQ: API-003, API-007 (T38.7, ADR-256) — downloading a backup comes only from a signed-in
+    /// session: a backup holds the user database, so it is handled like the account changes
+    /// ([`Self::require_session`]). The answer is the same `403`, with a text that says what to
+    /// do for a backup (sign in, or run `wayline backup create` on the node).
+    pub fn require_session_for_backup(p: &Principal) -> Result<(), Problem> {
+        if matches!(p.via, Via::Session { .. }) {
+            return Ok(());
+        }
+        Err(
+            Problem::new(Code::Forbidden, "downloading a backup needs a signed-in session")
+                .hint("Sign in (the web UI, or POST /api/v1/auth/login) and download with the session cookie; for scripts and cron, run `wayline backup create` on the node."),
         )
     }
 

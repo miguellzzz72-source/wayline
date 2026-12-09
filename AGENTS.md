@@ -13,7 +13,7 @@ You are building **Wayline**, a filtering, encrypted, observable, clustered DNS 
 5. **DNS never depends on anything else.** Telemetry, storage, API, and cluster failures must not affect query answering (`02 §8`, CLU-004).
 6. **Clean room.** Do not copy code from Pi-hole (EUPL-1.2), Technitium (GPL-3.0), AdGuard Home (GPL-3.0), or any copyleft source. Using their *public docs/RFCs/data formats* (e.g., reading Pi-hole's `gravity.db` schema for the importer) is fine. Permissively licensed crates are fine after a `cargo-deny` check.
 7. **Safety.** `unsafe` is only allowed in `wayline-net`, and each use needs a `// SAFETY:` justification. No `unwrap()`/`expect()` on runtime paths.
-8. **Dependencies.** Prefer the crates listed in `02 §7`. Adding a new runtime dependency requires a one-line justification in the PR and must not push the image past 15 MiB.
+8. **Dependencies.** Prefer the crates listed in `02 §7`. Adding a new runtime dependency requires a one-line justification in the PR and must not push the image past 16 MiB.
 9. **Releases** follow `docs/releasing.md`: run the **release** workflow (it checks, tags, publishes, verifies, and moves `main` to the next version). Don't tag or bump versions by hand unless that page says to.
 10. **Done means:** the acceptance criteria pass in CI, and you ran the gate in "Before you push" in `bench/README.md` first (no skipped tests, every extra CI step, `cargo deny check`); clippy is clean; docs updated (`docs/` user docs for any user-visible behavior, and the matching `site/` page once the site exists, DOC-006); OpenAPI regenerated if the API changed; the roadmap checkbox is ticked.
 

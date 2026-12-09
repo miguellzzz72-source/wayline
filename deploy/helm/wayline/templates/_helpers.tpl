@@ -52,7 +52,7 @@ app.kubernetes.io/component: all
 {{- define "wayline.scaled" -}}
 {{- if eq .Values.mode "scaled" }}true{{ end }}
 {{- end }}
-{{/* Every Wayline pod of this release (DNS goes to all of them in scaled mode). */}}
+{{/* Every Wayline pod of this release (DNS goes to all of them in scaled mode unless service.dns.includeController is false). */}}
 {{- define "wayline.podLabels" -}}
 app.kubernetes.io/name: {{ include "wayline.name" . }}
 app.kubernetes.io/instance: {{ .Release.Name }}

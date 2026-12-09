@@ -100,14 +100,52 @@ export function makeFormat(locale: string | undefined, bind: Bind) {
     return d.toLocaleTimeString(locale);
   }
 
-  function logTime(rfc3339: string): string {
+  function logTime(rfc3339: string, tz?: string): string {
     const d = new Date(rfc3339);
-    const time = d.toLocaleTimeString(at, { hour12: false });
+    const time = d.toLocaleTimeString(at, {
+      hour12: false,
+      hourCycle: 'h23',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      ...(tz ? { timeZone: tz } : {}),
+    });
     return `${time}.${String(d.getMilliseconds()).padStart(3, '0')}`;
   }
 
-  function logDate(rfc3339: string): string {
-    return new Date(rfc3339).toLocaleDateString(locale);
+  function logDate(rfc3339: string, tz?: string): string {
+    return new Date(rfc3339).toLocaleDateString(locale, tz ? { timeZone: tz } : undefined);
+  }
+
+  // REQ: OBS-003 (ADR-244) — full date, time, and explicit timezone abbreviation for tooltips.
+  function logDateTimeTz(rfc3339: string, tz?: string): string {
+    return new Date(rfc3339).toLocaleString(at, {
+      year: 'numeric',
+      month: 'short',
+      day: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      hourCycle: 'h23',
+      timeZoneName: 'short',
+      ...(tz ? { timeZone: tz } : {}),
+    });
+  }
+
+  // REQ: OBS-003 (ADR-244) — stable YYYY-MM-DD calendar day key in the chosen timezone.
+  function logDayKey(rfc3339: string, tz?: string): string {
+    return new Date(rfc3339).toLocaleDateString('en-CA', tz ? { timeZone: tz } : undefined);
+  }
+
+  // REQ: OBS-003 (ADR-244) — readable calendar day heading for multi-day query log separators.
+  function logDayLabel(rfc3339: string, tz?: string): string {
+    return new Date(rfc3339).toLocaleDateString(at, {
+      weekday: 'short',
+      year: 'numeric',
+      month: 'short',
+      day: 'numeric',
+      ...(tz ? { timeZone: tz } : {}),
+    });
   }
 
   function endsAt(rfc3339: string | null | undefined): string {
@@ -117,7 +155,28 @@ export function makeFormat(locale: string | undefined, bind: Bind) {
     return d.toDateString() === new Date().toDateString() ? time : t('{day} {time}', { day: d.toLocaleDateString(at, { weekday: 'short' }), time });
   }
 
-  return { num, rate, short, pct, ms, bytes, duration, ago, clock, dateTime, monthDay, weekdayDate, weekdayTime, timeOfDay, logTime, logDate, endsAt };
+  return {
+    num,
+    rate,
+    short,
+    pct,
+    ms,
+    bytes,
+    duration,
+    ago,
+    clock,
+    dateTime,
+    monthDay,
+    weekdayDate,
+    weekdayTime,
+    timeOfDay,
+    logTime,
+    logDate,
+    logDateTimeTz,
+    logDayKey,
+    logDayLabel,
+    endsAt,
+  };
 }
 
 export type Format = ReturnType<typeof makeFormat>;
@@ -180,16 +239,64 @@ export function timeOfDay(d: Date): string {
   return f.timeOfDay(d);
 }
 
-/** Query-log time (RFC 3339 with ms) → local "HH:MM:SS.mmm". */
-export function logTime(rfc3339: string): string {
-  return f.logTime(rfc3339);
+/** Query-log time (RFC 3339 with ms) → "HH:MM:SS.mmm" in `tz` (or browser local). */
+export function logTime(rfc3339: string, tz?: string): string {
+  return f.logTime(rfc3339, tz);
 }
 
-export function logDate(rfc3339: string): string {
-  return f.logDate(rfc3339);
+export function logDate(rfc3339: string, tz?: string): string {
+  return f.logDate(rfc3339, tz);
+}
+
+/** Query-log tooltip: full date, time, and timezone abbreviation in `tz` (or browser local). */
+export function logDateTimeTz(rfc3339: string, tz?: string): string {
+  return f.logDateTimeTz(rfc3339, tz);
+}
+
+/** Calendar day key ("YYYY-MM-DD") in `tz` (or browser local), for day boundaries. */
+export function logDayKey(rfc3339: string, tz?: string): string {
+  return f.logDayKey(rfc3339, tz);
+}
+
+/** Readable calendar day heading in `tz` (or browser local). */
+export function logDayLabel(rfc3339: string, tz?: string): string {
+  return f.logDayLabel(rfc3339, tz);
 }
 
 /** A rule's end time: "21:30", or "Tue 21:30" when it isn't today; empty without one. */
 export function endsAt(rfc3339: string | null | undefined): string {
   return f.endsAt(rfc3339);
+}
+
+/** REQ: OBS-003 (ADR-244) — whether `tz` is a valid IANA timezone name recognized by Intl. */
+export function isValidTimeZone(tz: string): boolean {
+  if (!tz) return true;
+  try {
+    new Intl.DateTimeFormat(undefined, { timeZone: tz });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** REQ: OBS-003 (ADR-244) — browser's resolved IANA timezone name (e.g. "America/New_York"). */
+export function browserTz(): string {
+  try {
+    return Intl.DateTimeFormat().resolvedOptions().timeZone || 'local';
+  } catch {
+    return 'local';
+  }
+}
+
+/** REQ: OBS-003 (ADR-244) — IANA timezones supported by the browser (excluding UTC). */
+export function ianaTimeZones(): string[] {
+  try {
+    const fn = (Intl as unknown as { supportedValuesOf?: (k: string) => string[] }).supportedValuesOf;
+    if (typeof fn === 'function') {
+      return fn('timeZone').filter((z) => z !== 'UTC' && z !== 'Etc/UTC');
+    }
+  } catch {
+    // older runtime fallback
+  }
+  return [];
 }

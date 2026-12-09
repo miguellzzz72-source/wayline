@@ -6,7 +6,7 @@
     "license": {
       "name": "Apache-2.0 OR MIT"
     },
-    "version": "0.11.0"
+    "version": "0.12.0"
   },
   "paths": {
     "/api/v1/alerts": {
@@ -15,7 +15,7 @@
           "stats"
         ],
         "summary": "Alerts now (OBS-010).",
-        "description": "The alerts firing at this moment and the last delivery to each destination (with its\nerror, if it failed). Rules are checked on the cluster's primary; on another node\n`evaluating` is false. The destinations and rules themselves are configuration:\n`GET /api/v1/config/entries?kind=alert_destination` and `kind=alert_rule`. An agent reads a\nfailing list's alert without the text of a line it quotes (AGT-009); the messages sent to the\ndestinations are unchanged.",
+        "description": "The alerts firing at this moment and the last delivery to each destination (with its\nerror, if it failed). Rules are checked on the cluster's primary; on another node\n`evaluating` is false. The destinations and rules themselves are configuration:\n`GET /api/v1/config/entries?kind=alert_destination` and `kind=alert_rule`. An agent reads a\nfailing list's alert without the text of a line it quotes (AGT-009), and a failed delivery as\n\"not delivered\" without the error (ADR-255); the messages sent to the destinations are\nunchanged.",
         "operationId": "alerts_status",
         "responses": {
           "200": {
@@ -255,7 +255,7 @@
           "config"
         ],
         "summary": "Send a test alert to one destination (OBS-010, T9.6).",
-        "description": "Sends a message marked as a test, from this node, and answers with what happened: `ok`, or\nthe destination's error (a wrong password, an unreachable server). Nothing is stored, but\nthe test is audited. Needs the operator role. When the private CA file (`tls_ca`) can't be\nused, only an administrator is told why; anyone else gets that it couldn't be (ADR-180).",
+        "description": "Sends a message marked as a test, from this node, and answers with what happened: `ok`, or\nthe destination's error (a wrong password, an unreachable server). Nothing is stored, but\nthe test is audited. Needs the operator role (agents: `config:write:alerts`). An agent is\ntold only that the message wasn't delivered, not why (ADR-255); the audit log keeps the\nreason. When the private CA file (`tls_ca`) can't be used, only an administrator is told why;\nanyone else gets that it couldn't be (ADR-180).",
         "operationId": "test_alert_destination",
         "parameters": [
           {
@@ -1606,6 +1606,16 @@
               }
             }
           },
+          "429": {
+            "description": "This client already has the most sign-ins in progress that one address may have: wait for Retry-After seconds, or finish one.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
           "503": {
             "description": "Not available on this node right now.",
             "content": {
@@ -1843,7 +1853,7 @@
           "system"
         ],
         "summary": "Download a backup of this node.",
-        "description": "One `.ttbk` file (ADR-063) with the configuration files, users and API tokens, devices and\nnames made through the API, the audit log, statistics history, and anomaly baselines.\nSign-in sessions, lists, and the cluster identity aren't included, and neither is the\nquery log (use `wayline backup create --include-qlog` for that). Restore it with\n`wayline backup restore FILE` on the new machine.\n\nThe file holds password hashes: keep it private. Admin only; audited as `backup.create`.",
+        "description": "One `.ttbk` file (ADR-063) with the configuration files, users and API tokens, devices and\nnames made through the API, the audit log, statistics history, and anomaly baselines.\nSign-in sessions, lists, and the cluster identity aren't included, and neither is the\nquery log (use `wayline backup create --include-qlog` for that). Restore it with\n`wayline backup restore FILE` on the new machine.\n\nThe file holds password hashes: keep it private. Admin only; audited as `backup.create`.\nNeeds a signed-in session: API tokens and Basic credentials get 403 (for scripts and cron, run\n`wayline backup create` on the node).",
         "operationId": "backup_download",
         "responses": {
           "200": {
@@ -1857,6 +1867,16 @@
                     "format": "int32",
                     "minimum": 0
                   }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Signed in, but not allowed to do this (role, token scope, or agent restriction).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
                 }
               }
             }
@@ -2534,7 +2554,7 @@
           "config"
         ],
         "summary": "Create, rename, or change a device (API-010).",
-        "description": "Names devices across every view: the query log, live tail, charts, and history (names\nare resolved when read, so earlier queries are relabelled too). To rename, send the new\n`name` in the body. Devices defined in the config files are read-only here (409), and so,\non a primary promoted from replica, are those of the cluster version it builds on. The\nchange is checked against the configuration the node applies (ADR-040, ADR-191): those\nfiles or that version, every device and setting made through the API, and the change.\nNeeds the operator role (or a `write` token).",
+        "description": "Names devices across every view: the query log, live tail, charts, and history (names\nare resolved when read, so earlier queries are relabelled too). To rename, send the new\n`name` in the body. Devices defined in the config files are read-only here (409); on a\nprimary promoted from replica, devices inherited from the cluster version it builds on can\nbe edited or renamed through the API (ADR-243). The change is checked against the\nconfiguration the node applies (ADR-040, ADR-191): those files or that version, every\ndevice and setting made through the API, and the change.\nNeeds the operator role (or a `write` token).",
         "operationId": "put_client",
         "parameters": [
           {
@@ -2596,7 +2616,7 @@
             }
           },
           "409": {
-            "description": "Defined in the config files (or in the cluster version a promoted primary builds on), or an Idempotency-Key reused for another request; or the Idempotency-Key's first request is still running (`change_in_progress`, with `Retry-After`: retry shortly for its answer).",
+            "description": "Defined in the config files, or an Idempotency-Key reused for another request; or the Idempotency-Key's first request is still running (`change_in_progress`, with `Retry-After`: retry shortly for its answer).",
             "content": {
               "application/json": {
                 "schema": {
@@ -2642,7 +2662,7 @@
           "config"
         ],
         "summary": "Delete a device named through the API.",
-        "description": "Its queries, past and future, go back to showing the address, and it leaves its groups\n(the `default` group applies). Devices from the config files can't be deleted here (409),\nnor, on a primary promoted from replica, those of the cluster version it builds on. A device\nstored through the API that isn't in effect (the files or that version have a device of its\nname, or the devices and settings made through the API don't apply) is removed too, even\nwhile they still don't apply after it (`warnings` then say why, ADR-191). Needs the operator\nrole (or a `write` token).",
+        "description": "Its queries, past and future, go back to showing the address, and it leaves its groups\n(the `default` group applies). Devices from the config files can't be deleted here (409);\non a primary promoted from replica, devices inherited from the cluster version it builds on\ncan be deleted through the API (ADR-243). A device stored through the API that isn't in\neffect (the config files have a device of its name, or the devices and settings made\nthrough the API don't apply) is removed too, even while they still don't apply after it\n(`warnings` then say why, ADR-191). Needs the operator role (or a `write` token).",
         "operationId": "delete_client",
         "parameters": [
           {
@@ -2704,7 +2724,7 @@
             }
           },
           "409": {
-            "description": "Defined in the config files (or in the cluster version a promoted primary builds on); or the Idempotency-Key's first request is still running (`change_in_progress`, with `Retry-After`: retry shortly for its answer).",
+            "description": "Defined in the config files; or the Idempotency-Key's first request is still running (`change_in_progress`, with `Retry-After`: retry shortly for its answer).",
             "content": {
               "application/json": {
                 "schema": {
@@ -3581,6 +3601,56 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/Items_DhcpLease"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "config"
+        ],
+        "summary": "Push a DHCP server's leases.",
+        "description": "For a DHCP server on another host than this node (a `dnsmasq` Wayline can't read). Replaces\neverything `source` pushed before with `leases` (so ended leases drop out; an empty list clears\nthe source) and names those devices in the query log and the clients list, below the routers\nWayline reads itself. At most 8 sources hold a set at once, at most 2,048 leases across all\nof them, and a body is at most 1 MiB. A host name always names a device; the MAC addresses of a\nsource may identify devices (as a router's do) only when `[clients] dhcp_push_sources` lists it:\nthe answer says which (`identifies`, also `false` while `router_macs` is off). The list names\nsources; it does not tie a token to one: any token that may push can push under any source name,\nreplace or clear that source's set, and take up the 8 source slots, so give each DHCP host its\nown token and trust it as much as that host. A listed source can bind any IPv4 address, as a\n`[[router]]` can. A lease stops naming its address when it ends; a set not\npushed again within 15 minutes stops identifying devices, and one not pushed within an hour is\nforgotten, as is every set when the node restarts: push on every lease event and at least every\n5 to 10 minutes. The set is held on the node that gets the push; the other cluster members learn\nthe names from it through the device-name exchange within about a minute (a full member also\ntakes the MACs of a listed source, for up to 15 minutes after that node last answers), so push to\none full member, such as the primary's address. Needs the operator role, or an agent token with\nthe `dhcp:push` scope (which allows nothing else; send `X-Wayline-Reason`). Audit-logged as\n`dhcp.push` when the set changed.",
+        "operationId": "dhcp_leases_push",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DhcpLeasePush"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "What was kept.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DhcpLeasePushed"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "A bad source name, MAC, address, or host name, more than 2,048 leases, a ninth source, more than 2,048 across all sources, or a body over 1 MiB.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Signed in, but not allowed to do this (role, token scope, or agent restriction).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
                 }
               }
             }
@@ -5999,6 +6069,186 @@
           },
           "503": {
             "description": "The node isn't reachable over the cluster channel (`node_unreachable`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/outbound-proxy/default": {
+      "put": {
+        "tags": [
+          "system"
+        ],
+        "summary": "Set the outbound HTTP/SOCKS5 proxy used for update checks and URL blocklist downloads.",
+        "description": "The body holds `{ \"proxy\": \"http://proxy.example:3128\" }` (or `{}` to connect directly).\nSupports `http://` (HTTP CONNECT) and `socks5://` / `socks5h://`, with optional `user:password@`\ncredentials sent verbatim. Credentials are never logged, shown in the UI, or echoed back in API\nresponses or diffs. Applies live on every cluster node without a restart. Admins only.",
+        "operationId": "put_outbound_proxy",
+        "parameters": [
+          {
+            "name": "dryRun",
+            "in": "query",
+            "description": "Validate and report the change without applying it.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "name": "simulate",
+            "in": "query",
+            "description": "REQ: OBS-024 — with `dryRun=true`: replay the query log over this window (`24h`,\n`7d`; at most 7 days; `true` for `[simulate] default_window`) and report what the\nchange would have done to those queries (`simulation`). `auto`: only when\n`[simulate] plans_by_default` is on.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "simulateUntil",
+            "in": "query",
+            "description": "REQ: OBS-024 — where the simulated window ends: RFC 3339 or relative (`-24h`).\nDefault now.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Applied (or, with dryRun, what would change).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConfigChange"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The Idempotency-Key was used for another request, or its first request is still running (`change_in_progress`, with `Retry-After`: retry shortly for its answer).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "412": {
+            "description": "The configuration changed since the If-Match version: re-read it and retry.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "The proxy URL is malformed or uses an unsupported scheme.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Too many configuration changes are running at once (`Retry-After`: retry shortly).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "system"
+        ],
+        "summary": "Go back to the config file's `[outbound] proxy` setting.",
+        "description": "Removes what the API or UI stored, so `[outbound] proxy` in the config files (or direct\nconnections by default) applies again. 404 when nothing was stored.",
+        "operationId": "delete_outbound_proxy",
+        "parameters": [
+          {
+            "name": "dryRun",
+            "in": "query",
+            "description": "Validate and report the change without applying it.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "name": "simulate",
+            "in": "query",
+            "description": "REQ: OBS-024 — with `dryRun=true`: replay the query log over this window (`24h`,\n`7d`; at most 7 days; `true` for `[simulate] default_window`) and report what the\nchange would have done to those queries (`simulation`). `auto`: only when\n`[simulate] plans_by_default` is on.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "simulateUntil",
+            "in": "query",
+            "description": "REQ: OBS-024 — where the simulated window ends: RFC 3339 or relative (`-24h`).\nDefault now.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The result.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConfigChange"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Nothing was changed through the API: the file's outbound proxy setting is in effect already.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The Idempotency-Key was used for another request, or its first request is still running (`change_in_progress`, with `Retry-After`: retry shortly for its answer).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Too many configuration changes are running at once (`Retry-After`: retry shortly).",
             "content": {
               "application/json": {
                 "schema": {
@@ -9545,7 +9795,7 @@
           "auth"
         ],
         "summary": "Add a user (admin).",
-        "description": "`role` is `viewer`, `operator`, or `admin`. The password needs at least 10 characters.",
+        "description": "`role` is `viewer`, `operator`, or `admin`. The password needs at least 10 characters.\nNeeds a signed-in session: API tokens and Basic credentials get 403.",
         "operationId": "create_user",
         "requestBody": {
           "content": {
@@ -9564,6 +9814,16 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/UserInfo"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Signed in, but not allowed to do this (role, token scope, or agent restriction).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
                 }
               }
             }
@@ -9587,7 +9847,7 @@
           "auth"
         ],
         "summary": "Delete a user (admin).",
-        "description": "Also deletes their sessions and tokens. The last enabled admin can't be deleted.",
+        "description": "Also deletes their sessions and tokens. The last enabled admin can't be deleted.\nNeeds a signed-in session: API tokens and Basic credentials get 403.",
         "operationId": "delete_user",
         "parameters": [
           {
@@ -9604,6 +9864,16 @@
         "responses": {
           "204": {
             "description": "Deleted."
+          },
+          "403": {
+            "description": "Signed in, but not allowed to do this (role, token scope, or agent restriction).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
           },
           "404": {
             "description": "Not found.",
@@ -9632,7 +9902,7 @@
           "auth"
         ],
         "summary": "Change a user (admin).",
-        "description": "Role, disabled, HTTP Basic opt-in, a new password (ends their sessions), or a TOTP reset.\nThe last enabled admin can't be demoted or disabled.",
+        "description": "Role, disabled, HTTP Basic opt-in, a new password (ends their sessions), or a TOTP reset.\nThe last enabled admin can't be demoted or disabled.\nNeeds a signed-in session: API tokens and Basic credentials get 403.",
         "operationId": "update_user",
         "parameters": [
           {
@@ -9663,6 +9933,16 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/UserInfo"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Signed in, but not allowed to do this (role, token scope, or agent restriction).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
                 }
               }
             }
@@ -9993,7 +10273,8 @@
             "type": [
               "string",
               "null"
-            ]
+            ],
+            "description": "Why it failed (the destination's own message where there is one). An agent is told only\nthat it wasn't delivered (ADR-255)."
           },
           "ok": {
             "type": "boolean"
@@ -10017,7 +10298,7 @@
               "string",
               "null"
             ],
-            "description": "Why it wasn't delivered (the destination's own message where there is one)."
+            "description": "Why it wasn't delivered (the destination's own message where there is one). An agent is\ntold only that it wasn't delivered (ADR-255)."
           },
           "ok": {
             "type": "boolean"
@@ -10459,6 +10740,35 @@
           "windowStart": {
             "type": "string",
             "description": "The window examined (RFC 3339 start, and length in seconds)."
+          }
+        }
+      },
+      "AnswerRecord": {
+        "type": "object",
+        "description": "REQ: DNS-006, FLT-013 (ADR-246, GitHub issue #152) — one decoded DNS resource record from a\ncached or local answer.",
+        "required": [
+          "name",
+          "rtype",
+          "ttl",
+          "value"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "example": "example.com"
+          },
+          "rtype": {
+            "type": "string",
+            "example": "A"
+          },
+          "ttl": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "value": {
+            "type": "string",
+            "example": "93.184.216.34"
           }
         }
       },
@@ -10963,6 +11273,13 @@
           "rcode": {
             "type": "string",
             "example": "NOERROR"
+          },
+          "records": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AnswerRecord"
+            },
+            "description": "REQ: DNS-006 (ADR-246, GitHub issue #152) — decoded answer records from the cached\nresponse (absent for negative/NODATA entries or answers from older nodes)."
           },
           "ttlLeftSeconds": {
             "type": "integer",
@@ -13224,7 +13541,7 @@
             "items": {
               "type": "string"
             },
-            "description": "Agent tokens: any of `analytics:read`, `querylog:read`, `config:read`,\n`config:write:clients`, `config:write:records`, `config:write:forwards`\n(`config:write:*` for all three), `ops:pause`, `ops:cache`, `ops:anomalies`,\n`cluster:admin`, `cluster:upgrade`.\nDefault: `analytics:read` and `config:read` (read-only, no query log). Each needs a\nrole you have."
+            "description": "Agent tokens: any of `analytics:read`, `querylog:read`, `config:read`,\n`config:write:clients`, `config:write:records`, `config:write:forwards`\n(`config:write:*` for all three), `ops:pause`, `ops:cache`, `ops:anomalies`,\n`cluster:admin`, `cluster:upgrade`, `dhcp:push` (the credential of a DHCP host: it pushes\nthat host's leases and nothing else).\nDefault: `analytics:read` and `config:read` (read-only, no query log). Each needs a\nrole you have."
           }
         }
       },
@@ -13583,6 +13900,100 @@
           "source": {
             "type": "string",
             "description": "`router` (read from a `[[router]]`) or `mdns` (the name the device announces,\n`[clients] mdns`; no MAC)."
+          }
+        }
+      },
+      "DhcpLeaseIn": {
+        "type": "object",
+        "description": "One lease of a pushed set (`POST /api/v1/dhcp/leases`).",
+        "required": [
+          "mac",
+          "ip"
+        ],
+        "properties": {
+          "expiresUnixSeconds": {
+            "type": "integer",
+            "format": "int64",
+            "description": "When the lease ends (Unix seconds; 0 or left out when unknown). An ended one is skipped.",
+            "minimum": 0
+          },
+          "hostname": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Its host name; empty or `*` (dnsmasq's \"none\") means it has none."
+          },
+          "ip": {
+            "type": "string",
+            "description": "Its IPv4 address."
+          },
+          "mac": {
+            "type": "string",
+            "description": "The device's MAC (`aa:bb:cc:dd:ee:ff` or `aa-bb-..`)."
+          }
+        },
+        "additionalProperties": false
+      },
+      "DhcpLeasePush": {
+        "type": "object",
+        "description": "The leases one DHCP server holds, pushed from another host (REQ: T8.2, issue 150).",
+        "required": [
+          "source",
+          "leases"
+        ],
+        "properties": {
+          "leases": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/DhcpLeaseIn"
+            },
+            "description": "All the server's current leases (at most 2,048, and at most 2,048 across all sources); an\nempty list clears the source."
+          },
+          "source": {
+            "type": "string",
+            "description": "Who pushes: 1 to 64 of letters, digits, `.`, `_`, `-` (for example `dnsmasq-main`). Each\npush replaces everything this source pushed before. At most 8 sources hold a set at once."
+          }
+        },
+        "additionalProperties": false
+      },
+      "DhcpLeasePushed": {
+        "type": "object",
+        "description": "What a lease push kept.",
+        "required": [
+          "source",
+          "accepted",
+          "skippedExpired",
+          "skippedUnusable",
+          "identifies",
+          "changed"
+        ],
+        "properties": {
+          "accepted": {
+            "type": "integer",
+            "description": "Leases now held for the source.",
+            "minimum": 0
+          },
+          "changed": {
+            "type": "boolean",
+            "description": "Whether the set differs from the source's last one (a repeat of the same list only\nrefreshes its clock)."
+          },
+          "identifies": {
+            "type": "boolean",
+            "description": "Whether this source's MAC addresses may identify devices: it is listed in `[clients]\ndhcp_push_sources` (and `router_macs` is on). `false`: its host names name devices, and\nnothing else of it is used."
+          },
+          "skippedExpired": {
+            "type": "integer",
+            "description": "Leases left out because they had already ended.",
+            "minimum": 0
+          },
+          "skippedUnusable": {
+            "type": "integer",
+            "description": "Leases left out because no device can have them: a loopback, unspecified, multicast or\nbroadcast address, or a MAC that is all zero or multicast.",
+            "minimum": 0
+          },
+          "source": {
+            "type": "string"
           }
         }
       },
@@ -14513,6 +14924,13 @@
           "qtype": {
             "type": "string"
           },
+          "records": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AnswerRecord"
+            },
+            "description": "REQ: FLT-013 (ADR-246, GitHub issue #152) — decoded answer records currently known for\nthis name and type (from local records/zones or this node's cache; absent when blocked,\nrefused, or not cached)."
+          },
           "route": {
             "oneOf": [
               {
@@ -15113,7 +15531,7 @@
         "properties": {
           "code": {
             "type": "string",
-            "description": "Stable: `upstream_down`, `upstream_group_down`, `not_serving`, `node_down`,\n`sync_lag`, `list_failing`, `list_stale`, `rate_limited`, `servfail_rate`, `disk_full`,\n`slo_burn`, `probe_failing`, `cert_expiring`, `cert_expired`, `cluster_pinned`,\n`rollout_stuck`, `kubernetes_stale`, `history_unavailable` (a node's history store fails:\ndegraded, never severe), `site_differs` (a node's groups follow the site it announced, not\nthe one `[cluster] site` says now), `site_empty` (`WAYLINE_CLUSTER_SITE` is empty, or unset\nwhere a site is required: the node uses its `[cluster] site`).",
+            "description": "Stable: `upstream_down`, `upstream_group_down`, `not_serving`, `node_down`,\n`sync_lag`, `list_failing`, `list_stale`, `rate_limited`, `servfail_rate`, `disk_full`,\n`slo_burn`, `probe_failing`, `cert_expiring`, `cert_expired`, `cluster_pinned`,\n`rollout_stuck`, `kubernetes_stale`, `kubernetes_table_missing` (a resolver pod turned\nready without the cluster's workload table), `history_unavailable` (a node's history store fails:\ndegraded, never severe), `site_differs` (a node's groups follow the site it announced, not\nthe one `[cluster] site` says now), `site_empty` (`WAYLINE_CLUSTER_SITE` is empty, or unset\nwhere a site is required: the node uses its `[cluster] site`).",
             "example": "upstream_down"
           },
           "level": {
@@ -21242,6 +21660,13 @@
             "type": "integer",
             "format": "int64",
             "minimum": 0
+          },
+          "upstream": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "REQ: OBS-001, OBS-003 (ADR-244) — the upstream whose answer won for this query, resolved\nfrom the logged upstream ID (absent when no upstream answered or the ID is unknown)."
           },
           "upstreamMs": {
             "type": "number",

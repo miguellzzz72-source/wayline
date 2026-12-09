@@ -81,7 +81,7 @@
   <section class="card">
     <h2>{t('In effect')}</h2>
     {#if rules.length === 0}
-      <p class="empty">{t('No quick rules. Make one here, or from "Why?" in the query log.')}</p>
+      <p class="empty">{t('No quick rules. Make one here, or from "Explain & rule" in the query log.')}</p>
     {:else}
       <div class="table-wrap">
         <table data-testid="rules-table">

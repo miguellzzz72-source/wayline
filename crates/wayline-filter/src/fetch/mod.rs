@@ -6,6 +6,7 @@
 //! actually changed. Nothing here touches the query path.
 
 mod http;
+mod proxy;
 mod store;
 
 use std::collections::HashMap;
@@ -20,7 +21,9 @@ use tracing::{debug, info, warn};
 
 pub use self::http::{
     BodyStream, Client, Conditional, HttpError, Resolve, Response, SystemResolver,
+    is_link_local_or_metadata,
 };
+pub use self::proxy::Proxy;
 pub use self::store::{ListMeta, Store, content_hash, count_lines};
 
 /// Where a list's rules come from.
@@ -262,6 +265,11 @@ impl Fetcher {
             rescheduled: Notify::new(),
             flights: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// REQ: OPS-004, FLT-004 (ADR-240) — updates the outbound proxy used by future downloads.
+    pub fn set_proxy(&self, proxy: Option<Proxy>) {
+        self.client.set_proxy(proxy);
     }
 
     pub fn store(&self) -> &Store {

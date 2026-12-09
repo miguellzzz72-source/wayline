@@ -16,6 +16,7 @@ mod log_line;
 pub mod neigh;
 pub mod peer_limit;
 pub mod proxy;
+mod quic_limits;
 #[cfg(target_os = "linux")]
 pub mod stacks;
 #[cfg(target_os = "linux")]

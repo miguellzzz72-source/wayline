@@ -239,6 +239,24 @@ fn changes_state(r: &Read) -> bool {
     )
 }
 
+/// What a peer the registry doesn't list is told (the words a shipped segment's refusal uses).
+const NOT_LISTED: &str = "this node isn't in the cluster's registry";
+
+/// REQ: CLU-002, CLU-009 (ADR-252) — the reads an ephemeral member (a resolver pod) is answered
+/// over `api.read`: the cluster's top domains, which its cache warm-up asks for (`warm.rs`:
+/// `Federated::top(TopKind::Domains, hour, limit, None)`), and nothing else. Every other read is
+/// for a node that serves a UI or the API, which a pod doesn't (ADR-143).
+fn pod_may_read(r: &Read) -> bool {
+    matches!(
+        r,
+        Read::Top {
+            kind: TopKind::Domains,
+            client: None,
+            ..
+        }
+    )
+}
+
 /// REQ: OBS-028, CLU-007 (ADR-219) — what `node_log` asks peer `peer` for `node`'s rows: the node
 /// itself its own log (`params` with `node:local`, as `Queries`, or `QueriesNegated` for a negated
 /// filter), every other peer what `node` shipped to it.
@@ -418,17 +436,19 @@ pub(crate) fn rpc_handler(
             // nothing a user did arrives through it: it never forwards a write, and never
             // pauses blocking or flushes caches on other nodes. REQ: CLU-005 (T10.7, ADR-143) —
             // a peer the registry doesn't list is treated the same.
-            let ephemeral = !cluster
-                .identity
-                .registry()
-                .iter()
-                .any(|n| n.node_id == peer && !n.ephemeral);
+            let registry = cluster.identity.registry();
+            let ephemeral = !registry.iter().any(|n| n.node_id == peer && !n.ephemeral);
+            // REQ: CLU-002, CLU-009 (ADR-252) — whether the registry lists the peer at all.
+            let listed = registry.iter().any(|n| n.node_id == peer);
+            drop(registry);
             if ephemeral && kind == crate::forward::KIND {
                 return Err("an ephemeral member can't forward configuration writes".into());
             }
             if kind == wayline_cluster::failover::KIND {
                 // REQ: CLU-005 — a vote request (ADR-056); the ballot is written to disk first.
-                return tokio::task::spawn_blocking(move || {
+                // REQ: CLU-005 (ADR-252) — on the election's own threads, not the pool the
+                // reads fill.
+                return wayline_cluster::net::run_control(move || {
                     wayline_cluster::failover::answer(&cluster, &peer, &body)
                 })
                 .await
@@ -437,7 +457,7 @@ pub(crate) fn rpc_handler(
             if kind == wayline_cluster::failover::HANDOVER_KIND {
                 // REQ: CLU-005 (ADR-154) — a Git-managed node asks this emergency primary to hand
                 // over; refused unless the asker is an eligible, Git-managed node that is up.
-                return tokio::task::spawn_blocking(move || {
+                return wayline_cluster::net::run_control(move || {
                     wayline_cluster::failover::answer_handover(&cluster, &peer)
                 })
                 .await
@@ -445,7 +465,7 @@ pub(crate) fn rpc_handler(
             }
             if kind == wayline_cluster::renew::KIND {
                 // REQ: CLU-001 — a peer renewing its node certificate (T5.4c).
-                return tokio::task::spawn_blocking(move || {
+                return wayline_cluster::net::run_control(move || {
                     wayline_cluster::renew::answer(&cluster, &peer, &body)
                 })
                 .await
@@ -479,6 +499,11 @@ pub(crate) fn rpc_handler(
             if kind == crate::drill::KIND {
                 // REQ: CLU-014 — a drill started or ended here (a user acted elsewhere; never
                 // through an ephemeral member), a drill's window to record, or a read.
+                // REQ: CLU-009 (ADR-252) — a peer the registry doesn't list is answered none of
+                // it (a listed pod still relays through the primary).
+                if !listed {
+                    return Err(NOT_LISTED.into());
+                }
                 return crate::drill::handle(src, cluster, peer, body, ephemeral).await;
             }
             if kind == crate::rollout::surface::KIND {
@@ -508,11 +533,20 @@ pub(crate) fn rpc_handler(
             }
             if kind == crate::devices::KIND {
                 // REQ: CLU-002 (ADR-125) — the device names this node's routers and mDNS know.
+                // REQ: CLU-009 (ADR-252) — to a peer the registry lists (a pod names clients
+                // the same way), not to one it doesn't.
+                if !listed {
+                    return Err(NOT_LISTED.into());
+                }
                 return crate::devices::own(&src.pipeline);
             }
             if kind == crate::kubernetes::KIND {
                 // REQ: FLT-017 — asked for this node's workload table, or given the watcher's.
                 // Resolver pods (ephemeral) never watch, so they never send one.
+                // REQ: CLU-009 (ADR-252) — a peer the registry doesn't list gets neither.
+                if !listed {
+                    return Err(NOT_LISTED.into());
+                }
                 return tokio::task::spawn_blocking(move || {
                     crate::kubernetes::handle(&src, &body, !ephemeral)
                 })
@@ -576,6 +610,16 @@ pub(crate) fn rpc_handler(
                 // REQ: OPS-011 (ADR-172) — a part is redacted under the asker's key, which lets the
                 // asker undo the address permutation: only a member we trust to ask may have one.
                 return Err("an ephemeral member can't ask for a support package".into());
+            }
+            // REQ: CLU-002, CLU-009 (ADR-252) — a peer the registry doesn't list reads nothing
+            // here, and an ephemeral member (a resolver pod) only what its cache warm-up asks the
+            // cluster for: the top domains of all nodes (`warm.rs`). A list of what is allowed, so
+            // a read added later is closed to pods until someone adds it here.
+            if !listed {
+                return Err(NOT_LISTED.into());
+            }
+            if ephemeral && !pod_may_read(&read) {
+                return Err("an ephemeral member can't make this read".into());
             }
             tokio::task::spawn_blocking(move || answer(local.as_ref(), read))
                 .await
@@ -2653,6 +2697,14 @@ impl Backend for Federated {
     fn dhcp_leases(&self) -> Vec<wayline_api::model::DhcpLease> {
         self.local.dhcp_leases()
     }
+    // REQ: T8.2, CLU-002 (ADR-248) — the set is held on the node that gets the push; the other
+    // members learn its names (and a listed source's MACs) through the `devices.names` exchange.
+    fn dhcp_leases_push(
+        &self,
+        push: wayline_api::model::DhcpLeasePush,
+    ) -> Result<wayline_api::model::DhcpLeasePushed, Problem> {
+        self.local.dhcp_leases_push(push)
+    }
     fn new_domains(
         &self,
         since_s: u64,
@@ -4329,6 +4381,160 @@ mod ephemeral_tests {
         );
     }
 
+    /// A node with a replica, a resolver pod and a registry that lists nobody else, and the
+    /// handler that answers its peers.
+    fn handler_with_a_pod() -> (RpcHandler, tempfile::TempDir, tempfile::TempDir) {
+        use wayline_cluster::node::{Identity, NodeRecord};
+        let dir = tempfile::tempdir().unwrap();
+        let id = Identity::init(
+            dir.path(),
+            "home",
+            vec!["https://127.0.0.1:1".into()],
+            "k8s",
+        )
+        .unwrap();
+        let member = |node_id: &str, ephemeral: bool| NodeRecord {
+            node_id: node_id.into(),
+            site: node_id.into(),
+            eligible: false,
+            advertise: Vec::new(),
+            joined: 1,
+            witness: false,
+            ephemeral,
+        };
+        let mut registry = id.registry();
+        registry.push(member("replica-1", false));
+        registry.push(member("pod-1", true));
+        id.save_registry(&registry).unwrap();
+        let cluster = Cluster::new(id, "0.1.0");
+        let data = tempfile::tempdir().unwrap();
+        let src = Arc::new(crate::http::tests::sources_in(data.path()));
+        (rpc_handler(src, Arc::new(NoBackend), cluster), dir, data)
+    }
+
+    /// REQ: CLU-002, CLU-009 (ADR-252) — over `api.read` a resolver pod (an ephemeral member) is
+    /// answered the one read its cache warm-up makes, the top domains of the cluster, and refused
+    /// every other: what it may read is a list, so a read added later is closed to it until it is
+    /// listed. A member the registry lists is answered everything.
+    #[tokio::test]
+    async fn clu_009_an_ephemeral_member_reads_only_what_the_cache_warm_up_needs() {
+        let (handler, _dir, _data) = handler_with_a_pod();
+        let ask = |peer: &str, read: Read| {
+            handler(peer.into(), KIND.into(), serde_json::to_vec(&read).unwrap())
+        };
+        let top = |kind, client| Read::Top {
+            kind,
+            hour: Hour::Current,
+            limit: 10,
+            client,
+        };
+        ask("pod-1", top(TopKind::Domains, None))
+            .await
+            .expect("the warm-up's read is answered");
+        let client: Option<IpAddr> = Some("192.168.1.9".parse().unwrap());
+        let refused = [
+            top(TopKind::Domains, client),
+            top(TopKind::Clients, None),
+            top(TopKind::Blocked, None),
+            Read::Identities,
+            Read::Identity {
+                client: "192.168.1.9".into(),
+            },
+            Read::Timeseries {
+                step: Step::Minute,
+                from_s: 0,
+                to_s: 1,
+            },
+            Read::ConfigEntries { kind: None },
+            Read::ConfigVersion,
+            Read::ClusterNodes,
+            Read::Health,
+            Read::Anomalies { since_s: 0 },
+            Read::CacheStats,
+        ];
+        for read in refused {
+            let what = format!("{read:?}");
+            let e = ask("pod-1", read)
+                .await
+                .expect_err(&format!("an ephemeral member read {what}"));
+            assert!(e.contains("ephemeral member"), "{what}: {e}");
+        }
+        for read in [
+            top(TopKind::Domains, None),
+            top(TopKind::Clients, client),
+            Read::ConfigVersion,
+        ] {
+            ask("replica-1", read)
+                .await
+                .expect("a listed member reads what it always did");
+        }
+    }
+
+    /// REQ: CLU-002, CLU-009, CLU-005 (ADR-252) — a peer the registry doesn't list (a certificate
+    /// that outlived its entry, or a node the registry hasn't been told of yet) is answered none of
+    /// the reads: not `api.read`, not the device names, not the workload table, and none of the
+    /// drill calls (a list, a report, the seen table, a window, a relay). A pod that is listed
+    /// still gets the device names, may pull the workload table, which its start waits for, and
+    /// relays drill calls through the primary.
+    #[tokio::test]
+    async fn clu_009_a_peer_the_registry_does_not_list_is_answered_no_read_or_drill_call() {
+        let (handler, _dir, _data) = handler_with_a_pod();
+        let drill = |op: &crate::drill::Op| serde_json::to_vec(op).unwrap();
+        let read = serde_json::to_vec(&Read::Top {
+            kind: TopKind::Domains,
+            hour: Hour::Current,
+            limit: 10,
+            client: None,
+        })
+        .unwrap();
+        for (kind, body) in [
+            (KIND, read.clone()),
+            (crate::devices::KIND, Vec::new()),
+            (crate::kubernetes::KIND, Vec::new()),
+            (crate::drill::KIND, drill(&crate::drill::Op::List)),
+            (crate::drill::KIND, drill(&crate::drill::Op::Active)),
+            (
+                crate::drill::KIND,
+                drill(&crate::drill::Op::Seen { days: 1 }),
+            ),
+            (
+                crate::drill::KIND,
+                drill(&crate::drill::Op::Report { id: "d1".into() }),
+            ),
+            (
+                crate::drill::KIND,
+                drill(&crate::drill::Op::Relay {
+                    call: Box::new(crate::drill::Op::List),
+                    skip: Vec::new(),
+                }),
+            ),
+        ] {
+            let e = handler("a-stranger".into(), kind.into(), body.clone())
+                .await
+                .expect_err(&format!("{kind} answered a peer the registry doesn't list"));
+            assert!(e.contains("registry"), "{kind}: {e}");
+            if kind != KIND {
+                // A listed pod reads them: its own refusals, if any, aren't the registry's.
+                let listed = handler("pod-1".into(), kind.into(), body).await;
+                assert!(
+                    listed.as_ref().is_ok() || !listed.as_ref().unwrap_err().contains("registry"),
+                    "{kind}: {listed:?}"
+                );
+            }
+        }
+        assert!(
+            handler("pod-1".into(), crate::devices::KIND.into(), Vec::new())
+                .await
+                .is_ok(),
+            "a listed pod gets the device names"
+        );
+        assert!(
+            handler("replica-1".into(), crate::devices::KIND.into(), Vec::new())
+                .await
+                .is_ok()
+        );
+    }
+
     /// REQ: OPS-010, OPS-014 — maintenance and updates find their node the same way (one helper):
     /// `local` and this node's own ID are here; a member of the registry not heard from is
     /// `node_unreachable` with the call's own hint; anything else `node_unknown`.
@@ -4428,6 +4634,7 @@ mod name_tests {
             proto: "udp".into(),
             list: None,
             rule: None,
+            upstream: None,
             total_ms: 1.0,
             upstream_ms: 0.5,
             response_bytes: 40,

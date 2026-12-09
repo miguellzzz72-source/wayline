@@ -330,6 +330,81 @@ mod tests {
         assert_eq!(std::fs::metadata(&cert).unwrap().modified().unwrap(), first);
     }
 
+    /// The first DER element of `der`: its tag, its content, and what follows it.
+    fn tlv(der: &[u8]) -> (u8, &[u8], &[u8]) {
+        let (tag, first) = (der[0], der[1]);
+        let (len, header) = if first < 0x80 {
+            (usize::from(first), 2)
+        } else {
+            let n = usize::from(first & 0x7f);
+            let len = der[2..2 + n]
+                .iter()
+                .fold(0usize, |acc, b| (acc << 8) | usize::from(*b));
+            (len, 2 + n)
+        };
+        (tag, &der[header..header + len], &der[header + len..])
+    }
+
+    /// REQ: API-003, NFR-005 (ADR-247) — the self-signed certificate's key has the layout the
+    /// earlier build wrote for an ECDSA P-256 key, so a node that goes back to the earlier version
+    /// reads it: PKCS#8 version 0 holding an `ECPrivateKey` of version 1, with the public key in
+    /// `[1]` and no parameters in `[0]` (the curve is in the algorithm identifier).
+    #[test]
+    fn api_003_the_self_signed_key_keeps_the_layout_an_earlier_build_reads() {
+        use rustls::pki_types::PrivateKeyDer;
+        use rustls::pki_types::pem::PemObject as _;
+        let dir = tempfile::tempdir().unwrap();
+        let (cert, key) = (dir.path().join("cert.pem"), dir.path().join("key.pem"));
+        make_self_signed(&cert, &key, &["api.example".to_owned()]).unwrap();
+        let pem = std::fs::read(&key).unwrap();
+        let key = PrivateKeyDer::from_pem_slice(&pem).unwrap();
+        assert!(matches!(key, PrivateKeyDer::Pkcs8(_)), "a PKCS#8 key");
+        let der = key.secret_der();
+
+        // PrivateKeyInfo ::= SEQUENCE { version, algorithm, privateKey }, nothing after it.
+        let (tag, info, rest) = tlv(der);
+        assert_eq!((tag, rest.len()), (0x30, 0), "one SEQUENCE");
+        let (tag, version, info) = tlv(info);
+        assert_eq!((tag, version), (0x02, &[0u8][..]), "PKCS#8 version 0");
+        // The algorithm is id-ecPublicKey with the named curve prime256v1.
+        let (tag, algorithm, info) = tlv(info);
+        assert_eq!(tag, 0x30);
+        assert_eq!(
+            algorithm,
+            [
+                0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x08, 0x2a, 0x86, 0x48,
+                0xce, 0x3d, 0x03, 0x01, 0x07
+            ]
+        );
+        // The private key is an OCTET STRING and nothing follows it (no attributes).
+        let (tag, private_key, rest) = tlv(info);
+        assert_eq!(
+            (tag, rest.len()),
+            (0x04, 0),
+            "the private key, then nothing"
+        );
+
+        // ECPrivateKey ::= SEQUENCE { version 1, privateKey, [0] parameters OPTIONAL, [1] publicKey }
+        let (tag, ec, rest) = tlv(private_key);
+        assert_eq!((tag, rest.len()), (0x30, 0), "one SEQUENCE");
+        let (tag, version, ec) = tlv(ec);
+        assert_eq!((tag, version), (0x02, &[1u8][..]), "ECPrivateKey version 1");
+        let (tag, scalar, ec) = tlv(ec);
+        assert_eq!(
+            (tag, scalar.len()),
+            (0x04, 32),
+            "the 32-byte private scalar"
+        );
+        // The next element is [1], so there is no [0] (0xa0) with the parameters.
+        let (tag, public, rest) = tlv(ec);
+        assert_eq!(tag, 0xa1, "the public key is in [1], with no [0] before it");
+        assert_eq!(rest.len(), 0, "nothing after [1]");
+        let (tag, bits, _) = tlv(public);
+        assert_eq!(tag, 0x03, "a BIT STRING");
+        assert_eq!(bits.len(), 66, "no unused bits, then a 65-byte point");
+        assert_eq!(bits[..2], [0x00, 0x04], "an uncompressed point");
+    }
+
     /// REQ: API-003 (ADR-149) — over TLS a request is marked HTTPS and carries the peer's
     /// address (`wayline ctl`'s client, trusting the self-signed certificate, gets through);
     /// plain HTTP on the same port is redirected to https://, except the probes; HSTS only

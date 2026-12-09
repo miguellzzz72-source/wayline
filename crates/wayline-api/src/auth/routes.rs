@@ -753,7 +753,8 @@ pub struct CreateToken {
     /// Agent tokens: any of `analytics:read`, `querylog:read`, `config:read`,
     /// `config:write:clients`, `config:write:records`, `config:write:forwards`
     /// (`config:write:*` for all three), `ops:pause`, `ops:cache`, `ops:anomalies`,
-    /// `cluster:admin`, `cluster:upgrade`.
+    /// `cluster:admin`, `cluster:upgrade`, `dhcp:push` (the credential of a DHCP host: it pushes
+    /// that host's leases and nothing else).
     /// Default: `analytics:read` and `config:read` (read-only, no query log). Each needs a
     /// role you have.
     #[serde(default)]
@@ -1578,7 +1579,9 @@ fn login_error(message: &str) -> Response {
 #[utoipa::path(get, path = "/api/v1/auth/oidc/{id}/start", tag = "auth",
     params(("id" = String, Path, description = "Provider ID"), OidcStart),
     responses((status = 302, description = "To the provider's sign-in page."),
-        (status = 404, body = Problem, description = "Not found."), (status = 503, body = Problem, description = "Not available on this node right now.")))]
+        (status = 404, body = Problem, description = "Not found."),
+        (status = 429, body = Problem, description = "This client already has the most sign-ins in progress that one address may have: wait for Retry-After seconds, or finish one."),
+        (status = 503, body = Problem, description = "Not available on this node right now.")))]
 pub(crate) async fn oidc_start(
     State(auth): State<AuthState>,
     headers: HeaderMap,
@@ -1590,7 +1593,9 @@ pub(crate) async fn oidc_start(
         return login_error("sign-in providers aren't configured");
     };
     let back = super::oidc::safe_return(q.return_to.as_deref());
-    match oidc.start(&id, &back).await {
+    // REQ: API-004 (ADR-258) — a client's own limit is answered as a rate limit, not a page for a browser.
+    let client = remote(&auth, &req_ext, &headers);
+    match oidc.start(&id, &back, client).await {
         Ok(s) => {
             let mut r = to_ui(&s.redirect);
             r.headers_mut().insert(
@@ -1599,6 +1604,7 @@ pub(crate) async fn oidc_start(
             );
             r
         }
+        Err(p) if p.retry_after.is_some() => p.into_response(),
         Err(p) => login_error(&p.detail),
     }
 }
@@ -2134,8 +2140,9 @@ pub(crate) async fn list_users(State(auth): State<AuthState>) -> Result<Json<Use
 /// Add a user (admin).
 ///
 /// `role` is `viewer`, `operator`, or `admin`. The password needs at least 10 characters.
+/// Needs a signed-in session: API tokens and Basic credentials get 403.
 #[utoipa::path(post, path = "/api/v1/users", tag = "auth", request_body = CreateUser,
-    responses((status = 201, body = UserInfo, description = "Created."), (status = 409, body = Problem, description = "Conflicts with the current state: problem+json says what to change.")))]
+    responses((status = 201, body = UserInfo, description = "Created."), (status = 403, body = Problem, description = "Signed in, but not allowed to do this (role, token scope, or agent restriction)."), (status = 409, body = Problem, description = "Conflicts with the current state: problem+json says what to change.")))]
 pub(crate) async fn create_user(
     State(auth): State<AuthState>,
     headers: HeaderMap,
@@ -2146,6 +2153,8 @@ pub(crate) async fn create_user(
     auth.identity_writable()?;
     let r = body(b)?;
     let p = principal(&req_ext)?;
+    // REQ: API-003 (T38.4, ADR-254) — adding a user comes from a signed-in session.
+    Auth::require_session(&p)?;
     let (ip, why) = (remote(&auth, &req_ext, &headers), reason(&headers));
     blocking(move || {
         let u = auth.create_user(
@@ -2170,9 +2179,10 @@ pub(crate) async fn create_user(
 ///
 /// Role, disabled, HTTP Basic opt-in, a new password (ends their sessions), or a TOTP reset.
 /// The last enabled admin can't be demoted or disabled.
+/// Needs a signed-in session: API tokens and Basic credentials get 403.
 #[utoipa::path(patch, path = "/api/v1/users/{id}", tag = "auth", request_body = UpdateUser,
     params(("id" = i64, Path, description = "User ID")),
-    responses((status = 200, body = UserInfo, description = "The result."), (status = 404, body = Problem, description = "Not found."), (status = 409, body = Problem, description = "Conflicts with the current state: problem+json says what to change.")))]
+    responses((status = 200, body = UserInfo, description = "The result."), (status = 403, body = Problem, description = "Signed in, but not allowed to do this (role, token scope, or agent restriction)."), (status = 404, body = Problem, description = "Not found."), (status = 409, body = Problem, description = "Conflicts with the current state: problem+json says what to change.")))]
 pub(crate) async fn update_user(
     State(auth): State<AuthState>,
     headers: HeaderMap,
@@ -2184,6 +2194,9 @@ pub(crate) async fn update_user(
     auth.identity_writable()?;
     let r = body(b)?;
     let p = principal(&req_ext)?;
+    // REQ: API-003 (T38.4, ADR-254) — changing a user (role, password, two-factor reset) comes
+    // from a signed-in session.
+    Auth::require_session(&p)?;
     let (ip, why) = (remote(&auth, &req_ext, &headers), reason(&headers));
     blocking(move || {
         let st = auth.state();
@@ -2254,9 +2267,10 @@ pub(crate) async fn update_user(
 /// Delete a user (admin).
 ///
 /// Also deletes their sessions and tokens. The last enabled admin can't be deleted.
+/// Needs a signed-in session: API tokens and Basic credentials get 403.
 #[utoipa::path(delete, path = "/api/v1/users/{id}", tag = "auth",
     params(("id" = i64, Path, description = "User ID")),
-    responses((status = 204, description = "Deleted."), (status = 404, body = Problem, description = "Not found."), (status = 409, body = Problem, description = "Conflicts with the current state: problem+json says what to change.")))]
+    responses((status = 204, description = "Deleted."), (status = 403, body = Problem, description = "Signed in, but not allowed to do this (role, token scope, or agent restriction)."), (status = 404, body = Problem, description = "Not found."), (status = 409, body = Problem, description = "Conflicts with the current state: problem+json says what to change.")))]
 pub(crate) async fn delete_user(
     State(auth): State<AuthState>,
     headers: HeaderMap,
@@ -2266,6 +2280,8 @@ pub(crate) async fn delete_user(
     // REQ: CLU-003 (T9.1) — on a replica, identities come from the primary.
     auth.identity_writable()?;
     let p = principal(&req_ext)?;
+    // REQ: API-003 (T38.4, ADR-254) — removing a user comes from a signed-in session.
+    Auth::require_session(&p)?;
     let (ip, why) = (remote(&auth, &req_ext, &headers), reason(&headers));
     blocking(move || {
         let st = auth.state();

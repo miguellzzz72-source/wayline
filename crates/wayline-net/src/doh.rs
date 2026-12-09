@@ -119,7 +119,7 @@ const LIMITS: Limits = REAL;
 const LIMITS: Limits = SCALED;
 /// Largest part of an answer handed to hyper at a time (one frame of the default size): the
 /// wait for room starts again with each part, so a slow reader that keeps reading isn't cut.
-const ANSWER_PART: usize = 16 * 1024;
+pub(crate) const ANSWER_PART: usize = 16 * 1024;
 /// `d` in watch ticks.
 #[allow(clippy::cast_possible_truncation)] // a few hundred at most
 const fn ticks(d: Duration) -> u64 {
@@ -330,6 +330,9 @@ pub struct DohStats {
     pub stalled_closed: AtomicU64,
     /// REQ: DNS-003 (ADR-215) — connections ended after the idle limit with no request on them.
     pub idle_closed: AtomicU64,
+    /// REQ: DNS-004 (ADR-259) — `doh3` only: connections from an address not yet validated that
+    /// were answered with a QUIC Retry (while at least half of the pending places were in use).
+    pub retries: AtomicU64,
     unlisted_peer_line: OncePerMinute,
     no_client_address_line: OncePerMinute,
 }

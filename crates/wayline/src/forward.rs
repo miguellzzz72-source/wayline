@@ -193,6 +193,7 @@ fn managed_action(kind: ManagedKind) -> &'static str {
         ManagedKind::KubernetesMap => "kubernetes_map",
         ManagedKind::Router => "router",
         ManagedKind::ListenInterfaces => "listen_interfaces",
+        ManagedKind::OutboundProxy => "outbound_proxy",
     }
 }
 

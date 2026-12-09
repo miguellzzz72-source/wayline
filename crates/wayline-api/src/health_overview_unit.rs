@@ -1561,6 +1561,36 @@ fn obs_040_the_overviews_own_links_open_the_apps_own_pages() {
     }
 }
 
+// REQ: OBS-040, FLT-017 (ADR-225, ADR-249) — a resolver pod that went without the workload table
+// it waited for shows on the overview's Kubernetes line, at the level of its reason; a stale table
+// keeps the line's first word when both are there.
+#[test]
+fn flt_017_a_missing_workload_table_shows_on_the_kubernetes_line() {
+    let line = |reasons: Vec<HealthReason>| {
+        let o = assemble(inputs(
+            vec![("a", part("a"))],
+            view(true, vec![node("a", "primary", true)]),
+            health(reasons),
+        ));
+        o.checks
+            .into_iter()
+            .find(|c| c.key == "kubernetes")
+            .map(|c| (c.level, c.value.code))
+    };
+    assert_eq!(line(vec![]), None, "nothing to say");
+    assert_eq!(
+        line(vec![reason("degraded", "kubernetes_table_missing", None)]),
+        Some(("degraded".into(), "kubernetes_table_missing".into()))
+    );
+    assert_eq!(
+        line(vec![
+            reason("degraded", "kubernetes_table_missing", None),
+            reason("degraded", "kubernetes_stale", None),
+        ]),
+        Some(("degraded".into(), "kubernetes_stale".into()))
+    );
+}
+
 // REQ: OBS-040, OBS-015 (ADR-225) — "Earlier:" comes only from what is stored: a
 // stretch of minutes whose SERVFAIL share passed OBS-015's thresholds over its 5-minute window and
 // has cleared since, or an upstream benched and answering again by its markers; a stretch that

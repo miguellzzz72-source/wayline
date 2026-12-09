@@ -419,10 +419,10 @@
       "id": "token-scope",
       "title": "What a token may do",
       "term": "Token scope",
-      "summary": "read can look, write can also change settings like device names, admin can manage users; never more than its owner's role.",
+      "summary": "read can look, write can also change settings like device names, admin can change nearly everything except accounts; never more than its owner's role.",
       "when": "Creating a token.",
       "example": "Dashboards need read; a script that names devices needs write.",
-      "caution": "An admin token can create users: keep those rare and short-lived.",
+      "caution": "An admin token can change nearly everything except accounts: keep those rare and short-lived.",
       "docs": "web-ui-api-and-agents#api"
     },
     {
@@ -472,7 +472,7 @@
       "summary": "One file with your settings, users, API tokens, the devices and names you added, the audit log, and statistics history.",
       "when": "Before an upgrade, before moving to new hardware, or just to have a copy.",
       "example": "Download a backup on the old Pi, then run wayline backup restore on the new one.",
-      "caution": "The file holds password hashes: keep it private. The query log is only included from the command line (--include-qlog).",
+      "caution": "The file holds password hashes: keep it private. Downloading one needs you to be signed in (an API token can't); scripts and cron use wayline backup create. The query log is only included from the command line (--include-qlog).",
       "docs": "backups-and-moving-to-a-new-machine"
     },
     {
@@ -593,7 +593,7 @@
       "summary": "The exact build (version, commit, channel), and whether a newer one exists on your channel, checked once a day against a signed release list.",
       "when": "Before reporting a problem, or to know when to update.",
       "example": "0.1.0-edge.60 · commit abc1234 · edge: Update available 0.1.0-edge.64.",
-      "caution": "Wayline never updates itself from the UI: follow the step shown for your install (self-update, a new image, or a chart upgrade), replicas first in a cluster. Turn the check off with [updates] check = false.",
+      "caution": "Wayline never updates itself from the UI: follow the step shown for your install (self-update, a new image, or a chart upgrade), replicas first in a cluster. Behind an egress proxy, [outbound] proxy (HTTP CONNECT or SOCKS5) carries the check and URL blocklist downloads. Turn the check off with [updates] check = false.",
       "docs": "versions-and-updates"
     },
     {

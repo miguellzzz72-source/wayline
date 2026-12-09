@@ -11,6 +11,7 @@
 //! time count once. A benched upstream whose active check is running is probed by that check
 //! (a fixed question it answers when it is up), not by whichever query comes first.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
@@ -165,6 +166,9 @@ pub struct HealthSnapshot {
     /// How often the breaker went from closed to open, by cause, in the order of
     /// [`OpenCause::ALL`].
     pub opens: [u64; OPEN_CAUSES],
+    /// REQ: OBS-011 (ADR-244) — queries whose winning answer came from this upstream (excluding
+    /// lost hedged or raced attempts).
+    pub won: u64,
 }
 
 /// REQ: UPS-006 (ADR-232) — an attempt that has ended, and when it ran.
@@ -218,34 +222,37 @@ struct Inner {
 
 /// Thread-safe health tracker for one upstream.
 #[derive(Debug)]
-pub struct Health(Mutex<Inner>);
+pub struct Health(Mutex<Inner>, AtomicU64);
 
 impl Default for Health {
     fn default() -> Self {
-        Self(Mutex::new(Inner {
-            window: [true; WINDOW],
-            pos: 0,
-            filled: 0,
-            errors: 0,
-            consecutive_failures: 0,
-            breaker: Breaker::Closed,
-            open_until: None,
-            backoff: BASE_BACKOFF,
-            probe_in_flight: false,
-            ewma_us: None,
-            speculative_failure: None,
-            last_failure: None,
-            last_used: None,
-            last_answer: None,
-            counted_until: None,
-            check_until: None,
-            check_declined: false,
-            watchers: 0,
-            requests: 0,
-            failures: 0,
-            by_kind: [0; FAILURE_KINDS],
-            opens: [0; OPEN_CAUSES],
-        }))
+        Self(
+            Mutex::new(Inner {
+                window: [true; WINDOW],
+                pos: 0,
+                filled: 0,
+                errors: 0,
+                consecutive_failures: 0,
+                breaker: Breaker::Closed,
+                open_until: None,
+                backoff: BASE_BACKOFF,
+                probe_in_flight: false,
+                ewma_us: None,
+                speculative_failure: None,
+                last_failure: None,
+                last_used: None,
+                last_answer: None,
+                counted_until: None,
+                check_until: None,
+                check_declined: false,
+                watchers: 0,
+                requests: 0,
+                failures: 0,
+                by_kind: [0; FAILURE_KINDS],
+                opens: [0; OPEN_CAUSES],
+            }),
+            AtomicU64::new(0),
+        )
     }
 }
 
@@ -603,6 +610,12 @@ impl Health {
         self.0.lock().last_used
     }
 
+    /// REQ: OBS-011 (ADR-244) — records that this upstream's answer won a resolution (excluding
+    /// lost hedged or raced attempts). Lock-free.
+    pub fn record_win(&self) {
+        self.1.fetch_add(1, Ordering::Relaxed);
+    }
+
     pub fn snapshot(&self) -> HealthSnapshot {
         let h = self.0.lock();
         HealthSnapshot {
@@ -617,6 +630,7 @@ impl Health {
             failures: h.failures,
             failures_by_kind: h.by_kind,
             opens: h.opens,
+            won: self.1.load(Ordering::Relaxed),
         }
     }
 }
@@ -1494,5 +1508,19 @@ mod tests {
         assert_eq!(s.breaker, Breaker::Open);
         assert_eq!(s.opens, [1, 0]);
         assert_eq!((s.requests, s.failures), (15, 15), "all of them counted");
+    }
+
+    /// REQ: OBS-011 (ADR-244) — `won` counts winning answers independently of attempts.
+    #[test]
+    fn obs_011_health_tracks_winning_answers_independently_of_attempts() {
+        let h = Health::default();
+        let t = Instant::now();
+        assert_eq!(h.snapshot().won, 0);
+        h.record_outcome(Outcome::Ok, 10 * MS, t);
+        h.record_outcome(Outcome::Ok, 12 * MS, t + MS);
+        assert_eq!(h.snapshot().requests, 2);
+        assert_eq!(h.snapshot().won, 0, "an attempt alone is not a win");
+        h.record_win();
+        assert_eq!(h.snapshot().won, 1);
     }
 }

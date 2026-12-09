@@ -93,11 +93,14 @@ WAYLINE_BOOTSTRAP_ADMIN_PASSWORD_HASH='$argon2id$v=19$...'   # from: echo 'a lon
       </ol>
     </div>
     <div class="panel" id="people-api"><h3>API / CLI</h3>
-      <p>Admins manage users at <code>/api/v1/users</code> (here with an <code>admin</code>-scope token). <code>role</code> is <code>viewer</code>, <code>operator</code>, or <code>admin</code>:</p>
-<pre><code>curl -s -H "Authorization: Bearer $TOKEN" -H 'content-type: application/json' \
+      <p>Admins manage users at <code>/api/v1/users</code>, from a signed-in session: sign in, then send the session cookie and its CSRF token with each change. <code>role</code> is <code>viewer</code>, <code>operator</code>, or <code>admin</code>:</p>
+<pre><code>CSRF=$(curl -s -c jar -H 'content-type: application/json' \
+  -d '{"username":"admin","password":"your passphrase"}' \
+  http://dns.example.com:8053/api/v1/auth/login | jq -r .csrfToken)
+curl -s -b jar -H "X-CSRF-Token: $CSRF" -H 'content-type: application/json' \
   -d '{"username":"ana","password":"a long passphrase","role":"operator"}' \
   http://dns.example.com:8053/api/v1/users</code></pre>
-      <p class="muted">Deleting a user also deletes their sessions and tokens.</p>
+      <p class="muted">An API token, or HTTP Basic, does everything its role allows except change accounts: it can read the list of users but gets <code>403</code> when it adds, changes, or deletes one (the same rule as for passwords, two-factor sign-in, and tokens). Deleting a user also deletes their sessions and tokens.</p>
     </div>
   </div>
   <div class="callout"><p><b>The last admin can't be removed or demoted.</b> Keep at least two admins, or set up <a href="#sso">break-glass access</a>, so you can't lock yourself out.</p></div>
@@ -181,6 +184,8 @@ role = "viewer"</code></pre></li>
     <li><b>Roles:</b> someone in several mapped groups gets the highest role. Someone in none can't sign in unless you set <code>default_role</code>. <code>require_verified_email = true</code> refuses addresses the provider hasn't verified.</li>
     <li><b>Usernames</b> come from <code>preferred_username</code> (or <code>username_claim</code>). A provider account is never attached to an existing local user: if the name is taken, the new account is called <code>name@provider</code>.</li>
     <li><b>Signing out</b> also signs out at the provider. Provider accounts have no Wayline password, but they can still create API tokens.</li>
+    <li><b>Sign-ins in progress are counted for each client.</b> A sign-in that has started and not finished counts for 10 minutes. One client address may have 20 at a time (the table as a whole holds 1,000); a further start from it is answered <code>429</code> with <code>Retry-After</code> (the seconds until its oldest one ends), and other clients are not affected. Behind a reverse proxy, list the proxy in <code>[api] trusted_proxies</code> so each person counts on their own (the log says so, once a minute, when a client is refused); an IPv6 client counts by its /64. A loopback address (a proxy on the same host that isn't listed) is not counted, and only the 1,000 of the table applies to it.</li>
+    <li><b>The provider's keys are fetched at a steady pace.</b> The discovery document and key set are kept for an hour and fetched again when a token is signed with a key this node doesn't know (the provider rotated its keys). Fetches run one at a time for each provider, and a new one waits at least 30 seconds after the last one that worked, or 60 seconds after one that failed; meanwhile the document held is used. A provider that is down is asked once a minute, and every 10 seconds when this node holds nothing from it yet. One try ends after 60 seconds at the latest, and counts as a failed one. While this node holds a document it keeps using it for a day past its hour, so sign-ins go on while the provider is down and the sign-in page says nothing of it. When nothing is held (the node started while the provider was down, or the document is older than that) the sign-in page says why the last try failed in a few words (such as "the provider did not answer") and when the next try is, and the log has the whole reason, once per try.</li>
     <li><b>Sessions are local:</b> the provider is only contacted while signing in. If a provider can't be set up (for example, its secret file is missing), it's logged and no "Sign in with" button is offered. Password sign-in is then whatever <code>disable_local_login</code> and <code>allowed_admin_networks</code> say: with the flag on, the break-glass networks still decide who can use a password.</li>
     <li><b>On Kubernetes,</b> mount the client secret with <code>secretMounts</code> (at <code>/etc/wayline-secrets/&lt;name&gt;</code>) and point <code>client_secret_file</code> at it. Put <code>[auth.oidc]</code> under <code>config:</code> in the values.</li>
   </ul>
@@ -210,7 +215,7 @@ role = "viewer"</code></pre></li>
     <tbody>
       <tr><td><code>read</code></td><td>viewer: dashboards, Grafana, a Homepage widget</td></tr>
       <tr><td><code>write</code></td><td>operator: a script that names devices</td></tr>
-      <tr><td><code>admin</code></td><td>admin. It can create users, so keep these rare and short-lived.</td></tr>
+      <tr><td><code>admin</code></td><td>admin. It can change nearly everything except accounts and downloading a backup (those need a signed-in session), so keep these rare and short-lived.</td></tr>
     </tbody>
   </table></div>
   <div class="tabs">
@@ -231,7 +236,7 @@ role = "viewer"</code></pre></li>
   -d '{"name": "grafana", "scope": "read"}' \
   http://dns.example.com:8053/api/v1/tokens</code></pre>
       <p>It returns <code>tt_&lt;id&gt;_&lt;secret&gt;</code> once. Send it as <code>Authorization: Bearer ...</code>.</p>
-      <p>Creating and revoking tokens, and changing a password or two-factor sign-in, need a signed-in session: a token can use the account, but not change it.</p>
+      <p>Creating and revoking tokens, and changing a password or two-factor sign-in, need a signed-in session: a token can use the account, but not change it. Downloading a backup needs a signed-in session too, because a backup holds the user database; for scripts and cron, run <code>wayline backup create</code> on the node.</p>
     </div>
   </div>
 
@@ -310,6 +315,7 @@ trusted_proxies = ["10.42.0.5/32"]   # your ingress controller's address</code><
       <tr><td>Sign-in answers <b>429</b></td><td>Too many failed sign-ins for that username or address. Wait (up to 15 minutes); a successful sign-in clears the count. Behind a proxy, set <code>[api] trusted_proxies</code> so one person can't lock out everyone.</td></tr>
       <tr><td>Sign-in answers <b>503</b></td><td>Four password checks are already running. Try again in a second; it isn't counted as a failure.</td></tr>
       <tr><td>Lost your authenticator app</td><td>Choose <b>Use a recovery code instead</b>. Without recovery codes, an admin resets two-factor sign-in in <b>Settings → Users</b>.</td></tr>
+      <tr><td>No admin can sign in (lost password)</td><td>There is no reset command. Stop the server, make a hash with <code>wayline auth hash-password</code>, and write it into the account's <code>password_hash</code> in <code>&lt;data_dir&gt;/state.db</code> with <code>sqlite3</code>. On a cluster, do it on the primary. The steps are under <a href="https://github.com/miguellzzz72-source/wayline/blob/main/docs/running/users-and-sign-in.md#users-and-sign-in">Lost the admin password</a>.</td></tr>
       <tr><td>Changing a user or token is refused on a node</td><td>It's a replica: make the change on the primary.</td></tr>
       <tr><td>Someone can't sign in with SSO</td><td>Their groups match no rule: add a <code>[[auth.oidc.provider.role]]</code> or set <code>default_role</code>. Check that the ID token carries the groups and that the provider has the redirect URI <code>&lt;public_url&gt;/api/v1/auth/oidc/&lt;id&gt;/callback</code>. Restart after any <code>[auth.oidc]</code> change.</td></tr>
       <tr><td>The "Sign in with ..." button is missing</td><td>The provider couldn't be set up (for example, its secret file is missing). The log says why, and password sign-in keeps working.</td></tr>

@@ -102,6 +102,7 @@ A custom, append-only columnar segment format optimized for "filter by time, cli
 | `wayline_cluster_snapshot_lag`, `wayline_cluster_peer_up`, `wayline_cluster_role` | gauge | `node, peer` |
 | `wayline_federated_refused_total` (CLU-004, ADR-174) | counter | `reason` (`waits`, `spent`, `ceiling`, `bytes`) |
 | `wayline_cluster_join_refused_total` (CLU-009) | counter | `reason` (`secret`, `limit`, `request`) |
+| `wayline_cluster_rpc_busy_total` (CLU-004, ADR-252) | counter | `lane` (`reads`, `control`, `leave`) |
 | `wayline_cluster_port_connections` (CLU-001) | gauge | `kind` (`handshake`, `unauthenticated`, `member`) |
 | `wayline_cluster_port_ended_total` (CLU-001) | counter | `reason` (`handshake`, `unauthenticated_lifetime`, `request_budget`, `unauthenticated_limit`) |
 | `wayline_ratelimited_total`, `wayline_dnssec_validation_total{result}` | counter | |

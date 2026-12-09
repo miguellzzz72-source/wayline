@@ -36,7 +36,7 @@ mod writer;
 
 pub use build::build_query;
 pub use consts::{DEFAULT_EDNS_PAYLOAD, MIN_UDP_PAYLOAD, class, ede, opcode, opt, rcode, rtype};
-pub use edns::{Edns, EdnsOut, OptionIter};
+pub use edns::{Edns, EdnsOut, OptionIter, ede_from_opt_rdata, first_ede};
 pub use header::{FlagBit, Flags, HEADER_LEN, Header};
 pub use name::{
     DisplayName, Labels, MAX_LABEL_LEN, MAX_NAME_LEN, NameBuf, read_name, read_name_uncompressed,
