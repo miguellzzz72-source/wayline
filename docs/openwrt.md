@@ -303,7 +303,29 @@ On a router, `0.0.0.0` and `[::]` include the WAN interface. Even though `[acces
    ```
    Apply the firewall change (`/etc/init.d/firewall reload`) and verify with `ss -tulnp` (or `netstat -tulnp`) on the router that Wayline is bound only to LAN and loopback addresses, and never to `0.0.0.0`, `[::]`, or the WAN address.
 
-This rule covers the `wan` zone only. A zone whose input policy is `ACCEPT`, or that has its own rule for port 53 (a WireGuard zone, for example), still reaches the listeners: that is what you want if tunnel clients should use the resolver, but do not assume the `wan` rule closed it. The reverse also happens: on some setups `wg0` (a WireGuard client to a VPS), a Wi-Fi uplink and USB tethering are all members of the `wan` zone, and then this rule also blocks those ports for tunnel clients. Check which networks the `wan` zone contains (`uci show firewall | grep -A8 "name='wan'"`; `-A8` assumes the stock layout, so read the zone's section in `/etc/config/firewall` if the output looks cut off), and check each zone's `input` policy and port 53 rules there. If tunnel clients need the resolver, keep only the real uplinks in `wan` and give the tunnel its own zone with its own rule for these ports, then test from a tunnel client. Do not loosen the `wan` zone's input policy to get there, and expect the move to change that network's forwarding and masquerading too: run `fw4 check` before reloading. This remedy has not been tried on a device.
+This rule covers the `wan` zone only. A zone whose input policy is `ACCEPT`, or that has its own rule for port 53 (a WireGuard zone, for example), still reaches the listeners: that is what you want if tunnel clients should use the resolver, but do not assume the `wan` rule closed it. The reverse also happens: on some setups `wg0` (a WireGuard client to a VPS), a Wi-Fi uplink and USB tethering are all members of the `wan` zone, and then this rule also blocks those ports for tunnel clients. Check which networks the `wan` zone contains (`uci show firewall | grep -A8 "name='wan'"`; `-A8` assumes the stock layout, so read the zone's section in `/etc/config/firewall` if the output looks cut off), and check each zone's `input` policy and port 53 rules there. If tunnel clients need the resolver, keep only the real uplinks in `wan` and give the tunnel its own zone with its own rule for these ports, then test from a tunnel client. Do not loosen the `wan` zone's input policy to get there, and expect the move to change that network's forwarding and masquerading too: run `fw4 check` before reloading.
+
+This remedy was tried on a real OpenWrt 25.12.6 `aarch64` router (a `wg0` client tunnel, with the Drop rule above in place). It was probed from the far end of the tunnel on port 53 only; IPv6 and a real Wayline client behind the tunnel were not tested. The change was a new zone for the tunnel, `wg0` removed from `wan`'s `network` list, and a forwarding from `lan` to it:
+
+```text
+config zone
+	option name 'vpn'
+	option network 'wg0'
+	option input 'REJECT'
+	option output 'ACCEPT'
+	option forward 'REJECT'
+	option masq '1'
+	option mtu_fix '1'
+
+config forwarding
+	option src 'lan'
+	option dest 'vpn'
+```
+
+- With the Drop rule and `wg0` still in `wan`, port 53 from the tunnel timed out (dropped). With the `vpn` zone it was refused instead, and the Drop rule no longer matched `wg0`. LAN internet and the tunnel handshake were unaffected.
+- To let tunnel clients use the resolver, add a rule with `src 'vpn'`, `proto 'tcp udp'`, `dest_port '53'` and `target 'ACCEPT'`. If `dnsmasq` still answers DNS on that router, it listens on every interface and becomes reachable from the tunnel as soon as that rule exists.
+- Every rule with `src 'wan'` (`Allow-Ping`, `Allow-ICMPv6-Input`, `Allow-IGMP`, `Allow-DHCP-Renew`) stops applying to the tunnel once `wg0` leaves `wan`. A ping from the far end of the tunnel to the router's tunnel address was lost entirely, because nothing accepts ICMP for `vpn`; copy those rules with `src 'vpn'` for whatever you still need (adding them was not tested).
+- `masq` on the new zone is only needed if LAN traffic is routed out through the tunnel (for example through the peer's `AllowedIPs`); leave it off for a tunnel that only carries traffic to the router itself.
 
 If Wayline replaces another resolver that listened on a different port, look for `redirect` sections in `/etc/config/firewall` that send port 53 to that port (one per LAN, tunnel or single client is common) and remove them, or they point at a port nothing listens on.
 
