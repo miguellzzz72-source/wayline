@@ -2,15 +2,18 @@
 //! (quick rules, devices, groups, lists, ...) and downloads them as one JSON file. It is a
 //! readable copy of the configuration in effect, not a restorable archive (`wayline backup`
 //! is that). It holds no users, tokens, or passwords, and no router or alert-destination
-//! sections, whose definitions point at credentials. Admin only; audited as `config.export`.
+//! sections, whose definitions point at credentials; upstream, list and group definitions go
+//! through the support package's classification (`wayline-support`), so credentials in them
+//! (DoH `headers`, plugin `args`, `user:pass@` and `?token=` in URLs) are removed and the
+//! paths of what was removed are listed under `removed`. Admin only; audited as `config.export`.
 
 use std::sync::Arc;
 
+use axum::Router;
 use axum::extract::{Query, State};
 use axum::http::{HeaderMap, HeaderValue, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
-use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use utoipa::IntoParams;
@@ -71,24 +74,36 @@ pub fn parse_sections(raw: Option<&str>) -> Result<Vec<&'static str>, Problem> {
         .collect())
 }
 
-fn to_json<T: serde::Serialize>(items: Vec<T>) -> Value {
-    serde_json::to_value(items).unwrap_or_default()
+fn to_json<T: serde::Serialize>(items: Vec<T>) -> Result<Value, Problem> {
+    serde_json::to_value(items)
+        .map_err(|e| Problem::internal(format!("a section couldn't be written: {e}")))
 }
 
 /// Download part of the configuration as JSON.
 ///
 /// `sections` picks what is in the file: `rules` (quick rules), `clients` (devices), `groups`,
 /// `lists`, `upstreams`, `upstream_groups`, `records` (local names), `zones`, `forwards`, or
-/// `all` (the default). It is a copy of what is in effect, to keep or compare: it has no
-/// users, tokens, or passwords, and nothing in it can be restored with a command (use
-/// `wayline backup create` for a restorable backup). Admin only; audited as `config.export`.
+/// `all` (the default). It is an indented copy of what is in effect, to keep or compare, and
+/// nothing in it can be restored with a command (use `wayline backup create` for a restorable
+/// backup).
+///
+/// Secrets are left out. There are no users, API tokens or passwords, and no routers or alert
+/// destinations. Upstream, list and group definitions go through the support package's
+/// classification at level `none`: a DoH upstream's `headers`, a plugin's `args`, and the
+/// `user:pass@` and `?token=` parts of upstream, proxy, relay and list URLs are removed, and
+/// `removed` lists the field paths that were. The URLs of forwarded domains lose the same parts.
+/// `zones` is a summary (name, groups, zone file path, record count, negative TTL), not the
+/// records. `configVersion` is read before the sections. Admin only; audited as `config.export`.
 #[utoipa::path(get, path = "/api/v1/config/export", tag = "config",
     params(ExportQuery),
     responses(
         (status = 200, content_type = "application/json", body = Object,
             description = "The export, as an attachment named `wayline-config-<time>.json`."),
         (status = 400, body = Problem, description = "A section is unknown."),
+        (status = 500, body = Problem, description = "A section couldn't be written."),
     ))]
+// The backend reads stay inside `blocking(..)`, in this function (the CLU-004 guard reads the text).
+#[allow(clippy::too_many_lines)]
 pub(crate) async fn export(
     State((backend, auth)): State<(Shared, Arc<Auth>)>,
     Query(q): Query<ExportQuery>,
@@ -108,20 +123,31 @@ pub(crate) async fn export(
     // REQ: CLU-004 (ADR-174) — the reads can wait for the cluster: off the worker.
     let body = match blocking(move || {
         let b = &backend;
-        let entries = |kind: &str| {
-            Value::Array(
-                b.config_entries(Some(kind))
-                    .into_iter()
-                    .filter_map(|e| e.definition)
-                    .collect(),
-            )
+        // The version first: the sections are never older than the version they name.
+        let config_version = b.config_version();
+        // The definitions of one kind, as in the files, without their secrets (the support
+        // package's classification, at level `none`).
+        let mut removed = std::collections::BTreeSet::new();
+        let mut entries = |kind: &str| -> Result<Value, Problem> {
+            let defs: Vec<Value> = b
+                .config_entries(Some(kind))
+                .into_iter()
+                .filter_map(|e| e.definition)
+                .collect();
+            let view = wayline_support::classify::export_view(&json!({ kind: defs }));
+            removed.extend(view.dropped);
+            removed.extend(view.unclassified);
+            view.value
+                .get(kind)
+                .cloned()
+                .ok_or_else(|| Problem::internal("a section couldn't be written"))
         };
         let mut out = Map::new();
         for s in &s2 {
             let v = match *s {
-                "rules" => to_json(b.rules()),
+                "rules" => to_json(b.rules())?,
                 "clients" => {
-                    let mut v = to_json(b.clients());
+                    let mut v = to_json(b.clients())?;
                     // What was seen lately is state, not configuration.
                     if let Some(a) = v.as_array_mut() {
                         a.iter_mut().filter_map(Value::as_object_mut).for_each(|o| {
@@ -130,13 +156,24 @@ pub(crate) async fn export(
                     }
                     v
                 }
-                "groups" => entries("group"),
-                "lists" => entries("list"),
-                "upstreams" => entries("upstream"),
-                "upstream_groups" => entries("upstream_group"),
-                "records" => to_json(b.local_names()),
-                "zones" => to_json(b.zones()),
-                "forwards" => to_json(b.forwards()),
+                "groups" => entries("group")?,
+                "lists" => entries("list")?,
+                "upstreams" => entries("upstream")?,
+                "upstream_groups" => entries("upstream_group")?,
+                "records" => to_json(b.local_names())?,
+                // A summary: the zone files and inline records aren't read back.
+                "zones" => to_json(b.zones())?,
+                "forwards" => {
+                    let mut f = b.forwards();
+                    for x in &mut f {
+                        x.servers = x
+                            .servers
+                            .iter()
+                            .map(|u| wayline_support::classify::export_url(u))
+                            .collect();
+                    }
+                    to_json(f)?
+                }
                 _ => continue,
             };
             out.insert((*s).to_owned(), v);
@@ -145,7 +182,8 @@ pub(crate) async fn export(
             "format": "wayline-config-export",
             "version": 1,
             "created": b.now_unix_seconds(),
-            "configVersion": b.config_version(),
+            "configVersion": config_version,
+            "removed": removed,
             "sections": out,
         }))
     })
@@ -164,8 +202,16 @@ pub(crate) async fn export(
         &name,
         &json!({ "sections": sections }),
     );
-    let mut resp = Json(body).into_response();
+    // Indented: it is a copy to read.
+    let Ok(text) = serde_json::to_vec_pretty(&body) else {
+        return Problem::internal("the export couldn't be written").into_response();
+    };
+    let mut resp = text.into_response();
     let h = resp.headers_mut();
+    h.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
     h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     if let Ok(v) = HeaderValue::from_str(&format!("attachment; filename=\"{name}\"")) {
         h.insert(header::CONTENT_DISPOSITION, v);

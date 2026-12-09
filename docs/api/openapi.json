@@ -3592,7 +3592,7 @@
           "config"
         ],
         "summary": "Download part of the configuration as JSON.",
-        "description": "`sections` picks what is in the file: `rules` (quick rules), `clients` (devices), `groups`,\n`lists`, `upstreams`, `upstream_groups`, `records` (local names), `zones`, `forwards`, or\n`all` (the default). It is a copy of what is in effect, to keep or compare: it has no\nusers, tokens, or passwords, and nothing in it can be restored with a command (use\n`wayline backup create` for a restorable backup). Admin only; audited as `config.export`.",
+        "description": "`sections` picks what is in the file: `rules` (quick rules), `clients` (devices), `groups`,\n`lists`, `upstreams`, `upstream_groups`, `records` (local names), `zones`, `forwards`, or\n`all` (the default). It is an indented copy of what is in effect, to keep or compare, and\nnothing in it can be restored with a command (use `wayline backup create` for a restorable\nbackup).\n\nSecrets are left out. There are no users, API tokens or passwords, and no routers or alert\ndestinations. Upstream, list and group definitions go through the support package's\nclassification at level `none`: a DoH upstream's `headers`, a plugin's `args`, and the\n`user:pass@` and `?token=` parts of upstream, proxy, relay and list URLs are removed, and\n`removed` lists the field paths that were. The URLs of forwarded domains lose the same parts.\n`zones` is a summary (name, groups, zone file path, record count, negative TTL), not the\nrecords. `configVersion` is read before the sections. Admin only; audited as `config.export`.",
         "operationId": "export",
         "parameters": [
           {
@@ -3618,6 +3618,16 @@
           },
           "400": {
             "description": "A section is unknown.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "A section couldn't be written.",
             "content": {
               "application/json": {
                 "schema": {

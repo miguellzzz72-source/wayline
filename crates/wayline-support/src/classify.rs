@@ -526,6 +526,25 @@ pub fn config_view(cfg: &Value, red: &mut Redactor) -> ConfigView {
     }
 }
 
+/// REQ: API-007 (GitHub issue #196) — `cfg` as the configuration export holds it: the support
+/// package's classification at level `none`, so names, addresses and paths stay as they are and
+/// the secrets go (fields classed secret or named like a credential, such as a DoH upstream's
+/// `headers` and a plugin's `args`, and the `user:pass@` and `?token=` parts of URLs).
+#[must_use]
+pub fn export_view(cfg: &Value) -> ConfigView {
+    config_view(
+        cfg,
+        &mut Redactor::new(crate::Level::Off, crate::pseudo::Pseudonyms::new([0; 32])),
+    )
+}
+
+/// REQ: API-007 — a URL as the export holds it: `user:pass@` and credential-looking query values
+/// removed, as [`export_view`] does for a URL field.
+#[must_use]
+pub fn export_url(url: &str) -> String {
+    Redactor::new(crate::Level::Off, crate::pseudo::Pseudonyms::new([0; 32])).url(url)
+}
+
 /// The names and the inline secrets of `cfg`, for the redactor's first pass (so a name in the
 /// configuration is replaced the same way in a log line).
 #[must_use]

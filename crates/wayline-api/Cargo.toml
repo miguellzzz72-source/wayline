@@ -28,6 +28,8 @@ rust-embed = { version = "8.12.0", default-features = false }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.151"
 toml = "1.1.6"
+# REQ: API-007 — the configuration export drops secrets by the support package's classification.
+wayline-support = { version = "0.12.0", path = "../wayline-support" }
 wayline-store = { version = "0.12.0", path = "../wayline-store" }
 # REQ: OBS-017 — trace IDs (already a dependency of wayline-store).
 wayline-telemetry = { version = "0.12.0", path = "../wayline-telemetry" }

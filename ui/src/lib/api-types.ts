@@ -1466,9 +1466,17 @@ export interface paths {
          * Download part of the configuration as JSON.
          * @description `sections` picks what is in the file: `rules` (quick rules), `clients` (devices), `groups`,
          *     `lists`, `upstreams`, `upstream_groups`, `records` (local names), `zones`, `forwards`, or
-         *     `all` (the default). It is a copy of what is in effect, to keep or compare: it has no
-         *     users, tokens, or passwords, and nothing in it can be restored with a command (use
-         *     `wayline backup create` for a restorable backup). Admin only; audited as `config.export`.
+         *     `all` (the default). It is an indented copy of what is in effect, to keep or compare, and
+         *     nothing in it can be restored with a command (use `wayline backup create` for a restorable
+         *     backup).
+         *
+         *     Secrets are left out. There are no users, API tokens or passwords, and no routers or alert
+         *     destinations. Upstream, list and group definitions go through the support package's
+         *     classification at level `none`: a DoH upstream's `headers`, a plugin's `args`, and the
+         *     `user:pass@` and `?token=` parts of upstream, proxy, relay and list URLs are removed, and
+         *     `removed` lists the field paths that were. The URLs of forwarded domains lose the same parts.
+         *     `zones` is a summary (name, groups, zone file path, record count, negative TTL), not the
+         *     records. `configVersion` is read before the sections. Admin only; audited as `config.export`.
          */
         get: operations["export"];
         put?: never;
@@ -12515,6 +12523,15 @@ export interface operations {
             };
             /** @description A section is unknown. */
             400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description A section couldn't be written. */
+            500: {
                 headers: {
                     [name: string]: unknown;
                 };
