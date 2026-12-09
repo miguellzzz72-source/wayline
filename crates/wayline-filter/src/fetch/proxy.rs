@@ -10,6 +10,7 @@ use std::fmt;
 use std::io;
 use std::net::IpAddr;
 
+use wayline_config::url_secrets::is_plain_scheme;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
@@ -92,9 +93,10 @@ impl Proxy {
                 };
                 Ok(Self::HttpConnect { host, port, auth })
             }
-            other => Err(format!(
+            other if is_plain_scheme(other) => Err(format!(
                 "proxy scheme `{other}://` isn't supported (http:// or socks5://)"
             )),
+            _ => Err("proxy scheme isn't supported (http:// or socks5://)".to_owned()),
         }
     }
 
@@ -134,7 +136,15 @@ impl Proxy {
 
 /// Splits `host:port` (with `[v6]` brackets), accepting an IP address or a DNS name.
 fn host_port(hostport: &str, scheme: &str) -> Result<(String, u16), String> {
-    let bad = |what: &str| format!("proxy `{scheme}://…`: {what}");
+    // REQ: API-002, UPS-011 (ADR-261) — a reason names the text before `://` only when it is a plain
+    // scheme name: a reader of a log line finds an address that starts with one and hides its login,
+    // and does not find a text whose first part holds a login, a path or a query, so that is not named.
+    let named = if is_plain_scheme(scheme) {
+        format!("proxy `{scheme}://…`")
+    } else {
+        "proxy".to_owned()
+    };
+    let bad = |what: &str| format!("{named}: {what}");
     let (host, port) = if let Some(v6) = hostport.strip_prefix('[') {
         let (host, tail) = v6
             .split_once(']')
@@ -365,6 +375,49 @@ mod tests {
         assert!(Proxy::parse("http://u@127.0.0.1:3128").is_err());
         assert!(Proxy::parse("http://:p@127.0.0.1:3128").is_err());
         assert_eq!(base64(b"user:pass"), "dXNlcjpwYXNz");
+    }
+
+    /// REQ: API-002, UPS-011 (ADR-261) — a reason names the text before `://` only when it is a plain
+    /// scheme name (a mistyped scheme still names itself): a reader of a log line finds an address that
+    /// starts with a plain scheme and hides its login, and does not find a text whose first part holds a
+    /// login, a path or a query, so that is not named.
+    #[test]
+    fn api_002_a_proxy_reason_names_the_text_before_the_separator_only_when_it_is_a_scheme() {
+        use wayline_config::url_secrets::hide_urls_in_text;
+        // Not a scheme before the `://`: one text for each reason that names it.
+        for url in [
+            "gu:SECRET_G9@10.0.0.1:1080://x",
+            "gu:SECRET_G9@10.0.0.1:1080/p://localhost:x",
+            "gu:SECRET_G9@h://127.0.0.1:1080",
+            "x/y?token=SECRET_T&n=socks5://127.0.0.1:1080",
+        ] {
+            let e = Proxy::parse(url).unwrap_err();
+            let shown = hide_urls_in_text(&format!("update proxy: {e}"));
+            for text in [&e, &shown] {
+                let text = text.to_ascii_lowercase();
+                assert!(
+                    !text.contains("secret") && !text.contains("10.0.0.1") && !text.contains("gu:"),
+                    "{url}: the reason shows a piece of the text: {text}"
+                );
+            }
+        }
+        // A scheme: named.
+        for (url, said) in [
+            (
+                "socks4://1.2.3.4:x",
+                "proxy `socks4://…`: the port is a number from 1 to 65535",
+            ),
+            (
+                "ftp://127.0.0.1",
+                "proxy `ftp://…`: a port is required (e.g. 127.0.0.1:3128)",
+            ),
+            (
+                "ftp://127.0.0.1:1080",
+                "proxy scheme `ftp://` isn't supported (http:// or socks5://)",
+            ),
+        ] {
+            assert_eq!(Proxy::parse(url).unwrap_err(), said, "{url}");
+        }
     }
 
     #[tokio::test]
