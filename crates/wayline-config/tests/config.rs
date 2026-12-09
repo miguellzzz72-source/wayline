@@ -3277,3 +3277,53 @@ fn clu_003_plain_http_for_the_git_repo_is_for_this_machine_only() {
         );
     }
 }
+
+/// REQ: API-002, UPS-011 (ADR-261) — the check's reason for an upstream URL whose scheme is not
+/// supported quotes the text before `://` when it is a plain scheme name (a mistyped scheme still
+/// names itself, with the list of schemes), and says it without the quote otherwise: a text with a
+/// login, a path or a query before a later `://` is not found as an address by a reader, so nothing
+/// of it is quoted. The log lines and the answer to a write carry this reason.
+#[test]
+fn api_002_the_scheme_reason_quotes_a_text_only_when_it_is_a_scheme() {
+    let reason = |url: &str| -> String {
+        let errs = load_str(&format!("[[upstream]]\nname = \"a\"\nurl = '{url}'\n")).unwrap_err();
+        errs.iter()
+            .find(|e| e.path == "upstream[0].url")
+            .map(ToString::to_string)
+            .unwrap_or_default()
+    };
+    let expected = format!(
+        "(expected one of: {})",
+        wayline_config::UPSTREAM_SCHEMES.join(", ")
+    );
+    // A scheme: quoted, as in the page that shows the check.
+    for url in ["ftp://x", "htps://dns.example/x", "sdns+x.y-z://h"] {
+        let scheme = url.split_once("://").map_or("", |(s, _)| s);
+        let e = reason(url);
+        assert_eq!(
+            e,
+            format!("upstream[0].url: unsupported scheme `{scheme}://` {expected}"),
+            "{url}"
+        );
+    }
+    // Not a scheme before the `://`: nothing of the text is quoted, whatever a reader does with it.
+    for url in [
+        "gu:SECRET_G9@dns3.example://dns-query",
+        "dns.example/dns-query?token=SECRET_T&next=https://x.example",
+        "TOKEN_G3@dns3.example:443://x",
+        "9dns.example://x",
+        "://x",
+    ] {
+        let e = reason(url);
+        assert_eq!(
+            e,
+            format!("upstream[0].url: unsupported scheme {expected}"),
+            "{url}"
+        );
+        let shown = wayline_config::url_secrets::hide_urls_in_text(&e);
+        assert!(
+            !shown.contains("SECRET") && !shown.contains("TOKEN"),
+            "{shown}"
+        );
+    }
+}

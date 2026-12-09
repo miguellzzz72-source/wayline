@@ -1975,6 +1975,20 @@ fn loop_tag(cfg: &Config, u: &crate::schema::Upstream, scheme: &str, p: &str, r:
     }
 }
 
+/// The reason for an upstream URL whose text before `://` is not a supported scheme.
+///
+/// REQ: API-002, UPS-011 (ADR-261) — the text is quoted only when it is a plain scheme name: a
+/// reader finds an address that starts with one, and does not find a text whose first part holds a
+/// login, a path or a query, so that is not quoted.
+fn unsupported_scheme(text: &str) -> String {
+    let schemes = UPSTREAM_SCHEMES.join(", ");
+    if crate::url_secrets::is_plain_scheme(text) {
+        format!("unsupported scheme `{text}://` (expected one of: {schemes})")
+    } else {
+        format!("unsupported scheme (expected one of: {schemes})")
+    }
+}
+
 /// Validates upstreams and returns the set of their names.
 fn upstreams<'c>(cfg: &'c Config, r: &mut Report<'_>) -> HashSet<&'c str> {
     let mut names = HashSet::new();
@@ -2050,13 +2064,7 @@ fn upstreams<'c>(cfg: &'c Config, r: &mut Report<'_>) -> HashSet<&'c str> {
                 }
                 stub_zone(u, &p, r);
             }
-            Some(s) => r.err(
-                format!("{p}.url"),
-                format!(
-                    "unsupported scheme `{s}://` (expected one of: {})",
-                    UPSTREAM_SCHEMES.join(", ")
-                ),
-            ),
+            Some(s) => r.err(format!("{p}.url"), unsupported_scheme(s)),
             None => r.err(
                 format!("{p}.url"),
                 "must include a scheme, e.g. `udp://9.9.9.9` or `https://dns.quad9.net/dns-query`",
