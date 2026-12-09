@@ -1455,6 +1455,30 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/config/export": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Download part of the configuration as JSON.
+         * @description `sections` picks what is in the file: `rules` (quick rules), `clients` (devices), `groups`,
+         *     `lists`, `upstreams`, `upstream_groups`, `records` (local names), `zones`, `forwards`, or
+         *     `all` (the default). It is a copy of what is in effect, to keep or compare: it has no
+         *     users, tokens, or passwords, and nothing in it can be restored with a command (use
+         *     `wayline backup create` for a restorable backup). Admin only; audited as `config.export`.
+         */
+        get: operations["export"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/dhcp/leases": {
         parameters: {
             query?: never;
@@ -12461,6 +12485,41 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["Items_ConfigEntry"];
+                };
+            };
+        };
+    };
+    export: {
+        parameters: {
+            query?: {
+                /**
+                 * @description Comma-separated sections: `rules`, `clients`, `groups`, `lists`, `upstreams`,
+                 *     `upstream_groups`, `records`, `zones`, `forwards`, or `all` (the default).
+                 */
+                sections?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The export, as an attachment named `wayline-config-<time>.json`. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": Record<string, never>;
+                };
+            };
+            /** @description A section is unknown. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
                 };
             };
         };
