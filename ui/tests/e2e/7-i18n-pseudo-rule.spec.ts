@@ -142,7 +142,11 @@ test('api_012 pseudo rule: data marked, pseudo text, numbers, signs and code pas
   // A date or a time the browser formats in English is not a message; a word of a date alone is.
   // (and a number the browser formats compactly)
   for (const date of ['06:37 PM', 'Wed, Nov 25', '11/24/2026, 5:00:00 PM', '12:00 AM', 'Tue, Nov 24', '2026-11-26T00:04:50.997Z', '12K', '1.5M']) expect(isFormatted(date) || isCode(date), date).toBe(true);
-  for (const word of ['Mon', 'May', 'PM', 'Nov', '5 Mondays and Fridays', 'at 5 PM sharp', '5m 14.4×', 'K', '12 KB']) expect(isFormatted(word), word).toBe(false);
+  // The name of a time zone the browser puts after a time (`timeZoneName: 'short'`): UTC, GMT+1, and the US names of en-US.
+  for (const date of ['Dec 9, 2026, 15:19:11 EST', 'Jul 4, 2026, 3:19:11 PM EDT', 'Dec 9, 2026, 12:19:11 PM CST', 'Dec 9, 2026, 9:19:11 AM PST', 'Jul 4, 2026, 6:19:11 AM AKDT', 'Dec 9, 2026, 10:19:11 HST', 'Dec 9, 2026, 3:19:11 PM GMT+1', 'Dec 9, 2026, 8:19:11 PM UTC']) {
+    expect(isFormatted(date), date).toBe(true);
+  }
+  for (const word of ['Mon', 'May', 'PM', 'Nov', '5 Mondays and Fridays', 'at 5 PM sharp', '5m 14.4×', 'K', '12 KB', 'EST', 'PST', 'at 5 EST sharp', '5 CST nodes']) expect(isFormatted(word), word).toBe(false);
   expect(RULE.found(['Mon', 'Nov 25', '12K'], [])).toEqual(['"Mon"']);
   // A time beside data: the words of a time may stand between values.
   expect(RULE.found(['06:37 PM: first query to example.com', 'PM: first query to example.com'], [], ['first query to example.com'])).toEqual(['"PM: first query to example.com"']);

@@ -36,9 +36,11 @@ export const isCode = (s: string): boolean => {
   return !(SLASHED_WORDS.test(word) && word.split('/').some((w) => [...w].length >= 2));
 };
 
-/** The words a date or a time formatted in English by the browser (the suite pins en-US) is made of. */
+/** The words a date or a time formatted in English by the browser (the suite pins en-US) is made of. The short
+ * name of a time zone (`timeZoneName: 'short'`) is one: `UTC` and `GMT` (`GMT+1`) everywhere, and the US names
+ * of en-US, so the suite reads the same on a machine in any zone. */
 const DATE_WORDS = new Set(
-  'AM PM am pm UTC GMT Jan Feb Mar Apr Jun Jul Aug Sep Sept Oct Nov Dec January February March April May June July August September October November December Mon Tue Tues Wed Thu Thur Thurs Fri Sat Sun Monday Tuesday Wednesday Thursday Friday Saturday Sunday'.split(' '),
+  'AM PM am pm UTC GMT EST EDT CST CDT MST MDT PST PDT AKST AKDT HST HDT AST ADT Jan Feb Mar Apr Jun Jul Aug Sep Sept Oct Nov Dec January February March April May June July August September October November December Mon Tue Tues Wed Thu Thur Thurs Fri Sat Sun Monday Tuesday Wednesday Thursday Friday Saturday Sunday'.split(' '),
 );
 /** A date or a time formatted by `lib/format.ts` (`06:37 PM`, `Wed, Nov 25`, `11/24/2026, 5:00:00 PM`): it
  * has a digit and no word but those of a date. A word alone (`Mon`, `May`) is a message, not a date. A number
