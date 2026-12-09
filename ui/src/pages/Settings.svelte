@@ -1097,7 +1097,7 @@
       <!-- REQ: API-007 (issue #196) — pick sections of the configuration and download them. -->
       <section class="card">
         <h2>{t('Export settings')}</h2>
-        <p>{t('Pick what to include and download it as one JSON file: a readable copy to keep or compare. It has no users, API tokens or passwords, and it cannot be restored; for that, use a backup.')}</p>
+        <p>{t('Pick what to include and download it as one JSON file: a readable copy to keep or compare. It has no users, API tokens, passwords, routers or alert destinations, and credentials in upstreams, lists and URLs are removed. Zones are a summary, without their records. It cannot be restored; for that, use a backup.')}</p>
         <fieldset>
           <legend>{t('Include')}</legend>
           {#each exportSections as x (x.id)}

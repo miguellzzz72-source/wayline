@@ -145,6 +145,7 @@ wayline ctl --url https://dns.example.com upgrade --to 0.8.0</code></pre>
 wayline backup create --include-qlog -o pi.ttbk  # also the query log (can be large)
 wayline backup show pi.ttbk                      # check it and list what's in it</code></pre>
   <p class="muted">Downloads from the UI and API leave out the query log; use the command for that. Each download is recorded in the audit log as <code>backup.create</code>.</p>
+  <p><b>Only some settings?</b> <b>Settings → System → Export settings</b> (or <code>GET /api/v1/config/export?sections=rules,groups</code>, admin) downloads the sections you tick &mdash; quick rules, devices, groups, lists, upstreams, upstream groups, local names, zones, forwarded domains &mdash; as one indented JSON file to keep or compare. It has no users, tokens, or passwords, and credentials in upstreams, lists, and URLs are removed as in the support package. Zones are a summary, without their records. It can't be restored; the backup above is for that. Each download is recorded as <code>config.export</code>.</p>
   <div class="two">
     <div class="card">
       <h3>In a backup</h3>
