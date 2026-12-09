@@ -611,7 +611,7 @@ pub(crate) fn view(
 }
 
 /// The event log, newest first.
-fn events_view(c: &Cluster) -> Vec<wayline_api::model::ClusterEvent> {
+pub(crate) fn events_view(c: &Cluster) -> Vec<wayline_api::model::ClusterEvent> {
     use wayline_api::model::ClusterEvent;
     let mut events: Vec<ClusterEvent> = c
         .events()

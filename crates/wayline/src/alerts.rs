@@ -548,10 +548,7 @@ fn observe(
             .into_iter()
             .filter(|u| u.breaker == "open")
             .map(|u| {
-                let s = format!(
-                    "upstream {} ({}) isn't answering: its circuit breaker is open",
-                    u.name, u.endpoint
-                );
+                let s = upstream_down_text(&u.name, &u.endpoint);
                 (u.name, s)
             })
             .collect(),
@@ -818,6 +815,16 @@ pub(crate) fn drill_reports(b: &dyn Backend, now: u64) -> Observed {
         })
         .map(|d| (d.id.clone(), drill_text(&d)))
         .collect()
+}
+
+/// REQ: API-002, FLT-004 (ADR-261) — the `upstream_down` alert's sentence. It goes to a webhook, a
+/// chat or a topic, so the address is named without the credentials in it (a DoH token in the
+/// query, a login in the user part).
+fn upstream_down_text(name: &str, endpoint: &str) -> String {
+    format!(
+        "upstream {name} ({}) isn't answering: its circuit breaker is open",
+        wayline_api::secret_fields::hide_url_credentials(endpoint)
+    )
 }
 
 /// REQ: CLU-014 — a drill report in one sentence (the `drill_report` alert).
@@ -1383,6 +1390,24 @@ pub(crate) async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // REQ: API-002, FLT-004 (ADR-261) — an alert about an upstream that stopped answering names its
+    // address without a token in the query or a password in the user part.
+    #[test]
+    fn api_002_the_upstream_down_alert_names_no_credentials() {
+        let t = upstream_down_text(
+            "work",
+            "https://u:SECRET4@dns.example/dns-query?token=SECRET5",
+        );
+        assert_eq!(
+            t,
+            "upstream work (https://u:(hidden)@dns.example/dns-query?token=(hidden)) isn't answering: its circuit breaker is open"
+        );
+        assert_eq!(
+            upstream_down_text("plain", "udp://9.9.9.9:53"),
+            "upstream plain (udp://9.9.9.9:53) isn't answering: its circuit breaker is open"
+        );
+    }
 
     // REQ: CLU-014 (owner 2026-10-19) — a drill report goes out once (a one-off, like a failed
     // rollout), saying scheduled or not, the counts, coverage, and missing nodes.

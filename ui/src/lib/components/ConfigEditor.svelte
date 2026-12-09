@@ -115,7 +115,9 @@
     if (!formAction || !editing) return;
     formOut = { ok: true, text: t('Testing…') };
     try {
-      formOut = await formAction.run(body());
+      // REQ: API-002, FLT-004 (ADR-261) — an entry that exists is checked under its name: the
+      // server puts the stored credentials in place of the `(hidden)` the editor holds.
+      formOut = await formAction.run(editing.isNew ? body() : { ...body(), name: editing.name });
     } catch (err) {
       formOut = { ok: false, text: err instanceof Error ? err.message : String(err) };
     }

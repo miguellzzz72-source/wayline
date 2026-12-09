@@ -42,12 +42,47 @@ fn names_a_tls_file(u: &Upstream, error: &str) -> bool {
 /// isn't, at the path.
 const TLS_FILE_ERROR: &str = "a TLS file it names (`tls_ca`, `tls_client_cert` or `tls_client_key`) couldn't be used; an administrator sees why, and the node's log says";
 
+/// A configuration with only `u`, in the default group.
+fn single(cfg: &Config, u: &Upstream) -> Result<Config, Problem> {
+    let mut c = cfg.clone();
+    c.route.clear();
+    c.upstream = vec![u.clone()];
+    c.upstream_group = vec![draft(
+        serde_json::json!({ "name": "default", "members": [u.name.as_str()] }),
+        "upstream group",
+    )?];
+    Ok(c)
+}
+
+/// REQ: API-002, FLT-004 (ADR-261) — the reasons the router gives for `written`, the definition as
+/// the caller wrote it (with `(hidden)` where a stored value was put back into the one that was
+/// built), so that a reason quotes only what the caller wrote: the address whole, with `(hidden)`
+/// where a stored value went and not the stored value. When the definition as written builds (what
+/// is wrong lies in the stored values), the reason is one sentence that quotes nothing.
+fn errors_as_written(cfg: &Config, written: serde_json::Value, name: &str) -> Vec<String> {
+    let said = vec![format!(
+        "upstream `{name}`: the address can't be built with its stored values"
+    )];
+    let Ok(u) = draft::<Upstream>(written, "upstream") else {
+        return said;
+    };
+    match single(cfg, &u) {
+        Ok(c) => wayline_upstream::Router::from_config(&c)
+            .err()
+            .unwrap_or(said),
+        Err(_) => said,
+    }
+}
+
 /// REQ: API-002 (T9.12) — builds the upstream as the router would (bootstrap, proxy, TLS,
 /// stamps), and asks it what health checks ask (`. NS`, or a stub zone's SOA). `by_admin`: the
-/// caller is an administrator (who alone is told what went wrong reading a TLS file).
+/// caller is an administrator (who alone is told what went wrong reading a TLS file). `written`:
+/// the body as the caller wrote it, when stored values were put back into `body` (it holds
+/// `(hidden)` where they went): a definition that does not build is told as it was written.
 pub(crate) async fn upstream(
     cfg: &Config,
     body: serde_json::Value,
+    written: Option<serde_json::Value>,
     by_admin: bool,
 ) -> Result<CheckResult, Problem> {
     let u: Upstream = draft(body, "upstream")?;
@@ -56,17 +91,18 @@ pub(crate) async fn upstream(
     if let Some(field) = crate::managed::plugin_field(u.url.as_str(), !u.args.is_empty()) {
         return Err(crate::api_backend::plugin_refused(field));
     }
-    // A configuration with only this upstream, in the default group.
-    let mut c = cfg.clone();
-    c.route.clear();
-    c.upstream = vec![u.clone()];
-    c.upstream_group = vec![draft(
-        serde_json::json!({ "name": "default", "members": [u.name.as_str()] }),
-        "upstream group",
-    )?];
+    let c = single(cfg, &u)?;
     let router = match wayline_upstream::Router::from_config(&c) {
         Ok(r) => r,
         Err(errors) => {
+            // REQ: API-002, FLT-004 (ADR-261) — what the router says of a definition that had
+            // stored values put into it is said of the one the caller wrote. With `None` (nothing
+            // was put back, or only values that are part of the marker's own text) nothing is
+            // quoted that the caller did not write.
+            let errors = match written {
+                Some(w) => errors_as_written(cfg, w, u.name.as_str()),
+                None => errors,
+            };
             let error = errors.join("; ");
             // REQ: API-002 (ADR-180) — what went wrong reading a TLS file (a line of it, whether
             // it is there) is an administrator's to see; the node's log has it.
@@ -281,6 +317,7 @@ mod tests {
         let r = upstream(
             &cfg(),
             serde_json::json!({ "url": format!("udp://{addr}") }),
+            None,
             false,
         )
         .await
@@ -291,28 +328,39 @@ mod tests {
         let r = upstream(
             &cfg(),
             serde_json::json!({ "url": "tcp://127.0.0.1:9" }),
+            None,
             false,
         )
         .await
         .unwrap();
         assert!(!r.ok && r.error.is_some(), "{r:?}");
-        let r = upstream(&cfg(), serde_json::json!({ "url": "gopher://x" }), false)
-            .await
-            .unwrap();
+        let r = upstream(
+            &cfg(),
+            serde_json::json!({ "url": "gopher://x" }),
+            None,
+            false,
+        )
+        .await
+        .unwrap();
         assert!(!r.ok && r.detail == "not built", "{r:?}");
         assert!(
             r.error.as_deref().unwrap_or("").contains("gopher"),
             "a build error without a TLS file is shown to everyone: {r:?}"
         );
         assert!(
-            upstream(&cfg(), serde_json::json!({ "url": 7 }), true)
+            upstream(&cfg(), serde_json::json!({ "url": 7 }), None, true)
                 .await
                 .is_err()
         );
         assert!(
-            upstream(&cfg(), serde_json::json!({ "uri": "udp://1.1.1.1" }), true)
-                .await
-                .is_err()
+            upstream(
+                &cfg(),
+                serde_json::json!({ "uri": "udp://1.1.1.1" }),
+                None,
+                true
+            )
+            .await
+            .is_err()
         );
     }
 

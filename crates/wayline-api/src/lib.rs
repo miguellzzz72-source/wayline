@@ -37,6 +37,7 @@ pub mod plans;
 pub mod problem;
 pub mod rhythm_api;
 pub mod rollout_api;
+pub mod secret_fields;
 pub mod simulate_api;
 pub mod slo;
 pub mod support_api;
@@ -1033,6 +1034,22 @@ pub enum ManagedKind {
     /// checks and URL blocklist downloads through an HTTP CONNECT or SOCKS5 proxy. Credentials are
     /// never shown back through the API or UI. Admins only.
     OutboundProxy,
+}
+
+impl ManagedKind {
+    /// REQ: API-002, FLT-004 (ADR-261) — the name [`secret_fields`] knows this kind of entry by, if
+    /// its definition can hold a credential that is not shown back: an upstream, a list, a forward,
+    /// an alert destination.
+    #[must_use]
+    pub fn credential_kind(self) -> Option<&'static str> {
+        match self {
+            Self::Upstream => Some("upstream"),
+            Self::List => Some("list"),
+            Self::Forward => Some("forward"),
+            Self::AlertDestination => Some("alert_destination"),
+            _ => None,
+        }
+    }
 }
 
 /// REQ: T8.2, API-002 (ADR-181) — the credentials of a router, as a body pastes them, and the
@@ -2300,6 +2317,8 @@ async fn lists(
         let mut items = bk.lists();
         for l in &mut items {
             l.hits = hits.get(&l.name).copied().unwrap_or(0);
+            // REQ: API-002, FLT-004 (ADR-261) — a list's address without the credentials in it.
+            l.source = secret_fields::hide_url_credentials(&l.source);
             // REQ: FLT-004, API-002 (ADR-180) — what went wrong reading a local file (a line of
             // it, whether it is there) is an administrator's to see; the node's log has it too.
             if !admin && l.error.is_some() && l.local {
@@ -2547,6 +2566,13 @@ async fn alerts_status(
     ext: axum::http::Extensions,
 ) -> Json<model::AlertsStatus> {
     let mut status = b.alerts_status();
+    // REQ: API-002, OBS-010 (ADR-261) — a delivery's error can quote the address it sent to: the
+    // credentials in it (a token in the query, a login) are not shown, to anyone.
+    for d in &mut status.deliveries {
+        if let Some(e) = d.error.as_mut() {
+            *e = secret_fields::hide_urls_in_text(e);
+        }
+    }
     if auth::routes::principal(&ext).is_ok_and(|p| p.agent.is_some()) {
         // REQ: AGT-009, FLT-004 (ADR-206) — `list_failing` carries the list's error.
         for f in &mut status.firing {
@@ -2603,7 +2629,13 @@ async fn local_names(State(b): State<Shared>) -> Result<impl IntoResponse, Probl
     responses((status = 200, body = Items<ForwardInfo>, description = "The result.")))]
 async fn forwards(State(b): State<Shared>) -> Result<impl IntoResponse, Problem> {
     // REQ: CLU-004 (ADR-174) — the version can wait for the primary: off the worker.
-    let (version, items) = blocking(move || Ok((b.config_version(), b.forwards()))).await?;
+    let (version, mut items) = blocking(move || Ok((b.config_version(), b.forwards()))).await?;
+    // REQ: API-002, FLT-004 (ADR-261) — a server's address without the credentials in it.
+    for f in &mut items {
+        for s in &mut f.servers {
+            *s = secret_fields::hide_url_credentials(s);
+        }
+    }
     Ok((
         [(axum::http::header::ETAG, format!("\"{version}\""))],
         Json(Items {
@@ -2619,9 +2651,19 @@ async fn forwards(State(b): State<Shared>) -> Result<impl IntoResponse, Problem>
 /// from (ADR-069): `file`, `added` (made through the UI or API), `override` (replaces the
 /// config files' entry of the same name), or `hidden` (the files' entry is left out; listed so
 /// it can be brought back). `DELETE` on an override's or a hidden entry's path brings the
-/// files' version back. Secrets aren't part of these sections. A router's key-file paths and
-/// `username` are shown to an administrator only (their own sign-in or an admin API token);
-/// everyone gets each router's `credentials` status.
+/// files' version back. Credentials in a definition are not shown back, to anyone, an
+/// administrator included: an upstream's `headers` values and `args` read `(hidden)` (the names
+/// and the number of arguments stay), and the password of the user part and every query value of
+/// an upstream's `url`, `proxy` and `relay`, of a list's or an alert destination's `url` and of a
+/// forwarded domain's servers read `(hidden)` (scheme, host, port and path stay). Writing a
+/// definition back as it was read keeps the stored value of each, while the definition still goes
+/// where the stored one went (each address keeps its scheme, host, port and path, and every field
+/// that only tunes it, such as a weight or a timeout, may change; the resolver, proxy, relay and
+/// TLS fields may not; the headers that name the site on a server stay as stored, and a header is
+/// added or renamed by writing the hidden values again); a `(hidden)` with nothing stored to keep, or in a definition that moved, is
+/// refused (422) and the answer names the field. A
+/// router's key-file paths and `username` are shown to an administrator only (their own sign-in or
+/// an admin API token); everyone gets each router's `credentials` status.
 #[utoipa::path(get, path = "/api/v1/config/entries", tag = "config",
     params(EntriesQuery),
     responses((status = 200, body = Items<ConfigEntry>, description = "The entries, by kind and name.")))]
@@ -2639,6 +2681,14 @@ async fn config_entries(
     }
     // REQ: OPS-004, FLT-004 (ADR-240) — proxy credentials are never shown back through the API or UI.
     items.iter_mut().for_each(redact_outbound_entry);
+    // REQ: API-002, FLT-004 (ADR-261) — nor those of an upstream's, a list's or a forwarded
+    // domain's definition, whoever reads (applied here, where the answer leaves the node, so a
+    // replica's copy of the primary's entries is hidden too).
+    for e in &mut items {
+        if let Some(def) = e.definition.as_mut() {
+            secret_fields::hide_credentials(&e.kind, def);
+        }
+    }
     Ok(Json(Items {
         missing_nodes: Vec::new(),
         items,
@@ -2797,9 +2847,14 @@ async fn rules(State(b): State<Shared>) -> Result<impl IntoResponse, Problem> {
 #[utoipa::path(get, path = "/api/v1/upstreams", tag = "config",
     responses((status = 200, body = Items<UpstreamInfo>, description = "The result.")))]
 async fn upstreams(State(b): State<Shared>) -> Json<Items<UpstreamInfo>> {
+    let mut items = b.upstreams();
+    // REQ: API-002, FLT-004 (ADR-261) — an endpoint without the credentials in its address.
+    for u in &mut items {
+        u.endpoint = secret_fields::hide_url_credentials(&u.endpoint);
+    }
     Json(Items {
         missing_nodes: Vec::new(),
-        items: b.upstreams(),
+        items,
     })
 }
 

@@ -5746,3 +5746,462 @@ async fn agt_001_no_mcp_tool_pushes_leases() {
         );
     }
 }
+
+// ---- ADR-261: credentials in an upstream, list or forwarded-domain definition are not shown back.
+
+/// The secrets the readers below are planted with; none may reach a caller.
+const PLANTED: [&str; 9] = [
+    "SECRET1", "SECRET2", "SECRET3", "SECRET4", "SECRET5", "SECRET6", "SECRET7", "SECRET8",
+    "SECRET9",
+];
+
+fn planted_upstream() -> serde_json::Value {
+    serde_json::json!({
+        "name": "doh",
+        "url": "https://u:SECRET4@dns.example/dns-query?token=SECRET5",
+        "headers": {"Authorization": "Bearer SECRET1", "X-Other": "SECRET9"},
+        "args": ["--key=SECRET2"],
+        "proxy": "socks5://u:SECRET3@h.example:1080",
+        "timeout_ms": 2500,
+    })
+}
+
+fn planted_list() -> serde_json::Value {
+    serde_json::json!({
+        "name": "ads",
+        "url": "https://u:SECRET6@lists.example/x.txt?key=SECRET7",
+        "kind": "block",
+    })
+}
+
+fn planted_forward() -> serde_json::Value {
+    serde_json::json!({
+        "domain": "corp.example",
+        "servers": ["10.0.0.53", "https://dns.corp.example/dns-query?token=SECRET8"],
+    })
+}
+
+/// A pin's diff that touches an upstream, a list and a router-free section, with the secrets in
+/// every shape the diff builder makes.
+fn planted_diff() -> Vec<serde_json::Value> {
+    vec![
+        serde_json::json!({"op": "replace", "path": "/upstream", "value": [planted_upstream()]}),
+        serde_json::json!({"op": "replace", "path": "/upstream/0/url",
+            "value": "https://dns.example/dns-query?token=SECRET5"}),
+        serde_json::json!({"op": "add", "path": "/upstream/0/headers/Authorization",
+            "value": "Bearer SECRET1"}),
+        serde_json::json!({"op": "replace", "path": "/list/0", "value": planted_list()}),
+        serde_json::json!({"op": "replace", "path": "/upstream/0/timeout_ms", "value": 2500}),
+    ]
+}
+
+/// A backend whose definitions carry the planted secrets, in every reader the API has for them.
+struct CredBackend {
+    inner: Fake,
+}
+
+impl Backend for CredBackend {
+    fn now_unix_seconds(&self) -> u64 {
+        NOW
+    }
+    fn system_info(&self) -> SystemInfo {
+        self.inner.system_info()
+    }
+    fn timeseries(&self, step: Step, from_s: u64, to_s: u64) -> Vec<TimeBucket> {
+        self.inner.timeseries(step, from_s, to_s)
+    }
+    fn top(&self, kind: TopKind, hour: Hour, limit: usize, client: Option<IpAddr>) -> Vec<TopItem> {
+        self.inner.top(kind, hour, limit, client)
+    }
+    fn latency(&self, by: LatencyBy, hour: Hour) -> Vec<LatencyRow> {
+        self.inner.latency(by, hour)
+    }
+    fn queries(
+        &self,
+        q: &QueryParams,
+        from_us: u64,
+        to_us: u64,
+        limit: usize,
+    ) -> Result<QueryPage, Problem> {
+        self.inner.queries(q, from_us, to_us, limit)
+    }
+    fn explain(&self, p: &ExplainParams) -> Result<Explanation, Problem> {
+        self.inner.explain(p)
+    }
+    fn groups(&self) -> Vec<GroupInfo> {
+        Vec::new()
+    }
+    fn clients(&self) -> Vec<ClientInfo> {
+        Vec::new()
+    }
+    fn lists(&self) -> Vec<ListInfo> {
+        let mut l = self.inner.lists();
+        l.truncate(1);
+        l[0].name = "ads".into();
+        l[0].source = "https://u:SECRET6@lists.example/x.txt?key=SECRET7".into();
+        l
+    }
+    fn upstreams(&self) -> Vec<UpstreamInfo> {
+        vec![UpstreamInfo {
+            id: 1,
+            name: "doh".into(),
+            endpoint: "https://dns.example:443/dns-query?token=SECRET5".into(),
+            groups: vec!["default".into()],
+            breaker: "closed".into(),
+            requests: 3,
+            failures: 0,
+            failures_by_kind: crate::model::FailureKinds::default(),
+            latency_ewma_ms: 4.5,
+        }]
+    }
+    fn forwards(&self) -> Vec<ForwardInfo> {
+        vec![ForwardInfo {
+            domain: "corp.example".into(),
+            servers: vec![
+                "10.0.0.53".into(),
+                "https://dns.corp.example/dns-query?token=SECRET8".into(),
+            ],
+            stub: false,
+            source: "api".into(),
+        }]
+    }
+    fn config_entries(&self, kind: Option<&str>) -> Vec<ConfigEntry> {
+        let entry = |kind: &str, name: &str, definition: serde_json::Value| ConfigEntry {
+            kind: kind.into(),
+            name: name.into(),
+            source: "added".into(),
+            definition: Some(definition),
+            credentials: None,
+        };
+        [
+            entry("upstream", "doh", planted_upstream()),
+            entry("list", "ads", planted_list()),
+            entry(
+                "group",
+                "kids",
+                serde_json::json!({"name": "kids", "priority": 5}),
+            ),
+        ]
+        .into_iter()
+        .filter(|e| kind.is_none_or(|k| k == e.kind))
+        .collect()
+    }
+    fn write_managed(
+        &self,
+        w: ManagedWrite,
+    ) -> BoxFuture<Result<crate::model::ConfigChange, Problem>> {
+        if w.name == "pinned" {
+            return Box::pin(async {
+                Err(
+                    Problem::new(crate::problem::Code::ClusterPinned, "the cluster is pinned")
+                        .diff(serde_json::Value::Array(planted_diff())),
+                )
+            });
+        }
+        let (before, after) = match w.kind {
+            ManagedKind::Upstream => (planted_upstream(), planted_upstream()),
+            ManagedKind::List => (planted_list(), planted_list()),
+            ManagedKind::Forward => (planted_forward(), planted_forward()),
+            _ => (serde_json::Value::Null, serde_json::Value::Null),
+        };
+        let applied = !w.dry_run;
+        Box::pin(async move {
+            Ok(serde_json::from_value(serde_json::json!({
+                "applied": applied, "configVersion": 5, "before": before, "after": after,
+                "warnings": []
+            }))
+            .unwrap())
+        })
+    }
+    fn rollout_status(&self) -> BoxFuture<Result<crate::model::RolloutStatus, Problem>> {
+        Box::pin(async {
+            Ok(crate::model::RolloutStatus {
+                stage: "pinned".into(),
+                pinned: Some(crate::model::ClusterPin {
+                    to: "3.124".into(),
+                    diff: planted_diff(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+        })
+    }
+    fn rollout_command(
+        &self,
+        w: crate::RolloutWrite,
+    ) -> BoxFuture<Result<crate::model::RolloutAction, Problem>> {
+        let dry_run = w.dry_run();
+        Box::pin(async move {
+            Ok(crate::model::RolloutAction {
+                done: "would pin".into(),
+                dry_run,
+                diff: planted_diff(),
+                changes: vec!["upstream: changed".into()],
+                config_version: 7,
+            })
+        })
+    }
+}
+
+/// Asserts that no planted secret is in `text`, with who read what.
+fn assert_no_secret(what: &str, text: &str) {
+    for s in PLANTED {
+        assert!(!text.contains(s), "{what} shows {s}: {text}");
+    }
+}
+
+/// REQ: API-002, FLT-004 (ADR-261) — a credential in an upstream's, a list's or a forwarded
+/// domain's definition (a header value, a plugin argument, a password or token in a URL) is read
+/// by nobody: not an administrator, not a viewer, not an agent token with `config:read`, on every
+/// route that returns such a definition, in the MCP resources, in the diff a pin holds back and in
+/// a refused write's diff; names, hosts, paths and numbers stay.
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // one planted backend, every reader
+async fn api_002_no_reader_shows_a_credential_in_a_definition() {
+    let app = app_over(Arc::new(CredBackend {
+        inner: Fake::default(),
+    }));
+    let viewer = bearer_for(&app, "vic", auth::Role::Viewer, "read");
+    let agent = agent_token(&app, "reader", &["config:read", "querylog:read"]).await;
+    let get_as = |bearer: &str, uri: &str| {
+        Request::get(uri)
+            .header("authorization", format!("Bearer {bearer}"))
+            .body(Body::empty())
+            .unwrap()
+    };
+    let readers = [
+        ("/api/v1/config/entries", "dns.example"),
+        ("/api/v1/config/entries?kind=upstream", "dns.example"),
+        ("/api/v1/config/entries?kind=list", "lists.example"),
+        ("/api/v1/lists", "lists.example"),
+        ("/api/v1/forwards", "dns.corp.example"),
+        ("/api/v1/upstreams", "dns.example"),
+    ];
+    for (who, bearer) in [
+        ("admin", app.bearer.clone()),
+        ("viewer", viewer.clone()),
+        ("agent", agent.clone()),
+    ] {
+        for (uri, kept) in readers {
+            let (s, _, v) = send(&app, get_as(&bearer, uri)).await;
+            assert_eq!(s, StatusCode::OK, "{who} {uri}: {v}");
+            let text = v.to_string();
+            assert_no_secret(&format!("{who} {uri}"), &text);
+            assert!(text.contains(kept), "{who} {uri}: the host stays: {text}");
+        }
+        // What is not a credential stays, in the definition itself.
+        let (_, _, v) = send(
+            &app,
+            get_as(&bearer, "/api/v1/config/entries?kind=upstream"),
+        )
+        .await;
+        let def = &v["items"][0]["definition"];
+        assert_eq!(def["name"], "doh", "{who}: {v}");
+        assert_eq!(def["timeout_ms"], 2500, "{who}: {v}");
+        assert_eq!(def["headers"]["Authorization"], "(hidden)", "{who}: {v}");
+        assert_eq!(def["args"], serde_json::json!(["(hidden)"]), "{who}: {v}");
+        assert!(
+            def["url"].as_str().is_some_and(
+                |u| u.starts_with("https://u:(hidden)@dns.example/dns-query?token=(hidden)")
+            ),
+            "{who}: {v}"
+        );
+        // A kind this doesn't cover is as it was.
+        let (_, _, v) = send(&app, get_as(&bearer, "/api/v1/config/entries?kind=group")).await;
+        assert_eq!(v["items"][0]["definition"]["priority"], 5, "{who}: {v}");
+    }
+    // The MCP resources read the same routes.
+    for uri in ["wayline://config", "wayline://reports/daily"] {
+        let req = Request::post("/mcp")
+            .header("authorization", format!("Bearer {agent}"))
+            .header("content-type", "application/json")
+            .header("accept", "application/json, text/event-stream")
+            .body(Body::from(
+                serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "resources/read",
+                    "params": {"uri": uri}})
+                .to_string(),
+            ))
+            .unwrap();
+        let (s, _, v) = send(&app, req).await;
+        assert_eq!(s, StatusCode::OK, "{uri}: {v}");
+        assert_no_secret(uri, &v.to_string());
+        assert!(v.to_string().contains("dns.example"), "{uri}: {v}");
+    }
+    // The diff a pin holds back, for an administrator too.
+    for (who, bearer) in [("admin", app.bearer.clone()), ("viewer", viewer.clone())] {
+        let (s, _, v) = send(&app, get_as(&bearer, "/api/v1/cluster/rollout")).await;
+        assert_eq!(s, StatusCode::OK, "{who}: {v}");
+        assert_no_secret(&format!("{who} rollout"), &v.to_string());
+        assert!(v.to_string().contains("2500"), "{who}: the rest stays: {v}");
+    }
+    let pin = Request::builder()
+        .method("DELETE")
+        .uri("/api/v1/cluster/pin?dryRun=true")
+        .header("authorization", format!("Bearer {}", app.bearer))
+        .header("x-wayline-reason", "a test")
+        .body(Body::empty())
+        .unwrap();
+    let (s, _, v) = send(&app, pin).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_no_secret("an unpin's dry run", &v.to_string());
+    // A write: its answer (dry run or not), the answer of a refused one, the replay, the audit log.
+    for (path, body) in [
+        ("/api/v1/upstreams/doh", planted_upstream()),
+        ("/api/v1/lists/ads", planted_list()),
+        (
+            "/api/v1/forwards/corp.example",
+            serde_json::json!({"servers": planted_forward()["servers"]}),
+        ),
+    ] {
+        for dry in ["?dryRun=true", ""] {
+            let req = Request::builder()
+                .method("PUT")
+                .uri(format!("{path}{dry}"))
+                .header("authorization", format!("Bearer {}", app.bearer))
+                .header("content-type", "application/json")
+                .header("x-wayline-reason", "a test")
+                .header(
+                    "idempotency-key",
+                    format!("key-{}-{}", path.len(), dry.len()),
+                )
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            let (s, _, v) = send(&app, req).await;
+            assert_eq!(s, StatusCode::OK, "{path}{dry}: {v}");
+            assert_no_secret(&format!("PUT {path}{dry}"), &v.to_string());
+            assert!(v["before"].is_object() && v["after"].is_object(), "{v}");
+        }
+    }
+    let refused = Request::builder()
+        .method("PUT")
+        .uri("/api/v1/upstreams/pinned")
+        .header("authorization", format!("Bearer {}", app.bearer))
+        .header("content-type", "application/json")
+        .header("x-wayline-reason", "a test")
+        .body(Body::from(planted_upstream().to_string()))
+        .unwrap();
+    let (s, _, v) = send(&app, refused).await;
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
+    assert!(v["diff"].is_array(), "{v}");
+    assert_no_secret("a refused write", &v.to_string());
+    let (_, _, v) = send(&app, get_as(&app.bearer, "/api/v1/audit?limit=50")).await;
+    let log = v.to_string();
+    assert!(
+        log.contains("upstream.put") && log.contains("forward.put"),
+        "{log}"
+    );
+    assert_no_secret("the audit log", &log);
+}
+
+/// REQ: API-002, FLT-004 (ADR-261) — what the audit log already holds (written before this
+/// change, with the values in it) is read without them, and the hash chain of such an entry still
+/// verifies: the entry on disk is not changed.
+#[tokio::test]
+async fn api_002_an_audit_entry_written_earlier_is_read_without_the_credentials() {
+    let app = app_over(Arc::new(CredBackend {
+        inner: Fake::default(),
+    }));
+    // Entries as an earlier version wrote them: straight to the store, with the values.
+    let state = app.auth.state();
+    for (action, target, detail) in [
+        (
+            "upstream.put",
+            "doh",
+            serde_json::json!({"before": planted_upstream(), "after": planted_upstream(), "configVersion": 3}),
+        ),
+        (
+            "check.upstream",
+            "https://u:SECRET4@dns.example/dns-query?token=SECRET5",
+            serde_json::json!({"ok": true}),
+        ),
+    ] {
+        let detail = detail.to_string();
+        state
+            .audit_append(&wayline_store::state::NewAudit {
+                ts: NOW,
+                actor: "root",
+                actor_kind: "session",
+                remote: None,
+                action,
+                target,
+                detail: &detail,
+                reason: None,
+            })
+            .unwrap();
+    }
+    let (_, _, v) = send(
+        &app,
+        Request::get("/api/v1/audit?limit=50")
+            .header("authorization", format!("Bearer {}", app.bearer))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    let log = v.to_string();
+    assert!(log.contains("dns.example"), "{log}");
+    assert_no_secret("an audit entry written earlier", &log);
+    let (_, _, v) = send(
+        &app,
+        Request::get("/api/v1/audit/verify")
+            .header("authorization", format!("Bearer {}", app.bearer))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(v["ok"], true, "the entries on disk are as they were: {v}");
+}
+
+/// REQ: API-002, AGT-007 (ADR-261) — a plan keeps the write as it was planned (the agent's body is
+/// replayed when it is applied), and shows it without the credentials: `GET /api/v1/plans`, as
+/// whoever approves plans.
+#[tokio::test]
+async fn api_002_a_plan_shows_its_write_without_the_credentials() {
+    let app = app_over(Arc::new(CredBackend {
+        inner: Fake::default(),
+    }));
+    for (path, body) in [
+        ("/api/v1/upstreams/doh", planted_upstream()),
+        ("/api/v1/lists/ads?dryRun=false", planted_list()),
+        ("/api/v1/forwards/corp.example", planted_forward()),
+    ] {
+        app.auth.plans().add(crate::plans::Plan {
+            id: format!("plan_{}", path.len()),
+            tool: "plan_update_upstreams".into(),
+            summary: "a change".into(),
+            method: "PUT".into(),
+            path: path.into(),
+            body: Some(body.clone()),
+            preview: serde_json::json!({"before": body, "after": body, "configVersion": 5}),
+            config_version: 5,
+            reason: "a test".into(),
+            requested_by: "agent".into(),
+            owner: "token:x".into(),
+            created_unix_seconds: crate::plans::now(),
+            expires_unix_seconds: crate::plans::now() + 600,
+            state: "ready".into(),
+            needs_approval: false,
+            decided_by: None,
+            result: Some(serde_json::json!({"before": body, "after": body})),
+        });
+    }
+    let (s, _, v) = send(
+        &app,
+        Request::get("/api/v1/plans")
+            .header("authorization", format!("Bearer {}", app.bearer))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["items"].as_array().map(Vec::len), Some(3), "{v}");
+    assert_no_secret("the plans", &v.to_string());
+    // The plan in memory is what was planned.
+    let kept = app
+        .auth
+        .plans()
+        .get(&format!("plan_{}", "/api/v1/upstreams/doh".len()));
+    assert!(
+        kept.is_some_and(|p| p.body.is_some_and(|b| b.to_string().contains("SECRET1"))),
+        "the stored plan is not changed"
+    );
+}

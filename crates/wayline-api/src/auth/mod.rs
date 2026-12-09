@@ -1506,7 +1506,13 @@ impl Auth {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
+        // REQ: API-002, FLT-004 (ADR-261) — what an upstream, a list or a forwarded domain was before
+        // and after, and the address of a pre-save check, are stored without the credentials in
+        // them, whichever route made the entry.
+        let mut detail = detail.clone();
+        let target = crate::secret_fields::hide_audit(action, target, &mut detail);
         let detail = detail.to_string();
+        let target = target.as_str();
         let entry = NewAudit {
             ts: now,
             actor: &who.name,

@@ -15,6 +15,7 @@ use wayline_api::model::{
     TimeBucket, TopItem, TopKind, UpstreamInfo,
 };
 use wayline_api::problem::{Code, Problem};
+use wayline_api::secret_fields::Restored;
 use wayline_api::time::format_us;
 use wayline_api::{Backend, BoxFuture, ClientWrite, ManagedKind, ManagedWrite};
 use wayline_store::qlog;
@@ -3537,7 +3538,30 @@ impl Backend for ApiBackend {
         by_admin: bool,
     ) -> wayline_api::BoxFuture<Result<wayline_api::model::CheckResult, Problem>> {
         let cfg = self.src.config.load_full();
-        Box::pin(async move { crate::checks::upstream(&cfg, body, by_admin).await })
+        // REQ: API-002, FLT-004 (ADR-261) — the editor sends the definition it read, with `(hidden)`
+        // for its credentials: the check uses the ones in effect under that name.
+        let (restored_body, restored) = match restore_for_check(ManagedKind::Upstream, &cfg, &body)
+        {
+            Ok(b) => b,
+            Err(e) => return Box::pin(async move { Err(e) }),
+        };
+        // What the check says about a definition that does not build is said of the one as it was
+        // written (with the marker), when stored values were put back into the one it builds.
+        let written = (!restored.is_empty()).then_some(body);
+        Box::pin(async move {
+            // What the check says about an address it was given quotes the address as it is: the
+            // stored values it was given are not repeated to the caller.
+            match crate::checks::upstream(&cfg, restored_body, written, by_admin).await {
+                Ok(mut r) => {
+                    restored.scrub_check(&mut r);
+                    Ok(r)
+                }
+                Err(mut p) => {
+                    restored.scrub_problem(&mut p);
+                    Err(p)
+                }
+            }
+        })
     }
 
     // REQ: API-002 (T9.12) — a draft list downloaded (or its rules taken) and parsed.
@@ -3546,7 +3570,23 @@ impl Backend for ApiBackend {
         body: serde_json::Value,
     ) -> wayline_api::BoxFuture<Result<wayline_api::model::CheckResult, Problem>> {
         let cfg = self.src.config.load_full();
-        Box::pin(async move { crate::checks::list(&cfg, body).await })
+        // REQ: API-002, FLT-004 (ADR-261) — as for an upstream, above.
+        let (body, restored) = match restore_for_check(ManagedKind::List, &cfg, &body) {
+            Ok(b) => b,
+            Err(e) => return Box::pin(async move { Err(e) }),
+        };
+        Box::pin(async move {
+            match crate::checks::list(&cfg, body).await {
+                Ok(mut r) => {
+                    restored.scrub_check(&mut r);
+                    Ok(r)
+                }
+                Err(mut p) => {
+                    restored.scrub_problem(&mut p);
+                    Err(p)
+                }
+            }
+        })
     }
 
     // REQ: FLT-004, API-002 (ADR-206) — Check now and Refresh now, with this node's fetcher.
@@ -6182,14 +6222,40 @@ fn base_rule(file: &wayline_config::Config, id: &str) -> Option<wayline_config::
         .cloned()
 }
 
-/// Checks a local-name, forward, or quick-rule write (ADR-042, ADR-243): on a node's own files,
-/// files win; on a primary promoted from replica, inherited entries from the cluster version may
-/// be edited or deleted via `state.db` overrides/tombstones. The merged config must validate.
-#[allow(clippy::too_many_lines)] // one branch per kind of entry
+/// [`plan_managed_with`], with what it says (its refusal, a plan's warnings and impact) freed of the
+/// stored values a restore put into the definition: the caller wrote `(hidden)`, and is told no
+/// more about the stored value than a read tells.
+///
+/// REQ: API-002, FLT-004 (ADR-261).
 fn plan_managed(
     src: &Sources,
     state: &wayline_store::state::State,
     w: &ManagedWrite,
+) -> Result<ManagedPlan, Problem> {
+    let mut restored = Restored::default();
+    match plan_managed_with(src, state, w, &mut restored) {
+        Ok(mut plan) => {
+            // One work bound for the impact and every warning of the answer.
+            restored.scrub_texts(std::iter::once(&mut plan.impact).chain(plan.warnings.iter_mut()));
+            Ok(plan)
+        }
+        Err(mut problem) => {
+            restored.scrub_problem(&mut problem);
+            Err(problem)
+        }
+    }
+}
+
+/// Checks a local-name, forward, or quick-rule write (ADR-042, ADR-243): on a node's own files,
+/// files win; on a primary promoted from replica, inherited entries from the cluster version may
+/// be edited or deleted via `state.db` overrides/tombstones. The merged config must validate.
+/// What a restore put back is added to `restored`.
+#[allow(clippy::too_many_lines)] // one branch per kind of entry
+fn plan_managed_with(
+    src: &Sources,
+    state: &wayline_store::state::State,
+    w: &ManagedWrite,
+    restored: &mut Restored,
 ) -> Result<ManagedPlan, Problem> {
     use crate::managed::Ovr;
     if matches!(
@@ -6216,7 +6282,7 @@ fn plan_managed(
             | ManagedKind::KubernetesMap
             | ManagedKind::Router
     ) {
-        return plan_override(src, state, w);
+        return plan_override(src, state, w, restored);
     }
     let name = norm(&w.name);
     if name.is_empty() {
@@ -6302,7 +6368,13 @@ fn plan_managed(
                     None
                 }
                 Some(v) => {
-                    let f = forward_of(v, &name)?;
+                    // REQ: API-002, FLT-004 (ADR-261) — a server a client read as `(hidden)`
+                    // keeps the stored one (the one for the same address, when there is exactly
+                    // one); the servers are checked as written first.
+                    let stored = before.as_ref().map(|b| forward_json(&name, b));
+                    let (v, put_back) = restore_credentials(w.kind, &name, v, stored.as_ref())?;
+                    restored.merge(put_back);
+                    let f = forward_of(&v, &name)?;
                     entries.forwards.push((name.clone(), Ovr::Set(f.clone())));
                     Some(f)
                 }
@@ -6972,6 +7044,100 @@ pub(crate) fn plugin_refused(field: &str) -> Problem {
     .hint("Plugin upstreams (`exec://`, `unix://`) are defined in the config file.")
 }
 
+/// REQ: API-002, FLT-004 (ADR-261) — an upstream's or a list's body as its type reads it (`name`
+/// set, defaults filled in), so that what a client wrote and what is stored are compared in one
+/// form; a forward's body, once its servers have been checked. This is the check of what was
+/// submitted, made before any stored value is put into it: what it refuses, it refuses for the
+/// writer's own text.
+fn shape_checked(
+    kind: ManagedKind,
+    name: &str,
+    body: &serde_json::Value,
+) -> Result<serde_json::Value, Problem> {
+    fn typed<T: serde::de::DeserializeOwned + Serialize>(
+        name: &str,
+        body: &serde_json::Value,
+    ) -> Result<serde_json::Value, Problem> {
+        let mut v = body.clone();
+        let Some(o) = v.as_object_mut() else {
+            return Err(Problem::invalid("the body must be an object"));
+        };
+        // A pre-save check's body may come without a name: it has nothing stored under one.
+        let name = if name.is_empty() { "draft" } else { name };
+        o.insert("name".into(), serde_json::Value::String(name.to_owned()));
+        let t: T = serde_json::from_value(v)
+            .map_err(|e| Problem::new(Code::InvalidConfig, e.to_string()))?;
+        serde_json::to_value(&t).map_err(|e| Problem::internal(e.to_string()))
+    }
+    match kind {
+        ManagedKind::Forward => {
+            forward_of(body, name)?;
+            Ok(body.clone())
+        }
+        ManagedKind::Upstream => typed::<wayline_config::Upstream>(name, body),
+        ManagedKind::List => typed::<wayline_config::FilterList>(name, body),
+        ManagedKind::AlertDestination => typed::<wayline_config::AlertDestination>(name, body),
+        _ => Ok(body.clone()),
+    }
+}
+
+/// REQ: API-002, FLT-004 (ADR-261) — a body for an upstream, a list or a forwarded domain with the
+/// stored values put back where it carries `(hidden)`, as what a client read and wrote back says
+/// "keep that"; and what was put back, so that what is said of the request can be freed of it
+/// ([`Restored::scrub`]). `stored` is the definition in effect under that name now. The submitted
+/// shape is checked first. Refused (422) when a `(hidden)` has no stored value to take its place
+/// (a new name, another header or query name, another address) or the definition no longer goes
+/// where the stored one did (another resolver, proxy, relay, certificate or pin). A body without
+/// one is returned as it is.
+fn restore_credentials(
+    kind: ManagedKind,
+    name: &str,
+    body: &serde_json::Value,
+    stored: Option<&serde_json::Value>,
+) -> Result<(serde_json::Value, Restored), Problem> {
+    let Some(k) = kind.credential_kind() else {
+        return Ok((body.clone(), Restored::default()));
+    };
+    if !wayline_api::secret_fields::has_marker(k, body) {
+        return Ok((body.clone(), Restored::default()));
+    }
+    let mut body = shape_checked(kind, name, body)?;
+    let restored = wayline_api::secret_fields::restore_hidden(k, &mut body, stored).map_err(|why| {
+        Problem::new(Code::InvalidConfig, why).hint(
+            "Write the value you want, or leave the field out. To change another field and keep this one, write the definition back as it was read.",
+        )
+    })?;
+    Ok((body, restored))
+}
+
+/// REQ: API-002, FLT-004 (ADR-261) — a pre-save check's body with `(hidden)` replaced by the value
+/// in effect under the body's `name` (the editor sends the definition it read), as a write does, and
+/// what was put back. A body without the marker is returned as it is, whatever its name.
+fn restore_for_check(
+    kind: ManagedKind,
+    cfg: &wayline_config::Config,
+    body: &serde_json::Value,
+) -> Result<(serde_json::Value, Restored), Problem> {
+    use crate::managed::Named;
+    let name = body
+        .get("name")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default();
+    let stored = match kind {
+        ManagedKind::Upstream => cfg
+            .upstream
+            .iter()
+            .find(|u| u.name() == name)
+            .and_then(|u| serde_json::to_value(u).ok()),
+        _ => cfg
+            .list
+            .iter()
+            .find(|l| l.name() == name)
+            .and_then(|l| serde_json::to_value(l).ok()),
+    };
+    restore_credentials(kind, name, body, stored.as_ref())
+}
+
 /// REQ: UPS-011, API-002 (ADR-180) — the plugin field of an upstream's body (JSON), if any.
 fn plugin_field_of(body: &serde_json::Value) -> Option<&'static str> {
     crate::managed::plugin_field(
@@ -7156,6 +7322,7 @@ fn plan_override(
     src: &Sources,
     state: &wayline_store::state::State,
     w: &ManagedWrite,
+    restored: &mut Restored,
 ) -> Result<ManagedPlan, Problem> {
     use crate::managed::Named;
     let name = w.name.trim().to_owned();
@@ -7238,10 +7405,40 @@ fn plan_override(
         upstream_group_in_use(&name, &file, &entries, before_cfg)?;
     }
 
+    // REQ: API-002, FLT-004 (ADR-261) — what a client read of an upstream or a list shows `(hidden)`
+    // for its credentials: written back, it keeps the ones in effect under this name. After the
+    // plugin check above, so a plugin's arguments are refused as before; for a dry run too.
+    let stored_def = match w.kind {
+        ManagedKind::Upstream => before_cfg
+            .upstream
+            .iter()
+            .find(|u| u.name() == name)
+            .and_then(|u| serde_json::to_value(u).ok()),
+        ManagedKind::List => before_cfg
+            .list
+            .iter()
+            .find(|l| l.name() == name)
+            .and_then(|l| serde_json::to_value(l).ok()),
+        ManagedKind::AlertDestination => before_cfg
+            .alerts
+            .destination
+            .iter()
+            .find(|d| d.name() == name)
+            .and_then(|d| serde_json::to_value(d).ok()),
+        _ => None,
+    };
+    let kept_body = match (w.kind, w.body.as_ref()) {
+        (ManagedKind::Upstream | ManagedKind::List | ManagedKind::AlertDestination, Some(body)) => {
+            let (body, put_back) = restore_credentials(w.kind, &name, body, stored_def.as_ref())?;
+            restored.merge(put_back);
+            Some(body)
+        }
+        _ => None,
+    };
     let (before, body) = match w.kind {
         ManagedKind::Upstream => override_step(
             &name,
-            w.body.as_ref(),
+            kept_body.as_ref(),
             file.upstream.iter().any(|u| u.name() == name),
             before_cfg.upstream.iter().find(|u| u.name() == name),
             &mut entries.upstreams,
@@ -7255,14 +7452,14 @@ fn plan_override(
         )?,
         ManagedKind::List => override_step(
             &name,
-            w.body.as_ref(),
+            kept_body.as_ref(),
             file.list.iter().any(|u| u.name() == name),
             before_cfg.list.iter().find(|u| u.name() == name),
             &mut entries.lists,
         )?,
         ManagedKind::AlertDestination => override_step(
             &name,
-            w.body.as_ref(),
+            kept_body.as_ref(),
             file.alerts.destination.iter().any(|u| u.name() == name),
             before_cfg
                 .alerts
@@ -7785,7 +7982,22 @@ async fn run_managed_write(
         if w.kind == ManagedKind::ListenInterfaces {
             listen_interfaces_in_git(w.body.is_some(), &plan.candidate.listen)
         } else {
-            keep_in_git(w.kind, &plan.name, w.body.as_ref(), plan.after.as_ref())
+            // REQ: API-002, FLT-004 (ADR-261) — the answer is read by whoever may write here: what
+            // it says to add to Git keeps the credentials of an upstream, a list or a forward out
+            // (as ADR-240 does for the proxy): the file in Git holds them, not this text.
+            let hide = |v: &serde_json::Value| {
+                let mut v = v.clone();
+                if let Some(k) = w.kind.credential_kind() {
+                    wayline_api::secret_fields::hide_credentials(k, &mut v);
+                }
+                v
+            };
+            keep_in_git(
+                w.kind,
+                &plan.name,
+                w.body.as_ref().map(hide).as_ref(),
+                plan.after.as_ref().map(hide).as_ref(),
+            )
         }
     });
     let change = |applied, version| ConfigChange {
@@ -9342,3 +9554,9 @@ mod client_rows_tests;
 #[cfg(test)]
 #[path = "api_backend_dhcp_push_tests.rs"]
 mod dhcp_push_tests;
+
+// REQ: API-002, FLT-004, UPS-011 (ADR-261) — credentials in an upstream's, a list's or a forwarded
+// domain's definition are not shown back, and a definition written back keeps them.
+#[cfg(test)]
+#[path = "api_backend_credentials_tests.rs"]
+mod credentials_tests;

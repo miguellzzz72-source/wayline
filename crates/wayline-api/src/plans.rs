@@ -73,6 +73,23 @@ impl Plan {
     fn open(&self) -> bool {
         matches!(self.state.as_str(), "pending" | "ready" | "approved")
     }
+
+    /// REQ: API-002, AGT-007 (ADR-261) — the plan as a listing shows it: the write's body, its
+    /// preview and its result without the credentials of an upstream, a list or a forwarded
+    /// domain. The plan kept is what is applied.
+    #[must_use]
+    pub fn shown(&self) -> Self {
+        let mut plan = self.clone();
+        let kind = crate::secret_fields::kind_of_path(&plan.path);
+        if let (Some(kind), Some(body)) = (kind, plan.body.as_mut()) {
+            crate::secret_fields::hide_credentials(kind, body);
+        }
+        crate::secret_fields::hide_change(kind, &mut plan.preview);
+        if let Some(result) = plan.result.as_mut() {
+            crate::secret_fields::hide_change(kind, result);
+        }
+        plan
+    }
 }
 
 /// The caller's identity for plans: a token, or a user.
@@ -221,7 +238,7 @@ pub(crate) async fn list(State(auth): State<Arc<Auth>>, ext: axum::http::Extensi
     // the people who decide on plans, not for viewers.
     let own = (p.agent.is_some() || p.role < crate::auth::Role::Operator).then_some(key.as_str());
     Json(Items {
-        items: auth.plans().list(own),
+        items: auth.plans().list(own).iter().map(Plan::shown).collect(),
         missing_nodes: Vec::new(),
     })
     .into_response()
@@ -293,7 +310,7 @@ fn decide(
                 id,
                 &serde_json::json!({ "summary": plan.summary, "requestedBy": plan.requested_by }),
             );
-            Json(plan).into_response()
+            Json(plan.shown()).into_response()
         }
         Err(e) => e.into_response(),
     }

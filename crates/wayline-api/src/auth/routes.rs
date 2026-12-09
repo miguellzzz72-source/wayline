@@ -1017,6 +1017,11 @@ pub struct AuditParams {
 }
 
 fn audit_info(e: wayline_store::state::AuditEntry) -> AuditInfo {
+    let mut detail = serde_json::from_str(&e.detail).unwrap_or(serde_json::Value::Null);
+    // REQ: API-002, FLT-004 (ADR-261) — an entry that holds an upstream's, a list's or a forwarded
+    // domain's credentials, or a checked address, is read without them whenever it was written (the
+    // stored text, and so its hash, is as it was).
+    let target = crate::secret_fields::hide_audit(&e.action, &e.target, &mut detail);
     AuditInfo {
         seq: e.seq,
         time: crate::time::format_us(e.ts.saturating_mul(1_000_000)),
@@ -1025,8 +1030,8 @@ fn audit_info(e: wayline_store::state::AuditEntry) -> AuditInfo {
         actor_kind: e.actor_kind,
         remote: e.remote,
         action: e.action,
-        target: e.target,
-        detail: serde_json::from_str(&e.detail).unwrap_or(serde_json::Value::Null),
+        target,
+        detail,
         reason: e.reason,
         hash: crypto::hex(&e.hash),
     }
