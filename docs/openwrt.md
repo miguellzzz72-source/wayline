@@ -4,7 +4,7 @@ A manual setup guide for running Wayline directly on an OpenWrt router as a stat
 
 Back to [running.md](running.md).
 
-> **Status:** community-supported, manual setup only. This guide is based on checks against the release binaries and configuration schema, together with a community report from a user running `wayline-aarch64-linux` on OpenWrt on a Raspberry Pi 3B+. It has not been tested on every OpenWrt release or router model; reports and corrections are welcome in [issue #12](https://github.com/miguellzzz72-source/wayline/issues/12).
+> **Status:** community-supported, manual setup only. This guide is based on checks against the release binaries and configuration schema, together with a community report from a user running `wayline-aarch64-linux` on OpenWrt on a Raspberry Pi 3B+. It has not been tested on every OpenWrt release or router model (see [Status and feedback](#status-and-feedback) for what has and has not been run); reports and corrections are welcome in [issue #12](https://github.com/miguellzzz72-source/wayline/issues/12).
 
 ## Requirements and sizing
 
@@ -25,15 +25,15 @@ Check your router's architecture with `uname -m` before downloading.
 ### Storage and flash wear
 
 - **Binary size:** 29 to 35 MB on disk, depending on the architecture (v0.11.0: 28.8 MiB for `aarch64`, 29.6 MiB for `armv7`, 34.8 MiB for `x86_64`). The compressed multi-arch container image is much smaller (about 15 MiB), but the standalone binary written to router storage is not compressed. Plan for about 40 MB of free overlay for one copy, and about twice that for an upgrade, which puts a second copy beside the first (see [Updating](#updating)). A router with less free flash than that needs USB storage or overlay expansion: one family of access points checked for this guide had 35.6 MB free of a 56.6 MB overlay, which holds no copy with room to spare.
-- **Data directory:** `[node] data_dir` defaults to `/var/lib/wayline`. On OpenWrt, `/var` is a symlink into `/tmp` (RAM), so leaving the default loses everything on reboot—users, the setup token, devices named in the web UI, compiled filter snapshots, and the query log. Set `[node] data_dir` explicitly to persistent flash or a mounted USB drive.
+- **Data directory:** `[node] data_dir` defaults to `/var/lib/wayline`. On OpenWrt, `/var` is a symlink into `/tmp` (RAM) on every release (checked on 25.12.6, not only the release the guide was first written against), so leaving the default loses everything on reboot—users, the setup token, devices named in the web UI, compiled filter snapshots, and the query log. Set `[node] data_dir` explicitly to persistent flash or a mounted USB drive.
 - **Query log:** `[telemetry.qlog]` is enabled by default with `retention_days = 30` and `retention_bytes = "2GiB"`, and writes continuously. On internal flash, bound its size and age (for example `retention_bytes = "64MiB"` and `retention_days = 7`), turn it off (`enabled = false`), or place `[node] data_dir` on a USB drive. In a cluster, `[telemetry] mode = "ship"` can also send the query log to another node.
 
 ### Memory
 
 Figures measured in this repository ([`docs/v1-gate.md`](v1-gate.md) and the project FAQ):
 
-- **Idle (no blocklists):** about 14 MiB RSS in the project's own container measurement. A user measured more with the static binary on OpenWrt (0.9.0, `x86_64`, no blocklists, no upstream traffic): 30.6 MB RSS with `workers = 1`, 39 MB with `workers = 2`, and 60 to 65 MB with this guide's example configuration (query log, metrics, two DoH upstreams). Until it has been measured on a router, plan for the larger figures.
-- **Workers:** `[node] workers` defaults to one per core, and the same user saw 189 MB RSS on a 24-core machine, so cap it on a router with many cores or little RAM.
+- **Idle (no blocklists):** about 14 MiB RSS in the project's own container measurement. A user measured more with the static binary on OpenWrt (0.9.0, `x86_64`, no blocklists, no upstream traffic): 30.6 MB RSS with `workers = 1`, 39 MB with `workers = 2`, and 60 to 65 MB with this guide's example configuration (query log, metrics, two DoH upstreams). Until it has been measured on a router, plan for the larger figures: a realistic minimum is about 64 MB of RAM for the example configuration without blocklists (about 32 MB with one worker and a trimmed configuration), more once you add lists (see below).
+- **Workers:** `[node] workers` defaults to one per core, and the same user saw 189 MB RSS on a 24-core machine, so cap it (for example `workers = 1` or `2`) on a router with many cores or little RAM; leaving the default there is the easiest way to run out of memory.
 - **Serving blocklists:** about 60 MiB RSS with 1,000,000 blocked names, 100,000 cache entries, and telemetry.
 - **Compiling blocklists (peak):** compiling lists briefly needs more memory than serving them—about 110 MiB for three common lists (430,000 names), and leave 256 MiB or more of free RAM for a million names. If the router runs out of RAM mid-compile, the kernel can kill the process and DNS stops until it restarts.
 
@@ -492,4 +492,11 @@ To upgrade safely on OpenWrt:
 
 ## Status and feedback
 
-This guide reflects the project's own checks against the release binaries, configuration schema, and update code, along with a community report from a user running `wayline-aarch64-linux` on OpenWrt on a Raspberry Pi 3B+. Community checks on OpenWrt 25.12.6 (an `x86_64` image in a container, and `aarch64` devices that were only read) confirmed that `/var` is in RAM on every release, that `port='0'` with DHCP option 6 hands DNS to Wayline while `dnsmasq` keeps DHCP, and that the `SIGHUP` reload works; the `fw4` rule above has not been run on a device. It has not been tested across all OpenWrt releases or router hardware. If you run Wayline on OpenWrt—especially on another architecture, OpenWrt version, or `dnsmasq` / firewall setup—please share what worked or what needed adjustment in [issue #12](https://github.com/miguellzzz72-source/wayline/issues/12).
+This guide reflects the project's own checks against the release binaries, configuration schema, and update code, along with a community report from a user running `wayline-aarch64-linux` on OpenWrt on a Raspberry Pi 3B+. Community checks on OpenWrt 25.12.6 (an `x86_64` image in a container, and `aarch64` devices that were only read) confirmed:
+
+- `/var` is in RAM (`tmpfs`) on every release checked, 25.12.6 included.
+- `port='0'` with DHCP option 6 keeps DHCP on `dnsmasq` (`:67`, a client got a lease) while Wayline answers on `:53`.
+- `/etc/init.d/wayline reload` sends `SIGHUP` through `procd_send_signal`: same PID, configuration reloaded.
+- The static `x86_64` musl binary runs, serves UDP and TCP on the LAN address, and answers on the API and `/metrics`; `aarch64` also works (Raspberry Pi 3B+ report).
+
+Still unverified: the `fw4` rule above (the test container had no `nftables`) and the `armv7` binary, which nobody has reported yet. It has not been tested across all OpenWrt releases or router hardware. If you run Wayline on OpenWrt—especially on another architecture, OpenWrt version, or `dnsmasq` / firewall setup—please share what worked or what needed adjustment in [issue #12](https://github.com/miguellzzz72-source/wayline/issues/12).
