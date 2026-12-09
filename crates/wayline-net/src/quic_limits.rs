@@ -9,8 +9,8 @@
 //!    per source address before the handshake, since that address is not yet proved.
 //! 2. *Established*: one place of `max_connections` and of its address's `max_connections_per_address`,
 //!    taken when the handshake is done.
-//! 3. *Idle*: an established connection with no stream open for `idle_timeout` is closed, however
-//!    many PINGs it answers.
+//! 3. *Idle*: an established connection with no stream open for about `idle_timeout` is closed,
+//!    however many PINGs it answers (one check per idle period; see [`Streams::idle_check`]).
 //!
 //! Address validation (QUIC Retry, RFC 9000 §8.1.2) sits in front of the pending places: while the
 //! pending places are at least half in use ([`RETRY_SHARE_DENOMINATOR`]), a new connection from an
@@ -114,6 +114,10 @@ const KEPT_HANDLES: usize = 8;
 /// ended are dropped from the front of the list as each stream is opened (streams end about in
 /// the order they were opened), and in a pass over the whole list when it has grown to twice what
 /// was running at the last pass (and at least [`KEPT_HANDLES`]).
+///
+/// Times are `std::time::Instant`: the listeners turn the one returned by the idle check into the
+/// timer's `tokio::time::Instant` (`from_std`) when they set it again, and no test of this crate
+/// runs on paused tokio time (the idle tests below pass the clock in).
 #[derive(Debug)]
 pub(crate) struct Streams {
     tasks: VecDeque<JoinHandle<()>>,
@@ -159,9 +163,15 @@ impl Streams {
     /// stream was opened `limit` ago and none is open. A stream that is open at a check keeps the
     /// connection for another `limit` from that check, and from the first check after it has
     /// ended (the time it ended is not recorded: that would cost every stream a write to memory
-    /// the connection shares).
+    /// the connection shares). A connection can therefore stay open for up to about two `limit`
+    /// after its last stream ended, and can close soon after a slow stream ended.
     pub(crate) fn idle_check(&mut self, limit: Duration) -> IdleCheck {
-        let now = Instant::now();
+        self.idle_check_at(Instant::now(), limit)
+    }
+
+    /// [`Streams::idle_check`] as of `now` (the clock is a parameter so that the tests need no
+    /// sleeps).
+    fn idle_check_at(&mut self, now: Instant, limit: Duration) -> IdleCheck {
         if self.tasks.iter().any(|t| !t.is_finished()) {
             self.open_at_last_check = true;
             return IdleCheck::Until(now + limit);
@@ -192,6 +202,8 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};
+    use tokio::sync::oneshot;
+    use tokio::task::JoinHandle;
 
     /// Sets a flag when it is dropped (the task holding it ended or was aborted).
     struct Flag(Arc<AtomicBool>);
@@ -201,108 +213,223 @@ mod tests {
         }
     }
 
+    const LIMIT: Duration = Duration::from_secs(30);
+
+    fn secs(n: f64) -> Duration {
+        Duration::from_secs_f64(n)
+    }
+
+    /// Lets the other tasks of the (current-thread) test runtime run until `h` has ended.
+    async fn ended(h: &JoinHandle<()>) {
+        for _ in 0..10_000 {
+            if h.is_finished() {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+        panic!("the task did not end");
+    }
+
+    /// A set of streams whose last stream was opened at `base` (no clock is read after this).
+    fn streams_opened_at(base: Instant) -> Streams {
+        let mut s = Streams::new();
+        s.last_open = base;
+        s
+    }
+
+    /// A stream that stays open until the returned sender is used.
+    fn open_stream(s: &mut Streams) -> oneshot::Sender<()> {
+        let (tx, rx) = oneshot::channel::<()>();
+        s.spawn(async move {
+            let _ = rx.await;
+        });
+        tx
+    }
+
     /// REQ: DNS-004 (ADR-259) — a connection with no stream is idle `limit` after it was set up.
     #[tokio::test]
     async fn dns_004_a_connection_without_streams_is_idle_after_the_idle_time() {
-        let limit = Duration::from_millis(100);
-        let mut s = Streams::new();
-        assert!(matches!(s.idle_check(limit), IdleCheck::Until(_)));
-        tokio::time::sleep(Duration::from_millis(120)).await;
-        assert_eq!(s.idle_check(limit), IdleCheck::Close);
+        let base = Instant::now();
+        let mut s = streams_opened_at(base);
+        assert_eq!(
+            s.idle_check_at(base + secs(29.999), LIMIT),
+            IdleCheck::Until(base + LIMIT)
+        );
+        assert_eq!(s.idle_check_at(base + LIMIT, LIMIT), IdleCheck::Close);
     }
 
     /// REQ: DNS-004 (ADR-259) — the idle time counts from the last stream opened, and the next
     /// check is due exactly then.
     #[tokio::test]
     async fn dns_004_the_idle_time_counts_from_the_last_stream_opened() {
-        let limit = Duration::from_millis(300);
-        let mut s = Streams::new();
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        let opened = Instant::now();
+        let base = Instant::now();
+        let mut s = streams_opened_at(base);
         s.spawn(async {});
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        // The stream has ended. The timer set at the connection's set-up would fire about now,
-        // 100 ms before the idle time from the last stream opened is up: the check says so.
-        let IdleCheck::Until(due) = s.idle_check(limit) else {
-            panic!("idle too soon after a stream was opened");
-        };
-        assert!(
-            due >= opened + limit,
-            "due {:?} after the open",
-            due - opened
+        s.last_open = base + secs(20.0);
+        ended(&s.tasks[0]).await;
+        // The timer set at the connection's set-up fires at 30 s: the stream was opened at 20 s
+        // and has ended, so the check says "look again at 50 s", not "close".
+        assert_eq!(
+            s.idle_check_at(base + LIMIT, LIMIT),
+            IdleCheck::Until(base + secs(50.0))
         );
-        assert!(due <= opened + limit + Duration::from_millis(20));
-        tokio::time::sleep(
-            due.saturating_duration_since(Instant::now()) + Duration::from_millis(5),
-        )
-        .await;
-        assert_eq!(s.idle_check(limit), IdleCheck::Close);
+        assert_eq!(
+            s.idle_check_at(base + secs(49.999), LIMIT),
+            IdleCheck::Until(base + secs(50.0))
+        );
+        assert_eq!(s.idle_check_at(base + secs(50.0), LIMIT), IdleCheck::Close);
+    }
+
+    /// REQ: DNS-004 (ADR-259) — opening a stream records the time, on the connection's own task
+    /// (the clock is read once, in `spawn`).
+    #[tokio::test]
+    async fn dns_004_opening_a_stream_records_the_time() {
+        let mut s = Streams::new();
+        let old = s.last_open;
+        // A clock reading after the one made at set-up (the loop ends at the next tick).
+        let before = loop {
+            let t = Instant::now();
+            if t > old {
+                break t;
+            }
+        };
+        s.spawn(async {});
+        assert!(s.last_open >= before, "the open time was not recorded");
+        assert!(s.last_open <= Instant::now());
     }
 
     /// REQ: DNS-004 (ADR-259) — a stream that is open keeps the connection from being idle, and
     /// the connection is given another idle time from the first check after it ended.
     #[tokio::test]
     async fn dns_004_an_open_stream_keeps_the_connection_and_its_end_starts_the_time_again() {
-        let limit = Duration::from_millis(100);
-        let mut s = Streams::new();
-        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
-        s.spawn(async move {
-            let _ = rx.await;
-        });
-        tokio::time::sleep(Duration::from_millis(150)).await;
+        let base = Instant::now();
+        let mut s = streams_opened_at(base);
+        let tx = open_stream(&mut s);
+        s.last_open = base;
+        tokio::task::yield_now().await;
         // Open, and opened more than a limit ago: not idle, look again a whole limit from now.
-        let before = Instant::now();
-        let IdleCheck::Until(t) = s.idle_check(limit) else {
-            panic!("a connection with a stream open is not idle");
-        };
-        assert!(t >= before + limit);
+        assert_eq!(
+            s.idle_check_at(base + secs(45.0), LIMIT),
+            IdleCheck::Until(base + secs(75.0))
+        );
         let _ = tx.send(());
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        ended(&s.tasks[0]).await;
         // It ended since: another whole limit before the connection can be closed.
-        let before = Instant::now();
-        let IdleCheck::Until(t) = s.idle_check(limit) else {
-            panic!("a stream that has just ended starts the idle time again");
-        };
-        assert!(t >= before + limit);
-        tokio::time::sleep(limit + Duration::from_millis(10)).await;
-        assert_eq!(s.idle_check(limit), IdleCheck::Close);
+        assert_eq!(
+            s.idle_check_at(base + secs(75.0), LIMIT),
+            IdleCheck::Until(base + secs(105.0))
+        );
+        assert_eq!(s.idle_check_at(base + secs(105.0), LIMIT), IdleCheck::Close);
     }
 
-    /// REQ: DNS-004 (ADR-259) — the stream tasks end with their connection.
+    /// REQ: DNS-004 (ADR-259) — the upper end of the idle rule: a stream opened just before a
+    /// check that ends after it leaves the connection open for about two idle times.
+    #[tokio::test]
+    async fn dns_004_a_connection_can_stay_open_for_two_idle_times_after_its_last_stream() {
+        let base = Instant::now();
+        let mut s = streams_opened_at(base);
+        let tx = open_stream(&mut s);
+        s.last_open = base + secs(29.9);
+        tokio::task::yield_now().await;
+        // The check at 30 s finds the stream open.
+        assert_eq!(
+            s.idle_check_at(base + LIMIT, LIMIT),
+            IdleCheck::Until(base + secs(60.0))
+        );
+        // It ends at 30.5 s. The check at 60 s finds nothing open, but one was open at the last
+        // check: another idle time.
+        let _ = tx.send(());
+        ended(&s.tasks[0]).await;
+        assert_eq!(
+            s.idle_check_at(base + secs(60.0), LIMIT),
+            IdleCheck::Until(base + secs(90.0))
+        );
+        // Closed at 90 s: 59.5 s after the stream ended.
+        assert_eq!(s.idle_check_at(base + secs(90.0), LIMIT), IdleCheck::Close);
+    }
+
+    /// REQ: DNS-004 (ADR-259) — the lower end: a slow stream that ended before a check does not
+    /// keep the connection past that check, when the idle time from its start is up.
+    #[tokio::test]
+    async fn dns_004_a_connection_closes_at_the_check_after_a_slow_stream_ended() {
+        let base = Instant::now();
+        let mut s = streams_opened_at(base);
+        let tx = open_stream(&mut s);
+        s.last_open = base;
+        tokio::task::yield_now().await;
+        // Opened at 0 s, ended at 25 s, the check at 30 s finds nothing open.
+        let _ = tx.send(());
+        ended(&s.tasks[0]).await;
+        assert_eq!(s.idle_check_at(base + LIMIT, LIMIT), IdleCheck::Close);
+    }
+
+    /// REQ: DNS-004 (ADR-259) — the stream tasks end with their connection, every one of them:
+    /// a handle of a task that has ended at the front of the list does not stop the others.
     #[tokio::test]
     async fn dns_004_stream_tasks_are_aborted_when_the_connection_is_dropped() {
-        let dropped = Arc::new(AtomicBool::new(false));
+        let (dropped_a, dropped_b) = (
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+        );
         let mut s = Streams::new();
-        let flag = Flag(Arc::clone(&dropped));
-        s.spawn(async move {
-            let _flag = flag;
-            std::future::pending::<()>().await;
-        });
+        // Front: a task that ends. Behind it: two that stay open until they are aborted.
+        let tx = open_stream(&mut s);
+        for flag in [Flag(Arc::clone(&dropped_a)), Flag(Arc::clone(&dropped_b))] {
+            s.spawn(async move {
+                let _flag = flag;
+                std::future::pending::<()>().await;
+            });
+        }
         tokio::task::yield_now().await;
-        assert!(!dropped.load(Ordering::SeqCst), "the stream is still open");
+        let _ = tx.send(());
+        ended(&s.tasks[0]).await;
+        assert_eq!(
+            s.tasks.len(),
+            3,
+            "the ended front handle is still in the list"
+        );
+        assert!(!s.tasks[1].is_finished() && !s.tasks[2].is_finished());
+        assert!(!dropped_a.load(Ordering::SeqCst) && !dropped_b.load(Ordering::SeqCst));
         drop(s);
-        for _ in 0..100 {
-            if dropped.load(Ordering::SeqCst) {
+        for _ in 0..10_000 {
+            if dropped_a.load(Ordering::SeqCst) && dropped_b.load(Ordering::SeqCst) {
                 return;
             }
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            tokio::task::yield_now().await;
         }
-        panic!("the stream task was not aborted with its connection");
+        panic!("a stream task was not aborted with its connection");
     }
 
-    /// REQ: DNS-004 (ADR-259) — the handles of ended tasks do not pile up.
+    /// REQ: DNS-004 (ADR-259) — one stream open at a time: the handle of each ended task is
+    /// dropped from the front when the next stream opens.
     #[tokio::test]
-    async fn dns_004_ended_stream_tasks_are_not_kept_for_long() {
+    async fn dns_004_ended_stream_tasks_are_dropped_from_the_front() {
         let mut s = Streams::new();
         for _ in 0..200 {
             s.spawn(async {});
-            tokio::time::sleep(Duration::from_millis(1)).await;
+            let h = s.tasks.back().expect("just spawned");
+            ended(h).await;
+            assert!(s.tasks.len() <= 2, "{} handles kept", s.tasks.len());
         }
-        assert!(
-            s.tasks.len() <= KEPT_HANDLES,
-            "{} handles kept",
-            s.tasks.len()
-        );
+    }
+
+    /// REQ: DNS-004 (ADR-259) — an open stream at the front of the list does not make the
+    /// handles of the ended ones behind it pile up: the pass over the list drops them.
+    #[tokio::test]
+    async fn dns_004_ended_stream_tasks_behind_an_open_one_are_dropped_in_a_pass() {
+        let mut s = Streams::new();
+        let _tx = open_stream(&mut s);
+        for _ in 0..1_000 {
+            s.spawn(async {});
+            let h = s.tasks.back().expect("just spawned");
+            ended(h).await;
+            assert!(
+                s.tasks.len() <= KEPT_HANDLES + 1,
+                "{} handles kept",
+                s.tasks.len()
+            );
+        }
+        assert!(!s.tasks[0].is_finished(), "the front task is still open");
     }
 
     /// REQ: DNS-004 (ADR-259) — the pending places are busy from half in use.
