@@ -127,13 +127,17 @@ fn text(b: &[u8]) -> Option<String> {
 /// address, no properties) or `ip:port`.
 pub fn parse_relay(s: &str) -> Result<SocketAddr, String> {
     let Some(body) = s.strip_prefix("sdns://") else {
-        return parse_addr(s, 443).ok_or_else(|| format!("relay `{s}`: not ip:port"));
+        // REQ: API-002, UPS-011 (ADR-261) — the reason does not quote the text (it may hold a login,
+        // and a text that is no address is not found and hidden by a reader).
+        return parse_addr(s, 443).ok_or_else(|| "relay: not ip:port or a relay stamp".to_owned());
     };
     let raw = b64url_decode(body).ok_or("not a valid relay stamp (base64)")?;
     match raw.split_first() {
         Some((0x81, mut b)) => {
             let addr = lp(&mut b).and_then(text).ok_or("a malformed relay stamp")?;
-            parse_addr(&addr, 443).ok_or_else(|| format!("relay stamp address `{addr}`"))
+            // REQ: API-002, UPS-011 (ADR-261) — the address the stamp holds is not quoted.
+            parse_addr(&addr, 443)
+                .ok_or_else(|| "relay stamp address: not ip:port (e.g. 192.0.2.1:443)".to_owned())
         }
         _ => Err("not a relay stamp (sdns://g…)".to_owned()),
     }
@@ -167,7 +171,9 @@ pub fn parse_stamp(s: &str) -> Result<Stamp, String> {
     match kind {
         0x01 => {
             let addr = text(lp(&mut b).ok_or_else(bad)?).ok_or_else(bad)?;
-            let addr = parse_addr(&addr, 443).ok_or_else(|| format!("stamp address `{addr}`"))?;
+            // REQ: API-002, UPS-011 (ADR-261) — the address the stamp holds is not quoted.
+            let addr = parse_addr(&addr, 443)
+                .ok_or_else(|| "stamp address: not ip:port (e.g. 192.0.2.1:443)".to_owned())?;
             let pk: [u8; 32] = lp(&mut b)
                 .and_then(|k| k.try_into().ok())
                 .ok_or("the stamp's provider key isn't 32 bytes")?;
@@ -847,6 +853,34 @@ mod tests {
             }
         }
         s
+    }
+
+    /// REQ: API-002, UPS-011 (ADR-261) — the reasons for a stamp or a relay that does not parse say
+    /// what is wrong without quoting the address the stamp holds (a piece of an address is not found
+    /// and hidden by a reader), as for the other addresses of the router.
+    #[test]
+    fn api_002_a_stamp_error_quotes_no_piece_of_the_address() {
+        let held = b"gu:SECRET_G9@dns3.example";
+        // A DNSCrypt stamp (0x01): props, address, 32-byte key, provider name.
+        let mut raw = vec![0x01];
+        raw.extend_from_slice(&1u64.to_le_bytes());
+        for f in [held.as_slice(), &[7u8; 32], b"2.dnscrypt-cert.test"] {
+            raw.push(u8::try_from(f.len()).unwrap());
+            raw.extend_from_slice(f);
+        }
+        let e = parse_stamp(&format!("sdns://{}", b64url(&raw))).unwrap_err();
+        assert!(e.contains("stamp address"), "{e}");
+        assert!(!e.contains("SECRET_G9") && !e.contains("dns3"), "{e}");
+        // A relay stamp (0x81): just the address.
+        let mut raw = vec![0x81];
+        raw.push(u8::try_from(held.len()).unwrap());
+        raw.extend_from_slice(held);
+        let e = parse_relay(&format!("sdns://{}", b64url(&raw))).unwrap_err();
+        assert!(e.contains("relay stamp address"), "{e}");
+        assert!(!e.contains("SECRET_G9") && !e.contains("dns3"), "{e}");
+        // A relay that is not a stamp.
+        let e = parse_relay("gu:SECRET_G9@dns3.example").unwrap_err();
+        assert!(!e.contains("SECRET_G9") && !e.contains("dns3"), "{e}");
     }
 
     /// REQ: UPS-003 — padding round trip and the certificate check (signature, dates).
