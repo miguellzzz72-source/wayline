@@ -17,7 +17,7 @@ use hyper::header::{ALLOW, CACHE_CONTROL, CONTENT_TYPE, HeaderValue};
 use hyper::{Method, StatusCode};
 use quinn::crypto::rustls::QuicServerConfig;
 use tokio::sync::watch;
-use tokio::task::{JoinHandle, JoinSet};
+use tokio::task::JoinHandle;
 use tracing::debug;
 
 use crate::doh::{
@@ -25,7 +25,7 @@ use crate::doh::{
     is_dns_message, resolve, route,
 };
 use crate::handler::{ClientId, QueryHandler, RequestMeta, Transport};
-use crate::quic_limits::{self, Handshake};
+use crate::quic_limits::{self, Handshake, IdleCheck, Streams};
 use crate::tls::CertStore;
 
 /// HTTP/3 `H3_NO_ERROR`, the code of a connection the listener closes without a fault.
@@ -241,8 +241,9 @@ async fn accept_loop<H: QueryHandler>(
 }
 
 /// Takes the requests of one connection, each in its own task. The tasks end with the connection
-/// (the set aborts them when it is dropped), and a connection with no request open for
-/// `idle_timeout` is closed.
+/// (dropping `requests` aborts them), and a connection with no request open for `idle_timeout` is
+/// closed. One timer serves the connection: it is looked at when it fires, not moved at each
+/// request.
 async fn serve_requests<H: QueryHandler>(
     h3: &mut h3::server::Connection<h3_quinn::Connection, Bytes>,
     conn: &quinn::Connection,
@@ -253,37 +254,31 @@ async fn serve_requests<H: QueryHandler>(
     stats: &Arc<DohStats>,
 ) {
     let limit = cfg.idle_timeout;
-    let mut requests = JoinSet::new();
+    let mut requests = Streams::new();
+    let idle = tokio::time::sleep(limit);
+    tokio::pin!(idle);
     loop {
         let accept = h3.accept();
         tokio::pin!(accept);
-        let idle = tokio::time::sleep(limit);
-        tokio::pin!(idle);
         let resolver = loop {
             tokio::select! {
+                biased;
                 r = &mut accept => match r {
                     Ok(Some(resolver)) => break resolver,
                     _ => return,
                 },
                 // REQ: DNS-004 (ADR-259) — quinn's own idle timer restarts on every packet, a
                 // PING included, so a connection with nothing open is closed here.
-                () = &mut idle => {
-                    while requests.try_join_next().is_some() {}
-                    if requests.is_empty() {
+                () = &mut idle => match requests.idle_check(limit) {
+                    IdleCheck::Close => {
                         stats.idle_closed.fetch_add(1, Ordering::Relaxed);
                         conn.close(NO_ERROR, b"idle");
                         return;
                     }
-                    idle.as_mut().reset(tokio::time::Instant::now() + limit);
-                }
-                Some(_) = requests.join_next(), if !requests.is_empty() => {
-                    idle.as_mut().reset(tokio::time::Instant::now() + limit);
-                }
+                    IdleCheck::Until(at) => idle.as_mut().reset(tokio::time::Instant::from_std(at)),
+                },
             }
         };
-        // Finished request tasks are taken out of the set before another one is added, so it holds
-        // the requests that are open and no more.
-        while requests.try_join_next().is_some() {}
         let (cfg, handler, stats) = (Arc::clone(cfg), Arc::clone(handler), Arc::clone(stats));
         requests.spawn(async move {
             // REQ: DNS-004 (ADR-259) — the request's headers have the request deadline.
