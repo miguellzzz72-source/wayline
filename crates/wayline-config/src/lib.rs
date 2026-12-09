@@ -21,6 +21,7 @@ pub mod schema;
 pub mod services;
 pub mod shared;
 mod types;
+pub mod url_secrets;
 mod validate;
 
 use std::fmt;
