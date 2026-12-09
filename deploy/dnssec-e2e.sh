@@ -74,9 +74,15 @@ echo "== insecure"
 [[ "$(flags google.com A +dnssec)" != *ad* ]] || fail "AD on an unsigned answer"
 echo ok
 echo "== bogus"
-out=$(d dnssec-failed.org A)
-echo "$out" | grep -q "status: SERVFAIL" || fail "dnssec-failed.org wasn't SERVFAIL"
-echo "$out" | grep -q "EDE: 6" || fail "dnssec-failed.org has no EDE 6"
+# A cold validation chain on a slow path can time out before a verdict (EDE 22 or 23): that is
+# not a verdict, so ask again (up to 3 times) before judging the answer.
+for _ in 1 2 3; do
+  out=$(d dnssec-failed.org A)
+  echo "$out" | grep -qE "EDE: (22|23)" || break
+  sleep 1
+done
+echo "$out" | grep -q "status: SERVFAIL" || { echo "$out" >&2; fail "dnssec-failed.org wasn't SERVFAIL"; }
+echo "$out" | grep -q "EDE: 6" || { echo "$out" >&2; fail "dnssec-failed.org has no EDE 6"; }
 [ "$(status dnssec-failed.org A +cd)" = NOERROR ] || fail "CD=1 didn't return the unvalidated answer"
 echo ok
 echo "== signed denials"
