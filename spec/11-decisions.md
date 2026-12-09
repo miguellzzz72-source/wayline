@@ -5625,3 +5625,28 @@ REQ: DNS-004.
 **Checks that pin the decision:** `ups_003_dnscrypt_cert_fetch_silent_tcp_ends_at_the_deadline`, `ups_003_dnscrypt_cert_fetch_slow_tcp_ends_at_the_deadline`, `ups_003_dnscrypt_a_pending_fetch_does_not_hold_other_queries`, `ups_003_dnscrypt_cert_fetch_over_tcp_still_works`, `ups_003_dnscrypt_cert_fetch_over_tcp_gets_the_configured_timeout`, `ups_003_dnscrypt_truncated_answer_tcp_retry_gets_the_configured_timeout`, `ups_003_cert_in_use_while_a_fetch_is_pending`, `ups_003_cert_wait_behind_a_pending_fetch_is_bounded`, `ups_003_cert_failed_refresh_keeps_the_old_certificate`, `ups_003_cert_no_time_left_sends_nothing`.
 
 REQ: UPS-003.
+
+## ADR-261 — A partial configuration export, with secrets removed by the support package's classification (Proposed)
+
+**Context:** GitHub issue #196, API-007, ADR-063, ADR-156, ADR-256. The only backup is the whole `.ttbk` archive, with the user database in it. The issue asks to choose what to keep: quick rules, devices, groups, and so on. A copy of the configuration entries can carry credentials: a DoH upstream's `headers`, a plugin's `args`, and the `user:pass@` and `?token=` parts of upstream, proxy, relay and list URLs. The support package already classifies every configuration field (ADR-156).
+
+**Decision:**
+- `GET /api/v1/config/export?sections=...` (admin; `all` is the default) answers one indented JSON file with `format`, `version`, `created`, `configVersion` (read before the sections), `removed`, and the chosen `sections`: `rules`, `clients`, `groups`, `lists`, `upstreams`, `upstream_groups`, `records`, `zones`, `forwards`. It is built from the existing backend reads inside `blocking` (CLU-004), audited as `config.export`, and refused to agents (the route is for people).
+- Upstream, list and group definitions, and the servers of forwarded domains, go through `wayline_support::classify::export_view` and `export_url`: the support package's classification at level `none`. Names, addresses and paths stay; fields classed secret or named like a credential, and URL credentials, go; the paths removed are listed under `removed`. No second list of secret fields is kept.
+- Not offered: users, tokens, sessions, routers and alert destinations (their definitions point at credentials), the query log. A device's `identity` (what was seen, not configuration) is dropped.
+- `zones` is a summary (name, groups, file, record count, negative TTL): the records come from zone files and are not read back by an existing read.
+- A section that cannot be written ends the request with `500`, never `null`.
+- The Settings page has a card with one checkbox per section. The file cannot be restored by any command; `wayline backup` stays the way to restore.
+
+**Alternatives considered:**
+- *Filter the `.ttbk`.* It is a tar of files and databases, not a model of sections, and holds the user database.
+- *A second classification for the export.* It would drift from the support package's, which a test already keeps complete.
+- *Pseudonymize names as the support package does.* The point of a copy is that the names are real.
+
+**Consequences:**
+- A new field with no class in the support package's table fails that package's test, so it cannot reach the export unclassified.
+- Importing an export is a follow-up with its own decision.
+
+**Checks that pin the decision:** `api_007_config_export_holds_the_chosen_sections_for_admins`, `api_007_config_export_holds_no_credentials` (planted secrets in an upstream, a proxy, a list and a forwarded domain are absent; `identity` is removed; the output is indented), and the agent-denied list in `auth/agent.rs`.
+
+REQ: API-007.

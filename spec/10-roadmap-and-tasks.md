@@ -702,6 +702,13 @@ Two tasks from the design session of 2026-10-18, built in order T15.1 → T15.2 
   - *Open:* the owner's acceptance of ADR-157 to ADR-160; when to remove the previous dashboard; a server-side option to fold pods' search suffixes in the top lists; the rolling hour (ADR-158) has no per-device status split.
 
 
+## M40 — A partial configuration export (ADR-261)
+
+- [x] **T40.1 Download chosen sections of the configuration as one JSON file.** *(API-007; ADR-261; GitHub issue #196)* `GET /api/v1/config/export?sections=...` and **Settings → System → Export settings**: quick rules, devices, groups, lists, upstreams, upstream groups, local names, zones (a summary) and forwarded domains, indented, with credentials removed by the support package's classification.
+  - *AC:* (1) only the chosen sections are in the file, `all` is the default, an unknown section is `400`, a viewer and an agent are refused, and each download is audited as `config.export`; (2) a planted DoH header, plugin argument, `user:pass@` and `?token=` in an upstream, proxy, list and forwarded-domain URL are absent and `removed` names the fields; (3) a device's `identity` is absent; (4) the output is indented and `configVersion` is read before the sections; (5) the OpenAPI text, `docs/running.md`, the card and the site guide say what is removed (`api_007_config_export_holds_the_chosen_sections_for_admins`, `api_007_config_export_holds_no_credentials`).
+  - *Done 2026-12-09:* `crates/wayline-api/src/config_export.rs`, `export_view` and `export_url` in `crates/wayline-support/src/classify.rs`, the card in `ui/src/pages/Settings.svelte`, `docs/running.md`, the site upgrade guide.
+  - *Deferred:* importing an export; the zones' records.
+
 ## M39 — Hardening round 2 (ADR-257..260)
 
 - [x] **T39.1 The cache of validated NSEC ranges answers only what the NSEC proves.** *(DNS-011; ADR-257)* A `DS` question is not answered from the NSEC at a zone's own apex (or one whose bitmap lists SOA); it is answered from the parent's NSEC at the delegation. A name that has names below it is not answered as missing from a range that ends below it (the question goes upstream). A question of type ANY and a signature the validator did not prove secure are not used.
