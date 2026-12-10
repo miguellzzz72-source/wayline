@@ -217,7 +217,7 @@ fn t8_2_reading_the_sets_copies_no_rows_and_a_quiet_tick_asks_for_nothing() {
         .unwrap();
     let (first, second) = (p.snapshot(), p.snapshot());
     assert!(
-        std::sync::Arc::ptr_eq(&first[0].1, &second[0].1),
+        std::sync::Arc::ptr_eq(&first[0].rows, &second[0].rows),
         "the rows are shared, not cloned"
     );
     let g = p.generation;

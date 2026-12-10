@@ -3460,6 +3460,10 @@ impl Backend for ApiBackend {
                 Refused::Entries { elsewhere } => Problem::invalid(format!(
                     "`leases`: at most {MAX_ENTRIES} entries across all sources ({elsewhere} are held by the other sources)"
                 )),
+                // `valid_push_source` refuses a `:` above, so this is not reachable from a push.
+                Refused::Reserved => {
+                    Problem::invalid("`source`: 1 to 64 of letters, digits, `.`, `_`, `-`")
+                }
             })?;
         // REQ: API-010, FLT-006 (ADR-248) — what will really happen: a listed source's MACs
         // identify devices only while `[clients] router_macs` is on.

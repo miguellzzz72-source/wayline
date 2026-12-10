@@ -93,6 +93,10 @@ const TABLE: &[(&str, Class)] = &[
     ("cluster.name", Name(C::Cluster)),
     ("cluster.rollout.canaries[]", Name(C::Node)),
     ("cluster.site", Name(C::Cluster)),
+    // REQ: OPS-011, FLT-006 (ADR-267) — the lease file's path (through the text redactor) and the
+    // source's name (a label the admin chose, like a router's).
+    ("dnsmasq_leases[].name", Plain),
+    ("dnsmasq_leases[].path", Scan),
     ("dnssec.negative_trust_anchors[]", Free),
     ("dnssec.trust_anchors_file", Scan),
     ("drill.clients[]", NameOrAddress(C::Device)),

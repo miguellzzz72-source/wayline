@@ -176,6 +176,43 @@ async fn api_010_dhcp_push_caps_the_number_of_sources() {
         .expect("a cleared source frees its place");
 }
 
+// REQ: API-010, FLT-006 (ADR-267) — a push cannot name the set a `[[dnsmasq_leases]]` file holds
+// (`file:<name>`): the source check refuses a `:` (this pins that, which already held), so no push
+// replaces, clears or collides with one, whatever the lease file's name is; the set read from the
+// file is not touched by a refused push (and the store refuses the key too, whatever the API
+// checked: `routers::lease_reader_tests`).
+#[tokio::test]
+async fn api_010_a_push_cannot_name_a_lease_files_set() {
+    let (n, b) = backend();
+    let held = crate::routers::pushed::Row {
+        device: (
+            "aa:bb:cc:dd:ee:09".to_owned(),
+            "192.168.1.9".parse().unwrap(),
+            Some("from-file".to_owned()),
+        ),
+        until: None,
+    };
+    n.src
+        .pipeline
+        .pushed_leases
+        .lock()
+        .unwrap()
+        .replace_file("file:dnsmasq", vec![held], false, std::time::Instant::now())
+        .unwrap();
+    for source in ["file:dnsmasq", "file:other", "file:"] {
+        for leases in [vec![ok(1)], vec![]] {
+            let e = b.dhcp_leases_push(push(source, leases)).expect_err(source);
+            assert!(format!("{e:?}").contains("source"), "{source}: {e:?}");
+        }
+    }
+    assert_eq!(
+        stored(&n, "file:dnsmasq").unwrap().len(),
+        1,
+        "the file's set is untouched"
+    );
+    assert!(stored(&n, "file:other").is_none());
+}
+
 // REQ: API-010, T8.2 (ADR-248) — at most 2,048 entries across all sources (the replaced set does
 // not count against itself); over it is a 400 that names the cap and keeps the last sets.
 #[tokio::test]

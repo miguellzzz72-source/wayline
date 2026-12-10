@@ -168,6 +168,13 @@
         "nsid": false
       }
     },
+    "dnsmasq_leases": {
+      "description": "REQ: FLT-006, API-010, T8.2 (ADR-267, GitHub issue #150) — lease files of a `dnsmasq` that\nruns on this host: each names the devices in it, and, with `identify`, lets their MAC\naddresses identify them. Node-local (a path on this node's own disk), written in the node's\nown file only, and not written while empty. An older version refuses the key: take the\nsection out before going back to one.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/DnsmasqLeases"
+      }
+    },
     "dnssec": {
       "description": "DNSSEC validation of forwarded answers (DNS-011).",
       "$ref": "#/$defs/DnssecConfig",
@@ -1585,6 +1592,30 @@
           "description": "REQ: DNS-021 (T12.4) — answer the NSID option (RFC 5001) with this node's name, so\n`dig +nsid` says which node or pod answered (behind a shared address, say). Only for\nqueries that ask for it.",
           "type": "boolean",
           "default": false
+        }
+      },
+      "additionalProperties": false
+    },
+    "DnsmasqLeases": {
+      "description": "REQ: FLT-006, API-010, T8.2 (ADR-267, GitHub issue #150) — one lease file of a `dnsmasq` on this\nhost (`[[dnsmasq_leases]]`, at most [`MAX_DNSMASQ_LEASES`]). The node reads it itself, with no\nnetwork call and no token, every few seconds, and holds what it says as a pushed set\n(`file:<name>`, ADR-248). A host name always names a device. The MAC addresses in it identify\ndevices (like a `[[router]]`'s list) only with `identify = true`, `[clients] router_macs` on,\nand a file that is a regular file owned by root or by the user the node runs as and that group\nand others cannot write. The path is a file on this node's own disk, so the section is\nnode-local: never replicated, never set through the API or the UI.",
+      "type": "object",
+      "properties": {
+        "identify": {
+          "description": "`true`: the MAC addresses in the file may identify devices, as a router's do (needs\n`[clients] router_macs`, and a file owned by root or the node's user that group and others\ncannot write; otherwise names only). `false` (the default): host names only.",
+          "type": "boolean",
+          "default": false
+        },
+        "name": {
+          "description": "This source's name in logs, metrics and the leases list: 1 to 64 of letters, digits, `.`,\n`_` and `-`. Two entries need a name each.",
+          "type": "string",
+          "default": "dnsmasq",
+          "pattern": "^[^\\u0000-\\u001F\\u007F-\\u009F]*$"
+        },
+        "path": {
+          "description": "Absolute path of the lease file (dnsmasq's `dhcp-leasefile`: `/tmp/dhcp.leases` on `OpenWrt`).\nA regular file of at most 1 MiB. The node only reads it.",
+          "type": "string",
+          "default": "",
+          "pattern": "^[^\\u0000-\\u001F\\u007F-\\u009F]*$"
         }
       },
       "additionalProperties": false

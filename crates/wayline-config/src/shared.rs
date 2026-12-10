@@ -87,6 +87,8 @@ pub const NODE_LOCAL: &[&str] = &[
     "cache",
     "support",
     "watchdog",
+    // REQ: CLU-006, FLT-006 (ADR-267) — a path on this node's own disk.
+    "dnsmasq_leases",
 ];
 
 /// Shared lists whose entries can say `node_only = true` (CLU-006): such an entry stays on
@@ -627,6 +629,53 @@ name = \"pi\"
                 .is_empty(),
             "a replica's own list gives way to the primary's"
         );
+    }
+
+    // REQ: CLU-006, FLT-006 (ADR-267) — `[[dnsmasq_leases]]` names a file on this node's own disk,
+    // so it is node-local: never in the shared part (an older replica, which refuses a key it
+    // doesn't know, never sees it), kept by a replica through a merge, and not taken from a
+    // primary that happens to have one.
+    #[test]
+    fn clu_006_dnsmasq_leases_is_node_local_and_never_shared() {
+        assert!(NODE_LOCAL.contains(&"dnsmasq_leases"));
+        let primary = load("[[dnsmasq_leases]]\npath = \"/tmp/primary.leases\"\nname = \"p\"\n");
+        let shared = shared_part(&primary);
+        assert!(
+            shared.get("dnsmasq_leases").is_none(),
+            "never sent to a replica: {shared}"
+        );
+        let replica = load(
+            "[node]\nname = \"pi\"\n[[dnsmasq_leases]]\npath = \"/tmp/own.leases\"\nidentify = true\n",
+        );
+        let merged = with_shared(&replica, &shared).unwrap();
+        let json = serde_json::to_value(&merged).unwrap();
+        assert_eq!(
+            json["dnsmasq_leases"],
+            serde_json::json!([{"path": "/tmp/own.leases", "name": "dnsmasq", "identify": true}]),
+            "the replica keeps its own"
+        );
+        // A replica with none stays without, whatever the primary has.
+        let bare = load("[node]\nname = \"pi2\"\n");
+        let merged = with_shared(&bare, &shared).unwrap();
+        assert!(
+            serde_json::to_value(&merged)
+                .unwrap()
+                .get("dnsmasq_leases")
+                .is_none()
+        );
+        // And a primary that sent the key anyway (a version that shares it) is not taken.
+        let mut sent = shared.clone();
+        sent["dnsmasq_leases"] = serde_json::json!([{"path": "/tmp/x"}]);
+        let merged = with_shared(&bare, &sent).unwrap();
+        assert!(
+            serde_json::to_value(&merged)
+                .unwrap()
+                .get("dnsmasq_leases")
+                .is_none(),
+            "a node-local section is never taken from the cluster"
+        );
+        // Not a reason for a replica's own entries to be called "ignored".
+        assert!(!ignored_on_replica(&replica).contains(&"dnsmasq_leases".to_owned()));
     }
 
     // REQ: CLU-010, DNS-019 (ADR-187) — `[special] resolver_arpa` is shared and, like

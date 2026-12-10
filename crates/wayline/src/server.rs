@@ -2064,6 +2064,13 @@ pub(crate) async fn serve(files: Vec<PathBuf>, cfg: Config) -> io::Result<()> {
         http_stopped.clone(),
         cfg.cluster.ephemeral,
     ));
+    // REQ: FLT-006, API-010, T8.2 (ADR-267, issue #150) — device names from the lease files of a
+    // dnsmasq on this host (`[[dnsmasq_leases]]`). Always spawned, idle while nothing is
+    // configured, so a reload can add the first entry; never on the DNS path.
+    tokio::spawn(crate::routers::run_lease_files(
+        Arc::clone(&sources),
+        http_stopped.clone(),
+    ));
     // REQ: T8.3 — device names from mDNS announcements (read at startup).
     if cfg.clients.mdns {
         tokio::spawn(crate::mdns::run(
