@@ -119,6 +119,29 @@ fn upstream_with_timeout(id: u16, s: &Stub, timeout: Duration) -> Arc<Upstream> 
     Arc::new(Upstream::new(id, format!("u{id}"), ep, timeout, 1).unwrap())
 }
 
+/// A backup that is already measured at 300 ms, so that its hedge delay is long by construction.
+///
+/// With every regular member benched, a query asks the backup first and the benched members only
+/// as last resorts, one hedge delay later. A backup that has not been measured hedges after 100 ms,
+/// and one that has been measured at a millisecond after the 20 ms floor (three times the latency,
+/// 10 ms more), so a test that counts what a benched member was asked would race its own stub: a
+/// loaded machine takes longer than 20 ms to answer now and then, and the hedge starts the benched
+/// members (the flake of `ups_013_with_all_regular_members_benched_the_backup_answers`). Measured at
+/// 300 ms, the hedge delay is 910 ms for a first query and about 730 ms for a second (each answer
+/// of the stub lowers the measure; the attempt timeout, 950 ms, bounds it): the stub answers
+/// before it can matter. What this leaves out: the benched members asked as the last resorts once
+/// the hedge delay has run out; the attempt order tests in `group.rs` hold that.
+fn slow_hedging(id: u16, s: &Stub) -> Arc<Upstream> {
+    let up = upstream_with_timeout(id, s, 2000 * MS);
+    up.health.record(true, 300 * MS, Instant::now());
+    let hedge = up.hedge_delay();
+    assert!(
+        hedge >= 800 * MS,
+        "the hedge delay is long by construction: {hedge:?}"
+    );
+    up
+}
+
 fn question(name: &str) -> Question {
     Question {
         name: NameBuf::from_presentation(name).unwrap(),
@@ -322,7 +345,13 @@ async fn ups_013_a_failing_name_never_reaches_a_backup_while_a_regular_member_is
 }
 
 /// REQ: UPS-013 (ADR-264) — with every regular member benched, the backup answers; it keeps
-/// answering while they are benched, and the benched members are not asked while it does.
+/// answering while they are benched, and the benched members are not asked while it does: not
+/// before it, and not at the moment each answer arrives.
+///
+/// The backup is measured at 300 ms ([`slow_hedging`]), so the hedge delay that would start the
+/// benched members as last resorts is some 730 ms or more, not the 20 ms floor of a backup that
+/// answers in a millisecond: a loaded machine that takes longer than that to run the stub (it
+/// did, once: the benched members were each asked once) does not change what is asserted.
 #[tokio::test]
 async fn ups_013_with_all_regular_members_benched_the_backup_answers() {
     let (a, b, x) = (
@@ -337,15 +366,20 @@ async fn ups_013_with_all_regular_members_benched_the_backup_answers() {
     let (ua, ub) = (upstream(1, &a), upstream(2, &b));
     bench(&ua);
     bench(&ub);
-    let backup = upstream(3, &x);
+    let backup = slow_hedging(3, &x);
     let group = Group::new("g", vec![ua, ub], Strategy::Failover).with_backups(vec![backup]);
     assert!(group.on_backup());
-    for name in ["one.example", "two.example"] {
+    for (i, name) in ["one.example", "two.example"].into_iter().enumerate() {
         let answer = group
             .resolve(question(name), Duration::from_secs(2))
             .await
             .unwrap();
         assert_eq!((tag(&answer.bytes), answer.upstream_id), (3, 3), "{name}");
+        assert_eq!(
+            (a.count(), b.count(), x.count()),
+            (0, 0, i + 1),
+            "the benched members were not asked as {name} was answered"
+        );
     }
     assert_eq!((a.count(), b.count(), x.count()), (0, 0, 2));
 }
@@ -394,8 +428,10 @@ async fn ups_013_it_switches_back_when_a_regular_member_recovers() {
     );
     let member = upstream(1, &a);
     bench(&member);
+    // A backup that hedges late by construction ([`slow_hedging`]): the benched member is a last
+    // resort, asked only once the backup's hedge delay has run out, and `a.count()` is zero below.
     let g = Group::new("g", vec![Arc::clone(&member)], Strategy::Failover)
-        .with_backups(vec![upstream(2, &x)]);
+        .with_backups(vec![slow_hedging(2, &x)]);
     let r = g
         .resolve(question("before.example"), Duration::from_secs(2))
         .await
@@ -458,8 +494,10 @@ async fn ups_013_parallel_does_not_race_the_backups() {
     let (ua, ub) = (upstream(1, &a), upstream(2, &b));
     bench(&ua);
     bench(&ub);
+    // Measured late-hedging backups ([`slow_hedging`]): the second backup and the benched members
+    // follow the first only after its hedge delay, which its prompt answer never lets run out.
     let g = Group::new("p", vec![ua, ub], Strategy::Parallel { fanout: 2 })
-        .with_backups(vec![upstream(3, &x1), upstream(4, &x2)]);
+        .with_backups(vec![slow_hedging(3, &x1), slow_hedging(4, &x2)]);
     let r = g
         .resolve(question("n.example"), Duration::from_secs(2))
         .await
