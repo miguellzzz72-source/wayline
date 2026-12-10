@@ -303,8 +303,10 @@ pub fn withhold_plugins(
 
 /// REQ: UPS-011 (ADR-251) — `merged` without the references to the upstreams in `left.upstreams`,
 /// as ADR-180 does for entries made through the API: an upstream group loses them as members (one
-/// left with none is left out, a `parallel` one left with fewer members than it races races them
-/// all, or with one uses `failover`); then a route to a group left out is left out, a client group
+/// left with no member is left out, a `parallel` one left with fewer members than it races races them
+/// all, or with one uses `failover`) and as backups (UPS-013: a backup is never promoted to a
+/// member, so a group left with no member is left out with its backups); then a route to a group
+/// left out is left out, a client group
 /// that sent its queries to one uses the default, and `[upstream_check] reference` naming one is
 /// unset. Applies to this node's own entries as well as the cluster's, so the merged
 /// configuration validates whenever it did with the upstreams in it.
@@ -316,6 +318,12 @@ fn without_upstreams(merged: &mut Map<String, Value>, left: &mut PluginsLeftOut)
     let mut groups_out: Vec<String> = Vec::new();
     if let Some(Value::Array(groups)) = merged.get_mut("upstream_group") {
         groups.retain_mut(|g| {
+            // REQ: UPS-013 (ADR-264) — a backup that is left out is taken out of `backup`, and
+            // nothing is promoted: a group whose members are all left out is left out with its
+            // backups, never run on them alone.
+            if let Some(Value::Array(backup)) = g.get_mut("backup") {
+                backup.retain(|m| !gone(m));
+            }
             let Some(Value::Array(members)) = g.get_mut("members") else {
                 return true;
             };

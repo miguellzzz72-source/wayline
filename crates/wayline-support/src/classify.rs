@@ -221,6 +221,7 @@ const TABLE: &[(&str, Class)] = &[
     ("upstream[].tls_server_name", Scan),
     ("upstream[].url", Url),
     ("upstream_check.reference", Scan),
+    ("upstream_group[].backup[]", Plain),
     ("upstream_group[].members[]", Plain),
     ("upstream_group[].name", Plain),
     ("zone[].file", Scan),

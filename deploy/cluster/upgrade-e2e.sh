@@ -14,6 +14,13 @@
 #      no rollout holding it back, the N-1 replica takes an ordinary version at once and refuses a
 #      version that sets the key (its log says the field is unknown), keeping its last; the write
 #      names it, and the N nodes take the version;
+#   7. REQ: UPS-013, CLU-010 — `[[upstream_group]] backup` (only against an N-1 build without the
+#      key): the write names the N-1 replica; once the key is in the shared configuration the replica
+#      refuses it and keeps its last version, also for the later changes that don't touch the key; with
+#      the key removed first (the order of a rollback) it takes the latest version again; the N
+#      replica takes a version that sets it. A restart of the N-1 node with the key set (it would run
+#      on its own configuration, ADR-264) and a stored group that carries the key (the N-1 node skips
+#      it) are not exercised here;
 #   and the client never fails a query (it tries the other server when one doesn't answer).
 # Usage: deploy/cluster/upgrade-e2e.sh <old wayline> [new wayline (default target/debug)]
 set -euo pipefail
@@ -257,6 +264,76 @@ PY
   echo "  the N-1 replica says: $refused"
   stop_r; start_r "$NEW"
   wait_answer 25502 10.0.0.7 40 || fail "the N replica didn't take the version with the group"
+  echo ok
+fi
+
+# REQ: UPS-013, CLU-010 (ADR-264) — `[[upstream_group]] backup`: an N-1 build that doesn't have the
+# key refuses a version that sets it (its groups refuse unknown keys) and keeps serving its last, and
+# so takes none of the later changes while the key is there; the write warns first, naming that
+# member; with the key removed first (the order of a rollback) the replica takes the latest version
+# again; the N replica takes a version that sets it. Only against a build from before the key.
+# Not exercised: a restart of the N-1 node while its applied version carries the key (the code runs
+# it on its own configuration instead of the cluster's: ADR-264, "Going back"), and a stored
+# (API-made) group that carries the key, which the N-1 node skips with a warning.
+if ! grep -aq "already a member of this group" "$OLD"; then
+  echo "== 7. a group with backup: the N-1 replica refuses the version and keeps serving its last"
+  # A state every node can read: no staged rollout (step 5), no group with nodes (step 6), and the
+  # upstream the backup will name; the replica on N-1 again, following the N primary.
+  sed -i '/^\[cluster\.rollout\]$/,/^bake_secs = /d; /^\[\[group\]\]$/,$d' "$E/p.toml"
+  printf '\n[[upstream]]\nname = "spare"\nurl = "udp://127.0.0.1:9"\n' >> "$E/p.toml"
+  kill -HUP "$P_PID"
+  sleep 3   # the settings change is published at once
+  edit 10.0.0.8
+  stop_r; start_r "$OLD"
+  wait_answer 25502 10.0.0.8 40 || fail "the N-1 replica doesn't follow the N primary before the key is set"
+  BCSRF=$(curl -sf -c "$E/jar3" -H 'content-type: application/json' \
+      -d '{"username":"admin","password":"e2e-password-123"}' http://127.0.0.1:29301/api/v1/auth/login 2>/dev/null \
+      | python3 -c 'import sys,json; print(json.load(sys.stdin)["csrfToken"])' 2>/dev/null || true)
+  if [ -z "$BCSRF" ]; then
+    ST=$(cat "$E/p/setup-token" 2>/dev/null || true)
+    [ -n "$ST" ] || fail "the N primary has no admin and no setup token"
+    BCSRF=$(curl -sf -c "$E/jar3" -H 'content-type: application/json' \
+        -d "{\"setupToken\":\"$ST\",\"username\":\"admin\",\"password\":\"e2e-password-123\"}" \
+        http://127.0.0.1:29301/api/v1/auth/setup | python3 -c 'import sys,json; print(json.load(sys.stdin)["csrfToken"])') \
+      || fail "couldn't set up the N primary's admin"
+  fi
+  backup_group() { # [dryRun=true]: a group `tiered` with a backup, written through the API (no route sends it queries)
+    curl -sf -b "$E/jar3" -X PUT -H "x-csrf-token: $BCSRF" -H 'content-type: application/json' \
+      "http://127.0.0.1:29301/api/v1/upstream-groups/tiered${1:+?$1}" \
+      -d '{"members":["nowhere"],"backup":["spare"]}'
+  }
+  backup_group dryRun=true > "$E/bw.json" || fail "the dry run of the group with a backup was refused: $(cat "$E/bw.json" 2>/dev/null)"
+  python3 - "$E/bw.json" <<'PY' || fail "the write didn't warn about the older replica: $(cat "$E/bw.json")"
+import json, sys
+d = json.load(open(sys.argv[1]))
+w = [x for x in d["warnings"] if "`backup` isn't known to" in x]
+assert w and "site r" in w[0] and "earlier version" in w[0] and "before a node is rolled back" in w[0], d["warnings"]
+PY
+  echo "  the write names the N-1 replica"
+  backup_group > /dev/null || fail "the group with a backup was refused"
+  edit 10.0.0.9   # a later change that doesn't touch the key
+  wait_answer 25501 10.0.0.9 10 || fail "the N primary doesn't serve the version with the key"
+  wait_answer 25503 10.0.0.9 15 || fail "the N node didn't take the version with the key"
+  for _ in $(seq 10); do
+    a=$(q 25502 up.test)
+    [ "$a" = TIMEOUT ] && a=$(q 25502 up.test)
+    [ "$a" = 10.0.0.9 ] && fail "the N-1 replica took a version that sets backup"
+    sleep 2
+  done
+  [ "$(q 25502 up.test)" = 10.0.0.8 ] || fail "the N-1 replica stopped serving its last version"
+  refused=$(grep -a 'unknown field' "$E/r.log" | grep -a 'backup' | head -1 | cut -c1-240 || true)
+  [ -n "$refused" ] || fail "the N-1 replica's log doesn't say that it refused the unknown field backup: $(tail -5 "$E/r.log")"
+  echo "  the N-1 replica says: $refused"
+  # The order of a rollback: the key first. The replica then takes the latest version.
+  curl -sf -b "$E/jar3" -X DELETE -H "x-csrf-token: $BCSRF" \
+    http://127.0.0.1:29301/api/v1/upstream-groups/tiered > /dev/null || fail "the group with a backup couldn't be removed again"
+  wait_answer 25502 10.0.0.9 40 || fail "the N-1 replica didn't take the latest version once the key was removed"
+  echo "  with the key removed the N-1 replica takes the latest version"
+  stop_r; start_r "$NEW"
+  wait_answer 25502 10.0.0.9 15 || fail "the N replica doesn't answer"
+  backup_group > /dev/null || fail "the group with a backup was refused (N replica)"
+  edit 10.0.0.10
+  wait_answer 25502 10.0.0.10 40 || fail "the N replica didn't take the version with the key"
   echo ok
 fi
 

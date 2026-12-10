@@ -481,7 +481,7 @@ pub struct NodesSignal {
 #[serde(rename_all = "camelCase")]
 pub struct UpstreamsSignal {
     /// The worst level among the OBS-015 reasons about upstreams (`upstream_down`,
-    /// `upstream_group_down`).
+    /// `upstream_group_down`, `group_on_backup`).
     #[schema(example = "healthy")]
     pub level: String,
     pub total: u32,

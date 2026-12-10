@@ -421,6 +421,15 @@ impl Router {
             if members.len() != g.members.len() {
                 continue; // a member failed above; already reported
             }
+            // REQ: UPS-013 (ADR-264) — the backups: upstreams of their own, built above.
+            let backups: Vec<_> = g
+                .backup
+                .iter()
+                .filter_map(|m| ups.get(m.as_str()).cloned())
+                .collect();
+            if backups.len() != g.backup.len() {
+                continue; // a backup failed above; already reported
+            }
             let strategy = match g.strategy {
                 CfgStrategy::Failover => Strategy::Failover,
                 CfgStrategy::RoundRobin => Strategy::RoundRobin,
@@ -431,7 +440,9 @@ impl Router {
                 },
             };
             by_name.insert(g.name.to_string(), groups.len());
-            groups.push(Arc::new(Group::new(g.name.as_str(), members, strategy)));
+            groups.push(Arc::new(
+                Group::new(g.name.as_str(), members, strategy).with_backups(backups),
+            ));
         }
         let routes = routes(cfg, &by_name, &mut errors);
         let default = by_name.get("default").copied();
@@ -535,7 +546,7 @@ impl Router {
         let default = by_name.get("default").copied();
         let upstreams = groups
             .iter()
-            .flat_map(|g| g.members().iter().cloned())
+            .flat_map(|g| g.members().iter().chain(g.backups()).cloned())
             .collect();
         Self {
             groups,
@@ -604,6 +615,12 @@ impl Router {
 
     pub fn upstreams(&self) -> &[Arc<Upstream>] {
         &self.upstreams
+    }
+
+    /// REQ: UPS-013, OBS-011 (ADR-264) — the upstream groups, in configuration order (for the
+    /// group gauge and counter at a scrape, and the health reasons).
+    pub fn groups(&self) -> &[Arc<Group>] {
+        &self.groups
     }
 
     /// REQ: OBS-011 (ADR-244) — records that upstream `id` produced the winning answer for a

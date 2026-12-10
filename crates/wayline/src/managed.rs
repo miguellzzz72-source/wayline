@@ -628,10 +628,25 @@ fn upstream_groups_without(
 ) {
     e.upstream_groups.retain_mut(|(n, o)| {
         let Ovr::Set(g) = o else { return true };
+        // REQ: UPS-013 (ADR-264) — a left-out upstream is taken out of `backup` as well, and a backup
+        // is never promoted to a member: a group with no member left is left out with its backups.
+        let backups = g.backup.len();
+        g.backup.retain(|m| !gone.iter().any(|x| x == m.as_str()));
+        let backups_lost = backups - g.backup.len();
         let had = g.members.len();
         g.members.retain(|m| !gone.iter().any(|x| x == m.as_str()));
         let left = g.members.len();
         if left == had {
+            if backups_lost > 0 {
+                notes.push(LeftOut {
+                    name: n.clone(),
+                    what: format!(
+                        "upstream group `{n}` made through the API lost {backups_lost} backup upstream{} that {} left out (they name a program or a local socket); it keeps its other upstreams",
+                        if backups_lost == 1 { "" } else { "s" },
+                        if backups_lost == 1 { "is" } else { "are" },
+                    ),
+                });
+            }
             return true;
         }
         if left == 0 {
@@ -835,10 +850,13 @@ fn remove_plain_forward(cfg: &mut Config, domain: &str) {
         if !generated {
             continue;
         }
-        let still_used = cfg
-            .upstream_group
-            .iter()
-            .any(|g| g.members.iter().any(|u| u.eq_ignore_ascii_case(&m)));
+        // REQ: UPS-013 (ADR-264) — a backup of another group still uses it.
+        let still_used = cfg.upstream_group.iter().any(|g| {
+            g.members
+                .iter()
+                .chain(&g.backup)
+                .any(|u| u.eq_ignore_ascii_case(&m))
+        });
         if !still_used {
             cfg.upstream.retain(|u| !u.name.eq_ignore_ascii_case(&m));
         }
@@ -962,6 +980,7 @@ pub(crate) fn merge_with(
                     members,
                     strategy: wayline_config::Strategy::Failover,
                     parallel_fanout: 2,
+                    backup: Vec::new(),
                     node_only: false,
                 });
                 cfg.route.push(Route {
@@ -1343,6 +1362,75 @@ mod tests {
         assert_eq!(plugin_field("udp://192.0.2.1", true), Some("args"));
         assert!(is_plugin_url(&server_url("exec:///x")));
         assert!(!is_plugin_url(&server_url("192.0.2.1")));
+    }
+
+    /// REQ: UPS-011, UPS-013 (ADR-251, ADR-264) — an upstream group made through the API that names
+    /// a left-out plugin upstream as a backup loses it from `backup`, and the log says so; one whose
+    /// members are all left out is left out with its backups: a backup is never promoted to a member.
+    #[test]
+    fn ups_013_a_left_out_plugin_is_taken_out_of_a_stored_groups_backup() {
+        let file: Config = toml::from_str(
+            r#"
+            [[upstream]]
+            name = "plain"
+            url = "udp://192.0.2.1"
+            [[upstream]]
+            name = "spare"
+            url = "udp://192.0.2.2"
+            "#,
+        )
+        .unwrap();
+        let stored: Config = toml::from_str(
+            r#"
+            [[upstream]]
+            name = "bridge"
+            url = "exec:///usr/local/bin/bridge"
+            [[upstream_group]]
+            name = "mixed"
+            members = ["plain"]
+            backup = ["bridge", "spare"]
+            [[upstream_group]]
+            name = "only"
+            members = ["bridge"]
+            backup = ["plain"]
+            "#,
+        )
+        .unwrap();
+        let e = Entries {
+            upstreams: stored
+                .upstream
+                .iter()
+                .map(|u| (u.name.to_string(), Ovr::Set(u.clone())))
+                .collect(),
+            upstream_groups: stored
+                .upstream_group
+                .iter()
+                .map(|g| (g.name.to_string(), Ovr::Set(g.clone())))
+                .collect(),
+            ..Entries::default()
+        };
+        let kept = without_plugins(&file, &e).expect("a plugin upstream is stored");
+        let backups_of = |name: &str| {
+            kept.entries
+                .upstream_groups
+                .iter()
+                .find_map(|(n, o)| match o {
+                    Ovr::Set(g) if n == name => {
+                        Some(g.backup.iter().map(ToString::to_string).collect::<Vec<_>>())
+                    }
+                    _ => None,
+                })
+        };
+        assert_eq!(backups_of("mixed"), Some(vec!["spare".to_owned()]));
+        assert_eq!(backups_of("only"), None, "left out with its backups");
+        assert_eq!(kept.names.groups, ["only"]);
+        assert!(
+            kept.notes
+                .iter()
+                .any(|n| n.name == "mixed" && n.what.contains("lost 1 backup upstream")),
+            "{:?}",
+            kept.notes
+        );
     }
 
     #[test]

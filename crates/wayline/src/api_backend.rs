@@ -4578,6 +4578,12 @@ impl Backend for ApiBackend {
                         .filter(|g| g.members.iter().any(|m| **m == *u.name))
                         .map(|g| g.name.to_string())
                         .collect(),
+                    backup_groups: cfg
+                        .upstream_group
+                        .iter()
+                        .filter(|g| g.backup.iter().any(|m| **m == *u.name))
+                        .map(|g| g.name.to_string())
+                        .collect(),
                     breaker: match h.breaker {
                         Breaker::Closed => "closed",
                         Breaker::HalfOpen => "half_open",
@@ -6885,6 +6891,14 @@ fn with_cascade(impact: String, groups: &[String]) -> String {
     )
 }
 
+/// REQ: UPS-013, CLU-010 (ADR-264) — whether the group `name` goes to the other nodes with a
+/// `backup` (a node-only group stays on this node, so an older node never reads it).
+fn shares_backup(groups: &[wayline_config::UpstreamGroup], name: &str) -> bool {
+    groups
+        .iter()
+        .any(|g| g.name.as_str() == name && !g.backup.is_empty() && !g.node_only)
+}
+
 /// What a change stores besides its own entry: (kind, name, body).
 type AlsoStored = Vec<(&'static str, String, Option<String>)>;
 
@@ -6903,10 +6917,10 @@ fn upstream_cascade(
     // an upstream that the merge leaves out (REQ: UPS-011, ADR-180), and loses it here too.
     let mut defined = file.upstream_group.clone();
     crate::managed::apply_ovr(&mut defined, &entries.upstream_groups);
-    for g in defined
-        .iter()
-        .filter(|g| g.members.iter().any(|m| m.as_str() == name))
-    {
+    // REQ: UPS-013 (ADR-264) — a group that names it as a backup loses it from `backup` too.
+    for g in defined.iter().filter(|g| {
+        g.members.iter().any(|m| m.as_str() == name) || g.backup.iter().any(|m| m.as_str() == name)
+    }) {
         let members: Vec<_> = g
             .members
             .iter()
@@ -6928,6 +6942,7 @@ fn upstream_cascade(
         }
         let mut trimmed = g.clone();
         trimmed.members = members;
+        trimmed.backup.retain(|m| m.as_str() != name);
         let mut body = serde_json::to_value(&trimmed).unwrap_or_default();
         if let Some(o) = body.as_object_mut() {
             o.remove("name");
@@ -7279,24 +7294,31 @@ fn left_out_guard(
             _ => None,
         }
     }
-    let named: Option<Vec<String>> = match kind {
-        ManagedKind::UpstreamGroup => set(&entries.upstream_groups, name)
-            .map(|g| g.members.iter().map(ToString::to_string).collect()),
+    // What the entry names, with the key that names it.
+    let named: Option<Vec<(String, &'static str)>> = match kind {
+        // REQ: UPS-013 (ADR-264) — a backup is guarded like a member.
+        ManagedKind::UpstreamGroup => set(&entries.upstream_groups, name).map(|g| {
+            g.members
+                .iter()
+                .map(|m| (m.to_string(), "members"))
+                .chain(g.backup.iter().map(|b| (b.to_string(), "backup")))
+                .collect()
+        }),
         ManagedKind::Group => set(&entries.groups, name)
             .and_then(|g| g.upstreams.as_ref())
-            .map(|u| vec![u.to_string()]),
+            .map(|u| vec![(u.to_string(), "upstreams")]),
         _ => None,
     };
     let Some(named) = named else {
         return Ok(());
     };
     let out = crate::managed::left_out_names(file, entries);
-    let (field, list, what) = if kind == ManagedKind::UpstreamGroup {
-        ("members", &out.upstreams, "upstream")
+    let (list, what) = if kind == ManagedKind::UpstreamGroup {
+        (&out.upstreams, "upstream")
     } else {
-        ("upstreams", &out.groups, "upstream group")
+        (&out.groups, "upstream group")
     };
-    if let Some(n) = named.iter().find(|n| list.contains(*n)) {
+    if let Some((n, field)) = named.iter().find(|(n, _)| list.contains(n)) {
         return Err(Problem::new(
             Code::InvalidConfig,
             format!(
@@ -7564,6 +7586,17 @@ fn plan_override(
         if let Some(n) = crate::site_scope::unknown_sites_warning(src, &sites) {
             warnings.push(n);
         }
+    }
+    // REQ: UPS-013, CLU-010 (ADR-264) — a group that sets `backup` is refused by a member on an
+    // earlier version, which stops following the shared configuration (it keeps serving its last
+    // version): the write says which. Every way of writing a group (the web UI, the API, an agent's
+    // plan with its dry run) is planned here, so all say it.
+    if w.kind == ManagedKind::UpstreamGroup
+        && w.body.is_some()
+        && let Some(n) =
+            crate::site_scope::backup_warning(src, shares_backup(&merged.upstream_group, &name))
+    {
+        warnings.push(n);
     }
     let (recent_queries, impact) = managed_impact(src, w.kind, &name, w.body.is_some());
     let impact = with_cascade(impact, &also_groups);

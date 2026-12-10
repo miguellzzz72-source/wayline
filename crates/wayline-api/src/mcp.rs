@@ -1483,7 +1483,7 @@ pub fn write_tools() -> Vec<WriteTool> {
         },
         WriteTool {
             name: "plan_update_upstreams",
-            description: "Plans a change (nothing changes until apply_plan). Changes (or adds) an upstream server (`url`) or an upstream group (`members`, `strategy`: failover, round_robin, weighted, fastest, parallel). Fields left out keep their current values. Needs config:write:upstreams (and config:read to read the current entry).",
+            description: "Plans a change (nothing changes until apply_plan). Changes (or adds) an upstream server (`url`) or an upstream group (`members`, `strategy`: failover, round_robin, weighted, fastest, parallel, and `backup`: upstreams asked only while every member is benched). Fields left out keep their current values. Needs config:write:upstreams (and config:read to read the current entry).",
             input_schema: || {
                 json!({"type": "object", "properties": {
                 "kind": {"type": "string", "enum": ["upstream", "upstream_group"], "description": "A server or a group."},
@@ -1491,6 +1491,7 @@ pub fn write_tools() -> Vec<WriteTool> {
                 "url": {"type": "string", "description": "upstream: udp://, tcp://, tls://, https://, or quic:// address."},
                 "members": {"type": "array", "items": {"type": "string"}, "description": "upstream_group: upstream names."},
                 "strategy": {"type": "string", "enum": ["failover", "round_robin", "weighted", "fastest", "parallel"], "description": "upstream_group: how members are used."},
+                "backup": {"type": "array", "items": {"type": "string"}, "description": "upstream_group: upstream names asked, in this order, only while no member has a closed circuit breaker (every member benched). No backup gets a name while a regular member's breaker is closed. Not members of the group, and not `ecs = \"client\"` upstreams. Set it only once every node runs a version that has it: an older node refuses it (the plan's warnings name such nodes)."},
                 "reason": reason_schema()
             }, "required": ["kind", "name", "reason"], "additionalProperties": false})
             },
@@ -1503,7 +1504,14 @@ pub fn write_tools() -> Vec<WriteTool> {
                     Some("upstream_group") => (
                         "upstream_group",
                         "upstream-groups",
-                        pick(a, &[("members", "members"), ("strategy", "strategy")]),
+                        pick(
+                            a,
+                            &[
+                                ("members", "members"),
+                                ("strategy", "strategy"),
+                                ("backup", "backup"),
+                            ],
+                        ),
                     ),
                     _ => return Err("`kind` is upstream or upstream_group".into()),
                 };
@@ -3386,6 +3394,42 @@ mod tests {
         assert_eq!(g.body.unwrap()["block_mode"], "nxdomain");
         assert_eq!(g.merge, Some(("group", "kids".to_owned())));
         assert!((find("pause_blocking").write)(&json!({})).is_err());
+    }
+
+    // REQ: UPS-013, AGT-007 (ADR-264) — the upstream group tool carries `backup` into the group's
+    // body (named in the summary), in the order given, and leaves it out when the agent didn't give
+    // it; it is declared in the tool's input schema, which is closed to other keys.
+    #[test]
+    fn ups_013_plan_update_upstreams_carries_backup() {
+        let t = write_tools();
+        let tool = t
+            .iter()
+            .find(|x| x.name == "plan_update_upstreams")
+            .unwrap();
+        let w = (tool.write)(&json!({
+            "kind": "upstream_group", "name": "default", "backup": ["pub", "pub2"], "reason": "r"
+        }))
+        .unwrap();
+        assert_eq!(
+            (w.method, w.path.as_str()),
+            ("PUT", "/api/v1/upstream-groups/default")
+        );
+        assert_eq!(w.body.as_ref().unwrap()["backup"], json!(["pub", "pub2"]));
+        assert!(w.summary.contains("backup"), "{}", w.summary);
+        let w = (tool.write)(&json!({
+            "kind": "upstream_group", "name": "default", "members": ["a"], "reason": "r"
+        }))
+        .unwrap();
+        assert!(w.body.as_ref().unwrap().get("backup").is_none());
+        let schema = (tool.input_schema)();
+        assert_eq!(schema["properties"]["backup"]["type"], "array", "{schema}");
+        let doc = schema["properties"]["backup"]["description"]
+            .as_str()
+            .unwrap();
+        assert!(
+            doc.contains("No backup gets a name while a regular member's breaker is closed"),
+            "{doc}"
+        );
     }
 
     // REQ: FLT-004, API-002 (ADR-206) — Check now of a configured list is a tool that changes

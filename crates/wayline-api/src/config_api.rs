@@ -244,7 +244,10 @@ pub(crate) async fn delete_upstream(
 /// Add or change an upstream group (ADR-069).
 ///
 /// The body has the same fields as `[[upstream_group]]` in `wayline.toml` (the name comes from the path),
-/// e.g. `{"members": ["quad9", "cloudflare"], "strategy": "fastest"}`. A name the config files use is overridden: this definition replaces theirs
+/// e.g. `{"members": ["quad9", "cloudflare"], "strategy": "fastest"}`. `backup` lists upstreams
+/// asked, in that order, only while no member has a closed circuit breaker: no backup gets a name
+/// while a regular member's breaker is closed. A write that sets it warns about the nodes that run
+/// an earlier version, which refuse it. A name the config files use is overridden: this definition replaces theirs
 /// until it's deleted again (`GET /api/v1/config/overrides` lists such changes). The whole
 /// configuration is checked before anything is stored. On a node whose configuration comes from
 /// Git, the response's `toml` says what to add to the repository to keep the change.

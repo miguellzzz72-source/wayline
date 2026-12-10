@@ -4280,6 +4280,14 @@
     "UpstreamGroup": {
       "type": "object",
       "properties": {
+        "backup": {
+          "description": "REQ: UPS-013 (ADR-264) — backup upstreams, in the order they are asked: asked only while\nno member of `members` has a closed circuit breaker (every one is benched), and then after\nthe members' own turn. No backup gets a name while a regular member's breaker is closed: a\nslow member, a SERVFAIL or REFUSED answer, a failing name and a DNSSEC retry never send a\nquery to one. A backup is an upstream of its own (named under `[[upstream]]`), may serve\nseveral groups, and may be a regular member of another group, but not of this one; none can\nsend clients' subnets (`ecs = \"client\"`). The strategy applies to `members` only. It is\nhealth-checked like any upstream (the root's NS records, no client name). When every member\nand every backup is benched, all are asked at once. Not written while empty. Don't write\nthis key until every node runs this version: an older node refuses it in a shared\nconfiguration and stops converging, and remove it before you roll back.",
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[^\\u0000-\\u001F\\u007F-\\u009F]*$"
+          }
+        },
         "members": {
           "description": "Upstream names, in priority order for `failover`.",
           "type": "array",

@@ -1868,7 +1868,47 @@ fn render_upstreams(w: &mut PromWriter, router: &Router) {
             );
         }
     }
+    render_backup_groups(w, router);
     render_upstream_connections(w, router);
+}
+
+/// REQ: UPS-013, OBS-011 (ADR-264) — the groups that have backups: whether each runs on them now (1
+/// while no regular member's breaker is closed), and how many queries a backup has answered. Only
+/// groups with backups are listed, so the series are bounded by the configured groups, and none
+/// appears while no group has a backup. Read at scrape time from breaker snapshots, never by a query.
+fn render_backup_groups(w: &mut PromWriter, router: &Router) {
+    let groups: Vec<_> = router
+        .groups()
+        .iter()
+        .filter(|g| !g.backups().is_empty())
+        .collect();
+    if groups.is_empty() {
+        return;
+    }
+    w.family(
+        "wayline_upstream_group_on_backup",
+        "gauge",
+        "1 while a group with backup upstreams has no regular member with a closed circuit breaker (its backups are asked), else 0.",
+    );
+    for g in &groups {
+        w.sample(
+            "wayline_upstream_group_on_backup",
+            &[("group", g.name.as_str())],
+            u64::from(g.on_backup()),
+        );
+    }
+    w.family(
+        "wayline_upstream_group_backup_answers_total",
+        "counter",
+        "Queries whose winning answer came from a backup upstream of the group.",
+    );
+    for g in &groups {
+        w.sample(
+            "wayline_upstream_group_backup_answers_total",
+            &[("group", g.name.as_str())],
+            g.backup_answers(),
+        );
+    }
 }
 
 /// REQ: UPS-008, OBS-011 — connections to stream upstreams (TCP, DoT, DoH, UDP's TCP

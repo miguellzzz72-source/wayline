@@ -98,6 +98,93 @@ fn promote(dir: &Path, inherited: &Config) -> serde_json::Value {
     shared
 }
 
+/// A second cluster member that runs another version than the node it joined, connected to that
+/// node's cluster port over the real protocol (in this process, on the loopback address): what
+/// the node learns of its version is what its Hello says, as in a cluster.
+struct OlderMember {
+    node_id: String,
+    version: String,
+    /// The node's own side of the cluster, which `Sources::cluster` holds.
+    primary: Arc<wayline_cluster::net::Cluster>,
+    _replica: Arc<wayline_cluster::net::Cluster>,
+    /// Dropping it stops both ends.
+    _stop: tokio::sync::watch::Sender<bool>,
+    _dir: tempfile::TempDir,
+}
+
+impl OlderMember {
+    fn start(
+        primary: wayline_cluster::node::Identity,
+        version: &str,
+        addr: std::net::SocketAddr,
+    ) -> Self {
+        use wayline_cluster::node::{Identity, JoinRequest, TokenGrants};
+        let grants = TokenGrants {
+            eligible: true,
+            witness: false,
+        };
+        let token = primary.create_token_for(60, None, grants).unwrap();
+        let key = wayline_cluster::pki::new_node_key().unwrap();
+        let answer = primary
+            .accept_join(
+                &JoinRequest {
+                    witness: false,
+                    ephemeral: false,
+                    secret: token.secret,
+                    csr_pem: key.csr_pem,
+                    advertise: vec![],
+                    site: "pi".into(),
+                    eligible: true,
+                    version: version.into(),
+                },
+                None,
+            )
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let joined =
+            Identity::save_joined(dir.path(), &key.key_pem, &answer, "pi", true, vec![]).unwrap();
+        let node_id = joined.meta.node_id.clone();
+        let primary = wayline_cluster::net::Cluster::new(primary, crate::build_info::VERSION);
+        let replica = wayline_cluster::net::Cluster::new(joined, version);
+        let (stop_tx, stop) = tokio::sync::watch::channel(false);
+        drop(tokio::spawn(wayline_cluster::net::serve(
+            Arc::clone(&primary),
+            addr,
+            stop.clone(),
+        )));
+        drop(tokio::spawn(wayline_cluster::net::dial(
+            Arc::clone(&replica),
+            stop,
+        )));
+        Self {
+            node_id,
+            version: version.to_owned(),
+            primary,
+            _replica: replica,
+            _stop: stop_tx,
+            _dir: dir,
+        }
+    }
+
+    /// Waits until the node lists this member with the version it announced (its Hello arrived).
+    async fn seen(&self) {
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while !self
+            .primary
+            .members()
+            .iter()
+            .any(|m| m.node_id == self.node_id && m.version == self.version)
+        {
+            assert!(
+                std::time::Instant::now() < until,
+                "the member on {} never reached the node",
+                self.version
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    }
+}
+
 /// One node with a state database, the real backend, and a reload that runs the real
 /// `replication::effective`.
 struct Node {
@@ -129,26 +216,59 @@ impl Node {
         Self::new(own, Some(inherited), true)
     }
 
-    fn new(mut own: Config, inherited: Option<&Config>, member: bool) -> Self {
+    /// A cluster's first primary (this build) that has joined by a second member, which runs
+    /// `version` and is connected to its cluster port: what the planning step of a write reads of
+    /// the cluster (`Sources::cluster`) names that member. Wait for [`OlderMember::seen`] first.
+    fn first_primary_with_member_on(own: Config, version: &str) -> (Self, OlderMember) {
+        let (node, member) = Self::build(own, None, true, Some(version));
+        (node, member.unwrap())
+    }
+
+    fn new(own: Config, inherited: Option<&Config>, member: bool) -> Self {
+        Self::build(own, inherited, member, None).0
+    }
+
+    fn build(
+        mut own: Config,
+        inherited: Option<&Config>,
+        member: bool,
+        other_member_on: Option<&str>,
+    ) -> (Self, Option<OlderMember>) {
         let dir = tempfile::tempdir().unwrap();
         own.node.data_dir = wayline_config::SafeString::new(dir.path().to_str().unwrap()).unwrap();
         let is_inherited = inherited.is_some();
+        let mut clustered = None;
         let base = if let Some(inherited) = inherited {
             let shared = promote(dir.path(), inherited);
             wayline_config::shared::with_shared(&own, &shared).unwrap()
         } else {
             if member {
-                wayline_cluster::node::Identity::init(
+                // A member that dials this node needs the address it can reach (a free local port).
+                let addr = std::net::TcpListener::bind("127.0.0.1:0")
+                    .unwrap()
+                    .local_addr()
+                    .unwrap();
+                let advertise = match other_member_on {
+                    Some(_) => format!("https://{addr}"),
+                    None => "https://node.example.test:8443".to_owned(),
+                };
+                let id = wayline_cluster::node::Identity::init(
                     dir.path(),
                     "home",
-                    vec!["https://node.example.test:8443".into()],
+                    vec![advertise],
                     "home",
                 )
                 .unwrap();
+                clustered = other_member_on.map(|version| (id, version, addr));
             }
             own.clone()
         };
         let mut s = crate::http::tests::sources_in(dir.path());
+        let other = clustered.map(|(id, version, addr)| {
+            let other = OlderMember::start(id, version, addr);
+            s.cluster = Some(Arc::clone(&other.primary));
+            other
+        });
         let (tx, mut rx) = tokio::sync::mpsc::channel::<tokio::sync::oneshot::Sender<bool>>(4);
         s.reload = tx;
         let state = Arc::new(State::open(&dir.path().join("state.db")).unwrap());
@@ -164,7 +284,7 @@ impl Node {
                 let _ = done.send(true);
             }
         });
-        Self {
+        let node = Self {
             api: ApiBackend {
                 src: Arc::clone(&src),
             },
@@ -173,7 +293,8 @@ impl Node {
             base,
             inherited: is_inherited,
             _dir: dir,
-        }
+        };
+        (node, other)
     }
 
     /// Stores an entry as the UI did earlier (or a backup, or an older version), and reloads.
@@ -2985,4 +3106,289 @@ async fn ups_011_stored_entries_naming_a_left_out_plugin_upstream_are_adjusted()
             .map(|g| g.members.len()),
         Some(1)
     );
+}
+
+/// REQ: UPS-011, UPS-013 (ADR-251, ADR-264) — a stored upstream group that names a left-out plugin
+/// upstream as a backup loses it from `backup` and keeps its members; one whose members are all
+/// left out is left out with its backups: a backup is never promoted to a member.
+#[tokio::test]
+async fn ups_011_a_stored_group_loses_a_left_out_plugin_from_backup_and_never_promotes_one() {
+    let n = Node::promoted(config(""), &config(WITH_PLUGIN));
+    assert!(!n.falls_back());
+    n.store(
+        crate::managed::UPSTREAM_GROUP,
+        "mixed",
+        &json!({ "name": "mixed", "members": ["plain"], "backup": ["bridge"] }),
+    );
+    n.store(
+        crate::managed::UPSTREAM_GROUP,
+        "only",
+        &json!({ "name": "only", "members": ["bridge"], "backup": ["plain"] }),
+    );
+    let run = n.running();
+    let group = |name: &str| run.upstream_group.iter().find(|g| g.name.as_str() == name);
+    let mixed = group("mixed").expect("the group stays, without the plugin");
+    assert_eq!(mixed.members.len(), 1);
+    assert!(mixed.backup.is_empty(), "{:?}", mixed.backup);
+    assert!(
+        group("only").is_none(),
+        "left out with its backups, not run on them alone"
+    );
+    assert!(run.upstream.iter().all(|u| u.name.as_str() != "bridge"));
+}
+
+/// Upstreams `a`, `b`, `pub`; the default group over `a` and `b` with `pub` as its backup; a
+/// group `edge` over `a` with the same backup; and `solo`, over `b` alone, with `pub` as backup.
+const WITH_BACKUP: &str = r#"
+[[upstream]]
+name = "a"
+url = "udp://9.9.9.9"
+
+[[upstream]]
+name = "b"
+url = "udp://1.1.1.1"
+
+[[upstream]]
+name = "pub"
+url = "udp://8.8.8.8"
+
+[[upstream_group]]
+name = "default"
+members = ["a", "b"]
+backup = ["pub"]
+
+[[upstream_group]]
+name = "edge"
+members = ["a"]
+backup = ["pub"]
+
+[[upstream_group]]
+name = "solo"
+members = ["b"]
+backup = ["pub"]
+"#;
+
+/// The `backup` of the group `name` in the configuration in effect.
+fn backup_of(run: &Config, name: &str) -> Option<Vec<String>> {
+    run.upstream_group
+        .iter()
+        .find(|g| g.name.as_str() == name)
+        .map(|g| g.backup.iter().map(ToString::to_string).collect())
+}
+
+/// REQ: UPS-013, API-002 (ADR-264) — a group is written through the API with `backup`, in the order
+/// given, and the whole configuration is checked first: a backup that isn't an upstream, one that
+/// is a member of the group, and one listed twice are refused with the key's path, nothing stored.
+#[tokio::test]
+async fn api_002_a_group_with_backup_is_written_through_the_api() {
+    let n = Node::standalone(config(WITH_BACKUP));
+    n.write(
+        ManagedKind::UpstreamGroup,
+        "fresh",
+        Some(json!({ "members": ["a"], "backup": ["pub", "b"] })),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        backup_of(&n.running(), "fresh"),
+        Some(vec!["pub".to_owned(), "b".to_owned()])
+    );
+    let before = n.version();
+    for (body, says) in [
+        (
+            json!({ "members": ["a"], "backup": ["ghost"] }),
+            "unknown upstream",
+        ),
+        (
+            json!({ "members": ["a"], "backup": ["a"] }),
+            "already a member",
+        ),
+        (
+            json!({ "members": ["a"], "backup": ["pub", "pub"] }),
+            "listed twice",
+        ),
+    ] {
+        let e = n
+            .write(ManagedKind::UpstreamGroup, "bad", Some(body))
+            .await
+            .unwrap_err();
+        let text = said(&e);
+        assert!(
+            text.contains("backup[") && text.contains(says),
+            "{says}: {text}"
+        );
+    }
+    assert_eq!(n.version(), before, "nothing was stored");
+    assert_eq!(backup_of(&n.running(), "bad"), None);
+}
+
+/// REQ: UPS-013, API-002 (ADR-264) — the upstream list names, for each upstream, the groups that
+/// have it as a member and, apart, the groups that have it as a backup.
+#[tokio::test]
+async fn ups_013_the_upstream_list_names_the_groups_that_back_up_with_it() {
+    let n = Node::standalone(config(WITH_BACKUP));
+    // The harness builds its pipeline from the default configuration: build the router the
+    // configuration in effect makes.
+    let router = wayline_upstream::Router::from_config(&n.running()).unwrap();
+    n.src
+        .pipeline
+        .reload(Arc::new(router), crate::pipeline::Policy::default());
+    let list = n.api.upstreams();
+    let one = |name: &str| list.iter().find(|u| u.name == name).cloned().unwrap();
+    let mut backs = one("pub").backup_groups;
+    backs.sort();
+    assert_eq!(backs, ["default", "edge", "solo"]);
+    assert!(one("pub").groups.is_empty(), "a backup is no member");
+    assert_eq!(one("a").groups, ["default", "edge"]);
+    assert_eq!(one("a").backup_groups, Vec::<String>::new());
+}
+
+/// REQ: UPS-011, UPS-013 (ADR-180, ADR-264) — a group written through the API that names a left-out
+/// plugin upstream as a backup is refused, naming the key, as one that names it as a member is;
+/// nothing is stored.
+#[tokio::test]
+async fn ups_013_a_write_naming_a_left_out_plugin_as_a_backup_is_refused() {
+    let n = Node::standalone(config(
+        "[[upstream]]\nname = \"plain\"\nurl = \"udp://9.9.9.9\"\n",
+    ));
+    n.store(
+        crate::managed::UPSTREAM,
+        "magic",
+        &json!({ "name": "magic", "url": "exec:///nonexistent/wayline-test-plugin" }),
+    );
+    let before = n.version();
+    for (body, key) in [
+        (
+            json!({ "members": ["plain"], "backup": ["magic"] }),
+            "`backup`",
+        ),
+        (
+            json!({ "members": ["magic"], "backup": ["plain"] }),
+            "`members`",
+        ),
+    ] {
+        let e = n
+            .write(ManagedKind::UpstreamGroup, "tiered", Some(body))
+            .await
+            .unwrap_err();
+        let text = said(&e);
+        assert!(
+            text.contains(&format!("{key}: upstream `magic` isn't used")),
+            "{key}: {text}"
+        );
+    }
+    assert_eq!(n.version(), before, "nothing was stored");
+}
+
+/// REQ: UPS-013, CLU-010 (ADR-264) — the write plan of a group warns about the members on an earlier
+/// version only when the written group goes to the other nodes with a `backup`: one without, and a
+/// node-only group with one (it never leaves this node), say nothing. Every way of writing a group
+/// (the web UI, the API, an agent's plan and its dry run) is planned by the one function that asks.
+#[test]
+fn clu_010_only_a_shared_backup_warns() {
+    let cfg = config(&format!(
+        "{WITH_BACKUP}\n[[upstream_group]]\nname = \"mine\"\nmembers = [\"a\"]\nbackup = [\"pub\"]\nnode_only = true\n\n[[upstream_group]]\nname = \"plain\"\nmembers = [\"a\"]\n"
+    ));
+    let groups = &cfg.upstream_group;
+    assert!(super::shares_backup(groups, "edge"));
+    assert!(!super::shares_backup(groups, "mine"), "node-only");
+    assert!(!super::shares_backup(groups, "plain"), "no backup");
+    assert!(!super::shares_backup(groups, "ghost"), "no such group");
+}
+
+/// REQ: UPS-013, CLU-010 (ADR-264) — the dry run of a write that sets `backup` on a shared group
+/// carries the warning when a member of the cluster runs an earlier version, and names that member.
+/// The planning step reads the cluster this node holds (`Sources::cluster`), so the pieces that
+/// work out whether a group is shared and which members refuse the key are not enough on their own:
+/// a write that leaves the key out, or a node-only group (it never leaves the node), is not warned,
+/// and the dry run stores nothing. The member is a real one, connected over the cluster protocol.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn clu_010_a_write_that_sets_backup_warns_while_a_member_runs_an_earlier_version() {
+    let (n, member) = Node::first_primary_with_member_on(config(WITH_BACKUP), "0.1.0");
+    member.seen().await;
+    let dry = |name: &str, body: serde_json::Value| ManagedWrite {
+        kind: ManagedKind::UpstreamGroup,
+        name: name.to_owned(),
+        body: Some(body),
+        dry_run: true,
+        expect: None,
+        by: "tests".to_owned(),
+        simulate: None,
+        by_admin: true,
+    };
+    let warned = |c: &ConfigChange| -> Vec<String> {
+        c.warnings
+            .iter()
+            .filter(|w| w.starts_with("`backup` isn't known to"))
+            .cloned()
+            .collect()
+    };
+    let before = n.version();
+
+    // A shared group with `backup`: warned, once, naming the member, its version and the way back.
+    let c = n
+        .api
+        .write_managed(dry("fresh", json!({ "members": ["a"], "backup": ["pub"] })))
+        .await
+        .unwrap();
+    assert!(!c.applied, "a dry run");
+    let said = warned(&c);
+    assert_eq!(said.len(), 1, "{:?}", c.warnings);
+    assert!(
+        said[0].contains(&member.node_id) && said[0].contains("(version 0.1.0)"),
+        "{}",
+        said[0]
+    );
+    assert!(said[0].contains("remove it before a node is rolled back"));
+
+    // The same group written without the key, and a node-only group with it: nothing to warn about.
+    for (name, body) in [
+        ("plain", json!({ "members": ["a"] })),
+        (
+            "mine",
+            json!({ "members": ["a"], "backup": ["pub"], "node_only": true }),
+        ),
+    ] {
+        let c = n.api.write_managed(dry(name, body)).await.unwrap();
+        assert!(warned(&c).is_empty(), "{name}: {:?}", c.warnings);
+    }
+    assert_eq!(n.version(), before, "nothing was stored");
+}
+
+/// REQ: UPS-013, API-002 (ADR-264) — removing an upstream takes it out of every group's `backup`
+/// (stored first, like the members), and the members stay; a group it is the only member of still
+/// has to change first, whatever backups it has: a backup is never promoted to a member.
+#[tokio::test]
+async fn api_002_deleting_an_upstream_removes_it_from_backups() {
+    let n = Node::standalone(config(WITH_BACKUP));
+    let e = n.write(ManagedKind::Upstream, "b", None).await.unwrap_err();
+    assert!(
+        said(&e).contains("only upstream in upstream group `solo`"),
+        "{}",
+        said(&e)
+    );
+    assert!(n.running().upstream.iter().any(|u| u.name.as_str() == "b"));
+
+    n.write(ManagedKind::Upstream, "pub", None).await.unwrap();
+    let run = n.running();
+    assert!(run.upstream.iter().all(|u| u.name.as_str() != "pub"));
+    for g in ["default", "edge", "solo"] {
+        assert_eq!(backup_of(&run, g), Some(Vec::new()), "{g}");
+    }
+    let members = |name: &str| {
+        run.upstream_group
+            .iter()
+            .find(|g| g.name.as_str() == name)
+            .map(|g| {
+                g.members
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+            })
+    };
+    assert_eq!(
+        members("default"),
+        Some(vec!["a".to_owned(), "b".to_owned()])
+    );
+    assert_eq!(members("edge"), Some(vec!["a".to_owned()]));
 }
