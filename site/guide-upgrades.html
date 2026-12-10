@@ -23,6 +23,7 @@
     <li><a href="#upgrade">Upgrade</a></li>
     <li><a href="#cluster">Upgrade a cluster</a></li>
     <li><a href="#backup">Back up</a></li>
+    <li><a href="#export">Export the settings you made by hand</a></li>
     <li><a href="#restore">Restore on a new machine</a></li>
     <li><a href="#movein">Move in from Pi-hole or Technitium</a></li>
     <li><a href="#trouble">Troubleshooting</a></li>
@@ -156,6 +157,50 @@ wayline backup show pi.ttbk                      # check it and list what's in i
     </div>
   </div>
   <div class="callout warn"><p><b>Keep it private.</b> It holds password hashes and API tokens. The file is zstd-compressed tar with a manifest of BLAKE3 checksums, written owner-only (<code>0600</code>).</p></div>
+</section>
+
+<section id="export">
+  <h2>Export the settings you made by hand</h2>
+  <p>A backup moves a whole node. To carry only what a person set up in the web UI or through the API, such as devices, local names, forwarded domains and quick rules, write it to one text file. The file is read back with <a href="#import">the import below</a> (a preview first, then one change).</p>
+<pre><code>wayline ctl export-settings -o settings.toml                   # the usual kinds
+wayline ctl export-settings --kind client --kind record -o devices.toml
+wayline ctl export-settings --kind anomaly_mute -o mutes.toml  # mutes only when asked for
+wayline ctl export-settings --all-kinds -o everything.toml</code></pre>
+  <p>It needs an operator's or an administrator's API token (the same one the other <code>wayline ctl</code> commands use), writes the file owner-only (<code>0600</code>), and replaces an existing file only with <code>--force</code> (the new file is written next to the old one and renamed over it, so a failed write leaves the old file as it was; a process killed in between leaves a <code>.NAME.PID-N.tmp</code> file next to it: delete it). Through the API it is <code>GET /api/v1/settings/export</code>. Each export is recorded in the audit log as <code>settings.export</code>, with counts only.</p>
+  <div class="two">
+    <div class="card">
+      <h3>In the file</h3>
+      <p>Devices, local names, forwarded domains, quick rules (without who made them), upstreams, upstream groups, lists, groups, schedules, and, only when you ask for them, anomaly mutes. A header says what the file is, which kinds it covers, and what was left out and why.</p>
+    </div>
+    <div class="card">
+      <h3>Left out, and named in the header</h3>
+      <p>Entries a config file defines (they travel with the files); entries that point at a file on this machine (a list's <code>path</code>, an upstream's certificate files); program and socket upstreams; entries that belong to one node; a node's own file sections that name a path on it (such as a <code>dnsmasq</code> lease file); expired rules and mutes; entries with a value the file cannot carry. On a primary that was promoted from a replica, the header also says that what it inherited from the cluster's earlier version is not in the file. A cluster's replica refuses and names the primary.</p>
+    </div>
+  </div>
+  <div class="callout warn"><p><b>Treat the file like a backup.</b> It holds no user name or password in an address and no query value, fragment or header value (they are taken out, not hidden behind a marker, and the header lists which), but it names your devices with their MAC addresses and client IDs, local names, addresses and notes, and the rest of an address is written as it is (a DNS stamp whole), so a token or profile ID that stands in a web address's path or in a stamp is in it. Keep it private and delete it when it has been used.</p></div>
+  <p class="muted">Details: <a href="https://github.com/miguellzzz72-source/wayline/blob/main/docs/running.md#exporting-settings">Exporting settings</a>.</p>
+</section>
+
+<section id="import">
+  <h2>Import the settings file</h2>
+  <p>Reading the file on another install is a preview first, then one change. <b>An import cannot be undone</b>: take a backup first.</p>
+<pre><code>wayline backup create -o before-import.ttbk              # first: an import has no undo
+wayline ctl import-settings settings.toml                # preview: says what it would add, changes nothing
+wayline ctl import-settings settings.toml --apply        # asks [y/N] at a terminal, then imports in one change
+wayline ctl import-settings settings.toml --apply --yes  # the same without the question (for a script)
+wayline ctl import-settings settings.toml --kind client --kind group</code></pre>
+  <p>It needs an operator's or an administrator's API token and reads a file of at most 2 MiB. Through the API it is <code>POST /api/v1/settings/import</code>; an apply needs the version the preview answered with. Each applied import is recorded in the audit log as <code>settings.import</code>, with counts and names, never the file.</p>
+  <div class="two">
+    <div class="card">
+      <h3>Each entry is</h3>
+      <p><b>add</b> (new here, and it passes the checks of a change made in the web UI), <b>unchanged</b> (already there), <b>conflict</b> (a different entry of that name exists, or a config file defines it), <b>refused</b> (with the reason), <b>needs a value</b> (a password or header value was taken out of it when the file was written), or <b>left out</b> (an expired rule or mute).</p>
+    </div>
+    <div class="card">
+      <h3>Never</h3>
+      <p>An import never replaces an entry, never reads a path on this machine (a list's <code>path</code>, an upstream's certificate files), and never creates a program or socket upstream. It takes only what the file holds: the export never writes a credential, so a file you did not edit brings none. A refused entry stops the whole import: nothing is stored. An agent token cannot import, and there is no MCP tool for it.</p>
+    </div>
+  </div>
+  <p class="muted">Details: <a href="https://github.com/miguellzzz72-source/wayline/blob/main/docs/running.md#importing-settings">Importing settings</a>.</p>
 </section>
 
 <section id="restore">
