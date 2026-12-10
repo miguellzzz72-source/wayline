@@ -61,6 +61,7 @@ Main metrics:
 | `wayline_upstream_duration_seconds{upstream,protocol}` | exchange-time histogram per upstream (p50/p95/p99 in Grafana) |
 | `wayline_upstream_breaker_state`, `wayline_upstream_latency_ewma_seconds` | circuit breaker (0 closed = healthy, 1 half-open = probing, 2 open = benched; the web UI says Healthy, Probing, Benched); smoothed latency |
 | `wayline_upstream_breaker_opens_total{cause}` | how often an upstream was benched since start, over all upstreams: `consecutive` (three failures in a row that its own answers don't explain; a timeout while it answered something else doesn't count, and attempts that ran together count once) or `rate` (more than half of its last 50 attempts failed). Each opening is also one log line at INFO that names the upstream, the cause, and the seconds it stays open. A failed trial that benches it again is not counted. See [Routing](../running.md#routing-conditional-forwarding) |
+| `wayline_upstream_group_on_backup{group}`, `wayline_upstream_group_backup_answers_total{group}` | only for groups that have [backup upstreams](../running.md#backup-upstreams): the gauge is 1 while no regular member's circuit breaker is closed (the group's backups are asked, a half-open member counts as benched) and 0 otherwise, so a switch shorter than a scrape can be missed; the counter counts the queries whose winning answer came from one of the group's backups, so a switch is never missed. Alert on either (the rule below), and on `wayline_upstream_breaker_state` of the members to see which |
 | `wayline_upstream_connections_opened_total{upstream,outcome}`, `wayline_upstream_connect_seconds_total{upstream}` | connections opened to TCP, DoT, DoH (HTTP/2), and DoQ upstreams (`ok` or `failed`), and the time spent opening them: their ratio is the mean connect time, TCP and TLS together (for DoQ, the QUIC handshake). Many opens per minute mean the pool keeps closing them (see below) |
 | `wayline_upstream_tls_handshakes_total{upstream,kind}` | TLS handshakes, `full` or `resumed` (from a stored session, a round trip shorter); not for DoQ, whose QUIC library doesn't tell |
 | `wayline_upstream_connections_closed_total{upstream,reason}`, `wayline_upstream_connections{upstream}` | pooled TCP and DoT connections, and DoQ's connection, ended: `idle` (unused for `idle_timeout_ms`; for DoQ, QUIC's idle timeout with no unanswered queries), `server` (closed or reset by the upstream), `write_failed`, `unanswered` (for TCP/DoT, queries waited 3 s with nothing at all coming back; for DoQ, closed on transport silence — no answers, resets, or QUIC ACKs — or an idle timeout while queries went unanswered; in-flight queries retry once on a new connection), `unused` (the configuration changed); and how many are open |
@@ -87,6 +88,25 @@ Counters are kept per thread and summed on scrape, so recording never slows a qu
 The per-group series, `wayline_group_queries_total` and `wayline_blocked_total`, follow the group's name across a reload: a group you add starts at zero, the others keep their counts wherever the new configuration puts them, and a group you remove has its series end (renaming a group removes one name and adds another). Every group has series of its own, since a configuration holds at most 63 `[[group]]` entries (plus the implicit `default`). One limit: a few queries answered at the moment of the reload can count under the previous numbering (under `group="other"` with `shared="true"` when the new configuration has no group of that number, and blocks under `group="unknown"`, each label set written once; a group you name `other` keeps its own series, without that label). The built-in live views (the per-second and per-minute counts by group and upstream, the traffic flows, and each group's top lists for the hour) are still counted by position: after a reload that renumbers the groups or upstreams they can disagree with `/metrics` until those minutes and hours age out, and the stored minute that spans the reload is kept under the new names.
 
 `wayline_upstream_duration_seconds` follows the upstream's name the same way. The router's own per-upstream counters (`wayline_upstream_requests_total`, `wayline_upstream_breaker_opens_total`, and the others) start again from zero when a reload rebuilds the router, and an upstream that keeps its name but changes protocol carries its history into its new `protocol` series.
+
+**Alerting on a group that runs on its backup.** Nothing else tells you that a group's [backup upstreams](../running.md#backup-upstreams) are answering: its clients get answers. The Health page and `GET /api/v1/system/health` carry the degraded reason `group_on_backup`, and a Prometheus rule can watch the two series (the gauge is read at scrape time, the counter catches a switch shorter than the scrape interval):
+```yaml
+groups:
+  - name: wayline-backup-upstreams
+    rules:
+      - alert: WaylineGroupOnBackup
+        expr: wayline_upstream_group_on_backup == 1
+        for: 2m
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $labels.instance }}: group {{ $labels.group }} has run on its backup upstreams for 2 minutes (every regular member is benched)"
+      - alert: WaylineBackupAnswered
+        expr: increase(wayline_upstream_group_backup_answers_total[15m]) > 0
+        labels: {severity: info}
+        annotations:
+          summary: "{{ $labels.instance }}: a backup upstream answered for group {{ $labels.group }} in the last 15 minutes"
+```
+The first rule fires for a node that stays on its backups; the second also for a member that keeps being benched and closed again.
 
 ### Service health page
 **Monitor → Health** answers "is the service working, and if not, what and since when?" on one page, in about ten seconds. It reads the [Service health overview](web-ui-api-and-agents.md#service-health-overview) of the node you are signed in to (the whole cluster, with every node's part), puts no health model of its own on top of it, and links to the page that is for looking into each part. `#/health?range=1h`, `6h` (the default), `24h` or `7d` sets the range.

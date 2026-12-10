@@ -419,6 +419,24 @@ A group's `strategy` decides which members a query goes to:
 
 With every strategy, a member that is slow to answer is hedged: the next one is asked as well, and the first good answer wins (see [How a query is answered](#how-a-query-is-answered)). That holds for `failover` too: when the first member has not answered after its hedge delay (about 3 × its usual response time + 10 ms, never under 20 ms and never more than its attempt timeout; 100 ms for a member that hasn't been measured yet), the second is asked as well, so it sees that name even though the first member is healthy. Any answer other than NOERROR or NXDOMAIN (SERVFAIL, REFUSED, FORMERR, ...) from a member also sends the query on to the next one at once. There is no setting to turn either off.
 
+### Backup upstreams
+A group's `backup` lists upstreams that are asked only while no regular member of the group has a closed circuit breaker:
+```toml
+[[upstream_group]]
+name = "default"
+members = ["home-recursive"]
+backup  = ["quad9-dot", "cloudflare-dot"]   # in the order they are asked
+```
+No backup gets a name while a regular member's breaker is closed (decided when the query starts): not as a hedge behind a slow member, not after a SERVFAIL or a timeout, not for a name the member can't resolve, not for a second opinion, not for the DNSSEC retry at another member, and `parallel` never races one. A name the members can't resolve gets the answer the members give. When every member is benched (its breaker is open or half-open), the backups are asked in the order listed; the strategy applies to the members only. When every member and every backup is benched, all of them are asked at once, a benched backup too, so a group always tries everything it has before it gives up. The group goes back to its members when a health check, or a query's probe, closes a member's breaker. A query's attempt order is built once, when it starts: one that started while every member was benched can still reach a backup, by a hedge or a probe up to its 2 s budget later, after a member's breaker has closed meanwhile.
+- **What it costs.** A backup isn't asked until a member's breaker opens, which takes three failures in a row (or more than half of its last 50 attempts, once at least 10 are recorded), and each of those queries can wait for its 2 s. Where the second resolver has to answer at once, make it a member. A member that answers its health check but fails real names is benched, closed again by the check after its backoff (10 s, doubling up to 5 minutes) and benched again by three failures: the group runs on its backup for about the backoff each time. `wayline_upstream_group_on_backup{group}` and `wayline_upstream_group_backup_answers_total{group}` show it, and the Health reason `group_on_backup` says which group runs on which backup.
+- **What a backup sees.** Its health checks are the same as any upstream's: `. NS` to the root (a stub zone's SOA), about once a minute while it is idle, and no client name. It learns this node's address from them.
+- **Rules.** Every name must be an upstream, listed once, and not a member of the same group; an upstream with `node_only = true` can be a backup only of a `node_only` group; an upstream with `ecs = "client"` can't be a backup. An upstream may be a backup of several groups and a member of others. Deleting an upstream takes it out of the groups' `backup`; a backup is never promoted to a member.
+- **In a cluster.** Set `backup` only after every node runs a version that has it: a node on an earlier version refuses the shared configuration that carries it, keeps serving its last version, and takes none of the changes made after it (the Cluster page shows it behind), and it refuses its own file with the key at start-up. A write that sets it through the web UI, the API or an agent's plan warns about the nodes on an earlier version; a change made in a file, in Git or in Helm values gets no warning.
+- **Going back to an earlier version.** Remove `backup` from every group, and let the change replicate, before a node is rolled back. An earlier version doesn't know the key, so it can't read what still carries it:
+  - A group made in the web UI or the API that carries `backup` is skipped, with a warning in the log. If it changed a group of the files, that group is the files' again; if it exists only as a stored entry (for example `default`), it is gone, and a query that no route matches is then refused.
+  - A stored client group or route that names a skipped group the files don't define makes everything made in the web UI or the API invalid. The node then runs on its configuration files only, answers from them, and ignores all of what was made in the UI or the API until that is fixed (it logs `ignoring config made in the UI until this is fixed; using the config files only`).
+  - A node that starts on an earlier version while the cluster version it last applied carries `backup` can't use that version (it logs `cluster configuration seq N unusable`) and runs on its own configuration instead of the cluster's.
+
 ## Encrypted DNS for your devices (DoT, DoH, and DoQ)
 Phones, laptops, and browsers can reach Wayline over DNS over TLS (Android's "Private DNS", RFC 7858), DNS over HTTPS (browsers, iOS and macOS profiles, RFC 8484), or DNS over QUIC (RFC 9250; AdGuard and other apps, some routers), so nobody on the network path can read or change their lookups:
 ```toml
@@ -550,7 +568,7 @@ members = ["recursive"]
 - **Hedged:** when a server is slower than usual (1.5 times its usual response time, at least 150 ms), the next server is asked too, and the first good answer wins, so one sluggish server doesn't hold up a lookup.
 - **Root priming** (RFC 8109): on first use, the built-in root server addresses are only used to ask for the root's current list, which is then remembered for a day. A root server that changes address doesn't need a new Wayline.
 - **DNSSEC:** with `[dnssec] mode = "validate"` the signatures come along and are checked from the root's trust anchor, as for forwarded answers.
-- It's an upstream like any other: mix it into a group with forwarders (for example `strategy = "failover"` with a public resolver as the fallback), or route only some domains through it. A forwarder in the same group is asked about a name even while the recursive upstream is healthy: when the recursive upstream is slower than about three times its usual response time plus 10 ms (never under 20 ms; a first lookup in a new zone often is) or does not resolve the name. So a public resolver in the group sees those names: to keep every name away from public resolvers, don't put one in the group.
+- It's an upstream like any other: mix it into a group with forwarders (for example `strategy = "failover"` with a public resolver as the fallback), or route only some domains through it. A forwarder in the same group is asked about a name even while the recursive upstream is healthy: when the recursive upstream is slower than about three times its usual response time plus 10 ms (never under 20 ms; a first lookup in a new zone often is) or does not resolve the name. So a public resolver in the group sees those names: to keep every name away from public resolvers, don't put one in the group. To ask one only while the recursive upstream's breaker is open, list it as a `backup` of the group instead (see "Backup upstreams" above): no backup gets a name while a regular member's breaker is closed.
 - Limits that stop loops and broken zones: 16 CNAME hops, 32 referrals, 96 queries per question; servers get at most 1.2 s each.
 - Non-existent names that validated NSEC records already cover are answered without asking (RFC 8198; see DNSSEC below).
 - Moving from Pi-hole with unbound, or from Technitium without forwarders: the importers note it (Technitium's import uses `recursive://` directly).
@@ -1955,6 +1973,12 @@ keeps the check as its trial. Each opening is counted by cause in
 `wayline_upstream_breaker_opens_total{cause}` and written to the log once
 (`upstream benched: its circuit breaker opened`, with the upstream, the cause, and the seconds
 it stays open): see [Monitoring](running/monitoring.md#monitoring).
+
+A benched upstream that is a group's member is what puts the group's backups in play: they are
+asked only while no member has a closed breaker (a half-open one counts as benched, decided when a
+query starts), and no query moves a benched backup's breaker until then (its own health check still
+takes the half-open probe, and can close it). When every member and every backup is benched they are
+all asked at once. See "Backup upstreams" above.
 
 ### Stub zones (the zone's own servers)
 Forwarding asks a server to look the name up for you (recursion desired). A zone's own
