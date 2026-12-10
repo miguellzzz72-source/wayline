@@ -1735,6 +1735,76 @@ impl Backend for ApiBackend {
         Ok((name.display().to_string(), bytes))
     }
 
+    // REQ: API-014, CLU-003 (ADR-268; GitHub issue #196) — the settings made by hand, as a file.
+    // It reads the rows this node stored (never the readers' view, whose `source` labels are wrong
+    // on a replica and on a primary promoted from one), sets aside every name the files or the
+    // inherited cluster version define, and changes nothing: it does not take `config_writes`.
+    fn settings_export(
+        &self,
+        kinds: &[String],
+    ) -> Result<wayline_api::model::SettingsExport, Problem> {
+        let kinds = crate::settings_file::select(kinds).map_err(Problem::invalid)?;
+        if let Some(refusal) = self.replica_refusal(|at| {
+            format!(
+                "export the settings on the primary ({at}): what a replica shows is the primary's, and it cannot tell which entries were made by hand"
+            )
+        }) {
+            return Err(refusal);
+        }
+        let Some(auth) = self.src.auth.get() else {
+            return Err(Problem::unavailable(
+                "this node has no settings database to export from",
+            ));
+        };
+        let stored = crate::managed::entries(auth.state());
+        let base = write_base(&self.src);
+        let now = self.now_unix_seconds();
+        // RFC 3339 to the second: the file says when it was made, not to the millisecond.
+        let created = {
+            let full = wayline_api::time::format_us(now.saturating_mul(1_000_000));
+            format!("{}Z", full.get(..19).unwrap_or(&full))
+        };
+        let file = crate::settings_file::build(&crate::settings_file::Input {
+            entries: &stored,
+            base: &base.base,
+            kinds: &kinds,
+            now: i64::try_from(now).unwrap_or(i64::MAX),
+            created,
+            from: crate::build_info::VERSION.to_owned(),
+            // The entries of the cluster version a promoted primary builds on are not rows here:
+            // the file says it does not hold them (`inherited_left_out`).
+            inherited: base.inherited,
+        });
+        let text = crate::settings_file::render(&file).map_err(Problem::invalid)?;
+        let counts = file.counts();
+        Ok(wayline_api::model::SettingsExport {
+            text,
+            kinds: file.wayline_settings.kinds,
+            exported: counts.exported,
+            left_out: counts.left_out,
+        })
+    }
+
+    // REQ: API-014, CLU-003 (ADR-268; GitHub issue #196) — reading a settings file back: a preview, or
+    // one change of every new entry. A replica (and a cluster whose configuration comes from Git)
+    // refuses as a configuration change does, in both modes; a pinned cluster refuses an apply
+    // (both in `import_refusal`, which a test calls on a real replica and a real pinned primary).
+    fn settings_import(
+        &self,
+        req: wayline_api::model::SettingsImportRequest,
+    ) -> BoxFuture<Result<wayline_api::model::SettingsImport, Problem>> {
+        if let Some(p) = self.import_refusal(req.apply) {
+            return Box::pin(async move { Err(p) });
+        }
+        let now = self.now_unix_seconds();
+        Box::pin(settings_import::run(
+            Arc::clone(&self.src),
+            req,
+            now,
+            settings_import::BUDGET,
+        ))
+    }
+
     // REQ: OPS-011 (ADR-156) — a support package, and its map for one download.
     fn support_package(
         &self,
@@ -7826,7 +7896,6 @@ impl ApiBackend {
     /// REQ: CLU-003 — a replica that follows the primary takes configuration only from it;
     /// writes go to the primary (forwarded automatically once T5.7 lands).
     fn replica_read_only(&self) -> Option<Problem> {
-        let cfg = self.src.config.load_full();
         // ADR-048 — under a GitOps authority, configuration changes go to Git on every node.
         if let Some(c) = &self.src.cluster
             && c.identity.reload().meta.config_authority == "gitops"
@@ -7839,6 +7908,32 @@ impl ApiBackend {
                 .hint("change it in the Git repository; every node follows within seconds of the primary applying it"),
             );
         }
+        self.replica_refusal(|at| {
+            format!("make this change on the primary ({at}); it reaches every node within seconds")
+        })
+    }
+
+    /// REQ: API-014, CLU-003, CLU-013 (ADR-268) — why this node does not take a settings import now,
+    /// or `None`: the refusals of a configuration change, in the order a change checks them. A
+    /// replica (and a cluster whose configuration authority is Git) refuses a preview as it refuses
+    /// an apply; a pinned cluster refuses only an apply (a preview changes nothing, and still says
+    /// what an import would do). One function, so the preview and the apply cannot differ.
+    pub(crate) fn import_refusal(&self, apply: bool) -> Option<Problem> {
+        if let Some(p) = self.replica_read_only() {
+            return Some(p);
+        }
+        if apply {
+            return crate::rollout::surface::pinned_problem(&self.src);
+        }
+        None
+    }
+
+    /// REQ: CLU-003, API-014 — the refusal of a replica that follows the primary (`None` on any
+    /// other node), whose `hint` says what to do at the primary `at`. The check of the cluster's
+    /// configuration authority is `replica_read_only`'s alone: it concerns changes, and an export
+    /// is not one.
+    fn replica_refusal(&self, hint: impl FnOnce(&str) -> String) -> Option<Problem> {
+        let cfg = self.src.config.load_full();
         let m = crate::replication::applied(&cfg)?;
         let at = self
             .src
@@ -7851,9 +7946,7 @@ impl ApiBackend {
                 wayline_api::problem::Code::Conflict,
                 "this node is a cluster replica: its configuration comes from the primary",
             )
-            .hint(format!(
-                "make this change on the primary ({at}); it reaches every node within seconds"
-            )),
+            .hint(hint(&at)),
         )
     }
 
@@ -9553,6 +9646,22 @@ mod device_queries_tests;
 #[cfg(test)]
 #[path = "api_backend_managed_base_tests.rs"]
 mod managed_base_tests;
+
+// REQ: API-014, CLU-003 (ADR-268; GitHub issue #196) — the settings export reads the entries
+// stored on this node, with what the files define set aside, on a primary and never on a replica.
+#[cfg(test)]
+#[path = "api_backend_settings_export_tests.rs"]
+mod settings_export_tests;
+
+// REQ: API-014, CLU-003 (ADR-268; GitHub issue #196) — reading a settings file back: it plans each
+// entry with the planner of its kind, on a copy of the stored rows, and stores them in one change.
+#[path = "settings_import.rs"]
+mod settings_import;
+
+// REQ: API-014, CLU-003 (ADR-268) — the import's outcomes, its apply, and the rules it keeps.
+#[cfg(test)]
+#[path = "api_backend_settings_import_tests.rs"]
+mod settings_import_tests;
 
 // REQ: OBS-001, OBS-003, API-010 (ADR-218) — devices recognized by client ID in the per-device
 // analytics, by their names.

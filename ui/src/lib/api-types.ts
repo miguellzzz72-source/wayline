@@ -2604,6 +2604,86 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/settings/export": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Export the settings made by hand, as one TOML file.
+         * @description The entries made in the web UI or through the API and stored on this node: devices, local
+         *     names, forwarded domains, quick rules, upstreams, upstream groups, lists, groups and schedules,
+         *     and, only when named in `kinds`, anomaly mutes. The answer is a settings file
+         *     (`application/toml`, an attachment named `wayline-settings-<date>.toml`, `Cache-Control:
+         *     no-store`): a `[wayline_settings]` header (an integer `format`, `created`, `from`, `kinds`,
+         *     what was left out and why, the entries a credential was taken out of), then one `[[table]]` per
+         *     entry. It is not a backup: no users, tokens, sessions, audit log, statistics, router keys or
+         *     cluster identity. The whole user part of an address (name and password), the values of its query,
+         *     its fragment and header values are left out of what is written (never marked `(hidden)`), but the
+         *     file names devices with their MAC addresses and client IDs, local names, addresses and notes:
+         *     treat it like a backup. Left out and named in the header: entries a config file (or the cluster
+         *     version a promoted primary builds on) defines, entries that name a file on this machine (a list's
+         *     `path`; an upstream's `tls_ca`, `tls_client_cert`, `tls_client_key`), program or socket
+         *     upstreams, node-only entries, expired rules and mutes, and entries with a value the file cannot
+         *     carry (`invalid`). On a primary promoted from a replica the header says
+         *     (`inherited_left_out = true`) that the entries inherited from the cluster version are not in the
+         *     file. It runs on a standalone node or a cluster's primary: a replica answers 409 and names the
+         *     primary. Needs the operator role (agents: `config:read` plus another scope that gives the
+         *     operator role, and no restriction to a group); audited as `settings.export` (counts only).
+         *     Changes nothing.
+         */
+        get: operations["settings_export"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/settings/import": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Import the settings from a settings file (a preview first; one change to apply it).
+         * @description The body is a settings file (the answer of `GET /api/v1/settings/export`, `text/plain` or
+         *     `application/toml`, at most 2 MiB). By default this only checks it and answers what an import
+         *     would do (`dryRun: true`): for each entry of the kinds read (`kinds`) `add` (it is new here),
+         *     `unchanged` (the same entry is stored here already), `conflict` (an entry of that name exists and
+         *     is not the same, or a config file or the cluster version this node builds on defines it: the
+         *     import never replaces one, and there is no way to ask it to), `refused` (it cannot be imported:
+         *     it names a file on this machine, which is never imported, or a program or socket upstream, or a
+         *     reference to something that does not exist, or any other content this node refuses; nothing is
+         *     stored while one is), `needs_value` (a credential was taken out of the entry when the file was
+         *     written and has not been put back: the entry is not created) or `left_out` (an expired rule or
+         *     mute). To import, repeat the request with `dryRun=false` and `If-Match` set to the preview's
+         *     `configVersion`: every `add` entry is stored in ONE change (in the order upstreams, upstream
+         *     groups, lists, schedules, groups, devices, local names, forwarded domains, quick rules, mutes),
+         *     or none is, and the node reloads once. **An import cannot be undone through the API**: take a
+         *     backup first (`wayline backup create`). If the reload fails after the change was stored, the
+         *     answer is a `500` that names the entries (they are saved, not applied). A change made since the
+         *     preview (another version) stores nothing (`412`). Needs the operator role and a person: an agent
+         *     token is refused whatever its scopes. A replica answers `409` and names the primary; a cluster
+         *     whose configuration comes from Git answers `409` (`gitops_managed`), and on a node whose
+         *     configuration source is Git the answer carries `keepInGit`. One import is checked at a time on a
+         *     node (`503` with `Retry-After` for another). `Idempotency-Key` is honoured for an import. Audited
+         *     as `settings.import` with the counts and the names, never the file.
+         */
+        post: operations["settings_import"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/simulate": {
         parameters: {
             query?: never;
@@ -8762,6 +8842,93 @@ export interface components {
             id: string;
             /** @example TikTok */
             name: string;
+        };
+        /** @description REQ: API-014 (ADR-268) — what an import of a settings file would do (`dryRun: true`), or did. */
+        SettingsImport: {
+            /** @description True when the entries were stored and are in effect. */
+            applied: boolean;
+            /**
+             * Format: int64
+             * @description The configuration version: of the preview (send it as `If-Match` to apply), or after the
+             *     import.
+             */
+            configVersion: number;
+            /** @description True for a preview: nothing was stored. */
+            dryRun: boolean;
+            /** @description Every entry of the kinds read, in the order an import applies them. */
+            entries: components["schemas"]["SettingsImportEntry"][];
+            /**
+             * Format: int32
+             * @description The file's `format`.
+             */
+            format: number;
+            /** @description The version that wrote the file. */
+            from: string;
+            /** @description What the import does, in one sentence, with the numbers (AGT-002). */
+            impact: string;
+            /**
+             * @description On a node whose configuration comes from Git: the TOML to add to the repository to make the
+             *     imported entries permanent there (the concatenation of what each entry would give).
+             */
+            keepInGit?: string | null;
+            /** @description The kinds read from the file. */
+            kinds: string[];
+            /**
+             * Format: int64
+             * @description Queries in the last two hours for the names an added record, forwarded domain or quick rule
+             *     covers (a lower bound).
+             */
+            recentQueries?: number;
+            /**
+             * @description True when the entries were stored but could not be applied (the answer is then an error that
+             *     names them; the node's log says why). Only in the audit entry: the route answers `500`.
+             */
+            saved?: boolean;
+            /**
+             * @description Entries per outcome (`add`, `unchanged`, `conflict`, `refused`, `needs_value`, `left_out`),
+             *     and `not_selected` for entries of kinds that were not read.
+             */
+            summary: {
+                [key: string]: number;
+            };
+            /** @description Configuration warnings after the import. */
+            warnings: string[];
+        };
+        /** @description REQ: API-014 (ADR-268) — one entry of a settings file, and what an import does with it. */
+        SettingsImportEntry: {
+            /** @description For `needs_value`: the fields to put a value in (`url`, `headers.<name>`, `servers[1]`). */
+            fields?: string[];
+            /**
+             * @description `upstream`, `upstream_group`, `list`, `schedule`, `group`, `client`, `record`, `forward`,
+             *     `rule` or `anomaly_mute`.
+             */
+            kind: string;
+            /**
+             * @description The entry's name as the file writes it, with control characters and text-direction controls
+             *     shown as `?`.
+             */
+            name: string;
+            /**
+             * @description For `unchanged` and `conflict`: where the name is defined: `stored` (made through the web UI
+             *     or the API on this node), `file` (a config file) or `inherited` (the cluster version this
+             *     node builds on as a promoted primary).
+             */
+            origin?: string | null;
+            /**
+             * @description `add` (it would be, or was, added), `unchanged` (the same entry is stored here already),
+             *     `conflict` (an entry of this name exists and is not the same: nothing is replaced),
+             *     `refused` (the entry cannot be imported: nothing is stored while one is), `needs_value` (a
+             *     credential was taken out when the file was written and has not been put back: not created)
+             *     or `left_out` (an expired rule or mute: not created).
+             */
+            outcome: string;
+            /** @description Why, for everything but `add` and `unchanged`. */
+            reason?: string | null;
+            /**
+             * @description Warnings about this entry: a reference to something only a config file defines, or a
+             *     credential in the file for an entry that is stored here (it is not compared and not imported).
+             */
+            warnings?: string[];
         };
         SetupRequest: {
             /** @description At least 10 characters. */
@@ -15673,6 +15840,171 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["Items_ServiceInfo"];
+                };
+            };
+        };
+    };
+    settings_export: {
+        parameters: {
+            query?: {
+                /**
+                 * @description The kinds to include, comma separated: `upstream`, `upstream_group`, `list`, `schedule`,
+                 *     `group`, `client`, `record`, `forward`, `rule`, `anomaly_mute`. Default: all but
+                 *     `anomaly_mute` (mutes are about particular devices and travel only when named).
+                 */
+                kinds?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The settings file, as an attachment. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/toml": string;
+                };
+            };
+            /** @description A kind that isn't in the settings file (`invalid_parameter`; the answer names the kinds there are, or says the kind is not in the file yet or never). */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Not an operator, or an agent token that lacks `config:read` or is restricted to a group. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description This node is a cluster replica: export on the primary, which the answer names (`conflict`). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Exporting isn't available on this node (`unavailable`). */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    settings_import: {
+        parameters: {
+            query?: {
+                /**
+                 * @description `true` (the default) only checks the file and says what an import would do: nothing is
+                 *     stored. `false` imports, and needs `If-Match` with the `configVersion` the preview answered
+                 *     with. There is no way to import without having previewed: an apply without that version
+                 *     stores nothing.
+                 */
+                dryRun?: boolean;
+                /**
+                 * @description The kinds to read from the file, comma separated: `upstream`, `upstream_group`, `list`,
+                 *     `schedule`, `group`, `client`, `record`, `forward`, `rule`, `anomaly_mute`. Default: all but
+                 *     `anomaly_mute` (mutes are about particular devices and are imported only when named).
+                 */
+                kinds?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** @description A settings file (`GET /api/v1/settings/export`), at most 2 MiB. */
+        requestBody: {
+            content: {
+                "text/plain": string;
+            };
+        };
+        responses: {
+            /** @description What an import would do (`dryRun: true`), or did (`applied: true`). Send the `ETag` (the configuration version) as `If-Match` to apply a preview. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SettingsImport"];
+                };
+            };
+            /** @description The file is not a settings file, is over 2 MiB, or is a newer format than this node reads; an unknown kind; or an apply without `If-Match` (`invalid_parameter`). */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Not an operator, or an agent token (agents never import). */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description This node is a cluster replica (`conflict`, naming the primary), or the cluster's configuration comes from Git (`gitops_managed`). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The configuration changed since the preview (`version_conflict`): preview again. */
+            412: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description An entry cannot be imported (`invalid_config`; the detail names the entries and why: nothing was stored), or the file has more than 500 entries or names an entry twice. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The entries were saved but could not be applied (`internal`): the detail names them; the node's log says why. */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Another import is being checked on this node, the file took too long to check, or too many changes are running (`unavailable`, with `Retry-After`). */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
                 };
             };
         };

@@ -1570,6 +1570,28 @@ impl Backend for Federated {
     fn backup(&self) -> Result<(String, Vec<u8>), Problem> {
         self.local.backup()
     }
+    // REQ: API-014, CLU-003 (ADR-268) — the settings export is of the entries this node stored: a
+    // standalone node or a primary exports them, a replica refuses and names the primary (it is
+    // not forwarded: what a replica shows is the primary's).
+    fn settings_export(
+        &self,
+        kinds: &[String],
+    ) -> Result<wayline_api::model::SettingsExport, Problem> {
+        self.local.settings_export(kinds)
+    }
+    // REQ: API-014, CLU-003 (ADR-268) — an import changes the configuration, so it goes where a
+    // change goes: this node when it is the primary (or standalone), and a replica refuses on its own
+    // (naming the primary: it is not forwarded, the settings file is read here); a primary that holds
+    // no lease cannot publish.
+    fn settings_import(
+        &self,
+        req: wayline_api::model::SettingsImportRequest,
+    ) -> BoxFuture<Result<wayline_api::model::SettingsImport, Problem>> {
+        match self.write_route() {
+            WriteRoute::NoLease => Box::pin(async { Err(no_lease()) }),
+            WriteRoute::Here | WriteRoute::Primary(_) => self.local.settings_import(req),
+        }
+    }
     // REQ: OPS-011 (ADR-156) — a support package is of this node: its own log and state, redacted on
     // it. With `cluster` (ADR-172) every reachable node makes and redacts its own part under one key
     // made here, and this node puts them together.

@@ -61,6 +61,7 @@ mod routers;
 mod secret_path;
 mod selfupdate;
 mod server;
+mod settings_file;
 mod shadow;
 mod ship;
 mod simulate;

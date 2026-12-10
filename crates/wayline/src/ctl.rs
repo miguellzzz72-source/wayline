@@ -139,6 +139,16 @@ pub(crate) enum CtlCommand {
         #[arg(long)]
         until: Option<String>,
     },
+    /// REQ: API-014 (ADR-268) — write the settings made by hand (devices, local names, forwarded
+    /// domains, quick rules, upstreams, upstream groups, lists, groups, schedules) to a file, owner-only.
+    /// Not a backup: no users, tokens or history. Names your devices, so keep it private. Needs an
+    /// operator's or an administrator's token.
+    ExportSettings(settings::ExportSettingsArgs),
+    /// REQ: API-014 (ADR-268) — read a settings file made by `export-settings`: checks it and says
+    /// what an import would add (nothing is changed), and with `--apply` imports it in one change. It
+    /// never replaces an entry, never reads a path, and cannot be undone: run `wayline backup create`
+    /// first. Needs an operator's or an administrator's token (an agent's is refused).
+    ImportSettings(settings::ImportSettingsArgs),
     /// Why a name is or isn't blocked for a device.
     Explain {
         name: String,
@@ -267,11 +277,33 @@ fn list_now_line(v: &Value) -> String {
 }
 
 /// `text` without control characters (each is shown as `?`), so it can't move the cursor or
-/// change the terminal.
+/// change the terminal, and without the characters that reorder or hide the text around them: the
+/// bidirectional embeddings, overrides and isolates (U+202A-202E, U+2066-2069), the direction marks
+/// (U+061C, U+200E, U+200F) and the line and paragraph separators (U+2028, U+2029).
 fn printable(text: &str) -> String {
     text.chars()
-        .map(|c| if c.is_control() { '?' } else { c })
+        .map(|c| {
+            let reorders = matches!(
+                c,
+                '\u{061C}'
+                    | '\u{200E}'
+                    | '\u{200F}'
+                    | '\u{2028}'..='\u{202E}'
+                    | '\u{2066}'..='\u{2069}'
+            );
+            if c.is_control() || reorders { '?' } else { c }
+        })
         .collect()
+}
+
+/// [`printable`] for text of several lines (a parse error that quotes the line it stopped at and
+/// marks the place under it): the line breaks stay, so it reads as it was written, and every other
+/// control character is replaced as [`printable`] does.
+fn printable_lines(text: &str) -> String {
+    text.split('\n')
+        .map(printable)
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// REQ: CLU-014 — `wayline ctl drill`.
@@ -770,6 +802,8 @@ pub(crate) async fn run(
                 .await?,
             Some(Box::new(|_: &Value| "removed\n".to_owned())),
         ),
+        CtlCommand::ExportSettings(a) => settings::export_settings(&api, &a).await?,
+        CtlCommand::ImportSettings(a) => settings::import_settings(&api, &a).await?,
         CtlCommand::Rules => (
             api.get("rules").await?,
             Some(Box::new(|v: &Value| {
@@ -2146,6 +2180,10 @@ async fn named(
         })),
     ))
 }
+
+// REQ: API-014 (ADR-268) — `wayline ctl export-settings` and `import-settings`.
+#[path = "ctl_settings.rs"]
+mod settings;
 
 #[cfg(test)]
 #[path = "ctl_tests.rs"]

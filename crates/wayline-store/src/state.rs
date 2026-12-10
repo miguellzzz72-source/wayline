@@ -311,7 +311,8 @@ impl State {
         Self::init(conn)
     }
 
-    /// A database in memory (tests).
+    /// A database in memory (tests, and the throw-away copy a settings import plans on:
+    /// [`State::scratch_copy`]).
     pub fn in_memory() -> Result<Self> {
         Self::init(Connection::open_in_memory()?)
     }

@@ -2497,6 +2497,10 @@ pub(crate) const CHANGES_AT_ONCE: usize = 32;
 pub(crate) struct WriteGate {
     running: std::sync::Mutex<std::collections::HashSet<String>>,
     places: Arc<tokio::sync::Semaphore>,
+    /// REQ: API-014 (ADR-268) — one settings import plan at a time on this node: a preview is a dry
+    /// run, which `places` does not count, and each plans up to 500 entries (up to 20 seconds of
+    /// work); a second one is told to retry.
+    import: Arc<tokio::sync::Semaphore>,
 }
 
 impl WriteGate {
@@ -2504,7 +2508,24 @@ impl WriteGate {
         Self {
             running: std::sync::Mutex::new(std::collections::HashSet::new()),
             places: Arc::new(tokio::sync::Semaphore::new(CHANGES_AT_ONCE)),
+            import: Arc::new(tokio::sync::Semaphore::new(1)),
         }
+    }
+
+    /// A place among the changes running at once, if one is free (given back when dropped).
+    pub(crate) fn try_place(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        Arc::clone(&self.places).try_acquire_owned().ok()
+    }
+
+    /// REQ: API-014 (ADR-268) — the one place for a settings import to plan in, if it is free.
+    pub(crate) fn try_import_slot(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        Arc::clone(&self.import).try_acquire_owned().ok()
+    }
+
+    /// Tests: the import place, until the permit is dropped.
+    #[cfg(test)]
+    pub(crate) fn take_import_slot(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        self.try_import_slot()
     }
 
     /// Tests: every place, until the permit is dropped.
@@ -2533,7 +2554,7 @@ impl WriteGate {
 
 /// An Idempotency-Key whose first request is running; let go when dropped: when the change's
 /// task ends, or unwinds.
-struct KeyHeld {
+pub(crate) struct KeyHeld {
     gate: Arc<WriteGate>,
     key: String,
 }
@@ -2566,7 +2587,12 @@ pub(crate) fn idempotency_key(p: &crate::auth::Principal, raw: &str) -> Option<S
 /// second time: the answer is stored only once the first has finished). The lookup and the
 /// claim are one step, under the gate's lock. `Ok` holds the key until dropped; `Err` is the
 /// answer to send instead.
-fn claim_key(auth: &Auth, key: &str, request: &str, now: u64) -> Result<KeyHeld, Box<Response>> {
+pub(crate) fn claim_key(
+    auth: &Auth,
+    key: &str,
+    request: &str,
+    now: u64,
+) -> Result<KeyHeld, Box<Response>> {
     let gate = auth.write_gate();
     let mut running = gate
         .running
