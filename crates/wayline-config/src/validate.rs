@@ -1528,6 +1528,16 @@ fn oidc(o: &crate::OidcConfig, r: &mut Report<'_>) {
     if o.disable_local_login && o.allowed_admin_networks.is_empty() {
         r.warn("auth.oidc.allowed_admin_networks: empty while disable_local_login is on, so nobody can sign in with a password if the provider is down");
     }
+    // REQ: API-004 (issue #193, ADR-263) — `auto_start` is only a hint to the sign-in page, and a warning, never an
+    // error: with other than one provider, or with the password form open to everyone, the page is as without it.
+    if o.auto_start && o.provider.len() != 1 {
+        r.warn(format!(
+            "auth.oidc.auto_start: has no effect: it needs exactly one [[auth.oidc.provider]] (this configuration has {})",
+            o.provider.len()
+        ));
+    } else if o.auto_start && !o.disable_local_login {
+        r.warn("auth.oidc.auto_start: has no effect while disable_local_login is off: the sign-in page offers the password form to everyone, and auto_start never takes a form away");
+    }
     let mut ids = HashSet::new();
     for (n, p) in o.provider.iter().enumerate() {
         let at = format!("auth.oidc.provider[{n}]");

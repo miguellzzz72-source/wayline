@@ -2735,6 +2735,10 @@
             "type": "string"
           }
         },
+        "auto_start": {
+          "description": "REQ: API-004 (issue #193, ADR-263) — start the sign-in with the provider for a visitor who is\nnot signed in, without a click, instead of showing the \"Sign in with ...\" button. It takes\neffect only when exactly one `[[auth.oidc.provider]]` is set, `disable_local_login` is on,\nand the password form is not offered to that visitor (they are outside\n`allowed_admin_networks`): a visitor who is offered the form still gets the page, as today.\nAfter a sign-out, or when the provider refuses or the sign-in does not take, the page waits\nfor a click and says why. Set it only after every node runs a version that knows the key\n(an older one refuses to start with an unknown key), and remove it before a downgrade.\n`#/?autostart=off` on the sign-in page shows the button without starting. Default: false.",
+          "type": "boolean"
+        },
         "disable_local_login": {
           "description": "Turn off password sign-in (and HTTP Basic) except for admins signing in from\n`allowed_admin_networks` (break-glass, for when the provider is down). That list is\nprivate networks and loopback unless you change it, so on a home or office network the\nsign-in form is still shown and the local admin can still sign in: this is a way in for\nwhen the provider is down, not a switch that hides the form. Narrow\n`allowed_admin_networks` to hide it from the rest of your network, or set it to `[]` to\nturn password sign-in off for everyone. Turning it on doesn't sign anyone out: earlier\nsessions and API tokens keep working.",
           "type": "boolean",

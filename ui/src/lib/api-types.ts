@@ -7947,6 +7947,13 @@ export interface components {
         };
         /** @description A "Sign in with ..." button. */
         OidcButton: {
+            /**
+             * @description Present (true) only when the operator turned on `[auth.oidc] auto_start`, this is the only
+             *     provider, and the password form is not offered to this client (`localLogin` is false): the
+             *     sign-in page may then send the browser to the start address once, without a click. Absent
+             *     otherwise, and from a server that does not know the option.
+             */
+            autoStart?: boolean;
             id: string;
             /** @description Label. */
             name: string;
