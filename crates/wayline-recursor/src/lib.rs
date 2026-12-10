@@ -17,6 +17,10 @@
 //!   later), so a changed root server address doesn't need a new build.
 //! - **Limits:** 16 CNAME/DNAME hops, 32 referrals per lookup, at most 4 nested lookups for
 //!   server names, and 96 queries per client question.
+//! - **What a failure says** (UPS-006, ADR-265): a failed lookup says whether any server replied
+//!   during it (`Error::replied`), and a caller can give it a deadline of its own
+//!   (`Recursor::answer_within`) so that a slow lookup still says so. Nothing replying is the
+//!   resolver being cut off; replies that led nowhere are the name's own trouble.
 //! - **Caches:** zone cuts with their server addresses and server-name addresses (bounded,
 //!   TTL-capped); final answers go to the server's answer cache like any upstream's.
 //! - **Stub zones** (DNS-022): names at or under a stub zone start at its configured servers
@@ -154,29 +158,109 @@ impl Settings {
 /// Why a question couldn't be resolved (it becomes SERVFAIL).
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum Error {
-    #[error("no server for {0} answered usefully")]
+    /// REQ: UPS-006, DNS-012 (ADR-265) — no server replied at all during the whole lookup
+    /// (timeouts, socket errors, no route): nothing was heard.
+    #[error("no server for {0} replied")]
     NoServer(String),
+    /// REQ: UPS-006, DNS-012 (ADR-265) — at least one server replied during the lookup, and it
+    /// still found no usable answer: the servers of the zone gave replies that were no use (lame:
+    /// an error code, a referral back up, an empty non-authoritative answer), or none at all
+    /// after the zone's parent had replied, or the delegation had no server address to ask.
+    #[error("servers replied, but none for {0} usefully")]
+    Lame(String),
+    /// A loop or an over-long chain of referrals, aliases or queries. REQ: UPS-006, DNS-012
+    /// (ADR-265) — `replied`: some server had replied by then. A loop is made of replies; a budget
+    /// spent on servers that said nothing is not one.
     #[error("too many referrals, CNAMEs, or queries (a loop or a misconfigured zone)")]
-    Limit,
+    Limit { replied: bool },
+    /// REQ: UPS-006, DNS-012 (ADR-265) — the lookup's own deadline ([`Recursor::answer_within`])
+    /// passed; `replied`: some server had replied by then.
+    #[error("the lookup ran out of time")]
+    Deadline { replied: bool },
     #[error("malformed question")]
     Question,
+}
+
+impl Error {
+    /// REQ: UPS-006, DNS-012 (ADR-265) — whether at least one server replied during the lookup
+    /// that failed with this error. A lookup in which none did is the upstream being down; one in
+    /// which some did is a lookup that failed for the name's own sake (an answer, as a
+    /// forwarder's SERVFAIL is).
+    #[must_use]
+    pub fn replied(&self) -> bool {
+        match self {
+            Self::Lame(_) => true,
+            Self::Limit { replied } | Self::Deadline { replied } => *replied,
+            Self::NoServer(_) | Self::Question => false,
+        }
+    }
 }
 
 /// The work one client question may cause.
 #[derive(Debug, Default)]
 struct Work {
     queries: u32,
+    /// REQ: UPS-006, DNS-012 (ADR-265) — whether any server has replied to this question's
+    /// lookups so far (a useful reply or a lame one, not a timeout). Only read when the lookup
+    /// fails; set where a reply is already in hand.
+    replied: bool,
+    /// REQ: UPS-006, DNS-012 (ADR-265) — the zone cut the client's lookup began at, while nothing
+    /// had replied yet: a cut learned earlier (not the root, not a stub zone's own), whose servers
+    /// may be silent. Only read when the lookup runs out of time: its parent is then asked once,
+    /// unless the lookup had already begun to ask it (the field is cleared before it does).
+    cut: Option<NameBuf>,
+}
+
+/// REQ: UPS-006, DNS-012 (ADR-265) — a failed lookup, said as it was: `NoServer` is for a lookup in
+/// which nothing replied; one in which something did is `Lame`, however it ended.
+fn settle(e: Error, work: &Work) -> Error {
+    match e {
+        Error::NoServer(zone) if work.replied => Error::Lame(zone),
+        e => e,
+    }
 }
 
 impl Work {
     fn spend(&mut self) -> Result<(), Error> {
         self.queries += 1;
         if self.queries > MAX_QUERIES {
-            Err(Error::Limit)
+            Err(self.limit())
         } else {
             Ok(())
         }
     }
+
+    /// The limit was reached: whether it was by replies is what has been heard so far.
+    fn limit(&self) -> Error {
+        Error::Limit {
+            replied: self.replied,
+        }
+    }
+}
+
+/// REQ: UPS-006, DNS-012 (ADR-265) — the time kept back from a lookup's deadline for asking the
+/// parent of the cut it began at (a tenth of the deadline, at most this much).
+const PARENT_GRACE_MAX: Duration = Duration::from_millis(250);
+
+/// The time to ask a cut's parent in, out of a lookup's `within`: a tenth of it, at most
+/// [`PARENT_GRACE_MAX`].
+fn parent_grace(within: Duration) -> Duration {
+    (within / 10).min(PARENT_GRACE_MAX)
+}
+
+/// The question of a client query: the name, the type, and whether DNSSEC records were asked for.
+fn question_of(query: &[u8]) -> Result<(NameBuf, u16, bool), Error> {
+    let mut name = NameBuf::default();
+    let end = wayline_proto::read_name_uncompressed(query, HEADER_LEN, &mut name)
+        .map_err(|_| Error::Question)?;
+    let qtype = query
+        .get(end..end + 2)
+        .map(|b| u16::from_be_bytes([b[0], b[1]]))
+        .ok_or(Error::Question)?;
+    let header = wayline_proto::Header::parse(query).ok_or(Error::Question)?;
+    let opt_at = end + 4;
+    let dnssec_ok = header.arcount > 0 && query.get(opt_at + 7).is_some_and(|b| b & 0x80 != 0);
+    Ok((name, qtype, dnssec_ok))
 }
 
 /// A resolution's result: RCODE, the answer section, the authority section.
@@ -257,6 +341,7 @@ impl Recursor {
             else {
                 continue;
             };
+            work.replied = true;
             let Some(p) = msg::parse(&resp) else { continue };
             let ns: Vec<&Rr> = p
                 .answer
@@ -332,23 +417,87 @@ impl Recursor {
     /// Answers the client `query` (wire format: one question, maybe OPT): the full response,
     /// with the query's ID and question, RA set.
     pub async fn answer(&self, query: &[u8]) -> Result<Vec<u8>, Error> {
-        let mut name = NameBuf::default();
-        let end = wayline_proto::read_name_uncompressed(query, HEADER_LEN, &mut name)
-            .map_err(|_| Error::Question)?;
-        let qtype = query
-            .get(end..end + 2)
-            .map(|b| u16::from_be_bytes([b[0], b[1]]))
-            .ok_or(Error::Question)?;
-        let header = wayline_proto::Header::parse(query).ok_or(Error::Question)?;
-        let opt_at = end + 4;
-        let dnssec_ok = header.arcount > 0 && query.get(opt_at + 7).is_some_and(|b| b & 0x80 != 0);
+        self.answer_with(query, &mut Work::default()).await
+    }
+
+    /// REQ: UPS-006, DNS-012 (ADR-265) — [`Self::answer`] with a deadline of its own: when `within`
+    /// has passed, the lookup is dropped and the error is [`Error::Deadline`], which says whether
+    /// any server had replied by then. The caller passes the time it will wait itself, and there
+    /// is no timer of the caller's around this one: a slow lookup ends here, as a failure that says
+    /// what was heard, and not as the caller's own timeout, which can't.
+    ///
+    /// A lookup that begins at a cached zone cut (not the root, not a stub zone's) hears nothing
+    /// from the cut's servers when they are silent. It keeps a tenth of `within`, at most 250 ms,
+    /// to ask the cut's parent once if its own time runs out with nothing heard, so that a zone
+    /// whose servers are down is told from a network that is gone; a reply from the parent is a
+    /// reply. A lookup that begins at the root has no parent to ask and has all of `within`. On a
+    /// warm resolver nearly every lookup begins at a cached cut (a TLD's at least), so nearly every
+    /// lookup has its own servers' time shortened by that tenth: a lookup that would have finished
+    /// in the last tenth fails (and, with something heard, counts as an answer). The whole is
+    /// never longer than `within`.
+    pub async fn answer_within(&self, query: &[u8], within: Duration) -> Result<Vec<u8>, Error> {
+        let grace = if self.begins_at_a_cut(query) {
+            parent_grace(within)
+        } else {
+            Duration::ZERO
+        };
         let mut work = Work::default();
+        let r = tokio::time::timeout(
+            within.saturating_sub(grace),
+            self.answer_with(query, &mut work),
+        )
+        .await;
+        if let Ok(r) = r {
+            return r;
+        }
+        if !work.replied
+            && !grace.is_zero()
+            && let Some(cut) = work.cut
+        {
+            // The result, a reply or the lack of one, is noted in `work`.
+            let _ = tokio::time::timeout(grace, self.confirm_parent(&cut, &mut work, 0)).await;
+        }
+        Err(Error::Deadline {
+            replied: work.replied,
+        })
+    }
+
+    /// REQ: UPS-006, DNS-012 (ADR-265) — whether the lookup for `query` begins at a zone cut it
+    /// has cached that is not the root and not a stub zone's own: the cut where it keeps time for
+    /// asking the parent (see [`Self::answer_within`]). The same cut [`Self::start`] takes first.
+    fn begins_at_a_cut(&self, query: &[u8]) -> bool {
+        let Ok((name, qtype, _)) = question_of(query) else {
+            return false;
+        };
+        let parent_only = qtype == rtype::DS;
+        let stub = self.stub_for(&name, parent_only);
+        // The cut's name only: no delegation is cloned for a question asked on every attempt.
+        self.caches
+            .closest_zone(&name, parent_only)
+            .is_some_and(|zone| {
+                stub.is_none_or(|s| zone.label_count() > s.zone.label_count())
+                    && self.is_probed_cut(&zone)
+            })
+    }
+
+    /// A cut whose parent is worth asking when its servers say nothing: not the root, and not a
+    /// stub zone, whose servers are the ones the operator chose (their silence is the upstream
+    /// being down).
+    fn is_probed_cut(&self, zone: &NameBuf) -> bool {
+        !zone.is_root() && !self.settings.stubs.iter().any(|s| s.zone == *zone)
+    }
+
+    async fn answer_with(&self, query: &[u8], work: &mut Work) -> Result<Vec<u8>, Error> {
+        let (name, qtype, dnssec_ok) = question_of(query)?;
         // REQ: DNS-022 — a stub zone's names never need the root (a network with no route to
         // it doesn't wait on priming).
         if self.stub_for(&name, false).is_none() {
-            self.prime(&mut work).await;
+            self.prime(work).await;
         }
-        let r = self.lookup(name, qtype, dnssec_ok, &mut work, 0).await?;
+        let r = self
+            .lookup(name, qtype, dnssec_ok, work, 0)
+            .await
+            .map_err(|e| settle(e, work))?;
         msg::encode(query, r.rcode, &r.answer, &r.authority).ok_or(Error::Question)
     }
 
@@ -363,7 +512,9 @@ impl Recursor {
         if self.stub_for(&name, false).is_none() {
             self.prime(&mut work).await;
         }
-        self.lookup(name, qtype, dnssec_ok, &mut work, 0).await
+        self.lookup(name, qtype, dnssec_ok, &mut work, 0)
+            .await
+            .map_err(|e| settle(e, &work))
     }
 
     #[allow(clippy::too_many_lines)] // one state machine: referrals, minimization, chasing
@@ -383,6 +534,11 @@ impl Recursor {
                 let (mut zone, mut servers) = self
                     .start(&current, qtype == rtype::DS, work, depth)
                     .await?;
+                // REQ: UPS-006, DNS-012 (ADR-265) — where the client's lookup began, if nothing
+                // has replied yet and it is a cut worth asking the parent of.
+                if depth == 0 && !work.replied && self.is_probed_cut(&zone) {
+                    work.cut = Some(zone);
+                }
                 let mut minimize = self.settings.qname_minimization;
                 let mut labels = zone.label_count() + 1;
                 let mut steps = 0usize;
@@ -399,13 +555,23 @@ impl Recursor {
                         .await
                     {
                         Ok((o, _)) => o,
-                        Err(Error::Limit) => return Err(Error::Limit),
-                        // Relaxed mode: servers that fail a minimized query get the full one.
+                        Err(e @ Error::Limit { .. }) => return Err(e),
+                        // Relaxed mode: servers that fail a minimized question get the full one.
                         Err(_) if !full => {
                             minimize = false;
                             continue;
                         }
-                        Err(e) => return Err(e),
+                        Err(e) => {
+                            // REQ: UPS-006, DNS-012 (ADR-265) — the lookup ends here, with
+                            // nothing heard so far. The parent is asked here, and only here:
+                            // if the lookup's time runs out while that question is out,
+                            // `answer_within` has no cut left to ask it for again.
+                            if !work.replied && depth == 0 {
+                                work.cut = None;
+                                self.confirm_parent(&zone, work, depth).await;
+                            }
+                            return Err(e);
+                        }
                     };
                     match outcome {
                         Outcome::Referral {
@@ -417,7 +583,7 @@ impl Recursor {
                         } => {
                             referrals += 1;
                             if referrals > MAX_REFERRALS {
-                                return Err(Error::Limit);
+                                return Err(work.limit());
                             }
                             if qtype == rtype::DS && full && child == current {
                                 // The parent answered with a delegation to the very name: it
@@ -462,7 +628,7 @@ impl Recursor {
                                 Some(t) => {
                                     hops += 1;
                                     if hops > MAX_CNAME || answer.len() > 64 {
-                                        return Err(Error::Limit);
+                                        return Err(work.limit());
                                     }
                                     current = t;
                                     continue 'chase;
@@ -492,6 +658,7 @@ impl Recursor {
                                 authority,
                             });
                         }
+                        // Not reached: `ask` takes a lame reply for no usable one.
                         Outcome::Lame => return Err(Error::NoServer(zone.display().to_string())),
                     }
                 }
@@ -543,6 +710,26 @@ impl Recursor {
             return Ok((s.zone, s.servers.clone()));
         }
         Ok((NameBuf::default(), self.settings.roots.clone()))
+    }
+
+    /// REQ: UPS-006, DNS-012 (ADR-265) — a lookup that began at a cached zone cut and found its
+    /// servers silent has heard nothing yet: the cut came from a reply, some time ago, and this
+    /// lookup asked nothing above it. Asks the cut's parent for it, once, so that a network that
+    /// is up and a zone whose servers are not can be told from a network that is gone (the
+    /// parent says nothing either). Only on this failure path, only for a lookup of the client's
+    /// question, and not for a stub zone, whose servers are the ones the operator chose: their
+    /// silence is the upstream being down.
+    async fn confirm_parent(&self, zone: &NameBuf, work: &mut Work, depth: u8) {
+        if !self.is_probed_cut(zone) {
+            return;
+        }
+        let Ok((parent, servers)) = self.start(zone, true, work, depth).await else {
+            return;
+        };
+        // The reply, or its absence, is noted in `work`; what it says is of no use here.
+        let _ = self
+            .ask(&servers, zone, rtype::NS, false, &parent, work)
+            .await;
     }
 
     fn usable(&self, addrs: &[IpAddr]) -> Vec<IpAddr> {
@@ -609,6 +796,11 @@ impl Recursor {
     /// Asks `servers` (fastest first) until one gives a usable answer for `zone`. A server
     /// slower than its usual (1.5 × its smoothed RTT, at least 150 ms) is hedged: the next one
     /// is asked as well, and the first usable answer wins (T9.8).
+    ///
+    /// REQ: UPS-006, DNS-012 (ADR-265) — a reply from any server, useful or not, is noted in
+    /// `work` (a flag set where the reply is already in hand): it decides, when the lookup fails,
+    /// whether it failed with nothing heard. This fails with `NoServer` when none gave a usable
+    /// one; `lookup` and its callers say what was heard.
     async fn ask(
         &self,
         servers: &[IpAddr],
@@ -632,7 +824,7 @@ impl Recursor {
             tokio::pin!(first);
             let next = order.get(i + 1).copied().filter(|_| self.settings.hedge);
             let Some((ip2, srtt2, no_case2)) = next else {
-                if let Some(o) = first.await {
+                if let Some(o) = usable(first.await, &mut work.replied) {
                     return Ok(o);
                 }
                 i += 1;
@@ -643,7 +835,7 @@ impl Recursor {
             });
             tokio::select! {
                 r = &mut first => {
-                    if let Some(o) = r {
+                    if let Some(o) = usable(r, &mut work.replied) {
                         return Ok(o);
                     }
                     // Failed quickly: the next server, hedged in turn.
@@ -657,13 +849,13 @@ impl Recursor {
             let second = self.try_server(ip2, srtt2, no_case2, qn, qt, dnssec_ok, zone);
             tokio::pin!(second);
             let won = tokio::select! {
-                r = &mut first => match r {
+                r = &mut first => match usable(r, &mut work.replied) {
                     Some(o) => Some(o),
-                    None => second.await,
+                    None => usable(second.await, &mut work.replied),
                 },
-                r = &mut second => match r {
+                r = &mut second => match usable(r, &mut work.replied) {
                     Some(o) => Some(o),
-                    None => first.await,
+                    None => usable(first.await, &mut work.replied),
                 },
             };
             if let Some(o) = won {
@@ -674,8 +866,8 @@ impl Recursor {
         Err(Error::NoServer(zone.display().to_string()))
     }
 
-    /// One server, once (twice when it breaks 0x20): its usable outcome, or `None`. Records
-    /// the server's RTT or timeout.
+    /// One server, once (twice when it breaks 0x20): its usable outcome, or why it gave none
+    /// (a reply that was no use, or no reply). Records the server's RTT or timeout.
     #[allow(clippy::too_many_arguments)]
     async fn try_server(
         &self,
@@ -686,7 +878,7 @@ impl Recursor {
         qt: u16,
         dnssec_ok: bool,
         zone: &NameBuf,
-    ) -> Option<(Outcome, IpAddr)> {
+    ) -> Result<(Outcome, IpAddr), Unusable> {
         let timeout = match srtt_us {
             None => self.settings.server_timeout,
             Some(s) => (Duration::from_micros(u64::from(s)) * 3 + Duration::from_millis(100))
@@ -704,12 +896,46 @@ impl Recursor {
         }
         let Ok(resp) = res else {
             self.caches.record(ip, None, timeout);
-            return None;
+            return Err(Unusable::Silent);
         };
         self.caches.record(ip, Some(t0.elapsed()), timeout);
-        let p = msg::parse(&resp)?;
-        let o = msg::classify(&p, qn, qt, zone);
-        (o != Outcome::Lame).then_some((o, ip))
+        // REQ: UPS-006, DNS-012 (ADR-265) — a reply whose records don't parse is a reply that
+        // was no use, like a lame one.
+        let Some(p) = msg::parse(&resp) else {
+            return Err(Unusable::Lame);
+        };
+        match msg::classify(&p, qn, qt, zone) {
+            Outcome::Lame => Err(Unusable::Lame),
+            o => Ok((o, ip)),
+        }
+    }
+}
+
+/// REQ: UPS-006, DNS-012 (ADR-265) — why asking one server gave no usable outcome.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Unusable {
+    /// A reply came, and it was no use (lame).
+    Lame,
+    /// No reply: a timeout or a socket error.
+    Silent,
+}
+
+/// The usable outcome of asking one server, if any. Whatever the server said, a reply is noted in
+/// `replied`: only silence is not.
+fn usable(
+    tried: Result<(Outcome, IpAddr), Unusable>,
+    replied: &mut bool,
+) -> Option<(Outcome, IpAddr)> {
+    match tried {
+        Ok(o) => {
+            *replied = true;
+            Some(o)
+        }
+        Err(Unusable::Lame) => {
+            *replied = true;
+            None
+        }
+        Err(Unusable::Silent) => None,
     }
 }
 
@@ -726,5 +952,39 @@ mod tests {
         );
         assert_eq!(suffix(&n, 0), NameBuf::default());
         assert_eq!(suffix(&n, 9), n);
+    }
+
+    /// REQ: UPS-006, DNS-012 (ADR-265) — a lookup that spends its whole query budget with nothing
+    /// replying is a lookup in which nothing replied: a cut learned earlier whose hundred server
+    /// names have no address sends the lookup after them one by one against a root that has
+    /// nothing listening, and the 97th question is over the limit.
+    #[tokio::test]
+    async fn dns_012_the_query_budget_spent_with_nothing_replying_is_not_a_reply() {
+        // A port nothing listens on.
+        let port = std::net::UdpSocket::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let r = Recursor::new(Settings {
+            roots: vec![IpAddr::from([127, 0, 0, 1])],
+            port,
+            prime: false,
+            server_timeout: Duration::from_millis(300),
+            ..Settings::default()
+        });
+        let ns: Vec<NameBuf> = (0..100)
+            .map(|i| NameBuf::from_presentation(&format!("ns{i}.gone.test")).unwrap())
+            .collect();
+        r.caches.put_zone(
+            NameBuf::from_presentation("many.test").unwrap(),
+            ns,
+            Vec::new(),
+            3600,
+        );
+        let name = NameBuf::from_presentation("www.many.test").unwrap();
+        let e = r.resolve(name, rtype::A, false).await.unwrap_err();
+        assert_eq!(e, Error::Limit { replied: false }, "{e:?}");
+        assert!(!e.replied(), "nothing replied: {e:?}");
     }
 }

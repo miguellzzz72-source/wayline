@@ -78,6 +78,21 @@ impl Caches {
         name: &NameBuf,
         parent_only: bool,
     ) -> Option<(NameBuf, Delegation)> {
+        self.find(name, parent_only, Delegation::clone)
+    }
+
+    /// REQ: UPS-006, DNS-012 (ADR-265) — [`Self::closest`], for the zone's name only: nothing is
+    /// cloned (the delegation holds two vectors), as it is asked on every recursive attempt.
+    pub(crate) fn closest_zone(&self, name: &NameBuf, parent_only: bool) -> Option<NameBuf> {
+        self.find(name, parent_only, |_| ()).map(|(zone, ())| zone)
+    }
+
+    fn find<T>(
+        &self,
+        name: &NameBuf,
+        parent_only: bool,
+        pick: impl Fn(&Delegation) -> T,
+    ) -> Option<(NameBuf, T)> {
         let now = Instant::now();
         let zones = self.zones.lock();
         let wire = name.as_wire();
@@ -90,7 +105,7 @@ impl Caches {
                 && let Some(d) = zones.map.get(&z)
                 && d.expires > now
             {
-                return Some((z, d.clone()));
+                return Some((z, pick(d)));
             }
             first = false;
             let len = usize::from(*wire.get(pos)?);

@@ -130,6 +130,12 @@ pub enum ExchangeError {
     BadResponse,
     #[error("could not resolve the upstream's hostname")]
     Unresolved,
+    /// REQ: UPS-006, DNS-012 (ADR-265) — a recursive lookup that failed after at least one
+    /// server had replied (a lame delegation, the zone's own servers not replying, a loop, the
+    /// lookup's deadline). To the group a failure like any other; to the member's health an
+    /// answer, as a forwarder's SERVFAIL is ([`Outcome::ServFail`]), not the upstream being down.
+    #[error("the lookup failed after servers replied")]
+    Lame,
 }
 
 /// Our advertised EDNS payload toward upstreams (DNS Flag Day 2020).
@@ -958,6 +964,9 @@ impl Upstream {
             Err(ExchangeError::Io(_)) => Outcome::Network,
             Err(ExchangeError::BadResponse) => Outcome::BadResponse,
             Err(ExchangeError::Unresolved) => Outcome::Unresolved,
+            // REQ: UPS-006, DNS-012 (ADR-265) — an answer to the health tracker (no failure in a
+            // row, the latency it took), still an error to the rolling window and to the group.
+            Err(ExchangeError::Lame) => Outcome::ServFail,
         };
         // A failure that is no answer counts as the whole timeout (a dead upstream sorts behind
         // slow ones); a SERVFAIL or REFUSED came back in the time it took (review 03-04).
@@ -1106,13 +1115,27 @@ impl Upstream {
                 let whole = budget.saturating_mul(2).saturating_add(timeout);
                 timed(tokio::time::timeout(whole, d.exchange(query, timeout, budget)).await)?
             }
-            Transport::Recursive(r) => tokio::time::timeout(timeout, r.answer(query))
-                .await
-                .map_err(|_| ExchangeError::Timeout)?
-                .map_err(|e| {
-                    tracing::debug!(error = %e, "recursion failed");
-                    ExchangeError::BadResponse
-                })?,
+            // REQ: UPS-006, DNS-012 (ADR-265) — the lookup has the deadline of this attempt, as
+            // its own (no timer of ours around it): a slow one ends as what it was, saying
+            // whether anything replied, which a timeout of ours can't. A lookup that begins at a
+            // cached zone cut keeps a tenth of the time, at most 250 ms, to ask the cut's parent
+            // if nothing has replied by then (the recursor's doing). A lookup in which nothing
+            // replied is the upstream being down (a timeout, as before; any other error, a bad
+            // response, as before); one in which something did is `Lame`, an answer to the
+            // health tracker. Only the failure path looks at the error.
+            Transport::Recursive(r) => match r.answer_within(query, timeout).await {
+                Ok(resp) => resp,
+                Err(e) => {
+                    tracing::debug!(error = %e, replied = e.replied(), "recursion failed");
+                    return Err(match e {
+                        wayline_recursor::Error::Deadline { replied: false } => {
+                            ExchangeError::Timeout
+                        }
+                        e if e.replied() => ExchangeError::Lame,
+                        _ => ExchangeError::BadResponse,
+                    });
+                }
+            },
         };
         Ok(resp)
     }

@@ -5,12 +5,12 @@
 #![allow(clippy::unwrap_used)]
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use wayline_proto::{HEADER_LEN, NameBuf, rcode, read_name, rtype};
-use wayline_recursor::{Recursor, Settings};
+use wayline_recursor::{Error, Recursor, Settings};
 use tokio::net::UdpSocket;
 
 /// A zone: its records, its delegations (child, server name, glue), and quirks.
@@ -35,6 +35,9 @@ struct Zone {
     spoof: bool,
     /// Milliseconds to wait before answering (changeable while running).
     delay_ms: Option<Arc<AtomicU64>>,
+    /// While true the server reads and logs every question and says nothing (changeable while
+    /// running). Unlike a long `delay_ms`, it goes on reading, so a second question to it is seen.
+    mute: Option<Arc<AtomicBool>>,
 }
 
 fn wire(name: &str) -> Vec<u8> {
@@ -190,6 +193,9 @@ async fn serve(ip: u8, port: u16, z: Zone, log: Log) {
                     })
                     .collect();
                 log.lock().unwrap().push((ip, raw));
+            }
+            if z.mute.as_ref().is_some_and(|m| m.load(Ordering::Relaxed)) {
+                continue;
             }
             if let Some(d) = &z.delay_ms {
                 let ms = d.load(Ordering::Relaxed);
@@ -790,4 +796,394 @@ async fn dns_022_stub_probe_servfail_is_down() {
     assert_eq!(Recursor::new(s.clone()).probe_stub().await, Some(false));
     s.stubs[0].servers = vec![IpAddr::from([127, 0, 0, 11]), IpAddr::from([127, 0, 0, 13])];
     assert_eq!(Recursor::new(s).probe_stub().await, Some(true));
+}
+
+/// REQ: DNS-012, UPS-006 (ADR-265) — what a failed lookup says about whether anything replied.
+/// A lookup that failed after at least one server replied is `Lame` (replied): the servers of the
+/// name's zone gave replies that were no use (SERVFAIL, REFUSED, a referral back up; also through a
+/// minimized question's fall back to the full name), or none in time or at all after the parent
+/// replied (also for the second name of a zone, which starts at the cut the first one learned), or
+/// the delegation has no server address to ask. A lookup in which nothing replied at all (the root
+/// is not there) is `NoServer`. A zone with one lame and one good server resolves.
+#[tokio::test]
+async fn dns_012_lame_answers_and_no_answer_at_all_are_told_apart() {
+    let slow = Arc::new(AtomicU64::new(10_000));
+    let (s, _) = tree(|z| {
+        z[1].1.cuts.extend([
+            ("servfail.com", "ns.servfail.com", Some([127, 0, 0, 8])),
+            ("refuse.com", "ns.refuse.com", Some([127, 0, 0, 9])),
+            // Nothing listens on .10.
+            ("dead.com", "ns.dead.com", Some([127, 0, 0, 10])),
+            ("slow.com", "ns.slow.com", Some([127, 0, 0, 12])),
+            ("mixed.com", "ns1.mixed.com", Some([127, 0, 0, 8])),
+            ("mixed.com", "ns2.mixed.com", Some([127, 0, 0, 11])),
+            // A server name that resolves to nothing: no address to ask.
+            ("noaddr.com", "ns.nowhere.invalid", None),
+        ]);
+        z.push((
+            8,
+            Zone {
+                origin: "servfail.com",
+                servfail: true,
+                ..Zone::default()
+            },
+        ));
+        z.push((
+            9,
+            Zone {
+                origin: "refuse.com",
+                refuse: true,
+                ..Zone::default()
+            },
+        ));
+        z.push((
+            11,
+            Zone {
+                origin: "mixed.com",
+                records: vec![("www.mixed.com", rtype::A, a([10, 0, 0, 11]))],
+                ..Zone::default()
+            },
+        ));
+        // Answers, but long after the server timeout: no reply in time.
+        z.push((
+            12,
+            Zone {
+                origin: "slow.com",
+                delay_ms: Some(Arc::clone(&slow)),
+                ..Zone::default()
+            },
+        ));
+    })
+    .await;
+    let r = Recursor::new(s.clone());
+    let fails = |n: &'static str| {
+        let r = &r;
+        async move { r.resolve(name(n), rtype::A, false).await.unwrap_err() }
+    };
+    // Replied, uselessly: the lame server of `lame.com` refers back to the root.
+    for n in [
+        "www.lame.com",
+        "www.servfail.com",
+        "www.refuse.com",
+        // Two labels below the zone: the minimized question gets the lame answer, then the
+        // full name does.
+        "a.b.servfail.com",
+    ] {
+        let e = fails(n).await;
+        assert!(matches!(e, Error::Lame(_)), "{n}: {e:?}");
+        assert!(e.replied(), "{n}: {e:?}");
+    }
+    // The zone's servers never reply, after the root and `com` did: the first name learns the cut,
+    // the next ones start at it, and only the parent can say that something replied.
+    for n in [
+        "www.dead.com",
+        "www.slow.com",
+        "www2.dead.com",
+        "www3.dead.com",
+        "www2.slow.com",
+    ] {
+        let e = fails(n).await;
+        assert!(matches!(e, Error::Lame(_)), "{n}: {e:?}");
+        assert!(e.replied(), "{n}: {e:?}");
+    }
+    // A delegation whose server name has no address.
+    for n in ["www.noaddr.com", "www2.noaddr.com"] {
+        let e = fails(n).await;
+        assert!(matches!(e, Error::Lame(_)), "{n}: {e:?}");
+        assert!(e.replied(), "{n}: {e:?}");
+    }
+    // One lame server, one good one: the walk goes on to the good one.
+    let res = r
+        .resolve(name("www.mixed.com"), rtype::A, false)
+        .await
+        .unwrap();
+    assert_eq!(addrs(&res), vec![IpAddr::from([10, 0, 0, 11])]);
+
+    // Nothing replies at all: the only root has nothing listening.
+    let dark = Recursor::new(Settings {
+        roots: vec![IpAddr::V4(Ipv4Addr::new(127, 0, 0, 13))],
+        ..s.clone()
+    });
+    for n in ["www.example.com", "www.dead.com"] {
+        let e = dark.resolve(name(n), rtype::A, false).await.unwrap_err();
+        assert!(matches!(e, Error::NoServer(_)), "{n}: {e:?}");
+        assert!(!e.replied(), "{n}: {e:?}");
+    }
+}
+
+/// REQ: DNS-012, UPS-006 (ADR-265) — a loop (an endless chain of aliases) ends at the limit after
+/// the servers replied for every link: `Limit`, and replied.
+#[tokio::test]
+async fn dns_012_a_loop_ends_at_the_limit_and_counts_as_replied() {
+    let (s, _) = tree(|z| {
+        z[2].1.records.extend([
+            ("loop1.example.com", rtype::CNAME, wire("loop2.example.com")),
+            ("loop2.example.com", rtype::CNAME, wire("loop1.example.com")),
+        ]);
+    })
+    .await;
+    let r = Recursor::new(s);
+    let e = r
+        .resolve(name("loop1.example.com"), rtype::A, false)
+        .await
+        .unwrap_err();
+    assert_eq!(e, Error::Limit { replied: true }, "{e:?}");
+    assert!(e.replied(), "{e:?}");
+}
+
+/// REQ: DNS-012, UPS-006 (ADR-265) — a lookup with a deadline of its own ends at it with
+/// `Deadline`, which says whether anything had replied by then: the root and `com` did, then the
+/// zone's server was too slow (replied); and the only root is a server too slow to reply (not
+/// replied). A deadline far enough away changes nothing.
+#[tokio::test]
+async fn dns_012_the_lookups_own_deadline_says_whether_anything_replied() {
+    let slow = Arc::new(AtomicU64::new(10_000));
+    let (s, _) = tree(|z| {
+        z[1].1
+            .cuts
+            .push(("slow.com", "ns.slow.com", Some([127, 0, 0, 12])));
+        z.push((
+            12,
+            Zone {
+                origin: "slow.com",
+                delay_ms: Some(Arc::clone(&slow)),
+                ..Zone::default()
+            },
+        ));
+    })
+    .await;
+    let soon = Duration::from_millis(100);
+
+    let r = Recursor::new(s.clone());
+    let e = r
+        .answer_within(&client_query("www.slow.com"), soon)
+        .await
+        .unwrap_err();
+    assert_eq!(e, Error::Deadline { replied: true });
+    assert!(e.replied());
+
+    // A lookup from the root has no parent to ask and has all of its time.
+    let slow_root = Recursor::new(Settings {
+        roots: vec![IpAddr::V4(Ipv4Addr::new(127, 0, 0, 12))],
+        ..s.clone()
+    });
+    let t0 = Instant::now();
+    let e = slow_root
+        .answer_within(&client_query("www.slow.com"), soon)
+        .await
+        .unwrap_err();
+    assert!(t0.elapsed() >= soon, "all of the time: {:?}", t0.elapsed());
+    assert_eq!(e, Error::Deadline { replied: false });
+    assert!(!e.replied());
+
+    let r = Recursor::new(s);
+    let resp = r
+        .answer_within(&client_query("www.example.com"), Duration::from_secs(5))
+        .await
+        .unwrap();
+    assert_eq!(wayline_proto::summarize(&resp).unwrap().answers, 1);
+}
+
+/// A client's query for `n`, A, in wire format.
+fn client_query(n: &str) -> Vec<u8> {
+    let mut q = [0u8; 512];
+    let len =
+        wayline_proto::build_query(&mut q, 0x1234, &name(n), rtype::A, 1, true, None).unwrap();
+    q[..len].to_vec()
+}
+
+/// REQ: DNS-012, UPS-006 (ADR-265) — a lookup that begins at a cached zone cut whose servers (three
+/// of them, asked one after another) say nothing runs out of its time inside the cut's servers. It
+/// keeps a tenth of its time (here 50 ms of 500) to ask the cut's parent once: a reply there says
+/// that something replied (`Deadline { replied: true }`), the parent's silence too says that
+/// nothing did (`replied: false`, the network is gone). The whole is no longer than the time
+/// given, and the parent is asked exactly once either way (a muted parent reads and counts every
+/// question).
+#[tokio::test]
+async fn dns_012_a_lookup_from_a_cached_cut_keeps_time_to_ask_the_parent() {
+    let slow = Arc::new(AtomicU64::new(10_000));
+    let parents = Arc::new(AtomicBool::new(false));
+    let (s, log) = tree(|z| {
+        z[0].1.mute = Some(Arc::clone(&parents));
+        z[1].1.mute = Some(Arc::clone(&parents));
+        z[1].1.cuts.extend([
+            ("slow.com", "ns1.slow.com", Some([127, 0, 0, 12])),
+            ("slow.com", "ns2.slow.com", Some([127, 0, 0, 14])),
+            ("slow.com", "ns3.slow.com", Some([127, 0, 0, 15])),
+        ]);
+        for ip in [12, 14, 15] {
+            z.push((
+                ip,
+                Zone {
+                    origin: "slow.com",
+                    delay_ms: Some(Arc::clone(&slow)),
+                    ..Zone::default()
+                },
+            ));
+        }
+    })
+    .await;
+    let r = Recursor::new(s);
+    let within = Duration::from_millis(500);
+
+    // The first name learns the cut (and fails: its servers never reply, the root and `com` did).
+    let e = r
+        .resolve(name("www.slow.com"), rtype::A, false)
+        .await
+        .unwrap_err();
+    assert!(matches!(e, Error::Lame(_)), "{e:?}");
+
+    // The next ones begin at it, and are out of time before the third server has had its turn.
+    for n in ["www2.slow.com", "www3.slow.com"] {
+        log.lock().unwrap().clear();
+        let t0 = Instant::now();
+        let e = r.answer_within(&client_query(n), within).await.unwrap_err();
+        assert_eq!(e, Error::Deadline { replied: true }, "{n}");
+        assert!(
+            t0.elapsed() < within + Duration::from_millis(150),
+            "{n}: within the time given: {:?}",
+            t0.elapsed()
+        );
+        assert_eq!(parent_questions(&log), 1, "{n}: the parent, once");
+    }
+
+    // The network goes away: the parent says nothing either.
+    parents.store(true, Ordering::Relaxed);
+    log.lock().unwrap().clear();
+    let t0 = Instant::now();
+    let e = r
+        .answer_within(&client_query("www4.slow.com"), within)
+        .await
+        .unwrap_err();
+    assert_eq!(e, Error::Deadline { replied: false });
+    assert!(
+        t0.elapsed() >= within && t0.elapsed() < within + Duration::from_millis(150),
+        "all of the time given, no more: {:?}",
+        t0.elapsed()
+    );
+    assert_eq!(parent_questions(&log), 1, "www4: the silent parent, once");
+}
+
+/// The questions `com`'s server (the parent of the cuts below it, 127.0.0.3) has been asked.
+fn parent_questions(log: &Log) -> usize {
+    log.lock()
+        .unwrap()
+        .iter()
+        .filter(|(ip, _)| *ip == 3)
+        .count()
+}
+
+/// REQ: DNS-012, UPS-006 (ADR-265) — the cut's parent is asked once for one failing lookup, however
+/// the lookup ends: with the cut's one silent server failing before the time is out, the parent
+/// that replies is asked once (and the lookup, with something heard, is `Lame`); the parent that is
+/// silent too is asked once even when the lookup's own time runs out while that question is still
+/// out (it is not asked again in the grace).
+#[tokio::test]
+async fn dns_012_the_parent_is_asked_once_for_one_failing_lookup() {
+    let slow = Arc::new(AtomicU64::new(10_000));
+    let parents = Arc::new(AtomicBool::new(false));
+    let (s, log) = tree(|z| {
+        z[0].1.mute = Some(Arc::clone(&parents));
+        z[1].1.mute = Some(Arc::clone(&parents));
+        z[1].1
+            .cuts
+            .push(("slow.com", "ns.slow.com", Some([127, 0, 0, 12])));
+        z.push((
+            12,
+            Zone {
+                origin: "slow.com",
+                delay_ms: Some(Arc::clone(&slow)),
+                ..Zone::default()
+            },
+        ));
+    })
+    .await;
+    let r = Recursor::new(s);
+
+    // The first name learns the cut.
+    let e = r
+        .resolve(name("www.slow.com"), rtype::A, false)
+        .await
+        .unwrap_err();
+    assert!(matches!(e, Error::Lame(_)), "{e:?}");
+
+    // The server fails after 300 ms, well before the time is out (2 s): the parent replies.
+    log.lock().unwrap().clear();
+    let e = r
+        .answer_within(&client_query("www2.slow.com"), Duration::from_secs(2))
+        .await
+        .unwrap_err();
+    assert!(matches!(e, Error::Lame(_)), "{e:?}");
+    assert_eq!(parent_questions(&log), 1, "www2: the parent, once");
+
+    // The parent is silent: the server fails at 300 ms, that question is still out when the lookup's
+    // time (450 ms of 500, less the grace) runs out, and the grace does not ask it again.
+    parents.store(true, Ordering::Relaxed);
+    log.lock().unwrap().clear();
+    let e = r
+        .answer_within(&client_query("www3.slow.com"), Duration::from_millis(500))
+        .await
+        .unwrap_err();
+    assert_eq!(e, Error::Deadline { replied: false });
+    assert_eq!(parent_questions(&log), 1, "www3: the silent parent, once");
+}
+
+/// REQ: DNS-022, UPS-006, DNS-012 (ADR-265) — a stub zone's servers are the ones the operator
+/// chose, and their silence is the upstream being down: a lookup that starts at a stub zone (the
+/// public cut of `example.com` above it cached or not) keeps no time for asking a parent and has
+/// all of its time, asks nobody but the stub's servers, and nothing replied.
+#[tokio::test]
+async fn dns_022_a_stub_zones_silent_servers_have_all_the_time_and_no_parent_question() {
+    let muted = Arc::new(AtomicBool::new(true));
+    let (mut s, log) = tree(|z| {
+        for ip in [12, 14] {
+            z.push((
+                ip,
+                Zone {
+                    origin: "corp.example.com",
+                    mute: Some(Arc::clone(&muted)),
+                    ..Zone::default()
+                },
+            ));
+        }
+    })
+    .await;
+    s.stubs = vec![wayline_recursor::Stub {
+        zone: name("corp.example.com"),
+        servers: vec![IpAddr::from([127, 0, 0, 12]), IpAddr::from([127, 0, 0, 14])],
+    }];
+    let r = Recursor::new(s);
+    // The public cut of `example.com` is cached, above the stub zone.
+    r.resolve(name("www.example.com"), rtype::A, false)
+        .await
+        .unwrap();
+    log.lock().unwrap().clear();
+
+    // Two silent servers at 300 ms each against 500 ms: the lookup runs to the end of its time.
+    let within = Duration::from_millis(500);
+    let t0 = Instant::now();
+    let e = r
+        .answer_within(&client_query("www.corp.example.com"), within)
+        .await
+        .unwrap_err();
+    assert_eq!(e, Error::Deadline { replied: false });
+    assert!(
+        t0.elapsed() >= within,
+        "all of the time, nothing kept back: {:?}",
+        t0.elapsed()
+    );
+
+    // The same, ended by the servers' own timeouts: nothing replied, no parent to ask.
+    let e = r
+        .resolve(name("www2.corp.example.com"), rtype::A, false)
+        .await
+        .unwrap_err();
+    assert!(matches!(e, Error::NoServer(_)), "{e:?}");
+    assert!(!e.replied(), "{e:?}");
+
+    let seen = log.lock().unwrap().clone();
+    assert!(
+        !seen.is_empty() && seen.iter().all(|(ip, _)| *ip == 12 || *ip == 14),
+        "only the stub's servers were asked, no parent question: {seen:?}"
+    );
 }
