@@ -334,6 +334,70 @@ async fn ups_005_parallel_races_and_first_answer_wins() {
     );
 }
 
+/// REQ: UPS-005, UPS-006 (ADR-013) — `failover` hedges like every strategy: a first member that
+/// has not answered within its hedge delay (100 ms until it has a measured time) is not waited
+/// for until its attempt timeout; the second member is asked as well and its answer wins, so it
+/// sees a name the first member is only slow on.
+///
+/// What tells a hedge from a hand-over after a failure, without a clock: the first member never
+/// answers and its attempt may run for a second (its `timeout_ms`, at the 1 s cap), so when the
+/// query returns that attempt is still out and nothing has been recorded against the member. After
+/// a failure the member's timeout would be recorded before the second member was asked.
+#[tokio::test]
+async fn ups_005_a_failover_group_hedges_a_slow_first_member_to_the_second() {
+    let silent_addr = fake(Fake::Blackhole).await;
+    let first = {
+        let ep = Endpoint::parse(&format!("udp://{silent_addr}")).unwrap();
+        Arc::new(Upstream::new(1, "u1".to_string(), ep, Duration::from_secs(1), 1).unwrap())
+    };
+    let second = upstream(
+        2,
+        fake(Fake::Healthy {
+            tag: 2,
+            delay: Duration::ZERO,
+        })
+        .await,
+        1,
+    );
+    assert_eq!(
+        first.hedge_delay(),
+        Duration::from_millis(100),
+        "no measured time yet: the hedge delay is 100 ms"
+    );
+    assert_eq!(first.attempt_timeout(), Duration::from_secs(1));
+
+    let g = Group::new(
+        "hedged",
+        vec![Arc::clone(&first), Arc::clone(&second)],
+        Strategy::Failover,
+    );
+    let ans = g
+        .resolve(question("x.example"), Duration::from_secs(2))
+        .await
+        .unwrap();
+    assert_eq!(summarize(&ans.bytes).unwrap().rcode, rcode::NOERROR);
+    assert_eq!(ans.upstream_id, 2, "the hedge to the second member won");
+    assert_eq!(answer_tag(&ans.bytes), 2);
+    assert_eq!(
+        ans.attempts, 2,
+        "the first member was asked, then the second"
+    );
+    assert_eq!(
+        first.health.snapshot().requests,
+        0,
+        "the first member's attempt was still out, not failed, when the second answered"
+    );
+
+    // The first member's attempt finishes in the background and is recorded then.
+    wait_until("the first member's attempt is recorded", 5, || {
+        first.health.snapshot().requests == 1
+    })
+    .await;
+    assert_eq!(timeouts_of(&first), 1);
+    assert_eq!(first.health.snapshot().breaker, Breaker::Closed);
+    assert_eq!(second.health.snapshot().breaker, Breaker::Closed);
+}
+
 #[tokio::test]
 async fn ups_006_servfail_retries_next_member_and_is_kept_as_fallback() {
     let bad = upstream(1, fake(Fake::ServFail).await, 1);
