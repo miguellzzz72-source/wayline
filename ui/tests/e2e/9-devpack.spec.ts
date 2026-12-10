@@ -461,6 +461,27 @@ test('api_013 signing out at the provider leaves for it with a pack in use', asy
   }
 });
 
+test('api_013 the automatic start of the sign-in leaves for the provider once with a pack in use', async ({ browser }) => {
+  // REQ: API-004 (issue #193, ADR-263), API-013 (ADR-190) — the sign-in page that goes to the provider by itself is a
+  // page that leaves: the pack's code never also reloads it, so the provider is asked once. The server has the option off
+  // and no provider, so the answer of `GET /auth/status` and the provider's page are made up.
+  const s = await fresh(browser, { signedOut: true });
+  await storePack(s.page, FR_TEXT);
+  const hits: string[] = [];
+  await s.page.route('**/api/v1/auth/status', (r) =>
+    r.fulfill({ json: { setupRequired: false, authenticated: false, localLogin: false, passwordLoginRestricted: true, oidc: [{ id: 'kc', name: 'Keycloak', autoStart: true }] } }),
+  );
+  await s.page.route('**/api/v1/auth/oidc/*/start*', (r) => {
+    hits.push(new URL(r.request().url()).pathname);
+    return r.fulfill({ status: 200, contentType: 'text/html', body: '<!doctype html><title>Provider</title><h1>Provider sign-in</h1>' });
+  });
+  await s.page.goto('/');
+  await expect(s.page.getByRole('heading', { name: 'Provider sign-in' })).toBeVisible({ timeout: 15_000 });
+  await s.page.waitForTimeout(1000);
+  expect(hits, 'the provider is asked once').toEqual(['/api/v1/auth/oidc/kc/start']);
+  await done(s);
+});
+
 test('api_013 back after signing out at the provider never shows the pack', async () => {
   // REQ: API-004 — the page that leaves for the provider's sign-out is not reloaded on its way out. Back from the
   // provider's page returns to it, and the browser may show it again as it was, from its back-forward cache: it must

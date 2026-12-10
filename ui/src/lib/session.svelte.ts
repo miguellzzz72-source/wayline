@@ -1,6 +1,7 @@
 // Who is signed in. Loaded from GET /auth/status on start and after sign-in/out.
 
 import { api, setCsrf, whenSignedOut, type S } from './api';
+import { clearHeld, markHeld } from './autostart';
 import { devpack } from './i18n/devpack';
 
 export const session = $state({
@@ -21,6 +22,9 @@ export async function refreshSession() {
     const s = await api.status();
     session.setupRequired = s.setupRequired;
     session.user = s.user ?? null;
+    // REQ: API-004 (issue #193, ADR-263) — signed in: the hold a sign-out left on the automatic start ends. (The mark
+    // of the last automatic start is not cleared here: see `lib/autostart.ts`.)
+    if (session.user) clearHeld();
     session.oidc = s.oidc;
     session.localLogin = s.localLogin;
     // An older server doesn't send it: it reads as "not restricted", as before.
@@ -39,6 +43,7 @@ export function signedIn(r: S['LoginResponse']) {
   setCsrf(r.csrfToken);
   session.user = r.user;
   session.setupRequired = false;
+  clearHeld();
 }
 
 let out: Promise<void> | undefined;
@@ -51,6 +56,9 @@ export function signOut() {
 
 async function leave() {
   let next: string | undefined;
+  // REQ: API-004 (issue #193, ADR-263) — a deliberate sign-out: the sign-in page waits for a click from now on, in every
+  // tab, until the next sign-in. Set first, so that a sign-out that fails (the server unreachable) holds it too.
+  markHeld();
   // REQ: API-013 (ADR-190) — a sign-out under way: a test pack's code reloads no page until the answer says whether
   // the page leaves for the provider.
   devpack.leaving = true;

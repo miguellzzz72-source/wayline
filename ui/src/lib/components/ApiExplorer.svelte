@@ -6,6 +6,7 @@
 <script lang="ts">
   import { onDestroy } from 'svelte';
   import { getCsrf } from '../api';
+  import { markHeld } from '../autostart';
   import { num } from '../format';
   import { session } from '../session.svelte';
   import { tr } from '../i18n';
@@ -330,6 +331,10 @@
       const csrf = getCsrf();
       if (csrf) headers['x-csrf-token'] = csrf;
     }
+
+    // REQ: API-004 (issue #193, ADR-263) — a live sign-out of this browser's session from here is a deliberate one too
+    // (it does not go through `signOut()`): the sign-in page then waits for a click, as after the Sign out button.
+    if (op.path === '/api/v1/auth/logout' && authMode === 'session') markHeld();
 
     const started = performance.now();
     try {
