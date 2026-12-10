@@ -231,7 +231,11 @@ pub fn required(method: &Method, path: &str) -> Need {
             | "/api/v1/alerts"
             | "/api/v1/forwards"
             | "/api/v1/rules"
-            | "/api/v1/config/entries" => {
+            | "/api/v1/config/entries"
+            // REQ: API-014 (ADR-268) — the settings made by hand, as a file: the same reading as
+            // the entries above, but the route itself needs the operator role (and no group
+            // restriction: `group_aware` doesn't list it).
+            | "/api/v1/settings/export" => {
                 return Need::Scope("config:read");
             }
             // REQ: OBS-034 — a device's names bin by bin reads like its query log.
@@ -711,6 +715,37 @@ mod tests {
             Scope("config:write:rules")
         );
         assert_eq!(required(&Method::PUT, "/api/v1/rules"), Forbidden);
+    }
+
+    /// REQ: API-014, AGT-004 (ADR-268) — the settings export is read with `config:read` and no
+    /// other scope, by GET only; nothing else on the path is mapped (so the narrow scopes, the lease
+    /// push and the upgrade, don't reach it), and a token restricted to a group is refused.
+    #[test]
+    fn api_014_the_settings_export_needs_config_read_and_a_get() {
+        use Need::{Forbidden, Scope};
+        assert_eq!(
+            required(&Method::GET, "/api/v1/settings/export"),
+            Scope("config:read")
+        );
+        assert_eq!(
+            required(&Method::GET, "/api/v1/settings/export/"),
+            Scope("config:read")
+        );
+        for m in [Method::POST, Method::PUT, Method::DELETE, Method::PATCH] {
+            assert_eq!(required(&m, "/api/v1/settings/export"), Forbidden, "{m}");
+        }
+        for p in [
+            "/api/v1/settings",
+            "/api/v1/settings/import",
+            "/api/v1/settings/export/all",
+        ] {
+            assert_eq!(required(&Method::GET, p), Forbidden, "{p}");
+            assert_eq!(required(&Method::POST, p), Forbidden, "{p}");
+        }
+        assert!(
+            !group_aware(&Method::GET, "/api/v1/settings/export"),
+            "a token restricted to a group can't export every device"
+        );
     }
 
     /// REQ: T8.2, API-010, AGT-004 (ADR-248) — the lease push has a scope of its own, `dhcp:push`:

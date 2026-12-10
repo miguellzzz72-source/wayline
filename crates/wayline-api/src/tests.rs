@@ -378,6 +378,92 @@ impl Backend for Fake {
             b"TTBK".to_vec(),
         ))
     }
+    /// REQ: API-014 — what the route passes on: the kinds, as one line the tests read back.
+    fn settings_export(&self, kinds: &[String]) -> Result<crate::model::SettingsExport, Problem> {
+        self.seen
+            .lock()
+            .unwrap()
+            .push(format!("settings_export {}", kinds.join("|")));
+        if kinds.iter().any(|k| k == "bad") {
+            return Err(Problem::invalid("`bad` isn't a kind of setting"));
+        }
+        if kinds.iter().any(|k| k == "replica") {
+            return Err(Problem::new(
+                crate::problem::Code::Conflict,
+                "this node is a cluster replica",
+            )
+            .hint("export the settings on the primary"));
+        }
+        let kinds = if kinds.is_empty() {
+            vec!["client".to_owned(), "record".to_owned()]
+        } else {
+            kinds.to_vec()
+        };
+        Ok(crate::model::SettingsExport {
+            text: "# fake settings file
+[wayline_settings]
+format = 1
+"
+            .into(),
+            kinds,
+            exported: BTreeMap::from([("client".to_owned(), 2), ("record".to_owned(), 1)]),
+            left_out: BTreeMap::from([("file".to_owned(), 1)]),
+        })
+    }
+    /// REQ: API-014 — what the import route passes on, as one line the tests read back, and a canned
+    /// answer: a text with `REPLICA` in it is refused as a replica refuses, one with
+    /// `SAVED-NOT-APPLIED` is stored and not applied.
+    fn settings_import(
+        &self,
+        req: crate::model::SettingsImportRequest,
+    ) -> BoxFuture<Result<crate::model::SettingsImport, Problem>> {
+        self.seen.lock().unwrap().push(format!(
+            "settings_import apply={} expect={:?} kinds={} by={}",
+            req.apply,
+            req.expect,
+            req.kinds.join("|"),
+            req.by
+        ));
+        let saved = req.text.contains("SAVED-NOT-APPLIED");
+        let replica = req.text.contains("REPLICA");
+        Box::pin(async move {
+            if replica {
+                return Err(Problem::new(
+                    crate::problem::Code::Conflict,
+                    "this node is a cluster replica: its configuration comes from the primary",
+                )
+                .hint("make this change on the primary"));
+            }
+            let entry = |kind: &str, name: &str, outcome: &str| crate::model::SettingsImportEntry {
+                kind: kind.to_owned(),
+                name: name.to_owned(),
+                outcome: outcome.to_owned(),
+                origin: None,
+                reason: None,
+                fields: Vec::new(),
+                warnings: Vec::new(),
+            };
+            Ok(crate::model::SettingsImport {
+                dry_run: !req.apply,
+                applied: req.apply && !saved,
+                saved: req.apply && saved,
+                config_version: if req.apply { 8 } else { 7 },
+                format: 1,
+                from: "0.11.0".to_owned(),
+                kinds: vec!["client".to_owned(), "group".to_owned()],
+                summary: BTreeMap::from([("add".to_owned(), 2), ("conflict".to_owned(), 1)]),
+                entries: vec![
+                    entry("group", "kids", "add"),
+                    entry("client", "tv", "add"),
+                    entry("client", "old", "conflict"),
+                ],
+                impact: "Would add 2 entries".to_owned(),
+                recent_queries: 0,
+                warnings: Vec::new(),
+                keep_in_git: None,
+            })
+        })
+    }
     fn support_package(
         &self,
         req: &crate::model::SupportPackageRequest,
@@ -1932,8 +2018,9 @@ async fn api_001_openapi_is_served_and_documents_every_route() {
     // /nodes/{id}/update; 120 with FLT-004's /lists/{name}/check and /lists/{name}/refresh.
     // 121 with OBS-045's /health/overview; 123 with DNS-001 (ADR-236)'s /system/interfaces and
     // /listen-interfaces/default.
-    // 124 with API-002's /presets/lists; 125 with OPS-004 (ADR-240)'s /outbound-proxy/default.
-    assert_eq!(paths.len(), 125);
+    // 124 with API-002's /presets/lists; 125 with OPS-004 (ADR-240)'s /outbound-proxy/default;
+    // 126 with API-014 (ADR-268)'s /settings/export; 127 with its /settings/import.
+    assert_eq!(paths.len(), 127);
     for (path, ops) in paths {
         for (method, op) in ops.as_object().unwrap() {
             // AGT-001: every operation has a summary and a description for agents.
@@ -6205,4 +6292,705 @@ async fn api_002_a_plan_shows_its_write_without_the_credentials() {
         kept.is_some_and(|p| p.body.is_some_and(|b| b.to_string().contains("SECRET1"))),
         "the stored plan is not changed"
     );
+}
+
+// ---- API-014 (ADR-268; GitHub issue #196): the settings export route.
+
+/// A bearer token of a new user of `role`; `scope` is the token's scope word (`read`, `write`,
+/// `admin`).
+fn user_bearer(app: &TestApp, name: &str, role: auth::Role, scope: &str) -> String {
+    let u = app
+        .auth
+        .create_user(name, "a long enough password", role, false, NOW)
+        .unwrap();
+    let (id, secret) = (auth::crypto::random_id(), auth::crypto::random_secret());
+    app.auth
+        .state()
+        .create_token(
+            &id,
+            u.id,
+            name,
+            &auth::crypto::secret_hash(&secret),
+            scope,
+            None,
+            NOW,
+        )
+        .unwrap();
+    format!("tt_{id}_{secret}")
+}
+
+/// A GET as `bearer`, with the body as text (the export is TOML, not JSON).
+async fn text_get(
+    app: &TestApp,
+    uri: &str,
+    bearer: &str,
+) -> (StatusCode, axum::http::HeaderMap, String) {
+    let req = Request::get(uri)
+        .header("authorization", format!("Bearer {bearer}"))
+        .body(Body::empty())
+        .unwrap();
+    let resp = app.router.clone().oneshot(req).await.unwrap();
+    let (status, headers) = (resp.status(), resp.headers().clone());
+    let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
+        .await
+        .unwrap();
+    (
+        status,
+        headers,
+        String::from_utf8_lossy(&bytes).into_owned(),
+    )
+}
+
+/// REQ: API-014 (review condition 3) — the export names every device with its MAC address and
+/// client ID in one call, so it needs the operator role: a viewer is refused, an operator and an
+/// administrator get the file as an attachment that is not cached or sniffed.
+#[tokio::test]
+async fn api_014_export_needs_the_operator_role() {
+    let (app, fake) = app();
+    let url = "/api/v1/settings/export";
+    let viewer = user_bearer(&app, "vic", auth::Role::Viewer, "read");
+    let (s, _, body) = text_get(&app, url, &viewer).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{body}");
+    assert!(body.contains("operator"), "{body}");
+    let req = Request::get(url).body(Body::empty()).unwrap();
+    assert_eq!(send(&app, req).await.0, StatusCode::UNAUTHORIZED);
+    assert!(
+        fake.seen
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|l| !l.starts_with("settings_export")),
+        "a refused request never reaches the backend"
+    );
+
+    let operator = user_bearer(&app, "olga", auth::Role::Operator, "write");
+    for bearer in [operator.as_str(), app.bearer.as_str()] {
+        let (s, h, body) = text_get(&app, url, bearer).await;
+        assert_eq!(s, StatusCode::OK, "{body}");
+        assert!(body.contains("[wayline_settings]"), "{body}");
+        let header = |n: &str| h.get(n).and_then(|v| v.to_str().ok()).unwrap_or_default();
+        assert_eq!(header("content-type"), "application/toml");
+        assert_eq!(header("cache-control"), "no-store");
+        assert_eq!(header("x-content-type-options"), "nosniff");
+        let disposition = header("content-disposition");
+        assert!(
+            disposition.starts_with("attachment; filename=\"wayline-settings-2026-")
+                && disposition.ends_with(".toml\""),
+            "{disposition}"
+        );
+    }
+}
+
+/// REQ: API-014, AGT-004 (review condition 3) — a new GET is forbidden to agent tokens until the
+/// scope table says otherwise: it says `config:read`. The route stays behind the operator role, so
+/// the token must also hold a write scope (its role is what its scopes need), and a token restricted
+/// to a group is refused, since the file names every device.
+#[tokio::test]
+async fn api_014_agents_need_config_read_an_operator_role_and_no_group_restriction() {
+    let (app, fake) = app();
+    let url = "/api/v1/settings/export";
+    let analytics = agent_token(&app, "a-analytics", &["analytics:read"]).await;
+    let reader = agent_token(&app, "a-reader", &["config:read"]).await;
+    let writer_only = agent_token(&app, "a-writer", &["config:write:rules"]).await;
+    let both = agent_token(&app, "a-both", &["config:read", "config:write:rules"]).await;
+    let (s, _, v) = text_get(&app, url, &analytics).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "no config:read: {v}");
+    assert!(v.contains("config:read"), "{v}");
+    let (s, _, v) = text_get(&app, url, &writer_only).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "no config:read: {v}");
+    let (s, _, v) = text_get(&app, url, &reader).await;
+    assert_eq!(
+        s,
+        StatusCode::FORBIDDEN,
+        "a read-only token has the viewer role: {v}"
+    );
+    assert!(v.contains("operator"), "{v}");
+    assert!(
+        fake.seen
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|l| !l.starts_with("settings_export")),
+        "none of those reached the backend"
+    );
+    let (s, _, v) = text_get(&app, url, &both).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+
+    let body = serde_json::json!({"name": "kids-helper", "kind": "agent", "group": "kids",
+        "scopes": ["config:read", "config:write:clients"]});
+    let (s, _, v) = send(&app, app.signed_in("POST", "/api/v1/tokens", body)).await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    let restricted = v["token"].as_str().unwrap().to_owned();
+    let before = fake.seen.lock().unwrap().len();
+    let (s, _, v) = text_get(&app, url, &restricted).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{v}");
+    assert!(v.contains("restricted to group"), "{v}");
+    assert_eq!(
+        fake.seen.lock().unwrap().len(),
+        before,
+        "a group-restricted token never reaches the backend"
+    );
+    // Switched off with the agents.
+    app.auth.agents().set(false, 120);
+    let (s, _, v) = text_get(&app, url, &both).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{v}");
+    app.auth.agents().set(true, 120);
+}
+
+/// REQ: API-014, API-006 — an export is audited as `settings.export` with the kinds and counts, and
+/// never the file; the kinds the request names reach the backend as a list; what the backend
+/// refuses (a kind the file hasn't, a replica) is the answer.
+#[tokio::test]
+async fn api_014_export_is_audited_with_counts_and_passes_kinds_and_refusals_through() {
+    let (app, fake) = app();
+    let url = "/api/v1/settings/export";
+    let (s, _, body) = text_get(
+        &app,
+        &format!("{url}?kinds=client,%20record,,rule"),
+        &app.bearer,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    assert_eq!(
+        fake.seen.lock().unwrap().last().map(String::as_str),
+        Some("settings_export client|record|rule")
+    );
+    let (s, _, _) = text_get(&app, url, &app.bearer).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(
+        fake.seen.lock().unwrap().last().map(String::as_str),
+        Some("settings_export "),
+        "no kinds: the backend's default"
+    );
+    let audit = |app: &TestApp| {
+        app.auth
+            .state()
+            .audit_page(None, 10, Some("settings.export"), None)
+            .unwrap()
+    };
+    let rows = audit(&app);
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    let mut targets: Vec<&str> = rows.iter().map(|r| r.target.as_str()).collect();
+    targets.sort_unstable();
+    assert_eq!(targets, ["client,record", "client,record,rule"]);
+    let row = rows.iter().find(|r| r.target == "client,record").unwrap();
+    let detail: serde_json::Value = serde_json::from_str(&row.detail).unwrap();
+    assert_eq!(detail["exported"]["client"], 2, "{detail}");
+    assert_eq!(detail["leftOut"]["file"], 1, "{detail}");
+    assert!(detail["bytes"].as_u64().unwrap() > 0, "{detail}");
+    assert!(
+        rows.iter()
+            .all(|r| !r.detail.contains("fake settings file")),
+        "the file is never in the audit log: {rows:?}"
+    );
+
+    let (s, _, body) = text_get(&app, &format!("{url}?kinds=bad"), &app.bearer).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{body}");
+    assert!(body.contains("invalid_parameter"), "{body}");
+    let (s, _, body) = text_get(&app, &format!("{url}?kinds=replica"), &app.bearer).await;
+    assert_eq!(s, StatusCode::CONFLICT, "{body}");
+    assert_eq!(
+        audit(&app).len(),
+        2,
+        "a refused export is not audited as one"
+    );
+    let many = vec!["client"; 40].join(",");
+    let (s, _, _) = text_get(&app, &format!("{url}?kinds={many}"), &app.bearer).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+}
+
+/// A POST of `text` as `bearer` to the import route (`query` is the part after `?`).
+async fn import_post(
+    app: &TestApp,
+    query: &str,
+    bearer: &str,
+    text: &str,
+    headers: &[(&str, &str)],
+) -> (StatusCode, axum::http::HeaderMap, String) {
+    let mut req = Request::post(format!("/api/v1/settings/import?{query}"))
+        .header("authorization", format!("Bearer {bearer}"))
+        .header("content-type", "text/plain");
+    for (k, v) in headers {
+        req = req.header(*k, *v);
+    }
+    let resp = app
+        .router
+        .clone()
+        .oneshot(req.body(Body::from(text.to_owned())).unwrap())
+        .await
+        .unwrap();
+    let (status, headers) = (resp.status(), resp.headers().clone());
+    let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
+        .await
+        .unwrap();
+    (
+        status,
+        headers,
+        String::from_utf8_lossy(&bytes).into_owned(),
+    )
+}
+
+fn import_calls(fake: &Fake) -> Vec<String> {
+    fake.seen
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|l| l.starts_with("settings_import"))
+        .cloned()
+        .collect()
+}
+
+/// REQ: API-014 (ADR-268, review condition 3) — an import changes the configuration, so it needs the
+/// operator role: a viewer and a stranger are refused before the backend is asked; and with no
+/// parameter it is a preview, which says so, names the version to send back, and stores nothing.
+#[tokio::test]
+async fn api_014_import_needs_the_operator_role_and_is_a_preview_by_default() {
+    let (app, fake) = app();
+    let viewer = user_bearer(&app, "vic", auth::Role::Viewer, "read");
+    let (s, _, body) = import_post(&app, "", &viewer, "x", &[]).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{body}");
+    let req = Request::post("/api/v1/settings/import")
+        .body(Body::from("x"))
+        .unwrap();
+    assert_eq!(send(&app, req).await.0, StatusCode::UNAUTHORIZED);
+    assert!(
+        import_calls(&fake).is_empty(),
+        "a refused request never reaches the backend"
+    );
+
+    let operator = user_bearer(&app, "olga", auth::Role::Operator, "write");
+    let (s, h, body) = import_post(&app, "", &operator, "# a file\n", &[]).await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["dryRun"], true, "{v}");
+    assert_eq!(v["applied"], false, "{v}");
+    assert_eq!(v["configVersion"], 7);
+    assert_eq!(v["entries"][0]["outcome"], "add");
+    assert_eq!(h.get("etag").and_then(|v| v.to_str().ok()), Some("\"7\""));
+    assert_eq!(
+        import_calls(&fake),
+        ["settings_import apply=false expect=None kinds= by=token:olga (owner: olga)"]
+    );
+    // `dryRun=true` spelled out, kinds passed on as a list.
+    let (s, _, _) = import_post(
+        &app,
+        "dryRun=true&kinds=client,%20group,,rule",
+        &operator,
+        "x",
+        &[],
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(
+        import_calls(&fake).last().map(String::as_str),
+        Some(
+            "settings_import apply=false expect=None kinds=client|group|rule by=token:olga (owner: olga)"
+        )
+    );
+    assert!(
+        app.auth
+            .state()
+            .audit_page(None, 10, Some("settings.import"), None)
+            .unwrap()
+            .is_empty(),
+        "a preview changes nothing and is not audited as an import"
+    );
+}
+
+/// REQ: API-014 (ADR-268, review condition 9) — an apply is `dryRun=false` AND the preview's
+/// version as `If-Match`: without it, or with `*`, nothing is asked of the backend and the answer
+/// says to preview first; with it, the backend is asked to apply at that version.
+#[tokio::test]
+async fn api_014_import_an_apply_needs_the_previews_version() {
+    let (app, fake) = app();
+    let url_query = "dryRun=false";
+    for header in [None, Some("*"), Some("not-a-version")] {
+        let h: Vec<(&str, &str)> = header.map(|v| ("if-match", v)).into_iter().collect();
+        let (s, _, body) = import_post(&app, url_query, &app.bearer, "x", &h).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{header:?}: {body}");
+        assert!(body.contains("invalid_parameter"), "{body}");
+    }
+    let (s, _, body) = import_post(&app, url_query, &app.bearer, "x", &[("if-match", "")]).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(import_calls(&fake), Vec::<String>::new());
+    let (s, h, body) =
+        import_post(&app, url_query, &app.bearer, "x", &[("if-match", "\"7\"")]).await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(
+        (v["applied"].clone(), v["dryRun"].clone()),
+        (true.into(), false.into()),
+        "{v}"
+    );
+    assert_eq!(h.get("etag").and_then(|v| v.to_str().ok()), Some("\"8\""));
+    assert_eq!(import_calls(&fake).len(), 1);
+    assert!(import_calls(&fake)[0].starts_with("settings_import apply=true expect=Some(7)"));
+}
+
+/// REQ: API-014, AGT-004 (ADR-268, owner decision) — an agent never imports: no token of kind agent
+/// gets the route, with any scopes (all of them, and the operator-level ones that let it export),
+/// for a preview or an apply, and the backend is never asked. The MCP catalog has no tool for it.
+#[tokio::test]
+async fn api_014_agents_never_import() {
+    let (app, fake) = app();
+    let all = [
+        "config:read",
+        "config:write:rules",
+        "config:write:clients",
+        "config:write:lists",
+        "config:write:upstreams",
+        "config:write:groups",
+        "ops:anomalies",
+        "dhcp:push",
+        "cluster:admin",
+        "cluster:upgrade",
+        "analytics:read",
+    ];
+    let everything = agent_token(&app, "a-everything", &all).await;
+    let exporter = agent_token(&app, "a-exporter", &["config:read", "config:write:rules"]).await;
+    for (name, token) in [("everything", &everything), ("exporter", &exporter)] {
+        for query in ["", "dryRun=false"] {
+            // With the reason an agent must give for any change, so that the handler's own refusal is
+            // what answers, not the check of the reason before it.
+            let (s, _, body) = import_post(
+                &app,
+                query,
+                token,
+                "x",
+                &[
+                    ("if-match", "7"),
+                    ("x-wayline-reason", "a settings import"),
+                ],
+            )
+            .await;
+            assert_eq!(s, StatusCode::FORBIDDEN, "{name} {query}: {body}");
+        }
+    }
+    assert!(
+        import_calls(&fake).is_empty(),
+        "no agent request reached the backend"
+    );
+    // The same token still exports: the refusal is the import's own.
+    let (s, _, v) = text_get(&app, "/api/v1/settings/export", &exporter).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    // Nothing in the MCP catalog reads or writes settings files.
+    let req = Request::post("/mcp")
+        .header("authorization", format!("Bearer {everything}"))
+        .header("content-type", "application/json")
+        .header("accept", "application/json, text/event-stream")
+        .body(Body::from(
+            serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}).to_string(),
+        ))
+        .unwrap();
+    let resp = app.router.clone().oneshot(req).await.unwrap();
+    let bytes = axum::body::to_bytes(resp.into_body(), 1 << 22)
+        .await
+        .unwrap();
+    let text = String::from_utf8_lossy(&bytes).to_lowercase();
+    assert!(text.contains("tools"), "the catalog answered: {text}");
+    assert!(
+        !text.contains("settings/import") && !text.contains("import_settings"),
+        "{text}"
+    );
+    assert!(
+        !text.contains("settings_import") && !text.contains("settings/export"),
+        "{text}"
+    );
+}
+
+/// REQ: API-014 (ADR-268, review condition 6) — one import is checked at a time on a node: a second
+/// request while one holds the place gets `503` with `Retry-After`, and is not passed on; a preview
+/// counts too (it plans up to 500 entries).
+#[tokio::test]
+async fn api_014_import_one_plan_at_a_time() {
+    let (app, fake) = app();
+    let held = app
+        .auth
+        .write_gate()
+        .take_import_slot()
+        .expect("the place is free");
+    for query in ["", "dryRun=false"] {
+        let h: Vec<(&str, &str)> = vec![("if-match", "7")];
+        let (s, headers, body) = import_post(&app, query, &app.bearer, "x", &h).await;
+        assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "{query}: {body}");
+        assert!(headers.contains_key("retry-after"), "{headers:?}");
+        assert!(body.contains("unavailable"), "{body}");
+    }
+    assert_eq!(import_calls(&fake), Vec::<String>::new());
+    drop(held);
+    let (s, _, body) = import_post(&app, "", &app.bearer, "x", &[]).await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    // The place is given back when the request is over.
+    assert!(app.auth.write_gate().take_import_slot().is_some());
+}
+
+/// REQ: API-014, AGT-003 (ADR-268, review condition 6) — a retried apply with the same
+/// Idempotency-Key and the same body gets the first answer (the backend is asked once); the same key
+/// for a different body, or another version, is refused; a preview ignores the key.
+#[tokio::test]
+async fn api_014_import_idempotency_is_keyed_by_the_body_hash() {
+    let (app, fake) = app();
+    let h = |key: &'static str| vec![("if-match", "7"), ("idempotency-key", key)];
+    let (s, _, first) = import_post(
+        &app,
+        "dryRun=false",
+        &app.bearer,
+        "the file A",
+        &h("import-key-1"),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{first}");
+    let (s, headers, again) = import_post(
+        &app,
+        "dryRun=false",
+        &app.bearer,
+        "the file A",
+        &h("import-key-1"),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{again}");
+    assert_eq!(
+        headers
+            .get("idempotency-replayed")
+            .and_then(|v| v.to_str().ok()),
+        Some("true")
+    );
+    assert_eq!(again, first);
+    assert_eq!(
+        import_calls(&fake).len(),
+        1,
+        "the retry was answered from the record"
+    );
+    let (s, _, body) = import_post(
+        &app,
+        "dryRun=false",
+        &app.bearer,
+        "the file B",
+        &h("import-key-1"),
+    )
+    .await;
+    assert_eq!(
+        s,
+        StatusCode::CONFLICT,
+        "another body, the same key: {body}"
+    );
+    let (s, _, body) = import_post(
+        &app,
+        "dryRun=false",
+        &app.bearer,
+        "the file A",
+        &[("if-match", "6"), ("idempotency-key", "import-key-1")],
+    )
+    .await;
+    assert_eq!(
+        s,
+        StatusCode::CONFLICT,
+        "another version, the same key: {body}"
+    );
+    assert_eq!(import_calls(&fake).len(), 1);
+    // A preview with a key is a preview: asked every time.
+    for _ in 0..2 {
+        let (s, _, _) = import_post(
+            &app,
+            "",
+            &app.bearer,
+            "the file A",
+            &[("idempotency-key", "import-key-2")],
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+    }
+    assert_eq!(import_calls(&fake).len(), 3);
+}
+
+/// REQ: API-014, API-006 (ADR-268, review condition 9) — an applied import is audited as
+/// `settings.import` with the counts and the names by kind and the hash of the body, and never the
+/// file; a refusal is not audited as an import.
+#[tokio::test]
+async fn api_014_import_is_audited_with_counts_and_names_never_the_file() {
+    let (app, _fake) = app();
+    let secret = "UNIQUE-TEXT-OF-THE-FILE-9d41";
+    let (s, _, _) = import_post(
+        &app,
+        "dryRun=false",
+        &app.bearer,
+        &format!("# {secret}\n"),
+        &[("if-match", "7")],
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    let (s, _, _) = import_post(
+        &app,
+        "dryRun=false",
+        &app.bearer,
+        "REPLICA",
+        &[("if-match", "7")],
+    )
+    .await;
+    assert_eq!(s, StatusCode::CONFLICT);
+    let rows = app
+        .auth
+        .state()
+        .audit_page(None, 10, Some("settings.import"), None)
+        .unwrap();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].target, "client,group");
+    let d: serde_json::Value = serde_json::from_str(&rows[0].detail).unwrap();
+    assert_eq!(d["summary"]["add"], 2, "{d}");
+    assert_eq!(d["added"]["client"][0], "tv", "{d}");
+    assert_eq!(d["added"]["group"][0], "kids", "{d}");
+    assert_eq!(d["configVersion"], 8);
+    assert_eq!(
+        (d["applied"].clone(), d["saved"].clone()),
+        (true.into(), false.into()),
+        "{d}"
+    );
+    assert!(
+        d["bodyHash"].as_str().unwrap().starts_with("blake3:"),
+        "{d}"
+    );
+    assert!(d["bytes"].as_u64().unwrap() > 0);
+    assert!(
+        !rows[0].detail.contains(secret),
+        "the file is never in the audit log"
+    );
+    assert!(
+        !rows[0].detail.contains("old"),
+        "an entry that was not added is not named as added: {d}"
+    );
+}
+
+/// REQ: API-014 (ADR-268, review condition 9) — a reload that failed after the change was stored is
+/// a `500` whose detail names the saved entries and says it cannot be undone through the API; the
+/// audit entry says `saved`, not `applied`; and the answer is not kept for the key.
+#[tokio::test]
+async fn api_014_import_saved_but_not_applied_is_a_500_that_names_the_entries() {
+    let (app, _fake) = app();
+    let h = [("if-match", "7"), ("idempotency-key", "import-key-9")];
+    let (s, _, body) =
+        import_post(&app, "dryRun=false", &app.bearer, "SAVED-NOT-APPLIED", &h).await;
+    assert_eq!(s, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    assert!(body.contains("saved but couldn't be applied"), "{body}");
+    assert!(
+        body.contains("group kids") && body.contains("client tv"),
+        "{body}"
+    );
+    assert!(body.contains("can't be undone"), "{body}");
+    let rows = app
+        .auth
+        .state()
+        .audit_page(None, 10, Some("settings.import"), None)
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    let d: serde_json::Value = serde_json::from_str(&rows[0].detail).unwrap();
+    assert_eq!(
+        (d["applied"].clone(), d["saved"].clone()),
+        (false.into(), true.into()),
+        "{d}"
+    );
+    assert!(app.auth.state().idempotent("x", 0).unwrap().is_none());
+}
+
+/// REQ: API-014 (ADR-268; review of T47.2, finding 5) — the import route carries its own body limit,
+/// `MAX_IMPORT_BODY`, whatever the framework's default is or an outer layer says. The test puts a
+/// much lower limit around the whole router, as a changed default would be, and the route still takes
+/// a body over it (the innermost limit is the one that counts); a route with no limit of its own is
+/// held to the outer one (the control: the test would otherwise pass for any route).
+#[tokio::test]
+async fn api_014_import_route_carries_its_own_body_limit() {
+    use axum::extract::DefaultBodyLimit;
+    // The control: how the two layers combine in this version of the framework.
+    let plain = Router::new().route(
+        "/p",
+        axum::routing::post(|body: String| async move { body.len().to_string() }),
+    );
+    let own = Router::new().route(
+        "/p",
+        axum::routing::post(|body: String| async move { body.len().to_string() })
+            .layer(DefaultBodyLimit::max(10_000)),
+    );
+    let post = |router: Router, size: usize| async move {
+        let req = Request::post("/p")
+            .body(Body::from("x".repeat(size)))
+            .unwrap();
+        router.oneshot(req).await.unwrap().status()
+    };
+    let outer = || DefaultBodyLimit::max(64);
+    assert_eq!(
+        post(plain.layer(outer()), 4096).await,
+        StatusCode::PAYLOAD_TOO_LARGE,
+        "the outer limit holds a route that has none of its own"
+    );
+    assert_eq!(
+        post(own.layer(outer()), 4096).await,
+        StatusCode::OK,
+        "a route's own limit is the one that counts"
+    );
+    // The import route, under the same outer limit.
+    let (app, fake) = app();
+    let body = format!("# {}\n", "x".repeat(4096));
+    let req = Request::post("/api/v1/settings/import")
+        .header("authorization", format!("Bearer {}", app.bearer))
+        .header("content-type", "text/plain")
+        .body(Body::from(body))
+        .unwrap();
+    let resp = app
+        .router
+        .clone()
+        .layer(outer())
+        .oneshot(req)
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK, "{resp:?}");
+    assert_eq!(import_calls(&fake).len(), 1);
+    // And its own limit is MAX_IMPORT_BODY: a body of exactly that size passes the limit (the
+    // backend is asked), one byte more does not.
+    let at_the_cap = "#".repeat(crate::settings_api::MAX_IMPORT_BODY);
+    let (s, _, _) = import_post(&app, "", &app.bearer, &at_the_cap, &[]).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(import_calls(&fake).len(), 2);
+    let over = "#".repeat(crate::settings_api::MAX_IMPORT_BODY + 1);
+    let (s, _, _) = import_post(&app, "", &app.bearer, &over, &[]).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    assert_eq!(import_calls(&fake).len(), 2, "never reaches the backend");
+}
+
+/// REQ: API-014, CLU-003 (ADR-268) — what the backend refuses is the answer, as it says it: a
+/// replica's conflict with its hint.
+#[tokio::test]
+async fn api_014_import_passes_the_backends_refusal_through() {
+    let (app, _fake) = app();
+    for query in ["", "dryRun=false"] {
+        let (s, _, body) =
+            import_post(&app, query, &app.bearer, "REPLICA", &[("if-match", "7")]).await;
+        assert_eq!(s, StatusCode::CONFLICT, "{body}");
+        assert!(
+            body.contains("replica") && body.contains("primary"),
+            "{body}"
+        );
+    }
+}
+
+/// REQ: API-014 (ADR-268, review condition 6) — the body is capped at 2 MiB before anything reads it,
+/// and a body that is not UTF-8 is refused: neither reaches the backend.
+#[tokio::test]
+async fn api_014_import_caps_and_checks_the_body() {
+    let (app, fake) = app();
+    let big = "x".repeat(crate::settings_api::MAX_IMPORT_BODY + 1);
+    let req = Request::post("/api/v1/settings/import")
+        .header("authorization", format!("Bearer {}", app.bearer))
+        .body(Body::from(big))
+        .unwrap();
+    let (s, _, v) = send(&app, req).await;
+    assert!(
+        s == StatusCode::BAD_REQUEST || s == StatusCode::PAYLOAD_TOO_LARGE,
+        "{s}: {v}"
+    );
+    let req = Request::post("/api/v1/settings/import")
+        .header("authorization", format!("Bearer {}", app.bearer))
+        .body(Body::from(vec![0xff_u8, 0xfe, b'x']))
+        .unwrap();
+    let (s, _, v) = send(&app, req).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    assert_eq!(import_calls(&fake), Vec::<String>::new());
 }

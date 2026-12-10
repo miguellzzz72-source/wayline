@@ -1,0 +1,198 @@
+# Wayline settings export. It is not a backup: no users, tokens, history or credentials.
+# It still names your devices (with their MAC addresses and client IDs), local names, addresses and
+# notes: keep it private, like a backup, and delete it when it has been used.
+# Logins (user names and passwords) in addresses, header values, query values and fragments are taken
+# out of what is written (see values_removed).
+[wayline_settings]
+format = 1
+created = "2026-12-10T12:00:00Z"
+from = "0.0.0-test"
+kinds = ["upstream", "upstream_group", "list", "schedule", "group", "client", "record", "forward", "rule", "anomaly_mute"]
+
+[[wayline_settings.left_out]]
+kind = "upstream"
+name = "file-hidden"
+reason = "hidden"
+
+[[wayline_settings.left_out]]
+kind = "upstream"
+name = "file-up"
+reason = "file"
+
+[[wayline_settings.left_out]]
+kind = "upstream"
+name = "mine-only"
+reason = "node_only"
+
+[[wayline_settings.left_out]]
+kind = "upstream"
+name = "program"
+reason = "plugin"
+
+[[wayline_settings.left_out]]
+kind = "upstream"
+name = "with-ca"
+reason = "path"
+
+[[wayline_settings.left_out]]
+kind = "upstream_group"
+name = "file-group"
+reason = "file"
+
+[[wayline_settings.left_out]]
+kind = "list"
+name = "local-hosts"
+reason = "path"
+
+[[wayline_settings.left_out]]
+kind = "client"
+name = "file-tv"
+reason = "file"
+
+[[wayline_settings.left_out]]
+kind = "record"
+name = "file.home.arpa"
+reason = "file"
+
+[[wayline_settings.left_out]]
+kind = "forward"
+name = "file.example"
+reason = "file"
+
+[[wayline_settings.left_out]]
+kind = "forward"
+name = "program.example"
+reason = "plugin"
+
+[[wayline_settings.left_out]]
+kind = "rule"
+name = "file-rule"
+reason = "file"
+
+[[wayline_settings.left_out]]
+kind = "rule"
+name = "r-old"
+reason = "expired"
+
+[[wayline_settings.left_out]]
+kind = "anomaly_mute"
+name = "old-mute"
+reason = "expired"
+
+[[wayline_settings.values_removed]]
+kind = "upstream"
+name = "corp-dns"
+fields = ["url", "proxy", "headers.Authorization"]
+
+[[wayline_settings.values_removed]]
+kind = "list"
+name = "ads"
+fields = ["url"]
+
+[[wayline_settings.values_removed]]
+kind = "forward"
+name = "corp.example"
+fields = ["servers[1]"]
+
+[[upstream]]
+name = "corp-dns"
+url = "https://dns.example/dns-query?key="
+weight = 1
+timeout_ms = 400
+http_version = "auto"
+pool_size = 4
+idle_timeout_ms = 30000
+tls_insecure_skip_verify = false
+proxy = "socks5://10.0.0.1:1080"
+
+[upstream.headers]
+Authorization = ""
+
+[[upstream]]
+name = "quad"
+url = "tls://9.9.9.9"
+weight = 1
+timeout_ms = 400
+http_version = "auto"
+pool_size = 4
+idle_timeout_ms = 30000
+tls_insecure_skip_verify = false
+
+[[upstream_group]]
+name = "main"
+members = ["quad", "corp-dns"]
+strategy = "failover"
+parallel_fanout = 2
+
+[[list]]
+name = "ads"
+url = "https://lists.example/ads.txt?token="
+kind = "block"
+match = "subtree"
+enabled = true
+
+[[list]]
+name = "inline"
+rules = ["||tracker.example^"]
+kind = "block"
+match = "subtree"
+enabled = true
+
+[[schedule]]
+name = "bedtime"
+action = "block_all"
+
+[[schedule.window]]
+days = ["daily"]
+start = "21:00"
+end = "07:00"
+
+[[group]]
+name = "kids"
+lists = ["ads"]
+priority = 0
+block_mode = "null_ip"
+block_ttl = 60
+ede = "blocked"
+ede_text = true
+schedules = ["bedtime"]
+upstreams = "main"
+
+[[client]]
+name = "living-room-tv"
+match = ["aa:bb:cc:dd:ee:ff", "id:tv-1"]
+groups = ["kids"]
+
+[[record]]
+name = "nas.home.arpa"
+type = "A"
+value = "192.168.1.5"
+ttl = 300
+
+[[record]]
+name = "nas.home.arpa"
+type = "AAAA"
+value = "fd00::5"
+
+[[forward]]
+domain = "corp.example"
+servers = ["udp://10.0.0.53", "https://dns.corp.example/q?t="]
+
+[[rule]]
+id = "r-active"
+action = "block"
+domain = "example.org"
+devices = ["living-room-tv"]
+expires = "2099-01-01T00:00:00Z"
+note = "bedtime"
+
+[[rule]]
+id = "r-forever"
+action = "allow"
+domain = "example.net"
+
+[[anomaly_mute]]
+name = "tv-sweep"
+devices = ["living-room-tv"]
+kinds = ["rate_spike"]
+expires = "2099-01-01T00:00:00Z"

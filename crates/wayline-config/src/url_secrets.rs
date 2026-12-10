@@ -185,6 +185,44 @@ pub fn hide_url(url: &str, shape: Shape) -> String {
     p.render(userinfo.as_deref(), query.as_deref())
 }
 
+/// REQ: API-014 (ADR-268) — a query without its values: each `name=value` pair is `name=` (the name
+/// says what a person has to supply), and a pair with no `=` (a bare token, which can't be told from
+/// a value, as [`hide_query`] reads it) is left out. `None` when nothing is left.
+#[must_use]
+pub fn strip_query(query: &str) -> Option<String> {
+    let kept: Vec<String> = pairs(query)
+        .filter_map(|(name, value)| value.map(|_| format!("{name}=")))
+        .collect();
+    if kept.is_empty() {
+        None
+    } else {
+        Some(kept.join("&"))
+    }
+}
+
+/// REQ: API-014 (ADR-268) — `url` without the credentials in it, where [`hide_url`] would write the
+/// marker: the whole user part (the name and the password, with or without a colon: either can be
+/// the credential, as in `https://TOKEN:@host/` and `TOKEN:x-oauth-basic@host`), every value of the
+/// query (see [`strip_query`]) and the fragment are left out; the scheme, host, port and path are as
+/// written. A string that is not an address with a user part, a query or a fragment (a bare
+/// address, a DNS stamp, a program path) is returned as it is. Stripping twice gives the same text,
+/// and the marker is never written.
+#[must_use]
+pub fn strip_url(url: &str, shape: Shape) -> String {
+    let Some(p) = split(url, shape) else {
+        return url.to_owned();
+    };
+    if p.userinfo.is_none() && p.query.is_none() && p.fragment.is_none() {
+        return url.to_owned();
+    }
+    let query = p.query.and_then(strip_query);
+    Parts {
+        fragment: None,
+        ..p
+    }
+    .render(None, query.as_deref())
+}
+
 /// Whether `c` can stand in a scheme name: a letter, a digit, `+`, `-` or `.`.
 fn is_scheme_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')
@@ -374,5 +412,130 @@ mod tests {
             said,
             "`gu:SECRET@dns3.example://x/y?k=(hidden)` `ftp://gu:(hidden)@h/y?k=(hidden)`"
         );
+    }
+
+    /// REQ: API-014 (ADR-268) — a file that leaves credentials out writes none of them and not the
+    /// marker: the whole user part (a name, a password, and a token used as either), every value of
+    /// the query and the fragment are gone; hosts, ports and paths stay; stripping twice changes
+    /// nothing.
+    #[test]
+    fn api_014_strip_url_leaves_credentials_out_and_never_writes_the_marker() {
+        for (url, shape, want) in [
+            (
+                "https://u:SECRET@dns.example:8443/q/abc?token=SECRET&x=1#f",
+                Shape::Web,
+                "https://dns.example:8443/q/abc?token=&x=",
+            ),
+            (
+                "https://TOKEN@dns.example/q",
+                Shape::Web,
+                "https://dns.example/q",
+            ),
+            (
+                "https://dns.example/q?SECRET",
+                Shape::Web,
+                "https://dns.example/q",
+            ),
+            (
+                "https://dns.example/q?a=1&SECRET&b=2",
+                Shape::Web,
+                "https://dns.example/q?a=&b=",
+            ),
+            (
+                "https://dns.example/q?k=",
+                Shape::Web,
+                "https://dns.example/q?k=",
+            ),
+            (
+                "socks5://bob:p%40ss@10.0.0.1:1080",
+                Shape::Proxy,
+                "socks5://10.0.0.1:1080",
+            ),
+            // A fragment can hold a token too.
+            (
+                "https://dns.example/q#SECRET",
+                Shape::Web,
+                "https://dns.example/q",
+            ),
+            (
+                "https://dns.example/q?a=#SECRET",
+                Shape::Web,
+                "https://dns.example/q?a=",
+            ),
+            (
+                "https://dns.example/q#",
+                Shape::Web,
+                "https://dns.example/q",
+            ),
+            // Nothing to strip: as written.
+            (
+                "https://dns.example/dns-query",
+                Shape::Web,
+                "https://dns.example/dns-query",
+            ),
+            (
+                "sdns://AgcAAAAAAAAABzEuMS4xLjE",
+                Shape::Web,
+                "sdns://AgcAAAAAAAAABzEuMS4xLjE",
+            ),
+            ("10.0.0.53", Shape::Web, "10.0.0.53"),
+            ("udp://10.0.0.53", Shape::Web, "udp://10.0.0.53"),
+        ] {
+            let got = strip_url(url, shape);
+            assert_eq!(got, want, "{url}");
+            assert!(
+                !got.contains("SECRET") && !got.contains(HIDDEN),
+                "{url}: {got}"
+            );
+            assert_eq!(strip_url(&got, shape), got, "{url}: stripping twice");
+        }
+    }
+
+    /// REQ: API-014 (ADR-268) — no part of a user part survives, whatever its shape: a token used as
+    /// the name with a password, with an empty password or with none, a name and a password, and a
+    /// bare name. The user name is dropped with the password because either can be the credential
+    /// (`TOKEN:x-oauth-basic@host`, `https://SECRET:@host/`). The host, port and path stay.
+    #[test]
+    fn api_014_strip_url_drops_the_whole_user_part() {
+        for (url, shape, want) in [
+            ("https://SECRET:@h/x", Shape::Web, "https://h/x"),
+            ("https://TOKEN:x-oauth-basic@h/x", Shape::Web, "https://h/x"),
+            ("https://user:pw@h/x", Shape::Web, "https://h/x"),
+            ("https://bare@h/x", Shape::Web, "https://h/x"),
+            ("https://:pw@h/x", Shape::Web, "https://h/x"),
+            (
+                "https://u:ab/cd@h.example:8443/x",
+                Shape::Web,
+                "https://h.example:8443/x",
+            ),
+            (
+                "socks5://SECRET:@10.0.0.1:1080",
+                Shape::Proxy,
+                "socks5://10.0.0.1:1080",
+            ),
+            (
+                "socks5://TOKEN:x-oauth-basic@10.0.0.1:1080",
+                Shape::Proxy,
+                "socks5://10.0.0.1:1080",
+            ),
+            (
+                "socks5://u:ab/cd@e@10.0.0.1:1080",
+                Shape::Proxy,
+                "socks5://10.0.0.1:1080",
+            ),
+            (
+                "socks5://bare@10.0.0.1:1080",
+                Shape::Proxy,
+                "socks5://10.0.0.1:1080",
+            ),
+        ] {
+            let got = strip_url(url, shape);
+            assert_eq!(got, want, "{url}");
+            assert!(
+                !got.contains("SECRET") && !got.contains("TOKEN") && !got.contains('@'),
+                "{url}: {got}"
+            );
+            assert_eq!(strip_url(&got, shape), got, "{url}: stripping twice");
+        }
     }
 }

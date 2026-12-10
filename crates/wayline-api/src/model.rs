@@ -4084,3 +4084,109 @@ pub struct KubernetesStatus {
     /// Pod addresses left out past the table's cap (20,000).
     pub addresses_dropped: u64,
 }
+
+/// REQ: API-014 (ADR-268) — what `GET /api/v1/settings/export` answers with: the file, and the
+/// counts the audit entry holds (never the file). Not part of the API's JSON: the route sends the
+/// text as `application/toml`.
+#[derive(Debug, Clone, Default)]
+pub struct SettingsExport {
+    /// The settings file, as written.
+    pub text: String,
+    /// The kinds that were included, in file order.
+    pub kinds: Vec<String>,
+    /// Entries written, per included kind (a local name counts once).
+    pub exported: BTreeMap<String, u32>,
+    /// Entries left out, per reason (`file`, `path`, `expired`, `node_only`, `plugin`, `hidden`,
+    /// `invalid`).
+    pub left_out: BTreeMap<String, u32>,
+}
+
+/// REQ: API-014 (ADR-268) — what `POST /api/v1/settings/import` asks the backend for. Not part of
+/// the API's JSON: the route takes the file as `text/plain` and the rest from the query and headers.
+#[derive(Debug, Clone, Default)]
+pub struct SettingsImportRequest {
+    /// The settings file, as sent (at most 2 MiB).
+    pub text: String,
+    /// The kinds to read from the file (empty: every kind but `anomaly_mute`).
+    pub kinds: Vec<String>,
+    /// False for a dry run (nothing is stored); true only for a confirmed apply.
+    pub apply: bool,
+    /// The configuration version the preview was made at (`If-Match`): an apply needs it, and a
+    /// change made since is refused.
+    pub expect: Option<u64>,
+    /// Who asked (the audit name; also the name stored on each row).
+    pub by: String,
+}
+
+/// REQ: API-014 (ADR-268) — one entry of a settings file, and what an import does with it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SettingsImportEntry {
+    /// `upstream`, `upstream_group`, `list`, `schedule`, `group`, `client`, `record`, `forward`,
+    /// `rule` or `anomaly_mute`.
+    pub kind: String,
+    /// The entry's name as the file writes it, with control characters and text-direction controls
+    /// shown as `?`.
+    pub name: String,
+    /// `add` (it would be, or was, added), `unchanged` (the same entry is stored here already),
+    /// `conflict` (an entry of this name exists and is not the same: nothing is replaced),
+    /// `refused` (the entry cannot be imported: nothing is stored while one is), `needs_value` (a
+    /// credential was taken out when the file was written and has not been put back: not created)
+    /// or `left_out` (an expired rule or mute: not created).
+    pub outcome: String,
+    /// For `unchanged` and `conflict`: where the name is defined: `stored` (made through the web UI
+    /// or the API on this node), `file` (a config file) or `inherited` (the cluster version this
+    /// node builds on as a promoted primary).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
+    /// Why, for everything but `add` and `unchanged`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// For `needs_value`: the fields to put a value in (`url`, `headers.<name>`, `servers[1]`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fields: Vec<String>,
+    /// Warnings about this entry: a reference to something only a config file defines, or a
+    /// credential in the file for an entry that is stored here (it is not compared and not imported).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+}
+
+/// REQ: API-014 (ADR-268) — what an import of a settings file would do (`dryRun: true`), or did.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SettingsImport {
+    /// True for a preview: nothing was stored.
+    pub dry_run: bool,
+    /// True when the entries were stored and are in effect.
+    pub applied: bool,
+    /// True when the entries were stored but could not be applied (the answer is then an error that
+    /// names them; the node's log says why). Only in the audit entry: the route answers `500`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub saved: bool,
+    /// The configuration version: of the preview (send it as `If-Match` to apply), or after the
+    /// import.
+    pub config_version: u64,
+    /// The file's `format`.
+    pub format: u32,
+    /// The version that wrote the file.
+    pub from: String,
+    /// The kinds read from the file.
+    pub kinds: Vec<String>,
+    /// Entries per outcome (`add`, `unchanged`, `conflict`, `refused`, `needs_value`, `left_out`),
+    /// and `not_selected` for entries of kinds that were not read.
+    pub summary: BTreeMap<String, u32>,
+    /// Every entry of the kinds read, in the order an import applies them.
+    pub entries: Vec<SettingsImportEntry>,
+    /// What the import does, in one sentence, with the numbers (AGT-002).
+    pub impact: String,
+    /// Queries in the last two hours for the names an added record, forwarded domain or quick rule
+    /// covers (a lower bound).
+    #[serde(default)]
+    pub recent_queries: u64,
+    /// Configuration warnings after the import.
+    pub warnings: Vec<String>,
+    /// On a node whose configuration comes from Git: the TOML to add to the repository to make the
+    /// imported entries permanent there (the concatenation of what each entry would give).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep_in_git: Option<String>,
+}
