@@ -48,6 +48,11 @@ const REASONS: Table = {
       : undefined,
   disk_full: (p) => (has(p, 'pct') ? t('The data disk is {pct}% full', { pct: n(p.pct) }) : undefined),
   upstream_group_down: (p) => (has(p, 'group', 'upstreams') ? t('No upstream of group {group} answers ({upstreams})', { group: s(p.group), upstreams: s(p.upstreams) }) : undefined),
+  // REQ: UPS-013, OBS-015, OBS-040 (ADR-264) — every regular member of a group is benched and a backup answers: the group serves, from its backup.
+  group_on_backup: (p) =>
+    has(p, 'group', 'backups', 'upstreams')
+      ? t('Group {group} is running on its backup ({backups}): every regular member is benched ({upstreams})', { group: s(p.group), backups: s(p.backups), upstreams: s(p.upstreams) })
+      : undefined,
   upstream_down: (p) => {
     if (!has(p, 'upstream', 'state')) return undefined;
     if (p.state === 'open') return t('Upstream {upstream} is benched: its circuit breaker is open', { upstream: s(p.upstream) });
