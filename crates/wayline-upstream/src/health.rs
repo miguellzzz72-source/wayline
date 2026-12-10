@@ -49,7 +49,8 @@ pub enum Breaker {
 }
 
 /// REQ: UPS-006, OBS-011 — what an attempt came to. NOERROR and NXDOMAIN are successes;
-/// everything else is a failure, counted by kind so that a failure rate can be read.
+/// everything else is a failure, counted by kind so that a failure rate can be read. A failure
+/// that is an error code from the upstream is an answer ([`Outcome::is_answer`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Outcome {
     Ok,
@@ -63,7 +64,7 @@ pub enum Outcome {
     Unresolved,
     ServFail,
     Refused,
-    /// Any other RCODE (FORMERR, NOTIMP, ...).
+    /// Any other RCODE (FORMERR, NOTIMP, ...): an answer, as SERVFAIL and REFUSED are (ADR-266).
     OtherRcode,
 }
 
@@ -100,14 +101,16 @@ impl Outcome {
         Self::FAILURES.iter().position(|k| *k == self)
     }
 
-    /// REQ: UPS-006 — SERVFAIL and REFUSED are answers: the upstream is up and said no, which
-    /// is often the domain's doing (a lame or DNSSEC-broken name that a browser retries). They
-    /// still count in the rolling error window (an upstream that SERVFAILs half of everything
-    /// is unhealthy) and still send the query to the next member, but they are not the
-    /// upstream being *down*: they don't count toward the consecutive failures that open the
-    /// breaker, and their latency is the real one, not the attempt's timeout.
+    /// REQ: UPS-006 (ADR-266) — SERVFAIL, REFUSED and any other error code (FORMERR, NOTIMP, ...)
+    /// are answers: the upstream is up and said no, which is often the question's doing (a lame
+    /// or DNSSEC-broken name that a browser retries; a name or a record type that a forwarder
+    /// such as a router doesn't take). They still count in the rolling error window (an upstream
+    /// that SERVFAILs or FORMERRs half of everything is unhealthy) and still send the query to
+    /// the next member, but they are not the upstream being *down*: they don't count toward the
+    /// consecutive failures that open the breaker, and their latency is the real one, not the
+    /// attempt's timeout.
     pub fn is_answer(self) -> bool {
-        matches!(self, Self::ServFail | Self::Refused)
+        matches!(self, Self::ServFail | Self::Refused | Self::OtherRcode)
     }
 }
 
@@ -355,7 +358,7 @@ impl Health {
     ///
     /// Three failures in a row open the breaker only when they are evidence that the upstream
     /// is down, not merely that it was asked: a timeout during which the upstream answered
-    /// something (NOERROR, NXDOMAIN, SERVFAIL or REFUSED, a check's too) is explained by the
+    /// something (NOERROR, NXDOMAIN or an error code of its own, a check's too) is explained by the
     /// name it was asked, and does not count; and a failure counts only if it started after
     /// the previous counted failure ended, so attempts that ran at the same time count once.
     /// Every failure still goes into the rolling window as an error, so an upstream that fails
@@ -401,7 +404,7 @@ impl Health {
     /// consecutive failures or the EWMA: a breaker opens on the member's failures of the
     /// questions clients asked, not on how many questions one client's query makes a plan ask at
     /// once, so it never opens one. Two things of the evidence rules still hold for it: a
-    /// SERVFAIL or REFUSED is an answer (the upstream is up, so it explains a timeout of a
+    /// SERVFAIL, REFUSED or other error code is an answer (the upstream is up, so it explains a timeout of a
     /// question that was out meanwhile), and a failure frees a half-open probe that a query held
     /// (the next query takes it) but never one an active check holds (that check's outcome alone
     /// settles it). `Some` when it opened the breaker: only an answer can, as for any attempt.
@@ -494,10 +497,7 @@ impl Inner {
             self.breaker = Breaker::Open;
             self.open_until = Some(now + next);
             if a.probe {
-                self.check_declined = matches!(
-                    a.outcome,
-                    Outcome::ServFail | Outcome::Refused | Outcome::OtherRcode
-                );
+                self.check_declined = a.outcome.is_answer();
             }
         }
     }
@@ -862,11 +862,17 @@ mod tests {
     }
 
     /// REQ: UPS-006 (ADR-232) — a timeout during which the upstream answered something is not a
-    /// failure in a row, whatever it answered (NOERROR, NXDOMAIN, SERVFAIL, REFUSED); one during
-    /// which it answered nothing is, and so is one that started after the answer.
+    /// failure in a row, whatever it answered (NOERROR, NXDOMAIN, SERVFAIL, REFUSED, and since
+    /// ADR-266 FORMERR, NOTIMP or any other code); one during which it answered nothing is, and
+    /// so is one that started after the answer.
     #[test]
     fn ups_006_a_timeout_during_which_the_upstream_answered_does_not_count() {
-        for answer in [Outcome::Ok, Outcome::ServFail, Outcome::Refused] {
+        for answer in [
+            Outcome::Ok,
+            Outcome::ServFail,
+            Outcome::Refused,
+            Outcome::OtherRcode,
+        ] {
             let t = Instant::now();
             let h = Health::default();
             ran(&h, answer, t, 50, 100);
@@ -1303,6 +1309,155 @@ mod tests {
         assert_eq!(h.snapshot().opens, [0, 1]);
     }
 
+    /// REQ: UPS-006, OBS-011 (ADR-266) — which outcomes are answers, and that no outcome or
+    /// metric label was added or renamed to say so: the seven failure kinds are the ones that were.
+    #[test]
+    fn ups_006_the_outcomes_that_are_answers_and_the_labels_they_keep() {
+        let answers: Vec<&str> = [
+            Outcome::Ok,
+            Outcome::Timeout,
+            Outcome::Network,
+            Outcome::BadResponse,
+            Outcome::Unresolved,
+            Outcome::ServFail,
+            Outcome::Refused,
+            Outcome::OtherRcode,
+        ]
+        .into_iter()
+        .filter(|o| o.is_answer())
+        .map(Outcome::label)
+        .collect();
+        assert_eq!(
+            answers,
+            ["servfail", "refused", "other_rcode"],
+            "an error code from an upstream that is up says no to the question and is no outage"
+        );
+        assert_eq!(
+            Outcome::FAILURES.map(Outcome::label),
+            [
+                "timeout",
+                "network",
+                "bad_response",
+                "unresolved",
+                "servfail",
+                "refused",
+                "other_rcode"
+            ]
+        );
+        assert_eq!(FAILURE_KINDS, 7);
+    }
+
+    /// REQ: UPS-006 (ADR-266) — FORMERR, NOTIMP and any other error code are answers, as SERVFAIL
+    /// and REFUSED are: three in a row leave the breaker closed with no failure in a row, and they
+    /// end a streak of timeouts, but they are still errors in the window and by kind.
+    #[test]
+    fn ups_006_other_rcode_is_an_answer_not_a_dead_upstream() {
+        let t = Instant::now();
+        let h = Health::default();
+        for i in 0..3 {
+            assert_eq!(ran(&h, Outcome::OtherRcode, t, 10 * i, 10 * i + 5), None);
+        }
+        let s = h.snapshot();
+        assert_eq!(s.breaker, Breaker::Closed);
+        assert_eq!(h.consecutive_failures(), 0);
+        assert_eq!(s.opens, [0, 0]);
+        assert_eq!((s.requests, s.failures), (3, 3), "still errors");
+        let kind = Outcome::FAILURES
+            .iter()
+            .position(|k| *k == Outcome::OtherRcode)
+            .unwrap();
+        assert_eq!(s.failures_by_kind[kind], 3, "and counted by kind");
+        assert!(
+            (s.error_rate - 1.0).abs() < f64::EPSILON,
+            "{}",
+            s.error_rate
+        );
+
+        // An answer between two timeouts ends the streak.
+        let h = Health::default();
+        for (at, o) in (0u64..).step_by(100).zip([
+            Outcome::Timeout,
+            Outcome::OtherRcode,
+            Outcome::Timeout,
+            Outcome::Timeout,
+        ]) {
+            ran(&h, o, t, at, at + 5);
+        }
+        assert_eq!(h.snapshot().breaker, Breaker::Closed);
+        assert_eq!(h.consecutive_failures(), 2);
+
+        // A question asked ahead (a validation's plan) never touches the streak, whatever it came
+        // to, so nothing here tells the old classification from the new one. Where its error code
+        // does matter, that it is an answer which explains a timeout that ran meanwhile, is
+        // `ups_006_an_answer_to_a_question_asked_ahead_explains_a_timeout_that_ran_meanwhile`,
+        // which runs `OtherRcode` with the other answers and fails if it stops being one.
+    }
+
+    /// REQ: UPS-006 (ADR-266) — the rolling window still decides for an upstream that answers
+    /// FORMERR to most of what it is asked: ten of them in a row open it, by the rate, after the
+    /// tenth and not before, when the window holds no earlier successes, and 26 of them in a row
+    /// open it when the window of 50 is full of successes (25 of 50 are not more than half); a
+    /// pattern below the rate never does, however many of them come one after another (three,
+    /// then seven good ones: 30 %).
+    #[test]
+    fn ups_006_other_rcode_answers_open_by_the_rate_only() {
+        let t = Instant::now();
+        let h = Health::default();
+        let mut opened = Vec::new();
+        for i in 0..9 {
+            opened.extend(ran(&h, Outcome::OtherRcode, t, 10 * i, 10 * i + 5));
+        }
+        assert!(opened.is_empty(), "nine samples are too few for the rate");
+        assert_eq!(h.snapshot().breaker, Breaker::Closed);
+        opened.extend(ran(&h, Outcome::OtherRcode, t, 90, 95));
+        assert_eq!(
+            opened,
+            vec![Opened {
+                cause: OpenCause::Rate,
+                backoff: BASE_BACKOFF,
+            }],
+            "the tenth: ten samples and more than half errors"
+        );
+        assert_eq!(h.snapshot().breaker, Breaker::Open);
+        assert_eq!(h.snapshot().opens, [0, 1]);
+
+        // After a full window of successes it takes 26 in a row: more than half of the 50 slots.
+        let h = Health::default();
+        for i in 0..50u64 {
+            assert_eq!(ran(&h, Outcome::Ok, t, 10 * i, 10 * i + 5), None);
+        }
+        let mut opened = Vec::new();
+        for i in 50..75u64 {
+            opened.extend(ran(&h, Outcome::OtherRcode, t, 10 * i, 10 * i + 5));
+        }
+        assert!(opened.is_empty(), "25 of 50 are not more than half");
+        assert_eq!(h.snapshot().breaker, Breaker::Closed);
+        opened.extend(ran(&h, Outcome::OtherRcode, t, 750, 755));
+        assert_eq!(
+            opened,
+            vec![Opened {
+                cause: OpenCause::Rate,
+                backoff: BASE_BACKOFF,
+            }],
+            "the 26th"
+        );
+        assert_eq!(h.snapshot().opens, [0, 1]);
+
+        // Three FORMERR one after another, seven good ones, again and again.
+        let h = Health::default();
+        for i in 0..60u64 {
+            let o = if i % 10 < 3 {
+                Outcome::OtherRcode
+            } else {
+                Outcome::Ok
+            };
+            assert_eq!(ran(&h, o, t, 10 * i, 10 * i + 5), None, "attempt {i}");
+        }
+        assert_eq!(h.snapshot().breaker, Breaker::Closed);
+        assert_eq!(h.snapshot().opens, [0, 0]);
+        assert_eq!(h.consecutive_failures(), 0);
+    }
+
     #[test]
     fn ups_005_ewma_tracks_latency() {
         let h = Health::default();
@@ -1396,18 +1551,19 @@ mod tests {
         assert_eq!(h.snapshot().breaker, Breaker::Closed);
     }
 
-    /// REQ: UPS-006, DNS-011 (ADR-230, ADR-232) — a SERVFAIL or REFUSED that comes back for a
-    /// question asked ahead is an answer like any other: the upstream is up, so it explains a
-    /// timeout of a question that was out meanwhile. A timeout of a question asked ahead is no
-    /// answer.
+    /// REQ: UPS-006, DNS-011 (ADR-230, ADR-232, ADR-266) — a SERVFAIL, REFUSED or other error code
+    /// that comes back for a question asked ahead is an answer like any other: the upstream is
+    /// up, so it explains a timeout of a question that was out meanwhile. A timeout of a
+    /// question asked ahead is no answer.
     #[test]
     fn ups_006_an_answer_to_a_question_asked_ahead_explains_a_timeout_that_ran_meanwhile() {
-        for answer in [Outcome::ServFail, Outcome::Refused] {
+        for answer in [Outcome::ServFail, Outcome::Refused, Outcome::OtherRcode] {
             let t = Instant::now();
             let h = Health::default();
             h.record_speculative(answer, MS, t + 150 * MS);
             ran(&h, Outcome::Timeout, t, 0, 2000);
             assert_eq!(h.consecutive_failures(), 0, "{answer:?} explains it");
+            assert_eq!(h.snapshot().breaker, Breaker::Closed, "{answer:?}");
         }
         let t = Instant::now();
         let h = Health::default();

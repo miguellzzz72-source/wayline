@@ -49,6 +49,9 @@ enum Fake {
     /// Answers REFUSED to the root's NS (what a health check asks) and everything else at once: a
     /// forward that answers only names, which the docs say to make a stub zone.
     RefusesRoot,
+    /// Answers the error code to names whose first label starts with `bad` (no records), and
+    /// NOERROR to the others: a forward that says no to some names (FORMERR, NOTIMP, ...).
+    BadNames(u16),
 }
 
 fn answer(req: &[u8], rc: u16, tag: u8, tc: bool) -> Option<Vec<u8>> {
@@ -142,6 +145,13 @@ async fn fake(kind: Fake) -> SocketAddr {
                     Fake::RefusesRoot => {
                         if req.get(12) == Some(&0) {
                             answer(&req, rcode::REFUSED, 0, false)
+                        } else {
+                            answer(&req, rcode::NOERROR, 1, false)
+                        }
+                    }
+                    Fake::BadNames(rc) => {
+                        if req.get(13..16) == Some(b"bad".as_slice()) {
+                            answer(&req, rc, 0, false)
                         } else {
                             answer(&req, rcode::NOERROR, 1, false)
                         }
@@ -725,6 +735,130 @@ async fn ups_006_servfail_is_an_answer_not_a_dead_upstream() {
             .await;
     }
     assert_eq!(dead.health.snapshot().breaker, Breaker::Open);
+}
+
+/// How many of an upstream's attempts ended as `k`.
+fn failures_of(u: &Upstream, k: wayline_upstream::health::Outcome) -> u64 {
+    wayline_upstream::health::Outcome::FAILURES
+        .iter()
+        .zip(u.health.snapshot().failures_by_kind)
+        .find(|(x, _)| **x == k)
+        .map_or(0, |(_, n)| n)
+}
+
+/// REQ: UPS-006 (ADR-266) — a forward that answers FORMERR or NOTIMP (any error code that is not
+/// SERVFAIL or REFUSED) to three names one after another is up and says no, as one that answers
+/// SERVFAIL is: it stays closed with no failure in a row and a real latency, and its answers are
+/// still errors by kind (`other_rcode`).
+#[tokio::test]
+async fn ups_006_formerr_from_a_forwarder_is_an_answer_not_a_dead_upstream() {
+    use wayline_upstream::health::Outcome;
+    let timeout = Duration::from_millis(500);
+    for rc in [rcode::FORMERR, rcode::NOTIMP] {
+        let up = upstream(1, fake(Fake::BadNames(rc)).await, 1);
+        for i in 0..3 {
+            let resp = up
+                .exchange(&question(&format!("bad{i}.example")), timeout)
+                .await
+                .unwrap();
+            assert_eq!(summarize(&resp).unwrap().rcode, rc, "answered as asked");
+        }
+        let s = up.health.snapshot();
+        assert_eq!(
+            (s.failures, s.breaker),
+            (3, Breaker::Closed),
+            "rcode {rc}: {s:?}"
+        );
+        assert_eq!(up.health.consecutive_failures(), 0, "rcode {rc}");
+        assert_eq!(s.opens, [0, 0], "rcode {rc}");
+        assert_eq!(failures_of(&up, Outcome::OtherRcode), 3, "rcode {rc}");
+        assert!(
+            up.health.ewma().unwrap() < timeout / 2,
+            "rcode {rc}: recorded at its real latency, not the timeout: {:?}",
+            up.health.ewma()
+        );
+    }
+}
+
+/// REQ: UPS-006 (ADR-266) — the rolling window still benches a forward that says FORMERR to
+/// most of what it is asked: nine of them leave it closed, the tenth (ten samples, more than half
+/// errors) opens it, by the rate. Three of ten, three after another and again, never do.
+///
+/// It runs under a log subscriber (`logged`) on purpose: this test opens a breaker within a few
+/// milliseconds, and the opening's log line is a tracing callsite whose first use, on a thread
+/// that has no subscriber while `obs_011_an_opening_is_counted_by_cause_and_logged_once` has
+/// one on its own thread, caches "nobody listens" for that test too.
+#[test]
+fn ups_006_formerr_answers_open_by_the_rate_and_a_pattern_below_it_does_not() {
+    let _ = logged(async {
+        let timeout = Duration::from_millis(500);
+        let up = upstream(1, fake(Fake::BadNames(rcode::FORMERR)).await, 1);
+        for i in 0..9 {
+            let _ = up
+                .exchange(&question(&format!("bad{i}.example")), timeout)
+                .await;
+        }
+        assert_eq!(up.health.snapshot().breaker, Breaker::Closed, "nine");
+        assert_eq!(up.health.consecutive_failures(), 0);
+        let _ = up.exchange(&question("bad9.example"), timeout).await;
+        let s = up.health.snapshot();
+        assert_eq!(s.breaker, Breaker::Open, "ten: {s:?}");
+        assert_eq!(s.opens, [0, 1], "by the rate, not three in a row");
+
+        // Three FORMERR, seven good ones, six times: 30 % of the window, never more than half.
+        let up = upstream(2, fake(Fake::BadNames(rcode::FORMERR)).await, 1);
+        for i in 0..60 {
+            let name = if i % 10 < 3 { "bad" } else { "ok" };
+            let _ = up
+                .exchange(&question(&format!("{name}{i}.example")), timeout)
+                .await;
+        }
+        let s = up.health.snapshot();
+        assert_eq!((s.requests, s.failures), (60, 18));
+        assert_eq!((s.breaker, s.opens), (Breaker::Closed, [0, 0]), "{s:?}");
+        assert_eq!(up.health.consecutive_failures(), 0);
+    });
+}
+
+/// REQ: UPS-006 (ADR-266) — what a group does with a member's FORMERR is the same as before
+/// the member's health counted it as an answer: the next member is asked (its answer wins), the
+/// first stays in its place, closed, and a group with no other member passes the FORMERR on as
+/// the answer it has.
+#[tokio::test]
+async fn ups_006_a_members_formerr_hands_the_query_to_the_next_member_and_is_the_fallback() {
+    let bad = upstream(1, fake(Fake::BadNames(rcode::FORMERR)).await, 1);
+    let good = upstream(2, fake(HEALTHY).await, 1);
+    let g = Group::new(
+        "g",
+        vec![Arc::clone(&bad), Arc::clone(&good)],
+        Strategy::Failover,
+    );
+    for i in 0..5 {
+        let ans = g
+            .resolve(question(&format!("bad{i}.example")), Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert_eq!(ans.upstream_id, 2, "the next member answered");
+        assert_eq!(ans.attempts, 2, "after the first one's FORMERR");
+        assert_eq!(summarize(&ans.bytes).unwrap().rcode, rcode::NOERROR);
+    }
+    assert_eq!(bad.health.snapshot().breaker, Breaker::Closed);
+    assert_eq!(bad.health.consecutive_failures(), 0);
+    assert_eq!(
+        failures_of(&bad, wayline_upstream::health::Outcome::OtherRcode),
+        5
+    );
+
+    let only_bad = Group::new("b", vec![bad], Strategy::Failover);
+    let ans = only_bad
+        .resolve(question("bad9.example"), Duration::from_secs(2))
+        .await
+        .unwrap();
+    assert_eq!(
+        summarize(&ans.bytes).unwrap().rcode,
+        rcode::FORMERR,
+        "the upstream's FORMERR passed through, as a SERVFAIL is"
+    );
 }
 
 /// REQ: UPS-006 (ADR-013) — members with a `timeout_ms` under the hedge delay's 20 ms floor

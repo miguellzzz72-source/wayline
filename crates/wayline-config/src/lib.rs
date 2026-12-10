@@ -13,6 +13,7 @@
 // REQ: NFR-003 — no unsafe outside wayline-net.
 #![forbid(unsafe_code)]
 
+pub mod alert_fields;
 mod env;
 pub mod mute;
 pub mod safesearch;

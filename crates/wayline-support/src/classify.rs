@@ -11,6 +11,7 @@ use std::net::IpAddr;
 use std::sync::OnceLock;
 
 use serde_json::{Map, Value};
+use wayline_config::alert_fields::{ALERT_FIELDS, Support as AlertSupport};
 
 use crate::pseudo::Category;
 use crate::redact::{Known, Redactor};
@@ -39,18 +40,10 @@ use Class::{Free, Name, NameOrAddress, Plain, Scan, Secret, Url};
 
 /// Every string-valued field of the configuration, by normalized path (`[]` for a list entry, `{}`
 /// for a map key). Fields that are numbers, flags, or fixed words are plain by type and aren't here.
+/// An alert destination's fields aren't here either: they are read from `wayline-config`'s one
+/// declared list of them (`alert_destination_rows`).
 const TABLE: &[(&str, Class)] = &[
     ("access.allowed_networks[]", Scan),
-    ("alerts.destination[].bot_token_file", Scan),
-    ("alerts.destination[].chat_id", Secret),
-    ("alerts.destination[].from", Scan),
-    ("alerts.destination[].name", Plain),
-    ("alerts.destination[].password_file", Scan),
-    ("alerts.destination[].tls_ca", Scan),
-    ("alerts.destination[].to[]", Scan),
-    ("alerts.destination[].token_file", Scan),
-    ("alerts.destination[].url", Url),
-    ("alerts.destination[].username", Secret),
     ("alerts.rule[].name", Plain),
     ("alerts.rule[].to[]", Plain),
     ("anomaly_mute[].devices[]", NameOrAddress(C::Device)),
@@ -238,16 +231,53 @@ const TABLE: &[(&str, Class)] = &[
     ("zone[].record[].value", Free),
 ];
 
+/// The paths of an alert destination's fields start with this.
+const ALERT_DESTINATION: &str = "alerts.destination[].";
+
+/// REQ: API-002, OPS-011 (ADR-261, ADR-156) — the rows for an alert destination's fields, read from
+/// `wayline_config::alert_fields::ALERT_FIELDS`, the one list of what each field of a destination
+/// is, so a field added to the type is classified where the destination's credentials are handled
+/// everywhere else. A field that is a fixed word (`type`) has no row, as no fixed word has.
+fn alert_destination_rows() -> &'static [(String, Class)] {
+    static ROWS: OnceLock<Vec<(String, Class)>> = OnceLock::new();
+    ROWS.get_or_init(|| {
+        ALERT_FIELDS
+            .iter()
+            .filter_map(|f| {
+                let class = match f.support {
+                    AlertSupport::Word => return None,
+                    AlertSupport::Plain => Plain,
+                    AlertSupport::Scan => Scan,
+                    AlertSupport::Url => Url,
+                    AlertSupport::Secret => Secret,
+                };
+                let list = if f.list { "[]" } else { "" };
+                Some((format!("{ALERT_DESTINATION}{}{list}", f.name), class))
+            })
+            .collect()
+    })
+}
+
 /// The class of a normalized path, if the table has one.
 #[must_use]
 pub fn class_of(path: &str) -> Option<Class> {
+    if path.starts_with(ALERT_DESTINATION) {
+        return alert_destination_rows()
+            .iter()
+            .find(|(p, _)| p == path)
+            .map(|(_, c)| *c);
+    }
     TABLE.iter().find(|(p, _)| *p == path).map(|(_, c)| *c)
 }
 
 /// The table's paths (the completeness test checks each is a real field).
 #[must_use]
 pub fn table_paths() -> Vec<&'static str> {
-    TABLE.iter().map(|(p, _)| *p).collect()
+    TABLE
+        .iter()
+        .map(|(p, _)| *p)
+        .chain(alert_destination_rows().iter().map(|(p, _)| p.as_str()))
+        .collect()
 }
 
 /// What the generated schema says about the configuration's fields.
