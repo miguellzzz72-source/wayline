@@ -48,6 +48,7 @@ wayline presets show nextdns --param profile=abc123    # templated presets need 
     <li><code>fastest</code>: the healthy member with the lowest recent response time, plus another one for 5% of queries so its time stays current.</li>
     <li><code>parallel</code>: the <code>parallel_fanout</code> healthy members with the lowest response time at once (2 by default; between 2 and the number of members), and the first good answer wins. The rest start later, like hedges, after about 3× the last started member's usual time (100 ms for a member that hasn't been measured yet, and never more than its attempt timeout), or as soon as an attempt fails. To ask every member at once, set <code>parallel_fanout</code> to the number of members.</li>
   </ul>
+  <p>With every strategy, a member that is slow to answer is hedged: the next one is asked as well, and the first good answer wins (see <a href="https://github.com/miguellzzz72-source/wayline/blob/main/docs/running.md#how-a-query-is-answered">How a query is answered</a>). That holds for <code>failover</code> too: when the first member has not answered after its hedge delay (about 3× its usual response time + 10 ms, never under 20 ms and never more than its attempt timeout; 100 ms for a member that hasn't been measured yet), the second is asked as well, so it sees that name even though the first member is healthy. Any answer other than NOERROR or NXDOMAIN (SERVFAIL, REFUSED, FORMERR, ...) from a member also sends the query on to the next one at once. There is no setting to turn either off.</p>
   <div class="tabs">
     <div role="tablist" aria-label="Ways to change upstreams">
       <button role="tab" type="button">Web UI</button>
@@ -390,7 +391,7 @@ members = ["recursive"]
     <li><b>Private by default:</b> the root servers see only <code>com</code>, the <code>com</code> servers only <code>example.com</code>, and only <code>example.com</code>'s own servers see <code>www.example.com</code>.</li>
     <li><b>Worth turning on:</b> <code>case_randomization</code> (off by default) asks with a random mix of upper and lower case and accepts only answers that echo it, which adds about one bit per letter to what an off-path spoofer must guess.</li>
     <li><b>Fast after the first time:</b> a first lookup in a new zone takes a few round trips (about 30 to 400 ms); after that, one.</li>
-    <li><b>Mix it in:</b> it's an upstream like any other. Use <code>strategy = "failover"</code> with a public resolver as the fallback, or route only some domains through it.</li>
+    <li><b>Mix it in:</b> it's an upstream like any other. Use <code>strategy = "failover"</code> with a public resolver as the fallback, or route only some domains through it. A forwarder in the same group is asked about a name even while the recursive upstream is healthy: when the recursive upstream is slower than about three times its usual response time plus 10 ms (never under 20 ms; a first lookup in a new zone often is) or does not resolve the name. So a public resolver in the group sees those names: to keep every name away from public resolvers, don't put one in the group.</li>
   </ul>
   <p class="muted">Limits, root priming, and safety details: <a href="https://github.com/miguellzzz72-source/wayline/blob/main/docs/running.md#recursive-resolution-no-forwarder">Recursive resolution in the docs</a>.</p>
 </section>
