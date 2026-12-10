@@ -21,6 +21,7 @@
 use std::collections::{HashMap, HashSet};
 
 use serde_json::{Map, Value};
+use wayline_config::alert_fields::{Placement, count_placed, names_placed};
 use wayline_config::url_secrets::{self, Parts, Shape};
 
 use crate::problem::Problem;
@@ -92,27 +93,22 @@ pub const LIST_CARRIERS: [&str; 1] = ["url"];
 /// The fields of a list that decide what it reads: a local file in place of the address.
 pub const LIST_ROUTING: [&str; 1] = ["path"];
 
-/// An alert destination's name: the one field that may change beside a hidden address.
-pub const ALERT_DESTINATION_TUNING: [&str; 1] = ["name"];
+/// An alert destination's name: the one field that may change beside a hidden address. (Read from
+/// `wayline_config::alert_fields::ALERT_FIELDS`, the one list of what each field of a destination
+/// is: this and the next two are its placements, as arrays.)
+pub const ALERT_DESTINATION_TUNING: [&str; count_placed(Placement::Tuning)] =
+    names_placed(Placement::Tuning);
 
 /// An alert destination's address (a webhook's, a topic's, a server's), which can hold a login in
 /// its user part and a token in its query.
-pub const ALERT_DESTINATION_CARRIERS: [&str; 1] = ["url"];
+pub const ALERT_DESTINATION_CARRIERS: [&str; count_placed(Placement::Carrier)] =
+    names_placed(Placement::Carrier);
 
 /// The fields of an alert destination that say what is sent where and how it is trusted: the kind,
 /// the files that hold a token or a password, the account and chat, the sender and recipients and
 /// the CA. A stored address is put back only while they are as stored.
-pub const ALERT_DESTINATION_ROUTING: [&str; 9] = [
-    "type",
-    "bot_token_file",
-    "chat_id",
-    "token_file",
-    "from",
-    "to",
-    "username",
-    "password_file",
-    "tls_ca",
-];
+pub const ALERT_DESTINATION_ROUTING: [&str; count_placed(Placement::Routing)] =
+    names_placed(Placement::Routing);
 
 /// The fields of `Upstream` (kind `upstream`), `FilterList` (kind `list`) or `AlertDestination`
 /// (kind `alert_destination`) in `properties` that this table has not placed in one of its three
@@ -209,7 +205,12 @@ pub fn hide_credentials(kind: &str, def: &mut Value) {
                 }
             }
         }
-        "list" | "alert_destination" => hide_url_field(o, kind, "url"),
+        "list" => hide_url_field(o, kind, "url"),
+        "alert_destination" => {
+            for f in ALERT_DESTINATION_CARRIERS {
+                hide_url_field(o, kind, f);
+            }
+        }
         "forward" => {
             if let Some(Value::Array(servers)) = o.get_mut("servers") {
                 for s in servers {
@@ -1331,6 +1332,46 @@ fn restore_within(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// REQ: API-002 (ADR-261) — the alert destination's three lists and its comparison policy are
+    /// the placements of the one declared list (`wayline_config::alert_fields`): the addresses the
+    /// policy compares are exactly the carriers it hides, and every field the list names is in
+    /// exactly one of the three.
+    #[test]
+    fn api_002_the_alert_destination_policy_reads_the_declared_list() {
+        let declared: Vec<&str> = wayline_config::alert_fields::ALERT_FIELDS
+            .iter()
+            .map(|f| f.name)
+            .collect();
+        let mut placed: Vec<&str> = ALERT_DESTINATION_TUNING
+            .iter()
+            .chain(&ALERT_DESTINATION_CARRIERS)
+            .chain(&ALERT_DESTINATION_ROUTING)
+            .copied()
+            .collect();
+        placed.sort_unstable();
+        let mut want = declared;
+        want.sort_unstable();
+        assert_eq!(placed, want);
+        let addresses: Vec<&str> = ALERT_DESTINATION_POLICY
+            .addresses
+            .iter()
+            .map(|(f, _)| *f)
+            .collect();
+        assert_eq!(addresses, ALERT_DESTINATION_CARRIERS);
+        assert_eq!(ALERT_DESTINATION_POLICY.tuning, ALERT_DESTINATION_TUNING);
+        // A destination's carriers are hidden, and nothing else in it is.
+        let mut d = json!({
+            "name": "n", "type": "ntfy", "url": "https://u:SECRET@ntfy.example/t?auth=SECRET2",
+            "chat_id": "-1001", "username": "me@example.com", "to": ["a@example.com"],
+            "token_file": "/run/secrets/t",
+        });
+        hide_credentials("alert_destination", &mut d);
+        assert_eq!(d["url"], "https://u:(hidden)@ntfy.example/t?auth=(hidden)");
+        assert_eq!(d["chat_id"], "-1001");
+        assert_eq!(d["username"], "me@example.com");
+        assert_eq!(d["token_file"], "/run/secrets/t");
+    }
 
     /// REQ: API-002 (ADR-261) — what `hide_url_credentials` makes of odd URLs: the user part's
     /// password and every query value become the marker; scheme, host, port, path and fragment stay;

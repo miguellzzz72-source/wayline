@@ -7179,10 +7179,11 @@ fn local_file_guard(w: &ManagedWrite, current: Option<&str>) -> Result<(), Probl
 }
 
 /// REQ: OBS-010, API-002 (ADR-179) — the credential-file fields an alert destination (as JSON)
-/// names. (`pub(crate)` for `alerts`' test that every such field is guarded everywhere.)
+/// names, in the order `wayline_config::alert_fields::ALERT_FIELDS` declares them (the one list of
+/// which fields of a destination name one). (`pub(crate)` for `alerts`' test that every such field
+/// is guarded everywhere.)
 pub(crate) fn credential_fields(d: &serde_json::Value) -> Vec<&'static str> {
-    ["token_file", "password_file", "bot_token_file"]
-        .into_iter()
+    wayline_config::alert_fields::credential_file_names()
         .filter(|f| d.get(*f).is_some_and(|v| !v.is_null()))
         .collect()
 }
@@ -7250,14 +7251,8 @@ pub(crate) fn credential_place(
     d: &wayline_config::AlertDestination,
     data_dir: &str,
 ) -> Result<(), Problem> {
-    for (field, path) in [
-        ("bot_token_file", &d.bot_token_file),
-        ("token_file", &d.token_file),
-        ("password_file", &d.password_file),
-    ] {
-        if let Some(p) = path
-            && !crate::secret_path::allowed(p.as_str(), data_dir)
-        {
+    for (field, p) in d.credential_files() {
+        if !crate::secret_path::allowed(p.as_str(), data_dir) {
             return Err(Problem::new(
                 Code::InvalidConfig,
                 format!("`{field}`: use {}", crate::secret_path::places()),

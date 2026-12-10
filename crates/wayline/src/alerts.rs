@@ -281,17 +281,10 @@ pub(crate) fn refused(cfg: &Config, own: &[AlertDestination]) -> HashMap<String,
         .iter()
         .filter(|d| !own.contains(d))
         .filter_map(|d| {
-            let field = [
-                ("bot_token_file", &d.bot_token_file),
-                ("token_file", &d.token_file),
-                ("password_file", &d.password_file),
-            ]
-            .into_iter()
-            .find_map(|(f, p)| {
-                p.as_ref()
-                    .filter(|p| !crate::secret_path::allowed(p.as_str(), data_dir))
-                    .map(|_| f)
-            })?;
+            let field = d
+                .credential_files()
+                .find(|(_, p)| !crate::secret_path::allowed(p.as_str(), data_dir))
+                .map(|(f, _)| f)?;
             Some((
                 d.name.to_string(),
                 format!(
@@ -362,11 +355,7 @@ impl Refusals {
                 .alerts
                 .destination
                 .iter()
-                .filter(|d| {
-                    d.bot_token_file.is_some()
-                        || d.token_file.is_some()
-                        || d.password_file.is_some()
-                })
+                .filter(|d| d.credential_files().next().is_some())
                 .map(|d| (d.name.to_string(), UNCHECKED.to_owned()))
                 .collect();
             return Vec::new();
@@ -2407,8 +2396,10 @@ mod tests {
     /// administrator rule (`credential_fields`) and folder rule (`credential_place`), the check
     /// before sending (`refused`), its fail-closed stand-in when that check can't run
     /// (`Refusals::take`), and the support package's table, which keeps the destination's other
-    /// secrets out too. The table here is held to the configuration's schema, so a new kind or field
-    /// fails this test until it is placed in it.
+    /// secrets out too. Each of those places reads the one declared list of a destination's fields
+    /// (`wayline_config::alert_fields`), which a test in `wayline-config` holds to the schema's
+    /// fields; the table of kinds here is held to the schema's kinds and to that list's credential
+    /// files, so a new kind or credential file fails this test until it is placed in it.
     #[test]
     #[allow(clippy::too_many_lines)] // one table, checked at every place that lists the fields
     fn obs_010_every_alert_credential_field_is_guarded() {
@@ -2443,10 +2434,14 @@ mod tests {
             ("slack", &[]),
             ("email", &["password_file"]),
         ];
-        // A destination's other secrets, which the support package leaves out.
-        let secrets = ["chat_id", "username"];
-        // The rest of a destination.
-        let other = ["name", "type", "url", "from", "to", "tls_ca"];
+        // A destination's other secrets, which the support package leaves out: they are read, with
+        // every other field's classification, from the one declared list (`alert_fields`), which a
+        // test in `wayline-config` holds to the type's schema.
+        let secrets: Vec<&str> = wayline_config::alert_fields::ALERT_FIELDS
+            .iter()
+            .filter(|f| f.support == wayline_config::alert_fields::Support::Secret)
+            .map(|f| f.name)
+            .collect();
 
         let schema = serde_json::to_value(wayline_config::json_schema()).unwrap();
         let defs = schema
@@ -2464,23 +2459,13 @@ mod tests {
         );
         let credentials: HashSet<&str> =
             kinds.iter().flat_map(|(_, f)| f.iter().copied()).collect();
-        let mut in_schema: Vec<&str> = defs["AlertDestination"]["properties"]
-            .as_object()
-            .unwrap()
-            .keys()
-            .map(String::as_str)
-            .collect();
-        in_schema.sort_unstable();
-        let mut here: Vec<&str> = credentials
-            .iter()
-            .copied()
-            .chain(secrets)
-            .chain(other)
-            .collect();
-        here.sort_unstable();
+        // The files the kinds read are exactly the fields the declared list says name a credential
+        // file: a field added there is a field this test has to know a kind reads.
+        let declared: HashSet<&str> =
+            wayline_config::alert_fields::credential_file_names().collect();
         assert_eq!(
-            in_schema, here,
-            "every field of a destination is in this table, once"
+            credentials, declared,
+            "every credential file is read by a kind in this table, and by no field the list does not name"
         );
 
         let data_dir = "/var/lib/wayline-test";

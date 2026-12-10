@@ -917,7 +917,8 @@ impl Upstream {
     }
 
     /// Sends `q` and returns a validated response. Records the outcome in `health`: NOERROR
-    /// and NXDOMAIN are successes; SERVFAIL/REFUSED and transport errors are failures.
+    /// and NXDOMAIN are successes; any other code and transport errors are failures (a code
+    /// from the upstream is an answer to the breaker: [`Outcome::is_answer`]).
     pub async fn exchange(
         &self,
         q: &Question,
@@ -969,7 +970,8 @@ impl Upstream {
             Err(ExchangeError::Lame) => Outcome::ServFail,
         };
         // A failure that is no answer counts as the whole timeout (a dead upstream sorts behind
-        // slow ones); a SERVFAIL or REFUSED came back in the time it took (review 03-04).
+        // slow ones); an error code from the upstream (SERVFAIL, REFUSED, FORMERR, ...) came back in
+        // the time it took (review 03-04, ADR-266).
         let latency = if outcome == Outcome::Ok || outcome.is_answer() {
             start.elapsed()
         } else {
