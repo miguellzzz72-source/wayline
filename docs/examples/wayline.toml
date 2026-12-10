@@ -91,3 +91,12 @@ value = "192.168.1.10"
 
 [local]
 auto_ptr = true
+
+# Device names from the lease file of a dnsmasq on this host (this node's own file only: it is
+# never shared, and an older build refuses the key). identify = true lets its MAC addresses
+# identify devices too, while the file is owned by root or this node's user and nobody else can
+# write it. See docs/running.md, "Names from dnsmasq's lease file".
+# [[dnsmasq_leases]]
+# path = "/var/lib/misc/dnsmasq.leases"
+# name = "dnsmasq"
+# identify = false
