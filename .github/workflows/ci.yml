@@ -416,6 +416,11 @@ jobs:
       # input, names shown, a push that clears, the audit row.
       - name: DHCP lease push
         run: bash deploy/dhcp-push-e2e.sh target/bench-fast/wayline
+      # REQ: T8.2, FLT-006, API-010 (ADR-267; issue 150) — a node on the same host as a dnsmasq reads
+      # its lease file: names, a rewrite in place, identify only for a file others cannot write,
+      # a reload that removes the section. The file is written by the script, not by a dnsmasq.
+      - name: dnsmasq lease file
+        run: bash deploy/dnsmasq-file-e2e.sh target/bench-fast/wayline
       # REQ: FLT-006, DNS-014, DNS-015 (ADR-238) — clients named by a trusted forwarder's ECS,
       # behind real CoreDNS, dnsmasq, nginx and HAProxy.
       - name: ECS from DNS forwarders

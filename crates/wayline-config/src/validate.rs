@@ -51,6 +51,7 @@ pub(crate) fn validate(cfg: &Config, errors: &mut Vec<ConfigError>) -> Vec<Strin
     clients(cfg, &mut r);
     ecs_forwarders(cfg, &mut r);
     dhcp_push_sources(cfg, &mut r);
+    dnsmasq_leases(cfg, &mut r);
     rules(cfg, &mut r);
     services(cfg, &mut r);
     schedules(cfg, &mut r);
@@ -2907,6 +2908,61 @@ fn dhcp_push_sources(cfg: &Config, r: &mut Report<'_>) {
                 format!("clients.dhcp_push_sources[{i}]"),
                 format!("`{s}` is listed twice"),
             );
+        }
+    }
+}
+
+/// REQ: FLT-006, API-010, T8.2 (ADR-267) — the lease files of a `dnsmasq` on this host: at most
+/// [`crate::MAX_DNSMASQ_LEASES`], each an absolute path to a file (not empty, not ending in `/`),
+/// each with a name a push could not use for another source (`file:<name>` is the key of its set,
+/// and a `:` never occurs in a push's `source`), no name or path twice. `identify` with
+/// `[clients] router_macs` off has no effect: said, not refused (the push's answer says the same).
+fn dnsmasq_leases(cfg: &Config, r: &mut Report<'_>) {
+    let list = &cfg.dnsmasq_leases;
+    if list.len() > crate::MAX_DNSMASQ_LEASES {
+        r.err(
+            "dnsmasq_leases",
+            format!("at most {} lease files", crate::MAX_DNSMASQ_LEASES),
+        );
+    }
+    let mut names = HashSet::new();
+    let mut paths = HashSet::new();
+    for (i, e) in list.iter().enumerate() {
+        let path = e.path.as_str();
+        if path.is_empty() {
+            r.err(
+                format!("dnsmasq_leases[{i}].path"),
+                "the path of dnsmasq's lease file (its `dhcp-leasefile`, `/tmp/dhcp.leases` on OpenWrt) is required",
+            );
+        } else if !path.starts_with('/') || path.ends_with('/') {
+            r.err(
+                format!("dnsmasq_leases[{i}].path"),
+                "an absolute path to a file (it starts with `/` and doesn't end with one)",
+            );
+        } else if !paths.insert(path) {
+            r.err(
+                format!("dnsmasq_leases[{i}].path"),
+                format!("`{path}` is listed twice"),
+            );
+        }
+        if !crate::valid_push_source(e.name.as_str()) {
+            r.err(
+                format!("dnsmasq_leases[{i}].name"),
+                "1 to 64 of letters, digits, `.`, `_` and `-`",
+            );
+        } else if !names.insert(e.name.as_str()) {
+            r.err(
+                format!("dnsmasq_leases[{i}].name"),
+                format!(
+                    "`{}` is used twice: give each lease file a name of its own",
+                    e.name
+                ),
+            );
+        }
+        if e.identify && !cfg.clients.router_macs {
+            r.warn(format!(
+                "dnsmasq_leases[{i}].identify: has no effect while `[clients] router_macs` is off: the file's host names name devices, its MAC addresses identify none"
+            ));
         }
     }
 }

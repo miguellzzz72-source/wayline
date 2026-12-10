@@ -39,6 +39,21 @@ impl Row {
     }
 }
 
+/// REQ: FLT-006, API-010 (ADR-267) — what a set read from a lease file on this host is keyed by:
+/// `file:<name>`. A push's `source` never holds a `:` (`wayline_config::valid_push_source`), so no
+/// push can replace, clear or collide with a file's set, and `[clients] dhcp_push_sources` cannot
+/// list one.
+pub(crate) const FILE_PREFIX: &str = "file:";
+
+/// The key of the set a `[[dnsmasq_leases]]` entry of this name holds.
+pub(crate) fn file_key(name: &str) -> String {
+    format!("{FILE_PREFIX}{name}")
+}
+
+fn is_file_key(key: &str) -> bool {
+    key.starts_with(FILE_PREFIX)
+}
+
 /// One source's set. The rows are shared, so reading the sets never copies them.
 #[derive(Debug)]
 struct Set {
@@ -48,19 +63,34 @@ struct Set {
     ended: usize,
     /// Older than [`STALE_AFTER_S`] at the last tick: it names, but identifies nothing.
     stale: bool,
+    /// REQ: FLT-006 (ADR-267) — a set read from a lease file carries the decision whether its MAC
+    /// addresses may identify devices (`identify` asked for, and the file owned by root or this
+    /// node's user and not writable by others); a pushed set's is the admin's list, so `None`.
+    identify: Option<bool>,
 }
 
-/// Why a push is refused.
+/// Why a set is refused.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Refused {
     /// A new source while [`MAX_SOURCES`] hold a set.
     Sources,
     /// More than [`MAX_ENTRIES`] leases in all, `elsewhere` of them held by other sources.
     Entries { elsewhere: usize },
+    /// REQ: API-010 (ADR-267) — a push named a source of the form a lease file's set is keyed by.
+    Reserved,
 }
 
-/// A set as the router task reads it: its source, rows, and whether it is stale.
-pub(crate) type Snapshot = (String, Arc<Vec<Row>>, bool);
+/// A set as the router task reads it.
+#[derive(Debug)]
+pub(crate) struct Snapshot {
+    pub(crate) source: String,
+    pub(crate) rows: Arc<Vec<Row>>,
+    /// Not refreshed within [`STALE_AFTER_S`]: it names, but identifies nothing.
+    pub(crate) stale: bool,
+    /// REQ: FLT-006 (ADR-267) — for a set read from a lease file, whether its MACs may identify
+    /// devices; `None` for a pushed one, which `[clients] dhcp_push_sources` decides.
+    pub(crate) identify: Option<bool>,
+}
 
 /// The sets pushed so far, by source.
 #[derive(Debug, Default)]
@@ -84,6 +114,9 @@ impl PushedLeases {
         rows: Vec<Row>,
         at: Instant,
     ) -> Result<bool, Refused> {
+        if is_file_key(source) {
+            return Err(Refused::Reserved);
+        }
         self.tick(at);
         if rows.is_empty() {
             let had = self.sets.remove(source).is_some();
@@ -92,40 +125,123 @@ impl PushedLeases {
             }
             return Ok(had);
         }
-        if !self.sets.contains_key(source) && self.sets.len() >= MAX_SOURCES {
+        // REQ: API-010 (ADR-267) — the sets read from a lease file are not pushers: they take no
+        // slot of the eight and none of the 2,048 leases (each has its own, `replace_file`).
+        if !self.sets.contains_key(source)
+            && self.sets.keys().filter(|k| !is_file_key(k)).count() >= MAX_SOURCES
+        {
             return Err(Refused::Sources);
         }
         let elsewhere: usize = self
             .sets
             .iter()
-            .filter(|(k, _)| k.as_str() != source)
+            .filter(|(k, _)| k.as_str() != source && !is_file_key(k))
             .map(|(_, s)| s.rows.len() - s.ended)
             .sum();
         if elsewhere + rows.len() > MAX_ENTRIES {
             return Err(Refused::Entries { elsewhere });
         }
-        // The same devices again, and nothing ended or stale to put right: only the clock moves.
-        let same = self.sets.get(source).is_some_and(|s| {
+        Ok(self.put(source, rows, None, at))
+    }
+
+    /// Stores `rows` as `key`'s set and bumps the generation unless nothing changed (the same
+    /// devices and the same `identify`, with nothing ended or stale to put right: only the clock
+    /// moves). Whether something changed.
+    fn put(&mut self, key: &str, rows: Vec<Row>, identify: Option<bool>, at: Instant) -> bool {
+        let same = self.sets.get(key).is_some_and(|s| {
             !s.stale
                 && s.ended == 0
+                && s.identify == identify
                 && s.rows
                     .iter()
                     .map(|r| &r.device)
                     .eq(rows.iter().map(|r| &r.device))
         });
         self.sets.insert(
-            source.to_owned(),
+            key.to_owned(),
             Set {
                 at,
                 rows: Arc::new(rows),
                 ended: 0,
                 stale: false,
+                identify,
             },
         );
         if !same {
             self.generation += 1;
         }
-        Ok(!same)
+        !same
+    }
+
+    /// REQ: FLT-006, API-010 (ADR-267) — replaces the set read from a lease file (`key` is
+    /// [`file_key`]) at `at`; an empty one removes it. `identify`: whether the file's MAC addresses
+    /// may identify devices. Whether anything changed. The set has a budget of its own,
+    /// [`MAX_ENTRIES`] leases: the pushes' eight sources and their 2,048 leases are not touched by
+    /// it and do not touch it, and the cluster exchange trims whatever does not fit its frame.
+    /// An identical read still moves the clock (`at`), so a quiet healthy file does not go stale.
+    pub(crate) fn replace_file(
+        &mut self,
+        key: &str,
+        rows: Vec<Row>,
+        identify: bool,
+        at: Instant,
+    ) -> Result<bool, Refused> {
+        if !is_file_key(key) {
+            return Err(Refused::Reserved);
+        }
+        self.tick(at);
+        if rows.is_empty() {
+            let had = self.sets.remove(key).is_some();
+            if had {
+                self.generation += 1;
+            }
+            return Ok(had);
+        }
+        if rows.len() > MAX_ENTRIES {
+            return Err(Refused::Entries { elsewhere: 0 });
+        }
+        Ok(self.put(key, rows, Some(identify), at))
+    }
+
+    /// REQ: FLT-006 (ADR-267) — changes whether a held file set's MACs may identify devices,
+    /// leaving its rows and its clock alone (a `chmod` or a reload that flips `identify` must show
+    /// at once, not through the settle rule). Whether it changed.
+    pub(crate) fn set_identify(&mut self, key: &str, identify: bool) -> bool {
+        match self.sets.get_mut(key) {
+            Some(s) if is_file_key(key) && s.identify != Some(identify) => {
+                s.identify = Some(identify);
+                self.generation += 1;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// The devices of the set held under `key` whose leases have not ended at `now`; `None` when
+    /// no set is held (it was never read, was cleared, or ran out).
+    pub(crate) fn live_devices(&self, key: &str, now: Instant) -> Option<Vec<super::Device>> {
+        self.sets.get(key).map(|s| {
+            s.rows
+                .iter()
+                .filter(|r| !r.ended(now))
+                .map(|r| r.device.clone())
+                .collect()
+        })
+    }
+
+    /// How many leases the set held under `key` has that have not ended at `now` (what
+    /// [`live_devices`](Self::live_devices) would hold, counted without copying them); 0 when no
+    /// set is held.
+    pub(crate) fn live_count(&self, key: &str, now: Instant) -> usize {
+        self.sets
+            .get(key)
+            .map_or(0, |s| s.rows.iter().filter(|r| !r.ended(now)).count())
+    }
+
+    /// REQ: FLT-006 (ADR-267) — whether the file set held under `key` may identify devices by its
+    /// MAC addresses (the flag the view uses, apart from staleness); false when no set is held.
+    pub(crate) fn identifies(&self, key: &str) -> bool {
+        self.sets.get(key).is_some_and(|s| s.identify == Some(true))
     }
 
     /// Brings the sets up to `now`: forgets a set not refreshed within [`PUSH_TTL`], marks one
@@ -155,9 +271,14 @@ impl PushedLeases {
         let mut v: Vec<Snapshot> = self
             .sets
             .iter()
-            .map(|(k, s)| (k.clone(), Arc::clone(&s.rows), s.stale))
+            .map(|(k, s)| Snapshot {
+                source: k.clone(),
+                rows: Arc::clone(&s.rows),
+                stale: s.stale,
+                identify: s.identify,
+            })
             .collect();
-        v.sort_by(|a, b| a.0.cmp(&b.0));
+        v.sort_by(|a, b| a.source.cmp(&b.source));
         v
     }
 
@@ -202,7 +323,7 @@ pub(crate) struct Checked {
 /// REQ: API-010, FLT-006 (ADR-248) — a MAC as six pairs of hex digits with one kind of separator
 /// (`:` or `-`), after trimming: the bytes, from which the canonical form is written. Stricter than
 /// [`crate::identify::oui::parse_mac`], which also reads `+a`, one-digit and long groups.
-fn strict_mac(s: &str) -> Option<[u8; 6]> {
+pub(super) fn strict_mac(s: &str) -> Option<[u8; 6]> {
     let b = s.trim().as_bytes();
     if b.len() != 17 || !matches!(b[2], b':' | b'-') {
         return None;
@@ -272,31 +393,55 @@ pub(crate) fn check(
                 "`leases[{i}].hostname`: too long, or has control or invisible characters"
             )));
         }
-        if l.expires_unix_seconds != 0 && l.expires_unix_seconds <= now_unix {
+        if ended(l.expires_unix_seconds, now_unix) {
             out.skipped_expired += 1;
             continue;
         }
-        if ip.is_loopback()
-            || ip.is_unspecified()
-            || ip.is_multicast()
-            || ip.is_broadcast()
-            || mac == [0; 6]
-            || mac[0] & 1 == 1
-        {
+        if unusable(ip, mac) {
             out.skipped_unusable += 1;
             continue;
         }
-        let until = (l.expires_unix_seconds != 0)
-            .then(|| now.checked_add(Duration::from_secs(l.expires_unix_seconds - now_unix)))
-            .flatten();
-        let canonical = format!(
-            "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
-            mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]
-        );
         out.rows.push(Row {
-            device: (canonical, ip, name.map(str::to_owned)),
-            until,
+            device: (canonical_mac(mac), ip, name.map(str::to_owned)),
+            until: end_of(l.expires_unix_seconds, now_unix, now),
         });
     }
     Ok(out)
+}
+
+/// REQ: API-010, FLT-006 (ADR-248, ADR-267) — a lease that has already ended at `now_unix`
+/// (`0`: it has no end).
+pub(super) fn ended(expires_unix_seconds: u64, now_unix: u64) -> bool {
+    expires_unix_seconds != 0 && expires_unix_seconds <= now_unix
+}
+
+/// REQ: API-010, FLT-006 (ADR-248, ADR-267) — a row no device can have: an address of loopback,
+/// unspecified, multicast or broadcast, or a MAC that is all zero or multicast.
+pub(super) fn unusable(ip: Ipv4Addr, mac: [u8; 6]) -> bool {
+    ip.is_loopback()
+        || ip.is_unspecified()
+        || ip.is_multicast()
+        || ip.is_broadcast()
+        || mac == [0; 6]
+        || mac[0] & 1 == 1
+}
+
+/// REQ: API-010 (ADR-248, ADR-267) — a MAC as the rows keep it: lower case, with colons.
+pub(super) fn canonical_mac(mac: [u8; 6]) -> String {
+    format!(
+        "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+        mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]
+    )
+}
+
+/// REQ: API-010 (ADR-248, ADR-267) — when a lease ends on this node's monotonic clock (`None`: it
+/// has no end, or one too far away to represent), from the wall-clock second it ends at.
+pub(super) fn end_of(expires_unix_seconds: u64, now_unix: u64, now: Instant) -> Option<Instant> {
+    (expires_unix_seconds != 0)
+        .then(|| {
+            now.checked_add(Duration::from_secs(
+                expires_unix_seconds.saturating_sub(now_unix),
+            ))
+        })
+        .flatten()
 }

@@ -20,6 +20,8 @@
 //! Never on the DNS path; a router that's down keeps its last answer and is logged.
 
 mod fritzbox;
+mod lease_file;
+mod lease_reader;
 
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
@@ -48,6 +50,7 @@ pub(crate) type Seen = Vec<Device>;
 pub(crate) type Device = (String, Ipv4Addr, Option<String>);
 
 pub(crate) mod pushed;
+pub(crate) use lease_reader::{LeaseFileStatus, run as run_lease_files};
 pub(crate) use pushed::{PushedLeases, Refused, check as check_push};
 
 /// REQ: T8.2, FLT-006 (ADR-248) — a pushed set as [`rebuild`] reads it: its part, and whether it
@@ -79,6 +82,10 @@ impl PushedSeen {
 /// source's rows are carried as a router's offline clients: they name an address no connected row
 /// names, they are not "seen", they take part in no MAC rule and withhold nothing, and their MAC is
 /// dropped. A lease that has ended at `now` is left out.
+///
+/// REQ: FLT-006 (ADR-267) — a set read from a lease file on this host (`file:<name>`) is not listed
+/// anywhere: it carries its own decision (`identify` asked for, and a file that is trusted), which
+/// the reader stored with it.
 fn pushed_parts(
     snapshot: &[pushed::Snapshot],
     trusted: &[String],
@@ -86,9 +93,13 @@ fn pushed_parts(
 ) -> HashMap<String, PushedPart> {
     snapshot
         .iter()
-        .map(|(source, rows, stale)| {
+        .map(|set| {
+            let (source, rows, stale) = (&set.source, &set.rows, &set.stale);
             let live = rows.iter().filter(|r| r.until.is_none_or(|u| u > now));
-            let polled = if trusted.iter().any(|t| t == source) {
+            let identifies = set
+                .identify
+                .unwrap_or_else(|| trusted.iter().any(|t| t == source));
+            let polled = if identifies {
                 Polled::now(live.map(|r| r.device.clone()).collect())
             } else {
                 Polled {

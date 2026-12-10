@@ -841,6 +841,8 @@ pub(crate) fn render(src: &Sources) -> String {
     src.pipeline.kube.render(&mut w, crate::kubernetes::now_s());
     // REQ: CLU-014 — drills: running, dropped, and the last report's numbers.
     crate::drill::render(src, &mut w);
+    // REQ: OBS-005 (ADR-267) — the lease files of `[[dnsmasq_leases]]`: up, leases held, age.
+    src.pipeline.lease_files.render(&mut w, Instant::now());
     render_slo(&mut w, &src.config.load().slo);
     render_probes(&mut w, &src.probes);
     crate::watchdog::render(&mut w);

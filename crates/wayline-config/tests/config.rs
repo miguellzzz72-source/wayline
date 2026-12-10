@@ -497,6 +497,152 @@ fn flt_006_dhcp_push_sources_are_names_a_push_can_use() {
     assert!(load(&format!("[{}]", eight.join(", "))).is_ok());
 }
 
+/// The `[[dnsmasq_leases]]` entries of a loaded configuration as JSON (what `config check --print`
+/// shows), so a test says what the file holds, not how the struct is spelled.
+fn leases_json(loaded: &wayline_config::Loaded) -> serde_json::Value {
+    serde_json::to_value(&loaded.config)
+        .map_or(serde_json::Value::Null, |v| v["dnsmasq_leases"].clone())
+}
+
+/// Whether the check said nothing about `[[dnsmasq_leases]]` (it may say other things about a
+/// configuration with no upstream).
+fn no_lease_warning(loaded: &wayline_config::Loaded) -> bool {
+    !loaded.warnings.iter().any(|w| w.contains("dnsmasq_leases"))
+}
+
+// REQ: FLT-006, API-010, T8.2 (ADR-267) — `[[dnsmasq_leases]]` names a lease file on this host:
+// nothing by default (and then no key at all in the effective configuration), the source name
+// defaults to `dnsmasq`, and `identify` to false (names only).
+#[test]
+fn flt_006_dnsmasq_leases_defaults_and_parses() {
+    let none = load_str("").unwrap();
+    assert!(
+        serde_json::to_value(&none.config)
+            .unwrap()
+            .get("dnsmasq_leases")
+            .is_none(),
+        "an empty list is not written"
+    );
+    let one = load_str("[[dnsmasq_leases]]\npath = \"/tmp/dhcp.leases\"\n").unwrap();
+    assert!(no_lease_warning(&one), "{:?}", one.warnings);
+    assert_eq!(
+        leases_json(&one),
+        serde_json::json!([{"path": "/tmp/dhcp.leases", "name": "dnsmasq", "identify": false}])
+    );
+    let two = load_str(
+        "[[dnsmasq_leases]]\npath = \"/tmp/dhcp.leases\"\nidentify = true\n\
+         [[dnsmasq_leases]]\npath = \"/var/lib/misc/guest.leases\"\nname = \"guest\"\n",
+    )
+    .unwrap();
+    assert_eq!(
+        leases_json(&two),
+        serde_json::json!([
+            {"path": "/tmp/dhcp.leases", "name": "dnsmasq", "identify": true},
+            {"path": "/var/lib/misc/guest.leases", "name": "guest", "identify": false}
+        ])
+    );
+    // An unknown key, and a missing path, are errors at their place.
+    let errs = load_str("[[dnsmasq_leases]]\npath = \"/tmp/a\"\nbogus = 1\n").unwrap_err();
+    assert!(
+        errs.iter().any(|e| e.to_string().contains("bogus")),
+        "{errs:?}"
+    );
+    let errs = load_str("[[dnsmasq_leases]]\nname = \"x\"\n").unwrap_err();
+    assert_eq!(paths(&errs), ["dnsmasq_leases[0].path"]);
+}
+
+// REQ: FLT-006, T8.2 (ADR-267) — each mistake in `[[dnsmasq_leases]]` is reported at its path: a
+// path that is empty, relative or ends in `/`, a name a push could not use, a name or a path twice,
+// and more than four entries.
+#[test]
+fn flt_006_dnsmasq_leases_are_checked_at_their_paths() {
+    let one = |body: &str| load_str(&format!("[[dnsmasq_leases]]\n{body}\n"));
+    assert_eq!(
+        paths(&one("path = \"\"").unwrap_err()),
+        ["dnsmasq_leases[0].path"]
+    );
+    assert_eq!(
+        paths(&one("path = \"dhcp.leases\"").unwrap_err()),
+        ["dnsmasq_leases[0].path"]
+    );
+    assert_eq!(
+        paths(&one("path = \"./dhcp.leases\"").unwrap_err()),
+        ["dnsmasq_leases[0].path"]
+    );
+    assert_eq!(
+        paths(&one("path = \"/var/lib/misc/\"").unwrap_err()),
+        ["dnsmasq_leases[0].path"]
+    );
+    assert_eq!(
+        paths(&one("path = \"/tmp/a\"\nname = \"has space\"").unwrap_err()),
+        ["dnsmasq_leases[0].name"]
+    );
+    assert_eq!(
+        paths(&one("path = \"/tmp/a\"\nname = \"\"").unwrap_err()),
+        ["dnsmasq_leases[0].name"]
+    );
+    assert_eq!(
+        paths(&one("path = \"/tmp/a\"\nname = \"a:b\"").unwrap_err()),
+        ["dnsmasq_leases[0].name"],
+        "`:` is what keeps a file's set apart from a push's"
+    );
+    let long = format!("path = \"/tmp/a\"\nname = \"{}\"", "n".repeat(65));
+    assert_eq!(paths(&one(&long).unwrap_err()), ["dnsmasq_leases[0].name"]);
+    let sixty_four = format!("path = \"/tmp/a\"\nname = \"{}\"", "n".repeat(64));
+    assert!(one(&sixty_four).is_ok());
+
+    let entry = |path: &str, name: &str| {
+        format!("[[dnsmasq_leases]]\npath = \"{path}\"\nname = \"{name}\"\n")
+    };
+    let same_name = format!("{}{}", entry("/tmp/a", "x"), entry("/tmp/b", "x"));
+    assert_eq!(
+        paths(&load_str(&same_name).unwrap_err()),
+        ["dnsmasq_leases[1].name"]
+    );
+    let same_path = format!("{}{}", entry("/tmp/a", "x"), entry("/tmp/a", "y"));
+    assert_eq!(
+        paths(&load_str(&same_path).unwrap_err()),
+        ["dnsmasq_leases[1].path"]
+    );
+    let five: String = (0..5)
+        .map(|i| entry(&format!("/tmp/f{i}"), &format!("n{i}")))
+        .collect();
+    assert_eq!(
+        paths(&load_str(&five).unwrap_err()),
+        ["dnsmasq_leases"],
+        "at most four"
+    );
+    let four: String = (0..4)
+        .map(|i| entry(&format!("/tmp/f{i}"), &format!("n{i}")))
+        .collect();
+    assert!(load_str(&four).is_ok());
+}
+
+// REQ: FLT-006, T8.2 (ADR-267) — an entry that asks for `identify` while `[clients] router_macs`
+// is off has no effect (the same word the push's answer says): the check warns, never refuses.
+#[test]
+fn flt_006_config_check_warns_when_identify_has_no_effect() {
+    let on = "[[dnsmasq_leases]]\npath = \"/tmp/a\"\nidentify = true\n";
+    let ok = load_str(on).unwrap();
+    assert!(no_lease_warning(&ok), "{:?}", ok.warnings);
+    let off = load_str(&format!("[clients]\nrouter_macs = false\n{on}")).unwrap();
+    assert!(
+        off.warnings
+            .iter()
+            .any(|w| w.contains("dnsmasq_leases[0]") && w.contains("router_macs")),
+        "{:?}",
+        off.warnings
+    );
+    let names_only =
+        load_str("[clients]\nrouter_macs = false\n[[dnsmasq_leases]]\npath = \"/tmp/a\"\n")
+            .unwrap();
+    assert!(
+        no_lease_warning(&names_only),
+        "names need no MAC rule: {:?}",
+        names_only.warnings
+    );
+}
+
 // REQ: FLT-005 (ADR-050) — a network can belong to one group; colors are #rrggbb.
 #[test]
 fn flt_005_group_networks_validation() {

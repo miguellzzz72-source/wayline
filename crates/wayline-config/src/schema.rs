@@ -76,6 +76,13 @@ pub struct Config {
     /// REQ: OPS-012 (ADR-163) — the watchdog: a node that stops answering writes a dump and
     /// restarts. Node-local: it watches this process.
     pub watchdog: WatchdogConfig,
+    /// REQ: FLT-006, API-010, T8.2 (ADR-267, GitHub issue #150) — lease files of a `dnsmasq` that
+    /// runs on this host: each names the devices in it, and, with `identify`, lets their MAC
+    /// addresses identify them. Node-local (a path on this node's own disk), written in the node's
+    /// own file only, and not written while empty. An older version refuses the key: take the
+    /// section out before going back to one.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub dnsmasq_leases: Vec<DnsmasqLeases>,
     /// REQ: OBS-025 (T13.3) — what kind of device each address is, guessed from its MAC
     /// vendor, the names it announces, and the domains it talks to.
     pub identify: IdentifyConfig,
@@ -154,6 +161,7 @@ impl Default for Config {
             simulate: SimulateConfig::default(),
             support: SupportConfig::default(),
             watchdog: WatchdogConfig::default(),
+            dnsmasq_leases: Vec::new(),
             identify: IdentifyConfig::default(),
             kubernetes: KubernetesConfig::default(),
             drill: DrillConfig::default(),
@@ -2181,6 +2189,43 @@ impl Default for WatchdogConfig {
         }
     }
 }
+
+/// REQ: FLT-006, API-010, T8.2 (ADR-267, GitHub issue #150) — one lease file of a `dnsmasq` on this
+/// host (`[[dnsmasq_leases]]`, at most [`MAX_DNSMASQ_LEASES`]). The node reads it itself, with no
+/// network call and no token, every few seconds, and holds what it says as a pushed set
+/// (`file:<name>`, ADR-248). A host name always names a device. The MAC addresses in it identify
+/// devices (like a `[[router]]`'s list) only with `identify = true`, `[clients] router_macs` on,
+/// and a file that is a regular file owned by root or by the user the node runs as and that group
+/// and others cannot write. The path is a file on this node's own disk, so the section is
+/// node-local: never replicated, never set through the API or the UI.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields, default)]
+pub struct DnsmasqLeases {
+    /// Absolute path of the lease file (dnsmasq's `dhcp-leasefile`: `/tmp/dhcp.leases` on `OpenWrt`).
+    /// A regular file of at most 1 MiB. The node only reads it.
+    pub path: SafeString,
+    /// This source's name in logs, metrics and the leases list: 1 to 64 of letters, digits, `.`,
+    /// `_` and `-`. Two entries need a name each.
+    pub name: SafeString,
+    /// `true`: the MAC addresses in the file may identify devices, as a router's do (needs
+    /// `[clients] router_macs`, and a file owned by root or the node's user that group and others
+    /// cannot write; otherwise names only). `false` (the default): host names only.
+    pub identify: bool,
+}
+
+impl Default for DnsmasqLeases {
+    fn default() -> Self {
+        Self {
+            path: SafeString::default(),
+            name: SafeString::from("dnsmasq"),
+            identify: false,
+        }
+    }
+}
+
+/// REQ: FLT-006, T8.2 (ADR-267) — most `[[dnsmasq_leases]]` entries (`OpenWrt` can run several
+/// `dnsmasq` instances, each with its own lease file).
+pub const MAX_DNSMASQ_LEASES: usize = 4;
 
 /// REQ: OPS-012 — what the watchdog does with a stuck node.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]

@@ -282,6 +282,7 @@
 {#snippet routerentry()}<code translate="no">[[router]]</code>{/snippet}
 {#snippet mdnskey()}<code translate="no">[clients] mdns</code>{/snippet}
 {#snippet mdnson()}<code translate="no">[clients] mdns = true</code>{/snippet}
+{#snippet leasesection()}<code translate="no">[[dnsmasq_leases]]</code>{/snippet}
 {#snippet anomalykey()}<code translate="no">[telemetry.anomaly] enabled</code>{/snippet}
 {#snippet groupkey()}<code translate="no">wayline.io/group</code>{/snippet}
 
@@ -444,7 +445,7 @@
         <T ctx="clients" msg={"Names your router's DHCP knows (<routerentry/>: UniFi, OPNsense, MikroTik), or that devices announced themselves over mDNS (<mdnskey/>). Unnamed devices already show these names; click an address to keep one, change it, or put the device in a group."} {routerentry} {mdnskey} />
       </p>
       {#if found.length === 0}
-        <p class="empty"><T ctx="clients" msg={'Nothing discovered yet. Connect your router under <strong>Routers</strong>, below, or set <mdnson/>.'} {strong} {mdnson} /></p>
+        <p class="empty"><T ctx="clients" msg={'Nothing discovered yet. Connect your router under <strong>Routers</strong>, below, or set <mdnson/>.'} {strong} {mdnson} /> <T ctx="clients" msg={"Or read the lease file of a dnsmasq on this host: add <leasesection/> to the node's own configuration file."} {leasesection} /></p>
       {:else}
         <div class="table-wrap">
           <table>
