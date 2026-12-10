@@ -2979,6 +2979,17 @@ pub struct OidcConfig {
     /// (source NAT), address checks can't be trusted: use `[]`. A provider that fails to set up
     /// leaves this limit in force.
     pub allowed_admin_networks: Vec<Cidr>,
+    /// REQ: API-004 (issue #193, ADR-263) — start the sign-in with the provider for a visitor who is
+    /// not signed in, without a click, instead of showing the "Sign in with ..." button. It takes
+    /// effect only when exactly one `[[auth.oidc.provider]]` is set, `disable_local_login` is on,
+    /// and the password form is not offered to that visitor (they are outside
+    /// `allowed_admin_networks`): a visitor who is offered the form still gets the page, as today.
+    /// After a sign-out, or when the provider refuses or the sign-in does not take, the page waits
+    /// for a click and says why. Set it only after every node runs a version that knows the key
+    /// (an older one refuses to start with an unknown key), and remove it before a downgrade.
+    /// `#/?autostart=off` on the sign-in page shows the button without starting. Default: false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub auto_start: bool,
     pub provider: Vec<OidcProvider>,
     /// REQ: AGT-008 (T7.4) — MCP clients (AI assistants) sign in through this provider (its
     /// `id`) with OAuth 2.1: Wayline accepts the provider's JWT access tokens issued for
@@ -2994,6 +3005,7 @@ impl Default for OidcConfig {
             public_url: SafeString::default(),
             disable_local_login: false,
             allowed_admin_networks: AccessConfig::default().allowed_networks,
+            auto_start: false,
             provider: Vec::new(),
             mcp_provider: SafeString::default(),
             mcp_audience: SafeString::default(),

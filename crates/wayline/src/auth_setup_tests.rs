@@ -130,6 +130,11 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Seen {
 /// notice is the only one that says "password sign-in"), plus whether it logged that the
 /// provider could not be set up.
 fn start_up(c: &Config) -> (Vec<(tracing::Level, String)>, bool) {
+    start_up_saying(c, "password sign-in")
+}
+
+/// [`start_up`] for the lines that contain `needle`.
+fn start_up_saying(c: &Config, needle: &str) -> (Vec<(tracing::Level, String)>, bool) {
     use tracing_subscriber::layer::SubscriberExt as _;
     let seen = Seen::default();
     let sub = tracing_subscriber::registry().with(seen.clone());
@@ -139,7 +144,7 @@ fn start_up(c: &Config) -> (Vec<(tracing::Level, String)>, bool) {
     let provider_failed = all.iter().any(|(_, l)| l.contains("OIDC sign-in disabled"));
     let notices = all
         .into_iter()
-        .filter(|(_, l)| l.contains("password sign-in"))
+        .filter(|(_, l)| l.contains(needle))
         .collect();
     (notices, provider_failed)
 }
@@ -641,4 +646,92 @@ fn api_004_the_start_up_line_and_the_policy_agree() {
             "loopbackIsTrustedProxy": false
         })
     );
+}
+
+// REQ: API-004 (issue #193, ADR-263) — with `auto_start` on and taking effect (one provider, the
+// password form restricted), start-up says who is sent to the provider without a click: information
+// for a list of machines or no list, a warning for a list that covers whole networks (everyone there
+// still gets the page with the button, and the way to change that is the list), and information for a
+// Helm resolver pod, which has no sign-in. Off, or with no effect (two providers, the form not
+// restricted: `config check` says that), it says nothing about it.
+#[test]
+fn api_004_start_up_says_who_auto_start_reaches() {
+    let on = |dir: &Path, networks: Vec<Cidr>| {
+        let mut c = break_glass(dir, networks, None);
+        c.auth.oidc.auto_start = true;
+        c
+    };
+    let said = |c: &Config| start_up_saying(c, "auto_start").0;
+    let default = Config::default().auth.oidc.allowed_admin_networks;
+
+    for (what, networks, level, says) in [
+        (
+            "no list: nobody is offered the form",
+            Vec::new(),
+            tracing::Level::INFO,
+            "sent to Keycloak without a click",
+        ),
+        (
+            "machines named one by one",
+            cidrs(&["192.168.1.10/32"]),
+            tracing::Level::INFO,
+            "except from 192.168.1.10/32",
+        ),
+        (
+            "this machine only",
+            cidrs(&["127.0.0.0/8", "::1/128"]),
+            tracing::Level::INFO,
+            "except from 127.0.0.0/8, ::1/128",
+        ),
+        (
+            "the default list (whole networks)",
+            default.clone(),
+            tracing::Level::WARN,
+            "still shown to everyone in",
+        ),
+        (
+            "a LAN range",
+            cidrs(&["192.168.1.0/24"]),
+            tracing::Level::WARN,
+            "192.168.1.0/24",
+        ),
+    ] {
+        let dir = temp_dir();
+        let lines = said(&on(&dir, networks.clone()));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(lines.len(), 1, "{what}: {lines:?}");
+        assert_eq!(lines[0].0, level, "{what}: {}", lines[0].1);
+        assert!(lines[0].1.contains(says), "{what}: {}", lines[0].1);
+        if level == tracing::Level::WARN {
+            assert!(
+                lines[0].1.contains("narrow allowed_admin_networks"),
+                "{what}: says what to change: {}",
+                lines[0].1
+            );
+        }
+    }
+
+    // A Helm resolver pod has no way to sign in: information, never a warning per pod start.
+    let dir = temp_dir();
+    let mut pod = on(&dir, default);
+    pod.cluster.ephemeral = true;
+    let lines = said(&pod);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert_eq!(lines[0].0, tracing::Level::INFO, "{lines:?}");
+
+    // Off, or with no effect: no line.
+    let dir = temp_dir();
+    let mut off = on(&dir, cidrs(&["192.168.1.10/32"]));
+    off.auth.oidc.auto_start = false;
+    assert!(said(&off).is_empty(), "option off");
+    let mut two = on(&dir, cidrs(&["192.168.1.10/32"]));
+    let mut second = provider(None);
+    second.id = wayline_config::SafeString::new("ak").unwrap();
+    two.auth.oidc.provider.push(second);
+    assert!(said(&two).is_empty(), "two providers");
+    let mut open_form = on(&dir, cidrs(&["192.168.1.10/32"]));
+    open_form.auth.oidc.disable_local_login = false;
+    assert!(said(&open_form).is_empty(), "the form is not restricted");
+    let _ = std::fs::remove_dir_all(&dir);
 }

@@ -970,6 +970,289 @@ async fn api_004_status_says_when_password_sign_in_is_restricted() {
     );
 }
 
+// ---- the sign-in page may start the provider's sign-in itself (issue #193, ADR-263)
+
+/// A service with `providers` sign-in providers (ids `fake`, `second`) and these settings. Nothing
+/// contacts a provider before someone signs in, so `GET /auth/status` needs no identity provider.
+fn status_app(settings: Settings, providers: usize) -> Router {
+    let state = Arc::new(wayline_store::state::State::in_memory().unwrap());
+    let auth = Arc::new(Auth::new(state, settings));
+    let second = ProviderSettings {
+        id: "second".into(),
+        name: "Second IdP".into(),
+        ..fake_provider()
+    };
+    auth.set_oidc(Oidc::new(
+        OidcSettings {
+            public_url: "https://dns.test".into(),
+            providers: [fake_provider(), second]
+                .into_iter()
+                .take(providers)
+                .collect(),
+            mcp: None,
+        },
+        fetch(idp(Codes::default(), Arc::new(AtomicBool::new(true)))),
+    ));
+    // Someone must exist so the UI isn't in first-run setup.
+    auth.create_user("root", "correct horse battery", Role::Admin, false, 1)
+        .unwrap();
+    crate::router(Arc::new(NoData), auth)
+}
+
+/// What the status answer says about the button at `index`: the `autoStart` field (`None`: absent).
+fn auto_start_of(status: &serde_json::Value, index: usize) -> Option<bool> {
+    status["oidc"][index]
+        .get("autoStart")
+        .map(|v| v.as_bool().unwrap())
+}
+
+/// The settings of a server that hides the password form from the Internet and offers it on one LAN.
+fn sso_only(auto_start: bool) -> Settings {
+    Settings {
+        disable_local_login: true,
+        admin_networks: vec![net("192.168.1.0", 24)],
+        oidc_auto_start: auto_start,
+        ..Settings::default()
+    }
+}
+
+/// REQ: API-004 (issue #193, ADR-263) — with `auto_start` on, one provider and no password form
+/// offered to this client, the status answer tells the page it may start the sign-in itself: the
+/// button carries `autoStart: true`. A client in the break-glass networks is offered the form and is
+/// not told, and neither is a client of a list that is empty (`localLogin` says false for all of
+/// them, so the hint is true for all of them).
+#[tokio::test]
+async fn api_004_status_offers_auto_start_for_one_provider_when_no_password_form_is_offered() {
+    let app = status_app(sso_only(true), 1);
+    let outside = status_for(&app, "10.9.9.9").await;
+    assert_eq!(outside["localLogin"], false, "{outside}");
+    assert_eq!(auto_start_of(&outside, 0), Some(true), "{outside}");
+    assert_eq!(outside["oidc"][0]["id"], "fake", "{outside}");
+    let inside = status_for(&app, "192.168.1.5").await;
+    assert_eq!(inside["localLogin"], true, "{inside}");
+    assert_eq!(
+        auto_start_of(&inside, 0),
+        None,
+        "a client that is offered the form is not told: {inside}"
+    );
+
+    // No network at all: nobody is offered the form, so everyone is told.
+    let app = status_app(
+        Settings {
+            disable_local_login: true,
+            admin_networks: Vec::new(),
+            oidc_auto_start: true,
+            ..Settings::default()
+        },
+        1,
+    );
+    let v = status_for(&app, "127.0.0.1").await;
+    assert_eq!(v["localLogin"], false, "{v}");
+    assert_eq!(auto_start_of(&v, 0), Some(true), "{v}");
+}
+
+/// REQ: API-004 (issue #193, ADR-263) — off by default: neither a server that never heard of the
+/// option, nor one that restricts the password form without turning it on, ever sends `autoStart`
+/// (the key is absent, not false), so today's sign-in page is unchanged.
+#[tokio::test]
+async fn api_004_auto_start_is_off_by_default() {
+    assert!(!Settings::default().oidc_auto_start);
+    for (what, settings) in [
+        ("defaults", Settings::default()),
+        ("restricted, option off", sso_only(false)),
+    ] {
+        let app = status_app(settings, 1);
+        for peer in ["10.9.9.9", "192.168.1.5", "127.0.0.1"] {
+            let v = status_for(&app, peer).await;
+            assert_eq!(auto_start_of(&v, 0), None, "{what}, {peer}: {v}");
+            assert!(!v.to_string().contains("autoStart"), "{what}, {peer}: {v}");
+        }
+    }
+}
+
+/// REQ: API-004 (issue #193, ADR-263) — it never takes a password form away: with
+/// `disable_local_login` off the form is offered to every client, so the option on changes nothing,
+/// from inside the networks or from outside them.
+#[tokio::test]
+async fn api_004_auto_start_is_not_offered_where_the_password_form_is() {
+    let app = status_app(
+        Settings {
+            disable_local_login: false,
+            admin_networks: vec![net("192.168.1.0", 24)],
+            oidc_auto_start: true,
+            ..Settings::default()
+        },
+        1,
+    );
+    for peer in ["10.9.9.9", "192.168.1.5", "203.0.113.9"] {
+        let v = status_for(&app, peer).await;
+        assert_eq!(v["localLogin"], true, "{peer}: {v}");
+        assert_eq!(auto_start_of(&v, 0), None, "{peer}: {v}");
+    }
+}
+
+/// REQ: API-004 (issue #193, ADR-263) — with two providers the page has to ask which one, so no
+/// button carries the hint; no provider means no button.
+#[tokio::test]
+async fn api_004_auto_start_needs_exactly_one_provider() {
+    let app = status_app(sso_only(true), 2);
+    let v = status_for(&app, "10.9.9.9").await;
+    assert_eq!(v["localLogin"], false, "{v}");
+    assert_eq!(v["oidc"].as_array().unwrap().len(), 2, "{v}");
+    assert_eq!(auto_start_of(&v, 0), None, "{v}");
+    assert_eq!(auto_start_of(&v, 1), None, "{v}");
+
+    let app = status_app(sso_only(true), 0);
+    let v = status_for(&app, "10.9.9.9").await;
+    assert_eq!(v["oidc"], serde_json::json!([]), "{v}");
+}
+
+/// REQ: API-004 (issue #193, ADR-263) — the hint is decided for the same client address as
+/// `localLogin`: behind a trusted proxy it follows `X-Forwarded-For`, and a forged header from a
+/// peer that is not a proxy is ignored for both.
+#[tokio::test]
+async fn api_004_auto_start_follows_the_same_client_address_as_the_form() {
+    let app = status_app(
+        Settings {
+            trusted_proxies: vec![net("10.0.0.1", 32)],
+            ..sso_only(true)
+        },
+        1,
+    );
+    let via = |peer: &str, forwarded: &str| {
+        from_peer(
+            peer,
+            Request::get("/api/v1/auth/status")
+                .header("x-forwarded-for", forwarded)
+                .body(Body::empty())
+                .unwrap(),
+        )
+    };
+    for (what, peer, forwarded, form) in [
+        (
+            "through the proxy, from the Internet",
+            "10.0.0.1",
+            "203.0.113.9",
+            false,
+        ),
+        (
+            "through the proxy, from the LAN",
+            "10.0.0.1",
+            "192.168.1.50",
+            true,
+        ),
+        (
+            "a forged header, from the Internet",
+            "203.0.113.9",
+            "192.168.1.50",
+            false,
+        ),
+        (
+            "a forged header, from the LAN",
+            "192.168.1.5",
+            "203.0.113.9",
+            true,
+        ),
+    ] {
+        let (s, v) = answer(&app, via(peer, forwarded)).await;
+        assert_eq!(s, StatusCode::OK, "{what}: {v}");
+        assert_eq!(v["localLogin"], form, "{what}: {v}");
+        assert_eq!(
+            auto_start_of(&v, 0),
+            (!form).then_some(true),
+            "{what}: the hint is the opposite of the form: {v}"
+        );
+    }
+}
+
+/// REQ: API-004 (issue #193, ADR-263) — the answer differs per client address and changes with the
+/// configuration, so nothing may keep it: `Cache-Control: no-store`.
+#[tokio::test]
+async fn api_004_the_sign_in_status_is_never_cached() {
+    let app = status_app(sso_only(true), 1);
+    let r = app
+        .clone()
+        .oneshot(from_peer(
+            "10.9.9.9",
+            Request::get("/api/v1/auth/status")
+                .body(Body::empty())
+                .unwrap(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    assert_eq!(r.headers()["cache-control"], "no-store");
+}
+
+/// REQ: API-004 (issue #193, ADR-263) — a client of the API never gets a redirect to the provider:
+/// without a session, a call is a 401 problem document, with the option on as without it.
+#[tokio::test]
+async fn api_004_an_unauthenticated_api_call_is_401_not_a_redirect_with_auto_start_on() {
+    for on in [true, false] {
+        let app = status_app(sso_only(on), 1);
+        let r = app
+            .clone()
+            .oneshot(from_peer(
+                "10.9.9.9",
+                Request::get("/api/v1/system/info")
+                    .body(Body::empty())
+                    .unwrap(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::UNAUTHORIZED, "option {on}");
+        assert!(r.headers().get("location").is_none(), "option {on}");
+        assert_eq!(
+            r.headers()["content-type"],
+            "application/problem+json",
+            "option {on}"
+        );
+    }
+}
+
+/// REQ: API-004 (issue #193, ADR-263) — every way a sign-in can end without one returns to the
+/// sign-in page with a reason in the address (`/#/?loginError=`), never to the start address: the
+/// provider's refusal, a state nobody issued, a provider that is not configured. That is what stops
+/// the page from starting again.
+#[tokio::test]
+async fn api_004_a_refused_or_failed_callback_returns_with_a_reason_and_never_to_start() {
+    let app = status_app(sso_only(true), 1);
+    let location =
+        |r: &axum::http::Response<Body>| r.headers()["location"].to_str().unwrap().to_owned();
+    for (what, uri, cookie) in [
+        (
+            "the provider refused",
+            "/api/v1/auth/oidc/fake/callback?error=access_denied&error_description=User%20cancelled",
+            None,
+        ),
+        (
+            "a state that was never issued",
+            "/api/v1/auth/oidc/fake/callback?code=x&state=never-issued",
+            Some("wayline_oidc=x"),
+        ),
+        (
+            "no sign-in cookie",
+            "/api/v1/auth/oidc/fake/callback?code=x&state=y",
+            None,
+        ),
+        ("an unknown provider", "/api/v1/auth/oidc/nope/start", None),
+    ] {
+        let mut req = Request::get(uri);
+        if let Some(c) = cookie {
+            req = req.header("cookie", c);
+        }
+        let r = app
+            .clone()
+            .oneshot(req.body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::FOUND, "{what}");
+        let to = location(&r);
+        assert!(to.starts_with("/#/?loginError="), "{what}: {to}");
+        assert!(!to.contains("/auth/oidc/"), "{what}: {to}");
+    }
+}
+
 /// A signed-in session's cookie for `username`, on the real clock.
 fn cookie_for(h: &Harness, username: &str) -> String {
     let user = h.auth.state().user_by_name(username).unwrap().unwrap();

@@ -245,6 +245,9 @@ pub struct Settings {
     pub admin_networks: Vec<(IpAddr, u8)>,
     /// Proxies (ingress, reverse proxy) whose `X-Forwarded-For` names the real client.
     pub trusted_proxies: Vec<(IpAddr, u8)>,
+    /// REQ: API-004 (issue #193, ADR-263) — `[auth.oidc] auto_start`: tell a sign-in page to start
+    /// the one provider's sign-in itself, for a client that is not offered the password form.
+    pub oidc_auto_start: bool,
 }
 
 /// REQ: API-004 (issue #63, ADR-175) — every address in `net/prefix` is this machine's: 127.0.0.0/8
@@ -377,6 +380,7 @@ impl Default for Settings {
             disable_local_login: false,
             admin_networks: Vec::new(),
             trusted_proxies: Vec::new(),
+            oidc_auto_start: false,
         }
     }
 }

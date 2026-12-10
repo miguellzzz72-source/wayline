@@ -49,6 +49,7 @@ fn settings(cfg: &Config) -> Settings {
             .iter()
             .map(|c| (c.addr, c.prefix))
             .collect(),
+        oidc_auto_start: a.oidc.auto_start,
     }
 }
 
@@ -127,6 +128,62 @@ fn log_break_glass(cfg: &Config) {
     } else {
         info!("{line}");
     }
+    // REQ: API-004 (issue #193, ADR-263) — and who `auto_start` reaches, the same way (a pod only informs).
+    if let Some((is_warning, line)) = auto_start_notice(o) {
+        if is_warning && !cfg.cluster.ephemeral {
+            warn!("{line}");
+        } else {
+            info!("{line}");
+        }
+    }
+}
+
+/// REQ: API-004 (issue #193, ADR-263) — what start-up says about `auto_start` when it takes effect (one
+/// provider, the password form restricted; `wayline config check` says why it has none otherwise):
+/// who is sent to the provider without a click, and, as a warning, that a list covering whole
+/// networks keeps the page with the button for everyone on them (the lesson of issue #63, said up
+/// front). Returns whether it is a warning, and the line.
+fn auto_start_notice(o: &OidcConfig) -> Option<(bool, String)> {
+    let [p] = o.provider.as_slice() else {
+        return None;
+    };
+    if !o.auto_start || !o.disable_local_login {
+        return None;
+    }
+    let name = if p.name.is_empty() {
+        p.id.as_str()
+    } else {
+        p.name.as_str()
+    };
+    let networks = &o.allowed_admin_networks;
+    if networks.is_empty() {
+        return Some((
+            false,
+            format!(
+                "auto_start is on: a visitor who is not signed in is sent to {name} without a click"
+            ),
+        ));
+    }
+    let list = networks
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
+    let pairs: Vec<(IpAddr, u8)> = networks.iter().map(|n| (n.addr, n.prefix)).collect();
+    if covers_whole_networks(&pairs) {
+        return Some((
+            true,
+            format!(
+                "auto_start is on, but the password form is still shown to everyone in {list}, so a visitor there gets the sign-in page with the button, not the redirect: narrow allowed_admin_networks to the machines you manage from (one address each, such as 192.168.1.10/32), or set it to [] to turn password sign-in off"
+            ),
+        ));
+    }
+    Some((
+        false,
+        format!(
+            "auto_start is on: a visitor who is not signed in is sent to {name} without a click, except from {list}, where the password form is still offered"
+        ),
+    ))
 }
 
 fn role(r: UserRole) -> Role {

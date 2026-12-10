@@ -20632,6 +20632,10 @@
           "name"
         ],
         "properties": {
+          "autoStart": {
+            "type": "boolean",
+            "description": "Present (true) only when the operator turned on `[auth.oidc] auto_start`, this is the only\nprovider, and the password form is not offered to this client (`localLogin` is false): the\nsign-in page may then send the browser to the start address once, without a click. Absent\notherwise, and from a server that does not know the option."
+          },
           "id": {
             "type": "string"
           },

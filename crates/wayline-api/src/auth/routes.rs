@@ -611,10 +611,18 @@ pub struct AuthStatus {
 
 /// A "Sign in with ..." button.
 #[derive(Debug, Clone, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
 pub struct OidcButton {
     pub id: String,
     /// Label.
     pub name: String,
+    // REQ: API-004 (issue #193, ADR-263)
+    /// Present (true) only when the operator turned on `[auth.oidc] auto_start`, this is the only
+    /// provider, and the password form is not offered to this client (`localLogin` is false): the
+    /// sign-in page may then send the browser to the start address once, without a click. Absent
+    /// otherwise, and from a server that does not know the option.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub auto_start: bool,
 }
 
 /// `GET /auth/oidc/{id}/start` parameters.
@@ -1111,7 +1119,7 @@ pub(crate) async fn status(
     State(auth): State<AuthState>,
     headers: HeaderMap,
     req_ext: axum::http::Extensions,
-) -> Result<Json<AuthStatus>, Problem> {
+) -> Result<([(header::HeaderName, HeaderValue); 1], Json<AuthStatus>), Problem> {
     let (session, bearer, basic) = presented(&headers);
     let https = is_https(&auth, &req_ext, &headers);
     let ip = remote(&auth, &req_ext, &headers);
@@ -1136,21 +1144,33 @@ pub(crate) async fn status(
             }
             None => (None, None),
         };
-        let oidc = auth.oidc().map_or_else(Vec::new, |o| {
-            o.providers()
-                .into_iter()
-                .map(|(id, name)| OidcButton { id, name })
-                .collect()
-        });
-        Ok(Json(AuthStatus {
-            setup_required,
-            authenticated: user.is_some(),
-            user,
-            csrf_token: csrf,
-            local_login: auth.local_login_allowed(ip),
-            password_login_restricted: auth.settings().disable_local_login,
-            oidc,
-        }))
+        let local_login = auth.local_login_allowed(ip);
+        let providers = auth.oidc().map_or_else(Vec::new, |o| o.providers());
+        // REQ: API-004 (issue #193, ADR-263) — the sign-in page may start the sign-in itself only when the operator
+        // opted in, there is exactly one provider to start, and the password form is not offered to THIS client
+        // (the same address as `localLogin`): a form that is offered is never taken away.
+        let auto_start = auth.settings().oidc_auto_start && providers.len() == 1 && !local_login;
+        let oidc = providers
+            .into_iter()
+            .map(|(id, name)| OidcButton {
+                id,
+                name,
+                auto_start,
+            })
+            .collect();
+        Ok((
+            // The answer differs per client address and follows the configuration: nothing may keep it.
+            [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))],
+            Json(AuthStatus {
+                setup_required,
+                authenticated: user.is_some(),
+                user,
+                csrf_token: csrf,
+                local_login,
+                password_login_restricted: auth.settings().disable_local_login,
+                oidc,
+            }),
+        ))
     })
     .await
 }

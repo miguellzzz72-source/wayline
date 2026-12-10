@@ -1918,6 +1918,112 @@ fn api_004_config_check_warns_on_an_empty_break_glass_list() {
     );
 }
 
+/// REQ: API-004 (issue #193, ADR-263) — `[auth.oidc] auto_start` is off unless set, `true` is read,
+/// and the default is never written back: `wayline config check --print` (the same serialization)
+/// and every copy of its output carry the key only while it is on, so a configuration that does not
+/// use it stays readable by a node on an older build (the section refuses keys it doesn't know).
+#[test]
+fn api_004_auto_start_defaults_off_and_parses() {
+    let off = load_str("").unwrap().config;
+    assert!(!off.auth.oidc.auto_start);
+    assert!(!wayline_config::OidcConfig::default().auto_start);
+
+    let on = load_str("[auth.oidc]\nauto_start = true\n").unwrap().config;
+    assert!(on.auth.oidc.auto_start);
+
+    // `--print` is `toml::to_string` of the effective configuration.
+    let printed = toml::to_string(&off).unwrap();
+    assert!(!printed.contains("auto_start"), "{printed}");
+    let printed = toml::to_string(
+        &load_str("[auth.oidc]\nauto_start = false\n")
+            .unwrap()
+            .config,
+    )
+    .unwrap();
+    assert!(
+        !printed.contains("auto_start"),
+        "an explicit false is not written either: {printed}"
+    );
+    let printed = toml::to_string(&on).unwrap();
+    assert!(printed.contains("auto_start = true"), "{printed}");
+    let json = serde_json::to_value(&off.auth.oidc).unwrap();
+    assert!(json.get("auto_start").is_none(), "{json}");
+
+    let errs = load_str("[auth.oidc]\nauto_start = \"yes\"\n").unwrap_err();
+    assert_eq!(paths(&errs), ["auth.oidc.auto_start"], "{errs:?}");
+}
+
+/// REQ: API-004 (issue #193, ADR-263) — `wayline config check` says when `auto_start` has no effect
+/// (it never fails the check): it needs exactly one provider, and the password form must be
+/// restricted (`disable_local_login`), because it never takes away a form that is offered.
+#[test]
+fn api_004_config_check_warns_when_auto_start_has_no_effect() {
+    let provider = |id: &str| {
+        format!(
+            "[[auth.oidc.provider]]\nid = \"{id}\"\nissuer = \"https://auth.example.com/realms/{id}\"\nclient_id = \"wayline\"\n"
+        )
+    };
+    let warns = |oidc_keys: &str, providers: &[&str]| -> Vec<String> {
+        let providers: String = providers.iter().map(|p| provider(p)).collect();
+        load_str(&format!(
+            "[auth.oidc]\npublic_url = \"https://dns.example.com\"\n{oidc_keys}\n{providers}"
+        ))
+        .unwrap()
+        .warnings
+        .into_iter()
+        .filter(|w| w.contains("auto_start"))
+        .collect()
+    };
+    assert!(
+        warns("disable_local_login = true\nauto_start = true", &["kc"]).is_empty(),
+        "one provider, the form restricted: it takes effect"
+    );
+    let w = warns("auto_start = true", &["kc"]);
+    assert_eq!(w.len(), 1, "{w:?}");
+    assert!(w[0].starts_with("auth.oidc.auto_start:"), "{}", w[0]);
+    assert!(w[0].contains("has no effect"), "{}", w[0]);
+    assert!(w[0].contains("disable_local_login"), "{}", w[0]);
+    let w = warns(
+        "disable_local_login = true\nauto_start = true",
+        &["kc", "ak"],
+    );
+    assert_eq!(w.len(), 1, "{w:?}");
+    assert!(w[0].starts_with("auth.oidc.auto_start:"), "{}", w[0]);
+    assert!(w[0].contains("exactly one"), "{}", w[0]);
+    let w = warns("auto_start = true", &[]);
+    assert_eq!(w.len(), 1, "{w:?}");
+    assert!(w[0].contains("exactly one"), "{}", w[0]);
+    for (keys, providers) in [
+        ("disable_local_login = true", vec!["kc"]),
+        (
+            "disable_local_login = true\nauto_start = false",
+            vec!["kc", "ak"],
+        ),
+        ("", vec![]),
+    ] {
+        assert!(warns(keys, &providers).is_empty(), "{keys}: option off");
+    }
+}
+
+/// REQ: CLU-003, CLU-006, API-004 (issue #193, ADR-263) — `[auth]` never leaves a node, so each node
+/// chooses for itself: the shared part of a configuration with `auto_start` is the same bytes as
+/// without it.
+#[test]
+fn api_004_auto_start_is_node_local_and_never_shared() {
+    let with = load_str("[auth.oidc]\nauto_start = true\ndisable_local_login = false\n")
+        .unwrap()
+        .config;
+    let without = load_str("").unwrap().config;
+    let shared = wayline_config::shared::shared_part(&with);
+    assert!(shared.get("auth").is_none(), "{shared}");
+    let text = serde_json::to_string(&shared).unwrap();
+    assert!(!text.contains("auto_start"), "{text}");
+    assert_eq!(
+        text,
+        serde_json::to_string(&wayline_config::shared::shared_part(&without)).unwrap()
+    );
+}
+
 /// REQ: FLT-006, CLU-010 (ADR-183) — `[clients] router_macs`: on unless set, `false` is read and
 /// written, and the default is not written back, so a node on an older build (the section
 /// refuses fields it doesn't know) still reads the shared configuration.
