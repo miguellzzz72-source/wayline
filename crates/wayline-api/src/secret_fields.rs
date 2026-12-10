@@ -2228,20 +2228,43 @@ mod tests {
     /// is restored in time that grows with their number (whether all the stored servers of a kind
     /// are the same is worked out once, not for each hidden server), and the address it put back
     /// is noted once, so a text that quotes it is freed of it.
+    ///
+    /// The time is judged by how it scales, not by a wall-clock bound (a debug build on a loaded
+    /// machine misses any absolute one: this restore alone takes 0.5 s idle and up to 1.4 s under
+    /// load): 8 times as many servers must take far less than the up to 64 times a restore that
+    /// is quadratic in them takes (about 40 times for one that works the "all alike" answer out
+    /// again for each hidden server). Each size is timed 5 times, the two sizes alternating so
+    /// that a load comes and goes over both, and the best time of each is compared.
     #[test]
     fn api_002_a_forward_of_many_identical_servers_is_restored_in_linear_time() {
         let n = 20_000;
         let server = "https://h.example/dns-query?token=SECRET_T";
-        let stored = json!({"domain": "d", "servers": vec![server; n]});
-        let mut def = json!({"servers": vec!["https://h.example/dns-query?token=(hidden)"; n]});
-        let t = std::time::Instant::now();
-        let put_back = restore_hidden("forward", &mut def, Some(&stored)).unwrap();
+        let hidden = "https://h.example/dns-query?token=(hidden)";
+        let sizes = [n / 8, n];
+        let stored = sizes.map(|m| json!({"domain": "d", "servers": vec![server; m]}));
+        let mut best = [std::time::Duration::MAX; 2];
+        for _ in 0..5 {
+            for (i, m) in sizes.into_iter().enumerate() {
+                let mut def = json!({"servers": vec![hidden; m]});
+                let t = std::time::Instant::now();
+                restore_hidden("forward", &mut def, Some(&stored[i])).unwrap();
+                best[i] = best[i].min(t.elapsed());
+            }
+        }
+        // Linear: about 8 (3.6 to 11.3 measured under a load of 26 on 16 cores). Quadratic: up to
+        // 64. 24 is three times the first and well under the second.
+        let ratio = best[1].as_secs_f64() / best[0].as_secs_f64().max(1e-6);
         assert!(
-            t.elapsed() < std::time::Duration::from_secs(1),
-            "{n} identical servers: {:?}",
-            t.elapsed()
+            ratio < 24.0,
+            "{} identical servers took {:?} and {n} took {:?} (best of 5): {ratio:.1} times as long \
+             for 8 times as many",
+            sizes[0],
+            best[0],
+            best[1]
         );
-        assert_eq!(def["servers"], stored["servers"]);
+        let mut def = json!({"servers": vec![hidden; n]});
+        let put_back = restore_hidden("forward", &mut def, Some(&stored[1])).unwrap();
+        assert_eq!(def["servers"], stored[1]["servers"]);
         assert_eq!(
             put_back.scrub(&format!("`{server}` didn't answer")),
             "`https://h.example/dns-query?token=(hidden)` didn't answer"
