@@ -7,6 +7,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { gunzipSync } from 'node:zlib';
 import { NOTE_RESTORED, cachingBrowser, howShown, noCache, restoresPages } from './bfcache';
+import { asAutoStart } from './oidc-auto';
 import { failOnPageErrors, listen } from './page-errors';
 
 const providers = (process.env.OIDC_E2E ?? '').split(',').filter(Boolean);
@@ -103,6 +104,55 @@ for (const id of providers) {
     await signIn(page, id, name, 'bob');
     await expect(page.locator('header .who .role')).toHaveText('viewer', { timeout: 20_000 });
     await page.close();
+  });
+
+  test(`${id}: an ended session goes to the provider and back to where it was, and a sign-out waits for a click`, async ({ browser }) => {
+    // REQ: API-004 (issue #193, ADR-263) — the sign-in page starts the one provider's sign-in by itself. The test server
+    // runs on loopback with the option off and two providers, so once the person is signed in (by the button, as above)
+    // the answer of `GET /auth/status` is rewritten as a server with `auto_start = true`, this one provider and no
+    // password form offered to the visitor would give it.
+    test.skip(id !== 'keycloak', 'the automatic start is tried with Keycloak: its sign-out ends its own session (this Authentik setup keeps it), which the last step needs');
+    const context = await browser.newContext({ baseURL: test.info().project.use.baseURL });
+    const page = await context.newPage();
+    await signIn(page, id, name, 'alice');
+    await expect(page.getByRole('heading', { name: 'Query log' })).toBeVisible({ timeout: 20_000 });
+    // `asAutoStart` (oidc-auto.ts) keeps the one provider of this test out of the server's two; the same steps run against
+    // a made-up provider in 13-oidc-auto-start.spec.ts ("the provider case of 3-oidc, step by step"), which can run anywhere.
+    await context.route('**/api/v1/auth/status', async (route) => {
+      const res = await route.fetch();
+      await route.fulfill({ response: res, json: asAutoStart(await res.json(), id) });
+    });
+    // The session here ends (it expired, or was revoked): the provider still has its own, so the page goes to the provider
+    // by itself and the person is back where they were, signed in again, without a click. (The reload is done when the
+    // response has begun: the page leaves for the provider by itself soon after.)
+    await context.clearCookies({ name: 'wayline_session' });
+    await page.reload({ waitUntil: 'commit' });
+    await expect(page.getByRole('heading', { name: 'Query log' })).toBeVisible({ timeout: 20_000 });
+    await expect(page.locator('header .who')).toContainText(/alice/);
+    // A sign-out then leaves the page waiting for a click: the button, no "Taking you to" line, no note (the hold left by
+    // the sign-out is what keeps it from starting, and the note is for a try this tab made without a sign-out after it),
+    // and no request to a start address.
+    const starts: string[] = [];
+    page.on('request', (r) => {
+      if (/\/api\/v1\/auth\/oidc\/[^/]+\/start/.test(new URL(r.url()).pathname)) starts.push(r.url());
+    });
+    await page.getByRole('button', { name: 'Sign out' }).click();
+    const confirm = page.getByRole('button', { name: /^(Logout|Log out)$/i });
+    const asked = await confirm
+      .waitFor({ state: 'visible', timeout: 8000 })
+      .then(() => true)
+      .catch(() => false);
+    if (asked) await confirm.click();
+    await expect(page.getByRole('heading', { name: 'Sign in', exact: true })).toBeVisible({ timeout: 20_000 });
+    await expect(page.getByRole('link', { name: `Sign in with ${name}` })).toBeVisible();
+    await expect(page.getByTestId('autostart-going')).toHaveCount(0);
+    await expect(page.getByTestId('autostart-paused')).toHaveCount(0);
+    expect(starts, 'no start address was asked for after the sign-out').toEqual([]);
+    // The button still works, and the provider's own session ended with the sign-out: it asks for the password.
+    await page.getByRole('link', { name: `Sign in with ${name}` }).click();
+    await expect(page.locator('#username')).toBeVisible({ timeout: 20_000 });
+    expect(starts).toHaveLength(1);
+    await context.close();
   });
 
   test(`${id}: a user in no mapped group is refused with a reason`, async ({ browser }) => {

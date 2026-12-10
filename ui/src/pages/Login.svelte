@@ -1,6 +1,9 @@
 <script lang="ts">
   // REQ: API-003 — password sign-in, then a TOTP or recovery code when the account needs one.
+  import { onDestroy } from 'svelte';
   import { api, ApiError } from '../lib/api';
+  import { markTried, readGate } from '../lib/autostart';
+  import { devpack } from '../lib/i18n/devpack';
   import { session, signedIn } from '../lib/session.svelte';
   import { route } from '../lib/router.svelte';
   import ErrorNote from '../lib/components/ErrorNote.svelte';
@@ -19,11 +22,76 @@
 
   // REQ: API-004 — "Sign in with ..." returns here; failures come back as ?loginError=.
   const loginError = $derived(route.params.get('loginError'));
-  const back = $derived(
-    location.hash && !location.hash.includes('loginError') ? `/${location.hash}` : '/#/',
-  );
+  // The page to come back to after signing in. `loginError` drops the route, as it always did. REQ: API-004 (issue #193,
+  // ADR-263) — `autostart` (the switch that only shows the buttons) is taken out of the hash and the rest of the route is
+  // kept: it is never carried through the provider.
+  const back = $derived.by(() => {
+    void route.path;
+    void route.params;
+    const h = location.hash;
+    if (!h || h.includes('loginError')) return '/#/';
+    const q = h.indexOf('?');
+    if (q < 0) return `/${h}`;
+    const keep = h
+      .slice(q + 1)
+      .split('&')
+      .filter((kv) => kv.split('=')[0] !== 'autostart');
+    return `/${h.slice(0, q)}${keep.length ? `?${keep.join('&')}` : ''}`;
+  });
   const startUrl = (id: string) =>
     `/api/v1/auth/oidc/${encodeURIComponent(id)}/start?returnTo=${encodeURIComponent(back)}`;
+
+  // REQ: API-004 (issue #193, ADR-263) — with `[auth.oidc] auto_start`, the page starts the one provider's sign-in itself,
+  // once. The server says so for this client (`autoStart`, only with one provider and no password form offered), and the
+  // page checks what that rests on: one provider, `autoStart`, no password form, no refusal in the address, no
+  // `#/?autostart=off` (shows the buttons, never kept), and what this browser remembers (`lib/autostart.ts`): no
+  // deliberate sign-out waiting, no automatic start of this tab in the last 10 minutes, storage that keeps its marks.
+  const manual = $derived(route.params.get('autostart') === 'off');
+  const only = $derived(session.oidc.length === 1 ? session.oidc[0] : null);
+  const offered = $derived(only !== null && only.autoStart === true && !session.localLogin);
+  // Read once, when this page is first shown: the marks do not change what this page does while it is open.
+  const gate = $derived(offered ? readGate(Date.now()) : null);
+  const armed = $derived(!!gate && gate.usable && !gate.held && !gate.tried && !manual && !loginError);
+  // The browser was sent to the provider and this page is still, or again, here (Back, Stop, a slow provider).
+  let returned = $state(false);
+  // This page sent the browser to the provider (the mark was kept and the address was asked for).
+  let sent = $state(false);
+  let started = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const going = $derived(armed && !returned);
+  // Said under the refusal, and where this tab started a sign-in itself in the last 10 minutes (from this page or an
+  // earlier one of the tab); never after a deliberate sign-out, or with the switch. It says what happened, and not why
+  // the person is back.
+  const pausedAfterError = $derived(offered && !!gate?.usable && !manual && !!loginError);
+  const pausedAfterTry = $derived(offered && !!gate?.usable && !manual && !loginError && !gate.held && (gate.tried || sent));
+
+  function giveUp() {
+    clearTimeout(timer);
+    returned = true;
+    devpack.leaving = false;
+  }
+  $effect(() => {
+    if (!going || started || !only) return;
+    started = true;
+    // Written before the page leaves, and read back: a browser that cannot keep it starts nothing by itself.
+    if (!markTried(Date.now())) {
+      returned = true;
+      return;
+    }
+    sent = true;
+    // REQ: API-013 (ADR-190) — a page that leaves for the provider is never reloaded by a test language pack's code.
+    devpack.leaving = true;
+    // A page that is still here after 5 seconds (Stop was pressed, the provider is slow) shows the button.
+    timer = setTimeout(giveUp, 5000);
+    // `replace`: the sign-in page does not stay in the history, so Back from the provider never lands on a page that
+    // would send the browser on again.
+    location.replace(startUrl(only.id));
+  });
+  // Back from the provider may show this page again from the browser's back-forward cache, as it was: it waits for a click.
+  function shownAgain(e: PageTransitionEvent) {
+    if (e.persisted && started) giveUp();
+  }
+  onDestroy(() => clearTimeout(timer));
 
   async function submit(e: SubmitEvent) {
     e.preventDefault();
@@ -49,9 +117,20 @@
   }
 </script>
 
+<svelte:window onpageshow={shownAgain} />
+
 <AuthShell title={t('Sign in')}>
+  {#if going}
+    <!-- REQ: API-004 (issue #193, ADR-263) — no button and no form while the browser is on its way: nothing to click. -->
+    <p class="muted" role="status" data-testid="autostart-going">{t('Taking you to {name} to sign in…', { name: only?.name ?? '' })}</p>
+  {:else}
   {#if loginError}
     <div class="notice bad provider-error" role="alert">{loginError}</div>
+  {/if}
+  {#if pausedAfterError}
+    <p class="muted small" data-testid="autostart-paused">{t('Automatic sign-in is paused because the last try did not work.')}</p>
+  {:else if pausedAfterTry}
+    <p class="muted small" role="status" data-testid="autostart-paused">{t('Automatic sign-in is paused because this tab started a sign-in by itself recently. Choose the button to sign in.')}</p>
   {/if}
   {#if session.oidc.length}
     <div class="providers">
@@ -91,6 +170,7 @@
   </form>
   {#if session.passwordLoginRestricted}
     <p class="muted small" data-testid="password-restricted">{t('Password sign-in is limited to admins on trusted networks. Use it when your sign-in provider is down.')}</p>
+  {/if}
   {/if}
   {/if}
 </AuthShell>

@@ -1575,6 +1575,23 @@ test('api_012 pseudo locale leaves no literal text: the sign-in screens, first-r
   await expect(page.locator('.providers')).toBeVisible();
   await expect(page.locator('form')).toHaveCount(0);
   expect(await leftovers(page), 'password sign-in turned off').toEqual([]);
+  // REQ: API-004 (issue #193, ADR-263) — the automatic start: the line while the browser is on its way (the start address
+  // is made up and answers 204, which leaves the page where it is for the five seconds before it shows the button), the
+  // note after a try that did not take (another load of the page: this tab tried a moment ago), and the note under a refusal.
+  status = { json: STATUS({ oidc: [{ id: 'kc', name: 'Keycloak', autoStart: true }], localLogin: false }) };
+  await page.route('**/api/v1/auth/oidc/*/start*', (r) => r.fulfill({ status: 204 }));
+  await page.goto('/?lang=en-XA&auto=1#/');
+  await expect(page.getByTestId('autostart-going')).toBeVisible();
+  expect(await leftovers(page), 'on its way to the provider').toEqual([]);
+  await page.goto('/?lang=en-XA&auto=2#/');
+  await expect(page.getByTestId('autostart-paused')).toBeVisible();
+  await expect(page.getByRole('link', { name: /Keycloak/ })).toBeVisible();
+  expect(await leftovers(page), 'back without a session').toEqual([]);
+  await page.evaluate(() => (location.hash = '#/?loginError=Your%20account%20is%20in%20no%20group%20the%20server%20maps%20to%20a%20role.'));
+  await expect(page.locator('.provider-error')).toBeVisible();
+  await expect(page.getByTestId('autostart-paused')).toBeVisible();
+  expect(await leftovers(page), 'a refusal, with the automatic start paused').toEqual([]);
+  await page.unroute('**/api/v1/auth/oidc/*/start*');
   // The password form: a wrong password, then the two code steps.
   status = { json: STATUS() };
   await page.reload();
