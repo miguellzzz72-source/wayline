@@ -122,7 +122,7 @@ url = "recursive://"
 name = "default"
 members = ["recursive"]</code></pre>
       <p>No public resolver then sees your lookups. Each server is asked only as much of the name as it needs (so the root servers see <code>com</code>, not the whole name), answers can be checked with DNSSEC, and delegations are remembered, so only the first lookup in a new zone takes a few round trips.</p>
-      <p>The trade-off: the authoritative servers see your address, and your ISP still sees the traffic. You can mix it with a forwarder as a fallback in a failover group. Details: <a href="https://github.com/miguellzzz72-source/wayline/blob/main/docs/running.md#recursive-resolution-no-forwarder">recursive resolution</a>.</p>
+      <p>The trade-off: the authoritative servers see your address, and your ISP still sees the traffic. You can mix it with a forwarder as a fallback in a failover group. The forwarder is also asked about a name when the recursive member is slower than about three times its usual response time plus 10 ms (never under 20 ms) or returns an error or any answer other than NOERROR or NXDOMAIN, so a public forwarder sees those names. Details: <a href="https://github.com/miguellzzz72-source/wayline/blob/main/docs/running.md#recursive-resolution-no-forwarder">recursive resolution</a>.</p>
     </dd>
 
     <dt id="q-stub">My domain's servers are authoritative-only (BIND with recursion off, NSD, Knot). How do I send the domain to them?</dt>
