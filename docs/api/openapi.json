@@ -9307,7 +9307,7 @@
           "config"
         ],
         "summary": "Add or change an upstream group (ADR-069).",
-        "description": "The body has the same fields as `[[upstream_group]]` in `wayline.toml` (the name comes from the path),\ne.g. `{\"members\": [\"quad9\", \"cloudflare\"], \"strategy\": \"fastest\"}`. A name the config files use is overridden: this definition replaces theirs\nuntil it's deleted again (`GET /api/v1/config/overrides` lists such changes). The whole\nconfiguration is checked before anything is stored. On a node whose configuration comes from\nGit, the response's `toml` says what to add to the repository to keep the change.",
+        "description": "The body has the same fields as `[[upstream_group]]` in `wayline.toml` (the name comes from the path),\ne.g. `{\"members\": [\"quad9\", \"cloudflare\"], \"strategy\": \"fastest\"}`. `backup` lists upstreams\nasked, in that order, only while no member has a closed circuit breaker: no backup gets a name\nwhile a regular member's breaker is closed. A write that sets it warns about the nodes that run\nan earlier version, which refuse it. A name the config files use is overridden: this definition replaces theirs\nuntil it's deleted again (`GET /api/v1/config/overrides` lists such changes). The whole\nconfiguration is checked before anything is stored. On a node whose configuration comes from\nGit, the response's `toml` says what to add to the repository to keep the change.",
         "operationId": "put_upstream_group",
         "parameters": [
           {
@@ -15531,7 +15531,7 @@
         "properties": {
           "code": {
             "type": "string",
-            "description": "Stable: `upstream_down`, `upstream_group_down`, `not_serving`, `node_down`,\n`sync_lag`, `list_failing`, `list_stale`, `rate_limited`, `servfail_rate`, `disk_full`,\n`slo_burn`, `probe_failing`, `cert_expiring`, `cert_expired`, `cluster_pinned`,\n`rollout_stuck`, `kubernetes_stale`, `kubernetes_table_missing` (a resolver pod turned\nready without the cluster's workload table), `history_unavailable` (a node's history store fails:\ndegraded, never severe), `site_differs` (a node's groups follow the site it announced, not\nthe one `[cluster] site` says now), `site_empty` (`WAYLINE_CLUSTER_SITE` is empty, or unset\nwhere a site is required: the node uses its `[cluster] site`).",
+            "description": "Stable: `upstream_down`, `upstream_group_down`, `group_on_backup` (every regular member of\na group is benched and a backup answers: degraded), `not_serving`, `node_down`,\n`sync_lag`, `list_failing`, `list_stale`, `rate_limited`, `servfail_rate`, `disk_full`,\n`slo_burn`, `probe_failing`, `cert_expiring`, `cert_expired`, `cluster_pinned`,\n`rollout_stuck`, `kubernetes_stale`, `kubernetes_table_missing` (a resolver pod turned\nready without the cluster's workload table), `history_unavailable` (a node's history store fails:\ndegraded, never severe), `site_differs` (a node's groups follow the site it announced, not\nthe one `[cluster] site` says now), `site_empty` (`WAYLINE_CLUSTER_SITE` is empty, or unset\nwhere a site is required: the node uses its `[cluster] site`).",
             "example": "upstream_down"
           },
           "level": {
@@ -18418,6 +18418,7 @@
                 "name",
                 "endpoint",
                 "groups",
+                "backupGroups",
                 "breaker",
                 "requests",
                 "failures",
@@ -18425,6 +18426,13 @@
                 "latencyEwmaMs"
               ],
               "properties": {
+                "backupGroups": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  },
+                  "description": "REQ: UPS-013 (ADR-264) — groups that list it as a backup: asked only while no member of the\ngroup has a closed circuit breaker. Never the same group as in `groups`."
+                },
                 "breaker": {
                   "type": "string",
                   "description": "Circuit breaker: `closed` (healthy), `open` (benched), or `half_open` (probing)."
@@ -23993,6 +24001,7 @@
           "name",
           "endpoint",
           "groups",
+          "backupGroups",
           "breaker",
           "requests",
           "failures",
@@ -24000,6 +24009,13 @@
           "latencyEwmaMs"
         ],
         "properties": {
+          "backupGroups": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "REQ: UPS-013 (ADR-264) — groups that list it as a backup: asked only while no member of the\ngroup has a closed circuit breaker. Never the same group as in `groups`."
+          },
           "breaker": {
             "type": "string",
             "description": "Circuit breaker: `closed` (healthy), `open` (benched), or `half_open` (probing)."
@@ -24237,7 +24253,7 @@
           },
           "level": {
             "type": "string",
-            "description": "The worst level among the OBS-015 reasons about upstreams (`upstream_down`,\n`upstream_group_down`).",
+            "description": "The worst level among the OBS-015 reasons about upstreams (`upstream_down`,\n`upstream_group_down`, `group_on_backup`).",
             "example": "healthy"
           },
           "total": {

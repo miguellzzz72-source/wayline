@@ -752,6 +752,19 @@ pub struct UpstreamGroup {
     /// every member at once.
     #[serde(default = "default_parallel_fanout")]
     pub parallel_fanout: u8,
+    /// REQ: UPS-013 (ADR-264) — backup upstreams, in the order they are asked: asked only while
+    /// no member of `members` has a closed circuit breaker (every one is benched), and then after
+    /// the members' own turn. No backup gets a name while a regular member's breaker is closed: a
+    /// slow member, a SERVFAIL or REFUSED answer, a failing name and a DNSSEC retry never send a
+    /// query to one. A backup is an upstream of its own (named under `[[upstream]]`), may serve
+    /// several groups, and may be a regular member of another group, but not of this one; none can
+    /// send clients' subnets (`ecs = "client"`). The strategy applies to `members` only. It is
+    /// health-checked like any upstream (the root's NS records, no client name). When every member
+    /// and every backup is benched, all are asked at once. Not written while empty. Don't write
+    /// this key until every node runs this version: an older node refuses it in a shared
+    /// configuration and stops converging, and remove it before you roll back.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub backup: Vec<SafeString>,
     /// REQ: CLU-006, FLT-017 — keep this group on this node only (like `upstream.node_only`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub node_only: bool,

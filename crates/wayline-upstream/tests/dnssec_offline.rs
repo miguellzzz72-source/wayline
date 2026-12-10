@@ -5833,6 +5833,60 @@ async fn dns_011_offline_bogus_answer_is_asked_again_at_another_member() {
     );
 }
 
+/// REQ: UPS-013, DNS-011 (ADR-201, ADR-264) — the retry of a bogus answer never asks a backup: with a
+/// second member it goes to that member (the backup is asked nothing), and a group whose only member
+/// answers bogus has nobody else to ask (a backup is not "another member"), so the answer stays
+/// bogus and the backup is asked nothing.
+#[tokio::test]
+async fn ups_013_dnssec_bogus_retry_never_asks_a_backup() {
+    let z = Arc::new(zone());
+    let server = serve(Arc::clone(&z), Arc::new(AtomicUsize::new(0))).await;
+    let budget = Duration::from_secs(5);
+    let first = member(server, strips_www(), 0).await;
+    let second = member(server, as_served(), 0).await;
+    let backup = member(server, as_served(), 0).await;
+    let (v, stats, _dir) = validator_of(&z);
+    let g = Arc::new(
+        Group::new(
+            "default",
+            vec![slow_to_hedge(1, first.addr), slow_to_hedge(2, second.addr)],
+            Strategy::Failover,
+        )
+        .with_backups(vec![slow_to_hedge(3, backup.addr)]),
+    );
+    let r = v
+        .resolve(&g, question("www.s.t", rtype::A), budget, true, false)
+        .await
+        .unwrap();
+    assert_eq!(
+        (r.verdict, r.upstream_id, r.retried_from),
+        (Verdict::Secure, 2, 1),
+        "the retry went to the second member"
+    );
+    assert_eq!(asked(&backup), 0, "the backup was asked nothing");
+
+    // One member and a backup: no other member, so no retry; the backup is not asked either.
+    let first = member(server, strips_www(), 0).await;
+    let backup = member(server, as_served(), 0).await;
+    let (v, stats2, _dir) = validator_of(&z);
+    let g = Arc::new(
+        Group::new(
+            "default",
+            vec![slow_to_hedge(1, first.addr)],
+            Strategy::Failover,
+        )
+        .with_backups(vec![slow_to_hedge(2, backup.addr)]),
+    );
+    let r = v
+        .resolve(&g, question("www.s.t", rtype::A), budget, true, false)
+        .await
+        .unwrap();
+    assert_eq!(r.verdict, Verdict::Bogus, "nobody else to ask");
+    assert_eq!(retries(&stats2), [0, 0, 0], "no retry was made");
+    assert_eq!(asked(&backup), 0, "the backup was asked nothing");
+    assert_eq!(retries(&stats), [1, 0, 0], "the first group's retry only");
+}
+
 /// The retries counted in `stats`: served, bogus, failed.
 fn retries(stats: &Stats) -> [u64; 3] {
     [

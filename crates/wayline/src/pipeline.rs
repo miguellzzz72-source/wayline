@@ -868,6 +868,9 @@ impl Pipeline {
         upstream: u16,
     ) {
         st.router.record_win(upstream);
+        // REQ: UPS-013, OBS-011 (ADR-264) — a backup's win, counted per group: lock-free, and
+        // one comparison per backup of the group (none for a group without).
+        group.note_answer(upstream);
         self.quality.note_answer(upstream, answer);
         let Some(c) = self.checker.load_full() else {
             return;
@@ -5115,6 +5118,55 @@ groups = ["kids"]
         assert_eq!(info.count_total, 0, "hot paths allocated: {info:?}");
     }
 
+    /// REQ: NFR-002, UPS-013 (ADR-264) — the same hot paths, with the default group backed up by a
+    /// second upstream, allocate nothing either: a backup is nothing the cache hit or the blocked
+    /// answer looks at, and the router's routing of the question doesn't walk it. (The attempt order
+    /// of a miss is counted by `wayline-upstream`'s `ups_013_attempt_order_allocates_no_more_with_a_backup_than_without`.)
+    #[test]
+    fn nfr_002_pipeline_hot_paths_do_not_allocate_with_a_group_backup() {
+        let cfg = "[[upstream]]\nname = \"u\"\nurl = \"udp://127.0.0.1:9\"\n\
+                   [[upstream]]\nname = \"bk\"\nurl = \"udp://127.0.0.1:10\"\n\
+                   [[upstream_group]]\nname = \"default\"\nmembers = [\"u\"]\nbackup = [\"bk\"]\n\
+                   [[list]]\nname = \"ads\"\nrules = [\"||ads.example^\"]\n\
+                   [[group]]\nname = \"default\"\nsafe_search = true\n\
+                   [[client]]\nname = \"tablet\"\nmatch = [\"10.0.0.5\"]\n";
+        let p = pipeline_with(cfg, "||ads.example^\n");
+        assert!(
+            p.current()
+                .router
+                .group("default")
+                .is_some_and(|g| g.backups().len() == 1),
+            "the group has its backup"
+        );
+        cache_a(&p, "hit.example.com", Ipv4Addr::new(192, 0, 2, 1));
+        let meta = RequestMeta {
+            peer: "10.0.0.5:1000".parse().unwrap(),
+            local: None,
+            transport: Transport::Udp,
+            client_id: None,
+        };
+        let hit = query("hit.example.com", rtype::A, true);
+        let blocked = query("ads.example", rtype::A, true);
+        let h = Handler(Arc::clone(&p));
+        let mut out = [0u8; 4096];
+        for req in [&hit, &blocked] {
+            assert!(matches!(h.handle(req, &meta, &mut out), Response::Ready(_)));
+        }
+        let info = allocation_counter::measure(|| {
+            for _ in 0..1000 {
+                assert!(matches!(
+                    h.handle(&hit, &meta, &mut out),
+                    Response::Ready(_)
+                ));
+                assert!(matches!(
+                    h.handle(&blocked, &meta, &mut out),
+                    Response::Ready(_)
+                ));
+            }
+        });
+        assert_eq!(info.count_total, 0, "hot paths allocated: {info:?}");
+    }
+
     /// REQ: NFR-002, NFR-001 (ADR-230) — with DNSSEC validation on and the prefetch on (the default), the
     /// hot paths still allocate nothing: a cache hit never reaches the validator, so it asks no question,
     /// makes no plan and moves none of the prefetch's counters. (The allocation counter sees the
@@ -5335,6 +5387,61 @@ groups = ["kids"]
             }
         });
         (addr, count)
+    }
+
+    /// REQ: UPS-013, OBS-011 (ADR-264) — a miss that a backup answers is counted for its group, from
+    /// `after_upstream` (the one place every winning answer passes): with the member benched the
+    /// backup is asked and counted; with the member closed (the control) the member answers, the
+    /// backup is never asked and nothing is counted.
+    #[tokio::test]
+    async fn obs_011_a_backups_answer_through_the_pipeline_is_counted_for_its_group() {
+        use std::sync::atomic::Ordering;
+        let meta = RequestMeta {
+            peer: "10.0.0.9:1000".parse().unwrap(),
+            local: None,
+            transport: Transport::Udp,
+            client_id: None,
+        };
+        for benched in [true, false] {
+            let (member_addr, member_asked) = counting_upstream().await;
+            let (backup_addr, backup_asked) = counting_upstream().await;
+            let cfg = format!(
+                "[[upstream]]\nname = \"u\"\nurl = \"udp://{member_addr}\"\n\
+                 [[upstream]]\nname = \"bk\"\nurl = \"udp://{backup_addr}\"\n\
+                 [[upstream_group]]\nname = \"default\"\nmembers = [\"u\"]\nbackup = [\"bk\"]\n"
+            );
+            let p = pipeline_with(&cfg, "");
+            let router = Arc::clone(&p.current().router);
+            if benched {
+                let member = router
+                    .upstreams()
+                    .iter()
+                    .find(|u| u.name == "u")
+                    .map(Arc::clone)
+                    .unwrap();
+                let now = Instant::now();
+                for _ in 0..3 {
+                    member.health.record(false, Duration::from_millis(1), now);
+                }
+            }
+            let mut out = [0u8; 4096];
+            let req = query("www.example.org", rtype::A, true);
+            let Response::Deferred(answer) = Handler(Arc::clone(&p)).handle(&req, &meta, &mut out)
+            else {
+                panic!("a miss goes upstream");
+            };
+            assert!(answer.await.is_some());
+            let counted = router.group("default").unwrap().backup_answers();
+            let asked = (
+                member_asked.load(Ordering::SeqCst),
+                backup_asked.load(Ordering::SeqCst),
+            );
+            if benched {
+                assert_eq!((counted, asked), (1, (0, 1)), "the backup answered");
+            } else {
+                assert_eq!((counted, asked), (0, (1, 0)), "the member answered");
+            }
+        }
     }
 
     /// REQ: DNS-013 — when no upstream answers, the client gets SERVFAIL with EDE 22 (No

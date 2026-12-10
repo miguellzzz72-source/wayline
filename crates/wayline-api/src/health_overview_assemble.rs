@@ -302,7 +302,11 @@ pub fn assemble(i: Inputs) -> HealthOverview {
     nodes.truncate(MAX_NODES);
 
     let (upstreams, mut upstreams_signal) = upstream_rows(&parts, n, full);
-    upstreams_signal.level = worst(reasons, &["upstream_down", "upstream_group_down"]).into();
+    upstreams_signal.level = worst(
+        reasons,
+        &["upstream_down", "upstream_group_down", "group_on_backup"],
+    )
+    .into();
 
     let clients = clients_merged.signal;
 

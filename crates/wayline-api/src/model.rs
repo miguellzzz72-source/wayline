@@ -1295,6 +1295,9 @@ pub struct UpstreamInfo {
     pub endpoint: String,
     /// Groups it belongs to.
     pub groups: Vec<String>,
+    /// REQ: UPS-013 (ADR-264) — groups that list it as a backup: asked only while no member of the
+    /// group has a closed circuit breaker. Never the same group as in `groups`.
+    pub backup_groups: Vec<String>,
     /// Circuit breaker: `closed` (healthy), `open` (benched), or `half_open` (probing).
     pub breaker: String,
     pub requests: u64,
@@ -3256,7 +3259,8 @@ pub struct AffinityPage {
 pub struct HealthReason {
     /// `degraded` or `severe`.
     pub level: String,
-    /// Stable: `upstream_down`, `upstream_group_down`, `not_serving`, `node_down`,
+    /// Stable: `upstream_down`, `upstream_group_down`, `group_on_backup` (every regular member of
+    /// a group is benched and a backup answers: degraded), `not_serving`, `node_down`,
     /// `sync_lag`, `list_failing`, `list_stale`, `rate_limited`, `servfail_rate`, `disk_full`,
     /// `slo_burn`, `probe_failing`, `cert_expiring`, `cert_expired`, `cluster_pinned`,
     /// `rollout_stuck`, `kubernetes_stale`, `kubernetes_table_missing` (a resolver pod turned

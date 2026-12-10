@@ -5847,6 +5847,7 @@ impl Backend for CredBackend {
             name: "doh".into(),
             endpoint: "https://dns.example:443/dns-query?token=SECRET5".into(),
             groups: vec!["default".into()],
+            backup_groups: Vec::new(),
             breaker: "closed".into(),
             requests: 3,
             failures: 0,

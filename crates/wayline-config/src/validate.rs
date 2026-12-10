@@ -2102,6 +2102,54 @@ fn upstreams<'c>(cfg: &'c Config, r: &mut Report<'_>) -> HashSet<&'c str> {
     names
 }
 
+/// REQ: UPS-013 (ADR-264) — a group's `backup` list: every name is an upstream, none repeats, none is
+/// also one of the group's own `members` (a backup that is a member would be asked as a member), a
+/// shared group names no `node_only` backup (other nodes wouldn't have it), and none sends clients'
+/// subnets (`ecs = "client"` would send them to a resolver that is asked only when the members
+/// are benched, and would put the whole group's answers on per-subnet cache keys for good).
+/// `parallel_fanout` counts `members` only (checked by the caller).
+fn backups(
+    cfg: &Config,
+    g: &crate::schema::UpstreamGroup,
+    upstreams: &HashSet<&str>,
+    p: &str,
+    r: &mut Report<'_>,
+) {
+    let mut seen: HashSet<&str> = HashSet::new();
+    for (j, b) in g.backup.iter().enumerate() {
+        let at = format!("{p}.backup[{j}]");
+        if !upstreams.contains(b.as_str()) {
+            r.err(at, format!("unknown upstream `{b}`"));
+            continue;
+        }
+        if !seen.insert(b.as_str()) {
+            r.err(at, format!("upstream `{b}` is listed twice"));
+        } else if g.members.iter().any(|m| m == b) {
+            r.err(
+                at,
+                format!(
+                    "upstream `{b}` is already a member of this group: a backup is asked only while every member is benched, so it can't be a member too"
+                ),
+            );
+        } else if let Some(u) = cfg.upstream.iter().find(|u| u.name == *b) {
+            if !g.node_only && u.node_only {
+                // REQ: CLU-006, FLT-017 — other nodes wouldn't have it.
+                r.err(
+                    at,
+                    format!("upstream `{b}` is node_only, so this group must be node_only too"),
+                );
+            } else if u.ecs.as_deref() == Some("client") {
+                r.err(
+                    at,
+                    format!(
+                        "upstream `{b}` has ecs = \"client\", which sends each client's subnet: it can't be a backup (use a fixed subnet or `strip`)"
+                    ),
+                );
+            }
+        }
+    }
+}
+
 /// Validates upstream groups and returns the set of their names.
 fn groups<'c>(cfg: &'c Config, upstreams: &HashSet<&str>, r: &mut Report<'_>) -> HashSet<&'c str> {
     let mut groups = HashSet::new();
@@ -2140,6 +2188,7 @@ fn groups<'c>(cfg: &'c Config, upstreams: &HashSet<&str>, r: &mut Report<'_>) ->
                 "must be between 2 and the number of members for strategy `parallel`",
             );
         }
+        backups(cfg, g, upstreams, &p, r);
     }
     if !cfg.upstream.is_empty() && !groups.contains("default") {
         r.warn(

@@ -641,6 +641,125 @@ mod tests {
         );
     }
 
+    /// A UDP upstream on 127.0.0.1 that answers every question at once and counts them.
+    async fn counting_stub() -> (std::net::SocketAddr, Arc<std::sync::atomic::AtomicUsize>) {
+        let sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = sock.local_addr().unwrap();
+        let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let n = Arc::clone(&asked);
+        tokio::spawn(async move {
+            let mut buf = [0u8; 1500];
+            while let Ok((len, peer)) = sock.recv_from(&mut buf).await {
+                n.fetch_add(1, Ordering::SeqCst);
+                let Ok(q) = parse_query(&buf[..len]) else {
+                    continue;
+                };
+                let mut out = [0u8; 512];
+                let Ok(mut b) = ResponseBuilder::new(&q, &mut out, rcode::NOERROR) else {
+                    continue;
+                };
+                let _ = b.answer_a(60, B);
+                if let Ok(n) = b.finish(None) {
+                    let _ = sock.send_to(&out[..n], peer).await;
+                }
+            }
+        });
+        (addr, asked)
+    }
+
+    /// REQ: UPS-013, OBS-019 (ADR-264) — a second opinion is asked of another member of the group,
+    /// never of a backup: with the one member answering and a backup beside it, nobody is asked;
+    /// the control, the same resolver as a second member, is asked. With a `reference` group the
+    /// opinion follows that group's own order (its backups only while its members are benched).
+    #[tokio::test]
+    async fn ups_013_second_opinions_never_ask_a_backup() {
+        use wayline_upstream::{Endpoint, Group, Question, Router, Strategy, Upstream};
+        let up = |id: u16, addr: &str| {
+            let ep = Endpoint::parse(&format!("udp://{addr}")).unwrap();
+            Arc::new(
+                Upstream::new(id, format!("u{id}"), ep, Duration::from_millis(400), 1).unwrap(),
+            )
+        };
+        let q = Question {
+            name: NameBuf::from_presentation("www.example.com").unwrap(),
+            qtype: rtype::A,
+            qclass: 1,
+            dnssec_ok: false,
+            checking_disabled: false,
+            client_subnet: 0,
+        };
+        let mut cfg = wayline_config::Config::default();
+        cfg.upstream_check.sample_every = 1;
+        let checker = Checker::from_config(&cfg).unwrap();
+
+        // Control: as a second member, the stub is asked and its answer comes back.
+        let (addr, asked) = counting_stub().await;
+        let as_member = Group::new(
+            "g",
+            vec![up(1, "192.0.2.1:53"), up(2, &addr.to_string())],
+            Strategy::Failover,
+        );
+        let router = Router::from_groups(vec![Arc::new(Group::new(
+            "unused",
+            vec![up(3, "192.0.2.3:53")],
+            Strategy::Failover,
+        ))]);
+        let got = checker.ask_other(&router, &as_member, &q, 1).await;
+        assert_eq!(got.as_ref().map(|(who, _)| who.as_str()), Some("u2"));
+        assert!(got.is_some_and(|(_, a)| a.is_some()));
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+
+        // As a backup: nobody is asked, and the stub sees nothing.
+        let (addr, asked) = counting_stub().await;
+        let with_backup = Group::new("g", vec![up(1, "192.0.2.1:53")], Strategy::Failover)
+            .with_backups(vec![up(2, &addr.to_string())]);
+        assert!(
+            checker
+                .ask_other(&router, &with_backup, &q, 1)
+                .await
+                .is_none()
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(asked.load(Ordering::SeqCst), 0, "the backup was not asked");
+
+        // With a `reference` group the opinion is that group's own answer, so it follows that
+        // group's order: its backup is asked while its member is benched, and not otherwise.
+        let mut by_reference = Checker::from_config(&cfg).unwrap();
+        by_reference.reference = Some("ref".to_owned());
+        let (member_addr, member_asked) = counting_stub().await;
+        let (backup_addr, backup_asked) = counting_stub().await;
+        let member = up(5, &member_addr.to_string());
+        let reference = Arc::new(
+            Group::new("ref", vec![Arc::clone(&member)], Strategy::Failover)
+                .with_backups(vec![up(6, &backup_addr.to_string())]),
+        );
+        let router = Router::from_groups(vec![Arc::clone(&reference)]);
+        let got = by_reference.ask_other(&router, &with_backup, &q, 1).await;
+        assert_eq!(got.map(|(who, _)| who), Some("u5".to_owned()));
+        assert_eq!(
+            (
+                member_asked.load(Ordering::SeqCst),
+                backup_asked.load(Ordering::SeqCst)
+            ),
+            (1, 0),
+            "the reference's member is closed: its backup is not asked"
+        );
+        let now = std::time::Instant::now();
+        for _ in 0..3 {
+            member.health.record(false, Duration::from_millis(1), now);
+        }
+        let got = by_reference.ask_other(&router, &with_backup, &q, 1).await;
+        assert_eq!(got.map(|(who, _)| who), Some("u6".to_owned()));
+        assert_eq!(
+            (
+                member_asked.load(Ordering::SeqCst),
+                backup_asked.load(Ordering::SeqCst)
+            ),
+            (1, 1),
+            "the reference's member is benched: its backup answers"
+        );
+    }
+
     // REQ: OBS-019 — one forwarded answer in `sample_every` is sampled; off by default.
     #[test]
     fn obs_019_sampling() {

@@ -437,6 +437,88 @@ fn obs_011_the_breaker_opens_counter_is_one_series_per_cause() {
     );
 }
 
+/// Two upstreams of TEST-NET-1 (RFC 5737, nothing is sent to it): a member and a backup of `g`.
+fn backed_up_group() -> (
+    Arc<wayline_upstream::Group>,
+    Arc<wayline_upstream::Upstream>,
+) {
+    use wayline_upstream::{Endpoint, Group, Strategy, Upstream};
+    let up = |id: u16| {
+        let ep = Endpoint::parse("udp://192.0.2.1:53").unwrap();
+        Arc::new(Upstream::new(id, format!("u{id}"), ep, Duration::from_millis(400), 1).unwrap())
+    };
+    let member = up(1);
+    let group = Arc::new(
+        Group::new("g", vec![Arc::clone(&member)], Strategy::Failover).with_backups(vec![up(2)]),
+    );
+    (group, member)
+}
+
+/// REQ: UPS-013, OBS-011 (ADR-264) — the group's gauge is 1 only while no regular member's
+/// breaker is closed (half-open counts as benched), and a group without backups has no series at
+/// all: neither metric appears on a node that sets no `backup`.
+#[test]
+fn obs_011_group_on_backup_is_one_only_while_every_regular_member_is_benched() {
+    use wayline_upstream::{Endpoint, Group, Strategy, Upstream};
+    let series = "wayline_upstream_group_on_backup{group=\"g\"}";
+    let (group, member) = backed_up_group();
+    let router = Router::from_groups(vec![Arc::clone(&group)]);
+    let scrape = || {
+        let mut w = PromWriter::new();
+        render_upstreams(&mut w, &router);
+        w.finish()
+    };
+    assert_eq!(sample_value(&scrape(), series), Some(0), "member closed");
+    let now = Instant::now();
+    for _ in 0..3 {
+        member.health.record(false, Duration::from_millis(1), now);
+    }
+    assert_eq!(sample_value(&scrape(), series), Some(1), "member benched");
+
+    // No backup anywhere: no series, not even the family.
+    let ep = Endpoint::parse("udp://192.0.2.1:53").unwrap();
+    let lone = Arc::new(Upstream::new(1, "u1", ep, Duration::from_millis(400), 1).unwrap());
+    let plain = Router::from_groups(vec![Arc::new(Group::new(
+        "g",
+        vec![lone],
+        Strategy::Failover,
+    ))]);
+    let mut w = PromWriter::new();
+    render_upstreams(&mut w, &plain);
+    let text = w.finish();
+    assert!(
+        !text.contains("wayline_upstream_group_on_backup"),
+        "{text}"
+    );
+    assert!(
+        !text.contains("wayline_upstream_group_backup_answers_total"),
+        "{text}"
+    );
+}
+
+/// REQ: UPS-013, OBS-011 (ADR-264) — a backup's win is counted once, for its group: a member's win
+/// is not, and the winner of another group's query isn't either.
+#[test]
+fn obs_011_backup_answers_are_counted_per_group() {
+    let series = "wayline_upstream_group_backup_answers_total{group=\"g\"}";
+    let (group, _member) = backed_up_group();
+    let router = Router::from_groups(vec![Arc::clone(&group)]);
+    let scrape = || {
+        let mut w = PromWriter::new();
+        render_upstreams(&mut w, &router);
+        w.finish()
+    };
+    assert_eq!(sample_value(&scrape(), series), Some(0));
+    group.note_answer(1);
+    assert_eq!(sample_value(&scrape(), series), Some(0), "a member's win");
+    group.note_answer(2);
+    group.note_answer(2);
+    assert_eq!(sample_value(&scrape(), series), Some(2), "two backup wins");
+    group.note_answer(0);
+    group.note_answer(77);
+    assert_eq!(sample_value(&scrape(), series), Some(2), "unknown ids");
+}
+
 /// REQ: FLT-004, OBS-005 (ADR-206) — Check now and Refresh now are one counter by op and result,
 /// every series there from the start, on a node with lists or without.
 #[test]

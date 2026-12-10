@@ -332,40 +332,90 @@ pub(crate) fn local_reasons(l: &Local<'_>) -> Vec<HealthReason> {
     out
 }
 
+/// One group's two tiers, as the health reasons see them (REQ: UPS-013, ADR-264).
+#[derive(Default)]
+struct Tiers<'a> {
+    members: usize,
+    members_down: Vec<&'a str>,
+    backups_down: Vec<&'a str>,
+    /// The backups whose breaker is closed.
+    backups_up: Vec<&'a str>,
+}
+
 /// Upstreams that aren't answering (an open or half-open circuit breaker): severe when that
 /// leaves a group with none, degraded otherwise.
+///
+/// REQ: UPS-013, OBS-015 (ADR-264) — a group whose regular members are all benched while one of
+/// its backups answers is degraded (`group_on_backup`): it serves, from its backup. It is severe
+/// (`upstream_group_down`) only when its backups are benched too.
 fn upstream_reasons(upstreams: &[UpstreamInfo], out: &mut Vec<HealthReason>) {
     let down = |u: &UpstreamInfo| u.breaker != "closed";
-    let mut groups: BTreeMap<&str, (usize, Vec<&str>)> = BTreeMap::new();
+    let mut groups: BTreeMap<&str, Tiers<'_>> = BTreeMap::new();
     for u in upstreams {
         for g in &u.groups {
             let e = groups.entry(g.as_str()).or_default();
-            e.0 += 1;
+            e.members += 1;
             if down(u) {
-                e.1.push(u.name.as_str());
+                e.members_down.push(u.name.as_str());
+            }
+        }
+        for g in &u.backup_groups {
+            let e = groups.entry(g.as_str()).or_default();
+            if down(u) {
+                e.backups_down.push(u.name.as_str());
+            } else {
+                e.backups_up.push(u.name.as_str());
             }
         }
     }
     let mut covered: HashSet<&str> = HashSet::new();
-    for (g, (members, down_names)) in &groups {
-        if *members > 0 && down_names.len() == *members {
+    for (g, t) in &groups {
+        if t.members == 0 || t.members_down.len() != t.members {
+            continue;
+        }
+        if !t.backups_up.is_empty() {
             out.push(with(
                 reason(
-                    SEVERE,
-                    "upstream_group_down",
+                    DEGRADED,
+                    "group_on_backup",
                     format!(
-                        "no upstream in group {g} is answering ({}): its devices' lookups fail",
-                        down_names.join(", ")
+                        "group {g} is running on its backup {}: every regular member is benched ({})",
+                        t.backups_up.join(", "),
+                        t.members_down.join(", ")
                     ),
                     "#/upstreams",
                 ),
                 [
                     ("group", (*g).into()),
-                    ("upstreams", down_names.join(", ").into()),
+                    ("backups", t.backups_up.join(", ").into()),
+                    ("upstreams", t.members_down.join(", ").into()),
                 ],
             ));
-            covered.extend(down_names.iter().copied());
+            covered.extend(t.members_down.iter().copied());
+            continue;
         }
+        let names: Vec<&str> = t
+            .members_down
+            .iter()
+            .chain(&t.backups_down)
+            .copied()
+            .collect();
+        out.push(with(
+            reason(
+                SEVERE,
+                "upstream_group_down",
+                format!(
+                    "no upstream in group {g} is answering ({}): its devices' lookups fail",
+                    names.join(", ")
+                ),
+                "#/upstreams",
+            ),
+            [
+                ("group", (*g).into()),
+                ("upstreams", names.join(", ").into()),
+            ],
+        ));
+        covered.extend(names);
     }
     for u in upstreams
         .iter()
@@ -654,11 +704,21 @@ mod tests {
             name: name.into(),
             endpoint: format!("udp://{name}"),
             groups: groups.iter().map(|g| (*g).to_owned()).collect(),
+            backup_groups: Vec::new(),
             breaker: breaker.into(),
             requests: 0,
             failures: 0,
             failures_by_kind: FailureKinds::default(),
             latency_ewma_ms: 0.0,
+        }
+    }
+
+    /// An upstream that is a backup of `groups` and a member of none.
+    fn backup_of(name: &str, groups: &[&str], breaker: &str) -> UpstreamInfo {
+        UpstreamInfo {
+            groups: Vec::new(),
+            backup_groups: groups.iter().map(|g| (*g).to_owned()).collect(),
+            ..up(name, &[], breaker)
         }
     }
 
@@ -724,6 +784,9 @@ mod tests {
             up("cf", &["default"], "half_open"),
             up("kids1", &["kids"], "open"),
             up("kids2", &["kids"], "closed"),
+            // REQ: UPS-013 — a group on its backup.
+            up("lab1", &["lab"], "open"),
+            backup_of("lab-dot", &["lab"], "closed"),
         ];
         let lists = [
             list("ads", Some("HTTP 404"), None),
@@ -809,6 +872,14 @@ mod tests {
             (
                 "upstream_down",
                 vec![("state", "open".into()), ("upstream", "kids1".into())],
+            ),
+            (
+                "group_on_backup",
+                vec![
+                    ("backups", "lab-dot".into()),
+                    ("group", "lab".into()),
+                    ("upstreams", "lab1".into()),
+                ],
             ),
             ("rate_limited", vec![("total", 3_u64.into())]),
             (
@@ -964,7 +1035,7 @@ mod tests {
         let mut codes: Vec<&str> = all.iter().map(|r| r.code.as_str()).collect();
         codes.sort_unstable();
         codes.dedup();
-        assert_eq!(codes.len(), 21, "every code of OBS-015: {codes:?}");
+        assert_eq!(codes.len(), 22, "every code of OBS-015: {codes:?}");
         for code in codes {
             let row = docs
                 .lines()
@@ -1102,6 +1173,81 @@ mod tests {
         let h = summarize(local_reasons(&local(&ups, &[])), vec![], String::new());
         assert_eq!(h.level, "healthy");
         assert_eq!(h.reasons.len(), 0);
+    }
+
+    // REQ: UPS-013, OBS-015 (ADR-264) — a group whose regular members are all benched while a
+    // backup answers is degraded, not severe: `group_on_backup` names the group, the backup that
+    // serves and the benched members, and the members don't also get an `upstream_down` each.
+    #[test]
+    fn obs_015_a_group_on_its_backup_is_degraded_not_severe() {
+        let ups = [
+            up("quad9", &["default"], "open"),
+            up("cf", &["default"], "half_open"),
+            backup_of("dot", &["default"], "closed"),
+            backup_of("dot2", &["default"], "open"),
+        ];
+        let h = summarize(local_reasons(&local(&ups, &[])), vec![], String::new());
+        assert_eq!(h.level, "degraded");
+        // The benched second backup is its own, lesser reason: the safety net is thinner.
+        assert_eq!(
+            codes(&h),
+            vec![
+                ("degraded", "group_on_backup"),
+                ("degraded", "upstream_down")
+            ]
+        );
+        let r = &h.reasons[0];
+        assert!(
+            r.summary
+                .contains("group default is running on its backup dot"),
+            "{}",
+            r.summary
+        );
+        assert!(r.summary.contains("quad9, cf"), "{}", r.summary);
+        assert_eq!(r.params.len(), 3);
+        assert_eq!(
+            h.reasons[1].params.get("upstream"),
+            Some(&wayline_api::health_overview::CodedParam::from("dot2"))
+        );
+
+        // A backup that is down while a regular member answers: degraded, the net is broken.
+        let ups = [
+            up("quad9", &["default"], "closed"),
+            backup_of("dot", &["default"], "open"),
+        ];
+        let h = summarize(local_reasons(&local(&ups, &[])), vec![], String::new());
+        assert_eq!(codes(&h), vec![("degraded", "upstream_down")]);
+
+        // Nothing wrong with a backup that is up while the members are.
+        let ups = [
+            up("quad9", &["default"], "closed"),
+            backup_of("dot", &["default"], "closed"),
+        ];
+        let h = summarize(local_reasons(&local(&ups, &[])), vec![], String::new());
+        assert_eq!(h.level, "healthy");
+    }
+
+    // REQ: UPS-013, OBS-015 (ADR-264) — regular members and backups all benched: severe, as for any
+    // group with nothing answering; every one of them is named once.
+    #[test]
+    fn obs_015_regular_and_backup_all_down_is_severe() {
+        let ups = [
+            up("quad9", &["default"], "open"),
+            backup_of("dot", &["default"], "half_open"),
+            up("kids-dns", &["kids"], "closed"),
+        ];
+        let h = summarize(local_reasons(&local(&ups, &[])), vec![], String::new());
+        assert_eq!(h.level, "severe");
+        assert_eq!(
+            codes(&h),
+            vec![("severe", "upstream_group_down")],
+            "no per-upstream repeats"
+        );
+        assert!(
+            h.reasons[0].summary.contains("quad9, dot"),
+            "{}",
+            h.reasons[0].summary
+        );
     }
 
     // REQ: OBS-015 (owner, 2026-10-08) — one upstream down while the group still answers is
