@@ -189,7 +189,7 @@ wayline ctl import-settings settings.toml                # preview: says what it
 wayline ctl import-settings settings.toml --apply        # asks [y/N] at a terminal, then imports in one change
 wayline ctl import-settings settings.toml --apply --yes  # the same without the question (for a script)
 wayline ctl import-settings settings.toml --kind client --kind group</code></pre>
-  <p>It needs an operator's or an administrator's API token and reads a file of at most 2 MiB. A file it cannot read is refused whole: a syntax error names its line and column, and a value of the wrong kind names the entry and key it is at (<code>rule[0].action</code>), not a line. Through the API it is <code>POST /api/v1/settings/import</code>; an apply needs the version the preview answered with. Each applied import is recorded in the audit log as <code>settings.import</code>, with counts and names, never the file.</p>
+  <p>It needs an operator's or an administrator's API token and reads a file of at most 2 MiB. A file it cannot read is refused whole: a syntax error names its line and column, and a value of the wrong kind names the entry and key it is at (<code>rule[0].action</code>), not a line. A file nested more deeply than settings ever are (a dotted name of more than 8 parts, or more than 12 arrays and inline tables inside one another) is refused too; configuration files are read with the same limits. Through the API it is <code>POST /api/v1/settings/import</code>; an apply needs the version the preview answered with. Each applied import is recorded in the audit log as <code>settings.import</code>, with counts and names, never the file.</p>
   <div class="two">
     <div class="card">
       <h3>Each entry is</h3>
