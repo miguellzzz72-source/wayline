@@ -45,6 +45,23 @@ allow_insecure_basic = false
 
 Users, sessions, and tokens are kept in `<data_dir>/state.db` (SQLite). If it can't be opened, the API stays off and DNS keeps answering.
 
+**Lost the admin password.** If another admin can still sign in, they set a new password for you in **Settings → Users**. If no admin can, there is no reset command: the setup token and `WAYLINE_BOOTSTRAP_ADMIN_*` only work while no user exists. Instead, write a new password hash into `state.db` while the server is stopped. In a cluster, do it on the primary; the other nodes take their users from it. You need the `sqlite3` tool on the host (the container image has none).
+1. Make the hash. `wayline auth hash-password` reads one line from standard input, checks the same rules as the web UI (at least 10 characters), and prints an Argon2id hash. `read -s` keeps the password off the screen and out of the shell history:
+   ```sh
+   read -rs P && H=$(printf '%s\n' "$P" | wayline auth hash-password) && unset P && echo "$H"
+   # in Docker or Compose: ... | docker exec -i <container> wayline auth hash-password
+   ```
+2. Stop the server, and back up the data directory. DNS doesn't answer while it's stopped.
+3. Check the account name, then write the hash. The second command prints `1` when it changed one account:
+   ```sh
+   sqlite3 <data_dir>/state.db "SELECT id, username, role, disabled, totp_enabled FROM users;"
+   sqlite3 <data_dir>/state.db "UPDATE users SET password_hash = '$H', password_changed = strftime('%s','now') WHERE username = 'admin'; SELECT changes();"
+   ```
+   If you have also lost two-factor sign-in and its recovery codes, add `totp_enabled = 0, totp_secret = NULL` to the `SET`, and enrol again after you sign in.
+4. Start the server and sign in with the new password. A restart also clears the lockout count.
+
+Run the `sqlite3` commands as the user that owns the data directory (`wayline` for a native install; root, or the container's user, for the Compose bundle), so the file keeps its owner. Editing the file by hand isn't recorded in the audit log.
+
 **Sign in with Keycloak, Authentik, or another OpenID Connect provider.** Each provider gets a "Sign in with ..." button. People are created in Wayline the first time they sign in, and their role comes from their groups at every sign-in:
 ```toml
 [auth.oidc]
