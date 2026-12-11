@@ -5158,3 +5158,25 @@ REQ: FLT-005, FLT-013, API-005.
 **Verification:** `wayline`: `dns_006_decode_answers_formats_common_record_types`, `dns_006_decode_answers_handles_svcb_and_truncates_opaque`; `wayline-api`: `api_001_committed_openapi`; `make bench-smoke`; `ui` E2E (`dns_006 answer records in Explain and Cache lookup, and sortable table columns`), `npm run check`, `npm run check:i18n`, `npm run build`.
 
 REQ: DNS-006, FLT-013, API-005.
+
+## ADR-247 — DHCP leases pushed from another host (Proposed)
+
+**Context:** GitHub issue #150. A `dnsmasq` on another host than Wayline (a plain OpenWrt access point, a second router) has no `[[router]]` type, and Wayline reads no lease file (ADR-091: it runs no DHCP server). Its devices show as addresses. The issue's script posted one lease at a time to an endpoint that only answered `GET`.
+
+**Decision:**
+1. **`POST /api/v1/dhcp/leases`** takes `{source, leases: [{mac, ip, hostname?, expiresUnixSeconds?}]}`: the server's whole current list, at most 4,096 leases. The `source` (1 to 64 of letters, digits, `.`, `_`, `-`) names the pusher. A push **replaces** that source's last set (so an ended lease needs no delete call; an empty list clears it), and a source not pushed within an hour (`PUSH_TTL`) is forgotten. Unknown fields, a bad address or MAC, a host name over 253 bytes or with control characters, and too many leases are a 400 that changes nothing. Leases whose `expiresUnixSeconds` has passed are skipped and counted; `*` and empty host names mean no name.
+2. **The sets ride with the routers' parts.** `routers::run` folds each source into the parts it already merges (`push/<source>`), so `rebuild`'s rules apply unchanged: a `[[router]]` row wins an address from a pushed one, MACs seen at several addresses are `unsure`, and `[clients] router_macs` lets a pushed MAC identify a device. The task notices a push (or an expiry) at its 5 s check and rebuilds, so a push shows within 5 s.
+3. **Operator only, no agent scope, no MCP tool.** A pushed MAC-to-address binding feeds device identification (FLT-006), which decides a device's group and rules: that is a change to what the network is, not a read. The route sits behind `require_operator`; `agent::required` has no entry for it, so agent tokens are refused (`Need::Forbidden`), and `spec/13` lists no tool for it. Audit-logged as `dhcp.push` with the source and counts.
+4. **Node-local.** The set is held on the node that gets the push and is not copied to other nodes (`Federated` delegates to its local node). A cluster that wants the names on every node pushes to each, or to the node that reads its routers.
+
+**Alternatives considered:**
+- *A per-lease `POST` (the issue's script).* Needs a delete call and a way to expire, and a missed event leaves a stale name; whole-set replacement with a TTL has neither problem.
+- *Reading `/tmp/dhcp.leases` over SSH or a mount.* Credentials and a file format Wayline would have to keep working; the pusher already runs where the file is.
+- *Replicating pushed sets through the cluster (`devices.names`).* More protocol surface (frame size, mixed versions) for a case that a push to each node covers; can follow if asked for.
+- *An agent scope (`config:write:dhcp`).* An agent that can bind a MAC to an address can steer identification; kept out until there is a use for it.
+
+**Consequences:** Names for devices behind a DHCP server Wayline can't read, with one authenticated `curl` from that host. A pusher that goes quiet loses its names within an hour. No query-path crate changed; a `Mutex` read once per 5 s by the router task is the only new shared state.
+
+**Verification:** `wayline`: `routers::tests::pushed_sets_replace_and_expire`, `dhcp_lease_push_*`, `clu_002_federated_covers_every_backend_read`; `wayline-api`: `dhcp_lease_push_is_for_operators_and_audited`, `agt_004_dhcp_lease_push_is_never_an_agent_route`, `api_001_committed_openapi`; `deploy/dhcp-push-e2e.sh` (CI: DHCP lease push).
+
+REQ: API-010, FLT-006, AGT-004.

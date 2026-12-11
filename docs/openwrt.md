@@ -313,7 +313,30 @@ What Wayline can use for device names on an OpenWrt router today:
 
 What is **not** available yet:
 
-- **Reading `dnsmasq`'s lease file (`/tmp/dhcp.leases`) directly is not implemented.** This is tracked in [issue #150](https://github.com/miguellzzz72-source/wayline/issues/150). The `/api/v1/dhcp/leases` endpoint is read-only (`GET`), and Wayline does not do reverse-DNS (PTR) lookups to name devices or accept RFC 2136 dynamic DNS updates. Until a lease-file source exists, name devices in the web UI or maintain `[[client]]` entries in a config file (for example a separate `/etc/wayline/clients.toml` loaded with a second `-c` flag).
+- **Wayline does not read `dnsmasq`'s lease file itself.** It does not do reverse-DNS (PTR) lookups to name devices or accept RFC 2136 dynamic DNS updates. When `dnsmasq` runs on another host, push its leases instead ([Pushing leases from another host](#pushing-leases-from-another-host)).
+
+## Pushing leases from another host
+
+`POST /api/v1/dhcp/leases` takes the full lease list of one DHCP server and names those devices in the query log and the clients list. Each push replaces what the same `source` pushed before, so ended leases drop out; an empty list clears the source. A source silent for an hour is forgotten, so push on every lease event and at least every 15 minutes. Leases of a `[[router]]` win over pushed ones for the same address. The set is held on the node that gets the push (it is not copied to other nodes). The token needs the operator role; agents are refused.
+
+On the host that runs `dnsmasq` (`/etc/hotplug.d/dhcp/99-wayline`, plus a cron line every 10 minutes that runs it):
+
+```sh
+#!/bin/sh
+# Pushes dnsmasq's whole lease file ("expiry mac ip name clientid" per line).
+URL="http://wayline.lan:8053/api/v1/dhcp/leases"
+TOKEN="your_api_token"
+FILE=/tmp/dhcp.leases
+BODY=$(awk 'BEGIN{printf "{\"source\":\"dnsmasq-main\",\"leases\":["}
+  {gsub(/[^A-Za-z0-9._-]/,"",$4); printf "%s{\"mac\":\"%s\",\"ip\":\"%s\",\"hostname\":\"%s\",\"expiresUnixSeconds\":%d}", (n++?",":""), $2,$3,$4,$1}
+  END{print "]}"}' "$FILE")
+curl -s -m 5 -X POST "$URL" -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" -d "$BODY" >/dev/null ||
+  logger -t wayline-sync "lease push failed"
+```
+
+`*` (dnsmasq's "no name") and empty names are taken as no name. Up to 4,096 leases per push.
+
 
 ## Updating
 
