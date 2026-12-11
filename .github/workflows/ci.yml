@@ -236,8 +236,8 @@ jobs:
       # REQ: OPS-014 — the upgrade hook renders as a pre-upgrade Job only when asked for.
       - name: Upgrade hook
         run: bash deploy/helm/upgrade-hook-test.sh
-      # REQ: FLT-005, CLU-009 (ADR-220) — a resolver pod's site from its node, never the controller's.
-      - name: Resolver pods' site from their node
+      # REQ: FLT-005, CLU-009 (ADR-220, ADR-234) — the resolver pods' site (`resolvers.site`), never the controller's.
+      - name: Resolver pods' site
         run: bash deploy/helm/site-test.sh
       # REQ: OBS-016 — the standalone SLO rules file is rendered from the chart.
       - name: Standalone SLO rules are current
@@ -362,6 +362,9 @@ jobs:
         with: { install_only: true }
       - name: Helm scaled mode on kind
         run: bash deploy/helm/scaled-e2e.sh target/bench-fast/wayline
+      # REQ: CLU-009, FLT-005 (ADR-233, ADR-234) — `resolvers.site` on kind (Kubernetes 1.35+).
+      - name: Resolver pods' site on kind (zone label, fallback, required)
+        run: bash deploy/helm/site-e2e.sh target/bench-fast/wayline
 
   # REQ: API-007 — moving to and between Wayline installs: importers against the real
   # Pi-hole and Technitium images (Docker), and backup/restore across two nodes. A job of its

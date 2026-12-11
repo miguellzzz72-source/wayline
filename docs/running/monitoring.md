@@ -39,7 +39,7 @@ An HTTP listener (default `0.0.0.0:9153`, set with `[telemetry.metrics] listen`)
 | `/metrics` | Prometheus scrape |
 | `/livez` | the process is alive (Kubernetes liveness) |
 | `/healthz` | the process is healthy |
-| `/readyz` | 200 once every DNS listener is bound, 503 while starting, shutting down, or in [maintenance](../running.md#taking-a-node-down-for-maintenance), with the reason as JSON (Kubernetes readiness); `?startup=1` leaves maintenance out (the startup probe) |
+| `/readyz` | 200 once every DNS listener is bound, 503 while starting, shutting down, or in [maintenance](../running.md#taking-a-node-down-for-maintenance), or without the site it requires (`site_missing`: `WAYLINE_CLUSTER_SITE_REQUIRED=true` and `WAYLINE_CLUSTER_SITE` unset or empty; the startup view ignores it), with the reason as JSON (Kubernetes readiness); `?startup=1` leaves maintenance out (the startup probe) |
 
 This listener needs no sign-in and answers only clients inside `[access] allowed_networks`. The same `/metrics` is on the API port for signed-in users (a viewer token, or HTTP Basic for scrapers that can't send one).
 
@@ -76,6 +76,7 @@ Main metrics:
 | `wayline_config_seq`, `wayline_annotations_total{kind}`, `wayline_annotation_write_failures_total` | the configuration sequence this node applied; [change markers](#change-markers) written, and those that couldn't be |
 | `wayline_rollup_errors_total{op}` | errors of the history store (`rollups.db`) since start: `open` (it couldn't be opened, so only the last 48 hours in memory are kept), `write` (a minute flush failed, or a slot's set of distinct clients couldn't be stored), `read` (a read for a chart or the API failed, or an hour was stored without its count of distinct clients because the sets couldn't be read). Three failed flushes in a row, a failed read in the last 5 minutes, or a store that couldn't be opened make the health reason `history_unavailable` ([Health](web-ui-api-and-agents.md#health)); a set that couldn't be stored or read is counted and logged once, but never fails the flush and doesn't make history unavailable: the minutes, hours and days are kept. DNS doesn't depend on it |
 | `wayline_process_starts_total`, `wayline_process_unclean_starts_total` | starts on this data directory, and those after a run that didn't stop cleanly (a crash, an OOM kill, a power cut); kept in `<data_dir>/runs.json`, so they count across restarts (a new pod with an empty volume starts from 1). Settings → System shows them too. |
+| `wayline_cluster_site_empty` | 1 while `WAYLINE_CLUSTER_SITE` is empty (a Kubernetes `valueFrom` that resolved to nothing, such as [`resolvers.site.valueFrom`](kubernetes.md), or `WAYLINE_CLUSTER_SITE=` left in a Compose file), or unset where `WAYLINE_CLUSTER_SITE_REQUIRED=true`, so the node uses its `[cluster] site`. Its devices get that site's groups; the health reason is `site_empty` |
 | `wayline_host_*`, `wayline_cgroup_*`, `wayline_data_*`, `wayline_open_fds` | the machine it runs on: see [Host resources](#host-resources) |
 
 Counters are kept per thread and summed on scrape, so recording never slows a query or allocates memory. The per-upstream, per-list, and per-client series are built by the analytics thread from query events, off the query path.
