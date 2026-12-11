@@ -327,6 +327,8 @@ fn strings(v: Option<&toml::Value>) -> Vec<String> {
 }
 
 fn v6_settings(text: &str) -> Result<Settings, String> {
+    // REQ: API-007 — the depth first: the file comes from an archive.
+    wayline_config::check_depth(text).map_err(|e| format!("pihole.toml: {e}"))?;
     let t: toml::Table = toml::from_str(text).map_err(|e| format!("pihole.toml: {e}"))?;
     let get = |path: &str| {
         let mut v: Option<&toml::Value> = None;

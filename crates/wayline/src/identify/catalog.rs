@@ -130,6 +130,8 @@ fn normalize(s: SignatureIn, origin: &str) -> Result<Option<Signature>, String> 
 
 /// Parses a signatures file: `(id, Some(signature))`, or `(id, None)` for a removal.
 fn parse(text: &str, origin: &str) -> Result<Vec<(String, Option<Signature>)>, String> {
+    // REQ: OBS-025 — the depth first: a local file is read by this too.
+    wayline_config::check_depth(text).map_err(|e| format!("{origin}: {e}"))?;
     let f: File = toml::from_str(text).map_err(|e| format!("{origin}: {e}"))?;
     let mut seen = std::collections::BTreeSet::new();
     let mut out = Vec::with_capacity(f.device.len());
