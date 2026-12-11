@@ -104,6 +104,25 @@ The container uses the host network, a read-only root filesystem, and only `NET_
 
 Then point your router's DHCP DNS server setting at the Pi's address so every device uses it.
 
+## Unraid
+`deploy/unraid/wayline.xml` is a Docker template for Unraid 6.10 and later, contributed and tested on Unraid by a user. From the Unraid terminal:
+```sh
+curl -fsSL -o /boot/config/plugins/dockerMan/templates-user/my-Wayline.xml \
+  https://raw.githubusercontent.com/miguellzzz72-source/wayline/main/deploy/unraid/wayline.xml
+mkdir -p /mnt/user/appdata/wayline/config      # optional: the starter config from deploy/compose
+curl -fsSL -o /mnt/user/appdata/wayline/config/wayline.toml \
+  https://raw.githubusercontent.com/miguellzzz72-source/wayline/main/deploy/compose/wayline.toml
+mkdir -p /mnt/user/appdata/wayline/data /mnt/user/appdata/wayline/secrets
+chown -R 99:100 /mnt/user/appdata/wayline      # the container runs as nobody:users
+```
+Then **Docker → Add Container**, pick **Wayline**, give it a fixed IP address, and **Apply**. Sign in to the web UI with the setup token in `/mnt/user/appdata/wayline/data/setup-token`, or set the template's bootstrap admin variables.
+- The container uses `br0`, so it has its own LAN address: each device shows up as itself and port 53 doesn't clash with the server. Enable **Settings → Docker → Host access to custom networks** if the Unraid server itself should use it.
+- `appdata/wayline/config` is mounted read-only at `/etc/wayline`, `appdata/wayline/data` at `/var/lib/wayline`, and `appdata/wayline/secrets` read-only at `/run/secrets` for `*_file` settings.
+- Router keys: one pasted in the UI is saved in `appdata/wayline/data/secrets/` (the UI takes the key itself, not a file name). Key files for routers in `wayline.toml` go in `appdata/wayline/config` (`/etc/wayline/...`) or `appdata/wayline/secrets` (`/run/secrets/...`).
+- It runs as `nobody:users` (`--user 99:100`, the owner of Unraid's appdata) with every capability dropped, a read-only root filesystem, and `no-new-privileges`; on `br0` port 53 needs no capability. If the log says "Permission denied" for `/var/lib/wayline`, run `chown -R 99:100 /mnt/user/appdata/wayline` and restart it. The image has no shell, so use `docker exec Wayline wayline ...` from the Unraid terminal instead of the Docker page's Console.
+
+[deploy/unraid/README.md](../deploy/unraid/README.md) has the details.
+
 ## Moving from Pi-hole
 `wayline import pihole PATH -o pihole.toml` turns a Pi-hole setup into Wayline configuration. PATH is a Teleporter export (Settings → Teleporter → Export: a `.zip` from Pi-hole v6, a `.tar.gz` from v5), a `gravity.db`, or a copy of `/etc/pihole`. The output is checked to load before it's written.
 
