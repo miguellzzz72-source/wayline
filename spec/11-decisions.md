@@ -5158,3 +5158,30 @@ REQ: FLT-005, FLT-013, API-005.
 **Verification:** `wayline`: `dns_006_decode_answers_formats_common_record_types`, `dns_006_decode_answers_handles_svcb_and_truncates_opaque`; `wayline-api`: `api_001_committed_openapi`; `make bench-smoke`; `ui` E2E (`dns_006 answer records in Explain and Cache lookup, and sortable table columns`), `npm run check`, `npm run check:i18n`, `npm run build`.
 
 REQ: DNS-006, FLT-013, API-005.
+
+## ADR-249 — A Kubernetes resolver pod is ready once it has the workload table, for 30 seconds at most (Proposed)
+
+**Context:** FLT-017 (ADR-150) names a pod address by its workload, and a workload's group can come from a `[[kubernetes.map]]` rule alone. Resolver pods (ephemeral members, CLU-009) never watch the API server: they take the table from the controller, which pushes it when it changes and answers a pull every 60 s. A resolver pod turned ready as soon as the cluster's configuration was applied (`syncing`), with no table yet, so until the next push or pull its pod addresses were no workloads and their queries took the group of the pod's network or site. Seen on a homelab DaemonSet (`resolvers.site` from the node's zone, groups `nodes = ["site:<zone>"]`): a CoreDNS for VPN clients, put in group `vpn` only by a `[[kubernetes.map]]` rule on its namespace, had its queries land in the site's default group for about a minute after every resolver restart, since the first pull at start found no connected peer and the next came 60 s later. Every resolver rollout or configuration change that restarts the pods repeats it.
+
+**Decision:**
+1. **A readiness reason `workloads_pending`.** An ephemeral member whose applied configuration has `[kubernetes]` on is set waiting just before it reports the configuration applied, so it never turns ready in between. `/readyz` answers 503 `workloads_pending`, after `starting` and `syncing`, and after `site_missing` and `maintenance`, the reasons that last longer. Like maintenance and `site_missing` (ADR-118, ADR-234) it is not a serving reason: the pod answers every query that arrives, and the startup view (`?startup=1`) ignores it, so Kubernetes never restarts the pod for it.
+2. **What ends the wait.** A table that names the pods: one received from the cluster with a build time (a watcher that hasn't listed the pods yet sends an empty table built at 0, which doesn't count), or one the node's own watcher built. A table persisted before the restart doesn't: it may predate the pods that moved. A table already in use when the configuration is applied ends it before it starts, and a reload that turns `[kubernetes]` off ends it.
+3. **It asks sooner.** While waiting, the pod pulls the table every 2 s instead of every 60 s, so the wait is the controller's answer time, not the pull interval.
+4. **The wait is bounded: 30 s, then ready.** Without a table by then, the pod turns ready, logs a warning, and its health has `kubernetes_table_missing` (degraded, parameter `seconds`: how long it has gone without the table) until one comes, when it logs that too.
+5. **Only at start.** A configuration change that turns `[kubernetes]` on for a pod that is already ready doesn't make it unready: the table follows within seconds, and every resolver pod turning unready at once would empty the DNS Service.
+
+**Alternatives considered:**
+- *Stay unready until the table comes, however long.* A controller that can't watch (RBAC, an API server down) or a cluster where no node watches would keep every new resolver pod out of the Service; with a DaemonSet, a rollout would stop at the first node. A wrong group for some pods' queries is a smaller harm than no DNS through the Service; the health reason and the log say it.
+- *Only pull faster, without a readiness reason.* It shortens the window to a few seconds but doesn't close it: the pod is ready from its first query.
+- *Count the persisted table.* It names pods that may have moved or gone, and a pod started since the last save isn't in it; the wait for the cluster's is short.
+- *A configuration key for the wait.* The controller answers a pull in milliseconds once it has listed the pods; 30 s covers a controller that is starting at the same time (its first list) with room to spare, and a key would be one more to explain. It can be added if a cluster needs it.
+- *A Kubernetes-side gate (an init container, a readiness gate).* It would need RBAC or a client on the resolver pods (ADR-120), and the node knows best when it has the table.
+
+**Consequences:**
+- A resolver pod turns ready a few seconds later than before when `[kubernetes]` is on (the time to receive the table), at most 30 s; a DaemonSet or Deployment rollout takes that much longer per pod.
+- A pod that waited out its 30 s answers as before this change until the table comes, and says so in its health.
+- Nothing changes for a node with `[kubernetes]` off, a full member, or an `allInOne` pod.
+
+**Verification:** `readiness.rs`: `flt_017_a_pending_workload_table_keeps_the_node_unready`. `kubernetes/tests.rs`: `flt_017_a_resolver_pod_is_ready_once_the_workload_table_arrives`, `flt_017_the_wait_for_the_workload_table_is_bounded`. `health.rs`: the parameter test (`kubernetes_table_missing`). Playwright: `12-health-says.spec.ts` (the sentence). `wayline-api`: `api_001_committed_openapi_matches_the_code`.
+
+REQ: FLT-017, CLU-009, OPS-006, OBS-015.

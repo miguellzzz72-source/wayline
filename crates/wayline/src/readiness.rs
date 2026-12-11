@@ -2,8 +2,10 @@
 //!
 //! One answer for balancers and Kubernetes, made of independent reasons: every listener is
 //! bound, an ephemeral resolver pod has the cluster's configuration (CLU-009), the process
-//! isn't shutting down, the node isn't in maintenance, and a node that must take its site from
-//! the environment has one (ADR-234). *Serving* is the DNS side of it
+//! isn't shutting down, the node isn't in maintenance, a node that must take its site from
+//! the environment has one (ADR-234), and an ephemeral resolver pod with `[kubernetes]` on has
+//! the cluster's workload table, or has waited for it long enough (ADR-249). *Serving* is the
+//! DNS side of it
 //! (bound, synced, not stopping): a node in maintenance still serves every query that
 //! arrives; it only asks balancers to stop sending new ones. Plain atomics: nothing here is
 //! on the query path.
@@ -18,6 +20,7 @@ pub(crate) struct Readiness {
     stopping: AtomicBool,
     maintenance: AtomicBool,
     site_missing: AtomicBool,
+    workloads_pending: AtomicBool,
 }
 
 impl Readiness {
@@ -30,6 +33,7 @@ impl Readiness {
             stopping: AtomicBool::new(false),
             maintenance: AtomicBool::new(false),
             site_missing: AtomicBool::new(false),
+            workloads_pending: AtomicBool::new(false),
         }
     }
 
@@ -67,6 +71,25 @@ impl Readiness {
         self.site_missing.store(on, Ordering::Release);
     }
 
+    /// REQ: FLT-017, CLU-009 (ADR-249) — an ephemeral member with `[kubernetes]` on waits for
+    /// the cluster's workload table: until it has one, a pod address is no workload and its
+    /// queries land in the network's group. Not ready meanwhile, though it serves what arrives.
+    /// `SeqCst` here and in the clear: it pairs with the table's own flag, which the other side
+    /// sets before it clears this one (`kubernetes::await_table`).
+    pub(crate) fn set_workloads_pending(&self) {
+        self.workloads_pending.store(true, Ordering::SeqCst);
+    }
+
+    /// The workload table arrived, or the wait is over: whether the node was waiting for it.
+    pub(crate) fn clear_workloads_pending(&self) -> bool {
+        self.workloads_pending.swap(false, Ordering::SeqCst)
+    }
+
+    /// Still waiting for the workload table.
+    pub(crate) fn workloads_pending(&self) -> bool {
+        self.workloads_pending.load(Ordering::Acquire)
+    }
+
     /// Answering DNS: listeners bound, configuration in hand, not shutting down. A node in
     /// maintenance serves.
     pub(crate) fn serving(&self) -> bool {
@@ -75,11 +98,13 @@ impl Readiness {
             && !self.stopping.load(Ordering::Acquire)
     }
 
-    /// Wants new traffic: serving, not in maintenance, and with the site it needs (`/readyz`).
+    /// Wants new traffic: serving, not in maintenance, with the site it needs, and with the
+    /// workload table it waits for (`/readyz`).
     pub(crate) fn ready(&self) -> bool {
         self.serving()
             && !self.maintenance.load(Ordering::Acquire)
             && !self.site_missing.load(Ordering::Acquire)
+            && !self.workloads_pending.load(Ordering::Acquire)
     }
 
     /// Ready, leaving maintenance out (`/readyz?startup=1`, the Kubernetes startup probe: a
@@ -90,7 +115,8 @@ impl Readiness {
 
     /// Why it isn't ready, most fundamental first: `shutting_down`, `starting` (listeners not
     /// bound yet), `syncing` (waiting for the cluster's configuration), `site_missing` (no site
-    /// from the environment where one is required), `maintenance`.
+    /// from the environment where one is required), `maintenance`, `workloads_pending` (waiting
+    /// for the cluster's workload table, a bounded wait: the least lasting, so last).
     pub(crate) fn reason(&self) -> Option<&'static str> {
         if self.stopping.load(Ordering::Acquire) {
             Some("shutting_down")
@@ -102,6 +128,8 @@ impl Readiness {
             Some("site_missing")
         } else if self.maintenance.load(Ordering::Acquire) {
             Some("maintenance")
+        } else if self.workloads_pending.load(Ordering::Acquire) {
+            Some("workloads_pending")
         } else {
             None
         }
@@ -168,5 +196,32 @@ mod tests {
         r.set_maintenance(false);
         r.set_site_missing(false);
         assert!(r.ready());
+    }
+
+    // REQ: FLT-017, CLU-009 (ADR-249) — a resolver pod waiting for the workload table serves but
+    // isn't ready; the startup view ignores it; the table (or the end of the wait) clears it once.
+    #[test]
+    fn flt_017_a_pending_workload_table_keeps_the_node_unready() {
+        let r = Readiness::new(true);
+        r.set_bound();
+        r.set_workloads_pending();
+        assert_eq!(r.reason(), Some("syncing"), "the configuration comes first");
+        r.set_synced();
+        assert_eq!(
+            (r.ready(), r.serving(), r.started(), r.reason()),
+            (false, true, true, Some("workloads_pending"))
+        );
+        assert!(r.workloads_pending());
+        r.set_maintenance(true);
+        assert_eq!(
+            r.reason(),
+            Some("maintenance"),
+            "the more lasting reason first"
+        );
+        r.set_maintenance(false);
+        assert!(r.clear_workloads_pending(), "it was waiting");
+        assert!(!r.clear_workloads_pending(), "cleared once");
+        assert_eq!((r.ready(), r.reason()), (true, None));
+        assert!(!Readiness::new(true).clear_workloads_pending());
     }
 }
