@@ -31,6 +31,7 @@
 //! a file from a newer version instead of ignoring a part of it.
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 
 use serde::{Deserialize, Serialize};
 use wayline_api::ManagedKind;
@@ -766,8 +767,8 @@ pub(crate) fn render(file: &SettingsFile) -> Result<String, String> {
     Ok(text)
 }
 
-/// Reads a settings file: the size is checked before anything is parsed, a file from a newer format
-/// is refused whole before its fields are looked at, and unknown fields are refused.
+/// Reads a settings file: the size and the depth are checked before anything is parsed, a file from
+/// a newer format is refused whole before its fields are looked at, and unknown fields are refused.
 pub(crate) fn parse(text: &str) -> Result<SettingsFile, String> {
     if text.len() > MAX_BYTES {
         return Err(format!(
@@ -775,6 +776,10 @@ pub(crate) fn parse(text: &str) -> Result<SettingsFile, String> {
             text.len()
         ));
     }
+    // REQ: API-014 (ADR-268, ADR-269) — reading a file has a bounded depth and cost whatever its
+    // shape.
+    wayline_config::check_depth(text)
+        .map_err(|e| format!("the settings file is not valid: {e}"))?;
     let mut table: toml::Table = text.parse().map_err(|e| format!("not a TOML file: {e}"))?;
     let format = table
         .get("wayline_settings")
@@ -799,7 +804,7 @@ pub(crate) fn parse(text: &str) -> Result<SettingsFile, String> {
     // refuses the entry). A datetime anywhere else is refused here: the loader's reading of a table
     // would take it as text wherever a string goes, which the reading of the file never did.
     stringify_expiries(&mut table);
-    refuse_date_times(&table, "")?;
+    refuse_date_times(&table, &mut Vec::new())?;
     wayline_config::deserialize_table(table)
         .map_err(|e| format!("the settings file is not valid: {e}"))
 }
@@ -822,39 +827,56 @@ fn stringify_expiries(table: &mut toml::Table) {
     }
 }
 
-/// Refuses a TOML datetime anywhere in `table` (at `path`, `""` for the file's own table), naming
-/// the key path it is at. Only the `expires` of a rule or a mute may hold one, and by now they are text.
-fn refuse_date_times(table: &toml::Table, path: &str) -> Result<(), String> {
-    for (key, value) in table {
-        if matches!(
-            value,
-            toml::Value::Datetime(_) | toml::Value::Table(_) | toml::Value::Array(_)
-        ) {
-            let at = if path.is_empty() {
-                key.clone()
-            } else {
-                format!("{path}.{key}")
-            };
-            refuse_date_time(value, &at)?;
+/// One step of the way from the file's own table to a value in it.
+enum Step<'a> {
+    Key(&'a str),
+    Index(usize),
+}
+
+/// The way as a key path (`client[0].match[1]`).
+fn key_path(way: &[Step<'_>]) -> String {
+    let mut out = String::new();
+    for step in way {
+        match step {
+            Step::Key(key) => {
+                if !out.is_empty() {
+                    out.push('.');
+                }
+                out.push_str(key);
+            }
+            Step::Index(i) => {
+                let _ = write!(out, "[{i}]");
+            }
         }
+    }
+    out
+}
+
+/// Refuses a TOML datetime anywhere in `table` (reached by `way`, empty for the file's own table),
+/// naming the key path it is at. Only the `expires` of a rule or a mute may hold one, and by now they
+/// are text. The key path is written out only for a datetime that is found: writing it for every
+/// value would cost the length of the keys times the number of values.
+fn refuse_date_times<'a>(table: &'a toml::Table, way: &mut Vec<Step<'a>>) -> Result<(), String> {
+    for (key, value) in table {
+        way.push(Step::Key(key));
+        refuse_date_time(value, way)?;
+        way.pop();
     }
     Ok(())
 }
 
-fn refuse_date_time(value: &toml::Value, at: &str) -> Result<(), String> {
+fn refuse_date_time<'a>(value: &'a toml::Value, way: &mut Vec<Step<'a>>) -> Result<(), String> {
     match value {
         toml::Value::Datetime(d) => Err(format!(
-            "the settings file is not valid: {at}: a TOML date-time (`{d}`) is read only as the `expires` of a rule or a mute; put it in quotes if it is text"
+            "the settings file is not valid: {}: a TOML date-time (`{d}`) is read only as the `expires` of a rule or a mute; put it in quotes if it is text",
+            key_path(way)
         )),
-        toml::Value::Table(t) => refuse_date_times(t, at),
+        toml::Value::Table(t) => refuse_date_times(t, way),
         toml::Value::Array(items) => {
             for (i, item) in items.iter().enumerate() {
-                if matches!(
-                    item,
-                    toml::Value::Datetime(_) | toml::Value::Table(_) | toml::Value::Array(_)
-                ) {
-                    refuse_date_time(item, &format!("{at}[{i}]"))?;
-                }
+                way.push(Step::Index(i));
+                refuse_date_time(item, way)?;
+                way.pop();
             }
             Ok(())
         }

@@ -1501,3 +1501,52 @@ fn api_014_a_date_time_expiry_and_another_fault_name_the_fault() {
     let e = parse(&later).unwrap_err();
     assert!(e.contains("rule[1].domain"), "{e}");
 }
+
+/// REQ: API-014 (ADR-268, ADR-269) — reading a settings file has a bounded depth: tables nested
+/// beyond the limit are an ordinary refusal, wherever in the file they are.
+#[test]
+fn api_014_a_file_nested_beyond_the_limit_is_refused() {
+    let open = format!("{{{}=", vec!["a"; 78].join("."));
+    let deep = |levels: usize| format!("{}1{}", open.repeat(levels), "}".repeat(levels));
+    for text in [
+        format!("x={}\n{MINIMAL_HEADER}", deep(40)),
+        format!("{MINIMAL_HEADER}[[group]]\nname = {}\n", deep(79)),
+    ] {
+        let said = std::thread::Builder::new()
+            .stack_size(2 << 20)
+            .spawn(move || parse(&text).map(|_| ()))
+            .unwrap()
+            .join()
+            .expect("reading it ends with an answer")
+            .expect_err("refused");
+        assert!(said.contains("nested"), "{said}");
+    }
+}
+
+/// REQ: API-014 (ADR-269) — reading a file costs in proportion to its size, however long its keys
+/// are and however many tables sit under them: eight times the file takes about eight times as long,
+/// not sixty-four.
+#[test]
+fn api_014_reading_a_file_costs_in_proportion_to_its_size() {
+    let read = |n: usize| {
+        let text = format!(
+            "{}=[{}]\n{MINIMAL_HEADER}",
+            "k".repeat(n),
+            vec!["{}"; n / 6].join(",")
+        );
+        (0..3)
+            .map(|_| {
+                let started = std::time::Instant::now();
+                assert!(parse(&text).is_err(), "an unknown key is refused");
+                started.elapsed()
+            })
+            .min()
+            .unwrap_or_default()
+    };
+    let (small, large) = (read(60_000), read(480_000));
+    let ratio = large.as_secs_f64() / small.as_secs_f64().max(1e-4);
+    assert!(
+        ratio < 24.0,
+        "90 KB: {small:?}, 720 KB: {large:?} ({ratio:.1} times)"
+    );
+}
