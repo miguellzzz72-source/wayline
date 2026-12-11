@@ -444,6 +444,31 @@ fn flt_013_explain_names_client_groups_rules_and_route() {
     );
 }
 
+/// REQ: FLT-013, FLT-006 (ADR-238) — a client outside `allowed_networks` is answered through a
+/// listed forwarder that may ask, and the explanation says it is refused directly.
+#[test]
+fn flt_006_explain_answers_a_forwarders_client() {
+    let direct = |e: &Explanation| e.notes.iter().any(|n| n.contains("asking directly"));
+    let trust = |nets: &str| setup_with(&format!("[clients]\ntrust_edns_ecs_from = {nets}\n"));
+    let (p, sources) = trust(r#"["10.0.0.53"]"#);
+    let e = ask(&p, &sources, "ads.example.com", "192.0.2.1");
+    assert_eq!(e.outcome, Outcome::Blocked, "{}", e.summary);
+    assert!(direct(&e), "{:?}", e.notes);
+    let e = ask(&p, &sources, "nas.home.arpa", "192.0.2.1");
+    assert_eq!(e.outcome, Outcome::Local);
+    // Nothing to say for a client that may ask; and no forwarder can name this one.
+    assert!(!direct(&ask(&p, &sources, "ads.example.com", "10.0.0.9")));
+    let e = ask(&p, &sources, "ads.example.com", "224.0.0.251");
+    assert_eq!(e.outcome, Outcome::Refused);
+    // A forwarder that may not ask; a network with one that may.
+    let (p, sources) = trust(r#"["192.0.2.53"]"#);
+    let e = ask(&p, &sources, "ads.example.com", "192.0.2.1");
+    assert_eq!((e.outcome, direct(&e)), (Outcome::Refused, false));
+    let (p, sources) = trust(r#"["8.0.0.0/5"]"#);
+    let e = ask(&p, &sources, "ads.example.com", "192.0.2.1");
+    assert_eq!(e.outcome, Outcome::Blocked);
+}
+
 #[test]
 fn flt_013_routes_and_pause_are_explained() {
     let (p, sources) = setup();

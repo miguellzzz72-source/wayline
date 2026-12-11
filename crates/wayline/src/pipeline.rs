@@ -172,6 +172,14 @@ impl Policy {
         }
     }
 
+    /// REQ: FLT-006 (ADR-238) — whether a query of `client`, which `allowed_networks` refuses, can
+    /// be answered through a forwarder that may ask and may name it.
+    pub(crate) fn forwarded_only(&self, client: IpAddr) -> bool {
+        !wayline_policy::is_allowed(&self.allowed, client)
+            && can_be_named(client.to_canonical())
+            && self.clients.any_ecs_forwarder(&self.allowed)
+    }
+
     /// Everything allowed, nothing limited (tests).
     #[cfg(test)]
     pub(crate) fn open() -> Self {
@@ -319,10 +327,65 @@ pub(crate) struct FilterState {
 /// Who sent a query, as far as identification needs (carried into deferred answers).
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Who {
-    pub(crate) peer: IpAddr,
+    /// The listener's peer: access, trust in EDNS options, the forwarder's share of the rate limit.
+    sender: IpAddr,
+    /// The address identified, rate limited and logged, whose subnet `ecs = "client"` sends:
+    /// `sender`, or the client a trusted forwarder names
+    /// ([`ecs_client`]).
+    pub(crate) client: IpAddr,
     pub(crate) mac: Option<[u8; 6]>,
     /// From the DoT SNI or the DoH path.
     pub(crate) client_id: Option<wayline_net::ClientId>,
+}
+
+impl Who {
+    fn identify(
+        &self,
+        clients: &ClientTable,
+        neighbors: &Neighbors,
+        workloads: &wayline_policy::Workloads,
+    ) -> Identity {
+        clients.identify_from(
+            self.client,
+            self.sender,
+            self.client_id.as_ref().map(wayline_net::ClientId::as_str),
+            self.mac,
+            neighbors,
+            workloads,
+        )
+    }
+}
+
+/// REQ: FLT-006 (ADR-238) — the client `sender` names in its ECS option, when `sender` is a
+/// listed forwarder that may ask at all (the refusal of one that may not is its own), and the
+/// option is one whole host that can be a client ([`can_be_named`]). Otherwise the query is the
+/// sender's own.
+fn ecs_client(
+    policy: &Policy,
+    sender: IpAddr,
+    edns: Option<&wayline_proto::Edns<'_>>,
+) -> Option<IpAddr> {
+    let edns = edns?;
+    if !policy.clients.trusts_ecs(sender) || !wayline_policy::is_allowed(&policy.allowed, sender) {
+        return None;
+    }
+    let ip = edns.client_subnet_host()?.to_canonical();
+    can_be_named(ip).then_some(ip)
+}
+
+/// REQ: FLT-006 (ADR-238) — whether `ip` (canonical) can be a forwarder's client: not unspecified
+/// or loopback (a program on the forwarder itself), multicast, in `0.0.0.0/8` or `240.0.0.0/4`
+/// (which has the broadcast address), in the deprecated `::/96`, or an address the analytics keep
+/// for keys. Link-local ones can: devices on the forwarder's link ask it from theirs.
+fn can_be_named(ip: IpAddr) -> bool {
+    let usable = match ip {
+        IpAddr::V4(v4) => !matches!(v4.octets()[0], 0 | 240..),
+        IpAddr::V6(v6) => {
+            v6.segments()[..6] != [0; 6]
+                && !wayline_telemetry::client_id::is_synthetic(&v6.octets())
+        }
+    };
+    usable && !ip.is_multicast() && wayline_net::forwarded::is_client(ip)
 }
 
 /// Drops a swapped-out value on a background thread after a grace period (T2.7). Readers
@@ -1090,18 +1153,17 @@ impl Pipeline {
         // the DoT SNI or the DoH path. First, so every answer below (refusals, local records)
         // is logged with the device and its group (owner report 2026-10-07: local names were
         // logged under the first configured group).
+        let sender = meta.peer.ip();
+        if let Some(client) = ecs_client(&st.policy, sender, q.edns.as_ref()) {
+            oc.client_ip = client;
+        }
         let who = Who {
-            peer: meta.peer.ip(),
+            sender,
+            client: oc.client_ip,
             mac: q.edns.as_ref().and_then(wayline_proto::Edns::client_mac),
             client_id: meta.client_id,
         };
-        let ident = st.policy.clients.identify(
-            who.peer,
-            who.client_id.as_ref().map(wayline_net::ClientId::as_str),
-            who.mac,
-            &self.neighbors,
-            &self.workloads,
-        );
+        let ident = who.identify(&st.policy.clients, &self.neighbors, &self.workloads);
         oc.client_ref = ident.client.map_or(0, |c| u32::from(c) + 1);
         oc.group = st
             .policy
@@ -1117,11 +1179,11 @@ impl Pipeline {
             let workloads = workload_table(ident, &self.workloads);
             let workload = workloads
                 .as_ref()
-                .and_then(|w| w.get(who.peer))
+                .and_then(|w| w.get(who.client))
                 .map(|h| &*h.workload.text);
             let name = st.policy.clients.client(ident).map(|c| &*c.name);
             if t.drops(
-                who.peer,
+                who.client,
                 name,
                 workload,
                 st.policy.clients.group_names(ident),
@@ -1278,13 +1340,7 @@ impl Pipeline {
     /// REQ: DNS-016 (T7.21) — the client's group NAT64 prefix and (T9.10) exclusions, when
     /// it has DNS64.
     fn dns64_for(&self, policy: &Policy, who: Who) -> Option<(std::net::Ipv6Addr, Vec<Cidr>)> {
-        let ident = policy.clients.identify(
-            who.peer,
-            who.client_id.as_ref().map(wayline_net::ClientId::as_str),
-            who.mac,
-            &self.neighbors,
-            &self.workloads,
-        );
+        let ident = who.identify(&policy.clients, &self.neighbors, &self.workloads);
         let g = policy.clients.primary_group(ident);
         g.dns64.map(|p| (p, g.dns64_exclude.clone()))
     }
@@ -1533,16 +1589,8 @@ impl Pipeline {
         let client_id = who.client_id.as_ref().map(wayline_net::ClientId::as_str);
         f.list_rewrite(
             q,
-            |clients| {
-                clients.identify(
-                    who.peer,
-                    client_id,
-                    who.mac,
-                    &self.neighbors,
-                    &self.workloads,
-                )
-            },
-            who.peer,
+            |clients| who.identify(clients, &self.neighbors, &self.workloads),
+            who.client,
             client_id,
             &self.pause,
             &self.workloads,
@@ -1770,9 +1818,15 @@ impl Pipeline {
                 meta,
             ));
         }
-        // REQ: DNS-014 — per-client rate limit.
+        // REQ: DNS-014 — per-client rate limit; FLT-006 (ADR-238) — of the client a forwarder
+        // names, with a larger one for all the forwarder names.
+        let (client, sender) = (oc.client_ip, meta.peer.ip());
         if let Some(rl) = &st.policy.limiter
-            && !rl.check(meta.peer.ip(), start)
+            && !(if client == sender {
+                rl.check(sender, start)
+            } else {
+                rl.check_forwarded(client, sender, start)
+            })
         {
             oc.status = Status::RateLimited;
             return Err(match st.policy.limit_action {
@@ -1883,7 +1937,7 @@ impl Pipeline {
         let mut key = self.key(&q, sel.view);
         // REQ: DNS-015 (T9.9) — a group passing clients' subnets on caches per subnet.
         if sel.group.ecs_client() {
-            key = key.with_ecs(wayline_upstream::client_subnet(who.peer));
+            key = key.with_ecs(wayline_upstream::client_subnet(who.client));
         }
         let client = Client::from_query(&q, response_edns(&q, self.settings.edns_payload, None));
         // REQ: DNS-016 (T7.21) — DNS64 for this client (AAAA only; a validating client that
@@ -1998,21 +2052,20 @@ impl Pipeline {
         name: &[u8],
         qtype: u16,
     ) -> Option<(Identity, Decision)> {
-        let ident = f.clients.identify(
-            who.peer,
-            who.client_id.as_ref().map(wayline_net::ClientId::as_str),
-            who.mac,
-            &self.neighbors,
-            &self.workloads,
-        );
+        let ident = who.identify(&f.clients, &self.neighbors, &self.workloads);
         let group = f.clients.primary_group(ident);
         if self.pause.is_paused(&group.name, unix_now) {
             return None;
         }
         let wl = workload_table(ident, &self.workloads);
         let client = ClientCtx {
-            ip: who.peer,
-            name: client_name(&f.clients, ident, wl.as_deref().map(Arc::as_ref), who.peer),
+            ip: who.client,
+            name: client_name(
+                &f.clients,
+                ident,
+                wl.as_deref().map(Arc::as_ref),
+                who.client,
+            ),
             client_id: who.client_id.as_ref().map(wayline_net::ClientId::as_str),
         };
         let decision = FILTER_SCRATCH.with(|s| {
@@ -2152,13 +2205,7 @@ impl Pipeline {
         // REQ: FLT-015 (T7.20) — the client's answer filter, if its group has one.
         let answer_filter = answers_on
             .then(|| {
-                let ident = st.policy.clients.identify(
-                    who.peer,
-                    who.client_id.as_ref().map(wayline_net::ClientId::as_str),
-                    who.mac,
-                    &self.neighbors,
-                    &self.workloads,
-                );
+                let ident = who.identify(&st.policy.clients, &self.neighbors, &self.workloads);
                 st.policy.clients.primary_group(ident)
             })
             .filter(|g| g.answers.is_some());
@@ -2195,13 +2242,7 @@ impl Pipeline {
             }
             // REQ: FLT-005 (ADR-067) — quick rules decide CNAME targets too, before the lists.
             if !st.policy.quick.is_empty() {
-                let ident = st.policy.clients.identify(
-                    who.peer,
-                    who.client_id.as_ref().map(wayline_net::ClientId::as_str),
-                    who.mac,
-                    &self.neighbors,
-                    &self.workloads,
-                );
+                let ident = who.identify(&st.policy.clients, &self.neighbors, &self.workloads);
                 if let Some(m) = self.quick_decision(&st.policy, target.as_wire(), ident, who) {
                     if m.allow {
                         continue;
@@ -2246,9 +2287,13 @@ impl Pipeline {
             return None;
         }
         let now = i64::try_from(unix_now()).unwrap_or(i64::MAX);
-        let m = policy
-            .quick
-            .decide(name, ident, who.peer, policy.clients.group_ids(ident), now)?;
+        let m = policy.quick.decide(
+            name,
+            ident,
+            who.client,
+            policy.clients.group_ids(ident),
+            now,
+        )?;
         if !m.allow
             && self
                 .pause
@@ -2825,6 +2870,8 @@ fn ready(len: Option<usize>) -> Response {
 /// What the synchronous stage decided, for metrics.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Outcome {
+    /// The address logged: the peer, or the client a trusted forwarder named (FLT-006).
+    client_ip: IpAddr,
     pub(crate) status: Status,
     pub(crate) qtype: u16,
     /// Configured client index + 1 (0 = unknown) and primary group (OBS-001).
@@ -2966,7 +3013,7 @@ impl Pipeline {
     ) {
         let (name, qclass) = wayline_telemetry::event::question(req);
         let hdr = |i: usize| resp.and_then(|r| r.get(i)).copied().unwrap_or(0);
-        let ip = match peer {
+        let ip = match oc.client_ip {
             std::net::IpAddr::V4(v4) => v4.to_ipv6_mapped(),
             std::net::IpAddr::V6(v6) => v6,
         };
@@ -3109,6 +3156,7 @@ impl QueryHandler for Handler {
     fn handle(&self, req: &[u8], meta: &RequestMeta, out: &mut [u8]) -> Response {
         let start = Instant::now();
         let mut oc = Outcome {
+            client_ip: meta.peer.ip(),
             status: Status::Dropped,
             qtype: 0,
             client_ref: 0,
@@ -3279,7 +3327,7 @@ mod tests {
     }
 
     /// Compiles several named lists into one snapshot and installs it.
-    fn install_lists(p: &Pipeline, lists: &[(&str, &str)]) {
+    pub(super) fn install_lists(p: &Pipeline, lists: &[(&str, &str)]) {
         use wayline_filter::compile::{CompileOptions, ListData, ListInput, compile};
         use wayline_filter::matcher::Lookup;
         let tmp = tempfile::tempdir().unwrap();
@@ -6609,6 +6657,10 @@ members = [\"u\"]
 }
 
 #[cfg(test)]
+#[path = "pipeline_ecs_tests.rs"]
+mod ecs_tests;
+
+#[cfg(test)]
 #[path = "pipeline_flight_tests.rs"]
 mod flight_tests;
 
@@ -6838,6 +6890,7 @@ value = "192.168.5.100"
             };
             let mut out = [0u8; 1024];
             let mut oc = Outcome {
+                client_ip: meta.peer.ip(),
                 status: Status::Dropped,
                 qtype: 0,
                 client_ref: 0,

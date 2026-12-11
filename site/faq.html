@@ -207,6 +207,7 @@ upstream_group = "lan"</code></pre>
       <p>Something between your devices and Wayline rewrites the sender, and the web UI shows a "Client IPs appear masked" banner naming the address. The usual causes and fixes:</p>
       <ul>
         <li><b>A router that forwards DNS:</b> hand out Wayline's address in DHCP instead. If it has to forward, enable the router's EDNS MAC option (dnsmasq <code>add-mac</code>) and list it in <code>[clients] trust_edns_mac_from</code>.</li>
+        <li><b>CoreDNS in between:</b> let its clients ask Wayline directly. If they can't, have it send each client's address and list it in <code>[clients] trust_edns_ecs_from</code> (<a href="guide-devices.html#reach">conditions</a>).</li>
         <li><b>Kubernetes with <code>externalTrafficPolicy: Cluster</code>:</b> use <code>Local</code> (the chart's default) or <code>hostNetwork: true</code>.</li>
         <li><b>Docker with a proxy or bridge:</b> use <code>network_mode: host</code>.</li>
       </ul>

@@ -850,6 +850,7 @@ impl Decider {
             &self.policy,
             &q,
             row.ip,
+            row.forwarded && self.policy.forwarded_only(row.ip),
             clients.group_names(ident),
         ) {
             Ok(s) => s,
@@ -1025,6 +1026,9 @@ struct RowIn<'a> {
     /// REQ: OBS-024, FLT-005 (ADR-220) — the site of the node that logged it, when that isn't this
     /// node's (a row shipped here from another site's node): `None` for this node's own rows.
     site: Option<&'a str>,
+    /// REQ: FLT-006 (ADR-238) — a forwarder sent it: it wasn't refused, though its client may not
+    /// ask itself.
+    forwarded: bool,
 }
 
 /// Logged outcomes that went through the decision: rate-limited, malformed, dropped, and
@@ -1425,8 +1429,8 @@ fn scan(
 
 /// A remembered pair of decisions: name, type, address, logged group, both schedule states, and
 /// the site the row was logged at (the log directory: an address means one thing at one site and
-/// another at the next).
-type MemoKey = (String, u16, IpAddr, u16, usize, usize, Option<String>);
+/// another at the next), and whether a forwarder sent it.
+type MemoKey = (String, u16, IpAddr, u16, usize, usize, Option<String>, bool);
 
 /// Both configurations' decisions over the replayed rows.
 struct Replay<'a> {
@@ -1457,6 +1461,7 @@ impl Replay<'_> {
             qtype: r.qtype,
             group,
             site,
+            forwarded: r.status != Status::Refused && self.base.policy.forwarded_only(ip),
         };
         let key = (
             r.name.clone(),
@@ -1466,6 +1471,7 @@ impl Replay<'_> {
             self.base.state(row.ts_s),
             self.cand.state(row.ts_s),
             site.map(str::to_owned),
+            row.forwarded,
         );
         let (b, c) = if let Some(v) = self.memo.get(&key) {
             v.clone()

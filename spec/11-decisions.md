@@ -4954,3 +4954,25 @@ REQ: DNS-001, API-002, API-005, OBS-020, OPS-011, CLU-006.
 
 REQ: API-001, API-005, API-012, AGT-001, AGT-002, AGT-004, DOC-006.
 
+## ADR-238 — A listed forwarder may name its client by a full-length EDNS Client Subnet (Proposed)
+**Context:** GitHub issue #132. Behind a forwarder such as CoreDNS every query has the forwarder's address, so devices, groups, per-client filtering, statistics and Kubernetes workloads (FLT-017) see one client. CoreDNS can send each client's address: `rewrite edns0 subnet set 32 128`. `trust_edns_mac_from` (FLT-006) already trusts an option of a listed forwarder.
+
+**Decision:**
+- `[clients] trust_edns_ecs_from = [networks]`, default none. Shared by the cluster, applied on reload, and written only when set (`skip_serializing_if`, the ADR-187 pattern), so a node on an earlier version keeps reading a primary that doesn't use it. A network of prefix length 0 is refused and one wider than a host is a warning, as for `trusted_proxies` (ADR-194): a listed address can name any client.
+- Trust is decided on the listener's peer alone (on a `doh` listener behind a proxy, the client ADR-194 finds). An address from an option never gives trust. A listed forwarder outside `allowed_networks` names no one: its refusal is logged under its own address, and a failover drill (which comes before the access list) never counts it against the client.
+- The option counts only if it is the query's one ECS option, names a whole IPv4 (/32) or IPv6 (/128) address, and has scope 0. An IPv4-mapped IPv6 address is the IPv4 client. Not a client: an unspecified or loopback address (ADR-194's `is_client`; a program on the forwarder's host isn't this node's), a multicast one, one in `0.0.0.0/8`, `240.0.0.0/4` or `::/96`, and the analytics' synthetic addresses (ADR-150, ADR-218). A link-local address can be a client: devices on the forwarder's link ask from theirs. In every other case the query is the forwarder's own, as without the list.
+- The named client is identified (by MAC table, workload, address, network), filtered and logged, through every synchronous and deferred answer. A client ID and a trusted EDNS MAC keep their precedence.
+- The client needn't be in `allowed_networks`. `explain` and the change simulation don't know the forwarder: for a client outside the networks, when a listed forwarder is inside, `explain` gives the forwarder's answer with a note that the client itself is refused, and the simulation replays the query unless it was logged as refused.
+- The rate limit is the named client's own, the same bucket as when it asks directly. The forwarder has another for all the clients it names, ten times as large (a fixed factor, no key) and checked first, so a new name for every query neither escapes the limit nor fills the table; a client over its own limit gives its token back, so it doesn't use up the others' share. `exempt` lifts the limit of the address it names only: exempting the forwarder leaves its clients' limits.
+- `ecs = "client"` sends the named client's subnet, and caches by it: the option is for the client's location, and a forwarder on a private address would send nothing. A private client sends nothing, not the forwarder's subnet in its place.
+- The peer keeps the access list, trust in the EDNS MAC, and dnstap. The incoming option itself is never sent upstream nor returned.
+
+**Consequences:**
+- Who may be named is as good as the forwarder: it must replace the option its clients send. dnsmasq does so only with `strip-subnet`. CoreDNS replaces only the first of two; a query with two is the forwarder's own, so its address belongs in the strictest group.
+- A forwarder that caches without regard to the client (CoreDNS's `cache`) mixes clients' filtered answers before they get here; the docs say to leave it out.
+- Behind a forwarder, more than about ten clients at their limit meet the forwarder's, and the refusals are logged under the client that asked; the operator exempts the forwarder.
+- A node on an earlier version refuses a configuration that sets the list: upgrade every node first.
+
+**Verification:** `flt_006_ecs_requires_one_complete_host_and_zero_scope` (wire form), `flt_006_trusted_ecs_forwarders_are_hosts` (configuration); in `pipeline_ecs_tests.rs`, `flt_006_trusted_ecs_names_the_client`, `flt_006_without_a_listed_forwarder_ecs_changes_nothing`, `flt_006_unusable_ecs_is_the_forwarders_own_query`, `flt_006_trusted_ecs_selects_the_clients_filter`, `flt_006_edns_mac_is_trusted_by_the_sender`, `flt_006_access_goes_by_the_sender_not_the_ecs`, `flt_006_rate_limit_goes_by_the_named_client`, `flt_006_a_drill_of_the_client_leaves_a_refused_forwarder_alone`, `flt_006_the_upstream_hears_the_named_clients_subnet`, `flt_017_trusted_ecs_names_the_pods_workload`; `flt_006_explain_answers_a_forwarders_client`, `flt_006_a_forwarders_client_is_replayed`; `dns_014_forwarded_clients_have_their_own_limits`, `dns_014_exempt_forwarder_and_client`; `deploy/ecs-e2e.sh`, behind real CoreDNS, dnsmasq, nginx and HAProxy.
+
+REQ: FLT-006, FLT-017, OBS-001, DNS-014, DNS-015.
