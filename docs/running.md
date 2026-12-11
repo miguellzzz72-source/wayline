@@ -795,6 +795,8 @@ value = "10.10.0.5"
 ## Filter lists
 > **Status:** lists are downloaded, compiled, and **enforced** per client group, including names reached through a CNAME.
 
+Open **Lists → Suggested lists** to browse the starter blocklists. Choose **Add** to enforce a list or **Add in shadow mode** to count what it would block. The picker recognizes configured lists by name or URL, including lists added in a file. Each choice saves a normal list configuration with its own URL. In a GitOps cluster, add the displayed URL to a `[[list]]` entry in Git.
+
 ```toml
 [[list]]
 name = "hagezi-pro"                     # ID: lowercase letters, digits, - and _

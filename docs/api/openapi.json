@@ -6138,6 +6138,31 @@
         }
       }
     },
+    "/api/v1/presets/lists": {
+      "get": {
+        "tags": [
+          "config"
+        ],
+        "summary": "Suggested blocklists.",
+        "description": "The curated starter lists with their source URLs and memory notes. Add a list by\nsending its name and URL through the normal list configuration endpoint.",
+        "operationId": "list_presets",
+        "responses": {
+          "200": {
+            "description": "Suggested lists.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/ListPreset"
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/queries": {
       "get": {
         "tags": [
@@ -18666,6 +18691,29 @@
           "warnings": [
             "line 17: example..com (not a domain)"
           ]
+        }
+      },
+      "ListPreset": {
+        "type": "object",
+        "required": [
+          "name",
+          "title",
+          "url",
+          "description"
+        ],
+        "properties": {
+          "description": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "url": {
+            "type": "string"
+          }
         }
       },
       "ListShare": {
