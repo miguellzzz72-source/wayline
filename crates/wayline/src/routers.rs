@@ -7,8 +7,9 @@
 //!   An API key (`X-API-KEY`), or a local username and password.
 //! - **OPNsense**: the DHCP leases (Dnsmasq, Kea, or ISC, whichever the box runs), with an
 //!   API key and secret.
-//! - **FRITZ!Box** (config file only): the TR-064 Hosts entries in `client_subnets`; read by
-//!   full cluster members, not resolver pods.
+//! - **FRITZ!Box**: the TR-064 Hosts entries in `client_subnets`. Signed in (a user and its
+//!   password, HTTP Digest; ADR-208), the whole host list at once; without a sign-in (config
+//!   file only), one request a host. Read by full cluster members, not resolver pods.
 //!
 //! Polled every `interval_secs`; the result replaces that router's part of the lease view
 //! the naming falls back to (after configured device names and Wayline's own DHCP).
@@ -98,8 +99,9 @@ pub(crate) fn next_poll_secs(failing: bool, interval: u32, identifies: bool) -> 
 /// REQ: T8.2, FLT-006 (ADR-207) — whether a router is read in this round. The rounds come every
 /// `interval` (the shortest `interval_secs`), or every 15 s while a router is failing, and a UniFi
 /// console or an OPNsense box is read in every round, as before. A FRITZ!Box answers one request
-/// per host, so it keeps its own `interval_secs` (at most [`IDENTIFY_POLL_MAX_S`] while the
-/// routers feed identification, as [`next_poll_secs`] has it): it is read when it hasn't been read
+/// per host (signed in, ADR-208, the whole list at once, on the same schedule), so it keeps its
+/// own `interval_secs` (at most [`IDENTIFY_POLL_MAX_S`] while the routers feed identification, as
+/// [`next_poll_secs`] has it): it is read when it hasn't been read
 /// on this node yet (`last_read`: the monotonic second its last read started), or when the next
 /// round, `pace` seconds away, would come after it is due. So another router's failure or shorter
 /// interval doesn't make it read more often, and it is never read later than its own interval
