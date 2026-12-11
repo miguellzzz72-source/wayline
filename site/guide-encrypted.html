@@ -39,7 +39,14 @@
 wayline presets show quad9 --proto tls,https --group default &gt;&gt; wayline.toml
 wayline presets show nextdns --param profile=abc123    # templated presets need your account ID</code></pre>
   <p><code>show</code> prints explicit <code>[[upstream]]</code> entries plus a <code>fastest</code> group. Your config always lists exactly what's used and never depends on the catalog.</p>
-  <p>A group's <code>strategy</code> is one of <code>failover</code>, <code>round_robin</code>, <code>weighted</code>, <code>fastest</code>, or <code>parallel</code>.</p>
+  <p>A group's <code>strategy</code> decides which members a query goes to:</p>
+  <ul>
+    <li><code>failover</code>: the first healthy member, in the order of <code>members</code>.</li>
+    <li><code>round_robin</code>: each healthy member in turn.</li>
+    <li><code>weighted</code>: in turn, in proportion to each upstream's <code>weight</code>.</li>
+    <li><code>fastest</code>: the healthy member with the lowest recent response time, plus another one for 5% of queries so its time stays current.</li>
+    <li><code>parallel</code>: the <code>parallel_fanout</code> healthy members with the lowest response time at once (2 by default; between 2 and the number of members), and the first good answer wins. The rest start like hedges, after about 3× the last started member's usual time, or as soon as an attempt fails. To ask every member at once, set <code>parallel_fanout</code> to the number of members.</li>
+  </ul>
   <div class="tabs">
     <div role="tablist" aria-label="Ways to change upstreams">
       <button role="tab" type="button">Web UI</button>
