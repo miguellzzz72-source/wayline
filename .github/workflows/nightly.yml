@@ -83,7 +83,10 @@ jobs:
           name: coverage
           path: target/cov/html
           retention-days: 14
+      # Only a run on main publishes: a manual run on another branch must not put that branch's
+      # report on the public site (the pages workflow takes the newest nightly run's artifact).
       - name: Publish on the project site
+        if: github.ref == 'refs/heads/main'
         env: { GH_TOKEN: "${{ github.token }}" }
         run: gh workflow run pages.yml --ref main -R "$GITHUB_REPOSITORY"
 

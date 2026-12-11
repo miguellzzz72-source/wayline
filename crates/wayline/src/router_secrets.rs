@@ -141,7 +141,7 @@ pub(crate) fn slug(name: &str) -> String {
 /// 16 random hex digits; `None` if the system's random source fails.
 pub(crate) fn random_hex() -> Option<String> {
     let mut r = [0u8; 8];
-    ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut r).ok()?;
+    aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut r).ok()?;
     Some(r.iter().fold(String::new(), |mut t, b| {
         let _ = std::fmt::Write::write_fmt(&mut t, format_args!("{b:02x}"));
         t
@@ -1094,6 +1094,21 @@ mod tests {
 
     fn router(v: serde_json::Value) -> RouterConfig {
         serde_json::from_value(v).unwrap()
+    }
+
+    /// REQ: API-002, NFR-005 — the names of stored router secrets come from the system's random
+    /// source: 16 lowercase hex digits, and two draws differ.
+    #[test]
+    fn api_002_random_names_are_hex_and_differ() {
+        let (a, b) = (random_hex().unwrap(), random_hex().unwrap());
+        for t in [&a, &b] {
+            assert_eq!(t.len(), 16, "{t}");
+            assert!(
+                t.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f')),
+                "{t}"
+            );
+        }
+        assert_ne!(a, b);
     }
 
     fn tmp(tag: &str) -> PathBuf {

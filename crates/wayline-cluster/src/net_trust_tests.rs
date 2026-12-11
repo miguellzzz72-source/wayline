@@ -396,3 +396,18 @@ fn clu_001_a_node_without_a_trust_mark_starts_one_with_its_next_manifest() {
         "a manifest older than the head was taken"
     );
 }
+
+/// REQ: CLU-001, NFR-005 — known answer: the join proof is HMAC-SHA256 of `nonce:fingerprint`
+/// under the bootstrap secret, as an independent implementation computes it. A node of another
+/// build must compute the same bytes or a join is refused.
+#[test]
+fn clu_001_bootstrap_proof_known_answer() {
+    assert_eq!(
+        bootstrap_proof(
+            "join-secret-0123456789",
+            "nonce-abc",
+            "00112233445566778899aabbccddeeff"
+        ),
+        "4836c24ba0bfc65712ee68987fcda8e6a53805c2492501f63a6d31602b1cfd0d"
+    );
+}

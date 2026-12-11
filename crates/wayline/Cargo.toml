@@ -36,7 +36,7 @@ hyper = { version = "1.11.1", default-features = false, features = ["server", "h
 hyper-util = { version = "0.1.21", default-features = false, features = ["tokio", "service"] }
 # REQ: API-003 (ADR-149) — the API's self-signed certificate; already in the tree
 # (wayline-cluster's PKI).
-rcgen = "0.14.10"
+rcgen = { version = "0.14.10", default-features = false, features = ["pem", "aws_lc_rs"] }
 clap = { version = "4.6.7", features = ["derive"] }
 # REQ: 02 §3 — mimalloc (musl's allocator halves cache-hit throughput). no_thp: with THP on,
 # mimalloc's huge pages tripled idle RSS (22 MiB vs 6 MiB), breaking the 20 MiB gate (00 §5).
@@ -52,12 +52,12 @@ miniz_oxide = "0.8"
 # (wayline-store, wayline-filter).
 zstd = { version = "0.14.0", default-features = false }
 # SHA-256 for self-update (already in the tree through rustls).
-ring = "0.17.14"
+aws-lc-rs = "1.19"
 serde = { version = "1.0.229", features = ["derive"] }
 # REQ: OBS-010 (T9.4) — alert email over STARTTLS/TLS: the same rustls stack the fetcher and
 # DoT use (already in the tree), with the built-in Mozilla roots.
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
-tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12", "logging"] }
+rustls = { version = "0.23.48", default-features = false, features = ["aws_lc_rs", "std", "tls12", "logging"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_lc_rs", "tls12", "logging"] }
 webpki-roots = "1.0.9"
 # float_roundtrip: saved anomaly baselines reload bit-exact (OBS-013 determinism).
 serde_json = { version = "1.0.151", features = ["float_roundtrip"] }

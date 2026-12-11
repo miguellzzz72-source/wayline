@@ -8,9 +8,12 @@ use std::sync::{Arc, Mutex};
 
 use bytes::{Buf, Bytes};
 use quinn::crypto::rustls::QuicClientConfig;
+use rustls::{HandshakeKind, NamedGroup};
 use rustls_pki_types::CertificateDer;
 use rustls_pki_types::pem::PemObject;
 use wayline_net::{CertStore, Doh3Config, Doh3Server, RequestMeta, Response, Transport};
+
+mod support;
 
 fn fixture(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -63,7 +66,7 @@ async fn connect(addr: std::net::SocketAddr, sni: &str) -> Sender {
         .add(CertificateDer::from_pem_file(fixture("ca.crt")).unwrap())
         .unwrap();
     let mut tls = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
+        rustls::crypto::aws_lc_rs::default_provider(),
     ))
     .with_protocol_versions(&[&rustls::version::TLS13])
     .unwrap()
@@ -185,4 +188,80 @@ async fn dns_004_doh3_get_post_client_ids_and_errors() {
         4
     );
     server.shutdown().await;
+}
+
+/// The TLS config of a client whose crypto provider offers classic X25519 for the key exchange and
+/// nothing else, as a peer without ML-KEM does.
+fn classic_only_tls() -> Arc<rustls::ClientConfig> {
+    let mut roots = rustls::RootCertStore::empty();
+    roots
+        .add(CertificateDer::from_pem_file(fixture("ca.crt")).unwrap())
+        .unwrap();
+    let usual = rustls::ClientConfig::builder()
+        .with_root_certificates(roots.clone())
+        .with_no_client_auth();
+    let mut provider = (**usual.crypto_provider()).clone();
+    provider
+        .kx_groups
+        .retain(|g| g.name() == rustls::NamedGroup::X25519);
+    assert_eq!(provider.kx_groups.len(), 1);
+    let mut tls = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    tls.alpn_protocols = vec![b"h3".to_vec()];
+    Arc::new(tls)
+}
+
+/// REQ: DNS-004 (ADR-247) — a client whose crypto provider offers classic X25519 for the key
+/// exchange and nothing else (a peer without ML-KEM) still connects over HTTP/3 and is answered.
+/// quinn doesn't report the key-exchange group or the handshake kind, so the same client TLS
+/// config also runs against the listener's own server TLS config in memory: X25519, in a plain
+/// full handshake on both ends (no `HelloRetryRequest`). What quinn does report is the protocol the
+/// connection agreed: `h3`.
+#[tokio::test]
+async fn dns_004_doh3_answers_a_client_with_classic_x25519_only() {
+    let seen: Seen = Arc::default();
+    let store = CertStore::load(fixture("a.crt"), fixture("a.key")).unwrap();
+    let server = Doh3Server::bind(
+        &Doh3Config::new("127.0.0.1:0".parse().unwrap(), Arc::clone(&store)),
+        Arc::new(handler(Arc::clone(&seen))),
+    )
+    .unwrap();
+    let mut ep = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+    ep.set_default_client_config(quinn::ClientConfig::new(Arc::new(
+        QuicClientConfig::try_from(classic_only_tls()).unwrap(),
+    )));
+    let conn = ep
+        .connect(server.local_addr(), "tablet.dns.test")
+        .unwrap()
+        .await
+        .unwrap();
+    let agreed = conn
+        .handshake_data()
+        .unwrap()
+        .downcast::<quinn::crypto::rustls::HandshakeData>()
+        .unwrap();
+    assert_eq!(agreed.protocol.as_deref(), Some(&b"h3"[..]));
+    let (mut driver, mut send) = h3::client::new(h3_quinn::Connection::new(conn))
+        .await
+        .unwrap();
+    tokio::spawn(async move {
+        let _ = std::future::poll_fn(|cx| driver.poll_close(cx)).await;
+    });
+    let get = format!("/dns-query?dns={}", b64url(&query()));
+    let (st, body) = request(&mut send, "GET", &get, None, None).await;
+    assert_eq!(st, 200);
+    assert_eq!(&body[body.len() - 4..], &[1, 2, 3, 4]);
+    server.shutdown().await;
+
+    assert_eq!(
+        support::quic_negotiation(classic_only_tls(), store.server_config(&[b"h3"]).unwrap()),
+        support::Negotiated {
+            group: Some(NamedGroup::X25519),
+            client_kind: Some(HandshakeKind::Full),
+            server_kind: Some(HandshakeKind::Full),
+        }
+    );
 }
