@@ -984,10 +984,12 @@ Among rules of the same kind, the one reported is an exact-name rule first, then
 
 Lookups take well under a microsecond: about 0.3 µs typically and under 1 µs at p99 on an x86 server with 2.6M blocked names. They use an in-memory index built from the snapshot (about 10 bytes per name, on top of the snapshot's 9). A new snapshot is served the moment it's loaded, and the index is swapped in about a second later, without pausing queries. Memory with HaGeZi Pro + TIF + OISD big + StevenBlack + AdGuard (2.7M names): about 85 MiB in total; HaGeZi Pro alone (227k names): about 10 MiB.
 
-Metrics: `wayline_queries_total{status="blocked"}` (including CNAME blocks), `wayline_filter_paused_until_seconds{group}`, `wayline_filter_lookup_index_bytes` (0 while the index is being built), `wayline_filter_snapshot_version`, `wayline_filter_rules`, `wayline_filter_compile_seconds`, `wayline_list_entries{list}`, `wayline_list_source_bytes`, `wayline_list_last_success_timestamp_seconds`, `wayline_list_last_change_timestamp_seconds`, and `wayline_list_fetch_consecutive_failures`, each labeled `{list}`. Inline lists (`rules = [...]`) are never fetched, so they have no `wayline_list_last_success_timestamp_seconds`. To alert on a list that has failed for two days:
+Metrics: `wayline_queries_total{status="blocked"}` (including CNAME blocks), `wayline_filter_paused_until_seconds{group}`, `wayline_filter_lookup_index_bytes` (0 while the index is being built), `wayline_filter_snapshot_version`, `wayline_filter_rules`, `wayline_filter_compile_seconds`, `wayline_list_entries{list}`, `wayline_list_source_bytes`, `wayline_list_last_success_timestamp_seconds`, `wayline_list_last_change_timestamp_seconds`, and `wayline_list_fetch_consecutive_failures`, each labeled `{list}`. Inline lists (`rules = [...]`) are never fetched, so they have no `wayline_list_last_success_timestamp_seconds`. To alert on a list that has failed for two days (the Helm chart's `WaylineListStale` does this):
 ```
-time() - wayline_list_last_success_timestamp_seconds > 172800
+(time() - wayline_list_last_success_timestamp_seconds > 172800)
+  and on(instance, list) (wayline_list_fetch_consecutive_failures > 0)
 ```
+Age alone isn't enough: a list with `refresh_secs` over two days is legitimately older than that between refreshes, and a list disabled while the server runs keeps its last value until a restart.
 
 ### Lists that stopped changing
 A list whose maintainer gave up can keep answering HTTP 200 with the same content forever: it downloads fine, so nothing fails, but it stops keeping up. A URL list whose content hasn't changed in 30 days is called **stale**:
