@@ -405,18 +405,15 @@ pub(crate) async fn settings_import(
         }
     };
     // REQ: API-002, AGT-003 (ADR-181) — an import that stores something runs to its end in a task of
-    // its own, with its audit entry and its key's record, whether or not the client waits. A preview
-    // stores nothing and stays tied to its request.
-    let result = if apply {
-        tokio::spawn(work).await.unwrap_or_else(|e| {
-            tracing::error!(error = %e, "a settings import's task failed");
-            Err(Problem::internal(
-                "the import didn't finish; the server log says why",
-            ))
-        })
-    } else {
-        work.await
-    };
+    // its own, with its audit entry and its key's record, whether or not the client waits.
+    // REQ: API-014, NFR-005 (ADR-268) — so does a preview: the node's one place for an import is
+    // given back when the work has ended, not when the client stops waiting for it.
+    let result = tokio::spawn(work).await.unwrap_or_else(|e| {
+        tracing::error!(error = %e, "a settings import's task failed");
+        Err(Problem::internal(
+            "the import didn't finish; the server log says why",
+        ))
+    });
     match result {
         Ok(out) => {
             let version = out.config_version;
