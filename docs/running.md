@@ -394,6 +394,7 @@ Common causes and fixes:
 - **Kubernetes, `externalTrafficPolicy: Cluster`**: the node rewrites the sender. Use `Local` (the chart's default) or `hostNetwork: true`.
 - **Docker with a userland proxy** (IPv6 or `127.0.0.1` port publishing): run with `network_mode: host`, or publish on the LAN address.
 - **A router that forwards DNS** (its own resolver points at Wayline and clients use the router): hand out Wayline's address in DHCP instead. If you can't, enable the router's EDNS MAC option (dnsmasq `add-mac`) and list the router in `[clients] trust_edns_mac_from` so devices are recognized by MAC.
+- **CoreDNS or another forwarder that can send ECS**: let its clients ask Wayline directly. If they can't, have it send each client's whole address and list it in `[clients] trust_edns_ecs_from` ([conditions](#groups-and-devices)).
 
 ## Upstream presets
 Instead of looking up addresses, start from a preset:
@@ -625,7 +626,7 @@ ecs = "client"                    # each client's /24 (IPv4) or /56 (IPv6)
 - Only the subnet goes out: the address cut to /24 or /56, the privacy defaults RFC 7871 recommends.
 - Clients on private, loopback, link-local, CGNAT (100.64.0.0/10), or ULA (fc00::/7) addresses send nothing, since their subnet would tell a CDN nothing. On a home network that's every device, so `"client"` only matters for public clients.
 - Answers from an upstream group with a `"client"` member are cached per subnet, so one subnet's answer never reaches another. They're also left out of the cache file kept across restarts.
-- The subnet comes from the client's address (after PROXY protocol, if enabled). ECS options your clients send are still never forwarded.
+- The subnet comes from the client's address (after PROXY protocol, if enabled; for a forwarder in `[clients] trust_edns_ecs_from`, the address of the client it names). ECS options your clients send are still never forwarded.
 
 ### Forwarding loops
 Every query Wayline forwards to an upstream carries an EDNS option (code 65429, from the range RFC 6891 keeps for local use) with a random tag the node picks when it starts. A query that arrives with the node's own tag has come back through an upstream that forwards to Wayline: it's dropped and an error is logged (`forwarding loop detected`), so it doesn't go round until it times out. If the log reports one, fix the upstream that sends queries back. The tag doesn't catch two Wayline nodes that forward to each other (directly, or through forwarders in between): a node never passes a client's EDNS options on, so a query that one node forwards reaches the other and comes back carrying only the other node's tag, and neither node recognizes it as its own; don't make two nodes each other's upstream.
@@ -1047,6 +1048,36 @@ match = ["10.0.5.0/24"]                  # no groups: its network's group, else 
   [clients]
   trust_edns_mac_from = ["192.168.1.1/32"]
   ```
+  Set `strip-mac` in dnsmasq too: without it, an option a device sends goes through unchanged.
+- If CoreDNS (or another forwarder that can send each client's address in EDNS Client Subnet, ECS) asks Wayline for its clients, trust its addresses explicitly. Any device could send that option and impersonate another, so it's ignored by default:
+  ```toml
+  [clients]
+  trust_edns_ecs_from = ["192.168.1.10/32"]
+  ```
+  In CoreDNS, replace the option with the client's whole address, and leave `cache` out:
+  ```
+  . {
+      rewrite edns0 subnet set 32 128
+      forward . 192.168.1.53
+  }
+  ```
+  In dnsmasq, set `strip-subnet` next to `add-subnet`: without it, an option a device sends goes through unchanged.
+  ```
+  add-subnet=32,128
+  strip-subnet
+  ```
+  A client is named by one ECS option with a whole address (/32 for IPv4, /128 for IPv6) and scope 0. That address then selects the device, group, filters and Kubernetes workload, and is the one in the query log and statistics. If the option is missing, partial, repeated or invalid, or names an address that can't be a client (unspecified, loopback, multicast, `0.0.0.0/8`, `240.0.0.0/4`, `::/96`, or one the analytics keep for keys: `100::/64`, `100:0:0:1::/64` and `100:0:0:ffff::`), the query is the forwarder's own. So is every query of a forwarder outside `[access] allowed_networks`: it is refused under its own address. Before you turn it on:
+  - **Trust goes by the sender's address.** On UDP, a host that can forge the forwarder's address can name any client, without seeing the answers. TCP or DoT from the forwarder (CoreDNS `force_tcp`), or a firewall rule that lets only the forwarder reach the port, is the stronger setup.
+  - **What listing a forwarder allows:** that address can take any device's group, rules and zones, spend its rate-limit budget, and put false clients in the query log.
+  - **List only the forwarders' own addresses**, and only forwarders that replace the option their clients send. Every address listed can claim to be any client: with a pod network in the list, every pod can, by asking Wayline directly. A network is a warning in `config check`, and `0.0.0.0/0` or `::/0` is refused. CoreDNS pods whose addresses change need fixed ones (`hostNetwork`, for example), or a NetworkPolicy that lets only them reach Wayline.
+  - **Turn off CoreDNS's `cache` for what it forwards here.** It caches by name and type, not by client, so one client would get the answer filtered for another, and a cached answer never reaches the query log. Wayline caches anyway.
+  - **Give the forwarder's own address the strictest group.** CoreDNS replaces only the first ECS option of a query. A client that sends two is treated as the forwarder, with the forwarder's group.
+  - **The forwarder's address still decides** the access list, trust in `add-mac`, and the peer in dnstap. Its clients needn't be in `allowed_networks` themselves: for one that isn't, `explain` gives the answer through the forwarder and notes that the client is refused when it asks directly.
+  - **Each client has its own rate limit**, the same one as when it asks directly. The forwarder has one for all the clients it names, ten times `[ratelimit] queries`, so that a new name for every query doesn't escape the limit. With more than about ten busy clients, raise `[ratelimit] queries`. Adding the forwarder to `exempt` lifts the shared limit too, and with it the limit on how fast the forwarder can name new clients; each client keeps its own limit either way.
+  - **`ecs = "client"` sends the client's subnet**, not the forwarder's, and nothing for a client on a private address ([Client subnet](#client-subnet-ecs)).
+  - **Test it from a device.** Through the forwarder, `dig +subnet=203.0.113.9/32 example.com`: the query log must show the device's own address, not 203.0.113.9, because the forwarder replaces the option.
+  - **A client ID and a trusted EDNS MAC still come first.** List a forwarder in both `trust_edns_mac_from` and `trust_edns_ecs_from` only if it replaces both options.
+  - The list is shared by the cluster and applied on reload. Set it only after every node is upgraded: an older replica refuses a shared configuration that has it (it keeps serving the last one it had), and an older build won't start with it in its own file. An empty list isn't written into what the primary shares.
 - `$client=` rules match the device's name (`$client='Kids tablet'`), its client ID, or its IP or CIDR.
 - A group can also send its questions to its own upstream servers (for example, a family-filtering resolver): see [Upstream servers per group](#upstream-servers-per-group).
 - Changes apply on reload (`SIGHUP`). Metrics: `wayline_neighbors` (entries from the kernel's neighbor table, 0 while it isn't read), `wayline_router_macs{source="router"|"peer"}` (the bindings in use that this node's routers, and other full members' routers, report: 0 until a device is named by its MAC), and `wayline_router_macs_unsure` (bindings withheld, each address once).
@@ -1801,7 +1832,7 @@ Wayline is never an open resolver by default. If you widen `allowed_networks` to
 
 Zone transfer requests (AXFR, IXFR) are answered `REFUSED` (with the extended error "Not Supported") and never forwarded: Wayline serves no zones to transfer. An old DNS server still trying to sync a zone through Wayline shows in the query log as `TYPE252` or `TYPE251`, status special.
 
-`[ratelimit]` applies on reload, with no restart. The default of 1,000 queries a minute per address suits homes where each device has its own address. A router or proxy that forwards for a whole network shows up as one address, and would be refused above about 17 queries a second: add it to `exempt`, or raise `queries`.
+`[ratelimit]` applies on reload, with no restart. The default of 1,000 queries a minute per address suits homes where each device has its own address. A router or proxy that forwards for a whole network shows up as one address, and would be refused above about 17 queries a second: add it to `exempt`, or raise `queries`. A forwarder in `[clients] trust_edns_ecs_from` doesn't: each client it names has its own limit, and the forwarder ten times `queries` for all of them.
 
 - **Adjust it in the UI:** **Settings → Query handling → Rate limit** shows the limit in effect (from the config file, or changed here) and edits it: queries per window, the window, what a limited client gets (`refused` or `drop`), the addresses never limited, and in the Advanced view how clients are grouped (`ipv4_prefix`, `ipv6_prefix`). **Check** shows what the change does first. **Revert to the file** goes back to `[ratelimit]` in the configuration. A change replaces the whole section, so fields left out take the defaults, not the file's values, and the list of exempt addresses is replaced too (keep `127.0.0.0/8` and `::1/128`).
 - **Through the API:** `PUT /api/v1/ratelimit/default` with the same fields as `[ratelimit]` (add `?dryRun=true` to preview), and `DELETE` to revert; `GET /api/v1/config/entries?kind=ratelimit` shows the limit in effect and its source. Agents need `config:write:ratelimit`, and AI agents can plan a change with the MCP tool `plan_set_ratelimit`. On a node whose configuration comes from Git, the response says what to add to the repository.
