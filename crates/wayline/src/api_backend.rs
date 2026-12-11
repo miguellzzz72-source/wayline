@@ -3963,6 +3963,7 @@ impl Backend for ApiBackend {
             Arc::clone(&self.src.update),
             cfg.updates.check,
             cfg.updates.index_url.as_ref().map(ToString::to_string),
+            cfg.outbound.proxy.as_ref().map(ToString::to_string),
         );
         Box::pin(async move { Ok(fut.await) })
     }

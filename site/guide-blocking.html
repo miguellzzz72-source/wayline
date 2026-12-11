@@ -34,6 +34,7 @@
 <section id="add">
   <h2>Add a blocklist</h2>
   <p class="muted">A list can be a URL, a local file, or rules you type in. Downloads run in the background: DNS answers while they run, and a failed download never affects answers.</p>
+  <div class="callout"><p><b>Behind an egress proxy?</b> <code>[outbound] proxy</code> carries URL list downloads (and the update check) through an HTTP CONNECT or SOCKS5 proxy, with credentials in the URL if the proxy needs them. One setting covers both; inline rules and local files are unaffected. See the <a href="config.html">configuration reference</a>.</p></div>
   <div class="tabs">
     <div role="tablist" aria-label="Add a blocklist">
       <button role="tab" type="button">Web UI</button>

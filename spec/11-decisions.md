@@ -4930,3 +4930,31 @@ REQ: UPS-002, UPS-006, UPS-008.
 **Verification:** `wayline-config`: `dns_001_listener_interface_validation_and_serialization`; `wayline-net`: `dns_001_bind_to_loopback_interface_and_reject_missing`, `dns_001_discover_host_interfaces`; `wayline`: `dns_001_listener_interface_reload_and_probes`, `api_002_listen_interfaces_managed_override_and_git_toml`; `wayline-api`: `api_001_committed_openapi`; `wayline-support`: `ops_011_every_string_field_of_the_schema_has_a_class`; `ui`: `npm run check`, `npm run check:i18n`, `npm run build`.
 
 REQ: DNS-001, API-002, API-005, OBS-020, OPS-011, CLU-006.
+
+## ADR-237 — Outbound fetches use an operator's proxy (`[outbound] proxy`) (Proposed)
+
+**Context:** a node behind an egress proxy cannot reach GitHub's release pages or the blocklist URLs it is configured with. Its daily update check fails and the UI says `unknown`, and every list refresh keeps the previous copy and retries. `[updates] index_url` only helps with a verified mirror of the release index; a mirror for every list is usually not available. Both are background HTTP fetches on no DNS path, and both must stay verifiable where they have a signature: a proxy may carry bytes, never decide trust.
+
+**Decision:**
+1. **One optional key, `[outbound] proxy`.** A URL: `http://[user:password@]host:port` (HTTP CONNECT) or `socks5://[user:password@]host:port` (SOCKS5; `socks5h` is an alias). The host is an IP literal or a DNS name; the port is required. Omitted (the default): direct connections, exactly as before. `https://` proxies (TLS to the proxy itself) are not supported.
+2. **What it covers.** The daily update check and **Check now** (`POST /api/v1/system/update-check`), and every URL list download: the first fetch, the scheduled refresh, `SIGUSR1`, and **Refresh now**, including redirects and the `.minisig` beside the release index. Inline rules and local files make no connection and are unaffected. Nothing else uses the key: router integrations, OIDC, Git, alerts, telemetry, and `wayline self-update` / the cluster update service keep their own connections, so installing a native update behind a proxy still needs a mirror or a direct route.
+3. **Trust is unchanged.** A proxy sees plaintext only for an `http://` URL; an `https://` URL remains TLS end to end, with the certificate checked for the URL's host, because HTTP CONNECT and SOCKS5 tunnel the TCP stream. The release index and its signature are verified with the release key built into the binary after they arrive; list downloads keep the existing size, invalid-line and shrink checks.
+4. **Failures are visible, never silent.** A malformed URL is a `wayline config check` error at `outbound.proxy` (and a startup error where the fetcher is built). At runtime, an update check's failure sets the status's `error` and is retried on the existing hourly-after-failure schedule; a list download's failure is recorded as before, keeps the previous copy, and stays on the retry ladder. A proxy is never silently bypassed. Credentials are used for the proxy and never appear in `Debug`, logs, the API, or a support package (the key is classified `Url`, which removes them and pseudonymizes the host).
+5. **Implementation.** `wayline-filter::fetch::Client` gains an optional `Proxy` (an HTTP CONNECT and SOCKS5 connector with optional Basic/RFC 1929 credentials). `updates::check_once` and `lists::build_fetcher` build their client with the parsed key, so the update check and list downloads share one setting and one connector. No dependency is added; the connector reuses tokio and the existing TLS stack. The guard that refuses link-local and cloud-metadata literals stays in front of the proxy path too (a destination name is resolved by the proxy, by design).
+
+**Alternatives considered:**
+- *A key under `[updates]`, reused by lists.* Names the setting after one of its two users and hides it from operators who only fetch lists (the first draft of this change).
+- *A key under `[filter]`, with a second one for updates.* Two places for one egress path, and a cluster would have to keep them in step.
+- *Standard `HTTPS_PROXY`/`ALL_PROXY` environment variables.* Implicit, hard to make config-as-code across systemd, Compose and Helm, and easy to leak into unrelated fetches; an explicit key is reviewable and testable.
+- *A global proxy for every outbound integration (routers, OIDC, Git, alerts).* Wider behaviour and trust scope, with different failure and credential rules for each; this ADR stays on the two fetches operators asked for.
+- *Reusing `[[upstream]] proxy`.* That setting belongs to a DNS upstream and has no meaning for an HTTP fetch; it would confuse the configuration.
+
+**Consequences:**
+- A node behind an egress proxy can check for updates and refresh URL blocklists without a mirror, while signatures and list sanity checks stay in force.
+- `[outbound] proxy` appears in the configuration schema and reference, the support package's classification, and the running guide; the UI is unchanged (the key is config-file only).
+- Installing a native update behind a proxy is unchanged by this ADR and remains a documented limitation.
+- In a cluster, `[outbound]` is a shared section: the primary's proxy applies to every node. Sites with different egress can point `index_url` / list URLs at reachable mirrors instead.
+
+**Verification:** `wayline-filter`: `ops_004_proxy_url_parses_and_redacts`, `ops_004_http_connect_proxy_tunnels`, `ops_004_socks5_proxy_tunnels_by_name`, `ops_004_client_fetches_and_follows_redirects_through_the_proxy`, `ops_004_link_local_target_is_refused_through_a_proxy`; `wayline-config`: `ops_004_outbound_proxy_is_validated`, `doc_002_committed_schema_matches_the_code`; `wayline`: `ops_004_bad_proxy_is_reported`, `ops_004_index_and_signature_are_read_through_the_proxy`, `ops_004_url_lists_are_downloaded_through_the_proxy`, `ops_004_check_list_uses_the_outbound_proxy`; `wayline-support`: `ops_011_every_string_field_of_the_schema_has_a_class`.
+
+REQ: OPS-004, FLT-004, OPS-011.

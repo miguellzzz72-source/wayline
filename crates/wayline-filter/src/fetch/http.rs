@@ -96,6 +96,7 @@ impl std::fmt::Debug for Client {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Client")
             .field("user_agent", &self.user_agent)
+            .field("proxy", &self.proxy)
             .finish_non_exhaustive()
     }
 }
@@ -111,6 +112,9 @@ pub struct Client {
     /// The name the server's certificate is checked against, instead of the URL's host
     /// ([`Client::with_server_name`]).
     server_name: Option<String>,
+    /// REQ: OPS-004 (ADR-237) — an outbound proxy for every request this client makes
+    /// ([`Client::with_proxy`]); none by default.
+    proxy: Option<super::proxy::Proxy>,
 }
 
 /// REQ: API-002, AGT-009 (review 06 q5) — addresses no list or integration needs and a
@@ -155,6 +159,7 @@ impl Client {
             ),
             link_local: false,
             server_name: None,
+            proxy: None,
         })
     }
 
@@ -173,6 +178,15 @@ impl Client {
     #[must_use]
     pub fn with_server_name(mut self, name: Option<&str>) -> Self {
         self.server_name = name.map(str::to_owned);
+        self
+    }
+
+    /// REQ: OPS-004 (ADR-237) — sends every request through `proxy` (an HTTP CONNECT or
+    /// SOCKS5 proxy). The update check and the list fetcher set this from `[outbound] proxy`; other callers leave
+    /// it unset and connect directly.
+    #[must_use]
+    pub fn with_proxy(mut self, proxy: Option<super::proxy::Proxy>) -> Self {
+        self.proxy = proxy;
         self
     }
 
@@ -253,6 +267,7 @@ impl Client {
             ),
             link_local: false,
             server_name: None,
+            proxy: None,
         })
     }
 
@@ -466,6 +481,44 @@ impl Client {
     }
 
     async fn connect(&self, host: &str, port: u16) -> Result<TcpStream, HttpError> {
+        // REQ: OPS-004 (ADR-237) — through the configured proxy, which resolves a destination
+        // name itself (so no lookup of it leaks here). A literal link-local target is still
+        // refused; a name is left to the proxy, as a SOCKS5 proxy may resolve what this host
+        // cannot.
+        if let Some(proxy) = &self.proxy {
+            if !self.link_local && host.parse::<IpAddr>().is_ok_and(link_local) {
+                return Err(HttpError::fatal(format!(
+                    "{host} is a link-local or cloud-metadata address: refused (set [filter] allow_link_local_urls = true for a list hosted there)"
+                )));
+            }
+            let tcp = self
+                .connect_direct(proxy.host(), proxy.port(), false)
+                .await?;
+            return match tokio::time::timeout(CONNECT_TIMEOUT, proxy.tunnel(tcp, host, port)).await
+            {
+                Ok(Ok(s)) => Ok(s),
+                Ok(Err(e)) => Err(HttpError::retry(format!(
+                    "proxy {}: {e}",
+                    proxy_debug_host(proxy)
+                ))),
+                Err(_) => Err(HttpError::retry(format!(
+                    "proxy {}: the tunnel timed out",
+                    proxy_debug_host(proxy)
+                ))),
+            };
+        }
+        self.connect_direct(host, port, !self.link_local).await
+    }
+
+    /// Connects to `host:port` directly, resolving it here. `guard_link_local`: refuse the
+    /// link-local and cloud-metadata addresses of [`link_local`] (not for the proxy itself,
+    /// which the operator chose).
+    async fn connect_direct(
+        &self,
+        host: &str,
+        port: u16,
+        guard_link_local: bool,
+    ) -> Result<TcpStream, HttpError> {
         let mut ips = match host.parse::<IpAddr>() {
             Ok(ip) => vec![ip],
             Err(_) => self
@@ -479,7 +532,7 @@ impl Client {
         }
         // REQ: API-002, AGT-009 (review 06 q5) — checked on the resolved address, at every
         // redirect hop, so neither a name nor a redirect gets around it.
-        if !self.link_local {
+        if guard_link_local {
             ips.retain(|ip| !link_local(*ip));
             if ips.is_empty() {
                 return Err(HttpError::fatal(format!(
@@ -557,6 +610,15 @@ fn refuse_compressed(encoding: Option<String>) -> Result<(), HttpError> {
             format!("compressed response (Content-Encoding: {enc}); lists must be sent as is"),
         )),
         _ => Ok(()),
+    }
+}
+
+/// `proxy` for an error message: its host and port, never its credentials.
+fn proxy_debug_host(proxy: &super::proxy::Proxy) -> String {
+    if proxy.host().parse::<std::net::Ipv6Addr>().is_ok() {
+        format!("[{}]:{}", proxy.host(), proxy.port())
+    } else {
+        format!("{}:{}", proxy.host(), proxy.port())
     }
 }
 
