@@ -157,6 +157,11 @@ pub(crate) fn routes(backend: Arc<dyn Backend>, auth: Arc<Auth>) -> Router {
             "/api/v1/simulate-settings/default",
             put(put_simulate_settings).delete(delete_simulate_settings),
         )
+        // REQ: API-015 (T48.1)
+        .route(
+            "/api/v1/reverse-dns/default",
+            put(put_reverse_dns).delete(delete_reverse_dns),
+        )
         .with_state((backend, auth))
 }
 
@@ -2068,6 +2073,80 @@ pub(crate) async fn delete_simulate_settings(
     .await
 }
 
+/// Name devices by reverse DNS (API-015).
+///
+/// The body has the same fields as `[reverse_dns]` in `wayline.toml`: `enabled` (look up the
+/// reverse-DNS name of devices that have no other name; off by default) and `networks` (only
+/// addresses in these networks are looked up, e.g. `["10.20.0.0/16"]`; empty: every device).
+/// Names are asked the way a client's PTR query is answered: local names and zones, then the
+/// routes (forwarded domains, stub zones), then the upstreams. It replaces the whole section
+/// until it's deleted again, on every node of a cluster.
+#[utoipa::path(put, path = "/api/v1/reverse-dns/default", tag = "config",
+    params(DryRun),
+    request_body = Object,
+    responses(
+        (status = 200, body = ConfigChange, description = "Applied (or, with dryRun, what would change)."),
+        (status = 412, body = Problem, description = "The configuration changed since the If-Match version: re-read it and retry."),
+        (status = 422, body = Problem, description = "A network isn't an address or a network, or the configuration wouldn't be valid."),
+        (status = 409, body = Problem, description = "The Idempotency-Key was used for another request, or its first request is still running (`change_in_progress`, with `Retry-After`: retry shortly for its answer)."),
+        (status = 503, body = Problem, description = "Too many configuration changes are running at once (`Retry-After`: retry shortly)."),
+    ))]
+pub(crate) async fn put_reverse_dns(
+    State((backend, auth)): State<Ctx>,
+    Query(q): Query<DryRun>,
+    headers: HeaderMap,
+    ext: axum::http::Extensions,
+    b: Result<Json<serde_json::Value>, JsonRejection>,
+) -> Response {
+    let input = match body(b) {
+        Ok(i) => i,
+        Err(p) => return p.into_response(),
+    };
+    let request = format!("PUT /reverse-dns/default {}", json_of(&input));
+    write(
+        backend,
+        auth,
+        headers,
+        ext,
+        dry(&q),
+        request,
+        "default".to_owned(),
+        Op::Managed(ManagedKind::ReverseDns, Some(input)),
+    )
+    .await
+}
+
+/// Go back to the config file's reverse-DNS settings (API-015).
+///
+/// Removes what the API or UI stored, so `[reverse_dns]` in the config files (or the default:
+/// off) applies again. 404 when nothing was stored.
+#[utoipa::path(delete, path = "/api/v1/reverse-dns/default", tag = "config",
+    params(DryRun),
+    responses(
+        (status = 200, body = ConfigChange, description = "The result."),
+        (status = 404, body = Problem, description = "Nothing was changed through the API: the file's settings are in effect already."),
+        (status = 409, body = Problem, description = "The Idempotency-Key was used for another request, or its first request is still running (`change_in_progress`, with `Retry-After`: retry shortly for its answer)."),
+        (status = 503, body = Problem, description = "Too many configuration changes are running at once (`Retry-After`: retry shortly)."),
+    ))]
+pub(crate) async fn delete_reverse_dns(
+    State((backend, auth)): State<Ctx>,
+    Query(q): Query<DryRun>,
+    headers: HeaderMap,
+    ext: axum::http::Extensions,
+) -> Response {
+    write(
+        backend,
+        auth,
+        headers,
+        ext,
+        dry(&q),
+        "DELETE /reverse-dns/default".to_owned(),
+        "default".to_owned(),
+        Op::Managed(ManagedKind::ReverseDns, None),
+    )
+    .await
+}
+
 /// What a write changes.
 enum Op {
     Client(Option<ClientInput>),
@@ -2092,6 +2171,7 @@ impl Op {
             Self::Managed(ManagedKind::RateLimit, _) => "ratelimit",
             Self::Managed(ManagedKind::Exclusions, _) => "exclusions",
             Self::Managed(ManagedKind::Simulate, _) => "simulate",
+            Self::Managed(ManagedKind::ReverseDns, _) => "reverse_dns",
             Self::Managed(ManagedKind::Rollout, _) => "rollout_settings",
             Self::Managed(ManagedKind::KubernetesMap, _) => "kubernetes_map",
             Self::Managed(ManagedKind::Router, _) => "router",
