@@ -28,8 +28,8 @@ parking_lot = "0.13.0"
 rand = "0.10.3"
 rustls = { version = "0.23.48", default-features = false, features = ["aws_lc_rs", "std", "tls12", "logging"] }
 serde = { version = "1.0.229", features = ["derive"] }
-wayline-config = { version = "0.11.0", path = "../wayline-config" }
-wayline-proto = { version = "0.11.0", path = "../wayline-proto" }
+wayline-config = { version = "0.12.0", path = "../wayline-config" }
+wayline-proto = { version = "0.12.0", path = "../wayline-proto" }
 # REQ: UPS-003 (T7.24) — DNSCrypt: libsodium's crypto_box (X25519 with XSalsa20- or
 # XChaCha20-Poly1305) and Ed25519 certificates; ed25519-dalek is already in the tree.
 crypto_box = { version = "0.9.1", features = ["chacha20"] }
@@ -37,10 +37,10 @@ ed25519-dalek = "3.0.0"
 # REQ: UPS-011 (T7.16) — SHA-256 for SPKI pins (aws-lc-rs, already in the tree via rustls).
 aws-lc-rs = "1.19"
 # REQ: UPS-012 (T7.15) — `recursive://` upstreams.
-wayline-recursor = { version = "0.11.0", path = "../wayline-recursor" }
+wayline-recursor = { version = "0.12.0", path = "../wayline-recursor" }
 # REQ: UPS-001, DNS-002 (ADR-247) — the one TLS crypto-provider helper (`[node]
 # post_quantum_key_exchange`); a path dependency, no new third-party crate.
-wayline-net = { version = "0.11.0", path = "../wayline-net" }
+wayline-net = { version = "0.12.0", path = "../wayline-net" }
 thiserror = "2.0.21"
 tokio = { version = "1.53.1", features = ["net", "time", "rt", "macros", "io-util", "sync", "process"] }
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_lc_rs", "tls12", "logging"] }
