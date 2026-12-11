@@ -47,6 +47,8 @@
       { id: 'queries', label: t('Query handling') },
       // REQ: CLU-013 — staged rollouts are an admin's.
       ...(can('admin') ? [{ id: 'cluster', label: t('Cluster') }] : []),
+      // REQ: API-007 (T6.7) — backup and restore are an admin's; the last tab (the settings export and import join it).
+      ...(can('admin') ? [{ id: 'backup', label: t('Backup & restore') }] : []),
     ],
   );
   // REQ: DNS-014 (review 01 q1) — the fields of `[ratelimit]`.
@@ -1100,17 +1102,6 @@
       </section>
     {/if}
     {#if can('admin')}
-      <!-- REQ: API-007 (T6.7) -->
-      <section class="card">
-        <h2>{t('Backup')}<HelpButton id="backup" /></h2>
-        <p>
-          <T ctx="settings" msg={'One file with your settings, users and API tokens, the devices and names you added here, the audit log, and statistics history. Restore it on a new machine with <restorecmd/>.'} {restorecmd} />
-        </p>
-        <p><a class="button" href="/api/v1/backup" download>{t('Download a backup')}</a></p>
-        <p class="muted small">
-          <T ctx="settings" msg={"It holds password hashes, so keep it private. The query log isn't included; for that, run <createcmd/> on the server."} {createcmd} />
-        </p>
-      </section>
       <!-- REQ: OPS-011 (ADR-156) — one redacted file for a bug report. -->
       <SupportPackage />
     {/if}
@@ -1150,6 +1141,18 @@
     <p class="muted small">
       {t('A simulation replays the query log with and without a change and shows what would have been answered differently. It never touches DNS answers and runs at background priority; at query-log privacy level 1 or above names can\'t be replayed.')}
     </p>
+  {:else if tab === 'backup' && can('admin')}
+    <!-- REQ: API-007 (T6.7) — moved here from the System tab. -->
+    <section class="card" data-testid="backup-tab">
+      <h2>{t('Backup')}<HelpButton id="backup" /></h2>
+      <p>
+        <T ctx="settings" msg={'One file with your settings, users and API tokens, the devices and names you added here, the audit log, and statistics history. Restore it on a new machine with <restorecmd/>.'} {restorecmd} />
+      </p>
+      <p><a class="button" href="/api/v1/backup" download>{t('Download a backup')}</a></p>
+      <p class="muted small">
+        <T ctx="settings" msg={"It holds password hashes, so keep it private. The query log isn't included; for that, run <createcmd/> on the server."} {createcmd} />
+      </p>
+    </section>
   {/if}
   </TabPanel>
 </div>
