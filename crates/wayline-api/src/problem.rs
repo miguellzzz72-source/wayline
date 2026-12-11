@@ -86,6 +86,17 @@ pub enum Code {
     NodeIsPrimary,
     /// REQ: CLU-001 (ADR-155) — the node to remove is up: pass `force` to cut it off anyway.
     NodeIsUp,
+    /// REQ: OPS-014 — this node can't install a version for the cluster: it runs in a
+    /// container or Kubernetes (its image is upgraded by its deployment), or it is a local build.
+    UpdateUnsupported,
+    /// REQ: OPS-014 — the node's root update service (`wayline-update.path`) isn't enabled, so
+    /// nothing would pick a request up.
+    UpdateNotEnabled,
+    /// REQ: OPS-014 — the version asked for is older than the one the node runs (downgrades
+    /// are done by hand, as root).
+    UpdateDowngrade,
+    /// REQ: OPS-014 — not a release (`0.8.0`) or edge build (`0.8.0-edge.393`) version.
+    UpdateInvalid,
 }
 
 impl Code {
@@ -126,6 +137,10 @@ impl Code {
             Self::DrillTargets => "https://wayline.dev/problems/drill_targets",
             Self::NodeIsPrimary => "https://wayline.dev/problems/node_is_primary",
             Self::NodeIsUp => "https://wayline.dev/problems/node_is_up",
+            Self::UpdateUnsupported => "https://wayline.dev/problems/update_unsupported",
+            Self::UpdateNotEnabled => "https://wayline.dev/problems/update_not_enabled",
+            Self::UpdateDowngrade => "https://wayline.dev/problems/update_downgrade",
+            Self::UpdateInvalid => "https://wayline.dev/problems/update_invalid",
         }
     }
 
@@ -166,6 +181,10 @@ impl Code {
             Self::DrillTargets => "Invalid drill request",
             Self::NodeIsPrimary => "The node is the primary",
             Self::NodeIsUp => "The node is up",
+            Self::UpdateUnsupported => "The node doesn't update itself",
+            Self::UpdateNotEnabled => "Updates from the cluster are off on the node",
+            Self::UpdateDowngrade => "Older than the node's version",
+            Self::UpdateInvalid => "Invalid version",
         }
     }
 
@@ -187,7 +206,10 @@ impl Code {
             | Self::DrillRefused
             | Self::DrillActive
             | Self::NodeIsPrimary
-            | Self::NodeIsUp => StatusCode::CONFLICT,
+            | Self::NodeIsUp
+            | Self::UpdateUnsupported
+            | Self::UpdateNotEnabled
+            | Self::UpdateDowngrade => StatusCode::CONFLICT,
             Self::RateLimited => StatusCode::TOO_MANY_REQUESTS,
             Self::VersionConflict => StatusCode::PRECONDITION_FAILED,
             Self::InvalidConfig
@@ -198,7 +220,8 @@ impl Code {
             | Self::AnnotationTime
             | Self::HeatmapWindow
             | Self::PrivacyLevel
-            | Self::DrillTargets => StatusCode::UNPROCESSABLE_ENTITY,
+            | Self::DrillTargets
+            | Self::UpdateInvalid => StatusCode::UNPROCESSABLE_ENTITY,
             Self::MethodNotAllowed => StatusCode::METHOD_NOT_ALLOWED,
         }
     }
