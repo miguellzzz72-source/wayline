@@ -57,6 +57,10 @@ const DEBOUNCE: Duration = Duration::from_millis(50);
 const PUSH_DEBOUNCE: Duration = Duration::from_secs(2);
 /// Peers pull this often (a resolver pod that started after the last push).
 const PULL_EVERY: Duration = Duration::from_secs(60);
+/// REQ: FLT-017, CLU-009 (ADR-249) — how long a new resolver pod stays unready for the
+/// cluster's workload table, and how often it asks for it meanwhile.
+pub(crate) const TABLE_WAIT: Duration = Duration::from_secs(30);
+const PENDING_PULL_EVERY: Duration = Duration::from_secs(2);
 /// How long a peer has to answer a push or a pull.
 const DEADLINE: Duration = Duration::from_secs(5);
 /// The table is persisted this often (and at shutdown).
@@ -827,6 +831,12 @@ pub(crate) struct Kube {
     /// The configuration was reloaded: the watcher rebuilds at once if `[kubernetes]` or the
     /// group names changed, so a new map rule applies to the very next query.
     pub(crate) reconfigured: tokio::sync::Notify,
+    /// REQ: FLT-017 (ADR-249) — Unix seconds a resolver pod began waiting for the table, kept
+    /// once its wait ran out until a table comes (health `kubernetes_table_missing`; 0: none).
+    pub(crate) missing_since_s: AtomicU64,
+    /// A table that names the pods (from the watcher, or from the cluster) is in use; one
+    /// persisted before a restart doesn't count.
+    pub(crate) has_table: AtomicBool,
     last_log: Mutex<Option<Instant>>,
 }
 
@@ -869,6 +879,13 @@ impl Kube {
     pub(crate) fn age_s(&self, now: u64) -> Option<u64> {
         let s = self.state().last_sync_s;
         (s > 0).then(|| now.saturating_sub(s))
+    }
+
+    /// REQ: FLT-017 (ADR-249) — seconds a resolver pod has gone without the table it waited
+    /// for, once the wait ran out (health `kubernetes_table_missing`); `None` otherwise.
+    pub(crate) fn missing_s(&self, now: u64) -> Option<u64> {
+        let since = self.missing_since_s.load(Ordering::SeqCst);
+        (since > 0).then(|| now.saturating_sub(since))
     }
 
     /// REQ: FLT-017, OBS-015 — whether this node's watcher table is stale (health `degraded`).
@@ -1651,6 +1668,7 @@ async fn watch_main(
         });
         kube.table_s.store(now, Ordering::Relaxed);
         install(&src.pipeline, built.table);
+        table_arrived(&src, "this node's watcher");
         kube.built.notify_one();
     }
     for t in tasks {
@@ -1713,10 +1731,77 @@ fn receive(src: &crate::http::Sources, body: &[u8]) -> Result<Vec<u8>, String> {
         s.pods = pods;
         s.workloads = workloads;
         s.last_sync_s = now_s();
-        s.source = Some(source);
+        s.source = Some(source.clone());
         s.last_error = None;
     });
+    // A watcher that hasn't listed the pods yet (just started) sends an empty table built at 0:
+    // it names nothing, so a node waiting for the table keeps waiting.
+    if built_s > 0 {
+        table_arrived(src, &source);
+    }
     Ok(b"ok".to_vec())
+}
+
+/// REQ: FLT-017, CLU-009 (ADR-249) — a table that names the pods is in use: a resolver pod
+/// waiting for it turns ready, and the health condition of a wait that ran out ends.
+fn table_arrived(src: &crate::http::Sources, from: &str) {
+    src.pipeline.kube.has_table.store(true, Ordering::SeqCst);
+    if src.readiness.clear_workloads_pending() {
+        info!("kubernetes: workload table received from {from}: no longer waiting for it");
+    }
+    if src.pipeline.kube.missing_since_s.swap(0, Ordering::SeqCst) != 0 {
+        info!("kubernetes: workload table received from {from} after the wait ran out");
+    }
+}
+
+/// REQ: FLT-017, CLU-009 (ADR-249) — called by an ephemeral member once the cluster's
+/// configuration is applied, before it reports synced: with `[kubernetes]` on and no table that
+/// names the pods yet, it stays unready until one arrives (pulled every 2 s meanwhile).
+/// Whether it waits; [`await_table`] then bounds the wait.
+pub(crate) fn hold_for_table(src: &crate::http::Sources) -> bool {
+    if !wanted(&src.config.load()) {
+        return false;
+    }
+    src.readiness.set_workloads_pending();
+    // Pulled while the configuration was applied: nothing to wait for.
+    if src.pipeline.kube.has_table.load(Ordering::SeqCst) {
+        src.readiness.clear_workloads_pending();
+        return false;
+    }
+    info!(
+        "kubernetes: not ready until the workload table arrives from the cluster (at most {} s)",
+        TABLE_WAIT.as_secs()
+    );
+    true
+}
+
+/// REQ: FLT-017, CLU-009 (ADR-249) — the end of [`hold_for_table`]'s wait: after
+/// [`TABLE_WAIT`] without a table the node turns ready anyway, says so in its log, and its
+/// health is degraded until one comes. A controller that can't send one must not keep every
+/// resolver pod out of the Service.
+pub(crate) async fn await_table(src: &crate::http::Sources) {
+    let since = now_s();
+    let until = tokio::time::Instant::now() + TABLE_WAIT;
+    while src.readiness.workloads_pending() {
+        if tokio::time::Instant::now() >= until {
+            let kube = &src.pipeline.kube;
+            if src.readiness.clear_workloads_pending() {
+                kube.missing_since_s.store(since.max(1), Ordering::SeqCst);
+                // A table that came meanwhile (`table_arrived` sets this before it reads the
+                // condition): none missing.
+                if kube.has_table.load(Ordering::SeqCst) {
+                    kube.missing_since_s.store(0, Ordering::SeqCst);
+                    return;
+                }
+                warn!(
+                    "kubernetes: no workload table from the cluster after {} s: ready without it; pod addresses are no workloads, and their queries land in their network's group, until it comes",
+                    TABLE_WAIT.as_secs()
+                );
+            }
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
 }
 
 /// Pushes this node's table to every peer (a node that doesn't watch skips it).
@@ -1861,6 +1946,10 @@ pub(crate) async fn run(
                     src.pipeline.workloads.replace(WorkloadTable::default());
                     src.pipeline.telemetry.set_workload_keys(None);
                     kube.update(|s| *s = State::default());
+                    // Turned off by a reload: no table to wait for.
+                    src.readiness.clear_workloads_pending();
+                    kube.missing_since_s.store(0, Ordering::SeqCst);
+                    kube.has_table.store(false, Ordering::SeqCst);
                 }
                 Role::Peer => {
                     info!(
@@ -1902,7 +1991,13 @@ pub(crate) async fn run(
             }
             role = want;
         }
-        if role == Role::Peer && last_pull.is_none_or(|t| t.elapsed() >= PULL_EVERY) {
+        // REQ: FLT-017 (ADR-249) — a resolver pod waiting for the table asks again soon.
+        let every = if src.readiness.workloads_pending() {
+            PENDING_PULL_EVERY
+        } else {
+            PULL_EVERY
+        };
+        if role == Role::Peer && last_pull.is_none_or(|t| t.elapsed() >= every) {
             last_pull = Some(Instant::now());
             pull(&src).await;
         }
