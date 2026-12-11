@@ -2025,7 +2025,7 @@ dependencies = [
 
 [[package]]
 name = "wayline-cache"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "parking_lot 0.13.0",
  "wayline-proto",
@@ -2034,7 +2034,7 @@ dependencies = [
 
 [[package]]
 name = "wayline-cluster"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "blake3",
  "bytes",
@@ -2060,7 +2060,7 @@ dependencies = [
 
 [[package]]
 name = "wayline-config"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "jiff",
  "schemars",
@@ -2073,7 +2073,7 @@ dependencies = [
 
 [[package]]
 name = "wayline-filter"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "blake3",
  "bytes",
@@ -2123,7 +2123,7 @@ dependencies = [
 
 [[package]]
 name = "wayline-net"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "bytes",
  "h3",
@@ -2146,7 +2146,7 @@ dependencies = [
 
 [[package]]
 name = "wayline-proto"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "thiserror",
  "xxhash-rust",
@@ -2154,7 +2154,7 @@ dependencies = [
 
 [[package]]
 name = "wayline-recursor"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "parking_lot 0.13.0",
  "rand",
@@ -2166,7 +2166,7 @@ dependencies = [
 
 [[package]]
 name = "wayline-store"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "blake3",
  "memchr",
@@ -2181,7 +2181,7 @@ dependencies = [
 
 [[package]]
 name = "wayline-support"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "blake3",
  "miniz_oxide",
@@ -2194,7 +2194,7 @@ dependencies = [
 
 [[package]]
 name = "wayline-telemetry"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "blake3",
  "hdrhistogram",
@@ -2204,7 +2204,7 @@ dependencies = [
 
 [[package]]
 name = "wayline-upstream"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "bytes",
  "crypto_box",
