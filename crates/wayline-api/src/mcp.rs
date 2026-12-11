@@ -1432,6 +1432,40 @@ pub fn write_tools() -> Vec<WriteTool> {
                 })
             },
         },
+        // REQ: API-015, AGT-007 (T48.1) — device names from reverse DNS, as a plan.
+        WriteTool {
+            name: "plan_set_reverse_dns",
+            description: "Plans a change (nothing changes until apply_plan). Turns device names from reverse DNS on or off: a device with no other name (none given to it, none from its router or mDNS) is named by the PTR record of its address, looked up the way a client's PTR query is answered (local names and zones, then forwarded domains and stub zones, then the upstreams). `networks` limits the lookups to addresses in these networks (replaces the current list; empty: every device), so other devices' addresses never reach the upstreams. Fields left out keep their current values. Applies to every node; DNS answers don't change. Needs config:write:reverse_dns (and config:read to read the current settings).",
+            input_schema: || {
+                json!({"type": "object", "properties": {
+                "enabled": {"type": "boolean", "description": "Name devices from reverse DNS (on) or not (off; the networks are kept)."},
+                "networks": {"type": "array", "items": {"type": "string"}, "description": "Addresses or networks looked up, e.g. 10.20.0.0/16 (replaces the current list; empty: every device)."},
+                "reason": reason_schema()
+            }, "required": ["reason"], "additionalProperties": false})
+            },
+            effect: Effect::Plan,
+            destructive: false,
+            write: |a| {
+                let body = pick(a, &[("enabled", "enabled"), ("networks", "networks")]);
+                if body.is_empty() {
+                    return Err("give at least one setting to change".into());
+                }
+                let mut what: Vec<String> = Vec::new();
+                if let Some(on) = body.get("enabled").and_then(Value::as_bool) {
+                    what.push(if on { "on".into() } else { "off".into() });
+                }
+                if let Some(n) = body.get("networks").and_then(Value::as_array).map(Vec::len) {
+                    what.push(format!("{n} networks"));
+                }
+                Ok(Write {
+                    method: "PUT",
+                    path: "/api/v1/reverse-dns/default".to_owned(),
+                    summary: format!("Set device names from reverse DNS ({})", what.join(", ")),
+                    body: Some(Value::Object(body)),
+                    merge: Some(("reverse_dns", "default".to_owned())),
+                })
+            },
+        },
         WriteTool {
             name: "plan_update_group",
             description: "Plans a change (nothing changes until apply_plan). Changes a group (or makes a new one): its networks, which lists apply, how blocked names are answered, its priority, its schedules, whether it gets IPv6 addresses. Fields left out keep their current values. Needs config:write:groups (and config:read to read the current group).",

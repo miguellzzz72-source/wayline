@@ -688,6 +688,16 @@
       "docs": "monitoring#keeping-names-and-devices-out-of-the-log"
     },
     {
+      "id": "reverse-dns",
+      "title": "Device names from reverse DNS",
+      "term": "Reverse DNS (PTR) names",
+      "summary": "Devices without another name are named by the PTR record of their address, looked up like any other question: names on this network first, then forwarded domains and stub zones, then the upstreams.",
+      "when": "Your network already names its devices in reverse DNS, such as an Active Directory or BIND server with PTR records for its DHCP clients.",
+      "example": "Turn it on with the network 10.20.0.0/16 and a stub zone for 20.10.in-addr.arpa: the query log shows pc12.corp.example instead of 10.20.4.12.",
+      "caution": "An address outside your own reverse zones goes to the upstreams, which then see it: list only the networks your reverse zones cover. A name you give a device, or one from DHCP or mDNS, wins.",
+      "docs": "names-from-reverse-dns"
+    },
+    {
       "id": "exemplars",
       "title": "Trace IDs",
       "term": "Exemplars and traces",

@@ -1770,6 +1770,44 @@
       "openWorldHint": false,
       "readOnlyHint": false
     },
+    "description": "Plans a change (nothing changes until apply_plan). Turns device names from reverse DNS on or off: a device with no other name (none given to it, none from its router or mDNS) is named by the PTR record of its address, looked up the way a client's PTR query is answered (local names and zones, then forwarded domains and stub zones, then the upstreams). `networks` limits the lookups to addresses in these networks (replaces the current list; empty: every device), so other devices' addresses never reach the upstreams. Fields left out keep their current values. Applies to every node; DNS answers don't change. Needs config:write:reverse_dns (and config:read to read the current settings).",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "description": "Name devices from reverse DNS (on) or not (off; the networks are kept).",
+          "type": "boolean"
+        },
+        "networks": {
+          "description": "Addresses or networks looked up, e.g. 10.20.0.0/16 (replaces the current list; empty: every device).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "reason": {
+          "description": "Why (required): goes into the audit log and is shown to whoever approves the plan.",
+          "type": "string"
+        },
+        "simulate": {
+          "description": "Optional: also replay the query log over this window (\"24h\", \"7d\"; at most 7 days) and show in preview.simulation what the change would have done to those queries: newly blocked, newly allowed, changed route, changed answer, by name, device, and group. Plans don't simulate unless you pass it (or an operator turned on plans_by_default). Takes seconds; needs the querylog:read scope.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "reason"
+      ],
+      "type": "object"
+    },
+    "name": "plan_set_reverse_dns"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false,
+      "readOnlyHint": false
+    },
     "description": "Plans a change (nothing changes until apply_plan). Changes a group (or makes a new one): its networks, which lists apply, how blocked names are answered, its priority, its schedules, whether it gets IPv6 addresses. Fields left out keep their current values. Needs config:write:groups (and config:read to read the current group).",
     "inputSchema": {
       "additionalProperties": false,

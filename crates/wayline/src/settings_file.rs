@@ -139,6 +139,7 @@ pub(crate) const fn coverage(kind: ManagedKind) -> Coverage {
         | ManagedKind::RateLimit
         | ManagedKind::Exclusions
         | ManagedKind::Simulate
+        | ManagedKind::ReverseDns
         | ManagedKind::KubernetesMap => Coverage::Later,
         ManagedKind::Router
         | ManagedKind::Rollout
