@@ -32,12 +32,12 @@
 
   // The words of the delivery rows are read once, here: the language is fixed for the life of the page.
   const words = { delivered: t('delivered'), failed: t('failed') };
-  const kinds = ['email', 'ntfy', 'gotify', 'slack', 'webhook'];
+  const kinds = ['email', 'ntfy', 'gotify', 'telegram', 'slack', 'webhook'];
   const destinationFields: Field[] = [
     { key: 'type', label: t('Type'), type: 'select', options: kinds, initial: 'email',
-      help: t('email (any provider’s SMTP), ntfy or Gotify (phone push), slack (Slack, Mattermost, Discord), or a JSON webhook.') },
+      help: t('email (any provider’s SMTP), ntfy or Gotify (phone push), telegram (a bot), slack (Slack, Mattermost, Discord), or a JSON webhook.') },
     { key: 'url', label: t('Address'), type: 'text', placeholder: t('smtp://smtp.gmail.com:587 or https://ntfy.sh/my-topic'),
-      help: t('Email: smtp://host:587 (STARTTLS) or smtps://host:465. Others: the https:// URL.') },
+      help: t('Email: smtp://host:587 (STARTTLS) or smtps://host:465. Telegram: leave it empty. Others: the https:// URL.') },
     { key: 'from', label: t('From (email)'), type: 'text', placeholder: 'you@gmail.com' },
     { key: 'to', label: t('To (email, one per line)'), type: 'lines', placeholder: 'you@gmail.com' },
     { key: 'username', label: t('Account (email)'), type: 'text', placeholder: 'you@gmail.com' },
@@ -45,6 +45,11 @@
     // the file is in a folder meant for secrets.
     { key: 'password_file', label: t('Password file (email)'), type: 'text', placeholder: '/run/secrets/smtp-password',
       help: t('A file on the node holding the password (a Gmail app password, for example). The password itself never goes through the UI. An administrator sets this. Use a file under /run/secrets, /etc/wayline-secrets or the data directory\'s secrets folder.') },
+    // REQ: OBS-010 (ADR-205)
+    { key: 'chat_id', label: t('Chat ID (Telegram)'), type: 'text', placeholder: '-1001234567890',
+      help: t('A chat\'s ID (a group\'s starts with -), or a public channel\'s @name. Add the bot to it first, or start a private chat with the bot.') },
+    { key: 'bot_token_file', label: t('Bot token file (Telegram)'), type: 'text', placeholder: '/run/secrets/telegram-bot-token',
+      help: t('A file on the node holding the access token. An administrator sets this. Use a file under /run/secrets, /etc/wayline-secrets or the data directory\'s secrets folder.') },
     { key: 'token_file', label: t('Token file (ntfy, Gotify)'), type: 'text', placeholder: '/run/secrets/ntfy-token', advanced: true,
       help: t('A file on the node holding the access token. An administrator sets this. Use a file under /run/secrets, /etc/wayline-secrets or the data directory\'s secrets folder.') },
     { key: 'tls_ca', label: t('Private CA (email)'), type: 'text', placeholder: '/etc/wayline/mail-ca.pem', advanced: true },
@@ -121,7 +126,7 @@
 
   <ConfigEditor kind="alert_destination" path="alerts/destinations" title={t('Destinations')} noun={t('destination')}
     help="alerts" fields={destinationFields} rowAction={test} onchanged={load}
-    summary={(d) => `${String(d.type ?? '')}: ${d.type === 'email' ? ((d.to as string[]) ?? []).join(', ') : String(d.url ?? '')}`} />
+    summary={(d) => `${String(d.type ?? '')}: ${d.type === 'email' ? ((d.to as string[]) ?? []).join(', ') : String((d.type === 'telegram' ? d.chat_id : d.url) ?? '')}`} />
   <ConfigEditor kind="alert_rule" path="alerts/rules" title={t('Rules')} noun={t('rule')} help="alerts" fields={ruleFields}
     summary={(d) => `${String(d.when ?? '')} → ${((d.to as string[]) ?? []).join(', ')}${d.enabled === false ? ` ${t('(off)')}` : ''}`} />
 </div>
