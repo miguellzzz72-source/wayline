@@ -172,7 +172,7 @@ run_wait() {
   start=$(now_ms)
   set +e
   OUT=$(PATH="${2:-$FAKEBIN:$PATH}" FAKE="$FAKE" PREFIX="$FAKEROOT" WAYLINE_PORT_WAIT="${1:-}" \
-    "$TIMEOUT" 90 "$SH" -c 'set -eu; say() { printf "==> %s\n" "$*"; }; . "$3"; . "$1"; wait_for_port53 "$2"' sh "$T/lib.sh" "$T/wayline.toml" "$T/awkwrap.sh" 2>&1)
+    "$TIMEOUT" 90 "$SH" -c 'set -eu; UI_LANG=en; say() { printf "==> %s\n" "$*"; }; . "$3"; . "$4"; . "$1"; wait_for_port53 "$2"' sh "$T/lib.sh" "$T/wayline.toml" "$T/awkwrap.sh" "$T/i18n.sh" 2>&1)
   RC=$?
   set -e
   end=$(now_ms)
@@ -185,6 +185,10 @@ sed -n '/^# BEGIN port53-wait/,/^# END port53-wait/p' "$INSTALL" > "$T/lib.sh"
 [ -s "$T/lib.sh" ] || fail "ops_004_port53_wait: $INSTALL has no port53-wait block (the wait for port 53)"
 grep -q '^# END port53-wait' "$T/lib.sh" || fail "ops_004_port53_wait: the port53-wait block in $INSTALL has no END marker"
 "$SH" -n "$T/lib.sh" || fail "ops_004_port53_wait: the block isn't valid sh"
+# The block's say_msg needs the installer's catalogs: cut those out too and set UI_LANG=en.
+sed -n '/^# BEGIN i18n/,/^# END i18n/p' "$INSTALL" > "$T/i18n.sh"
+[ -s "$T/i18n.sh" ] || fail "ops_004_port53_wait: $INSTALL has no i18n block (the installer's messages)"
+"$SH" -n "$T/i18n.sh" || fail "ops_004_port53_wait: the i18n block isn't valid sh"
 
 # ---- 1. free at once: nothing to say, no waiting -----------------------------------------------
 fixture 0
@@ -518,6 +522,7 @@ tail_run() {
   set +e
   OUT=$(env PATH="$TAILBIN:$FAKEBIN:$PATH" FAKE="$FAKE" PREFIX="$FAKEROOT" TREE="$TREE" "$@" \
     "$TIMEOUT" 60 "$SH" -c 'set -eu
+      UI_LANG=en
       say() { printf "==> %s\n" "$*"; }
       die() { printf "error: %s\n" "$*" >&2; exit 1; }
       RESOLVED_DROPIN=$TREE/etc/systemd/resolved.conf.d/wayline.conf
@@ -530,7 +535,7 @@ tail_run() {
       # as before), unless a test says otherwise.
       : "${CLUSTER_UPDATES:=no}" "${HEALTH_KNOWN:=no}" "${UPDATE_CHANNEL:=stable}"
       UPDATE_HEALTH_URL=${UPDATE_HEALTH_URL-}
-      . "$1"; . "$2"' sh "$T/lib.sh" "$T/tail.sh" < /dev/null 2>&1)
+      . "$1"; . "$3"; . "$2"' sh "$T/lib.sh" "$T/tail.sh" "$T/i18n.sh" < /dev/null 2>&1)
   RC=$?
   set -e
 }
