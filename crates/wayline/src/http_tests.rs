@@ -1790,3 +1790,21 @@ fn obs_005_no_series_is_written_twice_after_a_shrinking_reload() {
         "{text}"
     );
 }
+
+/// REQ: CLU-009 (ADR-233) — `wayline_cluster_site_empty` is 1 only while the variable is empty.
+#[test]
+fn clu_009_the_site_fallback_is_a_metric() {
+    use wayline_config::SiteEnv;
+    let text = |env: SiteEnv| {
+        let mut w = PromWriter::new();
+        render_site_env(&mut w, env);
+        w.finish()
+    };
+    assert!(text(SiteEnv::default()).contains("wayline_cluster_site_empty 0"));
+    let empty = SiteEnv::from_vars([("WAYLINE_CLUSTER_SITE", "")]);
+    assert!(text(empty).contains("wayline_cluster_site_empty 1"));
+    assert!(
+        render(&sources()).contains("wayline_cluster_site_empty "),
+        "rendered with the rest"
+    );
+}

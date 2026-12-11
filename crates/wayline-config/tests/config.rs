@@ -2646,3 +2646,55 @@ match = ["aa:bb:cc:dd:ee:01"]
         "{errs:?}"
     );
 }
+
+/// REQ: CLU-009 (ADR-233) — an empty (or blank) `WAYLINE_CLUSTER_SITE` keeps the file's site,
+/// with a warning; a site that isn't empty is applied.
+#[test]
+fn clu_009_empty_site_variable_keeps_the_configured_site() {
+    for empty in ["", "  "] {
+        let loaded = Loader::new()
+            .toml_str("test.toml", "[cluster]\nsite = \"edge\"\n")
+            .env([("WAYLINE_CLUSTER_SITE", empty)])
+            .load()
+            .unwrap();
+        assert_eq!(loaded.config.cluster.site.as_str(), "edge", "{empty:?}");
+        assert!(
+            loaded
+                .warnings
+                .iter()
+                .any(|w| w.contains("WAYLINE_CLUSTER_SITE is empty")),
+            "{:?}",
+            loaded.warnings
+        );
+    }
+    let loaded = Loader::new()
+        .toml_str("test.toml", "[cluster]\nsite = \"edge\"\n")
+        .env([("WAYLINE_CLUSTER_SITE", "space")])
+        .load()
+        .unwrap();
+    assert_eq!(loaded.config.cluster.site.as_str(), "space");
+    assert!(
+        !loaded
+            .warnings
+            .iter()
+            .any(|w| w.contains("WAYLINE_CLUSTER_SITE")),
+        "{:?}",
+        loaded.warnings
+    );
+}
+
+/// REQ: CLU-009 (ADR-233) — `SiteEnv` from the variables.
+#[test]
+fn clu_009_site_env_reads_the_variables() {
+    use wayline_config::SiteEnv;
+    let none: [(&str, &str); 0] = [];
+    let s = SiteEnv::from_vars(none);
+    assert_eq!(s, SiteEnv::default());
+    assert!(!s.fell_back(), "nothing asked: nothing to say");
+
+    let s = SiteEnv::from_vars([("WAYLINE_CLUSTER_SITE", "space")]);
+    assert!(s.set && !s.empty && !s.fell_back());
+
+    let s = SiteEnv::from_vars([("WAYLINE_CLUSTER_SITE", " ")]);
+    assert!(!s.set && s.empty && s.fell_back());
+}
