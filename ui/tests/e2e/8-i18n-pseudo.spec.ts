@@ -264,6 +264,9 @@ test('api_012 pseudo locale leaves no literal text: settings', async ({ page }) 
   await page.getByTestId('support-preview').click();
   await expect(page.getByTestId('support-manifest')).toBeVisible();
   expect(await leftovers(page), 'the support package preview').toEqual([]);
+  // API-007 — the backup card has a tab of its own (and the tab strip shows its label).
+  await open(page, '/settings?tab=backup', '[data-testid="backup-tab"]');
+  expect(await leftovers(page), 'the Backup & restore tab').toEqual([]);
   await open(page, '/settings?tab=users', '[data-testid="wall-displays"]');
   await page.getByTestId('display-name').fill('i18n pseudo');
   await page.getByTestId('display-create').click();

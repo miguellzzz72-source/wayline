@@ -39,6 +39,7 @@ const PAGES: [string, string, string][] = [
   ['Settings: system', '/settings?tab=system', '[data-testid="support-package"]'],
   ['Settings: query handling', '/settings?tab=queries', 'h1'],
   ['Settings: cluster', '/settings?tab=cluster', 'h1'],
+  ['Settings: backup', '/settings?tab=backup', '[data-testid="backup-tab"]'],
   ['Wall display', '/wall', '[data-testid="wall-area"]'],
 ];
 
