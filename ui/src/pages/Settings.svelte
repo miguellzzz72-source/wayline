@@ -73,6 +73,13 @@
     { key: 'clients', label: t('Devices'), type: 'lines', placeholder: '192.168.1.10\n10.20.0.0/24',
       help: t('Addresses or networks, one per line (a monitoring host, say).') },
   ];
+  // REQ: API-015 (T48.1) — the fields of `[reverse_dns]`.
+  const reverseDnsFields: Field[] = [
+    { key: 'enabled', label: t('Name devices from reverse DNS'), type: 'bool', initial: false,
+      help: t('A device with no other name (none you gave it, no DHCP or mDNS name) is named by the PTR record of its address, looked up like any other question: names on this network first, then forwarded domains and stub zones, then the upstreams.') },
+    { key: 'networks', label: t('Only these networks'), type: 'lines', placeholder: '10.20.0.0/16\n192.168.1.0/24',
+      help: t("Addresses or networks, one per line. Empty: every device. List the networks your own reverse zones cover, so other devices' addresses never reach the upstreams.") },
+  ];
   // REQ: OBS-024 (T13.1) — the fields of `[simulate]`.
   const simulateFields: Field[] = [
     { key: 'enabled', label: t('Allow change simulations'), type: 'bool', initial: true,
@@ -1106,6 +1113,17 @@
       }} />
     <p class="muted small">
       <T ctx="settings" msg={'Their queries are still answered and still counted in <metrics/>, but left out of the query log, the live view, the dashboard and top lists, anomalies, and exports, on every node. Queries logged before stay.'} {metrics} /><HelpButton id="exclusions" />
+    </p>
+    <!-- REQ: API-015 (T48.1) — device names from reverse DNS. -->
+    <ConfigEditor kind="reverse_dns" path="reverse-dns" singleton title={t('Device names from reverse DNS')} noun={t('reverse-DNS settings')} fields={reverseDnsFields}
+      help="reverse-dns"
+      summary={(d) => {
+        const n = Array.isArray(d.networks) ? (d.networks as unknown[]).length : 0;
+        if (d.enabled !== true) return t('off');
+        return n === 0 ? t('on: every device') : t('on: {n} networks', { n });
+      }} />
+    <p class="muted small">
+      {t('Looked up in the background, like any other question: a name appears a moment after the device is first shown. It only names a device; it never puts it in a group.')}<HelpButton id="reverse-dns" />
     </p>
     <!-- REQ: OBS-024 (T13.1) — change simulation's switches and bounds. -->
     <ConfigEditor kind="simulate" path="simulate-settings" singleton title={t('Change simulation')} noun={t('simulation settings')} fields={simulateFields}
