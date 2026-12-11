@@ -3586,6 +3586,46 @@
             }
           }
         }
+      },
+      "post": {
+        "tags": [
+          "config"
+        ],
+        "summary": "Push a DHCP server's leases.",
+        "description": "Replaces everything `source` pushed before with `leases` (so ended leases drop out; an empty\nlist clears the source) and names those devices in the query log and the clients list, below\nthe routers Wayline reads itself. A source that stays silent for an hour is forgotten, so\npush on every lease event and at least every 15 minutes. Held on the node that gets the push\n(not copied to other nodes). Needs the operator role; audit-logged as `dhcp.push`.",
+        "operationId": "push",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DhcpLeasePush"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "What was kept.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DhcpLeasePushed"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "A bad source name, MAC, address, or host name, or too many leases.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
       }
     },
     "/api/v1/displays": {
@@ -13799,6 +13839,84 @@
           "source": {
             "type": "string",
             "description": "`router` (read from a `[[router]]`) or `mdns` (the name the device announces,\n`[clients] mdns`; no MAC)."
+          }
+        }
+      },
+      "DhcpLeaseIn": {
+        "type": "object",
+        "description": "One lease of a pushed set (`POST /api/v1/dhcp/leases`).",
+        "required": [
+          "mac",
+          "ip"
+        ],
+        "properties": {
+          "expiresUnixSeconds": {
+            "type": "integer",
+            "format": "int64",
+            "description": "When the lease ends (Unix seconds; 0 or left out when unknown). An ended one is skipped.",
+            "minimum": 0
+          },
+          "hostname": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Its host name; empty or `*` (dnsmasq's \"none\") means it has none."
+          },
+          "ip": {
+            "type": "string",
+            "description": "Its IPv4 address."
+          },
+          "mac": {
+            "type": "string",
+            "description": "The device's MAC (`aa:bb:cc:dd:ee:ff` or `aa-bb-..`)."
+          }
+        },
+        "additionalProperties": false
+      },
+      "DhcpLeasePush": {
+        "type": "object",
+        "description": "The leases one DHCP server holds, pushed from another host (REQ: T8.2, issue 150).",
+        "required": [
+          "source",
+          "leases"
+        ],
+        "properties": {
+          "leases": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/DhcpLeaseIn"
+            },
+            "description": "All the server's current leases (at most 4,096); an empty list clears the source."
+          },
+          "source": {
+            "type": "string",
+            "description": "Who pushes: 1 to 64 of letters, digits, `.`, `_`, `-` (for example `dnsmasq-main`). Each\npush replaces everything this source pushed before."
+          }
+        },
+        "additionalProperties": false
+      },
+      "DhcpLeasePushed": {
+        "type": "object",
+        "description": "What a lease push kept.",
+        "required": [
+          "source",
+          "accepted",
+          "skippedExpired"
+        ],
+        "properties": {
+          "accepted": {
+            "type": "integer",
+            "description": "Leases now held for the source.",
+            "minimum": 0
+          },
+          "skippedExpired": {
+            "type": "integer",
+            "description": "Leases left out because they had already ended.",
+            "minimum": 0
+          },
+          "source": {
+            "type": "string"
           }
         }
       },
