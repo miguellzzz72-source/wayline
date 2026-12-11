@@ -2192,6 +2192,18 @@ test('api_012 pseudo locale leaves no literal text: settings, the system tab wit
     await reopen(page, '[data-testid="updates"]');
     expect(await leftovers(page), name).toEqual([]);
   }
+  // A list that needs pages (OBS-033): 30 changes, 25 a page: the controls, the second page, a page of 50.
+  const longer = changes;
+  changes = { items: Array.from({ length: 30 }, (_, i) => ({ actor: 'admin', kind: 'config.applied', node: 'lab', summary: `Configuration version ${70 - i} applied`, t: T0, tUnixMs: (NOW - 60 * i) * 1000 })), truncated: false };
+  await reopen(page, '[data-testid="changes-pager"]');
+  expect(await leftovers(page), 'thirty changes: the first page and its controls').toEqual([]);
+  await page.getByTestId('changes-next').click();
+  await expect(page.getByTestId('changes-range')).toBeVisible();
+  expect(await leftovers(page), 'the second page').toEqual([]);
+  await page.getByTestId('changes-size').selectOption('50');
+  expect(await leftovers(page), 'a page of 50: one page, all of them').toEqual([]);
+  changes = longer;
+  await reopen(page, '[data-testid="changes-list"] table');
   // The changes: filtered by kind and by text, with nothing that matches, and none at all.
   await page.getByTestId('changes-list').locator('select').selectOption('note');
   await page.getByTestId('changes-list').locator('input[type="search"]').fill('zzzz');

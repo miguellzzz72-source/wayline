@@ -455,6 +455,24 @@
       return !q || `${a.summary} ${a.actor ?? ''} ${a.node ?? ''}`.toLowerCase().includes(q);
     }),
   );
+  // REQ: OBS-033 — the list is paged (25, 50 or 100 rows) so 200 lines do not fill the page. The poll replaces the
+  // list and never the page; a list that shrank leaves the page on its last one (`changeAt`, which is also written
+  // back). A new filter or page size starts again at the first page. The Node column is decided over the whole
+  // filtered list, not the page, so it does not come and go between pages.
+  const CHANGE_SIZES = [25, 50, 100];
+  let changeSize = $state(CHANGE_SIZES[0]);
+  let changePage = $state(0);
+  $effect(() => {
+    void [changeKind, changeText, changeSize];
+    changePage = 0;
+  });
+  const changePages = $derived(Math.ceil(shownChanges.length / changeSize));
+  const changeAt = $derived(Math.max(0, Math.min(changePage, changePages - 1)));
+  $effect(() => {
+    changePage = changeAt;
+  });
+  const changeRows = $derived(shownChanges.slice(changeAt * changeSize, (changeAt + 1) * changeSize));
+  const changeNodes = $derived(shownChanges.some((a) => a.node));
   // REQ: OBS-020 — every node's listener probes, refreshed while the tab is open.
   let probes = $state<S['ProbeResult'][] | null>(null);
   async function loadProbes() {
@@ -1015,13 +1033,13 @@
       {:else}
         <div class="table-wrap">
           <table class="compact">
-            <thead><tr><th>{t('When')}</th>{#if shownChanges.some((a) => a.node)}<th>{t('Node')}</th>{/if}<th>{t('What')}</th><th>{t('Who')}</th></tr></thead>
+            <thead><tr><th>{t('When')}</th>{#if changeNodes}<th>{t('Node')}</th>{/if}<th>{t('What')}</th><th>{t('Who')}</th></tr></thead>
             <tbody>
-              {#each shownChanges as a, i (i)}
+              {#each changeRows as a, i (i)}
                 {@const link = appLink(a.href)}
                 <tr>
                   <td class="nowrap">{dateTime(a.tUnixMs / 1000)}</td>
-                  {#if shownChanges.some((x) => x.node)}<td translate="no">{a.node ?? ''}</td>{/if}
+                  {#if changeNodes}<td translate="no">{a.node ?? ''}</td>{/if}
                   <td translate="no">{#if link}<a href={link}>{a.summary}</a>{:else}{a.summary}{/if}</td>
                   <td class="small" translate="no">{a.actor ?? a.source ?? ''}</td>
                 </tr>
@@ -1029,9 +1047,22 @@
             </tbody>
           </table>
         </div>
+        {#if shownChanges.length > CHANGE_SIZES[0]}
+          <div class="change-pager" role="group" aria-label={t('Pages of changes')} data-testid="changes-pager">
+            <label class="pill-field">
+              {t('Per page')}
+              <select bind:value={changeSize} aria-label={t('Changes per page')} data-testid="changes-size">
+                {#each CHANGE_SIZES as n (n)}<option value={n}>{num(n)}</option>{/each}
+              </select>
+            </label>
+            <button onclick={() => (changePage = changeAt - 1)} disabled={changeAt === 0} data-testid="changes-prev">{t('Previous')}</button>
+            <span class="muted small" aria-live="polite" data-testid="changes-range">{t('{from}–{to} of {total}', { from: num(changeAt * changeSize + 1), to: num(changeAt * changeSize + changeRows.length), total: num(shownChanges.length) })}</span>
+            <button onclick={() => (changePage = changeAt + 1)} disabled={changeAt >= changePages - 1} data-testid="changes-next">{t('Next')}</button>
+          </div>
+        {/if}
       {/if}
       {#if changeList?.missingNodes?.length}<p class="muted small">{t('Not answering: {nodes}.', { nodes: changeList.missingNodes.join(', ') })}</p>{/if}
-      <p class="muted small">{t('The last 200 configuration versions, builds, restarts, list refreshes, rollouts, maintenance, pauses, cache flushes, upstreams benched or recovered, and notes, from every node. Each node keeps 90 days.')}</p>
+      <p class="muted small">{t('The last 200 configuration versions, builds, restarts, list refreshes, rollouts, maintenance, pauses, cache flushes, upstreams benched or recovered, and notes, from every node. Each node keeps 90 days.')} {t('Shown {n} at a time by default.', { n: num(CHANGE_SIZES[0]) })}</p>
     </section>
     {#if info}
       <!-- REQ: OPS-004 (ADR-046) -->
@@ -1151,12 +1182,16 @@
     align-items: center;
     gap: 8px;
   }
-  .change-filters {
+  .change-filters,
+  .change-pager {
     display: flex;
     flex-wrap: wrap;
     gap: 8px 12px;
     align-items: center;
     margin-bottom: 8px;
+  }
+  .change-pager {
+    margin-top: 10px;
   }
   .cert-soon {
     color: var(--warn);
