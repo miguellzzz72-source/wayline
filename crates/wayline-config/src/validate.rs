@@ -266,6 +266,14 @@ fn routers(cfg: &Config, r: &mut Report<'_>) {
                     r.err(p.clone(), "OPNsense needs api_key_file and api_secret_file");
                 }
             }
+            crate::RouterKind::Mikrotik => {
+                if x.username.is_none() || x.password_file.is_none() {
+                    r.err(
+                        p.clone(),
+                        "MikroTik needs username and password_file (a read-only RouterOS user)",
+                    );
+                }
+            }
             crate::RouterKind::Fritzbox => {
                 fritzbox(x, i, &p, &mut fritz_networks, r);
             }
