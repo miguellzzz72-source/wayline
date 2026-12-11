@@ -1448,7 +1448,7 @@
           "pattern": "^[^\\u0000-\\u001F\\u007F-\\u009F]*$"
         },
         "listen": {
-          "description": "The cluster port (mTLS, node-to-node; REQ: CLU-001). Opened only once this node has\njoined or created a cluster (`wayline cluster init|join`). Peers dial the URLs given\nwith `--advertise`, so map this port to those.",
+          "description": "The cluster port (mTLS, node-to-node; REQ: CLU-001). Opened only once this node has\njoined or created a cluster (`wayline cluster init|join`), and never on an `ephemeral`\nmember, which only dials out. Peers dial the URLs given with `--advertise`, so map this\nport to those.",
           "type": "string",
           "default": "0.0.0.0:8443",
           "pattern": "^[^\\u0000-\\u001F\\u007F-\\u009F]*$"
