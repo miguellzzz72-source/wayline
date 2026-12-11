@@ -19,7 +19,7 @@ workspace = true
 # REQ: T8.3 — the mDNS listener socket (address and port reuse); already in the tree.
 socket2 = { version = "0.6.5", features = ["all"] }
 http = "1.5.0"
-base64 = "0.22.1"
+base64 = "0.23.1"
 wayline-git = { version = "0.7.0", path = "../wayline-git" }
 blake3 = "1.8.7"
 arc-swap = "1.9.2"
