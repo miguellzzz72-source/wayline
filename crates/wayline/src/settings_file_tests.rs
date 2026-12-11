@@ -1353,3 +1353,151 @@ fn api_014_a_toml_datetime_in_expires_is_read_as_text() {
     );
     assert!(parse(&unknown).unwrap_err().contains("bogus"), "{unknown}");
 }
+
+/// The smallest header `parse` accepts, for the tests that add entries after it.
+const MINIMAL_HEADER: &str = "[wayline_settings]\nformat = 1\ncreated = \"2026-12-10T00:00:00Z\"\nfrom = \"0.11.0\"\nkinds = []\n";
+
+/// REQ: API-014 (ADR-268, ADR-269) — the file is read once, by the configuration loader's own path,
+/// so a value the types cannot read is named by the key path it is at (the entry's table, its place
+/// in the file, and the key), not by a line and a column. A file that is not TOML at all still says
+/// where its syntax breaks, since that is found before any type is looked at.
+#[test]
+fn api_014_a_malformed_value_is_named_by_its_key_path() {
+    let cases = [
+        // The second upstream: a number where an address goes.
+        (
+            "[[upstream]]\nname = \"a\"\nurl = \"udp://10.0.0.1\"\n\n[[upstream]]\nname = \"b\"\nurl = 5\n",
+            "upstream[1].url",
+        ),
+        // A string where a list goes.
+        (
+            "[[client]]\nname = \"a\"\nmatch = [\"10.0.0.1\"]\n\n[[client]]\nname = \"b\"\nmatch = \"10.0.0.2\"\n",
+            "client[1].match",
+        ),
+        // A number where a name of an action goes.
+        (
+            "[[rule]]\nid = \"r\"\naction = 5\ndomain = \"a.example\"\n",
+            "rule[0].action",
+        ),
+        (
+            "[[forward]]\ndomain = \"a.example\"\nservers = \"10.0.0.1\"\n",
+            "forward[0].servers",
+        ),
+    ];
+    for (body, path) in cases {
+        let text = format!("{MINIMAL_HEADER}\n{body}");
+        let e = parse(&text).unwrap_err();
+        assert!(e.contains(path), "the error names {path}: {e}");
+        assert!(
+            e.starts_with("the settings file is not valid"),
+            "the error says what it is about: {e}"
+        );
+        assert!(
+            !e.contains("column"),
+            "a value the types refuse has no line and column: {e}"
+        );
+    }
+    // The header's own keys are in the path too.
+    let header = MINIMAL_HEADER.replace("kinds = []", "kinds = \"rule\"");
+    let e = parse(&header).unwrap_err();
+    assert!(e.contains("wayline_settings.kinds"), "{e}");
+
+    // A syntax error is found before any type is read, and it still names the line and column.
+    let e = parse("not toml at all [").unwrap_err();
+    assert!(e.starts_with("not a TOML file"), "{e}");
+    assert!(e.contains("line 1") && e.contains("column"), "{e}");
+}
+
+/// A rule and a mute that both end at `expires` (written as it is given, quotes or not).
+fn expiring_entries(expires: &str) -> String {
+    format!(
+        "{MINIMAL_HEADER}\n[[rule]]\nid = \"r\"\naction = \"block\"\ndomain = \"a.example\"\nexpires = {expires}\n\n[[anomaly_mute]]\nname = \"m\"\nkinds = [\"rate_spike\"]\nexpires = {expires}\n"
+    )
+}
+
+/// REQ: API-014 (ADR-268, ADR-269) — an end time written as a string and one written as a TOML
+/// date-time (no quotes) read as the same file, in a rule and in a mute, and a date-time keeps the
+/// text it was written as. The importer then checks the text as it checks any expiry.
+#[test]
+fn api_014_an_expiry_as_text_or_as_a_date_time_reads_the_same() {
+    let as_text = parse(&expiring_entries("\"2030-01-01T00:00:00Z\"")).unwrap();
+    let as_datetime = parse(&expiring_entries("2030-01-01T00:00:00Z")).unwrap();
+    assert_eq!(as_text, as_datetime);
+    let expires = |f: &SettingsFile| {
+        (
+            f.rule[0].expires.as_ref().map(ToString::to_string),
+            f.anomaly_mute[0].expires.as_ref().map(ToString::to_string),
+        )
+    };
+    let want = Some("2030-01-01T00:00:00Z".to_owned());
+    assert_eq!(expires(&as_text), (want.clone(), want));
+    // An offset and a fraction of a second, and a local time (no zone), come out as they went in.
+    for written in ["2030-01-01T10:30:00.5+02:00", "2030-01-01T10:30:00"] {
+        let f = parse(&expiring_entries(written)).unwrap();
+        let (rule, mute) = expires(&f);
+        assert_eq!(
+            (rule.as_deref(), mute.as_deref()),
+            (Some(written), Some(written)),
+            "{written}"
+        );
+    }
+}
+
+/// REQ: API-014 (ADR-268, ADR-269) — a TOML date-time is read as text in an `expires` and nowhere
+/// else. The configuration loader's reading of a table (which the file is read by) would take one for
+/// a string wherever a string goes, so the file is checked for them first; each is named by its key
+/// path, with or without a date-time in an `expires` elsewhere in the file.
+#[test]
+fn api_014_a_date_time_outside_expires_is_refused_by_its_key_path() {
+    let cases = [
+        (
+            "[[client]]\nname = 2030-01-01T00:00:00Z\nmatch = [\"10.0.0.1\"]\n",
+            "client[0].name",
+        ),
+        (
+            "[[client]]\nname = \"a\"\nmatch = [2030-01-01T00:00:00Z]\n",
+            "client[0].match[0]",
+        ),
+        (
+            "[[rule]]\nid = \"r\"\naction = \"block\"\ndomain = \"a.example\"\nnote = 2030-01-01\n",
+            "rule[0].note",
+        ),
+        (
+            "[[upstream]]\nname = \"a\"\nurl = \"udp://10.0.0.1\"\n[upstream.headers]\nk = 12:30:00\n",
+            "upstream[0].headers.k",
+        ),
+    ];
+    for (body, path) in cases {
+        let alone = format!("{MINIMAL_HEADER}\n{body}");
+        let e = parse(&alone).unwrap_err();
+        assert!(e.contains(path), "{path}: {e}");
+        assert!(e.contains("date-time"), "{e}");
+        // The same file with an `expires` date-time in a rule is refused the same way.
+        let with_expiry = format!(
+            "{alone}\n[[rule]]\nid = \"e\"\naction = \"allow\"\ndomain = \"b.example\"\nexpires = 2030-01-01T00:00:00Z\n"
+        );
+        let e = parse(&with_expiry).unwrap_err();
+        assert!(e.contains(path), "{path}: {e}");
+    }
+    // The header's own keys too.
+    let header = MINIMAL_HEADER.replace("\"2026-12-10T00:00:00Z\"", "2026-12-10T00:00:00Z");
+    let e = parse(&header).unwrap_err();
+    assert!(e.contains("wayline_settings.created"), "{e}");
+}
+
+/// REQ: API-014 (ADR-268, ADR-269) — a date-time in `expires` is no reason for a second reading: when
+/// the file also has a value the types refuse, the error is that value's, named by its key path.
+#[test]
+fn api_014_a_date_time_expiry_and_another_fault_name_the_fault() {
+    let both = expiring_entries("2030-01-01T00:00:00Z").replace("action = \"block\"", "action = 5");
+    let e = parse(&both).unwrap_err();
+    assert!(e.contains("rule[0].action"), "{e}");
+    assert!(!e.contains("expires"), "{e}");
+    // The same fault in a later entry, with the date-time in the first.
+    let later = format!(
+        "{}\n[[rule]]\nid = \"s\"\naction = \"block\"\ndomain = 7\n",
+        expiring_entries("2030-01-01T00:00:00Z")
+    );
+    let e = parse(&later).unwrap_err();
+    assert!(e.contains("rule[1].domain"), "{e}");
+}

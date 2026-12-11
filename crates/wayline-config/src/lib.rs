@@ -142,21 +142,7 @@ impl Loader {
             return Err(errors);
         }
 
-        let config: Config = match serde_path_to_error::deserialize(Value::Table(root)) {
-            Ok(c) => c,
-            Err(e) => {
-                let path = e.path().to_string();
-                let path = if path == "." {
-                    "<root>".to_owned()
-                } else {
-                    path
-                };
-                // toml appends an "in `table`" context line; the path already says that.
-                let msg = e.into_inner().to_string();
-                let msg = msg.lines().next().unwrap_or_default().trim_end();
-                return Err(vec![ConfigError::new(path, msg)]);
-            }
-        };
+        let config: Config = deserialize_table(root).map_err(|e| vec![e])?;
 
         warnings.extend(validate::validate(&config, &mut errors));
         if errors.is_empty() {
@@ -165,6 +151,28 @@ impl Loader {
             Err(errors)
         }
     }
+}
+
+/// Reads a TOML table as a `T` the way the loader reads the configuration, so an error names the key
+/// path it is at (`upstream[1].url`, `<root>` for the table itself) and a value the types cannot
+/// read is the first line of the parser's message.
+///
+/// REQ: OPS-005 — unknown keys error with their path. REQ: API-014 (ADR-269) — the settings file is
+/// read by this too, once: a second way to read the same types (`toml::from_str`, `Table::try_into`)
+/// is a second copy of every deserializer of every type in the binary.
+pub fn deserialize_table<T: serde::de::DeserializeOwned>(table: Table) -> Result<T, ConfigError> {
+    serde_path_to_error::deserialize(Value::Table(table)).map_err(|e| {
+        let path = e.path().to_string();
+        let path = if path == "." {
+            "<root>".to_owned()
+        } else {
+            path
+        };
+        // toml appends an "in `table`" context line; the path already says that.
+        let msg = e.into_inner().to_string();
+        let msg = msg.lines().next().unwrap_or_default().trim_end();
+        ConfigError::new(path, msg)
+    })
 }
 
 /// Deep-merges `over` into `base`: tables merge recursively, everything else replaces.
