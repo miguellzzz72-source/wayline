@@ -2646,3 +2646,29 @@ match = ["aa:bb:cc:dd:ee:01"]
         "{errs:?}"
     );
 }
+
+/// REQ: CLU-009. `config check` warns about a DNS listener on the cluster port's TCP port, but
+/// not on an ephemeral member that joins with `join_url`: it never opens that port.
+#[test]
+fn clu_009_no_cluster_port_clash_warning_for_an_ephemeral_member() {
+    let clash = |extra: &str| {
+        let toml = format!(
+            "[[listen]]\nproto = \"tcp\"\naddr = \"0.0.0.0:9443\"\n\
+             [cluster]\nlisten = \"0.0.0.0:9443\"\n{extra}"
+        );
+        load_str(&toml)
+            .unwrap()
+            .warnings
+            .iter()
+            .any(|w| w.contains("also uses TCP port 9443"))
+    };
+    assert!(clash(""));
+    let joins = "join_url = \"https://controller:9443\"\nbootstrap_secret_file = \"/s\"\n";
+    assert!(!clash(&format!(
+        "{joins}ephemeral = true\neligible = false\n"
+    )));
+    assert!(clash(&format!(
+        "{joins}ephemeral = true\neligible = true\n"
+    )));
+    assert!(clash("ephemeral = true\n"));
+}
