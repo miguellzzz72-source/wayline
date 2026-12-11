@@ -33,7 +33,7 @@ then suggests a name and, when a group asks for that class, a group. It never ch
   table (deduplicated, UTF-8, ≤ 48 bytes each, "Inc."/"Ltd." normalized away) — binary search by
   longest prefix (MA-M 28-bit before MA-L 24-bit). Reproducible: same CSV → same bytes (sorted,
   no timestamps). Expect ~35k entries → roughly 250–350 KiB; embed with `include_bytes!` and report
-  the compressed size in the PR against the 15 MiB image gate (OPS-001). If it pushes the image over,
+  the compressed size in the PR against the 16 MiB image gate (OPS-001). If it pushes the image over,
   drop MA-M first, then zstd-compress and decompress at start (measure cold-start cost; T10.4 is
   already tight).
 - `wayline_proto`-free: a tiny `oui` module in `crates/wayline/src/identify/oui.rs`.
@@ -166,7 +166,7 @@ device_classes = ["camera", "doorbell", "plug", "bulb", "hub", "thermostat", "va
   signatures × a few domains is trivial; the cost is gathering). Query-log fallback: ≤ 8 devices per
   pass at idle priority.
 - Memory: ≤ 1 KiB per device × 1,024 + the catalog (~50 KiB parsed) + OUI (≈300 KiB; measure).
-- Binary/image: report the delta; OPS-001's 15 MiB is the gate.
+- Binary/image: report the delta; OPS-001's 16 MiB is the gate.
 
 ## 10. Tests (map to the AC in `spec/10`)
 - Golden fixture (`crates/wayline/tests/identify.rs` + `tests/fixtures/identify/*.json`): eight

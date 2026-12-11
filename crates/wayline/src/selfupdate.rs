@@ -389,7 +389,7 @@ pub(crate) fn expected_sha256(sums: &[u8], asset: &str) -> Result<String, String
 
 pub(crate) fn sha256_hex(data: &[u8]) -> String {
     use std::fmt::Write as _;
-    let d = ring::digest::digest(&ring::digest::SHA256, data);
+    let d = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, data);
     d.as_ref()
         .iter()
         .fold(String::with_capacity(64), |mut s, b| {

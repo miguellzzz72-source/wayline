@@ -7,6 +7,7 @@ config_version = 1
 role = "all"            # all | resolver | controller
 workers = 0             # 0 = one per available core (respects cgroup CPU limits)
 data_dir = "/var/lib/wayline"
+post_quantum_key_exchange = true   # false: classic TLS key-exchange groups only (see docs/running.md)
 
 [cluster]
 name = "home"

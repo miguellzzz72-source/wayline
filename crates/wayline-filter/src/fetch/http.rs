@@ -139,7 +139,28 @@ impl Client {
         resolver: Arc<dyn Resolve>,
         extra_roots: &[CertificateDer<'static>],
     ) -> Result<Self, String> {
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        Self::with_provider(resolver, extra_roots, wayline_net::tls::process_provider())
+    }
+
+    /// REQ: FLT-004, UPS-001 (ADR-247) — [`Client::new`] with the hybrid post-quantum key exchange
+    /// on or off, whatever the process default is.
+    pub fn new_with(
+        resolver: Arc<dyn Resolve>,
+        extra_roots: &[CertificateDer<'static>],
+        post_quantum: bool,
+    ) -> Result<Self, String> {
+        Self::with_provider(
+            resolver,
+            extra_roots,
+            wayline_net::tls::crypto_provider(post_quantum),
+        )
+    }
+
+    fn with_provider(
+        resolver: Arc<dyn Resolve>,
+        extra_roots: &[CertificateDer<'static>],
+        provider: Arc<rustls::crypto::CryptoProvider>,
+    ) -> Result<Self, String> {
         let mut roots = RootCertStore::empty();
         roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
         for der in extra_roots {
@@ -228,7 +249,7 @@ impl Client {
             .map_err(|e| format!("{path}: {e}"))?
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| format!("{path}: {e}"))?;
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = wayline_net::tls::process_provider();
         let mut roots = RootCertStore::empty();
         roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
         for der in &pins {
@@ -257,7 +278,7 @@ impl Client {
     /// handshake is sound, but not the server's identity): only for the explicit
     /// `tls_insecure_skip_verify` of router integrations with self-signed consoles.
     pub fn insecure(resolver: Arc<dyn Resolve>) -> Result<Self, String> {
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = wayline_net::tls::process_provider();
         let mut cfg = ClientConfig::builder_with_provider(Arc::clone(&provider))
             .with_safe_default_protocol_versions()
             .map_err(|e| e.to_string())?
@@ -731,7 +752,7 @@ mod tests {
             params.self_signed(&key).unwrap().der().clone()
         };
         let (pinned, other) = (ca_cert(), ca_cert());
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let mut roots = RootCertStore::empty();
         roots.add(pinned.clone()).unwrap();
         let chain =
