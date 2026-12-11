@@ -12,6 +12,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use wayline_proto::{NameBuf, ResponseBuilder, parse_query, rcode, rtype, summarize};
+use wayline_upstream::health::Breaker;
 use wayline_upstream::{Endpoint, Group, Question, Strategy, Upstream};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, UdpSocket};
@@ -391,6 +392,66 @@ async fn ups_006_chaos_one_upstream_blackholed() {
         }
         assert!(results.is_empty(), "{strategy:?}: {results:?}");
     }
+}
+
+/// REQ: UPS-006, OBS-011 — what went wrong is counted by kind, not only as "failure".
+#[tokio::test]
+async fn ups_006_failure_kinds_are_counted() {
+    use wayline_upstream::health::Outcome;
+    let kind = |u: &Upstream, k: Outcome| {
+        let s = u.health.snapshot();
+        Outcome::FAILURES
+            .iter()
+            .zip(s.failures_by_kind)
+            .find(|(x, _)| **x == k)
+            .map_or(0, |(_, n)| n)
+    };
+    let bad = upstream(1, fake(Fake::ServFail).await, 1);
+    let _ = bad
+        .exchange(&question("x.example"), Duration::from_millis(400))
+        .await;
+    let dead = upstream(2, fake(Fake::Blackhole).await, 1);
+    let _ = dead
+        .exchange(&question("x.example"), Duration::from_millis(100))
+        .await;
+    assert_eq!(
+        (kind(&bad, Outcome::ServFail), kind(&bad, Outcome::Timeout)),
+        (1, 0)
+    );
+    assert_eq!(
+        (
+            kind(&dead, Outcome::Timeout),
+            kind(&dead, Outcome::ServFail)
+        ),
+        (1, 0)
+    );
+    assert_eq!(dead.health.snapshot().failures, 1);
+}
+
+/// REQ: UPS-006 — a healthy upstream that answers SERVFAIL (a broken domain a browser keeps
+/// retrying) stays in service, with its real latency; a dead one is benched after three.
+#[tokio::test]
+async fn ups_006_servfail_is_an_answer_not_a_dead_upstream() {
+    let timeout = Duration::from_millis(500);
+    let healthy = upstream(1, fake(Fake::ServFail).await, 1);
+    for _ in 0..5 {
+        let _ = healthy.exchange(&question("broken.example"), timeout).await;
+    }
+    let s = healthy.health.snapshot();
+    assert_eq!((s.failures, s.breaker), (5, Breaker::Closed));
+    assert_eq!(healthy.health.consecutive_failures(), 0);
+    assert!(
+        healthy.health.ewma().unwrap() < timeout / 2,
+        "SERVFAIL is recorded at its real latency, not the timeout: {:?}",
+        healthy.health.ewma()
+    );
+    let dead = upstream(2, fake(Fake::Blackhole).await, 1);
+    for _ in 0..3 {
+        let _ = dead
+            .exchange(&question("x.example"), Duration::from_millis(50))
+            .await;
+    }
+    assert_eq!(dead.health.snapshot().breaker, Breaker::Open);
 }
 
 /// REQ: DNS-015 (T9.9) — `ecs = "client"`: the query carries the client's /24, and a
