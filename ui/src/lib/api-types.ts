@@ -1452,10 +1452,10 @@ export interface paths {
         };
         /**
          * Devices found on the network (API-010; T8.2, T8.3).
-         * @description The DHCP clients of the routers Wayline reads (`[[router]]`: UniFi, OPNsense, FRITZ!Box), then the
-         *     names devices announce over mDNS (`[clients] mdns`), each with the name the device has in
-         *     Wayline. Wayline doesn't run a DHCP server itself (ADR-091); the path keeps its name
-         *     because these are the router's DHCP leases.
+         * @description The DHCP clients of the routers Wayline reads (`[[router]]`: UniFi, OPNsense, MikroTik,
+         *     FRITZ!Box), then the names devices announce over mDNS (`[clients] mdns`), each with the name
+         *     the device has in Wayline. Wayline doesn't run a DHCP server itself (ADR-091); the
+         *     path keeps its name because these are the router's DHCP leases.
          */
         get: operations["dhcp_leases"];
         put?: never;
@@ -2303,8 +2303,8 @@ export interface paths {
          *     console: `{"type": "unifi", "url": "https://192.168.1.1", "api_key": "…",
          *     "tls_insecure_skip_verify": true}`. `type = "fritzbox"` is taken only with a `username` and its
          *     `password` (one read without a sign-in is configuration file only). The UniFi API key, the
-         *     OPNsense key and secret, or a UniFi or FRITZ!Box password are sent as `api_key`, `api_secret`,
-         *     and `password`: Wayline writes
+         *     OPNsense key and secret, or a UniFi, MikroTik or FRITZ!Box password are sent as `api_key`,
+         *     `api_secret`, and `password`: Wayline writes
          *     each to a new file only it can read under `<data_dir>/secrets/` on this node and stores that
          *     file's path. The value itself is never stored, logged, or returned; with an `Idempotency-Key`,
          *     the record kept for a retry holds only a keyed hash of it, for a day (ADR-181). A pasted key goes only

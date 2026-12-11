@@ -191,6 +191,10 @@ pub(crate) fn paste_wording(errs: Vec<String>) -> Vec<String> {
                 "OPNsense needs a key: paste the API key and the API secret (`api_key`, `api_secret`)",
             )
             .replace(
+                "MikroTik needs username and password_file (a read-only RouterOS user)",
+                "MikroTik needs a RouterOS user: a username and its password (`password`)",
+            )
+            .replace(
                 "FRITZ!Box signs in with username and password_file, not an API key",
                 "FRITZ!Box signs in with a username and its password (`password`), not an API key",
             )
