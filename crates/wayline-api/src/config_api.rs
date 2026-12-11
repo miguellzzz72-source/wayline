@@ -791,8 +791,10 @@ async fn group_guard(
 /// `{"type": "ntfy", "url": "https://ntfy.sh/my-topic"}`, or for email
 /// `{"type": "email", "url": "smtp://smtp.gmail.com:587", "from": "me@gmail.com", "to":
 /// ["me@gmail.com"], "username": "me@gmail.com", "password_file": "/run/secrets/smtp"}`.
-/// Secrets stay in files on the node (`token_file`, `password_file`): only the path is sent.
-/// A destination that names either file, before or after the change, is added or changed only
+/// For Telegram: `{"type": "telegram", "chat_id": "-1001234567890", "bot_token_file":
+/// "/run/secrets/telegram-bot-token"}`.
+/// Secrets stay in files on the node (`token_file`, `password_file`, `bot_token_file`): only the
+/// path is sent. A destination that names such a file, before or after the change, is added or changed only
 /// by an administrator (an admin's sign-in or API token; agent tokens can't); without one, or to
 /// delete one, the operator role is enough. The file is an absolute path under `/run/secrets/`,
 /// `/etc/wayline-secrets/` or the data directory's `secrets/` folder (not
@@ -804,7 +806,7 @@ async fn group_guard(
     request_body = Object,
     responses(
         (status = 200, body = ConfigChange, description = "Applied (or, with dryRun, what would change)."),
-        (status = 403, body = Problem, description = "The destination names a credential file (`token_file`, `password_file`), before or after the change, and the caller isn't an administrator."),
+        (status = 403, body = Problem, description = "The destination names a credential file (`token_file`, `password_file`, `bot_token_file`), before or after the change, and the caller isn't an administrator."),
         (status = 412, body = Problem, description = "The configuration changed since the If-Match version: re-read it and retry."),
         (status = 422, body = Problem, description = "A field is wrong, or the configuration wouldn't be valid: problem+json says which."),
         (status = 409, body = Problem, description = "The Idempotency-Key was used for another request, or its first request is still running (`change_in_progress`, with `Retry-After`: retry shortly for its answer)."),
