@@ -23,6 +23,7 @@
     <li><a href="#name">Name your devices</a></li>
     <li><a href="#client-id-devices">Devices recognized by client ID</a></li>
     <li><a href="#router">Names from your router and mDNS</a></li>
+    <li><a href="#reverse-dns">Names from reverse DNS</a></li>
     <li><a href="#identify">What is this device?</a></li>
     <li><a href="#local">Names on your network</a></li>
     <li><a href="#answers">Per-group answers</a></li>
@@ -238,11 +239,46 @@ tls_ca = "/etc/wayline/mikrotik-ca.crt"   # the CA that signed the www-ssl certi
 mdns = true</code></pre>
   <ul>
     <li>Listen only: Wayline never sends mDNS, and it shares port 5353 with avahi. It needs to hear the LAN: a native install, the Docker Compose bundle, or a pod with host networking. Changing it needs a restart.</li>
-    <li><b>Which name wins:</b> the name you gave, then the router's, then mDNS.</li>
+    <li><b>Which name wins:</b> the name you gave, then the router's, then mDNS, then <a href="#reverse-dns">reverse DNS</a> when it's on.</li>
     <li><b>In a cluster</b>, one node reading the router (or hearing mDNS) is enough: every node uses the names the others know, so resolver pods name devices the same way the primary does.</li>
     <li><b>Clients → Discovered</b> lists every device a router or mDNS found; naming one from there suggests the name it gave. <code>GET /api/v1/dhcp/leases</code> lists them too.</li>
   </ul>
   <p class="muted">Details: <a href="https://github.com/miguellzzz72-source/wayline/blob/main/docs/running.md#names-from-your-router-unifi-opnsense-mikrotik-fritzbox">Names from your router</a> and <a href="https://github.com/miguellzzz72-source/wayline/blob/main/docs/running.md#names-devices-announce-mdns">Names devices announce</a>.</p>
+</section>
+
+<section id="reverse-dns">
+  <h2>Names from reverse DNS</h2>
+  <p>If your network already names its devices in reverse DNS (an Active Directory or BIND server with PTR records for its DHCP clients), Wayline can name each device that has no other name by the PTR record of its address: <code>pc12.corp.example</code> instead of <code>10.20.4.12</code>.</p>
+  <div class="tabs">
+    <div role="tablist" aria-label="Ways to turn on names from reverse DNS">
+      <button role="tab" type="button">Web UI</button>
+      <button role="tab" type="button">Config file</button>
+      <button role="tab" type="button">API</button>
+    </div>
+    <div class="panel" id="reverse-dns-ui"><h3>Web UI</h3>
+      <ol class="guide">
+        <li>Open <b>Settings → Query handling → Device names from reverse DNS</b> and choose <b>Edit</b>.</li>
+        <li>Turn on <b>Name devices from reverse DNS</b>, and under <b>Only these networks</b> list the networks your reverse zones cover, one per line (empty: every device).</li>
+        <li><b>Save</b>. No restart is needed.</li>
+      </ol>
+    </div>
+    <div class="panel" id="reverse-dns-file"><h3>Config file</h3>
+<pre><code>[reverse_dns]
+enabled = true
+networks = ["10.20.0.0/16"]   # empty: every device</code></pre>
+    </div>
+    <div class="panel" id="reverse-dns-api"><h3>API</h3>
+<pre><code>PUT /api/v1/reverse-dns/default?dryRun=true
+{"enabled": true, "networks": ["10.20.0.0/16"]}</code></pre>
+      <p><code>DELETE</code> goes back to the config file's. Agents use the MCP tool <code>plan_set_reverse_dns</code> with the <code>config:write:reverse_dns</code> scope.</p>
+    </div>
+  </div>
+  <ul>
+    <li><b>Asked like any other question:</b> names on your network first, then <a href="guide-encrypted.html#routes">domains sent to other servers</a> and <a href="guide-encrypted.html#stub">stub zones</a>, then the upstreams. A private address goes only to your own names or routes, never to the upstreams; list your own networks, and no other device's address leaves either.</li>
+    <li><b>In the background:</b> an address is looked up when something shows it (the query log, the live view, top lists), so its name appears a moment later. Names are kept for an hour to a day.</li>
+    <li><b>Only a name:</b> it never puts a device in a group or applies its rules, since whoever controls the PTR record chooses it. A name you give a device, or one from DHCP or mDNS, wins.</li>
+  </ul>
+  <p class="muted">Details: <a href="https://github.com/miguellzzz72-source/wayline/blob/main/docs/running.md#names-from-reverse-dns">Names from reverse DNS</a>.</p>
 </section>
 
 <section id="identify">

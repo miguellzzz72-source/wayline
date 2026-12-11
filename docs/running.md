@@ -1583,7 +1583,7 @@ Wayline reads your router's client list so devices show up by name. For a device
 
 - Read every `interval_secs` (300 by default), and at least every 10 minutes while a device is named by its MAC. A router that doesn't answer keeps its last list and is asked again after 15 seconds (a FRITZ!Box that fails inside its host list, or after the password was sent, and a MikroTik router that refuses a read, wait 15, 30, 60 and 120 seconds, then every 240). After 15 minutes without an answer, its list still names devices but no longer recognizes them by MAC.
 - A router's list recognizes devices at IPv4 addresses only for now (a device's IPv6 queries are recognized by MAC only through the kernel's NDP table). A router gives an address and a MAC: a host name never recognizes a device.
-- Names you give devices win, then the router's, then mDNS.
+- Names you give devices win, then the router's, then mDNS, then [reverse DNS](#names-from-reverse-dns) when it's on.
 - The configuration check warns about every router read over plain `http://`, whatever its type: keep the route to such a router private (your LAN or a VPN).
 - In a Mesh, point a FRITZ!Box entry at the Mesh Master.
 - Before going back to an earlier version, remove the FRITZ!Box entry: an older node doesn't start with it in its own file, and an older replica takes no further shared change until it is upgraded.
@@ -1731,9 +1731,25 @@ mdns = true
 ```
 - Listen only: Wayline never sends mDNS. It shares port 5353 with avahi or the system's responder.
 - It has to hear the LAN: a native install, the Docker Compose bundle, or a pod with host networking. In a bridge or pod network nothing arrives.
-- Names you give devices win, then the routers' DHCP leases, then mDNS. Names are lowercase, as mDNS compares them. At most 4096 devices are remembered (until a restart).
+- Names you give devices win, then the routers' DHCP leases, then mDNS, then [reverse DNS](#names-from-reverse-dns) when it's on. Names are lowercase, as mDNS compares them. At most 4096 devices are remembered (until a restart).
 - `GET /api/v1/dhcp/leases` lists them with `source = mdns` (no MAC), and **Clients → Discovered** shows every device found by a router or mDNS. Naming one from there (or from any address in the UI) suggests the name it gave.
 - Changing it needs a restart.
+
+### Names from reverse DNS
+Where your network already keeps reverse DNS for its devices (an Active Directory or BIND server with PTR records for its DHCP clients), Wayline can name each device by the PTR record of its address:
+```toml
+[reverse_dns]
+enabled = true
+networks = ["10.20.0.0/16"]   # only these addresses are looked up; empty: every device
+```
+- It fills in only devices with no other name: a name you give a device wins, then the routers' DHCP names, then mDNS, then the names the other nodes know, then reverse DNS. IPv6 addresses are looked up too. The name is shown as the PTR record has it, without the final dot (`pc12.corp.example`).
+- Each name is asked like any other question, as the node itself (the `default` group): local names and zones first, then the routes (forwarded domains and [stub zones](#stub-zones-the-zones-own-servers)), then the upstreams. With `[special] private_ptr_nxdomain` on (the default), a private address (RFC 6303) goes only to a local name or a route, never to the upstreams. List in `networks` the networks your own reverse zones cover, and no other device's address leaves your network either.
+- In the background, never on the DNS path: an address without a name is looked up when something shows it (the query log, the live view, top lists, a device's page), at most 20 a second, so its name appears a moment later. A name is kept for its TTL, at least an hour and at most a day; an address with no PTR record is asked again after an hour, and one whose lookup failed after five minutes. Up to 10,000 addresses are remembered (until a restart).
+- The lookups aren't in the query log or the statistics; their answers are cached like any other.
+- A name from reverse DNS only names a device: it never puts it in a group or applies a device's rules, since whoever controls the PTR record chooses it.
+- Each node looks up the addresses it shows. The setting is shared, so every node names a device the same way.
+- From the UI: **Settings → Query handling → Device names from reverse DNS**. Through the API: `PUT /api/v1/reverse-dns/default` with `{"enabled": true, "networks": ["10.20.0.0/16"]}`, and `DELETE` to go back to the config file's (agents: `plan_set_reverse_dns`, with the `config:write:reverse_dns` scope). No restart is needed.
+- In a cluster, upgrade the replicas before the primary, as always: an earlier version doesn't know `[reverse_dns]`.
 
 ### Naming devices in the UI
 The Clients page's **Last hour** tab lists every address that asked in the last hour, busiest first, with every node's queries added up. It moves with the clock in 5-minute steps rather than starting again on the hour, so at 10:02 it still shows what asked at 9:30; it always covers the full hour (60 to 65 minutes back). Its counts are exact. A node that doesn't answer (one still on an older version during an upgrade) is named above the list, as its clients aren't in it. (The API: `GET /api/v1/stats/top?kind=clients&hour=rolling`, optionally with `group`.)
