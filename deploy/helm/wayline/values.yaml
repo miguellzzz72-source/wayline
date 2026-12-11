@@ -3,12 +3,12 @@
 # Shape.
 # - `allInOne`: one StatefulSet (resolver, API, UI, query log).
 # - `scaled` (CLU-009): that StatefulSet becomes the cluster's controller (primary, with the
-#   volume), plus `resolvers.replicas` resolver pods. The pods join the controller
-#   automatically with a generated Secret, take its configuration and lists, ship their query
-#   log to it, and come and go freely (ephemeral members). DNS is spread over every pod; the
-#   UI and API stay on the controller. A node outside Kubernetes (a Pi) can join too: see
-#   `cluster.advertise`.
-# - `daemonSet` (host-network resolvers) comes later.
+#   volume), plus `resolvers.replicas` resolver pods, or one resolver pod on every node with
+#   `resolvers.kind: DaemonSet`. The pods join the controller automatically with a generated
+#   Secret, take its configuration and lists, ship their query log to it, and come and go
+#   freely (ephemeral members). DNS is spread over every pod; the UI and API stay on the
+#   controller. A node outside Kubernetes (a Pi) can join too: see `cluster.advertise`.
+#   The top-level `hostNetwork` is refused with `mode: scaled`.
 mode: allInOne
 
 # REQ: CLU-009 — clustering (mode: scaled).
@@ -51,6 +51,12 @@ cluster:
     history: 20
 
 resolvers:
+  # `Deployment`: `replicas` pods placed by the scheduler.
+  # `DaemonSet`: one pod on every node that `nodeSelector`, `affinity` and `tolerations` allow.
+  # Changing it on an installed release replaces the object: until the new pods have joined,
+  # only the controller answers DNS.
+  kind: Deployment
+  # How many resolver pods the Deployment runs. Not used with `kind: DaemonSet`.
   replicas: 2
   # Seconds the controller keeps a resolver pod it no longer hears from.
   ephemeralTtlSeconds: 600
@@ -78,7 +84,8 @@ resolvers:
   podAnnotations: {}
   nodeSelector: {}
   tolerations: []
-  # e.g. spread the pods: podAntiAffinity on app.kubernetes.io/component: resolver
+  # e.g. spread a Deployment's pods: podAntiAffinity on app.kubernetes.io/component: resolver.
+  # Not a required one with a DaemonSet: its rollout's new pod would never be scheduled.
   affinity: {}
 
 image:
