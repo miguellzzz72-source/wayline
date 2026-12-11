@@ -49,6 +49,7 @@ mod privacy;
 mod probes;
 mod qlog_cli;
 mod random_source;
+mod rdns;
 mod readiness;
 mod records;
 mod replay;

@@ -636,6 +636,68 @@ async fn api_010_client_id_device_reads_work_or_refuse_with_the_reason() {
     assert_eq!(v["items"][0]["count"], 3, "{v}");
 }
 
+// REQ: API-015 (T48.1, ADR-269) — a reverse-DNS name comes last: a configured device and a router's
+// DHCP name win, an address outside `[reverse_dns] networks` is never named or asked for, IPv6
+// addresses are named too, and turning it off hides the names at once.
+#[tokio::test]
+async fn api_015_reverse_dns_names_only_devices_without_another_name() {
+    let n = node(&format!(
+        "{BASE}[reverse_dns]\nenabled = true\nnetworks = [\"10.0.0.0/24\", \"fd00::/8\"]\n"
+    ));
+    let names = &n.src.pipeline.reverse_names;
+    let ip = |s: &str| s.parse::<std::net::IpAddr>().unwrap();
+    for (a, name) in [
+        ("10.0.0.20", "tv-ptr.corp.example"),
+        ("10.0.0.31", "desk-ptr.corp.example"),
+        ("10.0.0.32", "pc32.corp.example"),
+        ("fd00::32", "pc32-v6.corp.example"),
+        ("10.9.0.1", "outside.corp.example"),
+    ] {
+        names.store(ip(a), Some((Some(name.into()), 3600)));
+    }
+    let mut leases = crate::devices::Leases::default();
+    leases.insert(
+        Ipv4Addr::new(10, 0, 0, 31),
+        crate::devices::Lease {
+            mac: String::new(),
+            ip: Ipv4Addr::new(10, 0, 0, 31),
+            hostname: Some("desk".into()),
+            expires: 0,
+            offline: false,
+            unsure: false,
+            stale: false,
+        },
+    );
+    n.src
+        .pipeline
+        .router_leases
+        .store(std::sync::Arc::new(leases));
+    let shown = |a: &str| {
+        let ip = match ip(a) {
+            std::net::IpAddr::V4(v4) => v4.to_ipv6_mapped(),
+            std::net::IpAddr::V6(v6) => v6,
+        };
+        super::device_name(&n.src, ip.octets())
+    };
+    assert_eq!(
+        shown("10.0.0.20").as_deref(),
+        Some("tv"),
+        "a configured device wins"
+    );
+    assert_eq!(
+        shown("10.0.0.31").as_deref(),
+        Some("desk"),
+        "the router's name wins"
+    );
+    assert_eq!(shown("10.0.0.32").as_deref(), Some("pc32.corp.example"));
+    assert_eq!(shown("fd00::32").as_deref(), Some("pc32-v6.corp.example"));
+    assert_eq!(shown("10.9.0.1"), None, "outside the networks");
+    let mut off = (**n.src.config.load()).clone();
+    off.reverse_dns.enabled = false;
+    n.src.config.store(std::sync::Arc::new(off));
+    assert_eq!(shown("10.0.0.32"), None, "turned off");
+}
+
 // REQ: API-010, OBS-001 (ADR-218, condition 8) — the analytics name a client-ID key by its device
 // and the device's own groups, and look nothing up by it; the query log's and the tail's naming of
 // a transport address (`device_name`) never names one (a source inside the prefix, counted as the

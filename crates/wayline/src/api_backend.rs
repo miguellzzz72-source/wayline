@@ -126,30 +126,40 @@ pub(crate) fn device_name(src: &Sources, ip: [u8; 16]) -> Option<String> {
             .get(ip)
             .map(|h| h.workload.text.to_string());
     }
-    clients.client(id).map(|c| c.name.to_string()).or_else(|| {
-        // REQ: T8.2 — an unnamed device is called by the name its router's DHCP knows.
-        let IpAddr::V4(v4) = ip else { return None };
-        src.pipeline
-            .router_leases
-            .load()
-            .get(&v4)
-            .and_then(|l| l.hostname.clone())
-            // REQ: T8.3 — then what the device announces over mDNS.
-            .or_else(|| {
-                src.pipeline
-                    .mdns_names
-                    .load()
-                    .get(&v4)
-                    .and_then(|l| l.hostname.clone())
-            })
-            // REQ: CLU-002 (ADR-125) — then what the other nodes' routers and mDNS know.
-            .or_else(|| {
-                let peers = src.pipeline.peer_names.load();
-                [&peers.routers, &peers.mdns]
-                    .into_iter()
-                    .find_map(|t| t.get(&v4).and_then(|l| l.hostname.clone()))
-            })
-    })
+    clients
+        .client(id)
+        .map(|c| c.name.to_string())
+        .or_else(|| {
+            // REQ: T8.2 — an unnamed device is called by the name its router's DHCP knows.
+            let IpAddr::V4(v4) = ip else { return None };
+            src.pipeline
+                .router_leases
+                .load()
+                .get(&v4)
+                .and_then(|l| l.hostname.clone())
+                // REQ: T8.3 — then what the device announces over mDNS.
+                .or_else(|| {
+                    src.pipeline
+                        .mdns_names
+                        .load()
+                        .get(&v4)
+                        .and_then(|l| l.hostname.clone())
+                })
+                // REQ: CLU-002 (ADR-125) — then what the other nodes' routers and mDNS know.
+                .or_else(|| {
+                    let peers = src.pipeline.peer_names.load();
+                    [&peers.routers, &peers.mdns]
+                        .into_iter()
+                        .find_map(|t| t.get(&v4).and_then(|l| l.hostname.clone()))
+                })
+        })
+        // REQ: API-015 (T48.1) — last, the address's reverse-DNS name (IPv6 too), when
+        // `[reverse_dns]` covers it; an address without one yet is looked up in the background.
+        .or_else(|| {
+            src.pipeline
+                .reverse_names
+                .name(ip, &src.config.load().reverse_dns)
+        })
 }
 
 /// REQ: OBS-001, API-010 (ADR-218) — an analytics client as the API shows it: a client-ID device's
@@ -4168,6 +4178,21 @@ impl Backend for ApiBackend {
                 credentials: None,
             });
         }
+        // REQ: API-015 (T48.1) — likewise, device names from reverse DNS.
+        if want("reverse_dns") {
+            out.push(wayline_api::model::ConfigEntry {
+                kind: "reverse_dns".to_owned(),
+                name: "default".to_owned(),
+                source: if e.reverse_dns.is_some() {
+                    "override"
+                } else {
+                    "file"
+                }
+                .to_owned(),
+                definition: serde_json::to_value(&cfg.reverse_dns).ok(),
+                credentials: None,
+            });
+        }
         // REQ: FLT-010 (T9.7)
         if want("schedule") {
             rows(
@@ -5595,6 +5620,7 @@ fn kind_name(k: ManagedKind) -> &'static str {
         ManagedKind::RateLimit => crate::managed::RATELIMIT,
         ManagedKind::Exclusions => crate::managed::EXCLUSIONS,
         ManagedKind::Simulate => crate::managed::SIMULATE,
+        ManagedKind::ReverseDns => crate::managed::REVERSE_DNS,
         ManagedKind::Rollout => crate::managed::ROLLOUT,
         ManagedKind::KubernetesMap => crate::managed::KUBERNETES_MAP,
         ManagedKind::Router => crate::managed::ROUTER,
@@ -6141,6 +6167,15 @@ fn forward_of(v: &serde_json::Value, name: &str) -> Result<crate::managed::Forwa
 
 /// AGT-002 impact of a local-name or forward change: recent queries for the name (or names
 /// under the domain), and a sentence.
+/// REQ: API-015 (T48.1) — what setting (`set`) or reverting `[reverse_dns]` does.
+fn reverse_dns_impact(set: bool) -> String {
+    if set {
+        "Applies on every node at once: while it's on, devices without another name are named from reverse DNS as they are shown. DNS answers don't change.".into()
+    } else {
+        "The config file's reverse-DNS settings (or the default: off) apply again.".into()
+    }
+}
+
 fn managed_impact(src: &Sources, kind: ManagedKind, name: &str, setting: bool) -> (u64, String) {
     let agg = src.pipeline.telemetry.aggregates();
     let under = format!(".{name}");
@@ -6215,6 +6250,7 @@ fn managed_impact(src: &Sources, kind: ManagedKind, name: &str, setting: bool) -
         (ManagedKind::Simulate, false) => {
             "The config file's simulation settings (or the defaults) apply again to the next simulation.".into()
         }
+        (ManagedKind::ReverseDns, set) => reverse_dns_impact(set),
         (ManagedKind::Rollout, true) => {
             "Applies to the next change, on every node; this change itself is published at once, not staged.".into()
         }
@@ -6343,6 +6379,7 @@ fn plan_managed_with(
         ManagedKind::RateLimit
             | ManagedKind::Exclusions
             | ManagedKind::Simulate
+            | ManagedKind::ReverseDns
             | ManagedKind::Rollout
             | ManagedKind::ListenInterfaces
             | ManagedKind::OutboundProxy
@@ -6576,6 +6613,7 @@ fn singleton_section(kind: ManagedKind, cfg: &wayline_config::Config) -> serde_j
     match kind {
         ManagedKind::Exclusions => serde_json::to_value(&cfg.exclusions),
         ManagedKind::Simulate => serde_json::to_value(&cfg.simulate),
+        ManagedKind::ReverseDns => serde_json::to_value(&cfg.reverse_dns),
         ManagedKind::Rollout => serde_json::to_value(&cfg.cluster.rollout),
         ManagedKind::ListenInterfaces => {
             serde_json::to_value(crate::managed::effective_listen_interfaces(cfg))
@@ -6591,6 +6629,7 @@ fn singleton_noun(kind: ManagedKind) -> &'static str {
     match kind {
         ManagedKind::Exclusions => "exclusions",
         ManagedKind::Simulate => "simulation settings",
+        ManagedKind::ReverseDns => "reverse-DNS settings",
         ManagedKind::Rollout => "rollout settings",
         ManagedKind::ListenInterfaces => "listening interfaces",
         ManagedKind::OutboundProxy => "outbound proxy",
@@ -6615,6 +6654,12 @@ fn singleton_store(
         let x: wayline_config::SimulateConfig = serde_json::from_value(v.clone()).map_err(bad)?;
         let text = serde_json::to_string(&x).unwrap_or_default();
         entries.simulate = Some(x);
+        text
+    } else if kind == ManagedKind::ReverseDns {
+        let x: wayline_config::ReverseDnsConfig =
+            serde_json::from_value(v.clone()).map_err(bad)?;
+        let text = serde_json::to_string(&x).unwrap_or_default();
+        entries.reverse_dns = Some(x);
         text
     } else if kind == ManagedKind::Rollout {
         let x: wayline_config::RolloutConfig = serde_json::from_value(v.clone()).map_err(bad)?;
@@ -6708,6 +6753,7 @@ fn singleton_change_with(
         let had = match kind {
             ManagedKind::Exclusions => entries.exclusions.take().is_some(),
             ManagedKind::Simulate => entries.simulate.take().is_some(),
+            ManagedKind::ReverseDns => entries.reverse_dns.take().is_some(),
             ManagedKind::Rollout => entries.rollout.take().is_some(),
             ManagedKind::ListenInterfaces => entries.listen_interfaces.take().is_some(),
             ManagedKind::OutboundProxy => entries.outbound_proxy.take().is_some(),
@@ -6720,6 +6766,9 @@ fn singleton_change_with(
                 }
                 ManagedKind::Simulate => {
                     "the simulation settings weren't changed through the API or UI: the config file's are in effect"
+                }
+                ManagedKind::ReverseDns => {
+                    "the reverse-DNS settings weren't changed through the API or UI: the config file's are in effect"
                 }
                 ManagedKind::Rollout => {
                     "the rollout settings weren't changed through the API or UI: the config file's are in effect"
@@ -8378,6 +8427,7 @@ fn keep_in_git(
         ManagedKind::RateLimit => "ratelimit",
         ManagedKind::Exclusions => "exclusions",
         ManagedKind::Simulate => "simulate",
+        ManagedKind::ReverseDns => "reverse_dns",
         ManagedKind::Rollout => "cluster.rollout",
         ManagedKind::KubernetesMap => "kubernetes.map",
         ManagedKind::Router => "router",
@@ -8441,6 +8491,7 @@ fn keep_in_git(
         ManagedKind::RateLimit
             | ManagedKind::Exclusions
             | ManagedKind::Simulate
+            | ManagedKind::ReverseDns
             | ManagedKind::Rollout
             | ManagedKind::OutboundProxy
     ) {
@@ -9387,6 +9438,46 @@ mod ratelimit_tests {
         assert_eq!(
             parsed["exclusions"]["names"].as_array().map(Vec::len),
             Some(1)
+        );
+    }
+
+    /// REQ: API-015 (T48.1) — names from reverse DNS are turned on, limited and reverted like the
+    /// exclusions: a bad network is refused, and what to keep in Git is one `[reverse_dns]` table.
+    #[test]
+    fn api_015_reverse_dns_override_and_revert() {
+        let f = file("[reverse_dns]\nnetworks = [\"10.20.0.0/16\"]\n");
+        let mut entries = crate::managed::Entries::default();
+        assert_eq!(
+            singleton_change(ManagedKind::ReverseDns, &f, &mut entries, None)
+                .unwrap_err()
+                .status,
+            404
+        );
+        let on = singleton_change(
+            ManagedKind::ReverseDns,
+            &f,
+            &mut entries,
+            Some(&serde_json::json!({ "enabled": true, "networks": ["10.20.0.0/16", "fd00::/8"] })),
+        )
+        .unwrap();
+        assert_eq!(on.before["enabled"], false);
+        assert!(on.merged.reverse_dns.covers("fd00::5".parse().unwrap()));
+        assert!(!on.merged.reverse_dns.covers("192.168.1.5".parse().unwrap()));
+        let bad = serde_json::json!({ "enabled": true, "networks": ["10.300.0.0/16"] });
+        assert!(singleton_change(ManagedKind::ReverseDns, &f, &mut entries, Some(&bad)).is_err());
+        let back = singleton_change(ManagedKind::ReverseDns, &f, &mut entries, None).unwrap();
+        assert_eq!(back.after["enabled"], false);
+        let toml = keep_in_git(
+            ManagedKind::ReverseDns,
+            "default",
+            Some(&on.after),
+            Some(&on.after),
+        );
+        let parsed: toml::Table = toml::from_str(&toml).unwrap();
+        assert_eq!(parsed["reverse_dns"]["enabled"].as_bool(), Some(true));
+        assert_eq!(
+            parsed["reverse_dns"]["networks"].as_array().map(Vec::len),
+            Some(2)
         );
     }
 }

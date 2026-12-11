@@ -155,6 +155,7 @@ const TABLE: &[(&str, Class)] = &[
     ("record[].name", Free),
     ("record[].type", Plain),
     ("record[].value", Free),
+    ("reverse_dns.networks[]", Scan),
     ("route[].match_group[]", Name(C::Group)),
     ("route[].match_qtype[]", Plain),
     ("route[].match_suffix[]", Free),
