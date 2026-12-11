@@ -1,7 +1,8 @@
 //! Update status (REQ: OPS-004; T6.9, ADR-046): once a day, read this build's channel's
 //! signed `releases.json`, verify it with the release key built into this binary, and compare
-//! versions. Off with `[updates] check = false`, and then nothing leaves the node. Never on the
-//! DNS path: a failing check only shows as `unknown`.
+//! versions. Off with `[updates] check = false`, and then nothing leaves the node. Through an
+//! operator's HTTP CONNECT or SOCKS5 proxy with `[outbound] proxy` (ADR-237), still verified.
+//! Never on the DNS path: a failing check only shows as `unknown`.
 
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -13,6 +14,7 @@ use tracing::{debug, info, warn};
 
 use crate::build_info;
 use crate::selfupdate::{RELEASE_KEY, verify_signature};
+use wayline_filter::fetch::Proxy;
 
 const RELEASES: &str = "https://github.com/miguellzzz72-source/wayline/releases";
 const MAX_INDEX: u64 = 256 * 1024;
@@ -122,14 +124,29 @@ async fn fetch(client: &wayline_filter::fetch::Client, url: &str) -> Result<Vec<
     }
 }
 
-/// One check: the index and its signature, verified, compared.
-async fn check_once(override_url: Option<&str>) -> Result<Index, String> {
+/// One check: the index and its signature, verified, compared. REQ: OPS-004 (ADR-237) — both
+/// reads go through `[outbound] proxy` when one is set (redirects too: the client follows them).
+async fn check_once(override_url: Option<&str>, proxy: Option<&str>) -> Result<Index, String> {
+    check_once_with_key(RELEASE_KEY, override_url, proxy).await
+}
+
+/// [`check_once`], with the release key given (tests use their own).
+async fn check_once_with_key(
+    key: &str,
+    override_url: Option<&str>,
+    proxy: Option<&str>,
+) -> Result<Index, String> {
+    let proxy = proxy
+        .map(Proxy::parse)
+        .transpose()
+        .map_err(|e| format!("[outbound] proxy: {e}"))?;
     let client =
-        wayline_filter::fetch::Client::new(Arc::new(wayline_filter::fetch::SystemResolver), &[])?;
+        wayline_filter::fetch::Client::new(Arc::new(wayline_filter::fetch::SystemResolver), &[])?
+            .with_proxy(proxy);
     let url = index_url(override_url);
     let index = fetch(&client, &url).await?;
     let sig = fetch(&client, &format!("{url}.minisig")).await?;
-    verified(RELEASE_KEY, &index, &sig)
+    verified(key, &index, &sig)
 }
 
 /// Checks now and then once a day until `stop`, keeping `status` current.
@@ -137,6 +154,7 @@ pub(crate) async fn run(
     status: Arc<Mutex<UpdateStatus>>,
     check: bool,
     override_url: Option<String>,
+    proxy: Option<String>,
     mut stop: watch::Receiver<bool>,
 ) {
     if !check {
@@ -157,7 +175,7 @@ pub(crate) async fn run(
             () = tokio::time::sleep(wait) => {}
         }
         // Try again sooner after a failure.
-        wait = if check_and_record(&status, override_url.as_deref()).await {
+        wait = if check_and_record(&status, override_url.as_deref(), proxy.as_deref()).await {
             Duration::from_hours(24)
         } else {
             Duration::from_secs(3600)
@@ -166,11 +184,15 @@ pub(crate) async fn run(
 }
 
 /// One check, recorded in `status`; false when it failed.
-async fn check_and_record(status: &Mutex<UpdateStatus>, override_url: Option<&str>) -> bool {
+async fn check_and_record(
+    status: &Mutex<UpdateStatus>,
+    override_url: Option<&str>,
+    proxy: Option<&str>,
+) -> bool {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
-    let result = check_once(override_url).await;
+    let result = check_once(override_url, proxy).await;
     let mut s = status.lock().unwrap_or_else(PoisonError::into_inner);
     match result {
         Ok(ix) => {
@@ -209,6 +231,7 @@ pub(crate) async fn check_now(
     status: Arc<Mutex<UpdateStatus>>,
     check: bool,
     override_url: Option<String>,
+    proxy: Option<String>,
 ) -> UpdateStatus {
     let current =
         |s: &Mutex<UpdateStatus>| s.lock().unwrap_or_else(PoisonError::into_inner).clone();
@@ -222,7 +245,7 @@ pub(crate) async fn check_now(
         }
         *last = Some(std::time::Instant::now());
     }
-    check_and_record(&status, override_url.as_deref()).await;
+    check_and_record(&status, override_url.as_deref(), proxy.as_deref()).await;
     current(&status)
 }
 
