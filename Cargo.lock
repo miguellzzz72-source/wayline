@@ -3589,6 +3589,7 @@ dependencies = [
  "wayline-store",
  "wayline-telemetry",
  "tokio",
+ "toml",
  "totp-rs",
  "tower",
  "tracing",

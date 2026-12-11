@@ -54,6 +54,7 @@
     help,
     rowAction,
     formAction,
+    revision = 0,
     singleton = false,
     role,
     note,
@@ -75,6 +76,7 @@
     formAction?: { label: string; run: (body: Record<string, unknown>) => Promise<{ ok: boolean; text: string }> };
     /** One entry that always exists (the rate limit): no Add, and no Remove, only Revert to the file. */
     singleton?: boolean;
+    revision?: number;
     /** Who may change it (CLU-013: the rollout settings are an admin's). */
     role?: 'operator' | 'admin';
     /** A sentence about the draft, under the fields (CLU-013: who gets a change first). */
@@ -131,6 +133,7 @@
   }
   $effect(() => {
     void kind;
+    void revision;
     void load();
   });
 

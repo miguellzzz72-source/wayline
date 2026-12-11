@@ -73,6 +73,41 @@
   // node that downloads lists; the answer is shown under the list's row, once (no polling).
   type NowOp = 'check' | 'refresh';
   const writable = $derived(can('operator'));
+  let presets = $state<S['ListPreset'][]>([]);
+  let presetError = $state<unknown>(null);
+  let presetBusy = $state(false);
+  let presetWritable = $state(false);
+  let editorRevision = $state(0);
+  const configured = (p: S['ListPreset']) => lists.some(l => l.name === p.name || l.source === p.url);
+
+  async function loadPresets(event: ToggleEvent) {
+    if (event.newState !== 'open') return;
+    presetWritable = false;
+    presetError = null;
+    try {
+      presets = await api.listPresets();
+      if (writable) presetWritable = (await api.cluster()).authority !== 'gitops';
+    } catch (e) {
+      presetError = e;
+    }
+  }
+
+  async function addPreset(p: S['ListPreset'], mode: 'enforce' | 'shadow') {
+    if (presetBusy || !presetWritable || !writable) return;
+    presetBusy = true;
+    presetError = null;
+    try {
+      lists = (await api.lists()).items;
+      if (configured(p)) return;
+      await api.putEntry('lists', p.name, { url: p.url, mode });
+      editorRevision++;
+      lists = (await api.lists()).items;
+    } catch (e) {
+      presetError = e;
+    } finally {
+      presetBusy = false;
+    }
+  }
   let nowBusy = $state<Record<string, NowOp | undefined>>({});
   let nowResult = $state<Record<string, S['ListNowResult'] | undefined>>({});
   let nowError = $state<Record<string, unknown>>({});
@@ -261,13 +296,37 @@
       <p class="muted small">{t('"Allowed soon after" counts devices that got the name within 10 minutes of a block (a pause or an allow): someone wanted it. Retry bursts are apps asking 10+ times a minute; ad libraries do that too.')}</p>
     </section>
   {/if}
-  <ConfigEditor kind="list" path="lists" title={t('Manage lists')} noun={t('list')} fields={listFields}
+  <details class="card suggestions" ontoggle={loadPresets}>
+    <summary>{t('Suggested lists')}</summary>
+    <ErrorNote error={presetError} />
+    {#each presets as p (p.name)}
+      <div class="suggestion">
+        <strong translate="no">{p.title}</strong>
+        <p>{p.description}</p>
+        <code>{p.url}</code>
+        {#if configured(p)}
+          <span class="badge">{t('Already configured')}</span>
+        {:else if writable && presetWritable}
+          <div class="actions">
+            <button disabled={!loaded || presetBusy} onclick={() => addPreset(p, 'enforce')}>{t('Add')}</button>
+            <button disabled={!loaded || presetBusy} onclick={() => addPreset(p, 'shadow')}>{t('Add in shadow mode')}</button>
+          </div>
+        {/if}
+      </div>
+    {/each}
+  </details>
+  <ConfigEditor revision={editorRevision} kind="list" path="lists" title={t('Manage lists')} noun={t('list')} fields={listFields}
     summary={(d) => `${String(d.kind ?? 'block')} · ${d.url ? String(d.url) : t('{n} rules', { n: ((d.rules as string[]) ?? []).length })}${d.enabled === false ? ` · ${words.off}` : ''}`}
     onchanged={async () => (lists = (await api.lists()).items)} formAction={tryList} />
   <p class="muted small">{t('"Names used" counts the names this list puts in the active snapshot; "Unique" the ones no other list has (what removing it would lose). "Hits" counts the queries it decided since each node started, across the cluster.')}</p>
 </div>
 
 <style>
+  .suggestions summary { cursor: pointer; font-weight: 600; }
+  .suggestion { display: grid; justify-items: start; gap: .35rem; margin-top: 1rem; }
+  .suggestion p { margin: 0; }
+  .suggestion code { overflow-wrap: anywhere; }
+
   .src {
     word-break: break-all;
     max-width: 420px;

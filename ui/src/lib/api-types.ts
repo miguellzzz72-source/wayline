@@ -2219,6 +2219,27 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/presets/lists": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Suggested blocklists.
+         * @description The curated starter lists with their source URLs and memory notes. Add a list by
+         *     sending its name and URL through the normal list configuration endpoint.
+         */
+        get: operations["list_presets"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/queries": {
         parameters: {
             query?: never;
@@ -7068,6 +7089,12 @@ export interface components {
              *     (AGT-009, ADR-180).
              */
             warnings?: string[];
+        };
+        ListPreset: {
+            description: string;
+            name: string;
+            title: string;
+            url: string;
         };
         /** @description Names a list shares with another (OBS-009). */
         ListShare: {
@@ -14221,6 +14248,26 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    list_presets: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Suggested lists. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ListPreset"][];
                 };
             };
         };
