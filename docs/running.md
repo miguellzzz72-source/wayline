@@ -2419,8 +2419,9 @@ what was added in its UI or API. Each node keeps its own `[node]`, `[[listen]]`,
   node's own node-only upstream or group has the same name as a shared one, the node's own is
   used.
 - **Leftovers in a replica's file:** if its file still sets shared sections (upstreams, lists,
-  records, groups…), the primary's replace them. The node logs a warning naming them, and the
-  Cluster page's **node_settings** check fails until they're removed.
+  records, groups…), the primary's replace them. The node logs a warning naming them (once, and
+  again after each change of role), and the Cluster page's **node_settings** check fails until
+  they're removed.
 
 **When the primary is gone: promote another node (manual failover).**
 - **Who can be promoted:** a node joined with `--eligible` using a token made with
@@ -2436,15 +2437,20 @@ what was added in its UI or API. Each node keeps its own `[node]`, `[[listen]]`,
   `password` (and `totp`); an API token with admin scope doesn't need them. It's refused while the primary is up, except
   over an emergency primary: a node that can publish (a Git-managed node, under the `gitops`
   authority) may take over from it while it runs.
+- **Moving the role back (failback):** promotion stays refused until the stopped primary has been
+  silent for about 15 seconds (three missed heartbeats). Stop the current primary, wait until the
+  Cluster page shows it as down, then promote the node you want. The node you stopped steps down
+  by itself when it's back, as below. Under automatic failover, use maintenance instead (see
+  *Moving the primary back*).
 - **What happens:**
   - the node takes a new *epoch* and continues from the last version it applied;
   - so the shared sections of its own config file (upstreams, lists, local names, groups…) aren't
     used, as on a replica: that version has the cluster's. This holds whenever a node that has been
     a replica is the primary again, also when it is elected later (ADR-051). Add or change entries
     through the UI or the API, which apply on top; the entries that version has are read-only there
-    (below). The node logs it once per version: `this primary
-    carries on from the cluster version it applied as a replica`, naming the sections of its file
-    that aren't used;
+    (below). The node logs it once per version, and again after each change of role: `this
+    primary carries on from the cluster version it applied as a replica`, naming the sections of
+    its file that aren't used;
   - every node follows it;
   - an old primary that comes back steps down by itself when it sees the newer epoch;
   - for changes made in the UI or the API, the version it continues from counts as its config
@@ -3090,7 +3096,9 @@ publishing; the answer says so. Promote another node first if you're taking it o
 **Promote this node…** doesn't move it: under automatic failover a manual promotion is refused.
 To move the primary back, put the current primary in maintenance (with the handover): another
 eligible node that is online and not in maintenance is elected, and with two eligible nodes that
-is the one you want. End the maintenance once it is elected.
+is the one you want. End the maintenance once it is elected. Under manual failover, stop the
+current primary and promote the node you want instead (see *Moving the role back* under manual
+failover).
 
 **Kubernetes.** One readiness probe serves every Service that selects a pod. A resolver pod in
 maintenance leaves the DNS Service, which is the point. The controller pod in maintenance also
