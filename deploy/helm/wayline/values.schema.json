@@ -290,9 +290,21 @@
           "type": "integer",
           "minimum": 60
         },
-        "siteFromNode": {
-          "description": "REQ: FLT-005, CLU-009 (ADR-220) — each resolver pod's site is its Kubernetes node's name (the controller keeps cluster.site).",
-          "type": "boolean"
+        "site": {
+          "description": "REQ: FLT-005, CLU-009 (ADR-220, ADR-234) \u2014 the resolver pods' site: a fixed value, or a container env valueFrom read for each pod. Both empty: cluster.site.",
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "value": {
+              "type": "string"
+            },
+            "valueFrom": {
+              "type": "object"
+            },
+            "required": {
+              "type": "boolean"
+            }
+          }
         }
       }
     },

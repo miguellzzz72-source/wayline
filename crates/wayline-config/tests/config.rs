@@ -2646,3 +2646,110 @@ match = ["aa:bb:cc:dd:ee:01"]
         "{errs:?}"
     );
 }
+
+/// REQ: CLU-009 (ADR-233) — an empty (or blank) `WAYLINE_CLUSTER_SITE` keeps the file's site,
+/// with a warning; a site that isn't empty is applied.
+#[test]
+fn clu_009_empty_site_variable_keeps_the_configured_site() {
+    for empty in ["", "  "] {
+        let loaded = Loader::new()
+            .toml_str("test.toml", "[cluster]\nsite = \"edge\"\n")
+            .env([("WAYLINE_CLUSTER_SITE", empty)])
+            .load()
+            .unwrap();
+        assert_eq!(loaded.config.cluster.site.as_str(), "edge", "{empty:?}");
+        assert!(
+            loaded
+                .warnings
+                .iter()
+                .any(|w| w.contains("WAYLINE_CLUSTER_SITE is empty")),
+            "{:?}",
+            loaded.warnings
+        );
+    }
+    // The required flag is the binary's own: no "unknown variable" warning.
+    let loaded = Loader::new()
+        .env([
+            ("WAYLINE_CLUSTER_SITE", "space"),
+            ("WAYLINE_CLUSTER_SITE_REQUIRED", "true"),
+        ])
+        .load()
+        .unwrap();
+    assert_eq!(loaded.config.cluster.site.as_str(), "space");
+    assert!(
+        !loaded
+            .warnings
+            .iter()
+            .any(|w| w.contains("WAYLINE_CLUSTER_SITE")),
+        "{:?}",
+        loaded.warnings
+    );
+}
+
+/// REQ: CLU-009 (ADR-233, ADR-234) — `SiteEnv` from the variables, the required flag included.
+#[test]
+fn clu_009_site_env_reads_the_variables() {
+    use wayline_config::SiteEnv;
+    let none: [(&str, &str); 0] = [];
+    let s = SiteEnv::from_vars(none);
+    assert_eq!(s, SiteEnv::default());
+    assert!(
+        !s.missing() && !s.fell_back(),
+        "nothing asked: nothing to say"
+    );
+
+    let s = SiteEnv::from_vars([("WAYLINE_CLUSTER_SITE", "space")]);
+    assert!(s.set && !s.empty && !s.fell_back());
+
+    let s = SiteEnv::from_vars([("WAYLINE_CLUSTER_SITE", " ")]);
+    assert!(!s.set && s.empty && !s.missing() && s.fell_back());
+
+    for yes in ["true", "TRUE", "1", "yes", "On"] {
+        let s = SiteEnv::from_vars([
+            ("WAYLINE_CLUSTER_SITE", ""),
+            ("WAYLINE_CLUSTER_SITE_REQUIRED", yes),
+        ]);
+        assert!(s.required && s.missing() && s.fell_back(), "{yes}");
+    }
+    let s = SiteEnv::from_vars([("WAYLINE_CLUSTER_SITE_REQUIRED", "true")]);
+    assert!(s.missing() && !s.empty, "required and unset: missing");
+    let s = SiteEnv::from_vars([
+        ("WAYLINE_CLUSTER_SITE", "space"),
+        ("WAYLINE_CLUSTER_SITE_REQUIRED", "true"),
+    ]);
+    assert!(!s.missing() && !s.fell_back());
+    let s = SiteEnv::from_vars([
+        ("WAYLINE_CLUSTER_SITE", ""),
+        ("WAYLINE_CLUSTER_SITE_REQUIRED", "false"),
+    ]);
+    assert!(!s.required && !s.missing() && s.fell_back());
+    let s = SiteEnv::from_vars([("WAYLINE_CLUSTER_SITE_REQUIRED", "maybe")]);
+    assert!(!s.required, "not a boolean: not required");
+}
+
+/// REQ: CLU-009 (ADR-234) — a required flag that isn't a boolean is said, since the flag is the
+/// binary's own and nothing else would say it was ignored.
+#[test]
+fn clu_009_a_required_flag_that_is_not_a_boolean_is_warned() {
+    let loaded = Loader::new()
+        .env([("WAYLINE_CLUSTER_SITE_REQUIRED", "maybe")])
+        .load()
+        .unwrap();
+    assert!(
+        loaded
+            .warnings
+            .iter()
+            .any(|w| w.contains("WAYLINE_CLUSTER_SITE_REQUIRED is `maybe`, not a boolean")),
+        "{:?}",
+        loaded.warnings
+    );
+    let loaded = Loader::new()
+        .env([("WAYLINE_CLUSTER_SITE_REQUIRED", "yes")])
+        .load()
+        .unwrap();
+    assert!(
+        !loaded.warnings.iter().any(|w| w.contains("REQUIRED")),
+        "{:?}",
+        loaded.warnings
+    );
+}
