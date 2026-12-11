@@ -37,6 +37,15 @@ Maintenance: a pod in maintenance (Cluster page, or `wayline ctl maintenance sta
 not ready, so it leaves every Service that selects it, and keeps answering what still arrives.
 See "Taking a node down for maintenance" in docs/running.md.
 {{- if include "wayline.scaled" . }}
+{{- /* REQ: OPS-002 (ADR-238). Resolver pods as a DaemonSet. */}}
+{{- if eq .Values.resolvers.kind "DaemonSet" }}
+
+Resolver pods (mode: scaled, resolvers.kind: DaemonSet): one on every node that
+resolvers.nodeSelector, resolvers.affinity and resolvers.tolerations allow. resolvers.replicas
+is not used. A rollout starts a node's new pod before it stops the old one, so the node
+needs room for two resolver pods for some seconds.
+  kubectl -n {{ .Release.Namespace }} get daemonset {{ include "wayline.fullname" . }}-resolver
+{{- end }}
 {{- if or (eq .Values.service.api.type "LoadBalancer") (eq .Values.cluster.service.type "LoadBalancer") }}
 
 NOTE (mode: scaled): the {{ if eq .Values.service.api.type "LoadBalancer" }}api{{ end }}{{ if and (eq .Values.service.api.type "LoadBalancer") (eq .Values.cluster.service.type "LoadBalancer") }} and {{ end }}{{ if eq .Values.cluster.service.type "LoadBalancer" }}cluster{{ end }} Service is a LoadBalancer.
@@ -46,7 +55,7 @@ NOTE (mode: scaled): the {{ if eq .Values.service.api.type "LoadBalancer" }}api{
   (and .cluster) instead, and leave those Services on ClusterIP.
 {{- end }}
 {{- /* REQ: OPS-003 (GitHub issue #2) — alsoServe on a DNS Service that also selects resolver pods. */}}
-{{- if and (eq .Values.service.dns.externalTrafficPolicy "Local") (gt (int .Values.resolvers.replicas) 0) (or .Values.service.dns.alsoServe.api .Values.service.dns.alsoServe.cluster) }}
+{{- if and (eq .Values.service.dns.externalTrafficPolicy "Local") (or (eq .Values.resolvers.kind "DaemonSet") (gt (int .Values.resolvers.replicas) 0)) (or .Values.service.dns.alsoServe.api .Values.service.dns.alsoServe.cluster) }}
 
 WARNING (mode: scaled): service.dns.alsoServe puts the {{ if .Values.service.dns.alsoServe.api }}api{{ end }}{{ if and .Values.service.dns.alsoServe.api .Values.service.dns.alsoServe.cluster }} and {{ end }}{{ if .Values.service.dns.alsoServe.cluster }}cluster{{ end }} port on the DNS Service,
   which also selects the resolver pods, and only the controller listens on it. With
@@ -56,7 +65,7 @@ WARNING (mode: scaled): service.dns.alsoServe puts the {{ if .Values.service.dns
   announces can change after any restart. This only matters when the pods run on more than one
   node. Either keep the controller on every node that can announce the address, or give the
   port its own LoadBalancer Service and address (service.api.type or cluster.service.type:
-  LoadBalancer, each with its own IP), or run no resolver pods (resolvers.replicas: 0).
+  LoadBalancer, each with its own IP){{ if eq .Values.resolvers.kind "DaemonSet" }}.{{ else }}, or run no resolver pods (resolvers.replicas: 0).{{ end }}
   See "Scaling in Kubernetes" in docs/running/kubernetes.md.
 {{- end }}
 {{- end }}
