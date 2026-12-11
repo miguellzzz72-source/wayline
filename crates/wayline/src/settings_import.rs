@@ -322,43 +322,65 @@ fn forward_shape(servers: &[String], stub: bool) -> (Option<Value>, bool) {
 }
 
 /// The fields of an upstream the file's header says a value was taken out of, that hold none.
+///
+/// REQ: API-014 (ADR-269) — the header may list a field any number of times, so each address and
+/// header of the entry is looked at once, before the list is gone through (here and below).
 fn upstream_missing(u: &Upstream, listed: &[String]) -> Vec<String> {
+    if listed.is_empty() {
+        return Vec::new();
+    }
+    let url = holds_credential(u.url.as_str(), Shape::Web);
+    let proxy = u
+        .proxy
+        .as_ref()
+        .is_some_and(|p| holds_credential(p.as_str(), Shape::Proxy));
+    let relay = u
+        .relay
+        .as_ref()
+        .is_some_and(|p| holds_credential(p.as_str(), Shape::Proxy));
+    let headers: HashSet<&str> = u
+        .headers
+        .iter()
+        .filter(|(_, v)| !v.is_empty())
+        .map(|(n, _)| n.as_str())
+        .collect();
     listed
         .iter()
         .filter(|f| !match f.as_str() {
-            "url" => holds_credential(u.url.as_str(), Shape::Web),
-            "proxy" => u
-                .proxy
-                .as_ref()
-                .is_some_and(|p| holds_credential(p.as_str(), Shape::Proxy)),
-            "relay" => u
-                .relay
-                .as_ref()
-                .is_some_and(|p| holds_credential(p.as_str(), Shape::Proxy)),
-            other => other.strip_prefix("headers.").is_some_and(|name| {
-                u.headers
-                    .iter()
-                    .any(|(n, v)| n.as_str() == name && !v.is_empty())
-            }),
+            "url" => url,
+            "proxy" => proxy,
+            "relay" => relay,
+            other => other
+                .strip_prefix("headers.")
+                .is_some_and(|name| headers.contains(name)),
         })
         .cloned()
         .collect()
 }
 
 fn list_missing(l: &FilterList, listed: &[String]) -> Vec<String> {
+    if listed.is_empty() {
+        return Vec::new();
+    }
+    let url = l
+        .url
+        .as_ref()
+        .is_some_and(|u| holds_credential(u.as_str(), Shape::Web));
     listed
         .iter()
-        .filter(|f| {
-            !(f.as_str() == "url"
-                && l.url
-                    .as_ref()
-                    .is_some_and(|u| holds_credential(u.as_str(), Shape::Web)))
-        })
+        .filter(|f| !(f.as_str() == "url" && url))
         .cloned()
         .collect()
 }
 
 fn forward_missing(servers: &[String], listed: &[String]) -> Vec<String> {
+    if listed.is_empty() {
+        return Vec::new();
+    }
+    let held: Vec<bool> = servers
+        .iter()
+        .map(|s| s.contains("://") && holds_credential(s, Shape::Web))
+        .collect();
     listed
         .iter()
         .filter(|f| {
@@ -366,9 +388,7 @@ fn forward_missing(servers: &[String], listed: &[String]) -> Vec<String> {
                 .strip_prefix("servers[")
                 .and_then(|r| r.strip_suffix(']'))
                 .and_then(|n| n.parse::<usize>().ok());
-            !index
-                .and_then(|i| servers.get(i))
-                .is_some_and(|s| s.contains("://") && holds_credential(s, Shape::Web))
+            index.and_then(|i| held.get(i)) != Some(&true)
         })
         .cloned()
         .collect()
@@ -524,7 +544,7 @@ fn record_cand(name: &str, rows: &[&settings_file::RecordEntry]) -> Cand {
             }))
         })
         .collect();
-    shape.sort_by_key(ToString::to_string);
+    shape.sort_by_cached_key(ToString::to_string);
     let body: Vec<Value> = rows
         .iter()
         .map(|r| {
@@ -686,20 +706,21 @@ fn candidates(file: &SettingsFile, kinds: &[Kind], now: i64) -> Vec<Cand> {
             })),
             Kind::Client => out.extend(file.client.iter().map(client_cand)),
             Kind::Record => {
-                let mut order: Vec<String> = Vec::new();
+                // One entry a local name, with all its rows, in the order the names first appear;
+                // the rows are gone through once.
+                let mut place: HashMap<String, usize> = HashMap::new();
+                let mut names: Vec<Vec<&settings_file::RecordEntry>> = Vec::new();
                 for r in &file.record {
-                    let n = norm(r.name.as_str());
-                    if !order.contains(&n) {
-                        order.push(n);
+                    let at = *place.entry(norm(r.name.as_str())).or_insert_with(|| {
+                        names.push(Vec::new());
+                        names.len() - 1
+                    });
+                    if let Some(rows) = names.get_mut(at) {
+                        rows.push(r);
                     }
                 }
-                for n in order {
-                    let rows: Vec<&settings_file::RecordEntry> = file
-                        .record
-                        .iter()
-                        .filter(|r| norm(r.name.as_str()) == n)
-                        .collect();
-                    // Never empty (`order` was built from these rows), but nothing here may panic.
+                for rows in names {
+                    // Never empty (a place is made for a row), but nothing here may panic.
                     if let Some(first) = rows.first() {
                         out.push(record_cand(first.name.as_str(), &rows));
                     }
@@ -887,46 +908,57 @@ fn stored_shape(kind: Kind, name: &str, e: &Entries) -> Option<Stored> {
 
 /// The warnings about what an entry refers to that only a config file defines: it stays an `add`
 /// (the planner has found the name), and says that it relies on the file.
-fn reference_warnings(c: &Cand, file: &SettingsFile, wb: &WriteBase) -> Vec<String> {
+fn reference_warnings(c: &Cand, in_file: &HashSet<(Kind, String)>, wb: &WriteBase) -> Vec<String> {
     let mut out = Vec::new();
     for (field, kind, names) in &c.refs {
+        // REQ: API-014 (ADR-269) — each name is looked up once, however often the entry lists it.
+        let mut notes: HashMap<&str, Option<String>> = HashMap::new();
         for n in names {
-            if kind_defined_by_file(file, *kind, n) {
-                continue;
-            }
-            if defines(&wb.base, *kind, n) {
+            let note = notes.entry(n.as_str()).or_insert_with(|| {
+                if in_file.contains(&(*kind, norm(n))) || !defines(&wb.base, *kind, n) {
+                    return None;
+                }
                 let whose = if wb.inherited && !defines(&wb.own, *kind, n) {
                     "the cluster version this node builds on"
                 } else {
                     "a config file on this node"
                 };
-                out.push(format!(
+                Some(format!(
                     "`{field}`: {} `{}` is defined in {whose}, not in the settings file; this entry relies on it staying there",
                     kind.name(),
                     shown(n)
-                ));
-            }
+                ))
+            });
+            out.extend(note.clone());
         }
     }
     out
 }
 
-/// Whether the settings file itself defines `name` as a `kind`.
-fn kind_defined_by_file(file: &SettingsFile, kind: Kind, name: &str) -> bool {
-    let n = norm(name);
-    let same = |x: &str| norm(x) == n;
-    match kind {
-        Kind::Upstream => file.upstream.iter().any(|x| same(x.name.as_str())),
-        Kind::UpstreamGroup => file.upstream_group.iter().any(|x| same(x.name.as_str())),
-        Kind::List => file.list.iter().any(|x| same(x.name.as_str())),
-        Kind::Schedule => file.schedule.iter().any(|x| same(x.name.as_str())),
-        Kind::Group => file.group.iter().any(|x| same(x.name.as_str())),
-        Kind::Client => file.client.iter().any(|x| same(x.name.as_str())),
-        Kind::Record => file.record.iter().any(|x| same(x.name.as_str())),
-        Kind::Forward => file.forward.iter().any(|x| same(x.domain.as_str())),
-        Kind::Rule => file.rule.iter().any(|x| same(x.id.as_str())),
-        Kind::AnomalyMute => file.anomaly_mute.iter().any(|x| same(x.name.as_str())),
-    }
+/// What the settings file itself defines of the kinds an entry can refer to, names as they are
+/// compared. Built once for a plan.
+fn referable_in(file: &SettingsFile) -> HashSet<(Kind, String)> {
+    let upstreams = file
+        .upstream
+        .iter()
+        .map(|x| (Kind::Upstream, x.name.as_str()));
+    let upstream_groups = file
+        .upstream_group
+        .iter()
+        .map(|x| (Kind::UpstreamGroup, x.name.as_str()));
+    let lists = file.list.iter().map(|x| (Kind::List, x.name.as_str()));
+    let schedules = file
+        .schedule
+        .iter()
+        .map(|x| (Kind::Schedule, x.name.as_str()));
+    let groups = file.group.iter().map(|x| (Kind::Group, x.name.as_str()));
+    upstreams
+        .chain(upstream_groups)
+        .chain(lists)
+        .chain(schedules)
+        .chain(groups)
+        .map(|(kind, name)| (kind, norm(name)))
+        .collect()
 }
 
 // ---- planning one entry
@@ -1077,6 +1109,7 @@ pub(crate) fn plan(
         now,
     };
     let signed_now = i64::try_from(now).unwrap_or(i64::MAX);
+    let in_file = referable_in(file);
     let mut plan = Plan {
         entries: Vec::new(),
         rows: Vec::new(),
@@ -1172,7 +1205,7 @@ pub(crate) fn plan(
         // 5. New: the planner of its kind decides, on top of what the entries before it add.
         match run.plan(&c) {
             Ok(p) => {
-                entry.warnings = reference_warnings(&c, file, &wb);
+                entry.warnings = reference_warnings(&c, &in_file, &wb);
                 plan.rows.extend(p.rows);
                 plan.git.push(p.git);
                 plan.recent_queries = plan.recent_queries.saturating_add(p.recent_queries);

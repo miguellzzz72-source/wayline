@@ -2255,3 +2255,106 @@ async fn api_014_import_refuses_a_dnsmasq_leases_table_as_an_unknown_table() {
     );
     assert!(running.dnsmasq_leases[0].identify);
 }
+
+/// How long a preview of `text` takes: the least of three, with its answer.
+async fn preview_time(n: &Node, text: &str, kinds: &[&str]) -> (Duration, SettingsImport) {
+    let mut least: Option<(Duration, SettingsImport)> = None;
+    for _ in 0..3 {
+        let started = std::time::Instant::now();
+        let out = n.import(text, kinds, false, None).await.unwrap();
+        let took = started.elapsed();
+        if least.as_ref().is_none_or(|(t, _)| took < *t) {
+            least = Some((took, out));
+        }
+    }
+    least.unwrap()
+}
+
+/// Eight times the file takes about eight times as long, not sixty-four.
+fn about_in_proportion(what: &str, small: Duration, large: Duration) {
+    let ratio = large.as_secs_f64() / small.as_secs_f64().max(1e-4);
+    assert!(
+        ratio < 24.0,
+        "{what}: {small:?}, eight times as much: {large:?} ({ratio:.1} times)"
+    );
+}
+
+/// REQ: API-014 (ADR-269) — looking for the values the header says were taken out costs in proportion
+/// to the file: each address and each header of an entry is looked at once, however often the header
+/// lists it.
+#[tokio::test]
+async fn api_014_the_cost_of_listed_values_grows_with_the_file() {
+    use std::fmt::Write as _;
+    let n = Node::standalone(OWN);
+    let upstream = |size: usize| {
+        let fields = vec!["\"url\""; size / 8].join(",");
+        let removed = format!(
+            "[[wayline_settings.values_removed]]\nkind = \"upstream\"\nname = \"corp\"\nfields = [{fields}]\n"
+        );
+        file_with_removed(
+            &removed,
+            &format!(
+                "[[upstream]]\nname = \"corp\"\nurl = \"https://dns.example/{}\"\n",
+                "p".repeat(size)
+            ),
+        )
+    };
+    let headers = |size: usize| {
+        let (mut fields, mut table) = (Vec::new(), String::new());
+        for i in 0..size / 16 {
+            fields.push(format!("\"headers.absent{i}\""));
+            let _ = writeln!(table, "h{i} = \"v\"");
+        }
+        let removed = format!(
+            "[[wayline_settings.values_removed]]\nkind = \"upstream\"\nname = \"corp\"\nfields = [{}]\n",
+            fields.join(",")
+        );
+        file_with_removed(
+            &removed,
+            &format!(
+                "[[upstream]]\nname = \"corp\"\nurl = \"https://dns.example/q\"\n[upstream.headers]\n{table}"
+            ),
+        )
+    };
+    let (small, _) = preview_time(&n, &upstream(15_000), &[]).await;
+    let (large, out) = preview_time(&n, &upstream(120_000), &[]).await;
+    let e = outcome(&out, "upstream", "corp");
+    assert_eq!(
+        (e.outcome.as_str(), e.fields.len()),
+        ("needs_value", 15_000)
+    );
+    about_in_proportion("one address listed many times", small, large);
+    let (small, _) = preview_time(&n, &headers(40_000), &[]).await;
+    let (large, out) = preview_time(&n, &headers(320_000), &[]).await;
+    let e = outcome(&out, "upstream", "corp");
+    assert_eq!(
+        (e.outcome.as_str(), e.fields.len()),
+        ("needs_value", 20_000)
+    );
+    about_in_proportion("many headers, each listed", small, large);
+}
+
+/// REQ: API-014 (ADR-269) — saying which of an entry's references only a config file defines costs in
+/// proportion to the file, however many entries the file has.
+#[tokio::test]
+async fn api_014_the_cost_of_reference_notes_grows_with_the_file() {
+    use std::fmt::Write as _;
+    let n = Node::standalone(OWN);
+    let text = |count: usize| {
+        let refs = vec!["\"file-list\""; count].join(",");
+        let mut body = format!("[[group]]\nname = \"mine\"\nlists = [{refs}]\n");
+        for i in 0..count {
+            let _ = write!(
+                body,
+                "[[list]]\nname = \"l{i}\"\nurl = \"https://lists.example/{i}\"\n"
+            );
+        }
+        file(&body)
+    };
+    let (small, _) = preview_time(&n, &text(1_000), &["group"]).await;
+    let (large, out) = preview_time(&n, &text(8_000), &["group"]).await;
+    let e = outcome(&out, "group", "mine");
+    assert_eq!(e.outcome, "add", "{:?}", e.reason);
+    assert_eq!(e.warnings.len(), 8_000);
+    about_in_proportion("a group's references beside many lists", small, large);
+}
