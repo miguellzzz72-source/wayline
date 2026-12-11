@@ -2,9 +2,11 @@
 //! resolved into networks, its kinds, and its end time. Validation and the server share this, so
 //! what `validate` accepts is what the engine receives.
 
+use std::collections::{HashMap, HashSet};
+
 use crate::Config;
 use crate::schema::{AnomalyKind, AnomalyMuteConfig};
-use crate::types::{Cidr, parse_rfc3339};
+use crate::types::{Cidr, SafeString, parse_rfc3339};
 
 /// A mute ready to match addresses.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -86,6 +88,9 @@ pub fn problems(cfg: &Config, m: &AnomalyMuteConfig) -> Vec<(&'static str, Strin
     if m.kinds.is_empty() {
         out.push(("kinds", "name at least one kind of finding".to_owned()));
     }
+    // Each name is looked up once, however often the mute lists it: a look reads through what the
+    // device or the group holds. `Some(true)`: it is configured and there is nothing to mute.
+    let mut devices: HashMap<String, Option<bool>> = HashMap::new();
     for d in &m.devices {
         let is_mac = d.len() == 17 && d.bytes().filter(|b| *b == b':').count() == 5;
         if is_mac {
@@ -93,35 +98,42 @@ pub fn problems(cfg: &Config, m: &AnomalyMuteConfig) -> Vec<(&'static str, Strin
                 "devices",
                 format!("`{d}` is a MAC address: a mute matches addresses, and a device's address changes with its lease. Name the device (`[[client]]`) or its IP"),
             ));
-        } else if let Some(nets) = device_nets(cfg, d) {
-            if nets.is_empty() && !keyed_device(cfg, d) {
-                out.push((
-                    "devices",
-                    format!("device `{d}` has no IP or network in its `match` (a MAC address can't be muted by); add one, or give the IP here"),
-                ));
-            }
-        } else if Cidr::parse(d).is_err() {
-            out.push((
+            continue;
+        }
+        let known = *devices.entry(d.to_ascii_lowercase()).or_insert_with(|| {
+            device_nets(cfg, d).map(|nets| nets.is_empty() && !keyed_device(cfg, d))
+        });
+        match known {
+            Some(true) => out.push((
+                "devices",
+                format!("device `{d}` has no IP or network in its `match` (a MAC address can't be muted by); add one, or give the IP here"),
+            )),
+            None if Cidr::parse(d).is_err() => out.push((
                 "devices",
                 format!("`{d}` is neither a device name nor an IP or CIDR"),
-            ));
+            )),
+            Some(false) | None => {}
         }
     }
+    let mut groups: HashMap<&str, Option<bool>> = HashMap::new();
     for g in &m.groups {
         if g.as_str() == "default" {
             out.push((
                 "groups",
                 "`default` is whatever matches no other group, so it has no addresses to mute: name the devices".to_owned(),
             ));
-        } else if let Some(nets) = group_nets(cfg, g) {
-            if nets.is_empty() && !group_has_keyed_device(cfg, g) {
-                out.push((
-                    "groups",
-                    format!("group `{g}` has no networks and no device naming it, so there is nothing to mute"),
-                ));
-            }
-        } else {
-            out.push(("groups", format!("unknown group `{g}`")));
+            continue;
+        }
+        let known = *groups.entry(g.as_str()).or_insert_with(|| {
+            group_nets(cfg, g).map(|nets| nets.is_empty() && !group_has_keyed_device(cfg, g))
+        });
+        match known {
+            Some(true) => out.push((
+                "groups",
+                format!("group `{g}` has no networks and no device naming it, so there is nothing to mute"),
+            )),
+            None => out.push(("groups", format!("unknown group `{g}`"))),
+            Some(false) => {}
         }
     }
     if let Some(e) = &m.expires
@@ -149,13 +161,19 @@ pub fn resolve(cfg: &Config) -> Vec<ResolvedMute> {
         .filter(|m| problems(cfg, m).is_empty())
         .map(|m| {
             let mut nets: Vec<Cidr> = Vec::new();
+            // Each name once, however often it is listed: the networks are a set.
+            let mut seen = HashSet::new();
             for d in &m.devices {
+                if !seen.insert(d.to_ascii_lowercase()) {
+                    continue;
+                }
                 match device_nets(cfg, d) {
                     Some(n) => nets.extend(n),
                     None => nets.extend(Cidr::parse(d)),
                 }
             }
-            for g in &m.groups {
+            let groups: HashSet<&str> = m.groups.iter().map(SafeString::as_str).collect();
+            for g in groups {
                 nets.extend(group_nets(cfg, g).unwrap_or_default());
             }
             nets.sort_by_key(|c| (c.addr, c.prefix));

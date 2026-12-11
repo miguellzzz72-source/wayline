@@ -1,9 +1,9 @@
 //! Semantic validation beyond what serde enforces. Collects *every* problem, each with its path.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
-use crate::ConfigError;
 use crate::schema::{CONFIG_VERSION, Config, HttpVersion, Strategy};
+use crate::{ConfigError, SafeString};
 
 /// URL schemes accepted for upstreams (`spec/04` §2).
 pub const UPSTREAM_SCHEMES: &[&str] = &[
@@ -2110,12 +2110,16 @@ fn upstreams<'c>(cfg: &'c Config, r: &mut Report<'_>) -> HashSet<&'c str> {
 /// are benched, and would put the whole group's answers on per-subnet cache keys for good).
 /// `parallel_fanout` counts `members` only (checked by the caller).
 fn backups(
-    cfg: &Config,
+    by_name: &HashMap<&str, &crate::schema::Upstream>,
     g: &crate::schema::UpstreamGroup,
     upstreams: &HashSet<&str>,
     p: &str,
     r: &mut Report<'_>,
 ) {
+    if g.backup.is_empty() {
+        return;
+    }
+    let members: HashSet<&str> = g.members.iter().map(SafeString::as_str).collect();
     let mut seen: HashSet<&str> = HashSet::new();
     for (j, b) in g.backup.iter().enumerate() {
         let at = format!("{p}.backup[{j}]");
@@ -2125,14 +2129,14 @@ fn backups(
         }
         if !seen.insert(b.as_str()) {
             r.err(at, format!("upstream `{b}` is listed twice"));
-        } else if g.members.iter().any(|m| m == b) {
+        } else if members.contains(b.as_str()) {
             r.err(
                 at,
                 format!(
                     "upstream `{b}` is already a member of this group: a backup is asked only while every member is benched, so it can't be a member too"
                 ),
             );
-        } else if let Some(u) = cfg.upstream.iter().find(|u| u.name == *b) {
+        } else if let Some(u) = by_name.get(b.as_str()) {
             if !g.node_only && u.node_only {
                 // REQ: CLU-006, FLT-017 — other nodes wouldn't have it.
                 r.err(
@@ -2154,6 +2158,16 @@ fn backups(
 /// Validates upstream groups and returns the set of their names.
 fn groups<'c>(cfg: &'c Config, upstreams: &HashSet<&str>, r: &mut Report<'_>) -> HashSet<&'c str> {
     let mut groups = HashSet::new();
+    // The upstreams by name (the first of a name), and the names a `node_only` upstream has. A group
+    // can list as many upstreams as there are, so each is looked up here, not searched for.
+    let mut by_name: HashMap<&str, &crate::schema::Upstream> = HashMap::new();
+    let mut local: HashSet<&str> = HashSet::new();
+    for u in &cfg.upstream {
+        by_name.entry(u.name.as_str()).or_insert(u);
+        if u.node_only {
+            local.insert(u.name.as_str());
+        }
+    }
     for (i, g) in cfg.upstream_group.iter().enumerate() {
         let p = format!("upstream_group[{i}]");
         if g.name.is_empty() {
@@ -2173,7 +2187,7 @@ fn groups<'c>(cfg: &'c Config, upstreams: &HashSet<&str>, r: &mut Report<'_>) ->
                     format!("{p}.members[{j}]"),
                     format!("unknown upstream `{m}`"),
                 );
-            } else if !g.node_only && cfg.upstream.iter().any(|u| u.name == *m && u.node_only) {
+            } else if !g.node_only && local.contains(m.as_str()) {
                 // REQ: CLU-006, FLT-017 — other nodes wouldn't have it.
                 r.err(
                     format!("{p}.members[{j}]"),
@@ -2189,7 +2203,7 @@ fn groups<'c>(cfg: &'c Config, upstreams: &HashSet<&str>, r: &mut Report<'_>) ->
                 "must be between 2 and the number of members for strategy `parallel`",
             );
         }
-        backups(cfg, g, upstreams, &p, r);
+        backups(&by_name, g, upstreams, &p, r);
     }
     if !cfg.upstream.is_empty() && !groups.contains("default") {
         r.warn(
@@ -2591,6 +2605,9 @@ fn clients(cfg: &Config, r: &mut Report<'_>) {
                 "`default` is what no other group places: it can't be limited to a site (a group with `nodes` and no `networks` is the default of its sites)",
             );
         }
+        // Whether an earlier group has a site of this one, asked once a group.
+        let here: HashSet<&str> = sites.iter().copied().collect();
+        let mut shares: std::collections::HashMap<usize, bool> = std::collections::HashMap::new();
         for (j, n) in g.networks.iter().enumerate() {
             let (_, listed) = networks.entry(n.to_string()).or_insert((*n, Vec::new()));
             // A network may be listed by more than one group only when each of them has site
@@ -2599,9 +2616,11 @@ fn clients(cfg: &Config, r: &mut Report<'_>) {
                 o == i
                     || g.nodes.is_empty()
                     || cfg.group[o].nodes.is_empty()
-                    || group_sites
-                        .get(o)
-                        .is_some_and(|theirs| theirs.iter().any(|s| sites.contains(s)))
+                    || *shares.entry(o).or_insert_with(|| {
+                        group_sites
+                            .get(o)
+                            .is_some_and(|theirs| theirs.iter().any(|s| here.contains(s)))
+                    })
             });
             if let Some(o) = clash {
                 r.err(
@@ -2708,13 +2727,14 @@ fn group_site_selectors<'a>(
     r: &mut Report<'_>,
 ) -> Vec<&'a str> {
     let mut sites: Vec<&str> = Vec::new();
+    let mut seen: HashSet<&str> = HashSet::new();
     for (j, s) in g.nodes.iter().enumerate() {
         match group_site(s.as_str()) {
             None => r.err(
                 format!("{p}.nodes[{j}]"),
                 format!("`{s}` isn't a selector: use `site:<name>`, the site's name without spaces at its ends"),
             ),
-            Some(site) if sites.contains(&site) => {
+            Some(site) if !seen.insert(site) => {
                 r.err(format!("{p}.nodes[{j}]"), format!("`{s}` is listed twice"));
             }
             Some(site) => sites.push(site),
