@@ -21,6 +21,9 @@ serde_json = "1.0.151"
 serde_path_to_error = "0.1.20"
 thiserror = "2.0.21"
 toml = "1.1.6"
+# REQ: OPS-005 — how deep a TOML text nests, read from the parser's own events before a tree is
+# built from it (`src/depth.rs`). `toml` is built on this crate, so it adds none to the build.
+toml_parser = { version = "1.1", default-features = false, features = ["alloc"] }
 # REQ: FLT-010 (T7.10) — schedule time zones from the system tz database (/usr/share/zoneinfo;
 # the image ships it). Small, no bundled tzdb.
 jiff = { version = "1.0", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo"] }

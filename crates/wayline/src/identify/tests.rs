@@ -739,3 +739,21 @@ fn obs_025_client_id_key_is_never_classified_or_read_from_the_log() {
         "{observed:?}"
     );
 }
+
+// REQ: OBS-025 — a signatures file whose tables are nested beyond the limit is an ordinary error.
+#[test]
+fn obs_025_a_signatures_file_nested_beyond_the_limit_is_an_error() {
+    let open = format!("{{{}=", vec!["a"; 78].join("."));
+    let text = format!("x={}1{}\n", open.repeat(40), "}".repeat(40));
+    let said = std::thread::Builder::new()
+        .stack_size(2 << 20)
+        .spawn(move || catalog::with_extra(Some((&text, "local.toml"))).map(|_| ()))
+        .unwrap()
+        .join()
+        .expect("reading it ends with an answer")
+        .expect_err("refused");
+    assert!(
+        said.contains("local.toml") && said.contains("nested"),
+        "{said}"
+    );
+}

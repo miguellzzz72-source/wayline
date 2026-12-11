@@ -701,6 +701,8 @@ pub(crate) async fn run(
         } => {
             let text =
                 std::fs::read_to_string(&file).map_err(|e| format!("{}: {e}", file.display()))?;
+            // REQ: OPS-005 — the depth first, as wherever a file is read.
+            wayline_config::check_depth(&text).map_err(|e| format!("{}: {e}", file.display()))?;
             let config: Value = toml::from_str::<toml::Value>(&text)
                 .map_err(|e| format!("{}: {e}", file.display()))
                 .and_then(|t| serde_json::to_value(t).map_err(|e| e.to_string()))?;

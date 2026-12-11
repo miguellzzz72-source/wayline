@@ -722,6 +722,22 @@ mod tests {
         );
     }
 
+    // REQ: CLU-003 — a commit's file whose tables are nested beyond the limit is refused like any
+    // other file that can't be read, on a thread with the stack a worker thread has.
+    #[test]
+    fn clu_003_a_commit_nested_beyond_the_limit_is_refused() {
+        let open = format!("{{{}=", vec!["a"; 78].join("."));
+        let text = format!("x={}1{}\n", open.repeat(40), "}".repeat(40));
+        let said = std::thread::Builder::new()
+            .stack_size(2 << 20)
+            .spawn(move || check(&Config::default(), &text))
+            .unwrap()
+            .join()
+            .expect("reading it ends with an answer")
+            .expect_err("refused");
+        assert!(said.contains("nested"), "{said}");
+    }
+
     #[test]
     fn clu_003_webhooks_need_the_right_signature() {
         let tmp = tempfile::tempdir().unwrap();

@@ -14,6 +14,7 @@
 #![forbid(unsafe_code)]
 
 pub mod alert_fields;
+mod depth;
 mod env;
 pub mod mute;
 pub mod safesearch;
@@ -30,6 +31,7 @@ use std::path::Path;
 
 use toml::{Table, Value};
 
+pub use depth::{MAX_LEVELS, MAX_NAME_PARTS, MAX_NESTING, TooDeep, check_depth};
 pub use env::{ENV_PREFIX, SITE_VAR, SiteEnv};
 pub use schema::*;
 pub use types::{ByteSize, Cidr, ListenAddr, SafeString, parse_octal_mode, parse_rfc3339};
@@ -129,11 +131,14 @@ impl Loader {
         for (origin, text) in &self.layers {
             match text {
                 Err(msg) => errors.push(ConfigError::new(origin.clone(), msg)),
-                Ok(text) => match text.parse::<Table>() {
+                // REQ: OPS-005, CLU-003 — the depth first: a text nested too deeply is an error
+                // before anything is built from it.
+                Ok(text) => match check_depth(text)
+                    .map_err(|e| e.to_string())
+                    .and_then(|()| text.parse::<Table>().map_err(|e| e.to_string()))
+                {
                     Ok(t) => merge(&mut root, t),
-                    Err(e) => {
-                        errors.push(ConfigError::new(origin.clone(), e.to_string().trim_end()));
-                    }
+                    Err(e) => errors.push(ConfigError::new(origin.clone(), e.trim_end())),
                 },
             }
         }

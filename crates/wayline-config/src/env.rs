@@ -254,7 +254,9 @@ fn coerce(raw: &str, template: &Value) -> Result<Value, String> {
         Value::Array(_) => {
             // Accept a TOML inline array (`["a", "b"]`) or a comma-separated list of strings.
             if raw_t.starts_with('[') {
-                let doc: Table = toml::from_str(&format!("v = {raw_t}"))
+                let text = format!("v = {raw_t}");
+                crate::check_depth(&text).map_err(|e| format!("invalid TOML array: {e}"))?;
+                let doc: Table = toml::from_str(&text)
                     .map_err(|e| format!("invalid TOML array `{raw}`: {e}"))?;
                 doc.get("v")
                     .cloned()

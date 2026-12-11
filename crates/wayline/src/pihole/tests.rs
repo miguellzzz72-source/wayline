@@ -399,3 +399,21 @@ fn api_007_not_a_pihole() {
         .is_err()
     );
 }
+
+// REQ: API-007 — a pihole.toml whose tables are nested beyond the limit is an ordinary error.
+#[test]
+fn api_007_a_settings_file_nested_beyond_the_limit_is_an_error() {
+    let open = format!("{{{}=", vec!["a"; 78].join("."));
+    let text = format!("x={}1{}\n", open.repeat(40), "}".repeat(40));
+    let said = std::thread::Builder::new()
+        .stack_size(2 << 20)
+        .spawn(move || v6_settings(&text).map(|_| ()))
+        .unwrap()
+        .join()
+        .expect("reading it ends with an answer")
+        .expect_err("refused");
+    assert!(
+        said.contains("pihole.toml") && said.contains("nested"),
+        "{said}"
+    );
+}
