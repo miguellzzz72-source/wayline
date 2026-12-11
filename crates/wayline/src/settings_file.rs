@@ -775,7 +775,7 @@ pub(crate) fn parse(text: &str) -> Result<SettingsFile, String> {
             text.len()
         ));
     }
-    let table: toml::Table = text.parse().map_err(|e| format!("not a TOML file: {e}"))?;
+    let mut table: toml::Table = text.parse().map_err(|e| format!("not a TOML file: {e}"))?;
     let format = table
         .get("wayline_settings")
         .and_then(toml::Value::as_table)
@@ -790,30 +790,23 @@ pub(crate) fn parse(text: &str) -> Result<SettingsFile, String> {
     if format < 1 {
         return Err(format!("`format = {format}` isn't a settings format"));
     }
-    // REQ: API-014 (ADR-268) — an `expires` written as a bare TOML datetime
-    // (`expires = 2030-01-01T00:00:00Z`, no quotes) is a datetime to the parser, not a string: it is
-    // read as the text it was written as, and then checked as any expiry is (a datetime without an
-    // offset is not an RFC 3339 time and the import refuses the entry). Only the first reading,
-    // which names the line and column, is tried before this.
-    match toml::from_str(text) {
-        Ok(file) => Ok(file),
-        Err(first) => {
-            let mut table = table;
-            if stringify_expiries(&mut table) {
-                // What is wrong now is what the person has still to fix: the second reading says.
-                return table
-                    .try_into()
-                    .map_err(|second| format!("the settings file is not valid: {second}"));
-            }
-            Err(format!("the settings file is not valid: {first}"))
-        }
-    }
+    // REQ: API-014 (ADR-268, ADR-269) — the file is read ONCE, by the configuration loader's own
+    // path, so an error in a value names the key path it is at (`rule[0].action`), not a line and
+    // column (a syntax error has been found above, with its line and column). An `expires` written
+    // as a bare TOML datetime (`expires = 2030-01-01T00:00:00Z`, no quotes) is a datetime to the
+    // parser, not a string: it is made the text it was written as before the one reading, and then
+    // checked as any expiry is (a datetime without an offset is not an RFC 3339 time and the import
+    // refuses the entry). A datetime anywhere else is refused here: the loader's reading of a table
+    // would take it as text wherever a string goes, which the reading of the file never did.
+    stringify_expiries(&mut table);
+    refuse_date_times(&table, "")?;
+    wayline_config::deserialize_table(table)
+        .map_err(|e| format!("the settings file is not valid: {e}"))
 }
 
 /// Turns the `expires` datetimes of `[[rule]]` and `[[anomaly_mute]]` into the text they were
-/// written as. Whether anything was changed.
-fn stringify_expiries(table: &mut toml::Table) -> bool {
-    let mut changed = false;
+/// written as.
+fn stringify_expiries(table: &mut toml::Table) {
     for section in ["rule", "anomaly_mute"] {
         let Some(toml::Value::Array(items)) = table.get_mut(section) else {
             continue;
@@ -824,11 +817,49 @@ fn stringify_expiries(table: &mut toml::Table) -> bool {
                 && let toml::Value::Datetime(d) = v
             {
                 *v = toml::Value::String(d.to_string());
-                changed = true;
             }
         }
     }
-    changed
+}
+
+/// Refuses a TOML datetime anywhere in `table` (at `path`, `""` for the file's own table), naming
+/// the key path it is at. Only the `expires` of a rule or a mute may hold one, and by now they are text.
+fn refuse_date_times(table: &toml::Table, path: &str) -> Result<(), String> {
+    for (key, value) in table {
+        if matches!(
+            value,
+            toml::Value::Datetime(_) | toml::Value::Table(_) | toml::Value::Array(_)
+        ) {
+            let at = if path.is_empty() {
+                key.clone()
+            } else {
+                format!("{path}.{key}")
+            };
+            refuse_date_time(value, &at)?;
+        }
+    }
+    Ok(())
+}
+
+fn refuse_date_time(value: &toml::Value, at: &str) -> Result<(), String> {
+    match value {
+        toml::Value::Datetime(d) => Err(format!(
+            "the settings file is not valid: {at}: a TOML date-time (`{d}`) is read only as the `expires` of a rule or a mute; put it in quotes if it is text"
+        )),
+        toml::Value::Table(t) => refuse_date_times(t, at),
+        toml::Value::Array(items) => {
+            for (i, item) in items.iter().enumerate() {
+                if matches!(
+                    item,
+                    toml::Value::Datetime(_) | toml::Value::Table(_) | toml::Value::Array(_)
+                ) {
+                    refuse_date_time(item, &format!("{at}[{i}]"))?;
+                }
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
 }
 
 #[cfg(test)]
