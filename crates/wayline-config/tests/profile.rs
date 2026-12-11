@@ -1,11 +1,12 @@
-//! REQ: NFR-001 (ADR-170) — the release profile builds some crates for size (`opt-level = "s"`): the
-//! ones off the DNS path. This keeps that list honest:
+//! REQ: NFR-001 (ADR-170, ADR-269) — the release profile builds some crates for size (`opt-level =
+//! "z"`, which ADR-170 first set at `"s"`): the ones off the DNS path. This keeps that list honest:
 //!
 //! - no crate that runs per query (the `wayline-*` hot-path crates, `wayline-config` among them,
 //!   whose client lookup is per query, and the runtime and data-structure crates they lean on) is on
 //!   it: a 2026-11 benchmark showed `wayline-config` at `"s"` changes `ClientTable::identify` and the
-//!   query handler and loses about 10% of cache-hot throughput;
-//! - every entry is exactly `opt-level = "s"`; and
+//!   query handler and loses about 10% of cache-hot throughput, and `aws-lc-sys` (the TLS crypto)
+//!   builds a smaller and slower AWS-LC at either size level (ADR-269);
+//! - every entry is exactly `opt-level = "z"`; and
 //! - every entry still names a package in `Cargo.lock`: a dependency update that changes a version
 //!   (an entry written `name@version`) would otherwise leave cargo with only a warning, and the
 //!   saving would be gone without anyone noticing, and a name that is now in two versions is
@@ -51,6 +52,11 @@ const HOT: &[&str] = &[
     "crossbeam-channel",
     "rustls",
     "ring",
+    // The TLS crypto (DoT, DoH, DoQ, DNSSEC signatures). Not per query for plain DNS, but ADR-269
+    // measured `aws-lc-sys` at a size level as -0.44 MiB, bought by building AWS-LC as OPENSSL_SMALL:
+    // the AVX-512 AES-GCM and the P-256, P-384 and P-521 assembly are dropped.
+    "aws-lc-rs",
+    "aws-lc-sys",
     "blake3",
     "xxhash-rust",
     "zstd",
@@ -113,8 +119,8 @@ fn nfr_001_size_optimized_crates_are_off_the_dns_path() {
         );
         assert_eq!(
             level.as_deref(),
-            Some("s"),
-            "{spec}: expected opt-level = \"s\""
+            Some("z"),
+            "{spec}: expected opt-level = \"z\""
         );
     }
 }
