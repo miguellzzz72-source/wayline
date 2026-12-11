@@ -31,6 +31,18 @@ const HOT: &[&str] = &[
     "wayline-upstream",
     "wayline-config",
     "wayline-store",
+    // The recursive resolver (a `recursive://` upstream is resolved here, query by query), and the
+    // libraries a query goes through: DNSSEC validation (hickory-net and the wire format it works
+    // on, hickory-proto), DoQ and DoH/3 to clients and upstreams (quinn, quinn-proto), HTTP/2 to
+    // a DoH upstream (h2, which also carries DoH from clients under hyper), and the DoH server
+    // (hyper).
+    "wayline-recursor",
+    "hickory-proto",
+    "hickory-net",
+    "quinn",
+    "quinn-proto",
+    "h2",
+    "hyper",
     // Not per query, but kept at the release opt-level on purpose: the rollup store's queries (the
     // dashboard's lists) were 10 to 38% slower with SQLite's C code at -Os, and the wrapper's effect
     // was within noise for a saving too small to matter.
