@@ -24,6 +24,14 @@ struct Fake {
     /// read.
     devices: Mutex<Vec<ClientInfo>>,
     client_reads: std::sync::atomic::AtomicUsize,
+    /// REQ: API-014 — the next import does blocking work that ends when the test says so: it says
+    /// on the first channel that it has started, and waits for the second.
+    import_work: Mutex<
+        Option<(
+            tokio::sync::oneshot::Sender<()>,
+            std::sync::mpsc::Receiver<()>,
+        )>,
+    >,
 }
 
 /// The one finding the fake reports.
@@ -426,7 +434,17 @@ format = 1
         ));
         let saved = req.text.contains("SAVED-NOT-APPLIED");
         let replica = req.text.contains("REPLICA");
+        let work = self.import_work.lock().unwrap().take();
         Box::pin(async move {
+            if let Some((started, finish)) = work {
+                // As the node reads a file: on a blocking thread, which ends in its own time.
+                tokio::task::spawn_blocking(move || {
+                    let _ = started.send(());
+                    let _ = finish.recv();
+                })
+                .await
+                .unwrap();
+            }
             if replica {
                 return Err(Problem::new(
                     crate::problem::Code::Conflict,
@@ -6722,6 +6740,39 @@ async fn api_014_import_one_plan_at_a_time() {
     assert_eq!(s, StatusCode::OK, "{body}");
     // The place is given back when the request is over.
     assert!(app.auth.write_gate().take_import_slot().is_some());
+}
+
+/// REQ: API-014 (ADR-268, review condition 6) — the place is held until the work has ended, also
+/// when the client has stopped waiting: while its file is still being read, no second one is.
+#[tokio::test]
+async fn api_014_import_the_place_is_held_until_the_work_ends() {
+    for apply in [false, true] {
+        let (app, fake) = app();
+        let query = if apply { "dryRun=false" } else { "" };
+        let (started, has_started) = tokio::sync::oneshot::channel();
+        let (finish, may_finish) = std::sync::mpsc::channel();
+        *fake.import_work.lock().unwrap() = Some((started, may_finish));
+        {
+            let first = import_post(&app, query, &app.bearer, "x", &[("if-match", "7")]);
+            tokio::pin!(first);
+            tokio::select! {
+                (s, _, body) = &mut first => panic!("answered before its work ended: {s} {body}"),
+                started = has_started => started.unwrap(),
+            }
+            // The client goes away here: its request is dropped.
+        }
+        let (s, _, body) = import_post(&app, "", &app.bearer, "x", &[]).await;
+        finish.send(()).unwrap();
+        assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "apply={apply}: {body}");
+        // And it is given back once the work has ended.
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            while app.auth.write_gate().take_import_slot().is_none() {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the place is given back");
+    }
 }
 
 /// REQ: API-014, AGT-003 (ADR-268, review condition 6) — a retried apply with the same
