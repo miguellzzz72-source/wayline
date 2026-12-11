@@ -291,6 +291,9 @@ fn build_upstreams<'c>(
         };
         let bootstrap = match (&ep.host, u.bootstrap.is_empty()) {
             (Host::Ip(_), _) => None,
+            // REQ: UPS-012 — `recursive://` names no host to resolve (its placeholder host
+            // isn't one), so it needs no bootstrap even when resolv.conf lists only ourselves.
+            _ if ep.protocol == Protocol::Recursive => None,
             // The proxy resolves the name (REQ: UPS-010).
             (Host::Name(_), true) if proxy.is_some() => None,
             (Host::Name(_), false) => Some(Arc::new(Bootstrap::new(
@@ -310,6 +313,20 @@ fn build_upstreams<'c>(
                 }
                 Some(Arc::clone(bs))
             }
+        };
+        // REQ: DNS-022 — a `recursive://` upstream's stub zone.
+        let stubs = match &u.recursive.stub_zone {
+            None => Vec::new(),
+            Some(z) => match NameBuf::from_presentation(z) {
+                Ok(zone) => vec![wayline_recursor::Stub {
+                    zone,
+                    servers: u.recursive.stub_servers.clone(),
+                }],
+                Err(e) => {
+                    errors.push(format!("upstream `{}`: stub zone `{z}`: {e}", u.name));
+                    continue;
+                }
+            },
         };
         let (stamp_tls_name, dnscrypt) = stamp_options(stamp.as_ref());
         // REQ: UPS-003 (T9.17) — a DoH/DoT/DoQ stamp's certificate hashes are enforced.
@@ -347,6 +364,7 @@ fn build_upstreams<'c>(
             recursive: wayline_recursor::Settings {
                 qname_minimization: u.recursive.qname_minimization,
                 case_randomization: u.recursive.case_randomization,
+                stubs,
                 ..wayline_recursor::Settings::default()
             }
             .with_ipv6(u.recursive.ipv6),
