@@ -1080,3 +1080,15 @@ Started 2026-12-10 for GitHub issue #196: move the settings a person made by han
   - *Done 2026-12-10 (ADR-268's import rules Proposed for the owner):* `crates/wayline/src/settings_import.rs` (the planner), `ApiBackend::settings_import` and `Federated::settings_import`, `State::put_managed_batch` and `State::scratch_copy`, `POST /api/v1/settings/import` (`settings_api.rs`, the one-import-at-a-time place in `config_api.rs`), `wayline ctl import-settings` (`ctl_settings.rs`), the docs (`running.md`, `running/web-ui-api-and-agents.md`, `site/guide-upgrades.html`), the tests named in ADR-268 (`api_014_import_*`, `api_014_ctl_import_settings_*`, `api_014_a_*` in the store).
   - *Not done:* the page (T47.3), and any MCP tool (decided: none); an import that replaces or merges entries (decided: none).
 - [ ] **T47.3 A page for export and import in Settings (API-011, API-014).** *(Not done.)* The web UI side of T47.1 and T47.2, on the **Backup & restore** tab of Settings, beside the backup download (the owner's decision 2026-12-10; the download moved there from the System tab).
+
+## M48 — Network Dependency Intelligence (ADR-270)
+Started 2026-12-11 for the owner's YC-facing vision. The graph is a per-request projection; nothing
+runs on the DNS path.
+
+- [x] **T48.1 The graph model, blast radius, and correlation (NDI-001..NDI-010).** *(NDI-001..NDI-010; ADR-270)* `wayline-graph` owns `Node`, `Edge`, `Provenance`, `Confidence`, validity windows, deterministic blast radius, and the investigation report. No I/O.
+  - *AC:* (1) Edges deduplicate and keep the strongest provenance/confidence. (2) `snapshot_at` excludes edges not yet valid and expired edges. (3) Blast radius returns direct and transitive dependents, ordered by distance then id, and never crosses an expired edge. (4) A change closer to the first signal outranks a distant one; an unrelated change loses to a graph-relevant one. (5) No hypothesis without evidence. (6) The same input serializes byte for byte.
+  - *Done 2026-12-11:* `crates/wayline-graph/`, `spec/14-network-dependency-intelligence.md`, ADR-270 (Proposed).
+- [x] **T48.2 `GET /api/v1/investigations` (NDI-005..NDI-009).** *(NDI-005..NDI-009; ADR-270)* Build the observed graph from `Backend::queries`, turn change markers into change events, derive failure signals, and return the report. Read-only; `viewer`.
+  - *AC:* A window with a change marker and a failure returns a ranked hypothesis with evidence; an empty window returns an explicit "no evidence" report; the route is in OpenAPI and has a handler test with a fake backend.
+  - *Done 2026-12-11:* `crates/wayline-api/src/investigation_api.rs`, route merged in `lib.rs`, OpenAPI regenerated, `docs/NETWORK_DEPENDENCY_INTELLIGENCE.md` updated. Tests: `ndi_005_*`, `ndi_007_*` in the module; `cargo test -p wayline-api --lib investigation_api` passes. The endpoint reads the query log and change markers per request; no storage or hot-path change.
+- [ ] **T48.3 The UI investigation view (NDI-007).** *(NDI-007)* A page that asks for a subject and a window, then shows the report and the graph context. Not started.

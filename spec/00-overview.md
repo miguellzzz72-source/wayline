@@ -71,6 +71,7 @@ All performance gates are measured with the harness in `09`.
 | `07-api-and-ui.md` | REST/streaming API, auth, UI scope |
 | `08-deployment-config-security.md` | Kubernetes/Helm, Pi/Linux, config model, security |
 | `13-agent-api-and-mcp.md` | Agent-ready API, MCP server, agent auth/guardrails, plan/apply |
+| `14-network-dependency-intelligence.md` | Dependency graph, blast radius, incident correlation, explainable diagnosis |
 | `12-clustering-and-ha.md` | Cluster membership, config replication, failover/fencing, federated telemetry, single management plane |
 | `09-testing-and-benchmarks.md` | Test strategy, conformance, comparative benchmark harness |
 | `10-roadmap-and-tasks.md` | Milestones and ordered task list with acceptance criteria |

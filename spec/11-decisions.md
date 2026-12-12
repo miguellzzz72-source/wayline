@@ -5958,3 +5958,31 @@ REQ: API-014, API-002, AGT-004, CLU-003.
 - **Not measured:** how much slower the code now built at `"z"` is per call (the API, replication, parsing a configuration file).
 
 REQ: NFR-001, OPS-001, API-014.
+
+## ADR-270 — Dependency intelligence is an off-path, evidence-first read (Proposed)
+
+**Context:** Wayline already records every DNS question, every change marker, health signals, and
+Kubernetes workloads. The Network Dependency Intelligence vision needs a graph, blast radius,
+correlation, replay, and an explainable report. The DNS path is budgeted at 250 µs p99 and must
+never depend on telemetry, storage, or the API (ADR-005, CLU-004).
+
+**Decision:**
+- The graph is built per request from bounded observations, not maintained on the query path.
+- A new `wayline-graph` crate owns the model, blast radius, and correlation. It has no I/O and no
+  knowledge of HTTP, SQLite, or the resolver.
+- Every edge carries `declared`, `observed`, or `inferred` provenance and an integer confidence.
+  Inferred edges are always labeled.
+- The first API is a read-only `GET /api/v1/investigations`, built from `Backend::queries` and
+  `Backend::annotations`; it adds no new storage engine and no graph database.
+- A hypothesis without evidence is not emitted.
+
+**Consequences:**
+- No new dependency, no allocation or lock on the hot path, and no schema migration in v1.
+- The graph is a projection: rebuilding it per request is acceptable for the bounded windows the
+  API allows, and it keeps the source of truth in the query log and change markers.
+- Correlation is rule-based and auditable. A model may phrase the report later, but cannot change
+  the evidence or the score.
+- Large installations may need a cached projection later; that would be a new ADR, not a silent
+  change to this one.
+
+REQ: NDI-001..NDI-010.

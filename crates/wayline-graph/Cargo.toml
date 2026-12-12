@@ -1,0 +1,18 @@
+[package]
+name = "wayline-graph"
+description = "Dependency graph, blast radius, and evidence-first incident correlation."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+serde = { version = "1.0.229", features = ["derive"] }
+
+[dev-dependencies]
+serde_json = "1.0.151"
