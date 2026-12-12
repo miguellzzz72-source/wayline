@@ -9,10 +9,11 @@
 
   <g transform="translate(72 112) scale(2.3)">
     <rect width="64" height="64" rx="14" fill="#0b3a5b"/>
-    <rect x="17" y="10" width="4" height="44" rx="2" fill="#e8eef6"/>
-    <path d="M21 16 C31 13 39 19 49 15 L49 22 C39 26 31 20 21 23 Z" fill="#e4572e"/>
-    <path d="M21 28 C29 26 35 30 43 27 L43 32 C35 35 29 31 21 33 Z" fill="#1f9d55"/>
-    <circle cx="19" cy="54" r="5" fill="none" stroke="#e8eef6" stroke-width="3"/>
+    <path d="M14 23 C24 18 34 26 44 20" fill="none" stroke="#e8eef6" stroke-width="4" stroke-linecap="round"/>
+    <path d="M14 33 C26 28 36 36 50 29" fill="none" stroke="#e8eef6" stroke-width="4" stroke-linecap="round"/>
+    <path d="M14 43 C24 38 32 45 40 40" fill="none" stroke="#e8eef6" stroke-width="4" stroke-linecap="round"/>
+    <path d="M43 21 L55 29 L43 37 Z" fill="#e4572e"/>
+    <circle cx="14" cy="33" r="4" fill="#1f9d55"/>
   </g>
 
   <text x="280" y="200" font-family="Inter, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="108" font-weight="700" letter-spacing="-4" fill="#0b3a5b">Wayline</text>
