@@ -3566,321 +3566,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "wayline"
-version = "0.12.0"
-dependencies = [
- "allocation-counter",
- "arc-swap",
- "aws-lc-rs",
- "axum",
- "base64 0.23.1",
- "blake3",
- "bytes",
- "clap",
- "dhat",
- "http",
- "hyper",
- "hyper-util",
- "md-5",
- "mimalloc",
- "minisign-verify",
- "miniz_oxide",
- "rand 0.10.4",
- "rcgen",
- "roxmltree",
- "rusqlite",
- "rustix",
- "rustls",
- "serde",
- "serde_json",
- "socket2",
- "wayline-api",
- "wayline-cache",
- "wayline-cluster",
- "wayline-config",
- "wayline-filter",
- "wayline-git",
- "wayline-net",
- "wayline-policy",
- "wayline-proto",
- "wayline-store",
- "wayline-support",
- "wayline-telemetry",
- "wayline-upstream",
- "tempfile",
- "tokio",
- "tokio-rustls",
- "toml",
- "tower",
- "tracing",
- "tracing-subscriber",
- "webpki-roots",
- "zstd",
-]
-
-[[package]]
-name = "wayline-api"
-version = "0.12.0"
-dependencies = [
- "argon2",
- "axum",
- "base64 0.23.1",
- "blake3",
- "chrono",
- "futures-util",
- "miniz_oxide",
- "openidconnect",
- "rand 0.10.4",
- "rust-embed",
- "serde",
- "serde_json",
- "wayline-config",
- "wayline-store",
- "wayline-telemetry",
- "tokio",
- "toml",
- "totp-rs",
- "tower",
- "tracing",
- "utoipa",
-]
-
-[[package]]
-name = "wayline-cache"
-version = "0.12.0"
-dependencies = [
- "allocation-counter",
- "criterion",
- "parking_lot 0.13.0",
- "wayline-proto",
- "tokio",
-]
-
-[[package]]
-name = "wayline-cluster"
-version = "0.12.0"
-dependencies = [
- "aws-lc-rs",
- "blake3",
- "bytes",
- "http-body-util",
- "hyper",
- "hyper-util",
- "prost",
- "rand 0.10.4",
- "rcgen",
- "rustix",
- "rustls",
- "rustls-pki-types",
- "serde",
- "serde_json",
- "wayline-net",
- "tempfile",
- "thiserror 2.0.21",
- "time",
- "tokio",
- "tokio-rustls",
- "tracing",
- "x509-parser",
-]
-
-[[package]]
-name = "wayline-config"
-version = "0.12.0"
-dependencies = [
- "jiff 1.1.0",
- "schemars 1.2.3",
- "serde",
- "serde_json",
- "serde_path_to_error",
- "thiserror 2.0.21",
- "toml",
- "toml_parser",
-]
-
-[[package]]
-name = "wayline-filter"
-version = "0.12.0"
-dependencies = [
- "allocation-counter",
- "blake3",
- "bytes",
- "fst",
- "http",
- "http-body-util",
- "hyper",
- "hyper-util",
- "idna",
- "insta",
- "rand 0.10.4",
- "rcgen",
- "regex-automata",
- "regex-syntax",
- "rustls",
- "serde",
- "serde_json",
- "wayline-config",
- "wayline-net",
- "wayline-proto",
- "tempfile",
- "thiserror 2.0.21",
- "tokio",
- "tokio-rustls",
- "tracing",
- "webpki-roots",
- "xxhash-rust",
- "zstd",
-]
-
-[[package]]
-name = "wayline-git"
-version = "0.12.0"
-dependencies = [
- "aws-lc-rs",
- "base64 0.23.1",
- "miniz_oxide",
- "tempfile",
- "tokio",
-]
-
-[[package]]
-name = "wayline-net"
-version = "0.12.0"
-dependencies = [
- "bytes",
- "h3",
- "h3-quinn",
- "http-body-util",
- "hyper",
- "hyper-util",
- "libc",
- "libmimalloc-sys",
- "quinn",
- "rustls",
- "rustls-pki-types",
- "rustls-webpki",
- "socket2",
- "wayline-proto",
- "tempfile",
- "tokio",
- "tokio-rustls",
- "tracing",
-]
-
-[[package]]
-name = "wayline-policy"
-version = "0.12.0"
-dependencies = [
- "allocation-counter",
- "arc-swap",
- "criterion",
- "parking_lot 0.13.0",
- "wayline-config",
- "wayline-proto",
- "xxhash-rust",
-]
-
-[[package]]
-name = "wayline-proto"
-version = "0.12.0"
-dependencies = [
- "criterion",
- "hickory-proto",
- "proptest",
- "thiserror 2.0.21",
- "xxhash-rust",
-]
-
-[[package]]
-name = "wayline-recursor"
-version = "0.12.0"
-dependencies = [
- "parking_lot 0.13.0",
- "rand 0.10.4",
- "wayline-proto",
- "thiserror 2.0.21",
- "tokio",
- "tracing",
-]
-
-[[package]]
-name = "wayline-store"
-version = "0.12.0"
-dependencies = [
- "blake3",
- "memchr",
- "rand 0.10.4",
- "regex-automata",
- "rusqlite",
- "serde",
- "wayline-telemetry",
- "tempfile",
- "thiserror 2.0.21",
- "xxhash-rust",
- "zstd",
-]
-
-[[package]]
-name = "wayline-support"
-version = "0.12.0"
-dependencies = [
- "blake3",
- "miniz_oxide",
- "regex-automata",
- "schemars 1.2.3",
- "serde",
- "serde_json",
- "wayline-config",
-]
-
-[[package]]
-name = "wayline-telemetry"
-version = "0.12.0"
-dependencies = [
- "allocation-counter",
- "blake3",
- "hdrhistogram",
- "rtrb",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "wayline-upstream"
-version = "0.12.0"
-dependencies = [
- "allocation-counter",
- "aws-lc-rs",
- "bytes",
- "crypto_box",
- "ed25519-dalek",
- "futures-util",
- "h2",
- "h3",
- "h3-quinn",
- "hickory-net",
- "http",
- "parking_lot 0.13.0",
- "quinn",
- "rand 0.10.4",
- "rcgen",
- "rustls",
- "serde",
- "wayline-config",
- "wayline-net",
- "wayline-proto",
- "wayline-recursor",
- "tempfile",
- "thiserror 2.0.21",
- "time",
- "tokio",
- "tokio-rustls",
- "toml",
- "tracing",
- "webpki-roots",
-]
-
-[[package]]
 name = "tempfile"
 version = "3.27.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4383,6 +4068,330 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "23f0c9c52aa7cd7d77769a4cfe2a9adb1b331f489a41d912ce14513d5ab995c6"
 dependencies = [
  "unicode-ident",
+]
+
+[[package]]
+name = "wayline"
+version = "0.12.0"
+dependencies = [
+ "allocation-counter",
+ "arc-swap",
+ "aws-lc-rs",
+ "axum",
+ "base64 0.23.1",
+ "blake3",
+ "bytes",
+ "clap",
+ "dhat",
+ "http",
+ "hyper",
+ "hyper-util",
+ "md-5",
+ "mimalloc",
+ "minisign-verify",
+ "miniz_oxide",
+ "rand 0.10.4",
+ "rcgen",
+ "roxmltree",
+ "rusqlite",
+ "rustix",
+ "rustls",
+ "serde",
+ "serde_json",
+ "socket2",
+ "tempfile",
+ "tokio",
+ "tokio-rustls",
+ "toml",
+ "tower",
+ "tracing",
+ "tracing-subscriber",
+ "wayline-api",
+ "wayline-cache",
+ "wayline-cluster",
+ "wayline-config",
+ "wayline-filter",
+ "wayline-git",
+ "wayline-net",
+ "wayline-policy",
+ "wayline-proto",
+ "wayline-store",
+ "wayline-support",
+ "wayline-telemetry",
+ "wayline-upstream",
+ "webpki-roots",
+ "zstd",
+]
+
+[[package]]
+name = "wayline-api"
+version = "0.12.0"
+dependencies = [
+ "argon2",
+ "axum",
+ "base64 0.23.1",
+ "blake3",
+ "chrono",
+ "futures-util",
+ "miniz_oxide",
+ "openidconnect",
+ "rand 0.10.4",
+ "rust-embed",
+ "serde",
+ "serde_json",
+ "tokio",
+ "toml",
+ "totp-rs",
+ "tower",
+ "tracing",
+ "utoipa",
+ "wayline-config",
+ "wayline-graph",
+ "wayline-store",
+ "wayline-telemetry",
+]
+
+[[package]]
+name = "wayline-cache"
+version = "0.12.0"
+dependencies = [
+ "allocation-counter",
+ "criterion",
+ "parking_lot 0.13.0",
+ "tokio",
+ "wayline-proto",
+]
+
+[[package]]
+name = "wayline-cluster"
+version = "0.12.0"
+dependencies = [
+ "aws-lc-rs",
+ "blake3",
+ "bytes",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "prost",
+ "rand 0.10.4",
+ "rcgen",
+ "rustix",
+ "rustls",
+ "rustls-pki-types",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "time",
+ "tokio",
+ "tokio-rustls",
+ "tracing",
+ "wayline-net",
+ "x509-parser",
+]
+
+[[package]]
+name = "wayline-config"
+version = "0.12.0"
+dependencies = [
+ "jiff 1.1.0",
+ "schemars 1.2.3",
+ "serde",
+ "serde_json",
+ "serde_path_to_error",
+ "thiserror 2.0.21",
+ "toml",
+ "toml_parser",
+]
+
+[[package]]
+name = "wayline-filter"
+version = "0.12.0"
+dependencies = [
+ "allocation-counter",
+ "blake3",
+ "bytes",
+ "fst",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "idna",
+ "insta",
+ "rand 0.10.4",
+ "rcgen",
+ "regex-automata",
+ "regex-syntax",
+ "rustls",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-rustls",
+ "tracing",
+ "wayline-config",
+ "wayline-net",
+ "wayline-proto",
+ "webpki-roots",
+ "xxhash-rust",
+ "zstd",
+]
+
+[[package]]
+name = "wayline-git"
+version = "0.12.0"
+dependencies = [
+ "aws-lc-rs",
+ "base64 0.23.1",
+ "miniz_oxide",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
+name = "wayline-graph"
+version = "0.12.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "wayline-net"
+version = "0.12.0"
+dependencies = [
+ "bytes",
+ "h3",
+ "h3-quinn",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "libc",
+ "libmimalloc-sys",
+ "quinn",
+ "rustls",
+ "rustls-pki-types",
+ "rustls-webpki",
+ "socket2",
+ "tempfile",
+ "tokio",
+ "tokio-rustls",
+ "tracing",
+ "wayline-proto",
+]
+
+[[package]]
+name = "wayline-policy"
+version = "0.12.0"
+dependencies = [
+ "allocation-counter",
+ "arc-swap",
+ "criterion",
+ "parking_lot 0.13.0",
+ "wayline-config",
+ "wayline-proto",
+ "xxhash-rust",
+]
+
+[[package]]
+name = "wayline-proto"
+version = "0.12.0"
+dependencies = [
+ "criterion",
+ "hickory-proto",
+ "proptest",
+ "thiserror 2.0.21",
+ "xxhash-rust",
+]
+
+[[package]]
+name = "wayline-recursor"
+version = "0.12.0"
+dependencies = [
+ "parking_lot 0.13.0",
+ "rand 0.10.4",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "wayline-proto",
+]
+
+[[package]]
+name = "wayline-store"
+version = "0.12.0"
+dependencies = [
+ "blake3",
+ "memchr",
+ "rand 0.10.4",
+ "regex-automata",
+ "rusqlite",
+ "serde",
+ "tempfile",
+ "thiserror 2.0.21",
+ "wayline-telemetry",
+ "xxhash-rust",
+ "zstd",
+]
+
+[[package]]
+name = "wayline-support"
+version = "0.12.0"
+dependencies = [
+ "blake3",
+ "miniz_oxide",
+ "regex-automata",
+ "schemars 1.2.3",
+ "serde",
+ "serde_json",
+ "wayline-config",
+]
+
+[[package]]
+name = "wayline-telemetry"
+version = "0.12.0"
+dependencies = [
+ "allocation-counter",
+ "blake3",
+ "hdrhistogram",
+ "rtrb",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "wayline-upstream"
+version = "0.12.0"
+dependencies = [
+ "allocation-counter",
+ "aws-lc-rs",
+ "bytes",
+ "crypto_box",
+ "ed25519-dalek",
+ "futures-util",
+ "h2",
+ "h3",
+ "h3-quinn",
+ "hickory-net",
+ "http",
+ "parking_lot 0.13.0",
+ "quinn",
+ "rand 0.10.4",
+ "rcgen",
+ "rustls",
+ "serde",
+ "tempfile",
+ "thiserror 2.0.21",
+ "time",
+ "tokio",
+ "tokio-rustls",
+ "toml",
+ "tracing",
+ "wayline-config",
+ "wayline-net",
+ "wayline-proto",
+ "wayline-recursor",
+ "webpki-roots",
 ]
 
 [[package]]

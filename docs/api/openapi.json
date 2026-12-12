@@ -4732,6 +4732,98 @@
         }
       }
     },
+    "/api/v1/investigations": {
+      "get": {
+        "tags": [
+          "queries"
+        ],
+        "summary": "Correlates changes and failures around one subject.",
+        "description": "REQ: NDI-005..NDI-009 (ADR-270). Read-only; needs `viewer`.",
+        "operationId": "investigate_incident",
+        "parameters": [
+          {
+            "name": "from",
+            "in": "query",
+            "description": "Start: RFC 3339 or relative (default 6 hours ago).",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "example": "-6h"
+          },
+          {
+            "name": "to",
+            "in": "query",
+            "description": "End (default now).",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "subject",
+            "in": "query",
+            "description": "`kind:name`, a client address, or a device name. Default: the node with the most failure\nsignals in the window.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "example": "service:database"
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "Rows to read from the query log (1–5000, default 1000).",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "scope",
+            "in": "query",
+            "description": "`cluster` (default), `site:<name>`, `node:<name or ID>`, or `node:local`.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The ranked hypotheses and the six-section report.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InvestigationView"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request: problem+json says which parameter and how to fix it.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The query log is off.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/kubernetes/map/{key}": {
       "put": {
         "tags": [
@@ -10356,6 +10448,30 @@
           }
         }
       },
+      "AffectedView": {
+        "type": "object",
+        "required": [
+          "node",
+          "distance",
+          "path"
+        ],
+        "properties": {
+          "distance": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "node": {
+            "type": "string"
+          },
+          "path": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
       "AffinityNode": {
         "type": "object",
         "description": "REQ: CLU-014 — one node's share of a device's queries.",
@@ -12146,6 +12262,43 @@
               "minimum": 0
             },
             "description": "One per bucket; null before any node has data, as `answers`."
+          }
+        }
+      },
+      "ChangeLineView": {
+        "type": "object",
+        "required": [
+          "id",
+          "atMs",
+          "kind",
+          "summary"
+        ],
+        "properties": {
+          "actor": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "atMs": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "id": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "source": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "summary": {
+            "type": "string"
           }
         }
       },
@@ -14811,6 +14964,35 @@
           }
         }
       },
+      "EvidenceView": {
+        "type": "object",
+        "required": [
+          "id",
+          "kind",
+          "atMs",
+          "summary",
+          "reference"
+        ],
+        "properties": {
+          "atMs": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "id": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "reference": {
+            "type": "string"
+          },
+          "summary": {
+            "type": "string"
+          }
+        }
+      },
       "ExplainBlock": {
         "type": "object",
         "required": [
@@ -15141,6 +15323,42 @@
           "summary": {
             "type": "string",
             "description": "One sentence for people."
+          }
+        }
+      },
+      "FailingView": {
+        "type": "object",
+        "required": [
+          "node",
+          "count",
+          "worst",
+          "firstMs",
+          "lastMs",
+          "summary"
+        ],
+        "properties": {
+          "count": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "firstMs": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "lastMs": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "node": {
+            "type": "string"
+          },
+          "summary": {
+            "type": "string"
+          },
+          "worst": {
+            "type": "string"
           }
         }
       },
@@ -16282,6 +16500,47 @@
           "previous"
         ]
       },
+      "HypothesisView": {
+        "type": "object",
+        "required": [
+          "changeId",
+          "changeAtMs",
+          "score",
+          "statement",
+          "affected",
+          "evidence"
+        ],
+        "properties": {
+          "affected": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "changeAtMs": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "changeId": {
+            "type": "string"
+          },
+          "evidence": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/EvidenceView"
+            }
+          },
+          "score": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "statement": {
+            "type": "string"
+          }
+        }
+      },
       "IdentityEvidence": {
         "type": "object",
         "description": "REQ: OBS-025 — the evidence behind an identity.",
@@ -16367,6 +16626,51 @@
           "score": {
             "type": "number",
             "format": "float"
+          }
+        }
+      },
+      "InvestigationView": {
+        "type": "object",
+        "description": "The wire form of one investigation.",
+        "required": [
+          "subject",
+          "fromMs",
+          "toMs",
+          "hypotheses",
+          "report",
+          "truncated"
+        ],
+        "properties": {
+          "fromMs": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "hypotheses": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/HypothesisView"
+            }
+          },
+          "missingNodes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "report": {
+            "$ref": "#/components/schemas/ReportView"
+          },
+          "subject": {
+            "type": "string"
+          },
+          "toMs": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "truncated": {
+            "type": "boolean"
           }
         }
       },
@@ -21939,6 +22243,62 @@
             "type": "array",
             "items": {
               "type": "string"
+            }
+          }
+        }
+      },
+      "ReportView": {
+        "type": "object",
+        "required": [
+          "whatChanged",
+          "affected",
+          "failing",
+          "evidence",
+          "actions"
+        ],
+        "properties": {
+          "actions": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "affected": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AffectedView"
+            }
+          },
+          "evidence": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/EvidenceView"
+            }
+          },
+          "failing": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/FailingView"
+            }
+          },
+          "firstFailureMs": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
+          "note": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "whatChanged": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ChangeLineView"
             }
           }
         }

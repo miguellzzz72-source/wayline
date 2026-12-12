@@ -55,3 +55,31 @@ Não é uma IA inventando a causa de uma falha. É um mecanismo baseado em event
 ## Ressalva técnica
 
 DNS não revela sozinho todas as dependências de uma aplicação. É necessário combinar os dados com integrações e informações declaradas pela infraestrutura, indicando também o nível de confiança das relações inferidas.
+
+## Estado no código (0.12.0)
+
+A primeira camada está implementada:
+
+- `crates/wayline-graph`: o grafo, a validade temporal, o blast radius e a correlação. Não faz I/O e não roda no caminho de consulta (ADR-270).
+- `GET /api/v1/investigations`: monta o grafo observado a partir do query log e dos change markers, correlaciona e devolve o relatório de seis seções.
+- `spec/14-network-dependency-intelligence.md`: os requisitos `NDI-001..NDI-010`.
+- `spec/10`: `M48` acompanha o que falta (UI e mais fontes de mudança).
+
+Exemplo:
+
+```bash
+curl -s 'http://127.0.0.1:8080/api/v1/investigations?from=-6h&subject=service:database' \
+  -H "Authorization: Bearer $WAYLINE_TOKEN" | jq
+```
+
+A resposta traz `hypotheses` (com `score` e `evidence`), `report.whatChanged`, `report.firstFailureMs`, `report.affected`, `report.failing`, `report.evidence` e `report.actions`. Quando não há evidência suficiente, `report.note` diz isso em vez de inventar uma causa.
+
+### Confiança das relações
+
+| Proveniência | Como entra | Uso |
+| --- | --- | --- |
+| `declared` | Manifesto, Terraform, zona, afirmação do operador | A mais forte; aparece primeiro |
+| `observed` | Consulta DNS, trace, health check | Prova de uso real |
+| `inferred` | Heurística de nome ou tempo | Sempre rotulada; nunca escondida |
+
+O grafo da API é uma projeção por requisição, limitada por `limit` e pelas constantes de `wayline-graph`. Uma instalação grande pode precisar de cache depois; isso será outro ADR, não uma mudança silenciosa neste.
