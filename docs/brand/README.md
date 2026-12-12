@@ -1,6 +1,7 @@
 # Wayline brand assets
 
-The mark is a mast with a wayline streaming in the wind: what DNS shows you about your network.
+The mark is a wayline: three streams of network traffic flowing toward an orange direction
+arrow, with a green origin point. It is the DNS-derived view of where traffic is going.
 
 ## Files
 
