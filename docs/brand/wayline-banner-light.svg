@@ -1,0 +1,44 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 420" role="img" aria-label="Wayline — Know what broke, and why.">
+  <defs>
+    <pattern id="wayline-grid-light" width="40" height="40" patternUnits="userSpaceOnUse">
+      <path d="M40 0H0V40" fill="none" stroke="#0b3a5b" stroke-opacity="0.05" stroke-width="1"/>
+    </pattern>
+  </defs>
+  <rect width="1280" height="420" fill="#e8eef6"/>
+  <rect width="1280" height="420" fill="url(#wayline-grid-light)"/>
+
+  <g transform="translate(72 112) scale(2.3)">
+    <rect width="64" height="64" rx="14" fill="#0b3a5b"/>
+    <rect x="17" y="10" width="4" height="44" rx="2" fill="#e8eef6"/>
+    <path d="M21 16 C31 13 39 19 49 15 L49 22 C39 26 31 20 21 23 Z" fill="#e4572e"/>
+    <path d="M21 28 C29 26 35 30 43 27 L43 32 C35 35 29 31 21 33 Z" fill="#1f9d55"/>
+    <circle cx="19" cy="54" r="5" fill="none" stroke="#e8eef6" stroke-width="3"/>
+  </g>
+
+  <text x="280" y="200" font-family="Inter, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="108" font-weight="700" letter-spacing="-4" fill="#0b3a5b">Wayline</text>
+  <text x="284" y="258" font-family="Inter, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="30" font-weight="500" fill="#0b3a5b" opacity="0.9">Know what broke — and why.</text>
+  <text x="284" y="300" font-family="Inter, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16" font-weight="400" fill="#0b3a5b" opacity="0.6">Dependency graph · blast radius · evidence-first diagnosis</text>
+
+  <line x1="820" y1="96" x2="820" y2="326" stroke="#0b3a5b" stroke-opacity="0.12" stroke-width="1"/>
+
+  <line x1="870" y1="170" x2="960" y2="135" stroke="#0b3a5b" stroke-opacity="0.3" stroke-width="1.5"/>
+  <line x1="960" y1="135" x2="1060" y2="190" stroke="#1f9d55" stroke-opacity="0.85" stroke-width="2"/>
+  <line x1="1060" y1="190" x2="1160" y2="150" stroke="#0b3a5b" stroke-opacity="0.3" stroke-width="1.5"/>
+  <line x1="1060" y1="190" x2="1135" y2="300" stroke="#e4572e" stroke-opacity="0.95" stroke-width="2"/>
+  <line x1="960" y1="135" x2="1135" y2="300" stroke="#0b3a5b" stroke-opacity="0.14" stroke-width="1.5" stroke-dasharray="4 6"/>
+
+  <circle cx="1060" cy="190" r="24" fill="none" stroke="#e4572e" stroke-opacity="0.4" stroke-width="1.5" stroke-dasharray="3 5"/>
+  <circle cx="870" cy="170" r="7" fill="#e8eef6" stroke="#0b3a5b" stroke-opacity="0.7" stroke-width="1.5"/>
+  <circle cx="960" cy="135" r="9" fill="#e8eef6" stroke="#0b3a5b" stroke-opacity="0.8" stroke-width="1.5"/>
+  <circle cx="1060" cy="190" r="10" fill="#e4572e" stroke="#e8eef6" stroke-width="2"/>
+  <circle cx="1160" cy="150" r="8" fill="#e8eef6" stroke="#0b3a5b" stroke-opacity="0.7" stroke-width="1.5"/>
+  <circle cx="1135" cy="300" r="9" fill="#e8eef6" stroke="#0b3a5b" stroke-opacity="0.7" stroke-width="1.5"/>
+
+  <text x="870" y="195" text-anchor="middle" font-family="Inter, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" fill="#0b3a5b" opacity="0.65">device</text>
+  <text x="960" y="112" text-anchor="middle" font-family="Inter, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" fill="#0b3a5b" opacity="0.65">dns</text>
+  <text x="1082" y="194" text-anchor="start" font-family="Inter, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" fill="#0b3a5b" opacity="0.8">api</text>
+  <text x="1160" y="127" text-anchor="middle" font-family="Inter, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" fill="#0b3a5b" opacity="0.65">db</text>
+  <text x="1135" y="326" text-anchor="middle" font-family="Inter, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" fill="#0b3a5b" opacity="0.65">cloud</text>
+
+  <text x="1200" y="386" text-anchor="end" font-family="Inter, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" fill="#0b3a5b" opacity="0.45">Open source · Apache-2.0 / MIT</text>
+</svg>
