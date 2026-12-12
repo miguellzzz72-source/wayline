@@ -1604,6 +1604,8 @@ async fn watch_main(
     let mut fixture_mtime = None;
     let mut warned = HashSet::new();
     let mut last_built: Option<Stamp> = None;
+    let mut last_workloads: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut first_workloads = true;
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     while !stop.load(Ordering::Relaxed) {
@@ -1687,6 +1689,8 @@ async fn watch_main(
             &needed,
             &mut last_built,
             &mut warned,
+            &mut last_workloads,
+            &mut first_workloads,
             now_s(),
         );
     }
@@ -1698,6 +1702,23 @@ async fn watch_main(
 /// What a build was made from: the model's changes, the `[kubernetes]` section, the group
 /// names, and whether every pod scope had listed. A rebuild is skipped while it's the same.
 type Stamp = (u64, KubernetesConfig, Vec<String>, bool);
+
+/// The pod names of every workload, for detecting a rollout, a scale, or a removal.
+fn workload_fingerprints(table: &WorkloadTable) -> BTreeMap<String, Vec<String>> {
+    table
+        .workloads()
+        .iter()
+        .map(|workload| {
+            let mut pods: Vec<String> = workload
+                .pods
+                .iter()
+                .map(|pod| pod.name.to_string())
+                .collect();
+            pods.sort();
+            (workload.text.to_string(), pods)
+        })
+        .collect()
+}
 
 /// REQ: FLT-017, CLU-009 (ADR-249) — one pass of the watcher's rebuild: when the model, the
 /// configuration, the group names or the listed state changed since the last build, builds the
@@ -1713,6 +1734,8 @@ fn rebuild(
     scopes: &[Option<String>],
     last_built: &mut Option<Stamp>,
     warned: &mut HashSet<String>,
+    last_workloads: &mut BTreeMap<String, Vec<String>>,
+    first_workloads: &mut bool,
     now: u64,
 ) {
     let kube = &src.pipeline.kube;
@@ -1733,6 +1756,20 @@ fn rebuild(
     let exists = |g: &str| groups.iter().any(|x| x == g);
     let built = m.build(k, &exists, warned, now);
     drop(m);
+    let current = workload_fingerprints(&built.table);
+    if *first_workloads {
+        *last_workloads = current;
+        *first_workloads = false;
+    } else {
+        for annotation in wayline_api::annotations_api::workload_markers(
+            last_workloads,
+            &current,
+            now.saturating_mul(1_000),
+        ) {
+            crate::annotations::record(annotation);
+        }
+        *last_workloads = current;
+    }
     *last_built = Some(stamp);
     kube.dropped.store(built.dropped as u64, Ordering::Relaxed);
     if built.dropped > 0 {

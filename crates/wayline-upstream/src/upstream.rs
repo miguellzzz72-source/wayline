@@ -9,10 +9,10 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use rustls::pki_types::ServerName;
+use tokio::net::{TcpStream, UdpSocket};
 use wayline_proto::{
     EdnsOut, FlagBit, HEADER_LEN, NameBuf, build_query, header, opt, rcode, read_name, summarize,
 };
-use tokio::net::{TcpStream, UdpSocket};
 
 use crate::bootstrap::Bootstrap;
 use crate::conn::{BoxIo, ConnStats, Connector, Pool, counted};
@@ -467,12 +467,31 @@ fn tcp_connector(target: Arc<Target>, proxy: Option<Arc<crate::proxy::Proxy>>) -
     })
 }
 
+#[cfg(unix)]
 fn unix_connector(path: std::path::PathBuf) -> Connector {
     Arc::new(move || {
         let path = path.clone();
         Box::pin(
             async move { Ok(Box::new(tokio::net::UnixStream::connect(&path).await?) as BoxIo) },
         )
+    })
+}
+
+/// Windows has no Unix sockets in this build: a plugin that names one fails when it connects,
+/// not when the configuration is read (the same place a missing socket fails on Unix).
+#[cfg(not(unix))]
+fn unix_connector(path: std::path::PathBuf) -> Connector {
+    Arc::new(move || {
+        let path = path.clone();
+        Box::pin(async move {
+            Err::<BoxIo, io::Error>(io::Error::new(
+                io::ErrorKind::Unsupported,
+                format!(
+                    "Unix socket `{}` is not supported on this platform",
+                    path.display()
+                ),
+            ))
+        })
     })
 }
 
@@ -659,9 +678,9 @@ impl Upstream {
                     opts.idle_timeout,
                 )?))
             }
-            Protocol::Recursive => Transport::Recursive(Box::new(
-                wayline_recursor::Recursor::new(opts.recursive.clone()),
-            )),
+            Protocol::Recursive => Transport::Recursive(Box::new(wayline_recursor::Recursor::new(
+                opts.recursive.clone(),
+            ))),
             Protocol::DnsCrypt => {
                 let (pk, name) = opts
                     .dnscrypt
