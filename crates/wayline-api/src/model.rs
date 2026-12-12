@@ -3847,7 +3847,8 @@ pub struct Annotation {
     /// `config.applied`, `build.started`, `node.restarted`, `lists.refreshed`, `rollout.stage`,
     /// `maintenance.entered`, `maintenance.left`, `blocking.paused`, `blocking.resumed`,
     /// `cache.flushed`, `upstream.breaker`, `drill.started`, `drill.ended` (CLU-014),
-    /// `workload.appeared`, `workload.changed`, `workload.gone` (NDI-005), or `note`.
+    /// `workload.appeared`, `workload.changed`, `workload.gone`, `*.external` (NDI-005), or
+    /// `note`.
     #[schema(example = "config.applied")]
     pub kind: String,
     /// What happened, in one sentence.

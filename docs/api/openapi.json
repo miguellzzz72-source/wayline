@@ -884,7 +884,7 @@
           "stats"
         ],
         "summary": "Change markers.",
-        "description": "What was done to each node, or what it did to itself, newest first: configuration\nversions applied (`seq`, `source`: `ui`, `api`, `agent`, `gitops`, `file`, or `cluster` on\na replica; `actor` when known), new builds, restarts, list refreshes that changed the rules,\nrollout stages, maintenance, blocking paused or resumed, cache flushes, upstream circuit\nbreakers (at most one line per upstream per 5 minutes), Kubernetes workloads appearing,\nchanging their pods, or going away, and operators' and agents' notes.\nEach node keeps its own (20,000 lines, 90 days); in a cluster every node is asked and each\nmarker carries its `node` (one change applied on four nodes is four markers with the same\n`seq`). With `truncated`, ask again with `before = nextBefore` for older ones. Use it to\nanswer \"what changed around then?\". Example: `GET /api/v1/annotations?from=-6h&kinds=config.applied,note`.",
+        "description": "What was done to each node, or what it did to itself, newest first: configuration\nversions applied (`seq`, `source`: `ui`, `api`, `agent`, `gitops`, `file`, or `cluster` on\na replica; `actor` when known), new builds, restarts, list refreshes that changed the rules,\nrollout stages, maintenance, blocking paused or resumed, cache flushes, upstream circuit\nbreakers (at most one line per upstream per 5 minutes), Kubernetes workloads appearing,\nchanging their pods, or going away, external deploy/DNS changes, and operators' and agents'\nnotes.\nEach node keeps its own (20,000 lines, 90 days); in a cluster every node is asked and each\nmarker carries its `node` (one change applied on four nodes is four markers with the same\n`seq`). With `truncated`, ask again with `before = nextBefore` for older ones. Use it to\nanswer \"what changed around then?\". Example: `GET /api/v1/annotations?from=-6h&kinds=config.applied,note`.",
         "operationId": "list_annotations",
         "parameters": [
           {
@@ -3871,6 +3871,58 @@
           },
           "404": {
             "description": "No such drill, or its node is unreachable.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/events/changes": {
+      "post": {
+        "tags": [
+          "stats"
+        ],
+        "summary": "Records an external change as a marker.",
+        "description": "REQ: NDI-005 (ADR-270). Read by `GET /api/v1/investigations` and the annotations page.",
+        "operationId": "add_change_event",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ChangeEventRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "description": "The change was recorded, or was a known duplicate.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChangeEventResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request: problem+json says which field and how to fix it.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The caller may not write change markers.",
             "content": {
               "application/json": {
                 "schema": {
@@ -10694,7 +10746,7 @@
           },
           "kind": {
             "type": "string",
-            "description": "`config.applied`, `build.started`, `node.restarted`, `lists.refreshed`, `rollout.stage`,\n`maintenance.entered`, `maintenance.left`, `blocking.paused`, `blocking.resumed`,\n`cache.flushed`, `upstream.breaker`, `drill.started`, `drill.ended` (CLU-014),\n`workload.appeared`, `workload.changed`, `workload.gone` (NDI-005), or `note`.",
+            "description": "`config.applied`, `build.started`, `node.restarted`, `lists.refreshed`, `rollout.stage`,\n`maintenance.entered`, `maintenance.left`, `blocking.paused`, `blocking.resumed`,\n`cache.flushed`, `upstream.breaker`, `drill.started`, `drill.ended` (CLU-014),\n`workload.appeared`, `workload.changed`, `workload.gone`, `*.external` (NDI-005), or\n`note`.",
             "example": "config.applied"
           },
           "lists": {
@@ -12262,6 +12314,98 @@
               "minimum": 0
             },
             "description": "One per bucket; null before any node has data, as `answers`."
+          }
+        }
+      },
+      "ChangeEventRequest": {
+        "type": "object",
+        "description": "One normalized external change.",
+        "required": [
+          "id",
+          "kind",
+          "summary"
+        ],
+        "properties": {
+          "actor": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Who made it; default: the signed-in user or token owner."
+          },
+          "at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "RFC 3339 or relative; default now."
+          },
+          "dedupeKey": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A dedupe key; default: `id`."
+          },
+          "id": {
+            "type": "string",
+            "description": "A stable id; a repeat within an hour is accepted but not written twice."
+          },
+          "kind": {
+            "type": "string",
+            "description": "`deploy`, `config`, `dns`, `infra`, `rollout`, or `note`."
+          },
+          "source": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Where the change came from: `github`, `kubernetes`, `cloudflare`, ..."
+          },
+          "subjects": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Affected nodes as `kind:name`, at most 20."
+          },
+          "summary": {
+            "type": "string",
+            "description": "One sentence, at most 500 characters."
+          },
+          "url": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A link to the run, commit, change request, or console entry."
+          }
+        },
+        "additionalProperties": false
+      },
+      "ChangeEventResponse": {
+        "type": "object",
+        "description": "The answer to a posted change.",
+        "required": [
+          "accepted",
+          "id",
+          "atMs",
+          "duplicate"
+        ],
+        "properties": {
+          "accepted": {
+            "type": "boolean"
+          },
+          "atMs": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "duplicate": {
+            "type": "boolean"
+          },
+          "id": {
+            "type": "string"
           }
         }
       },
