@@ -43,6 +43,14 @@ pub const KINDS: &[&str] = &[
     "workload.appeared",
     "workload.changed",
     "workload.gone",
+    // REQ: NDI-005 (ADR-270) — normalized external changes (CI, deploy, cloud DNS).
+    "change.external",
+    "deploy.external",
+    "config.external",
+    "dns.external",
+    "infra.external",
+    "rollout.external",
+    "note.external",
 ];
 
 /// The longest note, in characters.
@@ -177,7 +185,8 @@ fn filter(p: &AnnotationParams, now_ms: u64) -> Result<(AnnotationFilter, usize)
 /// a replica; `actor` when known), new builds, restarts, list refreshes that changed the rules,
 /// rollout stages, maintenance, blocking paused or resumed, cache flushes, upstream circuit
 /// breakers (at most one line per upstream per 5 minutes), Kubernetes workloads appearing,
-/// changing their pods, or going away, and operators' and agents' notes.
+/// changing their pods, or going away, external deploy/DNS changes, and operators' and agents'
+/// notes.
 /// Each node keeps its own (20,000 lines, 90 days); in a cluster every node is asked and each
 /// marker carries its `node` (one change applied on four nodes is four markers with the same
 /// `seq`). With `truncated`, ask again with `before = nextBefore` for older ones. Use it to

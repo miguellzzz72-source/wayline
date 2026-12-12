@@ -63,6 +63,7 @@ A primeira camada está implementada:
 - `crates/wayline-graph`: o grafo, a validade temporal, o blast radius e a correlação. Não faz I/O e não roda no caminho de consulta (ADR-270).
 - `GET /api/v1/investigations`: monta o grafo observado a partir do query log e dos change markers, correlaciona e devolve o relatório de seis seções.
 - Change markers de workloads Kubernetes (`workload.appeared`, `workload.changed`, `workload.gone`): o watcher compara os pods de cada workload e registra rollout, escala e remoção sem observar Deployments.
+- `POST /api/v1/events/changes`: normaliza eventos externos (deploy, config, DNS, infra, rollout) em change markers, com dedupe por `id` e sujeitos opcionais `kind:name`.
 - `spec/14-network-dependency-intelligence.md`: os requisitos `NDI-001..NDI-010`.
 - `spec/10`: `M48` acompanha o que falta (UI e mais fontes de mudança).
 
