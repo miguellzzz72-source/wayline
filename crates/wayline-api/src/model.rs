@@ -3846,8 +3846,8 @@ pub struct Annotation {
     pub t_unix_ms: u64,
     /// `config.applied`, `build.started`, `node.restarted`, `lists.refreshed`, `rollout.stage`,
     /// `maintenance.entered`, `maintenance.left`, `blocking.paused`, `blocking.resumed`,
-    /// `cache.flushed`, `upstream.breaker`, `drill.started`, `drill.ended` (CLU-014), or
-    /// `note`.
+    /// `cache.flushed`, `upstream.breaker`, `drill.started`, `drill.ended` (CLU-014),
+    /// `workload.appeared`, `workload.changed`, `workload.gone` (NDI-005), or `note`.
     #[schema(example = "config.applied")]
     pub kind: String,
     /// What happened, in one sentence.

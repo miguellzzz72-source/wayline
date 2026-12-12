@@ -5,6 +5,7 @@
 //! replicated (the federated read shows it on every node). Markers are append-only: `PUT` and
 //! `DELETE` answer 405; a wrong note gets a correcting note.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use axum::extract::rejection::JsonRejection;
@@ -38,6 +39,10 @@ pub const KINDS: &[&str] = &[
     // REQ: CLU-014 — a failover drill started, and ended (with its report's summary).
     "drill.started",
     "drill.ended",
+    // REQ: NDI-005 (ADR-270) — a Kubernetes workload appeared, changed its pods, or went away.
+    "workload.appeared",
+    "workload.changed",
+    "workload.gone",
 ];
 
 /// The longest note, in characters.
@@ -171,7 +176,8 @@ fn filter(p: &AnnotationParams, now_ms: u64) -> Result<(AnnotationFilter, usize)
 /// versions applied (`seq`, `source`: `ui`, `api`, `agent`, `gitops`, `file`, or `cluster` on
 /// a replica; `actor` when known), new builds, restarts, list refreshes that changed the rules,
 /// rollout stages, maintenance, blocking paused or resumed, cache flushes, upstream circuit
-/// breakers (at most one line per upstream per 5 minutes), and operators' and agents' notes.
+/// breakers (at most one line per upstream per 5 minutes), Kubernetes workloads appearing,
+/// changing their pods, or going away, and operators' and agents' notes.
 /// Each node keeps its own (20,000 lines, 90 days); in a cluster every node is asked and each
 /// marker carries its `node` (one change applied on four nodes is four markers with the same
 /// `seq`). With `truncated`, ask again with `before = nextBefore` for older ones. Use it to
@@ -295,6 +301,58 @@ async fn add_note(
     }
 }
 
+/// The most workload markers one rebuild writes; a mass rollout is summarized instead.
+const MAX_WORKLOAD_MARKERS: usize = 20;
+
+/// REQ: NDI-005 (ADR-270) — change markers for Kubernetes workloads that appeared, changed
+/// pods, or went away. Pod names change on a rollout, so this catches a new `ReplicaSet` without
+/// watching Deployments; a mass change is folded into one summary.
+pub fn workload_markers(
+    previous: &BTreeMap<String, Vec<String>>,
+    current: &BTreeMap<String, Vec<String>>,
+    at_ms: u64,
+) -> Vec<Annotation> {
+    let mut out = Vec::new();
+    let mut more = 0_usize;
+    for (text, pods) in current {
+        let (kind, summary) = match previous.get(text) {
+            None => (
+                "workload.appeared",
+                format!("{text} appeared with {} pod(s)", pods.len()),
+            ),
+            Some(old) if old != pods => (
+                "workload.changed",
+                format!("{text} changed pods ({} -> {})", old.len(), pods.len()),
+            ),
+            Some(_) => continue,
+        };
+        if out.len() >= MAX_WORKLOAD_MARKERS {
+            more = more.saturating_add(1);
+            continue;
+        }
+        out.push(marker(kind, at_ms, summary));
+    }
+    for text in previous.keys().filter(|text| !current.contains_key(*text)) {
+        if out.len() >= MAX_WORKLOAD_MARKERS {
+            more = more.saturating_add(1);
+            continue;
+        }
+        out.push(marker(
+            "workload.gone",
+            at_ms,
+            format!("{text} disappeared"),
+        ));
+    }
+    if more > 0 {
+        out.push(marker(
+            "workload.changed",
+            at_ms,
+            format!("{more} more workload(s) changed"),
+        ));
+    }
+    out
+}
+
 /// Markers are append-only.
 async fn append_only() -> Problem {
     Problem::new(
@@ -404,5 +462,47 @@ mod tests {
         assert_eq!(source_of("agent:ops-bot (owner: admin)"), "agent");
         assert_eq!(source_of("token:ci (owner: admin)"), "api");
         assert_eq!(source_of("admin"), "ui");
+    }
+
+    #[test]
+    fn ndi_005_workloads_appear_change_and_disappear() {
+        let previous = BTreeMap::from([
+            ("media/deploy/api".to_owned(), vec!["api-1".to_owned()]),
+            ("media/deploy/old".to_owned(), vec!["old-1".to_owned()]),
+        ]);
+        let current = BTreeMap::from([
+            ("media/deploy/api".to_owned(), vec!["api-2".to_owned()]),
+            (
+                "media/deploy/new".to_owned(),
+                vec!["new-1".to_owned(), "new-2".to_owned()],
+            ),
+        ]);
+
+        let markers = workload_markers(&previous, &current, 1_234);
+        assert_eq!(markers.len(), 3);
+        let kinds: Vec<&str> = markers.iter().map(|marker| marker.kind.as_str()).collect();
+        assert!(kinds.contains(&"workload.appeared"));
+        assert!(kinds.contains(&"workload.changed"));
+        assert!(kinds.contains(&"workload.gone"));
+        assert!(markers.iter().all(|marker| marker.t_unix_ms == 1_234));
+    }
+
+    #[test]
+    fn ndi_005_a_mass_rollout_is_one_summary() {
+        let previous = BTreeMap::new();
+        let current = (0..25)
+            .map(|index| {
+                (
+                    format!("media/deploy/api-{index}"),
+                    vec![format!("api-{index}-pod")],
+                )
+            })
+            .collect();
+
+        let markers = workload_markers(&previous, &current, 1);
+        assert_eq!(markers.len(), MAX_WORKLOAD_MARKERS + 1);
+        let last = markers.last().unwrap();
+        assert_eq!(last.kind, "workload.changed");
+        assert!(last.summary.contains("5 more"));
     }
 }
