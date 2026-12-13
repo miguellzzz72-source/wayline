@@ -53,10 +53,72 @@
   function when(ms: number): string {
     return dateTime(ms / 1_000);
   }
+
+  function download(name: string, type: string, text: string) {
+    const url = URL.createObjectURL(new Blob([text], { type }));
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = name;
+    link.click();
+    URL.revokeObjectURL(url);
+  }
+
+  function exportJson() {
+    if (!result) return;
+    download(`investigation-${result.subject.replace(/[^a-z0-9.-]+/gi, '-')}.json`, 'application/json', JSON.stringify(result, null, 2));
+  }
+
+  function exportMarkdown() {
+    if (!result) return;
+    const report = result.report;
+    const lines = [
+      `# ${t('Investigation')}: ${result.subject}`,
+      '',
+      `- ${t('Window')}: ${when(result.fromMs)} – ${when(result.toMs)}`,
+      `- ${t('Hypotheses')}: ${result.hypotheses.length}`,
+      '',
+      `## ${t('Diagnosis')}`,
+      ...(report.note ? [report.note, ''] : []),
+      ...result.hypotheses.flatMap((h) => [
+        `### ${h.score}/100 — ${h.statement}`,
+        `${h.changeId} · ${when(h.changeAtMs)}`,
+        '',
+        ...h.evidence.map((e) => `- ${e.kind}: ${e.summary} (${e.reference})`),
+        '',
+      ]),
+      `## ${t('What changed')}`,
+      ...(report.whatChanged.length
+        ? report.whatChanged.map((c) => `- ${when(c.atMs)} — ${c.summary} (${c.source ?? ''} ${c.actor ?? ''})`)
+        : [`- ${t('No change marker in this window.')}`]),
+      '',
+      `## ${t('Affected')}`,
+      ...(report.affected.length
+        ? report.affected.map((a) => `- ${a.node} — ${t('distance')} ${a.distance}: ${a.path.join(' → ')}`)
+        : [`- ${t('No dependent was reached.')}`]),
+      '',
+      `## ${t('Devices with failures')}`,
+      ...(report.failing.length
+        ? report.failing.map((f) => `- ${f.node} — ${f.worst}, ${f.count}: ${f.summary}`)
+        : [`- ${t('No failure signal in this window.')}`]),
+      '',
+      `## ${t('Next steps')}`,
+      ...report.actions.map((a) => `- ${a}`),
+      '',
+    ];
+    download(`investigation-${result.subject.replace(/[^a-z0-9.-]+/gi, '-')}.md`, 'text/markdown', lines.join('\n'));
+  }
 </script>
 
 <div class="page">
-  <h1>{t('Investigations')}</h1>
+  <div class="page-head">
+    <h1>{t('Investigations')}</h1>
+    {#if result}
+      <div class="row">
+        <button type="button" class="link" onclick={exportJson}>{t('Export JSON')}</button>
+        <button type="button" class="link" onclick={exportMarkdown}>{t('Export Markdown')}</button>
+      </div>
+    {/if}
+  </div>
 
   <form class="card row" onsubmit={submit}>
     <label class="field grow">{t('Subject')}
