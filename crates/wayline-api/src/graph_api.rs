@@ -147,35 +147,45 @@ pub async fn graph_view(
     let (graph, graph_truncated) = build_graph(&page.items, from_millis);
     let graph = graph.snapshot_at(at_millis);
     let depth = params.depth.unwrap_or(2).clamp(1, MAX_DEPTH);
+    let (keep, subject) = subject_scope(&graph, params.subject.as_deref(), depth)?;
+    let (nodes, nodes_truncated) = nodes_view(&graph, keep.as_ref());
+    let (edges, edges_truncated) = edges_view(&graph, keep.as_ref());
 
-    let (keep, subject) = match params
-        .subject
-        .as_deref()
-        .map(str::trim)
-        .filter(|text| !text.is_empty())
-    {
-        Some(text) => {
-            let id = parse_subject(text)?;
-            if graph.node(&id).is_none() {
-                return Err(
-                    Problem::not_found(format!("`subject`: {id} is not in the graph"))
-                        .hint("Widen the window, or use a subject that queried a name in it."),
-                );
-            }
-            (Some(neighborhood(&graph, &id, depth)), Some(id.to_string()))
-        }
-        None => (None, None),
+    Ok(Json(GraphView {
+        at_ms: at_millis,
+        subject,
+        nodes,
+        edges,
+        truncated: graph_truncated || nodes_truncated || edges_truncated,
+    }))
+}
+
+fn subject_scope(
+    graph: &Graph,
+    requested: Option<&str>,
+    depth: u32,
+) -> Result<(Option<BTreeSet<NodeId>>, Option<String>), Problem> {
+    let Some(text) = requested.map(str::trim).filter(|text| !text.is_empty()) else {
+        return Ok((None, None));
     };
+    let id = parse_subject(text)?;
+    if graph.node(&id).is_none() {
+        return Err(
+            Problem::not_found(format!("`subject`: {id} is not in the graph"))
+                .hint("Widen the window, or use a subject that queried a name in it."),
+        );
+    }
+    Ok((Some(neighborhood(graph, &id, depth)), Some(id.to_string())))
+}
 
-    let mut truncated = graph_truncated;
+fn nodes_view(graph: &Graph, keep: Option<&BTreeSet<NodeId>>) -> (Vec<GraphNodeView>, bool) {
     let mut nodes = Vec::new();
     for node in graph.nodes() {
-        if keep.as_ref().is_some_and(|set| !set.contains(&node.id)) {
+        if keep.is_some_and(|set| !set.contains(&node.id)) {
             continue;
         }
         if nodes.len() == MAX_VIEW_NODES {
-            truncated = true;
-            break;
+            return (nodes, true);
         }
         nodes.push(GraphNodeView {
             id: node.id.to_string(),
@@ -183,18 +193,17 @@ pub async fn graph_view(
             label: node.label.clone(),
         });
     }
+    (nodes, false)
+}
 
+fn edges_view(graph: &Graph, keep: Option<&BTreeSet<NodeId>>) -> (Vec<GraphEdgeView>, bool) {
     let mut edges = Vec::new();
     for edge in graph.edges() {
-        if keep
-            .as_ref()
-            .is_some_and(|set| !set.contains(&edge.from) || !set.contains(&edge.to))
-        {
+        if keep.is_some_and(|set| !set.contains(&edge.from) || !set.contains(&edge.to)) {
             continue;
         }
         if edges.len() == MAX_VIEW_NODES {
-            truncated = true;
-            break;
+            return (edges, true);
         }
         edges.push(GraphEdgeView {
             from: edge.from.to_string(),
@@ -206,14 +215,7 @@ pub async fn graph_view(
             valid_to_ms: edge.valid_to_ms,
         });
     }
-
-    Ok(Json(GraphView {
-        at_ms: at_millis,
-        subject,
-        nodes,
-        edges,
-        truncated,
-    }))
+    (edges, false)
 }
 
 fn parse_subject(text: &str) -> Result<NodeId, Problem> {
@@ -243,10 +245,10 @@ fn neighborhood(graph: &Graph, subject: &NodeId, depth: u32) -> BTreeSet<NodeId>
             } else {
                 None
             };
-            if let Some(next) = next {
-                if seen.insert(next.clone()) {
-                    queue.push_back((next.clone(), distance + 1));
-                }
+            if let Some(next) = next
+                && seen.insert(next.clone())
+            {
+                queue.push_back((next.clone(), distance + 1));
             }
         }
     }
