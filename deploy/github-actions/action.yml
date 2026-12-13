@@ -1,0 +1,91 @@
+name: Wayline change
+description: Tell Wayline about a deploy, config, DNS, or infrastructure change, so it joins the DNS signals in an investigation.
+author: Wayline
+branding:
+  icon: activity
+  color: blue
+
+inputs:
+  wayline-url:
+    description: Base URL of the Wayline API, such as https://wayline.example.com.
+    required: true
+  wayline-token:
+    description: API token with the operator role (or an agent token with ops:annotate). Store it as a secret.
+    required: true
+  kind:
+    description: "One of deploy, config, dns, infra, rollout, note."
+    required: false
+    default: deploy
+  subject:
+    description: "What changed, as kind:name (service:api, workload:prod/deploy/api, domain:api.example.com). Repeat the input as a comma-separated list for several subjects."
+    required: false
+    default: ''
+  summary:
+    description: One sentence for the change. Defaults to "deploy owner/repo@sha".
+    required: false
+    default: ''
+  event-url:
+    description: A link to the run, commit, or change request. Defaults to this GitHub Actions run.
+    required: false
+    default: ''
+
+outputs:
+  id:
+    description: The stable id sent to Wayline (also the dedupe key).
+    value: ${{ steps.send.outputs.id }}
+  accepted:
+    description: "true when Wayline recorded the change, false when it was a duplicate."
+    value: ${{ steps.send.outputs.accepted }}
+
+runs:
+  using: composite
+  steps:
+    - id: send
+      shell: bash
+      env:
+        WAYLINE_URL: ${{ inputs.wayline-url }}
+        WAYLINE_TOKEN: ${{ inputs.wayline-token }}
+        KIND: ${{ inputs.kind }}
+        SUBJECT: ${{ inputs.subject }}
+        SUMMARY: ${{ inputs.summary }}
+        EVENT_URL: ${{ inputs.event-url }}
+      run: |
+        set -euo pipefail
+
+        base="${WAYLINE_URL%/}"
+        id="github:${GITHUB_REPOSITORY}:run:${GITHUB_RUN_ID}"
+        summary="${SUMMARY:-deploy ${GITHUB_REPOSITORY}@${GITHUB_SHA:0:7}}"
+        event_url="${EVENT_URL:-https://github.com/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}}"
+
+        subjects='[]'
+        if [ -n "${SUBJECT}" ]; then
+          subjects=$(jq -cn --arg value "${SUBJECT}" '$value | split(",") | map(gsub("^\\s+|\\s+$"; "")) | map(select(length > 0))')
+        fi
+
+        payload=$(jq -cn \
+          --arg id "${id}" \
+          --arg kind "${KIND}" \
+          --arg summary "${summary}" \
+          --arg actor "${GITHUB_ACTOR}" \
+          --arg url "${event_url}" \
+          --argjson subjects "${subjects}" \
+          '{id: $id, kind: $kind, summary: $summary, source: "github", actor: $actor, url: $url, subjects: $subjects, dedupeKey: $id}')
+
+        answer=$(curl -fsS --retry 3 --retry-connrefused --max-time 15 \
+          -X POST "${base}/api/v1/events/changes" \
+          -H "Authorization: Bearer ${WAYLINE_TOKEN}" \
+          -H 'content-type: application/json' \
+          --data "${payload}") || {
+            echo "::warning title=Wayline::could not reach ${base}; the change was not recorded"
+            echo "accepted=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          }
+
+        echo "id=${id}" >> "$GITHUB_OUTPUT"
+        accepted=$(jq -r '.accepted // false' <<<"${answer}")
+        echo "accepted=${accepted}" >> "$GITHUB_OUTPUT"
+        if [ "${accepted}" = "true" ]; then
+          echo "Wayline recorded ${id}"
+        else
+          echo "Wayline already had ${id}; nothing was written twice"
+        fi

@@ -1106,3 +1106,6 @@ runs on the DNS path.
 - [x] **T48.7 MCP `diagnose_incident` and `blast_radius` (NDI-007, NDI-004).** *(NDI-004, NDI-007; ADR-270)* Thin wrappers over the REST routes, with the caller's own scopes and audit.
   - *AC:* The catalog lists both tools; `diagnose_incident` calls `/api/v1/investigations` with the window and optional subject; `blast_radius` calls `/api/v1/graph` with subject, depth, window, and instant; the committed catalog matches.
   - *Done 2026-12-13:* `crates/wayline-api/src/mcp.rs`, `docs/api/mcp-tools.json` regenerated, `docs/running/web-ui-api-and-agents.md` updated. Tests: `ndi_007_diagnose_incident_calls_the_report_route`, `ndi_004_blast_radius_calls_the_graph_route`.
+- [x] **T48.8 GitHub Actions connector (NDI-005).** *(NDI-005)* A composite action posts a deploy with repository, commit, actor, and run URL; the token is a secret, and a Wayline outage never fails the deploy.
+  - *AC:* The action sends one event with a stable id and dedupe key; several subjects are comma-separated; a repeat is accepted once; the YAML parses.
+  - *Done 2026-12-13:* `deploy/github-actions/action.yml`, `deploy/github-actions/README.md`, and the change-markers section of `docs/running/monitoring.md`. The action uses `curl` and `jq` only; it is best effort and emits a warning on failure.

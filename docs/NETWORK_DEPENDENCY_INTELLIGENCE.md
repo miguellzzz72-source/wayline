@@ -64,6 +64,7 @@ A primeira camada está implementada:
 - `GET /api/v1/investigations`: monta o grafo observado a partir do query log e dos change markers, correlaciona e devolve o relatório de seis seções.
 - `GET /api/v1/graph`: devolve o grafo observado (nós e arestas com proveniência e confiança) em um instante, opcionalmente a vizinhança de um sujeito até 5 saltos.
 - Ferramentas MCP `diagnose_incident` e `blast_radius`: os mesmos dados para agentes, com os escopos e a auditoria do chamador.
+- GitHub Actions: `deploy/github-actions/` publica um deploy com repositório, commit, ator e URL do run, sem falhar o deploy se o Wayline estiver fora.
 - Change markers de workloads Kubernetes (`workload.appeared`, `workload.changed`, `workload.gone`): o watcher compara os pods de cada workload e registra rollout, escala e remoção sem observar Deployments.
 - `POST /api/v1/events/changes`: normaliza eventos externos (deploy, config, DNS, infra, rollout) em change markers, com dedupe por `id` e sujeitos opcionais `kind:name`.
 - `ui/src/pages/Investigations.svelte`: a página `/investigations` pede sujeito e janela, mostra hipóteses com score, o que mudou, dependentes afetados, dispositivos com falha, evidências selecionáveis e próximos passos. O relatório exporta em JSON e Markdown para postmortem.
