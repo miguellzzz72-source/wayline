@@ -532,6 +532,81 @@
       "openWorldHint": false,
       "readOnlyHint": true
     },
+    "description": "Read-only. Why did a service, device, domain, or upstream break? Correlates the change markers (deploys, config, DNS edits, rollouts) and the DNS failure signals in a window into ranked hypotheses, each with its evidence, the affected dependents, the devices with failures, and suggested next steps. Returns the same six-section report as GET /api/v1/investigations. Without `subject`, picks the node with the most failure signals. Use blast_radius to see the graph around the same subject.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "limit": {
+          "description": "Query-log rows to read (default 1000; the MCP answer keeps at most 200).",
+          "maximum": 5000,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "scope": {
+          "description": "Which nodes: cluster (default, every node), site:<name>, node:<name or ID>, or node:local (the node you're connected to). Nodes that don't answer within 2 s are listed in missingNodes.",
+          "type": "string"
+        },
+        "subject": {
+          "description": "What to investigate: kind:name (service:api, domain:api.example.com, upstream:cloudflare), a client address, or a device name. Default: the node with the most failure signals.",
+          "type": "string"
+        },
+        "window": {
+          "description": "Start of the window: a relative offset like -1h, -24h, -7d, or an RFC 3339 time. Default -24h.",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "name": "diagnose_incident"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false,
+      "readOnlyHint": true
+    },
+    "description": "Read-only. What depends on a node, directly or transitively? Returns the observed dependency graph around `subject` at an instant: nodes, edges with provenance (declared, observed, inferred) and confidence, and whether the answer was truncated. Walks both directions (dependencies and dependents) up to `depth` hops. Use diagnose_incident for the ranked cause.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "at": {
+          "description": "Instant to reconstruct: a relative offset like -30m or an RFC 3339 time. Default: the end of the window.",
+          "type": "string"
+        },
+        "depth": {
+          "description": "Hops around the subject (default 2).",
+          "maximum": 5,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "scope": {
+          "description": "Which nodes: cluster (default, every node), site:<name>, node:<name or ID>, or node:local (the node you're connected to). Nodes that don't answer within 2 s are listed in missingNodes.",
+          "type": "string"
+        },
+        "subject": {
+          "description": "Required. kind:name (service:api, domain:api.example.com, upstream:cloudflare), a client address, or a device name.",
+          "type": "string"
+        },
+        "window": {
+          "description": "Start of the window: a relative offset like -1h, -24h, -7d, or an RFC 3339 time. Default -24h.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "subject"
+      ],
+      "type": "object"
+    },
+    "name": "blast_radius"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false,
+      "readOnlyHint": true
+    },
     "description": "Read-only. What would a list block if it were turned on? For each list in shadow mode (compiled and checked, never blocking): the queries it would have blocked since start, the devices, the names most often, and the last one. Use it to judge a new list before enforcing it (then plan_add_list or a config change to set mode = enforce).",
     "inputSchema": {
       "additionalProperties": false,
@@ -624,7 +699,17 @@
               "upstream.breaker",
               "note",
               "drill.started",
-              "drill.ended"
+              "drill.ended",
+              "workload.appeared",
+              "workload.changed",
+              "workload.gone",
+              "change.external",
+              "deploy.external",
+              "config.external",
+              "dns.external",
+              "infra.external",
+              "rollout.external",
+              "note.external"
             ],
             "type": "string"
           },

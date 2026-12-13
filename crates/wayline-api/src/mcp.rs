@@ -481,6 +481,68 @@ pub fn tools() -> Vec<Tool> {
                 )])
             },
         },
+        // REQ: NDI-005..NDI-009 (ADR-270) — why did this break, with evidence?
+        Tool {
+            name: "diagnose_incident",
+            description: "Read-only. Why did a service, device, domain, or upstream break? Correlates the change markers (deploys, config, DNS edits, rollouts) and the DNS failure signals in a window into ranked hypotheses, each with its evidence, the affected dependents, the devices with failures, and suggested next steps. Returns the same six-section report as GET /api/v1/investigations. Without `subject`, picks the node with the most failure signals. Use blast_radius to see the graph around the same subject.",
+            input_schema: || {
+                json!({"type": "object", "properties": {
+                "subject": {"type": "string", "description": "What to investigate: kind:name (service:api, domain:api.example.com, upstream:cloudflare), a client address, or a device name. Default: the node with the most failure signals."},
+                "window": window_schema(),
+                "limit": {"type": "integer", "minimum": 1, "maximum": 5000, "description": "Query-log rows to read (default 1000; the MCP answer keeps at most 200)."},
+                "scope": scope_schema()
+            }, "additionalProperties": false})
+            },
+            calls: |a| {
+                let from = s(a, "window").unwrap_or_else(|| "-6h".into());
+                let subject =
+                    s(a, "subject").map_or_else(String::new, |v| format!("&subject={}", enc(&v)));
+                Ok(vec![(
+                    "investigation".into(),
+                    format!(
+                        "/api/v1/investigations?from={}&limit={}{}{}",
+                        enc(&from),
+                        limit(a, 1_000),
+                        subject,
+                        scope_q(a)
+                    ),
+                )])
+            },
+        },
+        // REQ: NDI-001..NDI-004 (ADR-270) — what depends on this node?
+        Tool {
+            name: "blast_radius",
+            description: "Read-only. What depends on a node, directly or transitively? Returns the observed dependency graph around `subject` at an instant: nodes, edges with provenance (declared, observed, inferred) and confidence, and whether the answer was truncated. Walks both directions (dependencies and dependents) up to `depth` hops. Use diagnose_incident for the ranked cause.",
+            input_schema: || {
+                json!({"type": "object", "properties": {
+                "subject": {"type": "string", "description": "Required. kind:name (service:api, domain:api.example.com, upstream:cloudflare), a client address, or a device name."},
+                "depth": {"type": "integer", "minimum": 1, "maximum": 5, "description": "Hops around the subject (default 2)."},
+                "at": {"type": "string", "description": "Instant to reconstruct: a relative offset like -30m or an RFC 3339 time. Default: the end of the window."},
+                "window": window_schema(),
+                "scope": scope_schema()
+            }, "required": ["subject"], "additionalProperties": false})
+            },
+            calls: |a| {
+                let subject = s(a, "subject").ok_or_else(|| "`subject` is required".to_owned())?;
+                let depth = a
+                    .get("depth")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(2)
+                    .clamp(1, 5);
+                let from = s(a, "window").unwrap_or_else(|| "-6h".into());
+                let at = s(a, "at").map_or_else(String::new, |v| format!("&at={}", enc(&v)));
+                Ok(vec![(
+                    "graph".into(),
+                    format!(
+                        "/api/v1/graph?subject={}&depth={depth}&from={}{}{}",
+                        enc(&subject),
+                        enc(&from),
+                        at,
+                        scope_q(a)
+                    ),
+                )])
+            },
+        },
         // REQ: OBS-018 (ADR-109)
         Tool {
             name: "shadow_lists",
@@ -3528,5 +3590,42 @@ mod clu_014_tests {
             (r.calls)(&json!({"id": "d1-ab"})).unwrap()[0].1,
             "/api/v1/drills/d1-ab"
         );
+    }
+}
+
+#[cfg(test)]
+mod ndi_mcp_tests {
+    use super::*;
+
+    // REQ: NDI-005..NDI-009 (ADR-270) — the investigation is one tool call, not a REST lesson.
+    #[test]
+    fn ndi_007_diagnose_incident_calls_the_report_route() {
+        let tool = tools()
+            .into_iter()
+            .find(|tool| tool.name == "diagnose_incident")
+            .unwrap();
+        let calls = (tool.calls)(&json!({"subject": "service:api", "window": "-2h"})).unwrap();
+        assert_eq!(calls[0].0, "investigation");
+        assert_eq!(
+            calls[0].1,
+            "/api/v1/investigations?from=-2h&limit=200&subject=service:api"
+        );
+    }
+
+    // REQ: NDI-001..NDI-004 (ADR-270) — the graph around a subject, at an instant.
+    #[test]
+    fn ndi_004_blast_radius_calls_the_graph_route() {
+        let tool = tools()
+            .into_iter()
+            .find(|tool| tool.name == "blast_radius")
+            .unwrap();
+        let calls =
+            (tool.calls)(&json!({"subject": "service:api", "depth": 3, "at": "-30m"})).unwrap();
+        assert_eq!(calls[0].0, "graph");
+        assert_eq!(
+            calls[0].1,
+            "/api/v1/graph?subject=service:api&depth=3&from=-6h&at=-30m"
+        );
+        assert!((tool.calls)(&json!({})).is_err());
     }
 }
