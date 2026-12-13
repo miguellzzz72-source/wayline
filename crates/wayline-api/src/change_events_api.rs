@@ -124,7 +124,7 @@ pub(crate) async fn add_change_event(
             .into_response();
     }
 
-    let mut annotation = marker("change.external", event.at_ms, event.summary);
+    let mut annotation = marker(&event.kind, event.at_ms, event.summary);
     annotation.source = Some(event.source);
     annotation.actor = Some(event.actor);
     annotation.href = event.url;
