@@ -259,6 +259,8 @@ For agents that start their tools as a subprocess, use the stdio transport. It r
 | `latency_breakdown` | percentiles by stage, upstream, client, or query type |
 | `health` | healthy, degraded, or severe, and why (start here when something seems wrong) |
 | `health_overview` | the [Service health overview](#service-health-overview) in brief (at most 4 KB): the level in one sentence, a problem that cleared earlier, the signals, the nodes that didn't answer and why, and the 10 newest changes |
+| `diagnose_incident` | why something broke: ranked hypotheses with evidence, what changed, affected dependents, devices with failures, and next steps |
+| `blast_radius` | the observed graph around a subject at an instant: nodes, edges, provenance (declared, observed, inferred), confidence, and truncation |
 | `upstream_health` | upstream health (healthy, benched, probing), latency |
 | `list_effectiveness` | list sizes, updates, errors, hits, unique names, and overlap |
 | `find_anomalies` | device anomalies from every node with evidence (including NXDOMAIN storms and DGA-like names), optionally only the unacknowledged ones, or with `muted` also the ones a mute matched |

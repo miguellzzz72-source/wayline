@@ -1103,3 +1103,6 @@ runs on the DNS path.
 - [x] **T48.6 `GET /api/v1/graph` (NDI-001..NDI-004, NDI-008).** *(NDI-001..NDI-004, NDI-008; ADR-270)* The bounded observed graph at an instant, optionally the neighborhood of one subject up to five hops.
   - *AC:* A subject returns its nodes and edges at `at`; without a subject the whole bounded graph is returned; an absent subject is a 404; truncation is reported.
   - *Done 2026-12-13:* `crates/wayline-api/src/graph_api.rs`, route merged in `lib.rs`, OpenAPI regenerated, UI client method `graph`. Tests: `ndi_003_a_snapshot_hides_edges_that_start_later`, `ndi_004_the_neighborhood_walks_both_directions`, `ndi_004_depth_zero_keeps_only_the_subject`.
+- [x] **T48.7 MCP `diagnose_incident` and `blast_radius` (NDI-007, NDI-004).** *(NDI-004, NDI-007; ADR-270)* Thin wrappers over the REST routes, with the caller's own scopes and audit.
+  - *AC:* The catalog lists both tools; `diagnose_incident` calls `/api/v1/investigations` with the window and optional subject; `blast_radius` calls `/api/v1/graph` with subject, depth, window, and instant; the committed catalog matches.
+  - *Done 2026-12-13:* `crates/wayline-api/src/mcp.rs`, `docs/api/mcp-tools.json` regenerated, `docs/running/web-ui-api-and-agents.md` updated. Tests: `ndi_007_diagnose_incident_calls_the_report_route`, `ndi_004_blast_radius_calls_the_graph_route`.
