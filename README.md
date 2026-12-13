@@ -166,7 +166,7 @@ Watch the repository's releases to get notified of major updates.
 Wayline is pre-1.0 (`0.12.0`). Configuration keys and APIs can still change between minor releases; every release note calls out a breaking change. The investigation API and the dependency graph are new and under active development. The DNS data plane is the stable part: it is covered by the performance gates in [`spec/00-overview.md`](spec/00-overview.md) and the benchmark harness in [`spec/09-testing-and-benchmarks.md`](spec/09-testing-and-benchmarks.md).
 
 <!-- languages:begin -->
-**Languages:** web UI in English, Français (94%), Русский (83%) and 简体中文 (84%) · installer in English and 简体中文 · [help translate](https://miguellzzz72-source.github.io/wayline/dev-languages.html)
+**Languages:** web UI in English, Français (93%), Русский (83%) and 简体中文 (84%) · installer in English and 简体中文 · [help translate](https://miguellzzz72-source.github.io/wayline/dev-languages.html)
 <!-- languages:end -->
 
 ## License
