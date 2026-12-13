@@ -206,7 +206,7 @@ pub(crate) async fn investigate_incident(
     )))
 }
 
-fn build_graph(rows: &[QueryRow], from_ms: u64) -> (Graph, bool) {
+pub(crate) fn build_graph(rows: &[QueryRow], from_ms: u64) -> (Graph, bool) {
     let mut graph = Graph::new();
     let mut truncated = false;
     for row in rows {

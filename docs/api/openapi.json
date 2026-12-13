@@ -4435,6 +4435,129 @@
         }
       }
     },
+    "/api/v1/graph": {
+      "get": {
+        "tags": [
+          "queries"
+        ],
+        "summary": "The observed graph around one subject, or the whole bounded graph.",
+        "description": "REQ: NDI-001..NDI-004, NDI-008, NDI-009 (ADR-270). Read-only; needs `viewer`.",
+        "operationId": "graph_view",
+        "parameters": [
+          {
+            "name": "from",
+            "in": "query",
+            "description": "Start of the window the graph is built from: RFC 3339 or relative (default 6 hours ago).",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "example": "-6h"
+          },
+          {
+            "name": "to",
+            "in": "query",
+            "description": "End of the window (default now).",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "subject",
+            "in": "query",
+            "description": "`kind:name`, a client address, or a device name. Without one, the whole graph is returned.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "example": "service:database"
+          },
+          {
+            "name": "depth",
+            "in": "query",
+            "description": "How many hops around the subject (1–5, default 2).",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "Rows to read from the query log (1–5000, default 1000).",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "scope",
+            "in": "query",
+            "description": "`cluster` (default), `site:<name>`, `node:<name or ID>`, or `node:local`.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "at",
+            "in": "query",
+            "description": "Reconstruct the graph as it stood at this instant (default: the end of the window).",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "example": "-30m"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Nodes and edges at the requested instant.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GraphView"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request: problem+json says which parameter and how to fix it.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "The subject is not in the graph for this window.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The query log is off.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/groups": {
       "get": {
         "tags": [
@@ -15700,6 +15823,108 @@
           }
         },
         "additionalProperties": false
+      },
+      "GraphEdgeView": {
+        "type": "object",
+        "description": "One edge on the wire. Direction is dependent → dependency.",
+        "required": [
+          "from",
+          "to",
+          "kind",
+          "provenance",
+          "confidence",
+          "validFromMs"
+        ],
+        "properties": {
+          "confidence": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "from": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "provenance": {
+            "type": "string"
+          },
+          "to": {
+            "type": "string"
+          },
+          "validFromMs": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "validToMs": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
+      "GraphNodeView": {
+        "type": "object",
+        "description": "One node on the wire.",
+        "required": [
+          "id",
+          "kind",
+          "label"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "label": {
+            "type": "string"
+          }
+        }
+      },
+      "GraphView": {
+        "type": "object",
+        "description": "The graph around one subject, or the whole bounded graph.",
+        "required": [
+          "atMs",
+          "nodes",
+          "edges",
+          "truncated"
+        ],
+        "properties": {
+          "atMs": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "edges": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/GraphEdgeView"
+            }
+          },
+          "nodes": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/GraphNodeView"
+            }
+          },
+          "subject": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "truncated": {
+            "type": "boolean"
+          }
+        }
       },
       "GroupInfo": {
         "type": "object",
