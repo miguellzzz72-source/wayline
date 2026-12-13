@@ -23,6 +23,7 @@
   import Setup from './pages/Setup.svelte';
   import Dashboard from './pages/Dashboard.svelte';
   import ServiceHealth from './pages/ServiceHealth.svelte';
+  import Investigations from './pages/Investigations.svelte';
   import Traffic from './pages/Traffic.svelte';
   import Heatmap from './pages/Heatmap.svelte';
   import Flow from './pages/Flow.svelte';
@@ -53,6 +54,8 @@
     { path: '/', label: t('Dashboard'), page: Dashboard, icon: 'dashboard', section: 'monitor' },
     // REQ: OBS-040 — the Service health page: one verdict from one overview read.
     { path: '/health', label: t('Health'), page: ServiceHealth, icon: 'pulse', section: 'monitor' },
+    // REQ: NDI-007 — the investigation report, built from DNS evidence and change markers.
+    { path: '/investigations', label: t('Investigations'), page: Investigations, icon: 'analyze', section: 'monitor' },
     { path: '/traffic', label: t('Traffic map'), page: Traffic, icon: 'traffic', section: 'monitor' },
     { path: '/heatmap', label: t('Heatmap'), page: Heatmap, icon: 'heatmap', section: 'monitor' },
     { path: '/flow', label: t('Flow'), page: Flow, icon: 'flow', section: 'monitor' },
