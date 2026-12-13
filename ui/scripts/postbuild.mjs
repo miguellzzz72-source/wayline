@@ -15,11 +15,12 @@
 //   (defaults: dist/, src/locales/ and src/lib/i18n/emitted.gen.json)
 import { existsSync, readdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join, relative, sep } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { gzipSync, constants } from 'node:zlib';
 
-const DIST = process.argv[2] ?? new URL('../dist/', import.meta.url).pathname;
-const LOCALES = process.argv[3] ?? new URL('../src/locales/', import.meta.url).pathname;
-const EMITTED = process.argv[4] ?? new URL('../src/lib/i18n/emitted.gen.json', import.meta.url).pathname;
+const DIST = process.argv[2] ?? fileURLToPath(new URL('../dist/', import.meta.url));
+const LOCALES = process.argv[3] ?? fileURLToPath(new URL('../src/locales/', import.meta.url));
+const EMITTED = process.argv[4] ?? fileURLToPath(new URL('../src/lib/i18n/emitted.gen.json', import.meta.url));
 const CORE = 400 * 1024;
 const LOCALE = 80 * 1024;
 const LOCALES_TOTAL = 400 * 1024;
