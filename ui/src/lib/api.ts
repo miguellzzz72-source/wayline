@@ -253,6 +253,10 @@ export const api = {
   annotations: (q: { from?: string; to?: string; kinds?: string; scope?: string; limit?: number; before?: string }) =>
     get<S['AnnotationPage']>('/annotations', q),
   annotate: (b: S['NoteRequest']) => post<S['Annotation']>('/annotations', b),
+  // REQ: NDI-005..NDI-009 (ADR-270) — evidence-first investigations and external change events.
+  investigate: (q: { from?: string; to?: string; subject?: string; limit?: number; scope?: string }) =>
+    get<S['InvestigationView']>('/investigations', q),
+  postChangeEvent: (b: S['ChangeEventRequest']) => post<S['ChangeEventResponse']>('/events/changes', b),
   // REQ: OBS-020 — the synthetic probes of every node's listeners.
   probes: () => get<S['Items_ProbeResult']>('/system/probes'),
   // REQ: DNS-001 (ADR-236) — this node's network interfaces.

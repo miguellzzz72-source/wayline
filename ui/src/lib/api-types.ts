@@ -336,7 +336,9 @@ export interface paths {
          *     versions applied (`seq`, `source`: `ui`, `api`, `agent`, `gitops`, `file`, or `cluster` on
          *     a replica; `actor` when known), new builds, restarts, list refreshes that changed the rules,
          *     rollout stages, maintenance, blocking paused or resumed, cache flushes, upstream circuit
-         *     breakers (at most one line per upstream per 5 minutes), and operators' and agents' notes.
+         *     breakers (at most one line per upstream per 5 minutes), Kubernetes workloads appearing,
+         *     changing their pods, or going away, external deploy/DNS changes, and operators' and agents'
+         *     notes.
          *     Each node keeps its own (20,000 lines, 90 days); in a cluster every node is asked and each
          *     marker carries its `node` (one change applied on four nodes is four markers with the same
          *     `seq`). With `truncated`, ask again with `before = nextBefore` for older ones. Use it to
@@ -1608,6 +1610,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/events/changes": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Records an external change as a marker.
+         * @description REQ: NDI-005 (ADR-270). Read by `GET /api/v1/investigations` and the annotations page.
+         */
+        post: operations["add_change_event"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/exclusions/default": {
         parameters: {
             query?: never;
@@ -1809,6 +1831,26 @@ export interface paths {
          *     the next poll. Authenticated by the `X-Hub-Signature-256` HMAC, not a session.
          */
         post: operations["git_hook"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/investigations": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Correlates changes and failures around one subject.
+         * @description REQ: NDI-005..NDI-009 (ADR-270). Read-only; needs `viewer`.
+         */
+        get: operations["investigate_incident"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -3466,6 +3508,12 @@ export interface components {
             targets: string;
             until: string;
         };
+        AffectedView: {
+            /** Format: int32 */
+            distance: number;
+            node: string;
+            path: string[];
+        };
         /** @description REQ: CLU-014 — one node's share of a device's queries. */
         AffinityNode: {
             node: string;
@@ -3551,7 +3599,8 @@ export interface components {
             /**
              * @description `config.applied`, `build.started`, `node.restarted`, `lists.refreshed`, `rollout.stage`,
              *     `maintenance.entered`, `maintenance.left`, `blocking.paused`, `blocking.resumed`,
-             *     `cache.flushed`, `upstream.breaker`, `drill.started`, `drill.ended` (CLU-014), or
+             *     `cache.flushed`, `upstream.breaker`, `drill.started`, `drill.ended` (CLU-014),
+             *     `workload.appeared`, `workload.changed`, `workload.gone`, `*.external` (NDI-005), or
              *     `note`.
              * @example config.applied
              */
@@ -4277,6 +4326,44 @@ export interface components {
             cause: string;
             /** @description One per bucket; null before any node has data, as `answers`. */
             counts: (number | null)[];
+        };
+        /** @description One normalized external change. */
+        ChangeEventRequest: {
+            /** @description Who made it; default: the signed-in user or token owner. */
+            actor?: string | null;
+            /** @description RFC 3339 or relative; default now. */
+            at?: string | null;
+            /** @description A dedupe key; default: `id`. */
+            dedupeKey?: string | null;
+            /** @description A stable id; a repeat within an hour is accepted but not written twice. */
+            id: string;
+            /** @description `deploy`, `config`, `dns`, `infra`, `rollout`, or `note`. */
+            kind: string;
+            /** @description Where the change came from: `github`, `kubernetes`, `cloudflare`, ... */
+            source?: string | null;
+            /** @description Affected nodes as `kind:name`, at most 20. */
+            subjects?: string[];
+            /** @description One sentence, at most 500 characters. */
+            summary: string;
+            /** @description A link to the run, commit, change request, or console entry. */
+            url?: string | null;
+        };
+        /** @description The answer to a posted change. */
+        ChangeEventResponse: {
+            accepted: boolean;
+            /** Format: int64 */
+            atMs: number;
+            duplicate: boolean;
+            id: string;
+        };
+        ChangeLineView: {
+            actor?: string | null;
+            /** Format: int64 */
+            atMs: number;
+            id: string;
+            kind: string;
+            source?: string | null;
+            summary: string;
         };
         /** @description REQ: API-002 (T9.12) — a pre-save check of a draft upstream or list. */
         CheckResult: {
@@ -5421,6 +5508,14 @@ export interface components {
              */
             name: string;
         };
+        EvidenceView: {
+            /** Format: int64 */
+            atMs: number;
+            id: string;
+            kind: string;
+            reference: string;
+            summary: string;
+        };
         ExplainBlock: {
             /** Format: int32 */
             edeCode: number;
@@ -5550,6 +5645,16 @@ export interface components {
             route?: components["schemas"]["ExplainRoute"] | null;
             /** @description One sentence for people. */
             summary: string;
+        };
+        FailingView: {
+            count: number;
+            /** Format: int64 */
+            firstMs: number;
+            /** Format: int64 */
+            lastMs: number;
+            node: string;
+            summary: string;
+            worst: string;
         };
         /** @description Failed attempts by kind (their sum is `failures`). */
         FailureKinds: {
@@ -6073,6 +6178,16 @@ export interface components {
          * @enum {string}
          */
         Hour: "current" | "previous";
+        HypothesisView: {
+            affected: string[];
+            /** Format: int64 */
+            changeAtMs: number;
+            changeId: string;
+            evidence: components["schemas"]["EvidenceView"][];
+            /** Format: int32 */
+            score: number;
+            statement: string;
+        };
         /** @description REQ: OBS-025 — the evidence behind an identity. */
         IdentityEvidence: {
             /** @description The signature's domains the device talked to, with their weights. */
@@ -6093,6 +6208,18 @@ export interface components {
             productId: string;
             /** Format: float */
             score: number;
+        };
+        /** @description The wire form of one investigation. */
+        InvestigationView: {
+            /** Format: int64 */
+            fromMs: number;
+            hypotheses: components["schemas"]["HypothesisView"][];
+            missingNodes?: string[];
+            report: components["schemas"]["ReportView"];
+            subject: string;
+            /** Format: int64 */
+            toMs: number;
+            truncated: boolean;
         };
         /** @description A list wrapper used by every collection endpoint. */
         Items_AnomalyFinding: {
@@ -8571,6 +8698,16 @@ export interface components {
         /** @description Single-use recovery codes, shown once. */
         RecoveryCodes: {
             codes: string[];
+        };
+        ReportView: {
+            actions: string[];
+            affected: components["schemas"]["AffectedView"][];
+            evidence: components["schemas"]["EvidenceView"][];
+            failing: components["schemas"]["FailingView"][];
+            /** Format: int64 */
+            firstFailureMs?: number | null;
+            note?: string | null;
+            whatChanged: components["schemas"]["ChangeLineView"][];
         };
         /** @description Resolution over the last 5 minutes, every node together. */
         ResolutionSignal: {
@@ -12901,6 +13038,48 @@ export interface operations {
             };
         };
     };
+    add_change_event: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ChangeEventRequest"];
+            };
+        };
+        responses: {
+            /** @description The change was recorded, or was a known duplicate. */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ChangeEventResponse"];
+                };
+            };
+            /** @description Invalid request: problem+json says which field and how to fix it. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The caller may not write change markers. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
     put_exclusions: {
         parameters: {
             query?: {
@@ -13535,6 +13714,62 @@ export interface operations {
             };
             /** @description Not found. */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    investigate_incident: {
+        parameters: {
+            query?: {
+                /**
+                 * @description Start: RFC 3339 or relative (default 6 hours ago).
+                 * @example -6h
+                 */
+                from?: string;
+                /** @description End (default now). */
+                to?: string;
+                /**
+                 * @description `kind:name`, a client address, or a device name. Default: the node with the most failure
+                 *     signals in the window.
+                 * @example service:database
+                 */
+                subject?: string;
+                /** @description Rows to read from the query log (1–5000, default 1000). */
+                limit?: number;
+                /** @description `cluster` (default), `site:<name>`, `node:<name or ID>`, or `node:local`. */
+                scope?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The ranked hypotheses and the six-section report. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["InvestigationView"];
+                };
+            };
+            /** @description Invalid request: problem+json says which parameter and how to fix it. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The query log is off. */
+            503: {
                 headers: {
                     [name: string]: unknown;
                 };
