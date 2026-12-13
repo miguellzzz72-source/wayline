@@ -256,6 +256,9 @@ export const api = {
   // REQ: NDI-005..NDI-009 (ADR-270) — evidence-first investigations and external change events.
   investigate: (q: { from?: string; to?: string; subject?: string; limit?: number; scope?: string }) =>
     get<S['InvestigationView']>('/investigations', q),
+  // REQ: NDI-001..NDI-004 (ADR-270) — the bounded graph around a subject, at an instant.
+  graph: (q: { from?: string; to?: string; subject?: string; depth?: number; limit?: number; scope?: string; at?: string }) =>
+    get<S['GraphView']>('/graph', q),
   postChangeEvent: (b: S['ChangeEventRequest']) => post<S['ChangeEventResponse']>('/events/changes', b),
   // REQ: OBS-020 — the synthetic probes of every node's listeners.
   probes: () => get<S['Items_ProbeResult']>('/system/probes'),

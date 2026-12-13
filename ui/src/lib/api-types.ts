@@ -1732,6 +1732,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/graph": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * The observed graph around one subject, or the whole bounded graph.
+         * @description REQ: NDI-001..NDI-004, NDI-008, NDI-009 (ADR-270). Read-only; needs `viewer`.
+         */
+        get: operations["graph_view"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/groups": {
         parameters: {
             query?: never;
@@ -5755,6 +5775,34 @@ export interface components {
              *     followed, instead of forwarding with recursion desired. Default `false`.
              */
             stub?: boolean;
+        };
+        /** @description One edge on the wire. Direction is dependent → dependency. */
+        GraphEdgeView: {
+            /** Format: int32 */
+            confidence: number;
+            from: string;
+            kind: string;
+            provenance: string;
+            to: string;
+            /** Format: int64 */
+            validFromMs: number;
+            /** Format: int64 */
+            validToMs?: number | null;
+        };
+        /** @description One node on the wire. */
+        GraphNodeView: {
+            id: string;
+            kind: string;
+            label: string;
+        };
+        /** @description The graph around one subject, or the whole bounded graph. */
+        GraphView: {
+            /** Format: int64 */
+            atMs: number;
+            edges: components["schemas"]["GraphEdgeView"][];
+            nodes: components["schemas"]["GraphNodeView"][];
+            subject?: string | null;
+            truncated: boolean;
         };
         /** @description A client group. */
         GroupInfo: {
@@ -13437,6 +13485,77 @@ export interface operations {
                 };
             };
             /** @description Too many configuration changes are running at once (`Retry-After`: retry shortly). */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    graph_view: {
+        parameters: {
+            query?: {
+                /**
+                 * @description Start of the window the graph is built from: RFC 3339 or relative (default 6 hours ago).
+                 * @example -6h
+                 */
+                from?: string;
+                /** @description End of the window (default now). */
+                to?: string;
+                /**
+                 * @description `kind:name`, a client address, or a device name. Without one, the whole graph is returned.
+                 * @example service:database
+                 */
+                subject?: string;
+                /** @description How many hops around the subject (1–5, default 2). */
+                depth?: number;
+                /** @description Rows to read from the query log (1–5000, default 1000). */
+                limit?: number;
+                /** @description `cluster` (default), `site:<name>`, `node:<name or ID>`, or `node:local`. */
+                scope?: string;
+                /**
+                 * @description Reconstruct the graph as it stood at this instant (default: the end of the window).
+                 * @example -30m
+                 */
+                at?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Nodes and edges at the requested instant. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GraphView"];
+                };
+            };
+            /** @description Invalid request: problem+json says which parameter and how to fix it. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The subject is not in the graph for this window. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The query log is off. */
             503: {
                 headers: {
                     [name: string]: unknown;
