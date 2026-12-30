@@ -551,6 +551,9 @@ tls = { cert = "/etc/wayline/tls.crt", key = "/etc/wayline/tls.key" }
 A reverse proxy in front of a `doh` listener (to share port 443 with other sites, to handle certificates, or to rewrite the path) makes every query look like it comes from the proxy: one client for the access list, the rate limit, groups and device statistics. Configure the listener to take each client's address from the proxy (ADR-194, GitHub issue #91). Across a network, the listener keeps its TLS (the proxy re-encrypts to it); on the same host, `plain_http = true` skips the second TLS hop over loopback or a Unix domain socket.
 
 **A proxy on the same host, plain HTTP over a Unix socket or loopback** (Caddy, nginx, HAProxy — no second TLS hop):
+
+Use an absolute Unix path after `unix:`. Offline checks use the target host's Unix syntax even on Windows. A drive letter or relative path is invalid.
+
 ```toml
 # Caddy on the same host with PROXY protocol v2 over a Unix socket (preferred: file mode limits who connects)
 [[listen]]

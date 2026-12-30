@@ -149,12 +149,8 @@ impl Loader {
 
         let config: Config = deserialize_table(root).map_err(|e| vec![e])?;
 
-        warnings.extend(validate::validate(&config, &mut errors));
-        if errors.is_empty() {
-            Ok(Loaded { config, warnings })
-        } else {
-            Err(errors)
-        }
+        warnings.extend(validate_config(&config)?);
+        Ok(Loaded { config, warnings })
     }
 }
 
@@ -195,13 +191,7 @@ fn merge(base: &mut Table, over: Table) {
 /// Validates a config built in code (the files plus entries made through the API,
 /// ADR-040). Returns the warnings, or every error.
 pub fn validate_config(config: &Config) -> Result<Vec<String>, Vec<ConfigError>> {
-    let mut errors = Vec::new();
-    let warnings = validate::validate(config, &mut errors);
-    if errors.is_empty() {
-        Ok(warnings)
-    } else {
-        Err(errors)
-    }
+    validate::validate(config)
 }
 
 /// JSON Schema for `wayline.toml` (`wayline config schema`), for editor completion.

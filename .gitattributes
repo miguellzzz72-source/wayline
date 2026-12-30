@@ -9,3 +9,5 @@ fuzz/seeds/** -text
 *.md text eol=lf
 docs/running/*.toml text eol=lf
 docs/running/legacy-anchors.txt text eol=lf
+# DOC-002: the generated schema is compared byte for byte on every platform.
+docs/config-schema.json text eol=lf

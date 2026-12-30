@@ -1,32 +1,36 @@
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/brand/wayline-banner-dark.png">
-    <source media="(prefers-color-scheme: light)" srcset="docs/brand/wayline-banner-light.png">
-    <img src="docs/brand/wayline-banner-light.png" alt="Wayline — Know what broke, and why." width="100%">
-  </picture>
-</p>
+# Wayline
 
-<h1 align="center">Wayline</h1>
+Wayline is a DNS resolver for Raspberry Pi, Linux hosts and Kubernetes. Its dependency graph links DNS failures to the devices, upstreams and configuration changes involved. DNS keeps answering when the management plane is unavailable.
 
-<p align="center">
-  <strong>Know what broke — and why.</strong><br>
-  Dependency intelligence for DNS and infrastructure.
-</p>
+[Run Wayline](docs/running.md) | [Investigate a failure](#how-an-investigation-works) | [Configuration schema](docs/config-schema.json) | [Releases](https://github.com/miguellzzz72-source/wayline/releases)
 
-<p align="center">
-  <a href="https://github.com/miguellzzz72-source/wayline/releases"><img alt="Version" src="https://img.shields.io/badge/version-0.12.0-e4572e"></a>
-  <a href="LICENSE-APACHE"><img alt="License" src="https://img.shields.io/badge/license-Apache--2.0%20OR%20MIT-0b3a5b"></a>
-  <a href="https://www.rust-lang.org/"><img alt="Rust" src="https://img.shields.io/badge/rust-1.99-0b3a5b?logo=rust"></a>
-  <a href="spec/13-agent-api-and-mcp.md"><img alt="MCP ready" src="https://img.shields.io/badge/MCP-ready-1f9d55"></a>
-</p>
+## Quick start
 
-Wayline is a DNS resolver that turns every query, change, and failure into a verifiable answer. It builds a dependency graph from what actually happened on the network, then answers the questions a dashboard cannot:
+```bash
+docker run -d --name wayline --restart unless-stopped \
+  --read-only --cap-drop ALL --security-opt no-new-privileges \
+  -p 53:53/udp -p 53:53/tcp -p 8053:8053 -p 9153:9153 \
+  -v wayline-data:/var/lib/wayline \
+  ghcr.io/miguellzzz72-source/wayline:latest
+```
 
-- **What is affected if this dependency fails?**
-- **Which devices and services started failing after this change?**
-- **Which change most likely caused this incident — and what evidence supports that?**
+Open `http://localhost:8053`. On first start the UI asks for a one-time setup token:
 
-One static Rust binary. A Raspberry Pi, a Kubernetes cluster, or both as one cluster. DNS answering never depends on the control plane.
+```bash
+docker exec wayline wayline auth setup-token
+```
+
+Mount a configuration at `/etc/wayline/wayline.toml` to set upstreams, encrypted listeners, lists, and the query log. The minimal config is in [`docs/running.md`](docs/running.md).
+
+### Check configuration before rollout
+
+With the Wayline binary installed, validate a file offline before deploying it.
+
+```sh
+wayline config check wayline.toml
+```
+
+The check reports the offending key path for each semantic error. For example, a cache minimum above its maximum points to `cache.min_ttl`. Unix socket addresses always use an absolute Unix path, including when checked from Windows.
 
 ## What it does
 
@@ -122,24 +126,6 @@ curl -s "http://localhost:8053/api/v1/investigations?from=-6h&subject=upstream:c
 ```
 
 The full contract is in [`spec/14-network-dependency-intelligence.md`](spec/14-network-dependency-intelligence.md). The design decision is [`ADR-270`](spec/11-decisions.md).
-
-## Quick start
-
-```bash
-docker run -d --name wayline --restart unless-stopped \
-  --read-only --cap-drop ALL --security-opt no-new-privileges \
-  -p 53:53/udp -p 53:53/tcp -p 8053:8053 -p 9153:9153 \
-  -v wayline-data:/var/lib/wayline \
-  ghcr.io/miguellzzz72-source/wayline:latest
-```
-
-Open `http://localhost:8053`. On first start the UI asks for a one-time setup token:
-
-```bash
-docker exec wayline wayline auth setup-token
-```
-
-Mount a configuration at `/etc/wayline/wayline.toml` to set upstreams, encrypted listeners, lists, and the query log. The minimal config is in [`docs/running.md`](docs/running.md).
 
 ## Documentation
 

@@ -251,6 +251,7 @@ tls = { cert = "/etc/wayline/tls.crt", key = "/etc/wayline/tls.key" }</code></pr
       <button role="tab" type="button">PROXY protocol (TLS)</button>
     </div>
     <div class="panel" id="behind-proxy-plain"><h3>A TLS-terminating proxy on the same host</h3>
+<p>Use an absolute Unix path after <code>unix:</code>, even when checking the file on Windows. Drive letters and relative paths are invalid.</p>
 <pre><code>[[listen]]
 proto = "doh"
 addr = "unix:/run/wayline/doh.sock"   # or 127.0.0.1:8053 (loopback only)

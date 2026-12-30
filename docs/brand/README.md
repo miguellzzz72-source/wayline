@@ -12,8 +12,6 @@ arrow, with a green origin point. It is the DNS-derived view of where traffic is
 | `wayline-logo.svg` | Horizontal logo for light backgrounds. |
 | `wayline-logo-reversed.svg` | Horizontal logo for dark backgrounds. |
 | `wayline-logo.png` | Horizontal logo at 720×192, transparent. |
-| `wayline-banner-light.svg` / `.png` | README banner, light mode. |
-| `wayline-banner-dark.svg` / `.png` | README banner, dark mode. |
 
 ## Palette
 
