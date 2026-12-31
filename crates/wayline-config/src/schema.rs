@@ -68,6 +68,8 @@ pub struct Config {
     /// Always serialized, like every top-level section: a replica merges the primary's shared
     /// sections into its own by key (`shared::with_shared`).
     pub exclusions: ExclusionsConfig,
+    /// REQ: API-015 (T48.1) — devices named by the reverse-DNS (PTR) name of their address.
+    pub reverse_dns: ReverseDnsConfig,
     /// REQ: OBS-024 (T13.1) — change simulation over the query log.
     pub simulate: SimulateConfig,
     /// REQ: OPS-011 (ADR-156) — the support package's settings. Node-local: it names this node's
@@ -158,6 +160,7 @@ impl Default for Config {
             access: AccessConfig::default(),
             ratelimit: RateLimitConfig::default(),
             exclusions: ExclusionsConfig::default(),
+            reverse_dns: ReverseDnsConfig::default(),
             simulate: SimulateConfig::default(),
             support: SupportConfig::default(),
             watchdog: WatchdogConfig::default(),
@@ -2065,6 +2068,30 @@ impl Default for RateLimitConfig {
             ipv4_prefix: 32,
             ipv6_prefix: 64,
         }
+    }
+}
+
+/// REQ: API-015 (T48.1, ADR-269) — devices without another name are named by the reverse-DNS
+/// (PTR) name of their address, looked up in the background the way a client's PTR query is
+/// answered: local names and zones first, then the routes (forwarded domains, stub zones), then
+/// the upstreams. Private addresses (RFC 6303) go upstream only through an explicit `[[route]]`
+/// unless `[special] private_ptr_nxdomain = false`. Shared by the whole cluster.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields, default)]
+pub struct ReverseDnsConfig {
+    /// Look up the reverse-DNS name of devices that have no other name (off by default). A name
+    /// you give a device, its router's DHCP name, and its mDNS name come first.
+    pub enabled: bool,
+    /// Only devices in these networks are looked up (addresses or networks). Empty: every device.
+    /// List the networks your own reverse zones cover so other devices' addresses never reach
+    /// the upstreams.
+    pub networks: Vec<Cidr>,
+}
+
+impl ReverseDnsConfig {
+    /// Whether `ip` is looked up: on, and in `networks` (or `networks` is empty).
+    pub fn covers(&self, ip: std::net::IpAddr) -> bool {
+        self.enabled && (self.networks.is_empty() || self.networks.iter().any(|n| n.contains(ip)))
     }
 }
 

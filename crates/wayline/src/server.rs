@@ -2085,6 +2085,9 @@ pub(crate) async fn serve(files: Vec<PathBuf>, cfg: Config) -> io::Result<()> {
         Arc::clone(&sources),
         http_stopped.clone(),
     ));
+    // REQ: API-015 (T48.1) — device names from reverse DNS. Always running: `[reverse_dns]` can be
+    // turned on from the UI; while it's off, nothing is asked for.
+    tokio::spawn(crate::rdns::run(Arc::clone(&sources), http_stopped.clone()));
     // REQ: FLT-017 — Kubernetes workloads: the watcher (on its own thread) or the table from
     // the cluster; never on the DNS path.
     tokio::spawn(crate::kubernetes::run(

@@ -44,6 +44,9 @@ pub(crate) const EXCLUSIONS: &str = "exclusions";
 /// REQ: OBS-024 (T13.1) — change simulation's settings: one entry, `default`, replacing
 /// `[simulate]`.
 pub(crate) const SIMULATE: &str = "simulate";
+/// REQ: API-015 (T48.1) — device names from reverse DNS: one entry, `default`, replacing
+/// `[reverse_dns]`.
+pub(crate) const REVERSE_DNS: &str = "reverse_dns";
 /// REQ: CLU-013 (T13.2) — staged rollouts' settings: one entry, `default`, replacing
 /// `[cluster.rollout]`.
 pub(crate) const ROLLOUT: &str = "rollout";
@@ -237,6 +240,8 @@ pub(crate) struct Entries {
     pub(crate) exclusions: Option<wayline_config::ExclusionsConfig>,
     /// REQ: OBS-024 — the `[simulate]` the API or UI set, likewise.
     pub(crate) simulate: Option<wayline_config::SimulateConfig>,
+    /// REQ: API-015 — the `[reverse_dns]` the API or UI set, likewise.
+    pub(crate) reverse_dns: Option<wayline_config::ReverseDnsConfig>,
     /// REQ: CLU-013 — the `[cluster.rollout]` the API or UI set, likewise.
     pub(crate) rollout: Option<wayline_config::RolloutConfig>,
     /// REQ: FLT-017 — `[[kubernetes.map]]` rules by key; they come before the files' rules.
@@ -327,6 +332,10 @@ pub(crate) fn entries(state: &State) -> Entries {
             .next()
             .map(|(_, x)| x),
         simulate: decode::<wayline_config::SimulateConfig>(state, SIMULATE)
+            .into_iter()
+            .next()
+            .map(|(_, x)| x),
+        reverse_dns: decode::<wayline_config::ReverseDnsConfig>(state, REVERSE_DNS)
             .into_iter()
             .next()
             .map(|(_, x)| x),
@@ -787,6 +796,9 @@ fn apply_one_of(cfg: &mut Config, e: &Entries) {
     }
     if let Some(x) = &e.simulate {
         cfg.simulate = x.clone();
+    }
+    if let Some(x) = &e.reverse_dns {
+        cfg.reverse_dns = x.clone();
     }
     if let Some(x) = &e.rollout {
         cfg.cluster.rollout = x.clone();

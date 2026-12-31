@@ -73,6 +73,11 @@ pub const SCOPES: &[(&str, &str)] = &[
         "config:write:simulate",
         "change the change-simulation settings (on/off, bounds, plans simulating by default)",
     ),
+    // REQ: API-015 (T48.1)
+    (
+        "config:write:reverse_dns",
+        "turn device names from reverse DNS on or off, and choose which networks are looked up",
+    ),
     // REQ: T8.2, API-010, AGT-004 (ADR-248) — the credential of a DHCP host: one route, nothing else.
     (
         "dhcp:push",
@@ -295,6 +300,10 @@ pub fn required(method: &Method, path: &str) -> Need {
         // REQ: OBS-024 (T13.1)
         if under("/api/v1/simulate-settings") {
             return Need::Scope("config:write:simulate");
+        }
+        // REQ: API-015 (T48.1)
+        if under("/api/v1/reverse-dns") {
+            return Need::Scope("config:write:reverse_dns");
         }
         // REQ: DNS-001 (ADR-236) — binding DNS listeners to host interfaces is admin-only, not for agents.
         if under("/api/v1/listen-interfaces") {
@@ -1025,6 +1034,22 @@ mod tests {
         );
     }
 
+    /// REQ: API-015 — the reverse-DNS settings need their own write scope, an operator's.
+    #[test]
+    fn api_015_reverse_dns_routes_need_their_scope() {
+        for m in [Method::PUT, Method::DELETE] {
+            assert_eq!(
+                required(&m, "/api/v1/reverse-dns/default"),
+                Need::Scope("config:write:reverse_dns"),
+                "{m}"
+            );
+        }
+        assert_eq!(
+            implied_role(&parse_scopes(&["config:write:reverse_dns".into()]).unwrap()),
+            Role::Operator
+        );
+    }
+
     /// REQ: OBS-024 — the simulation settings need their own write scope; a simulation needs
     /// the query log.
     #[test]
@@ -1120,8 +1145,8 @@ mod tests {
         let s = parse_scopes(&["config:write:*".into(), "analytics:read".into()]).unwrap();
         assert_eq!(
             s.len(),
-            13,
-            "twelve write areas (clients, records, forwards, rules, upstreams, lists, groups, alerts, ratelimit, anomalies, exclusions, simulate; not routers) + analytics"
+            14,
+            "thirteen write areas (clients, records, forwards, rules, upstreams, lists, groups, alerts, ratelimit, anomalies, exclusions, simulate, reverse_dns; not routers) + analytics"
         );
         assert!(s.contains("config:write:upstreams") && s.contains("config:write:lists"));
         assert!(s.contains("config:write:rules"));

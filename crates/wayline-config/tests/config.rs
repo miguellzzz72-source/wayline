@@ -17,6 +17,33 @@ fn paths(errs: &[ConfigError]) -> Vec<&str> {
     errs.iter().map(|e| e.path.as_str()).collect()
 }
 
+/// REQ: API-015 (T48.1) — `[reverse_dns]` is off by default; on, empty `networks` covers every
+/// address and a list covers only its networks; a bad network is refused at its path.
+#[test]
+fn api_015_reverse_dns_config() {
+    let ip = |s: &str| s.parse::<std::net::IpAddr>().unwrap();
+    let d = load_str("").unwrap().config.reverse_dns;
+    assert!(!d.enabled && !d.covers(ip("10.0.0.1")));
+    let all = load_str("[reverse_dns]\nenabled = true\n")
+        .unwrap()
+        .config
+        .reverse_dns;
+    assert!(all.covers(ip("203.0.113.5")) && all.covers(ip("fd00::1")));
+    let some =
+        load_str("[reverse_dns]\nenabled = true\nnetworks = [\"10.20.0.0/16\", \"10.0.0.5\"]\n")
+            .unwrap()
+            .config
+            .reverse_dns;
+    assert!(some.covers(ip("10.20.4.12")) && some.covers(ip("10.0.0.5")));
+    assert!(!some.covers(ip("10.0.0.6")));
+    let errs = load_str("[reverse_dns]\nnetworks = [\"10.300.0.0/16\"]\n").unwrap_err();
+    assert!(
+        paths(&errs).iter().any(|p| p.starts_with("reverse_dns")),
+        "{:?}",
+        paths(&errs)
+    );
+}
+
 #[test]
 fn ops_005_defaults_are_valid() {
     let loaded = load_str("").unwrap();

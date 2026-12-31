@@ -2019,8 +2019,9 @@ async fn api_001_openapi_is_served_and_documents_every_route() {
     // 121 with OBS-045's /health/overview; 123 with DNS-001 (ADR-236)'s /system/interfaces and
     // /listen-interfaces/default.
     // 124 with API-002's /presets/lists; 125 with OPS-004 (ADR-240)'s /outbound-proxy/default;
-    // 126 with API-014 (ADR-268)'s /settings/export; 127 with its /settings/import.
-    assert_eq!(paths.len(), 127);
+    // 126 with API-014 (ADR-268)'s /settings/export; 127 with its /settings/import; 128 with
+    // API-015's /reverse-dns/default.
+    assert_eq!(paths.len(), 128);
     for (path, ops) in paths {
         for (method, op) in ops.as_object().unwrap() {
             // AGT-001: every operation has a summary and a description for agents.

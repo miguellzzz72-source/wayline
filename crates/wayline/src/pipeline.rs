@@ -732,6 +732,9 @@ pub(crate) struct Pipeline {
     pub(crate) lease_files: crate::routers::LeaseFileStatus,
     /// REQ: T8.3 — the names devices announce over mDNS, by address.
     pub(crate) mdns_names: Arc<arc_swap::ArcSwap<crate::devices::Leases>>,
+    /// REQ: API-015 (T48.1) — names from reverse DNS, by address, and the addresses waiting for
+    /// a lookup (`crate::rdns`).
+    pub(crate) reverse_names: crate::rdns::ReverseNames,
     /// REQ: CLU-002 (ADR-125) — the names other nodes' routers and mDNS know (after this
     /// node's own).
     pub(crate) peer_names: arc_swap::ArcSwap<crate::devices::Names>,
@@ -839,6 +842,7 @@ impl Pipeline {
             pushed_leases: std::sync::Mutex::default(),
             lease_files: crate::routers::LeaseFileStatus::default(),
             mdns_names: Arc::default(),
+            reverse_names: crate::rdns::ReverseNames::default(),
             peer_names: arc_swap::ArcSwap::default(),
             peer_router_macs: arc_swap::ArcSwap::default(),
             filter_pin: ArcSwapOption::empty(),
@@ -1393,6 +1397,47 @@ impl Pipeline {
             .resolve_shared(req, key, view, deadline, permit)
             .await?;
         Some(a.to_vec())
+    }
+
+    /// REQ: API-015 (T48.1, ADR-269) — the reverse-DNS name of `ip`, asked the way a client's PTR
+    /// query is answered, without a query event: local names and zones first; a private address
+    /// (RFC 6303) only through an explicit route (`private_ptr_answered_here`); then the routes
+    /// (forwarded domains, stub zones) and upstreams, cached and coalesced like any answer. Asked
+    /// as the node itself (an unknown device: the `default` group). `Some((name, ttl))`: the
+    /// first PTR's target, or no name (NXDOMAIN, no data) with the negative TTL; `None` when
+    /// nothing usable came back.
+    pub(crate) async fn lookup_ptr(self: &Arc<Self>, ip: IpAddr) -> Option<(Option<String>, u32)> {
+        let qname = wayline_policy::reverse_name(ip);
+        let mut buf = [0u8; 512];
+        let len = build_query(&mut buf, rand::random(), &qname, rtype::PTR, 1, true, None).ok()?;
+        let req = buf[..len].to_vec();
+        let groups = {
+            let q = parse_query(&req).ok()?;
+            let st = self.state.load();
+            let ident = Identity {
+                client: None,
+                source: wayline_policy::IdSource::Default,
+                net: None,
+            };
+            let mut out = vec![0u8; MAX_RESPONSE];
+            if let Some(len) = self.local_answer(&q, &st.policy, ident, &mut out) {
+                return ptr_of(&out[..len]);
+            }
+            let groups = st.policy.clients.group_names(ident).to_vec();
+            let private =
+                wayline_policy::classify(&q, &st.policy.special) == Some(Special::PrivatePtr);
+            if private
+                && private_ptr_answered_here(
+                    st.router
+                        .select(&Question::from_query(&q), &groups)
+                        .as_ref(),
+                )
+            {
+                return Some((None, 0));
+            }
+            groups
+        };
+        ptr_of(&self.lookup_internal(req, &groups).await?)
     }
 
     /// The A query for the AAAA query `req` (same ID, RD, and DO).
@@ -3155,6 +3200,33 @@ fn proto(t: Transport) -> Proto {
         Transport::Doh => Proto::Doh,
         Transport::Doq => Proto::Doq,
     }
+}
+
+/// REQ: API-015 — the first PTR target in the answer section of `resp` (a CNAME chain before it,
+/// RFC 2317, is passed over) with its TTL, without the trailing dot; no name with the SOA's TTL
+/// (RFC 2308) for NXDOMAIN or no data; `None` for any other RCODE or a malformed message.
+pub(crate) fn ptr_of(resp: &[u8]) -> Option<(Option<String>, u32)> {
+    let rc = response_rcode(resp);
+    if rc != rcode::NOERROR && rc != rcode::NXDOMAIN {
+        return None;
+    }
+    let mut negative = 0;
+    for r in records(resp).ok()? {
+        let r = r.ok()?;
+        if r.section == Section::Answer && r.rtype == rtype::PTR && rc == rcode::NOERROR {
+            let mut n = NameBuf::default();
+            wayline_proto::read_name(resp, r.rdata_off, &mut n).ok()?;
+            let name = n.display().to_string();
+            let name = name.trim_end_matches('.');
+            if !name.is_empty() {
+                return Some((Some(name.to_owned()), r.ttl));
+            }
+        }
+        if r.section == Section::Authority && r.rtype == rtype::SOA {
+            negative = r.ttl;
+        }
+    }
+    Some((None, negative))
 }
 
 /// RCODE of a response (low 4 bits; extended RCODEs are rare and counted via their low bits).
@@ -5368,6 +5440,104 @@ groups = ["kids"]
         assert_eq!(forwarded[0].status, Status::Forwarded);
         assert_ne!(id, 0);
         assert_eq!(forwarded[0].upstream, id, "the upstream that answered");
+    }
+
+    /// A stub upstream on loopback that answers every PTR question with `name` and counts what
+    /// it was asked.
+    async fn ptr_upstream(
+        name: &'static str,
+    ) -> (std::net::SocketAddr, Arc<std::sync::atomic::AtomicUsize>) {
+        let sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = sock.local_addr().unwrap();
+        let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = Arc::clone(&count);
+        tokio::spawn(async move {
+            let target = NameBuf::from_presentation(name).unwrap();
+            let mut buf = [0u8; 512];
+            while let Ok((len, from)) = sock.recv_from(&mut buf).await {
+                seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let Ok(question) = parse_query(&buf[..len]) else {
+                    continue;
+                };
+                let mut out = [0u8; 512];
+                let mut reply = ResponseBuilder::new(&question, &mut out, rcode::NOERROR).unwrap();
+                if question.qtype == rtype::PTR {
+                    reply
+                        .answer_rdata(None, rtype::PTR, 600, target.as_wire())
+                        .unwrap();
+                }
+                let len = reply.finish(None).unwrap();
+                let _ = sock.send_to(&out[..len], from).await;
+            }
+        });
+        (addr, count)
+    }
+
+    /// REQ: API-015 (T48.1, ADR-269) — a device's reverse-DNS name is asked the way a client's
+    /// PTR query is answered: a local name first, a route for the reverse zone (a forwarded
+    /// domain or a stub zone) before the upstreams, a private address with no route nowhere, and
+    /// a public one of the default upstreams; nothing is asked twice (the answer is cached).
+    #[tokio::test]
+    async fn api_015_reverse_names_are_asked_like_a_clients_ptr() {
+        use std::sync::atomic::Ordering;
+        let (public, at_public) = ptr_upstream("host.public.example").await;
+        let (corp, at_corp) = ptr_upstream("pc12.corp.example").await;
+        let cfg = format!(
+            "[[upstream]]\nname = \"public\"\nurl = \"udp://{public}\"\n\
+             [[upstream]]\nname = \"corp\"\nurl = \"udp://{corp}\"\n\
+             [[upstream_group]]\nname = \"default\"\nmembers = [\"public\"]\n\
+             [[upstream_group]]\nname = \"corp\"\nmembers = [\"corp\"]\n\
+             [[route]]\nmatch_suffix = [\"20.10.in-addr.arpa\"]\nupstream_group = \"corp\"\n\
+             [[record]]\nname = \"nas.home.arpa\"\ntype = \"A\"\nvalue = \"192.168.1.10\"\n"
+        );
+        let cfg: wayline_config::Config = wayline_config::Loader::new()
+            .toml_str("t.toml", &cfg)
+            .env(Vec::<(String, String)>::new())
+            .load()
+            .unwrap()
+            .config;
+        // The whole policy: local names (with their automatic PTR) and `[special]`.
+        let p = crate::pipeline::tests_support::pipeline_from(&cfg);
+        let ask = |a: &str| {
+            let p = Arc::clone(&p);
+            let ip: IpAddr = a.parse().unwrap();
+            async move { p.lookup_ptr(ip).await }
+        };
+        assert_eq!(
+            ask("10.20.4.12").await,
+            Some((Some("pc12.corp.example".into()), 600)),
+            "the route for the reverse zone"
+        );
+        assert_eq!(
+            ask("10.20.4.12").await.map(|r| r.0),
+            Some(Some("pc12.corp.example".into()))
+        );
+        assert_eq!(
+            at_corp.load(Ordering::SeqCst),
+            1,
+            "the second answer is cached"
+        );
+        assert_eq!(
+            ask("192.168.1.10").await.and_then(|r| r.0).as_deref(),
+            Some("nas.home.arpa"),
+            "a local name"
+        );
+        assert_eq!(
+            ask("192.168.1.20").await,
+            Some((None, 0)),
+            "a private address with no route stays here"
+        );
+        assert_eq!(
+            at_public.load(Ordering::SeqCst),
+            0,
+            "nothing private went upstream"
+        );
+        assert_eq!(
+            ask("203.0.113.5").await.and_then(|r| r.0).as_deref(),
+            Some("host.public.example"),
+            "a public address goes to the default upstreams"
+        );
+        assert_eq!(at_public.load(Ordering::SeqCst), 1);
     }
 
     /// A stub upstream on loopback that answers every question NOERROR (no records) and counts

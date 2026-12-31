@@ -350,6 +350,14 @@
         "$ref": "#/$defs/LocalRecord"
       }
     },
+    "reverse_dns": {
+      "description": "REQ: API-015 (T48.1) — devices named by the reverse-DNS (PTR) name of their address.",
+      "$ref": "#/$defs/ReverseDnsConfig",
+      "default": {
+        "enabled": false,
+        "networks": []
+      }
+    },
     "route": {
       "description": "Per-domain / per-group / per-qtype routing to upstream groups.",
       "type": "array",
@@ -3173,6 +3181,27 @@
             "null"
           ],
           "pattern": "^[^\\u0000-\\u001F\\u007F-\\u009F]*$"
+        }
+      },
+      "additionalProperties": false
+    },
+    "ReverseDnsConfig": {
+      "description": "REQ: API-015 (T48.1, ADR-269) — devices without another name are named by the reverse-DNS\n(PTR) name of their address, looked up in the background the way a client's PTR query is\nanswered: local names and zones first, then the routes (forwarded domains, stub zones), then\nthe upstreams. Private addresses (RFC 6303) go upstream only through an explicit `[[route]]`\nunless `[special] private_ptr_nxdomain = false`. Shared by the whole cluster.",
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "description": "Look up the reverse-DNS name of devices that have no other name (off by default). A name\nyou give a device, its router's DHCP name, and its mDNS name come first.",
+          "type": "boolean",
+          "default": false
+        },
+        "networks": {
+          "description": "Only devices in these networks are looked up (addresses or networks). Empty: every device.\nList the networks your own reverse zones cover so other devices' addresses never reach\nthe upstreams.",
+          "type": "array",
+          "default": [],
+          "items": {
+            "description": "IP network, e.g. \"192.168.0.0/16\" or \"fd00::/8\" (a bare address means a single host).",
+            "type": "string"
+          }
         }
       },
       "additionalProperties": false
